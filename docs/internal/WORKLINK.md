@@ -178,13 +178,17 @@ flat factory checkouts are refused for recovery and retained for offline
 migration; they are never recursively chowned by root. Deploy controller and
 executor together by rebuilding the executor image before enabling this layout.
 
-- **Poller routing** (opt-in via `MIMIR_FACTORY_EPICS_ENABLED`, default off):
-  when the flag is set, the ready-queue poller dispatches `worklink:epic` issues
+- **Poller routing** (default on via `MIMIR_FACTORY_EPICS_ENABLED`):
+  unless explicitly disabled, the ready-queue poller dispatches `worklink:epic` issues
   (those with both `worklink:ready` and `worklink:epic` labels) via
   `mimir worklink run-epic` instead of `mimir worklink run`, and the adapter
-  starts or resumes the opencode feature-factory in the target repo. Until the
-  flag is set, epics are only excluded from leaf dispatch and are never
-  dispatched (no dispatch-then-refuse churn).
+  starts or resumes the opencode feature-factory in the target repo. Only explicit
+  `0`/`false`/`no`/`off` (case-insensitive) disables routing. Setup exposes
+  `--factory-epics` (default) / `--no-factory-epics`, persists the choice in the
+  manifest and preserves it on rerun; older manifests without a choice enable it.
+  Disabled epics stay excluded from leaf dispatch and raise an operator notice
+  naming ready, actionable, unlocked, unblocked epic IDs, deduped after delivery
+  for the same set. Leaf caps and backoff are unchanged.
 - **Launch**: The daemon receives command `feature` with exactly
   `--autonomous --max-retries 5 chainlink-<id>` in the verified epic sandbox.
   Cancellation through `mimir worklink stop` verifies owned inbox/execution
@@ -233,7 +237,7 @@ executor together by rebuilding the executor image before enabling this layout.
   the exact launcher, sandbox, session, process handle, strict latest status,
   observation time, and controller phase. Old repository `run.json` files are
   not read as Worklink authority. Cost is unknown and no cost schema is exposed.
-- **Autonomy** (second, hard opt-in): autonomous dispatch is gated by the
+- **Autonomy** (separate, hard opt-in): autonomous dispatch is gated by the
   capability-based `autonomous_compute_allowed` policy. The factory runs as a
   local subprocess (shared filesystem, no network isolation), so an
   autonomously-dispatched epic is *refused* unless the deployment sets, in
@@ -247,10 +251,10 @@ executor together by rebuilding the executor image before enabling this layout.
   This knob is fail-closed — only `true` / `1` / `yes` / `on` enable it; a typo
   or unrecognized value stays OFF. The operator CLI `mimir worklink run-epic
   <id>`, invoked by hand, is unaffected (it never hits this gate). So an
-  **autonomous** factory epic needs *both* knobs — `MIMIR_FACTORY_EPICS_ENABLED`
-  (poller dispatches it) and `defaults.allow_autonomous_local_subprocess: true`
-  (run-epic accepts the local-subprocess compute); with either missing the epic
-  is safely not built.
+  **autonomous** factory epic needs routing enabled (the default unless
+  `MIMIR_FACTORY_EPICS_ENABLED` explicitly disables it) and
+  `defaults.allow_autonomous_local_subprocess: true` (run-epic accepts the
+  local-subprocess compute). The compute-policy guard is unchanged.
 - **Concurrency and liveness**: Same-issue exclusivity comes only from the atomic
   Worklink claim. `MIMIR_FACTORY_MAX_CONCURRENT` is a separate factory cap with
   default/fallback `1`; leaf concurrency remains `2`. The 12-hour timeout is a

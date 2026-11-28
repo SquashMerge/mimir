@@ -1410,7 +1410,9 @@ def _plan_env(deploy: Path, updates: dict[str, str], *, manage_alerts: bool = Fa
             lines.append(f"{key}={value}")
         elif key not in current:
             lines.append(f"{key}={value}")
-        elif current[key] != value and key == "MIMIR_MODEL_SPEC" and managed_model:
+        elif key == "MIMIR_FACTORY_EPICS_ENABLED" or (
+            current[key] != value and key == "MIMIR_MODEL_SPEC" and managed_model
+        ):
             lines = [f"{key}={value}" if line.startswith(key + "=") else line for line in lines]
         elif key == "GITHUB_REPOS" and current[key].lower() == value.lower():
             pass  # GitHub slugs are case-insensitive; retain the operator's spelling.
@@ -1975,6 +1977,9 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     setup.add_argument("--sccache", action=argparse.BooleanOptionalAction, default=None,
                        help="Enable the pinned Rust compiler cache (default); --no-sccache restores the uncached layer and test environment, leaving any existing sccache volume unused.")
     setup.add_argument("--sccache-cache-size", help="Rust compiler cache size, e.g. 20G (default); preserved on re-setup.")
+    setup.add_argument("--factory-epics", action=argparse.BooleanOptionalAction, default=None,
+                       help="Enable factory epic dispatch (default); --no-factory-epics disables it. "
+                            "Omit to preserve a saved explicit choice.")
     setup.add_argument("--platform", choices=tuple(_DOCKER_ARCHITECTURES),
                        help="Docker target platform (linux/amd64 or linux/arm64; default: host architecture, or saved platform on rerun).")
     for name in ("github-token", "model-key", "saga-model-key", "embedding-key", "otlp-headers"):
@@ -2077,6 +2082,10 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         raise SetupError("Unsupported host architecture; pass --platform linux/amd64 or linux/arm64.")
     architecture = _DOCKER_ARCHITECTURES[docker_platform]
     trackers, tracker_settings = _tracker_settings(args, previous)
+    factory_epics = getattr(args, "factory_epics", None)
+    factory_epics = previous.get("factory_epics", True) if factory_epics is None else factory_epics
+    if not isinstance(factory_epics, bool):
+        raise SetupError("Invalid factory epics setting in manifest.json; expected a boolean.")
     if getattr(args, "auto_review", None) is None and "auto_review" in previous:
         if not isinstance(previous["auto_review"], str):
             raise SetupError("Invalid auto review in manifest.json; reconcile it before retrying.")
@@ -2299,6 +2308,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         "MIMIR_API_KEY": secrets.token_urlsafe(32), "GITHUB_TOKEN": token, "GH_TOKEN": token,
         "GH_USER_NAME": bot, "GH_USER_EMAIL": bot_email, "MIMIR_GITHUB_SELF_LOGIN": bot,
         "GITHUB_REPOS": repo, "MIMIR_MODEL_SPEC": spec,
+        "MIMIR_FACTORY_EPICS_ENABLED": "1" if factory_epics else "0",
           "MIMIR_WEB_HOST": "0.0.0.0", **extra_keys, **alert_env, **tracker_env, **tracing_env,
     }
     if key_name:
@@ -2312,7 +2322,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     # pinned image; values are passed through compose.env or a non-secret manifest.
     manifest = {"slug": repo.lower(), "branch": branch, "toolchain": kind, "owner": owner, "display": display,
                    "email": owner_email, "test": test, "review_tests": review_tests,
-                   "auto_review": auto_review,
+                    "auto_review": auto_review,
+                    "factory_epics": factory_epics,
                    "worklink_gate": gate, "quick_gate_command": quick_gate_command,
                    "trackers": trackers, "tracker_settings": tracker_settings,
                    "tracker_config": _tracker_config(trackers, tracker_settings),

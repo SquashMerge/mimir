@@ -155,9 +155,10 @@ class Rig:
         self.config = CONFIG
         monkeypatch.setattr(poller, "build_adapter", lambda *a, **k: self.adapter)
 
-    def fire(self, *, now: datetime | None = None, deadline: float = 1e12) -> list[dict[str, Any]]:
+    def fire(self, *, now: datetime | None = None, deadline: float = 1e12,
+             env: dict[str, str] | None = None) -> list[dict[str, Any]]:
         return poller.run_fire(
-            home=self.home, config=self.config, env={}, transport=object(),
+            home=self.home, config=self.config, env=env or {}, transport=object(),
             work=ChainlinkWork(runner=self.chainlink), gh_runner=_no_gh,
             now=now or self.now, deadline=deadline,
         )

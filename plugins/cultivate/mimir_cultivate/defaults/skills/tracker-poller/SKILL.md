@@ -3,6 +3,9 @@ name: cultivate-tracker-poller
 description: "Triage GitHub issues, Linear issues and Jira issues assigned to the bot into Worklink leaves or epics. Install mimir-cultivate, select MIMIR_PLUGINS=cultivate and run `mimir skills install cultivate:tracker-poller`, then configure the tracker: section of worklink.yaml and the tracker credentials."
 env:
   optional:
+    - name: MIMIR_FACTORY_EPICS_ENABLED
+      description: "Factory epics default on. Only 0/false/no/off disables epic triage and dispatch."
+      example: "0"
     - name: GITHUB_TOKEN
       description: "GitHub token with issue read and comment access (github_issues adapter)."
       example: "ghp_..."
@@ -76,6 +79,12 @@ Triage has four outcomes: no work needed (reply with `tracker_comment`), clarifi
 needed (ask with `tracker_comment`), one leaf, or one epic (`tracker_file_work`). An issue
 whose work is already filed receives later activity as an `update`, which never files new
 work. A triaged issue that gets no reply is offered to the agent once more after 24 hours.
+
+Factory epics are enabled by default. When `MIMIR_FACTORY_EPICS_ENABLED` is explicitly
+`0`, `false`, `no` or `off` (case-insensitive; setup `--no-factory-epics`), file plain
+leaves instead, including for large issues. Do not file `worklink:epic` issues or epic
+children in this mode. `mimir cultivate setup --factory-epics` enables them again;
+omitting the flag preserves the deployment manifest's saved choice.
 
 When filing a leaf or epic, write acceptance criteria for the change and its tests,
 never for publication. Worklink commits, pushes and opens the PR after its gate, and

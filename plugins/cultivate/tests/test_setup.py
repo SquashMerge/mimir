@@ -110,6 +110,15 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
         "optional = {'worklink_base', 'review_tests', 'auto_review', 'worklink_gate', 'quick_gate_command', 'test_suites'}")
     expected["provision.py"]["text"] = provision
     manifest = json.loads(expected["manifest.json"]["text"])
+    # Factory epics now default on; authorize only the env and manifest additions.
+    anchor = "MIMIR_MODEL_SPEC=" + provider + ":model\n"
+    assert expected["compose.env"]["text"].count(anchor) == 1
+    expected["compose.env"]["text"] = expected["compose.env"]["text"].replace(
+        anchor, anchor + "MIMIR_FACTORY_EPICS_ENABLED=1\n")
+    auto_review_index = list(manifest).index("auto_review") + 1
+    items = list(manifest.items())
+    items.insert(auto_review_index, ("factory_epics", True))
+    manifest = dict(items)
     manifest["generated_sha256"]["provision.py"] = hashlib.sha256(provision.encode()).hexdigest()
     expected["manifest.json"]["text"] = json.dumps(manifest, indent=2) + "\n"
     import difflib
@@ -1310,6 +1319,92 @@ def upgrade_setup(setup_environment):
     state['running'] = True
     calls.clear()
     return deploy, args, state, calls, invoke
+
+
+@pytest.mark.parametrize("flag,enabled", [
+    (None, True), ("--factory-epics", True), ("--no-factory-epics", False),
+])
+def test_factory_epics_setup_renders_env_and_manifest(setup_environment, flag, enabled):
+    deploy, args, state, calls, invoke = setup_environment
+    parser = argparse.ArgumentParser()
+    installer.add_argparse(parser.add_subparsers(dest="command"))
+    parsed = parser.parse_args(["cultivate", "setup", *([flag] if flag else [])])
+    args.factory_epics = parsed.factory_epics
+    invoke()
+    assert f"MIMIR_FACTORY_EPICS_ENABLED={int(enabled)}\n" in (deploy / "compose.env").read_text()
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    assert manifest["factory_epics"] is enabled
+    for name, digest in manifest["generated_sha256"].items():
+        assert hashlib.sha256((deploy / name).read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("stored", [None, False, True])
+def test_factory_epics_upgrade_preserves_saved_choice_without_force(upgrade_setup, stored):
+    deploy, args, state, calls, invoke = upgrade_setup
+    manifest_path = deploy / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if stored is None:
+        manifest.pop("factory_epics")
+    else:
+        manifest["factory_epics"] = stored
+    manifest_path.write_text(json.dumps(manifest))
+    # Simulate older envs with no setting, or an explicit opt-out.
+    env_path = deploy / "compose.env"
+    lines = [line for line in env_path.read_text().splitlines()
+             if not line.startswith("MIMIR_FACTORY_EPICS_ENABLED=")]
+    if stored is not None:
+        lines.append(f"MIMIR_FACTORY_EPICS_ENABLED={int(stored)}")
+    env_path.write_text("\n".join(lines) + "\n")
+    state["sha"] = "c" * 40
+    args.mimir_version = "1.0.1"
+    args.factory_epics = None
+    assert args.force is False
+    invoke()
+    enabled = stored is not False
+    upgraded = json.loads(manifest_path.read_text())
+    assert upgraded["factory_epics"] is enabled
+    assert upgraded["mimir_version"] == "1.0.1"
+    assert f"MIMIR_FACTORY_EPICS_ENABLED={int(enabled)}\n" in env_path.read_text()
+    assert upgraded["generated_sha256"].keys() == manifest["generated_sha256"].keys()
+    for name, digest in upgraded["generated_sha256"].items():
+        assert hashlib.sha256((deploy / name).read_bytes()).hexdigest() == digest
+
+
+def test_factory_epics_setup_explicit_override_updates_all_env_lines(upgrade_setup):
+    deploy, args, state, calls, invoke = upgrade_setup
+    env_path = deploy / "compose.env"
+    env_path.write_text(env_path.read_text() + "MIMIR_FACTORY_EPICS_ENABLED=1\n")
+    for enabled in (False, True):
+        args.factory_epics = enabled
+        invoke()
+        lines = [line for line in env_path.read_text().splitlines()
+                 if line.startswith("MIMIR_FACTORY_EPICS_ENABLED=")]
+        assert lines == [f"MIMIR_FACTORY_EPICS_ENABLED={int(enabled)}"] * 2
+        assert json.loads((deploy / "manifest.json").read_text())["factory_epics"] is enabled
+
+
+def test_factory_epics_setup_help_documents_both_flags(capsys):
+    parser = argparse.ArgumentParser()
+    installer.add_argparse(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["cultivate", "setup", "--help"])
+    assert exc.value.code == 0
+    text = capsys.readouterr().out
+    assert "--factory-epics" in text and "--no-factory-epics" in text
+    assert "saved explicit choice" in " ".join(text.split())
+
+
+@pytest.mark.parametrize("stored", ["false", 0, None, [], {}])
+def test_factory_epics_invalid_manifest_refused_before_writes(upgrade_setup, stored):
+    deploy, args, state, calls, invoke = upgrade_setup
+    path = deploy / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["factory_epics"] = stored
+    path.write_text(json.dumps(manifest))
+    before = _deployment_snapshot(deploy)
+    with pytest.raises(installer.SetupError, match="Invalid factory epics"):
+        invoke()
+    assert _deployment_snapshot(deploy) == before
 
 
 def test_rust_focused_suite_upgrade_uses_generated_hashes(setup_environment, monkeypatch):

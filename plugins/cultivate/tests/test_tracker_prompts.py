@@ -18,6 +18,28 @@ from mimir_cultivate.tracker.thread import Comment, TrackerIssue
 BASE = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", " OFF "])
+def test_disabled_factory_epics_triage_files_plain_leaves(value):
+    env = {"MIMIR_FACTORY_EPICS_ENABLED": value}
+    text = render_prompt("triage", make_issue(), env=env)
+    header = text.split(BEGIN_MARKER)[0]
+    assert "Factory epics are disabled" in header
+    assert "MIMIR_FACTORY_EPICS_ENABLED / --no-factory-epics" in header
+    assert 'File plain leaves with kind "leaf" instead' in header
+    assert "do not create worklink:epic" in header
+    assert 'kind "epic"' not in header
+    assert "Factory epics are disabled" not in render_prompt("update", make_issue(), env=env)
+
+
+def test_factory_epics_policy_is_passed_to_packaged_tracker_poller():
+    import json
+    from importlib.resources import files
+
+    resource = files("mimir_cultivate").joinpath("defaults/skills/tracker-poller/pollers.json")
+    config = json.loads(resource.read_text())
+    assert "MIMIR_FACTORY_EPICS_ENABLED" in config["pollers"][0]["pass_env"]
+
+
 def comment(n: int, body: str = "hello", author: str | None = "alice") -> Comment:
     return Comment(f"c{n}", author, BASE + timedelta(minutes=n), body)
 

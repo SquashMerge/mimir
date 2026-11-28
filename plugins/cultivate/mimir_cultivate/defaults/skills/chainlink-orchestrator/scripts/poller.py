@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -133,11 +134,11 @@ def _chainlink_bin() -> str:
 
 
 def _factory_epics_enabled() -> bool:
-    return os.environ.get("MIMIR_FACTORY_EPICS_ENABLED", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+    return os.environ.get("MIMIR_FACTORY_EPICS_ENABLED", "").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
     }
 
 
@@ -276,7 +277,7 @@ def _actionable_issue_ids(home: Path) -> list[int] | None:
 
 def _worklink_dispatch_plan(
     home: Path, *, active_lock_ids: set[int]
-) -> tuple[list[DispatchItem], int, int, int, set[int]] | None:
+) -> tuple[list[DispatchItem], int, int, int, set[int], list[int]] | None:
     ready_records = _issue_records_with_label(home, READY_LABEL)
     epic_records = _issue_records_with_label(home, EPIC_LABEL)
     blocked_records = _issue_records_with_label(home, BLOCKED_LABEL)
@@ -317,7 +318,43 @@ def _worklink_dispatch_plan(
     plan = [DispatchItem(issue_id, "leaf") for issue_id in leaves]
     if _factory_epics_enabled():
         plan.extend(DispatchItem(issue_id, "epic") for issue_id in factory_epics)
-    return plan, len(labeled), len(labeled - actionable), len(labeled & blocked), epics
+    return plan, len(labeled), len(labeled - actionable), len(labeled & blocked), epics, factory_epics
+
+
+def _deliver_disabled_epic_notice(state_dir: Path, issue_ids: list[int]) -> None:
+    """Dedupe the current stalled set only after durable delivery acceptance."""
+    stalled = sorted(set(issue_ids)) if not _factory_epics_enabled() else []
+    with failure_state_transaction(state_dir) as state:
+        if not stalled:
+            state.pop("disabled_factory_epics", None)
+            return
+        notice = state.get("disabled_factory_epics")
+        if not isinstance(notice, dict) or notice.get("issue_ids") != stalled:
+            notice = {"issue_ids": stalled, "notified": False}
+            state["disabled_factory_epics"] = notice
+        if notice.get("notified") is True:
+            return
+        digest = hashlib.sha256(json.dumps(stalled).encode()).hexdigest()
+        delivery_key = f"worklink-factory-epics-disabled:{digest}"
+        if delivery_receipt_exists(state_dir, delivery_key):
+            notice["notified"] = True
+            return
+        _emit({
+            "prompt": (
+                "Worklink ready epics are stalled: "
+                + ", ".join(f"#{issue_id}" for issue_id in stalled)
+                + ". Factory epics are disabled by MIMIR_FACTORY_EPICS_ENABLED "
+                "(setup --no-factory-epics). Call operator_alert naming these epic IDs "
+                "and the disabled setting. To enable dispatch, rerun mimir cultivate setup "
+                "with --factory-epics or set MIMIR_FACTORY_EPICS_ENABLED=1 and recreate "
+                "the agent container. Do not relabel or start the epics yourself. "
+                "Leaf dispatch is unaffected."
+            ),
+            "kind": "worklink_factory_epics_disabled",
+            "issue_ids": stalled,
+            "source_id": delivery_key,
+            "delivery_key": delivery_key,
+        })
 
 
 def _configured_cap(home: Path) -> int:
@@ -716,7 +753,13 @@ def main() -> int:
         blocked_ready_count,
         label_blocked_ready_count,
         epic_ids,
+        factory_epic_ids,
     ) = ready_result
+    try:
+        _deliver_disabled_epic_notice(state_dir, factory_epic_ids)
+    except OSError as exc:
+        # A failed notice write must not change leaf eligibility or backoff.
+        _emit({"signal": "worklink_disabled_epic_notice_state_error", "reason": str(exc)})
     actionable_epic_count = len(epic_ids)
     dispatch_ready = [item for item in ready if item.issue_id not in backed_off_ids]
     leaf_cap = _configured_cap(home)
