@@ -1944,7 +1944,7 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
         ("branch", "Base branch on the target repository (default: main)."),
-        ("bot-login", "GitHub login of the invited bot collaborator."),
+        ("bot-login", "GitHub login of the invited bot collaborator; factory epics publish as this bot login."),
         ("bot-email", "Git commit email configured for the bot."),
         ("owner", "Canonical owner identity for authorized web chat."),
         ("display-name", "Owner's human-readable name."),
@@ -2298,6 +2298,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     env_updates = {
         "MIMIR_API_KEY": secrets.token_urlsafe(32), "GITHUB_TOKEN": token, "GH_TOKEN": token,
         "GH_USER_NAME": bot, "GH_USER_EMAIL": bot_email, "MIMIR_GITHUB_SELF_LOGIN": bot,
+        # Default only when absent; preserve operator settings for admission to verify.
+        "MIMIR_FACTORY_PUBLISHING_IDENTITY": prior.get("MIMIR_FACTORY_PUBLISHING_IDENTITY", bot),
         "GITHUB_REPOS": repo, "MIMIR_MODEL_SPEC": spec,
           "MIMIR_WEB_HOST": "0.0.0.0", **extra_keys, **alert_env, **tracker_env, **tracing_env,
     }
