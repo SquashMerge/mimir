@@ -256,6 +256,7 @@ def test_manifest_authority_is_tracker_tools_only(capsys_rig) -> None:
     assert authority.sink_policies == ()
     assert authority.saga_full_corpus_read is False
     assert poller.pass_env == (
+        "MIMIR_FACTORY_EPICS_ENABLED",
         "GITHUB_TOKEN", "MIMIR_GITHUB_SELF_LOGIN", "MIMIR_GITHUB_TRUSTED_BOT_LOGINS",
         "LINEAR_API_KEY", "JIRA_SITE", "JIRA_EMAIL", "JIRA_API_TOKEN",
         "MIMIR_HOME", "MIMIR_SOURCE_DIR", "CHAINLINK_BIN",
