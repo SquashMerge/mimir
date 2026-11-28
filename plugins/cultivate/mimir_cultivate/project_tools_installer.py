@@ -152,15 +152,25 @@ class _BoundHTTPSConnection(http.client.HTTPSConnection):
             raw.close()
             raise
 
+    def getresponse(self):
+        # HTTPConnection detaches self.sock for close-delimited responses. The
+        # response's makefile still owns this transport until its body is closed.
+        self.transport = self.sock
+        return super().getresponse()
+
 
 def _abort_connection(connection) -> None:
     connection.expired = True
-    sock = getattr(connection, "sock", None)
+    sock = _body_transport(connection)
     if sock is not None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+
+def _body_transport(connection):
+    return getattr(connection, "transport", None) or getattr(connection, "sock", None)
 
 
 def _deadline(connection, seconds: float) -> threading.Timer:
@@ -178,6 +188,7 @@ def _open_https(host: str, path: str, timeout: float):
         _fail("download timeout")
     connection = _BoundHTTPSConnection(host, addresses[0], remaining)
     timer = _deadline(connection, remaining)
+    response = None
     try:
         connection.request("GET", path, headers={"Accept-Encoding": "identity"})
         response = connection.getresponse()
@@ -185,6 +196,8 @@ def _open_https(host: str, path: str, timeout: float):
             _fail("download timeout")
         return connection, response
     except BaseException:
+        if response is not None:
+            response.close()
         connection.close()
         raise
     finally:
@@ -228,8 +241,11 @@ def _download_https(url: str, destination: Path, *, limit: int = DOWNLOAD_LIMIT,
                         remaining = DOWNLOAD_TIMEOUT - (time.monotonic() - started)
                         if remaining <= 0:
                             _fail("download timeout")
-                        if getattr(connection, "sock", None) is not None:
-                            connection.sock.settimeout(min(SOCKET_TIMEOUT, remaining))
+                        if getattr(response, "isclosed", lambda: False)():
+                            break
+                        transport = _body_transport(connection)
+                        if transport is not None:
+                            transport.settimeout(min(SOCKET_TIMEOUT, remaining))
                         chunk = response.read(min(65536, limit - size + 1))
                         if time.monotonic() - started >= DOWNLOAD_TIMEOUT:
                             _fail("download timeout")
@@ -361,18 +377,6 @@ def _parts(value: str, *, link: bool = False, leading_dot: bool = False) -> tupl
     if len(parts) > 32 or any(not p or p == "." or (p == ".." and not link) for p in parts):
         _fail("archive path")
     return parts
-
-
-def _relative(base: tuple[str, ...], target: tuple[str, ...]) -> tuple[str, ...]:
-    result = list(base)
-    for part in target:
-        if part == "..":
-            if not result:
-                _fail("archive link escape")
-            result.pop()
-        else:
-            result.append(part)
-    return tuple(result)
 
 
 @dataclass
@@ -553,81 +557,64 @@ def _scan_archive(source: Path, strip: int) -> list[_Member]:
 
 def _graph(members: list[_Member], strip: int) -> dict[tuple[str, ...], _Member]:
     graph = {}
-    original_paths = set()
-    original_links = {}
+    originals = {(): _Member((), (), "dir", 0o755)}
     for member in members:
         if member.path in graph:
             _fail("archive duplicate")
         graph[member.path] = member
-        for length in range(1, len(member.original) + 1):
-            original_paths.add(member.original[:length])
-        if member.kind in ("symlink", "hardlink"):
-            base = member.original[:-1] if member.kind == "symlink" else ()
-            original_links[member.original] = _relative(base, _parts(member.link, link=True))
+        originals[member.original] = member
+    for inventory in (originals, graph):
+        for path in list(inventory):
+            for length in range(1, len(path)):
+                parent = path[:length]
+                if parent not in inventory:
+                    inventory[parent] = _Member(parent, parent, "dir", 0o755)
+                elif inventory[parent].kind != "dir":
+                    _fail("archive ancestor")
 
-    def original_exists(path, seen=()):
-        if len(seen) > 40 or path in seen:
-            return False
-        if path in original_paths:
-            return True
-        for length in range(1, len(path)):
-            parent = path[:length]
-            if parent in original_links:
-                return original_exists(original_links[parent] + path[length:], seen + (path,))
-        return False
-    for path in list(graph):
-        for length in range(1, len(path)):
-            parent = path[:length]
-            if parent not in graph:
-                graph[parent] = _Member((), parent, "dir", 0o755)
-            elif graph[parent].kind != "dir":
-                _fail("archive ancestor")
-    for member in members:
-        if member.kind not in ("symlink", "hardlink"):
-            continue
-        base = member.original[:-1] if member.kind == "symlink" else ()
-        original_target = _relative(base, _parts(member.link, link=True))
-        if not original_exists(original_target):
+    def resolve_link(path, floor, budget, active, hard=False):
+        if path in active:
             _fail("archive link graph")
-        if len(original_target) <= strip:
-            _fail("archive link strip")
-        target = original_target[strip:]
-        # A lexical target in a different stripped root must not alias an existing path.
-        if original_target[:strip] != member.original[:strip]:
-            _fail("archive link strip")
-        member.target = target
-
-    def resolve(path, trail=(), hard=False, budget=None):
-        if budget is None:
-            budget = [0]
-        if path in trail:
-            _fail("archive link graph")
-        # Targets may traverse a directory alias, but archive destinations may not.
-        for length in range(1, len(path)):
-            parent = path[:length]
-            if parent not in graph:
-                _fail("archive link graph")
-            if graph[parent].kind in ("symlink", "hardlink"):
-                if hard:
-                    _fail("archive hardlink")
-                target = resolve(parent, trail + (path,), budget=budget)
-                if graph[target].kind != "dir":
-                    _fail("archive link graph")
-                return resolve(target + path[length:], trail + (path,), budget=budget)
-        if path not in graph:
-            _fail("archive link graph")
-        member = graph[path]
-        if member.kind in ("symlink", "hardlink"):
-            if hard and member.kind == "symlink":
-                _fail("archive hardlink")
-            budget[0] += 1
-            if budget[0] > 40:
-                _fail("archive link graph")
-            return resolve(member.target, trail + (path,),
-                           hard or member.kind == "hardlink", budget)
-        if hard and member.kind != "file":
+        node = originals[path]
+        if hard and node.kind == "symlink":
             _fail("archive hardlink")
-        return path
+        hard = hard or node.kind == "hardlink"
+        budget[0] += 1
+        if budget[0] > 40:
+            _fail("archive link graph")
+        current = path[:-1] if node.kind == "symlink" else ()
+        # Expand each component before processing the next one, including '..'.
+        # Lexical cancellation would erase symlink and non-directory traversal.
+        for part in _parts(node.link, link=True):
+            if originals[current].kind != "dir":
+                _fail("archive link graph")
+            if part == "..":
+                if len(current) <= len(floor):
+                    _fail("archive link escape")
+                current = current[:-1]
+                continue
+            current += (part,)
+            if (current not in originals
+                    or current[:len(floor)] != floor[:len(current)]):
+                _fail("archive link graph")
+            child = originals[current]
+            if child.kind in ("symlink", "hardlink"):
+                current = resolve_link(current, floor, budget, active | {path}, hard)
+        if hard and originals[current].kind != "file":
+            _fail("archive hardlink")
+        return current
+
+    for member in members:
+        if member.kind in ("symlink", "hardlink"):
+            floor = member.original[:strip]
+            target = resolve_link(member.original, floor, [0], set())
+            if len(target) <= strip or target[:strip] != floor:
+                _fail("archive link strip")
+            member.target = target[strip:]
+            if member.target not in graph:
+                _fail("archive link graph")
+            if member.kind == "hardlink" and graph[member.target].kind != "file":
+                _fail("archive hardlink")
 
     # Directory containment edges matter: a link to a directory containing itself is cyclic.
     visiting = set()
@@ -650,13 +637,9 @@ def _graph(members: list[_Member], strip: int) -> dict[tuple[str, ...], _Member]
                 stack.append((path, True))
                 node = graph[path]
                 if node.kind in ("symlink", "hardlink"):
-                    stack.append((resolve(path), False))
+                    stack.append((node.target, False))
                 elif node.kind == "dir":
                     stack.extend((child, False) for child in children.get(path, ()))
-    # Materialized links use validated real destinations, never unchecked lexical paths.
-    for member in members:
-        if member.kind in ("hardlink", "symlink"):
-            member.target = resolve(member.path)
     return graph
 
 
@@ -685,20 +668,72 @@ def _write_file(root: Path, parts: tuple[str, ...], data: bytes, mode: int) -> N
         os.close(parent)
 
 
+def _walk_links(path: Path) -> tuple[Path, list[tuple[Path, os.stat_result]]]:
+    """Resolve components without erasing intermediate symlinks or '..'."""
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    pending = list(path.parts[1:])
+    current = Path("/")
+    info = current.lstat()
+    hops = [(current, info)]
+    dereferences = 0
+    while pending:
+        if not stat.S_ISDIR(info.st_mode):
+            _fail("payload links")
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        candidate = current.parent if part == ".." else current / part
+        info = candidate.lstat()
+        hops.append((candidate, info))
+        if stat.S_ISLNK(info.st_mode):
+            dereferences += 1
+            if dereferences > 40:
+                _fail("payload links")
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                current = Path("/")
+            info = current.lstat()
+            pending = target.split("/") + pending
+        else:
+            current = candidate
+    return current, hops
+
+
+def _immutable_hop(path: Path, info: os.stat_result) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        if info.st_uid != 0 or info.st_gid != 0:
+            _fail("permissions")
+    else:
+        _immutable(path)
+
+
 def _contained(root: Path, path: Path, allowed: tuple[Path, ...] = ()) -> Path:
     try:
-        resolved = path.resolve(strict=True)
+        resolved, hops = _walk_links(path)
+        ancestors = set(root.parents)
+        external = [(hop, info) for hop, info in hops
+                    if not hop.is_relative_to(root) and hop not in ancestors]
+        if external:
+            if not allowed:
+                _fail("payload links")
+            # Authorize the actual image-interpreter chain, not another pivot
+            # which happens to arrive at its final executable today.
+            python, interpreter_hops = _walk_links(IMAGE_PYTHON)
+            if (resolved != python or any(target not in (IMAGE_PYTHON, python)
+                                          for target in allowed)):
+                _fail("payload links")
+            for hop, info in interpreter_hops:
+                if hop not in ancestors:
+                    _immutable_hop(hop, info)
+            interpreter_paths = {hop for hop, _ in interpreter_hops}
+            for hop, info in external:
+                if hop not in interpreter_paths:
+                    _fail("payload links")
+                _immutable_hop(hop, info)
+            _immutable(python, executable=True)
     except (OSError, RuntimeError):
         _fail("payload links")
-    if not resolved.is_relative_to(root.resolve()):
-        if not allowed:
-            _fail("payload links")
-        # Only a venv's existing image interpreter is an authorized external target.
-        python = IMAGE_PYTHON.resolve(strict=True)
-        if (resolved != python or any(target not in (IMAGE_PYTHON, python)
-                                      for target in allowed)):
-            _fail("payload links")
-        _probe_target(IMAGE_PYTHON, python)
     return resolved
 
 

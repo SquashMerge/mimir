@@ -819,3 +819,238 @@ def test_archive_link_graph_dereference_boundary(tmp_path, filesystem, count, ac
 def test_alias_collisions_and_rust_exception_archive_export_mismatch(filesystem):
     with pytest.raises(installer.InstallerError, match="command policy"):
         installer.check_collisions([{"kind": "archive", "name": "bash", "commands": ["fixture"]}])
+
+
+@pytest.mark.timeout(5)
+def test_download_bounds_and_digest_order_detached_drip(tmp_path, monkeypatch):
+    """A socketpair drives the real HTTP parser, including its socket detachment."""
+    client, server = socket.socketpair()
+    stop = threading.Event()
+    detached = threading.Event()
+    finished = threading.Event()
+    events = []
+    failures = []
+
+    class Transport:
+        def __getattr__(self, name):
+            return getattr(client, name)
+
+        def settimeout(self, timeout):
+            events.append(("timeout", timeout))
+            client.settimeout(timeout)
+
+        def shutdown(self, how):
+            events.append(("shutdown", how))
+            client.shutdown(how)
+
+    transport = Transport()
+
+    def connect(connection):
+        connection.sock = transport
+
+    getresponse = installer._BoundHTTPSConnection.getresponse
+
+    def response(connection):
+        result = getresponse(connection)
+        assert connection.sock is None
+        detached.set()
+        return result
+
+    def send():
+        try:
+            server.sendall(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n")
+            while not stop.wait(0.005):
+                server.sendall(b"x")
+        except OSError:
+            pass
+
+    def download():
+        try:
+            installer._download_https("https://example.org/file", tmp_path / "result")
+        except BaseException as error:
+            failures.append(error)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(installer, "DOWNLOAD_TIMEOUT", 0.2)
+    monkeypatch.setattr(installer, "_public_addresses", lambda *a:
+                        [(socket.AF_INET, ("8.8.8.8", 443))])
+    monkeypatch.setattr(installer._BoundHTTPSConnection, "connect", connect)
+    monkeypatch.setattr(installer._BoundHTTPSConnection, "getresponse", response)
+    sender = threading.Thread(target=send)
+    reader = threading.Thread(target=download)
+    sender.start()
+    reader.start()
+    try:
+        assert detached.wait(1), "the fixture must exercise a detached HTTP response"
+        assert finished.wait(1), "dripping body bypassed the total deadline"
+    finally:
+        stop.set()
+        server.shutdown(socket.SHUT_RDWR)
+        server.close()
+        reader.join(1)
+        sender.join(1)
+        client.close()
+    assert not reader.is_alive() and not sender.is_alive()
+    assert len(failures) == 1 and isinstance(failures[0], installer.InstallerError)
+    assert ("shutdown", socket.SHUT_RDWR) in events
+    assert any(kind == "timeout" and 0 < value <= 0.2 for kind, value in events)
+    assert client.fileno() == -1
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("headers,body", [
+    (b"HTTP/1.0 200 OK\r\n\r\n", b"fixture"),
+    (b"HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\n", b"fixture"),
+    (b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+     b"7\r\nfixture\r\n0\r\n\r\n"),
+])
+def test_download_bounds_and_digest_order_detached_complete(tmp_path, monkeypatch, headers, body):
+    client, server = socket.socketpair()
+
+    def connect(connection):
+        connection.sock = client
+
+    monkeypatch.setattr(installer, "_public_addresses", lambda *a:
+                        [(socket.AF_INET, ("8.8.8.8", 443))])
+    monkeypatch.setattr(installer._BoundHTTPSConnection, "connect", connect)
+    server.sendall(headers + body)
+    server.shutdown(socket.SHUT_WR)
+    try:
+        installer._download_https("https://example.org/file", tmp_path / "result",
+                                  digest=hashlib.sha256(b"fixture").hexdigest())
+    finally:
+        server.close()
+        client.close()
+    assert (tmp_path / "result").read_bytes() == b"fixture"
+    assert list(tmp_path.iterdir()) == [tmp_path / "result"]
+    assert client.fileno() == -1
+
+
+def image_python(tmp_path, monkeypatch):
+    image = tmp_path / "image"
+    image.mkdir(mode=0o755)
+    executable = image / "python3.11"
+    executable.write_bytes(b"immutable fixture interpreter")
+    executable.chmod(0o755)
+    (image / "python3").symlink_to("python3.11")
+    python = image / "python"
+    python.symlink_to("python3")
+    monkeypatch.setattr(installer, "IMAGE_PYTHON", python)
+    return python, executable
+
+
+@pytest.mark.parametrize("operation", ["audit_payload", "seal_payload"])
+@pytest.mark.parametrize("destination", ["payload", "python"])
+def test_payload_ownership_modes_and_links_external_pivot(
+        tmp_path, filesystem, monkeypatch, operation, destination):
+    root = filesystem.root / "payload"
+    root.mkdir(mode=0o755)
+    data = root / "data"
+    data.write_bytes(b"unchanged")
+    data.chmod(0o644)
+    python, executable = image_python(tmp_path, monkeypatch)
+    outside = tmp_path / "mutable"
+    outside.mkdir(mode=0o777)
+    outside.chmod(0o777)
+    pivot = outside / "pivot"
+    pivot.symlink_to(data if destination == "payload" else python)
+    (root / "link").symlink_to(pivot)
+    changes = []
+    monkeypatch.setattr(installer.os, "chown", lambda *a, **k: changes.append(("chown", a)))
+    monkeypatch.setattr(installer.os, "chmod", lambda *a, **k: changes.append(("chmod", a)))
+    with pytest.raises(installer.InstallerError):
+        getattr(installer, operation)(root, allowed_targets=(python,))
+    assert changes == []
+    assert data.read_bytes() == b"unchanged"
+    assert executable.read_bytes() == b"immutable fixture interpreter"
+
+
+def test_payload_ownership_modes_and_links_immutable_interpreter_chain(
+        tmp_path, filesystem, monkeypatch):
+    python, executable = image_python(tmp_path, monkeypatch)
+    root = filesystem.root / "venv"
+    root.mkdir(mode=0o755)
+    (root / "python").symlink_to(python)
+    installer.seal_payload(root, allowed_targets=(python,))
+    installer.audit_payload(root, allowed_targets=(python,))
+    assert (root / "python").resolve() == executable
+
+
+@pytest.mark.parametrize("operation", ["audit_payload", "seal_payload"])
+@pytest.mark.parametrize("mutable", ["parent", "link-owner"])
+def test_payload_ownership_modes_and_links_mutable_interpreter_parent(
+        tmp_path, filesystem, monkeypatch, operation, mutable):
+    python, _ = image_python(tmp_path, monkeypatch)
+    if mutable == "parent":
+        python.parent.chmod(0o777)
+    else:
+        lstat = Path.lstat
+
+        def owner(path):
+            info = lstat(path)
+            if path == python.parent / "python3":
+                return SimpleNamespace(**{**vars(info), "st_uid": 1002})
+            return info
+
+        monkeypatch.setattr(Path, "lstat", owner)
+    root = filesystem.root / "venv"
+    root.mkdir(mode=0o755)
+    (root / "python").symlink_to(python)
+    changes = []
+    monkeypatch.setattr(installer.os, "chown", lambda *a, **k: changes.append(a))
+    monkeypatch.setattr(installer.os, "chmod", lambda *a, **k: changes.append(a))
+    with pytest.raises(installer.InstallerError):
+        getattr(installer, operation)(root, allowed_targets=(python,))
+    assert changes == []
+
+
+@pytest.mark.parametrize("format", ["tar", "zip"])
+@pytest.mark.parametrize("strip", [0, 1])
+def test_archive_link_graph_alias_before_dotdot_identity(
+        tmp_path, filesystem, format, strip):
+    prefix = "root/" if strip else ""
+    source = (tarball if format == "tar" else zipped)(tmp_path, [
+        (prefix + "bin", "symlink", "alias/../tool", 0o777),
+        (prefix + "alias", "symlink", "real/sub", 0o777),
+        (prefix + "real/sub/", "dir", b"", 0o755),
+        (prefix + "real/tool", "file", b"correct executable", 0o644),
+        (prefix + "tool", "file", b"wrong executable", 0o644),
+    ])
+    selected = installer.extract_archive(source, filesystem.root / "payload",
+                                         bin="bin", strip_components=strip)
+    assert selected.read_bytes() == b"correct executable"
+    assert selected.resolve() == filesystem.root / "payload/real/tool"
+    assert stat.S_IMODE(selected.stat().st_mode) == 0o755
+    assert stat.S_IMODE((selected.parent / "tool").stat().st_mode) == 0o644
+
+
+@pytest.mark.parametrize("format", ["tar", "zip"])
+@pytest.mark.parametrize("target", [
+    "file/../tool", "missing/../tool", "alias/../../tool",
+    "cycle/../tool", "alias/../file/../tool",
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_archive_link_graph_refusals_intermediate_dotdot(
+        tmp_path, filesystem, monkeypatch, format, target, reverse):
+    entries = [
+        ("bin", "symlink", target, 0o777),
+        ("file", "file", b"not a directory", 0o644),
+        ("tool", "file", b"fixture", 0o755),
+        ("real/", "dir", b"", 0o755),
+        ("alias", "symlink", "real", 0o777),
+        ("cycle", "symlink", "cycle", 0o777),
+    ]
+    # Only include a cycle when it is the traversal under test.
+    if not target.startswith("cycle"):
+        entries = [entry for entry in entries if entry[0] != "cycle"]
+    source = (tarball if format == "tar" else zipped)(
+        tmp_path, list(reversed(entries)) if reverse else entries)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unchanged")
+    artifact_transport(monkeypatch, source)
+    with pytest.raises(installer.InstallerError):
+        installer.install({"tools": [archive_tool(source, bin="bin")]})
+    assert outside.read_bytes() == b"unchanged"
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
