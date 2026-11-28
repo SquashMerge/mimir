@@ -843,49 +843,336 @@ async def test_timeout_comes_only_from_selected_profile(
     await provider.close()
 
 
+def _shell_stall_diagnostics(provider, pgid, tasks) -> str:
+    """Bounded metadata only: never dump environments, argv payloads or locals."""
+    lines = [
+        f"provider._processes={len(provider._processes) if provider else 'unavailable'}",
+        f"provider._signalled_processes="
+        f"{len(provider._signalled_processes) if provider else 'unavailable'}",
+    ]
+    groups = set(provider._processes.values()) if provider else set()
+    if pgid is not None:
+        groups.add(pgid)
+    lines.append(f"process-group members (groups={sorted(groups)[:16]}):")
+    # /proc is Linux-only. Races with exit/reap are expected. Bound both the
+    # scan and each read; a loaded host must not get stuck gathering diagnostics.
+    loop = asyncio.get_running_loop()
+    scan_deadline = loop.time() + 1
+    members = 0
+    try:
+        with os.scandir("/proc") as entries:
+            for index, entry in enumerate(entries):
+                if index >= 4096 or loop.time() >= scan_deadline or members >= 16:
+                    lines.append("  [process scan truncated]")
+                    break
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    with open(f"{entry.path}/stat", "rb") as stream:
+                        fields = stream.read(4096).rsplit(b")", 1)[1].split()
+                    if int(fields[2]) not in groups:
+                        continue
+                    with open(f"{entry.path}/cmdline", "rb") as stream:
+                        argv = stream.read(512).split(b"\0")
+                    # Only fixed executable/flag spellings are safe to print.
+                    # In particular, python -c / sh -c payloads can hold secrets.
+                    executable = Path(os.fsdecode(argv[0])).name
+                    executable = executable if executable in {
+                        "sh", "bash", "bwrap", Path(sys.executable).name,
+                    } else "<executable>"
+                    flags = [
+                        os.fsdecode(arg) if arg in {b"-c", b"-u", b"--"} else "<redacted>"
+                        for arg in argv[1:8] if arg
+                    ]
+                    lines.append(
+                        f"  pid={entry.name} state={fields[0].decode('ascii', 'replace')} "
+                        f"cmdline={executable} {' '.join(flags)}"
+                    )
+                    members += 1
+                except (OSError, ValueError, IndexError):
+                    continue
+    except OSError:
+        lines.append("  [/proc unavailable]")
+    if not members:
+        lines.append("  [no members observed]")
+    pending = [task for task in asyncio.all_tasks() if not task.done()]
+    lines.append(f"pending asyncio tasks={len(pending)} (at most 16, 4 frames each):")
+    # Prioritize this test's waits over unrelated loop tasks. No repr(task),
+    # source lines or locals: those may contain request data or credentials.
+    ordered = list(dict.fromkeys([*tasks, *sorted(pending, key=id)]))
+    for index, task in enumerate(task for task in ordered if not task.done()):
+        if index >= 16:
+            lines.append("  [tasks truncated]")
+            break
+        frames = task.get_stack(limit=4)
+        stack = " -> ".join(
+            f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}:{frame.f_code.co_name}"
+            for frame in frames
+        )
+        lines.append(f"  task[{index}]: {stack or '[no Python stack]'}")
+    return "\n".join(lines)[:12000]
+
+
 @pytest.mark.parametrize("action", ["cancel", "close"])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_shell_cancel_and_close_kill_pipe_holding_owned_grandchild(
     tmp_path: Path, action: str, shell_timers,
 ) -> None:
-    provider, connection = await _connected(tmp_path)
-    identity = tmp_path / f"{action}-child"
-    call = asyncio.create_task(
-        provider.request(
-            connection,
-            "tools/call",
-            {
-                "name": "shell",
-                "arguments": {
-                    "command": _pipe_holding_grandchild_command(identity)
-                },
-            },
-            request_id="cancel-me",
+    # These are hang guards, not latency assertions:
+    # 60s total for the body, 30s total for cleanup, leaving
+    # 30s below pytest-timeout even when both budgets are exhausted.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 60
+    tasks = []
+    provider = None
+    pgid = None
+    passed = False
+    stalls = []
+
+    async def step(name, awaitable):
+        task = asyncio.ensure_future(awaitable)
+        tasks.append(task)
+        # Unlike wait_for(), wait() cannot itself hang awaiting cancellation of
+        # a request whose provider cleanup is the very thing under test.
+        done, _ = await asyncio.wait(
+            (task,), timeout=max(0, min(30, deadline - loop.time()))
         )
-    )
-    try:
-        pid, pgid = await _child_identity(identity)
+        if not done:
+            stalls.append(
+                f"{action}: stalled waiting for {name}\n"
+                + _shell_stall_diagnostics(provider, pgid, tasks)
+            )
+            pytest.fail("\n".join(stalls), pytrace=False)
+        return task.result()
+
+    identity = tmp_path / f"{action}-child"
+
+    async def child_identity():
+        child = asyncio.create_task(_child_identity(identity))
+        tasks.append(child)
+        done, _ = await asyncio.wait((child, call), return_when=asyncio.FIRST_COMPLETED)
+        if call in done:
+            # A failed launch must not leave us polling a file nobody will write.
+            call.result()
+            pytest.fail(f"{action}: shell completed before grandchild startup")
+        return child.result()
+
+    async def shell_exited():
         while any(process.returncode is None for process in provider._processes):
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
+
+    try:
+        provider, connection = await step("provider initialization", _connected(tmp_path))
+        call = asyncio.create_task(
+            provider.request(
+                connection,
+                "tools/call",
+                {
+                    "name": "shell",
+                    "arguments": {
+                        "command": _pipe_holding_grandchild_command(identity)
+                    },
+                },
+                request_id="cancel-me",
+            )
+        )
+        tasks.append(call)
+        pid, pgid = await step("grandchild identity", child_identity())
+        assert pgid != os.getpgrp()
+        await step("shell leader exit", shell_exited())
         assert not call.done()
         if action == "cancel":
-            await provider.notification(
-                connection, "notifications/cancelled", {"requestId": "cancel-me"}
+            await step(
+                "cancel notification",
+                provider.notification(
+                    connection, "notifications/cancelled", {"requestId": "cancel-me"}
+                ),
             )
         else:
-            await provider.close()
+            await step("provider close", provider.close())
         with pytest.raises(HostedMcpError, match="Request cancelled") as cancelled:
-            await call
+            await step("cancelled shell result", call)
         assert cancelled.value.code == -32800
-        assert pgid != os.getpgrp()
-        await _assert_process_stopped(pid)
+        await step("grandchild stopped", _assert_process_stopped(pid))
         assert not provider._processes
         assert not provider._signalled_processes
+        passed = True
     finally:
-        call.cancel()
-        await asyncio.gather(call, return_exceptions=True)
-        await provider.close()
+        if not passed:
+            # Failure recovery only: never let this kill make the termination
+            # assertion pass, and don't leak a pipe holder during mutation tests.
+            groups = set(provider._processes.values()) if provider else set()
+            if pgid is None:
+                try:
+                    pgid = int(identity.read_text().split()[1])
+                except (OSError, ValueError, IndexError):
+                    pass
+            if pgid is not None:
+                groups.add(pgid)
+            for group in groups:
+                assert group != os.getpgrp()
+                try:
+                    os.killpg(group, 9)
+                except ProcessLookupError:
+                    pass
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        deadline = loop.time() + 30
+        try:
+            await step("cleanup shell tasks", asyncio.gather(*tasks, return_exceptions=True))
+        finally:
+            if provider is not None:
+                await step("cleanup provider close", provider.close())
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+@pytest.mark.asyncio
+async def test_shell_grandchild_wait_surfaces_launch_failure(
+    tmp_path: Path, action: str, shell_timers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        hosted.asyncio,
+        "create_subprocess_exec",
+        AsyncMock(side_effect=BlockingIOError(errno.EAGAIN, "process limit reached")),
+    )
+    with pytest.raises(HostedMcpError, match="process limit reached"):
+        await asyncio.wait_for(
+            test_shell_cancel_and_close_kill_pipe_holding_owned_grandchild(
+                tmp_path, action, shell_timers,
+            ),
+            30,
+        )
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+@pytest.mark.asyncio
+async def test_shell_grandchild_stall_reports_bounded_metadata(
+    tmp_path: Path, action: str, shell_timers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    original_notification = HostedHandsProvider.notification
+    original_close = HostedHandsProvider.close
+    original_wait = asyncio.wait
+    stalled_once = False
+    expired_once = False
+
+    async def stall():
+        nonlocal stalled_once
+        if not stalled_once:
+            stalled_once = True
+            entered.set()
+            await asyncio.Future()
+
+    async def notification(self, connection, method, params=None):
+        if method == "notifications/cancelled":
+            await stall()
+        return await original_notification(self, connection, method, params)
+
+    async def close(self):
+        await stall()
+        return await original_close(self)
+
+    async def wait(tasks, *, timeout=None, **kwargs):
+        nonlocal expired_once
+        # Trigger only the injected stall, without a real 30s wait or a tighter
+        # latency requirement on launching the subprocess under CI load.
+        if timeout is not None:
+            await asyncio.sleep(0)
+            if entered.is_set() and not expired_once:
+                expired_once = True
+                timeout = 0
+        return await original_wait(tasks, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(HostedHandsProvider, "notification", notification)
+    if action == "close":
+        monkeypatch.setattr(HostedHandsProvider, "close", close)
+    monkeypatch.setattr(sys.modules[__name__], "asyncio", SimpleNamespace(**{
+        **vars(asyncio), "wait": wait,
+    }))
+    with pytest.raises(pytest.fail.Exception) as failure:
+        await test_shell_cancel_and_close_kill_pipe_holding_owned_grandchild(
+            tmp_path, action, shell_timers,
+        )
+    message = str(failure.value)
+    step = "cancel notification" if action == "cancel" else "provider close"
+    assert f"{action}: stalled waiting for {step}" in message
+    assert "provider._processes=1" in message
+    assert "provider._signalled_processes=0" in message
+    if sys.platform == "linux":
+        assert "pid=" in message and "state=" in message and "cmdline=" in message
+    assert "pending asyncio tasks=" in message
+    assert "test_acp_hosted.py:" in message
+    assert "signal.pause" not in message
+    assert str(tmp_path) not in message
+    assert len(message) < 12500
+
+
+@pytest.mark.asyncio
+async def test_shell_stall_metadata_redacts_payloads_and_bounds_tasks(monkeypatch) -> None:
+    from io import BytesIO
+
+    entries = [
+        SimpleNamespace(name=str(pid), path=f"/proc/{pid}")
+        for pid in (12345, 98765)
+    ]
+    scan = Mock()
+    scan.__enter__ = Mock(return_value=iter(entries))
+    scan.__exit__ = Mock(return_value=False)
+
+    def open_metadata(path, mode):
+        pid = int(path.split("/")[2])
+        if path.endswith("/stat"):
+            group = 12345 if pid == 12345 else 98765
+            return BytesIO(f"{pid} (name with spaces) S 1 {group} 0".encode())
+        return BytesIO(b"/private/executable-secret\0-c\0argument-secret\0")
+
+    monkeypatch.setattr(sys.modules[__name__], "os", SimpleNamespace(**{
+        **vars(os), "scandir": lambda path: scan,
+    }))
+    monkeypatch.setattr(sys.modules[__name__], "open", open_metadata, raising=False)
+    tasks = [
+        Mock(done=Mock(return_value=False), get_stack=Mock(return_value=[sys._getframe()] * 4))
+        for _ in range(20)
+    ]
+    provider = SimpleNamespace(_processes={"leader": 12345}, _signalled_processes={"leader"})
+    message = _shell_stall_diagnostics(provider, None, tasks)
+    assert "pid=12345 state=S cmdline=<executable> -c <redacted>" in message
+    assert "98765" not in message  # Never report another process group's argv.
+    assert "executable-secret" not in message
+    assert "argument-secret" not in message
+    assert message.count("  task[") == 16
+    assert "[tasks truncated]" in message
+    for task in tasks[:16]:
+        task.get_stack.assert_called_once_with(limit=4)
+    assert "test_acp_hosted.py:" in message
+    assert len(message) <= 12000
+
+
+@pytest.mark.asyncio
+async def test_shell_grandchild_failure_cleanup_refuses_runner_group(
+    tmp_path: Path, shell_timers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Corrupt ownership without creating a child or sending a real signal.
+    provider = SimpleNamespace(
+        _processes={"leader": os.getpgrp()}, _signalled_processes=set(),
+        request=AsyncMock(side_effect=RuntimeError("launch failed")), close=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__], "_connected", AsyncMock(return_value=(provider, "connection")),
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__], "_child_identity",
+        AsyncMock(return_value=(12345, os.getpgrp())),
+    )
+    killpg = Mock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(AssertionError):
+        await test_shell_cancel_and_close_kill_pipe_holding_owned_grandchild(
+            tmp_path, "cancel", shell_timers,
+        )
+    killpg.assert_not_called()
 
 
 @pytest.mark.asyncio
