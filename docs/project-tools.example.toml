@@ -1,0 +1,69 @@
+# NONDEPLOYABLE teaching example, not a release manifest.
+# All package identities/versions/URLs below are illustrative. Replace them with
+# reviewed real releases AND independently verified actual hashes. Replacement
+# strings deliberately fail hash validation; they are not fabricated real pins.
+# Commit your completed declaration as .mimir/tools.toml on the trusted branch.
+# This combined example requires a Rust deployment and reviewed uv 0.11.0.
+version = 1
+
+[[tool]]
+kind = "npm"
+package = "@example/project-indexer"
+version = "1.2.3"
+integrity = "REPLACE_WITH_CANONICAL_SHA512_SRI_OF_EXACT_NPM_TARBALL"
+name = "project-indexer"
+bin = "project-index"
+version_args = ["--version"]
+# name is storage identity; bin is the exported top-level package command.
+# Only this tarball is operator-pinned; npm dependencies still resolve at build.
+
+[[tool]]
+kind = "rustup-component"
+name = "clippy"
+# Inherits the exact deployment Rust toolchain. No version/digest field.
+# Exports cargo-clippy and clippy-driver; check prefix is cargo clippy.
+# version_args omitted => ["--version"].
+
+[[tool]]
+kind = "uv-tool"
+package = "example_python_cli"
+version = "1.2.3"
+hashes = ["sha256:REPLACE_WITH_VERIFIED_MAIN_WHEEL_SHA256"]
+name = "python-cli"
+bin = "example-cli"
+version_args = ["--version"]
+
+[[tool.dependency]]
+package = "example_runtime"
+version = "2.0.0"
+hashes = ["sha256:REPLACE_WITH_VERIFIED_DEPENDENCY_WHEEL_SHA256"]
+# Replace/extend dependency tables to the COMPLETE active runtime closure for
+# the image Python/platform. This single illustrative dependency proves nothing
+# about any real distribution. Include compatible wheel hashes; no source builds.
+
+[[tool]]
+kind = "archive"
+name = "java"
+url = "https://downloads.example.org/jdk-21-linux-architecture.tar.gz"
+sha256 = "REPLACE_WITH_VERIFIED_COMPLETE_JDK_ARCHIVE_SHA256"
+bin = "bin/java"
+strip_components = 1
+version_args = ["-version"]
+# Illustrative jdk-21/ root. Keep lib/modules, lib/server/libjvm.so, conf/, etc.
+# A contained bin/java -> ../libexec/java is permitted, as are validated
+# contained resource/directory symlinks and regular-file TAR hardlinks.
+# Escapes, dangling/cyclic links and member destinations below links fail.
+# This is not evidence that a real vendor archive satisfies the safety limits.
+
+# RAW BINARY ALTERNATIVE: replace the archive table above, or use a distinct
+# noncolliding name. Still kind="archive"; bin="." means the file itself,
+# without sniffing/extraction. strip_components must be omitted or zero.
+#
+# [[tool]]
+# kind = "archive"
+# name = "release-check"
+# url = "https://downloads.example.org/release-check-linux-architecture"
+# sha256 = "REPLACE_WITH_VERIFIED_COMPLETE_RAW_BINARY_SHA256"
+# bin = "."
+# strip_components = 0
+# version_args = ["--version"]
