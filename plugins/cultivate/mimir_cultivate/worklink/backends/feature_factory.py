@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 from typing import Any, Callable, ClassVar, Mapping, Sequence
@@ -819,6 +818,7 @@ class FeatureFactoryBackend:
         import uuid
         from mimir.config import model_spec_at_call_time
         from ...claude_code import leaf_environment, resolve_model, secret_scrubber
+        from ...contained_execution import worker_python_argv
         from ...opencode import remember_execution_secrets
         from ..daemon_config import resolve_epic_credentials
 
@@ -850,7 +850,6 @@ class FeatureFactoryBackend:
         identifier = str(uuid.uuid4())
         payload = {"entrypoint": str(self.entrypoint), "session": identifier,
                    "request": request, "model": model}
-        wrapper = Path(__file__).resolve().parent.parent / "claude_factory_host.py"
         return WorkSpec(
             issue_id=order.issue_id, attempt=attempt, repo_url=repo_url, base_ref=base_ref,
             branch=branch, prompt=secret_scrubber(values).scrub_text(order.prompt),
@@ -862,7 +861,8 @@ class FeatureFactoryBackend:
                 "pass_env": tuple(environment),
                 "publishing_identity": credentials[FACTORY_PUBLISHING_IDENTITY_ENV],
             }, local_checkout=order.checkout,
-            local_argv=(sys.executable, "-I", str(wrapper), json.dumps(payload)),
+            local_argv=tuple(worker_python_argv(
+                "mimir_cultivate.worklink.claude_factory_host", json.dumps(payload))),
             output_root=order.transcript_root, execution=self.capabilities().execution,
         )
 

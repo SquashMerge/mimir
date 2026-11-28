@@ -245,6 +245,84 @@ def test_factory_supervision_and_reap_use_worker_python_not_agent_home(tmp_path,
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("host", ["opencode", "claude_code"])
+def test_factory_launch_and_all_controls_use_worker_runtime(tmp_path, monkeypatch, host):
+    from mimir_cultivate.contained_execution import WORKER_PYTHON, worker_python_argv
+    from mimir_cultivate.worklink import worker_client
+
+    _own_opencode_resolution(tmp_path, monkeypatch)
+    if host == "opencode":
+        launcher = package_entrypoint(tmp_path / "installed")
+    else:
+        package = tmp_path / "installed/claude-code-feature-factory"
+        vendor = package / "vendor/feature-factory"
+        launcher = vendor / "bin/factory.js"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("// fixture-owned CLI; never executed\n")
+        (package / "launcher").mkdir()
+        (package / "launcher/launch.js").write_text("// fixture-owned launcher\n")
+        for directory, name in ((package, "claude-code-feature-factory"),
+                                (vendor, "feature-factory")):
+            (directory / "package.json").write_text(json.dumps({
+                "name": name, "version": FACTORY_VERSION,
+            }))
+    credentials = {
+        "GITHUB_TOKEN": "fixture-publishing-material",
+        "GH_TOKEN": "fixture-publishing-material",
+        "FACTORY_PUBLISHING_IDENTITY": "fixture-bot",
+    }
+    order = WorkOrder(700, tmp_path, "build", None, 30, {
+        **credentials,
+        "MIMIR_MODEL_SPEC": "claude-code:opus" if host == "claude_code" else "codex-plus:gpt-5.6-luna",
+        "CLAUDE_CODE_OAUTH_TOKEN": "fixture-oauth-material",
+        "MIMIR_WORK_ITEM_JSON": json.dumps({"run_id": "chainlink-700"}),
+    })
+    # Make controller paths unmistakable even on worker-enabled CI hosts.
+    monkeypatch.setattr(sys, "executable", "/home/mimir/venv/bin/python3")
+    monkeypatch.setattr(feature_factory, "__file__", "/home/mimir/venv/feature_factory.py")
+    backend = FeatureFactoryBackend(entrypoint=str(launcher), host=host,
+        runner=lambda *a, **kw: pytest.fail("controller executed worker control"))
+    spec = backend.work_spec(order, attempt=1, repo_url="repo", base_ref="main",
+        branch="epic/700", test_command="pytest -q", max_retries=7)
+    observed = []
+    if host == "claude_code":
+        payload = {
+            "entrypoint": str(launcher),
+            "session": spec.backend_config["worker_identifier"],
+            "request": "--autonomous --max-retries 7 chainlink-700",
+            "model": "opus",
+        }
+        assert spec.local_argv == tuple(worker_python_argv(
+            "mimir_cultivate.worklink.claude_factory_host", json.dumps(payload)))
+        assert spec.session_request is None
+        assert spec.execution.checkout_protocol == "factory_worker"
+        observed.append(spec.local_argv)
+    else:
+        # OpenCode launches through the daemon, never a controller subprocess.
+        assert spec.local_argv is None
+        assert spec.session_request.text == "--autonomous --max-retries 7 chainlink-700"
+
+    sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-700"
+    monkeypatch.setattr(worker_client, "factory_checkout_for_path", lambda path: (tmp_path, 700, 1))
+
+    def control(path, argv, **kwargs):
+        assert path == sandbox
+        observed.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    monkeypatch.setattr(worker_client, "run_factory_control", control)
+    # Exercise every declared factory command through the real backend dispatcher.
+    for command, _ in FACTORY_COMMANDS:
+        backend._control(launcher, (command, "chainlink-700"), sandbox=sandbox,
+                         credentials=credentials)
+    assert len(observed) == len(FACTORY_COMMANDS) + (host == "claude_code")
+    for argv in observed:
+        assert argv[0] == WORKER_PYTHON == "/opt/mimir-worklink/venv/bin/python"
+        assert list(argv[1:3]) == ["-I", "-m"]
+        assert all("/home/mimir" not in arg for arg in argv)
+        assert sys.executable not in argv
+
+
 @pytest.mark.parametrize("sandbox_name", ["other-run", "sandbox"])
 def test_snapshot_refuses_unbound_sandbox(
     tmp_path: Path, sandbox_name: str,
