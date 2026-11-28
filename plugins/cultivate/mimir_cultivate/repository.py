@@ -5537,6 +5537,7 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
         )
 
     expressions = []
+    packages: list[str] = []
     for selector in selectors:
         path, separator, node = selector.partition("::")
         parts = list(Path(path).parts)
@@ -5598,7 +5599,13 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
         else:
             refuse()
         expressions.append(f"({expression})")
-    return ("-E", " | ".join(expressions)) if expressions else ()
+        if package not in packages:
+            packages.append(package)
+    # Filtersets select tests only from binaries Cargo actually builds. Explicitly
+    # include every selected package (including the root in mixed selections),
+    # rather than relying on the workspace's default-members.
+    package_arguments = tuple(argument for package in packages for argument in ("-p", package))
+    return (*package_arguments, "-E", " | ".join(expressions)) if expressions else ()
 
 
 def _remap_command(root: Path, command: tuple[str, ...]) -> tuple[str, ...]:

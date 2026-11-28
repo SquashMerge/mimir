@@ -2637,7 +2637,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
         expected_filter += ' & test(=native_records))' if selection == 'node' else ')'
         if selection == 'paths':
             expected_filter += ' | (package(=fixture) & kind(test) & binary(=other))'
-        assert argv == (str(cargo), 'nextest', 'run', '--locked', '-E', expected_filter)
+        assert argv == (str(cargo), 'nextest', 'run', '--locked', '-p', 'fixture', '-E', expected_filter)
         assert not any(key.startswith('MIMIR_HEAVY_') for key in env)
     else:
         assert argv[:2] == ('sh', './scripts/heavy_run.sh')
@@ -2670,7 +2670,29 @@ def test_nextest_selector_mapping(tmp_path, selector, expected):
         (directory / 'src').mkdir(parents=True)
         (directory / 'src/lib.rs').write_text('')
         (directory / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
-    assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-E', expected)
+    package = 'actual-package' if selector.startswith('crates/') else 'fixture'
+    assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', package, '-E', expected)
+
+
+@pytest.mark.parametrize('member_first', [False, True])
+def test_nextest_mixed_workspace_packages_are_built_once(tmp_path, member_first):
+    for directory, name in [(tmp_path, 'fixture'), (tmp_path / 'crates/member', 'actual-member')]:
+        (directory / 'src').mkdir(parents=True)
+        (directory / 'src/lib.rs').write_text('')
+        (directory / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    selectors = ['tests/native.rs', 'crates/member/tests/native.rs', 'crates/member/src/records.rs::selected']
+    expressions = [
+        '(package(=fixture) & kind(test) & binary(=native))',
+        '(package(=actual-member) & kind(test) & binary(=native))',
+        '(package(=actual-member) & kind(lib) & test(=records::selected))',
+    ]
+    if member_first:
+        selectors.reverse()
+        expressions.reverse()
+    packages = ('actual-member', 'fixture') if member_first else ('fixture', 'actual-member')
+    arguments = repository._nextest_selector_arguments(tmp_path, tuple(selectors))
+    assert arguments == ('-p', packages[0], '-p', packages[1], '-E', ' | '.join(expressions))
+    assert repository._nextest_selector_arguments(tmp_path, ()) == ()
 
 
 @pytest.mark.parametrize('declaration,tests_allowed,lib_allowed', [
@@ -2699,7 +2721,7 @@ def test_nextest_target_declarations_only_affect_selected_kind(
          '(package(=fixture) & kind(lib) & test(=m::f))'),
     ):
         if allowed:
-            assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-E', expression)
+            assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', 'fixture', '-E', expression)
         else:
             with pytest.raises(repository.ProjectTestRefusal, match='cannot be mapped'):
                 repository._nextest_selector_arguments(tmp_path, (selector,))
@@ -2834,6 +2856,19 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         output = result.stdout + result.stderr
         assert result.ok, output
         assert '1 test run: 1 passed' in output, output
+        assert 'unselected' not in output, output
+    # Building only member packages must not drop the root in a mixed union;
+    # selecting one package twice must still build it only once.
+    for selectors in (
+        ('tests/native_records.rs', 'crates/member/tests/native_records.rs',
+         'crates/member/src/records.rs::selected'),
+        ('crates/member/src/records.rs::selected', 'crates/member/tests/native_records.rs',
+         'tests/native_records.rs'),
+    ):
+        result = await executor.execute(selectors, suite='focused')
+        output = result.stdout + result.stderr
+        assert result.ok, output
+        assert '3 tests run: 3 passed' in output, output
         assert 'unselected' not in output, output
     result = await executor.execute(('tests/native_records.rs::missing',), suite='focused')
     assert not result.ok and result.returncode == 4
