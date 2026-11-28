@@ -46,6 +46,14 @@ def add_argparse(
 
     describe_p = worklink_sub.add_parser("config-describe", help="Show effective operator overrides.")
     describe_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+    describe_p.add_argument(
+        "--deployment", type=Path, default=None,
+        help="Absolute trusted deployment directory; compare recorded project tools with GitHub.",
+    )
+    describe_p.add_argument(
+        "--github-token-file", type=Path, default=None,
+        help="Operator-owned nonsymlink 0600 GitHub token file (requires --deployment).",
+    )
 
     grant_p = worklink_sub.add_parser("grant-attempt", help="Grant one extra attempt to an exhausted leaf.")
     grant_p.add_argument("issue_id", type=int)
@@ -342,6 +350,11 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 def _config_describe(args: argparse.Namespace) -> int:
     from .worklink.backends.registry import WorklinkConfig
 
+    deployment = getattr(args, "deployment", None)
+    token_file = getattr(args, "github_token_file", None)
+    if token_file is not None and deployment is None:
+        print("error: --github-token-file requires --deployment.", file=sys.stderr)
+        return 1
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
     try:
         config = WorklinkConfig.load(home / "worklink.yaml")
@@ -352,7 +365,57 @@ def _config_describe(args: argparse.Namespace) -> int:
         print("No worklink.local.yaml overrides.")
     for key, value in sorted(config.operator_overrides.items()):
         print(f"{key} = {json.dumps(value)} (from worklink.local.yaml)")
+    if deployment is not None:
+        from .project_tools import (
+            ProjectToolsError, describe_project_tools_drift, read_project_tools_token,
+        )
+
+        try:
+            token = read_project_tools_token(token_file)
+        except ProjectToolsError as exc:
+            print(f"project tools: unavailable — {exc}", file=sys.stderr)
+            return 1
+        drift = describe_project_tools_drift(deployment, token=token, request=_project_tools_request)
+        print(f"Project tools: {drift['state']}")
+        print(f"  repository: {drift['repository']}")
+        print(f"  branch: {drift['branch']}")
+        for label, key in (("commits", "commit"), ("sha256", "sha256")):
+            old, new = drift[f"old_{key}"], drift[f"new_{key}"]
+            print(f"  {label}: {old if old is not None else 'absent'} -> {new if new is not None else 'absent'}")
+        if drift["state"] in {"invalid-record", "unavailable"}:
+            print(f"error: {drift['error']}", file=sys.stderr)
+            return 1
     return 0
+
+
+def _project_tools_request(url: str, token: str | None) -> tuple[int, object]:
+    """Read GitHub without importing or invoking the setup/build path."""
+    import urllib.error
+    import urllib.request
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mimir-cultivate-config-describe",
+    }
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            # Repository identities are fixed API endpoints. Never forward a
+            # credential to a redirect target, even for a repository rename.
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=15) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    except (OSError, ValueError):
+        raise ValueError("GitHub connection failed.") from None
 
 
 def _grant_attempt(args: argparse.Namespace) -> int:

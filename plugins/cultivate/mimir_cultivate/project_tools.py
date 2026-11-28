@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
+import stat
 import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Literal
 from urllib.parse import quote, urlsplit
 
@@ -322,7 +326,13 @@ def parse_project_tools(content: bytes, *, toolchain: str, toolchain_version: st
         # Parser messages can echo input. Preserve location, not source text.
         location = re.search(r"\(at (?:line [0-9]+, column [0-9]+|end of document)\)", str(exc))
         _fail("document", "invalid TOML " + (location.group() if location else ""))
-    _keys(document, {"version", "tool"}, "document")
+    return _parse_tools(document, toolchain=toolchain,
+                        toolchain_version=toolchain_version, uv_version=uv_version)
+
+
+def _parse_tools(document: object, *, toolchain: str, toolchain_version: str,
+                 uv_version: str) -> tuple[ToolSpec, ...]:
+    document = _keys(document, {"version", "tool"}, "document")
     if type(document.get("version")) is not int or document["version"] != 1:
         _fail("version", "required integer version = 1")
     rows = document.get("tool", [])
@@ -551,3 +561,151 @@ def read_project_tools(snapshot: RepositorySnapshot, token: str | None, *,
     except (ValueError, UnicodeError):
         raise ProjectToolsError(f"{DECLARATION_PATH}: blob bytes do not match the frozen UTF-8 object.") from None
     return content
+
+
+@contextmanager
+def _directory_fd(path: Path):
+    """Open each path component without following links, including ancestors."""
+    path = Path(os.path.abspath(path))
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_operator_file(directory: int, name: str, limit: int, *,
+                        private: bool = False) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        mode = stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or mode & 0o7022 or (private and mode != 0o600)
+                or info.st_size > limit):
+            raise ProjectToolsError("Expected an operator-owned bounded regular file with safe permissions.")
+        content = stream.read(limit + 1)
+        if len(content) > limit:
+            raise ProjectToolsError("Operator file exceeds the size limit.")
+        return content
+
+
+def read_project_tools_token(path: Path | None) -> str | None:
+    """Read only the explicit private credential or the designated environment value."""
+    try:
+        if path is None:
+            token = os.environ.get("MIMIR_CULTIVATE_GITHUB_TOKEN")
+        else:
+            with _directory_fd(path.parent) as directory:
+                token = _read_operator_file(directory, path.name, 4096, private=True).decode("utf-8")
+        if token is None:
+            return None
+        token = token.strip()
+        if not token or len(token.encode("utf-8")) > 4096 or _controls(token) or any(
+            char.isspace() for char in token
+        ):
+            raise ValueError
+        return token
+    except (OSError, ValueError, UnicodeError):
+        raise ProjectToolsError("Cannot read GitHub credential; use an operator-owned nonsymlink 0600 token file.") from None
+
+
+def _unique_record(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate record key")
+        result[key] = value
+    return result
+
+
+def _deployment_record(deployment: Path) -> tuple[str, str, dict | None]:
+    if not deployment.is_absolute() or ".." in deployment.parts:
+        raise ValueError
+    with _directory_fd(deployment) as directory:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o7022:
+            raise ValueError
+        content = _read_operator_file(directory, "manifest.json", 1024 * 1024)
+    record = json.loads(content, object_pairs_hook=_unique_record)
+    if not isinstance(record, dict):
+        raise ValueError
+    repository, branch = record.get("slug"), record.get("branch")
+    if (not isinstance(repository, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repository
+    ) or any(part in {".", ".."} for part in repository.split("/"))):
+        raise ValueError
+    branch = _branch(branch)
+    if "project_tools" not in record:
+        return repository, branch, None
+    tools = record["project_tools"]
+    if (not isinstance(tools, dict) or set(tools) != {
+        "version", "path", "repository", "branch", "commit", "sha256", "tools",
+    } or type(tools["version"]) is not int or tools["version"] != 1
+            or tools["path"] != DECLARATION_PATH
+            or tools["repository"] != repository or tools["branch"] != branch
+            or not isinstance(tools["commit"], str) or not _SHA.fullmatch(tools["commit"])
+            or (tools["sha256"] is not None and (
+                not isinstance(tools["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", tools["sha256"])))
+            or not isinstance(tools["tools"], list)
+            or (tools["sha256"] is None and tools["tools"])):
+        raise ValueError
+    # Validate the normalized record using the declaration schema, not as an
+    # installation authority. Derived fields must agree with the typed entries.
+    rows = []
+    for tool in tools["tools"]:
+        if not isinstance(tool, dict):
+            raise ValueError
+        rows.append({key: value for key, value in tool.items() if key not in {
+            "commands", "version_prefix", "component", "toolchain_version", "interpreter",
+        }})
+    parsed = _parse_tools(
+        {"version": 1, "tool": rows}, toolchain=record.get("toolchain", ""),
+        toolchain_version=record.get("toolchain_version", ""), uv_version="0.11.0",
+    )
+    if [tool_to_payload(tool) for tool in parsed] != tools["tools"]:
+        raise ValueError
+    return repository, branch, tools
+
+
+def describe_project_tools_drift(deployment: Path, *, token: str | None,
+                                 request: Request) -> dict[str, object]:
+    """Compare recorded content with fresh trusted bytes; never build or write."""
+    result: dict[str, object] = {
+        "state": "invalid-record", "repository": "unknown", "branch": "unknown",
+        "old_commit": "unknown", "new_commit": "unknown",
+        "old_sha256": "unknown", "new_sha256": "unknown",
+    }
+    try:
+        repository, branch, recorded = _deployment_record(deployment)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {**result, "error": "Cannot read a consistent trusted deployment manifest.json."}
+    result.update(repository=repository, branch=branch,
+                  old_commit=recorded["commit"] if recorded else "unrecorded",
+                  old_sha256=recorded["sha256"] if recorded else "unrecorded")
+    try:
+        snapshot = resolve_repository_snapshot(repository, branch, None, token, request=request)
+        result["new_commit"] = snapshot.commit
+        content = read_project_tools(snapshot, token, request=request)
+    except ProjectToolsError:
+        return {**result, "state": "unavailable",
+                "error": "Cannot read trusted project tools from GitHub; check repository, branch and access."}
+    current = None if content is None else hashlib.sha256(content).hexdigest()
+    result["new_sha256"] = current
+    if recorded is None:
+        state = "unrecorded"
+    elif recorded["sha256"] == current:
+        state = "unchanged"
+    elif recorded["sha256"] is None:
+        state = "added"
+    elif current is None:
+        state = "removed"
+    else:
+        state = "changed"
+    return {**result, "state": state}
