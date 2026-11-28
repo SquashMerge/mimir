@@ -227,12 +227,15 @@ def _project_tools_command(operation: str, payload: dict[str, object]) -> list[s
         "sys.modules[program.__name__]=program; namespace=program.__dict__; "
         f"exec(compile(base64.b64decode({encoded_source!r}),"
         "'<mimir-project-tools>','exec'),namespace); "
-        "raise SystemExit(namespace['main']())"
+        "raise SystemExit(namespace['main']([sys.argv[1],''.join(sys.argv[2:])]))"
     )
     encoded_payload = base64.b64encode(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
-    return ["/usr/local/bin/python", "-I", "-S", "-c", bootstrap, operation, encoded_payload]
+    # A bounded declaration can still exceed execve's per-argument limit after
+    # JSON/base64 encoding. Reassemble chunks only inside the isolated bootstrap.
+    chunks = [encoded_payload[start:start + 32768] for start in range(0, len(encoded_payload), 32768)]
+    return ["/usr/local/bin/python", "-I", "-S", "-c", bootstrap, operation, *chunks]
 
 
 def render_project_tools_layer(tools: ResolvedProjectTools) -> str:

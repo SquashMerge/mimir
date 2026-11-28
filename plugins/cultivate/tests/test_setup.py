@@ -4366,6 +4366,19 @@ def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monk
 @pytest.mark.parametrize('sccache', [False, True])
 def test_worklink_base_and_config_reconcile_with_real_git(tmp_path, monkeypatch, toolchain, host, sccache):
     from functools import partial
+    # Effective Git config includes command-scope environment overrides, which
+    # outrank the local identity this test provisions. Own all Git inputs for
+    # these fixture repositories rather than inheriting the operator's publisher.
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GH_USER_NAME", "trellisbot-squashmerge")
+    monkeypatch.setenv("GH_USER_EMAIL", "trellisbot@example.com")
     monkeypatch.setattr(installer, '_provision_worklink', partial(
         installer._provision_worklink, toolchain=toolchain, sccache=sccache, sccache_cache_size='30G',
         model_spec="claude-code:sonnet" if host == "claude_code" else None))

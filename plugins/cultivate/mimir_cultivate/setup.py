@@ -231,9 +231,10 @@ class SetupError(Exception):
 class _CommandFailed(SetupError):
     """A failed command; only a caller that redacts may relay its output."""
 
-    def __init__(self, message: str, output: str) -> None:
+    def __init__(self, message: str, output: str, *, stdout: str = "") -> None:
         super().__init__(message)
         self.output = output
+        self.stdout = stdout
 
 
 _SECRET_ENV_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PAT\b|OTLP_HEADERS", re.IGNORECASE)
@@ -896,7 +897,7 @@ def _verify_project_tools_image(image: str, tools: ResolvedProjectTools, *, run)
         output = run(argv)
         succeeded = True
     except _CommandFailed as exc:
-        output = exc.output
+        output = exc.stdout
     except subprocess.CalledProcessError as exc:
         output = exc.stdout
     except Exception:
@@ -1670,7 +1671,8 @@ def _run(args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None
                                  f"mimir skills install cultivate:{name} --restore "
                                  "(or rerun setup with --force to back up and restore it).")
         raise _CommandFailed(f"{args[0]} operation failed (exit {result.returncode}); inspect the deployment without publishing secrets.",
-                             (result.stdout or "") + "\n" + (result.stderr or ""))
+                             (result.stdout or "") + "\n" + (result.stderr or ""),
+                             stdout=result.stdout or "")
     return result.stdout.strip()
 
 

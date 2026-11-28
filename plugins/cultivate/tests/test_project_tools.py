@@ -91,6 +91,70 @@ def test_embedded_program_runs_without_installed_package(tmp_path):
     assert json.loads(result.stdout) == {"ok": True}
 
 
+@pytest.fixture(params=["\U00010000" * 64, '"' * 256, "\\" * 256],
+                ids=["unicode", "quotes", "backslashes"])
+def bounded_project_tools_declaration(request):
+    argument = request.param
+    args = "[" + ",".join("'" + argument + "'" for _ in range(16)) + "]"
+    lines = ["version=1"]
+    for index in range(14):
+        lines.extend([
+            "[[tool]]", 'kind="archive"', f'name="tool-{index}"',
+            'url="https://example.org/tool"', 'sha256="' + HASH + '"', 'bin="."',
+            "version_args=" + args,
+        ])
+    content = ("\n".join(lines) + "\n").encode("utf-8")
+    content += b"#" + b"x" * (60382 - len(content) - 2) + b"\n"
+    assert len(content) == 60382
+    return content, argument
+
+
+def assert_payload_roundtrip(command, payload, tmp_path):
+    """Cross a real exec boundary without invoking installation or Docker."""
+    encoded = "".join(command[6:])
+    decoded = base64.b64decode(encoded, validate=True)
+    assert json.loads(decoded) == payload
+    assert all(len(part.encode("utf-8")) < 131072 for part in command)
+    witness = (
+        "import base64,hashlib,json,sys; "
+        "raw=base64.b64decode(''.join(sys.argv[3:]),validate=True); "
+        "json.loads(raw); print(hashlib.sha256(raw).hexdigest())"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", witness, *command[4:]],
+        cwd=tmp_path, env={}, capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == hashlib.sha256(decoded).hexdigest()
+
+
+def test_bounded_declaration_install_transport(bounded_project_tools_declaration, tmp_path):
+    content, argument = bounded_project_tools_declaration
+    snapshot = module.RepositorySnapshot("owner/repo", "main", "a" * 40, "b" * 40, ())
+    resolved = module.resolve_project_tools(
+        snapshot, content, toolchain="node", toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    assert len(resolved.tools) == 14
+    assert all(tool.version_args == (argument,) * 16 for tool in resolved.tools)
+    layer = module.render_project_tools_layer(resolved)
+    label, instruction = layer.splitlines()
+    assert json.loads(label.split("=", 1)[1]) == hashlib.sha256(content).hexdigest()
+    command = json.loads(instruction.removeprefix("RUN "))
+    assert command[:4] == ["/usr/local/bin/python", "-I", "-S", "-c"]
+    assert command[5] == "install"
+    assert len(command[6:]) > 1
+    assert_payload_roundtrip(command, resolved.to_payload(), tmp_path)
+    # The real embedded program also reassembles multiple chunks. Empty checks
+    # keep this launch inert; the complete declaration remains in the payload.
+    check = module._project_tools_command("probe", {
+        "tools": [], "environment": {}, "declaration": resolved.to_payload(),
+    })
+    result = subprocess.run(
+        [sys.executable, *check[1:]], cwd=tmp_path, env={},
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(result.stdout) == {"ok": True}
+
+
 def test_drift_absent_record_added(tmp_path, github):
     responses, calls, request, snapshot, content = github
     resolved = snapshot()

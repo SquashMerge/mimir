@@ -5,13 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
 
 from mimir_cultivate import project_tools, setup
-from test_project_tools import ARCHIVE, NPM, RUST, UV, declaration
+from test_project_tools import (  # noqa: F401
+    ARCHIVE, NPM, RUST, UV, assert_payload_roundtrip, bounded_project_tools_declaration, declaration,
+)
 from test_setup import (  # noqa: F401
     SHA, isolated_license_record, setup_environment, snapshot_response, worklink_script_config,
 )
@@ -360,16 +363,71 @@ def test_probe_command_failure_retains_only_structured_name(setup_environment):
         uv_version="0.11.0",
     )
     def run(argv):
-        raise setup._CommandFailed("secret transport", json.dumps({
+        raise setup._CommandFailed("secret transport", "private diagnostic", stdout=json.dumps({
             "name": "example-native", "reason": "exit",
         }))
     with pytest.raises(setup.SetupError, match=r"example-native \(exit\)") as error:
         setup._verify_project_tools_image(manifest["layer_tag"], resolved, run=run)
     assert "secret transport" not in str(error.value)
     def failed_after_output(argv):
-        raise setup._CommandFailed("transport failed", '{"ok": true}')
+        raise setup._CommandFailed("transport failed", "private diagnostic", stdout='{"ok": true}')
     with pytest.raises(setup.SetupError, match=r"example-native \(probe\)"):
         setup._verify_project_tools_image(manifest["layer_tag"], resolved, run=failed_after_output)
+
+
+@pytest.mark.parametrize("stdout,expected", [
+    ('{"name":"second-tool","reason":"exit"}\n', "second-tool (exit)"),
+    ('{"name":"second-tool","reason":"private-reason"}\n', "example-native (probe)"),
+    ('{"name":"private-name","reason":"exit"}\n', "example-native (probe)"),
+])
+def test_probe_failure_uses_stdout_not_docker_warnings(monkeypatch, stdout, expected):
+    snapshot = project_tools.RepositorySnapshot("org/repo", "main", SHA, "b" * 40, ())
+    resolved = project_tools.resolve_project_tools(
+        snapshot, declaration(ARCHIVE, {**ARCHIVE, "name": "second-tool"}),
+        toolchain="node", toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    calls = []
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(
+            argv, 1, stdout=stdout,
+            stderr="WARNING: platform differs; private-warning-value\n",
+        )
+    monkeypatch.setattr(setup.subprocess, "run", run)
+    with pytest.raises(setup.SetupError) as error:
+        setup._verify_project_tools_image("fixture:image", resolved, run=setup._run)
+    assert str(error.value) == f"Project tool image verification failed: {expected}."
+    assert len(calls) == 1
+    assert calls[0][0][:2] == ["docker", "run"]
+    assert calls[0][1]["capture_output"] is True
+    assert calls[0][1]["check"] is False
+
+
+def test_bounded_declaration_probe_transport(bounded_project_tools_declaration, tmp_path):
+    content, argument = bounded_project_tools_declaration
+    snapshot = project_tools.RepositorySnapshot("org/repo", "main", SHA, "b" * 40, ())
+    resolved = project_tools.resolve_project_tools(
+        snapshot, content, toolchain="node", toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    calls = []
+    def run(argv):
+        calls.append(argv)
+        assert argv[:12] == [
+            "docker", "run", "--rm", "--network", "none", "--user", "1002:1002",
+            "--workdir", "/tmp", "--entrypoint", "/usr/local/bin/python", "fixture:image",
+        ]
+        command = [argv[10], *argv[12:]]
+        assert command[5] == "probe"
+        expected = {"environment": {}, "tools": [
+            {"name": f"tool-{index}", "prefix": [f"tool-{index}"],
+             "target": f"/opt/mimir-tools/tool-{index}/bin/tool-{index}",
+             "version_args": [argument] * 16}
+            for index in range(14)
+        ]}
+        assert_payload_roundtrip(command, expected, tmp_path)
+        return '{"ok":true}'
+    setup._verify_project_tools_image("fixture:image", resolved, run=run)
+    assert len(calls) == 1
 
 
 def test_existing_worker_environment_is_unchanged(monkeypatch):
