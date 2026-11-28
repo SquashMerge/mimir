@@ -11325,6 +11325,78 @@ def test_factory_supervision_keeps_polling_after_controller_failure(
     assert lifecycle == ["cancel", "cleanup"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_factory_unreachable_control_fails_once_and_clears_in_progress(tmp_path, monkeypatch, wrapped):
+    import mimir_cultivate.worklink.orchestrator as orchestrator
+
+    supervise = WorklinkRunner._supervise_factory_070
+    transition = ChainlinkClaims.transition_issue
+    record_failure = orchestrator._record_run_failure
+    unreachable = "/home/mimir/venv/bin/python3"
+    denied = PermissionError(13, "Permission denied", unreachable)
+    failure = RuntimeError(f"worklink_factory_reap_refused: PermissionError: {denied}") if wrapped else denied
+    polls = []
+    lifecycle = []
+    incidents = []
+
+    def record(**kwargs):
+        retained = load_factory_record(tmp_path, "chainlink-700")
+        assert retained is not None and retained.children_reaped
+        incidents.append(kwargs)
+        return record_failure(**kwargs)
+
+    monkeypatch.setattr(orchestrator, "_record_run_failure", record)
+
+    async def terminal(_supervisor, **kwargs):
+        stopped = asyncio.Event()
+        current = replace(kwargs["factory_record"], children_reaped=False)
+        Path(current.sandbox).mkdir(parents=True, exist_ok=True)
+        save_factory_record(tmp_path, current)
+
+        class Compute:
+            async def wait(self, handle, timeout_s):
+                await stopped.wait()
+                return ComputeResult(-15, "", "cancelled", handle=handle, children_reaped=True)
+
+            def job_alive(self, handle):
+                return not stopped.is_set() and len(polls) <= 1
+
+            async def cancel(self, handle):
+                assert handle == current.handle
+                lifecycle.append("cancel")
+                stopped.set()
+
+            async def cleanup(self, handle):
+                lifecycle.append("cleanup")
+
+        class Factory:
+            poll_interval_s = 0.001
+
+            def status(self, *args, **values):
+                polls.append(True)
+                assert len(polls) == 1, "permission failures must not enter a polling loop"
+                raise failure
+
+        claims = kwargs["claims"]
+        monkeypatch.setattr(claims, "transition_issue", lambda *a, **kw: transition(claims, *a, **kw))
+        kwargs.update(factory_record=current, compute=Compute(), backend=Factory())
+        return await supervise(_supervisor, **kwargs)
+
+    result, launched, _, commands = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"},
+        autonomous=True, outcome="completed", terminal=terminal,
+    )
+    assert result.status == "failed" and unreachable in result.reason, result
+    assert len(launched) == len(polls) == len(incidents) == 1
+    assert lifecycle == ["cancel", "cleanup"]
+    assert incidents[0]["failure_kind"] == "operator_required"
+    assert unreachable in incidents[0]["error"]
+    retained = load_factory_record(tmp_path, "chainlink-700")
+    assert retained.controller_phase == "failed" and unreachable in retained.controller_error
+    assert any(cmd[:4] == ["chainlink", "issue", "unlabel", "700"]
+               and cmd[-1] == "worklink:in-progress" for cmd in commands)
+
+
 @pytest.mark.parametrize("expiry", ["status_return", "between_polls"])
 def test_factory_pre_manifest_status_is_bounded_by_startup_deadline(
     tmp_path: Path,

@@ -39,10 +39,17 @@ __all__ = (
     "execute_contained",
     "heavy_lock_environment",
     "opencode_worker_environment",
+    "worker_python_argv",
 )
 
 _RUNTIME_HOME_ROOT = Path("/var/lib/mimir-worklink/homes")
 _REDACTION = b"<redacted>"
+WORKER_PYTHON = "/opt/mimir-worklink/venv/bin/python"
+
+
+def worker_python_argv(module: str, *args: str) -> list[str]:
+    """Use the installed worker package, never controller-home code or Python."""
+    return [WORKER_PYTHON, "-I", "-m", module, *args]
 
 
 @dataclass(frozen=True)

@@ -177,7 +177,8 @@ def test_snapshot_uses_attempt_bound_control_and_operator_root(
     backend.snapshot("chainlink-700", sandbox=sandbox, launcher=launcher)
     assert calls == [(
         sandbox,
-        [sys.executable, "-I", str(Path(feature_factory.__file__).resolve().parent.parent / "factory_control_output.py"),
+        ["/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+         "mimir_cultivate.worklink.factory_control_output",
          "other", "node", str(launcher), "snapshot", "chainlink-700", "--repo", str(tmp_path / "operator")],
     )]
     assert str(sandbox) not in calls[0][1]
@@ -215,6 +216,33 @@ def test_factory_initialization_is_bounded_owner_control_before_session_admissio
         git_settings=(("user.name", "Fixture Bot"), ("user.email", "fixture@example.invalid")), timeout_s=17)
     assert len(calls) == 2 and status.mcp_servers == ("fixture-mcp",)
     assert status.lock_session is None
+
+
+@pytest.mark.parametrize("operation", ["status", "heartbeat", "lock", "terminal", "snapshot"])
+def test_factory_supervision_and_reap_use_worker_python_not_agent_home(tmp_path, monkeypatch, operation):
+    from mimir_cultivate.worklink import worker_client
+
+    launcher = package_entrypoint(tmp_path)
+    sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-700"
+    monkeypatch.setattr(sys, "executable", "/home/mimir/venv/bin/python3")
+    monkeypatch.setattr(feature_factory, "__file__", "/home/mimir/venv/feature_factory.py")
+    monkeypatch.setattr(worker_client, "factory_checkout_for_path", lambda path: (sandbox.parents[1], 700, 1))
+    calls = []
+
+    def control(path, argv, **kwargs):
+        assert path == sandbox
+        assert argv[:4] == [
+            "/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+            "mimir_cultivate.worklink.factory_control_output",
+        ]
+        assert all("/home/mimir" not in arg for arg in argv)
+        assert argv[4] == ("status" if operation == "status" else "other")
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    monkeypatch.setattr(worker_client, "run_factory_control", control)
+    FeatureFactoryBackend(entrypoint=str(launcher))._control(launcher, (operation, "chainlink-700"), sandbox=sandbox)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("sandbox_name", ["other-run", "sandbox"])

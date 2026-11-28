@@ -517,7 +517,7 @@ def test_legacy_store_layout_has_no_sibling_runtime(tmp_path):
         prune_factory_store(record)
 
 
-def test_executor_runtime_cleanup_uses_current_interpreter_and_precedes_rmtree(tmp_path, monkeypatch):
+def test_executor_runtime_cleanup_uses_worker_interpreter_and_precedes_rmtree(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import worker_client
     record, db = _record(tmp_path, _dead_handle())
     db.write_bytes(b"worker-owned")
@@ -527,7 +527,8 @@ def test_executor_runtime_cleanup_uses_current_interpreter_and_precedes_rmtree(t
     monkeypatch.setattr(worker_client, "factory_checkout_for_path", lambda path: (checkout, 1983, 1))
     def control(path, argv, **kwargs):
         assert path == checkout and db.exists()
-        assert argv == [sys.executable, "-I", str(Path(sys.modules[prune_factory_store.__module__].__file__).resolve()),
+        assert argv == ["/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+                        "mimir_cultivate.worklink.factory_store",
                         "--clear-runtime", str(attempt / ".factory-runtime")]
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, b"", b"")

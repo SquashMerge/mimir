@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import shutil
 import stat
-import sys
 import re
 
 from typing import TYPE_CHECKING
@@ -65,9 +64,12 @@ def clear_prunable_runtime(attempt: Path) -> None:
     elif factory_checkout_for_path(checkout) is None:
         _clear_runtime(runtime)
     else:
+        from ..contained_execution import worker_python_argv
+
         result = run_factory_control(
-            checkout, [sys.executable, "-I", str(Path(__file__).resolve()),
-                       "--clear-runtime", str(runtime)], env={}, timeout=3600, output_limit=4096,
+            checkout, worker_python_argv("mimir_cultivate.worklink.factory_store",
+                                        "--clear-runtime", str(runtime)),
+            env={}, timeout=3600, output_limit=4096,
         )
         if result.returncode:
             raise RuntimeError("factory runtime cleanup failed: " + result.stderr.decode(errors="replace")[:300])
