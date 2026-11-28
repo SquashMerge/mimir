@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+import sys
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 
@@ -47,6 +49,46 @@ def parse(content, **kwargs):
         toolchain_version=kwargs.get("toolchain_version", "1.88.0"),
         uv_version=kwargs.get("uv_version", "0.11.0"),
     )
+
+
+@pytest.mark.parametrize("rows", [(NPM,), (UV,), (RUST,), (ARCHIVE,), (NPM, UV, RUST, ARCHIVE)])
+def test_render_project_tools_layer(github, rows):
+    _, _, _, snapshot, _ = github
+    content = declaration(*rows)
+    resolved = module.resolve_project_tools(
+        snapshot(), content, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
+    )
+    layer = module.render_project_tools_layer(resolved)
+    label, instruction = layer.splitlines()
+    assert json.loads(label.split("=", 1)[1]) == hashlib.sha256(content).hexdigest()
+    command = json.loads(instruction.removeprefix("RUN "))
+    assert command[:4] == ["/usr/local/bin/python", "-I", "-S", "-c"]
+    assert command[-2] == "install"
+    assert json.loads(base64.b64decode(command[-1])) == resolved.to_payload()
+    assert "COPY " not in layer
+    assert "import mimir" not in command[4]
+    assert module.render_project_tools_layer(module.resolve_project_tools(
+        snapshot(), None, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
+    )) == ""
+    empty = module.render_project_tools_layer(module.resolve_project_tools(
+        snapshot(), b"version=1\n", toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
+    ))
+    assert empty.count("\n") == 1
+    assert empty.startswith("LABEL ")
+    changed = module.resolve_project_tools(
+        snapshot(), content + b"# comment\n", toolchain="rust",
+        toolchain_version="1.88.0", uv_version="0.11.0",
+    )
+    assert module.render_project_tools_layer(changed) != layer
+
+
+def test_embedded_program_runs_without_installed_package(tmp_path):
+    command = module._project_tools_command("probe", {"tools": [], "environment": {}})
+    result = subprocess.run(
+        [sys.executable, *command[1:]], cwd=tmp_path, env={},
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(result.stdout) == {"ok": True}
 
 
 def test_drift_absent_record_added(tmp_path, github):
