@@ -112,6 +112,11 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
     manifest = json.loads(expected["manifest.json"]["text"])
     manifest["generated_sha256"]["provision.py"] = hashlib.sha256(provision.encode()).hexdigest()
     expected["manifest.json"]["text"] = json.dumps(manifest, indent=2) + "\n"
+    # Factory publication now defaults to the bot login; no other env changes.
+    anchor = "MIMIR_GITHUB_SELF_LOGIN=bot\n"
+    assert expected["compose.env"]["text"].count(anchor) == 1
+    expected["compose.env"]["text"] = expected["compose.env"]["text"].replace(
+        anchor, anchor + "MIMIR_FACTORY_PUBLISHING_IDENTITY=bot\n")
     import difflib
     differences = []
     for name in sorted(actual.keys() | expected.keys()):
@@ -1276,6 +1281,63 @@ def setup_environment(tmp_path, monkeypatch):
                         verify=lambda *a, **kw: state['verified'].append(a + ((kw,) if kw else ())))
 
     return deploy, args, state, calls, invoke
+
+
+def test_setup_env_renders_factory_identity_from_bot_login(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+    args.bot_login = "deployment-bot"
+    invoke()
+    env = (deploy / "compose.env").read_text()
+    assert env.count("MIMIR_FACTORY_PUBLISHING_IDENTITY=deployment-bot\n") == 1
+    assert "MIMIR_GITHUB_SELF_LOGIN=deployment-bot\n" in env
+    compose = yaml.safe_load((deploy / "compose.yml").read_text())
+    assert "compose.env" in compose["services"]["agent"]["env_file"]
+
+
+def test_setup_env_upgrade_adds_factory_identity_without_force(setup_environment, monkeypatch):
+    deploy, args, state, calls, invoke = setup_environment
+    plan_env = installer._plan_env
+
+    def previous_plan(deploy, updates, **kwargs):
+        return plan_env(deploy, {key: value for key, value in updates.items()
+                                if key != "MIMIR_FACTORY_PUBLISHING_IDENTITY"}, **kwargs)
+
+    with monkeypatch.context() as old:
+        old.setattr(installer, "_plan_env", previous_plan)
+        invoke()
+    previous_env = (deploy / "compose.env").read_text()
+    assert "MIMIR_FACTORY_PUBLISHING_IDENTITY" not in previous_env
+    previous_manifest = json.loads((deploy / "manifest.json").read_text())
+    assert previous_manifest["generated_sha256"]
+    assert not args.force
+    invoke()
+    env = (deploy / "compose.env").read_text()
+    assert env == previous_env + "MIMIR_FACTORY_PUBLISHING_IDENTITY=bot\n"
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    assert manifest["generated_sha256"] == previous_manifest["generated_sha256"]
+    invoke()
+    assert (deploy / "compose.env").read_text() == env
+
+
+@pytest.mark.parametrize("identity", ["operator-bot", "", "not a valid login"])
+def test_setup_env_preserves_operator_factory_identity(setup_environment, identity):
+    deploy, args, state, calls, invoke = setup_environment
+    invoke()
+    path = deploy / "compose.env"
+    env = path.read_text().replace("MIMIR_FACTORY_PUBLISHING_IDENTITY=bot\n", "")
+    env += f"MIMIR_FACTORY_PUBLISHING_IDENTITY={identity}\n"
+    path.write_text(env)
+    assert not args.force
+    invoke()
+    assert path.read_text() == env
+
+
+def test_setup_help_explains_factory_epics_publish_as_bot_login():
+    parser = argparse.ArgumentParser()
+    installer.add_argparse(parser.add_subparsers())
+    sub = parser._subparsers._group_actions[0].choices["cultivate"]._subparsers._group_actions[0].choices["setup"]
+    text = " ".join(sub.format_help().split())
+    assert "factory epics publish as this bot login" in text
 
 
 def test_setup_native_login_refusal_keeps_daemon_available(setup_environment, capsys):
