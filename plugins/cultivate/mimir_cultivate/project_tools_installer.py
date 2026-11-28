@@ -283,6 +283,12 @@ def _name(value: str) -> str:
     return value
 
 
+def _logical_name(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,213}", value):
+        _fail("logical name policy")
+    return value
+
+
 def _immutable(path: Path, *, executable: bool = False) -> os.stat_result:
     info = path.lstat()
     if (info.st_uid != 0 or info.st_gid != 0 or info.st_mode & 0o7022
@@ -302,26 +308,42 @@ def _rust_proxy(command: str) -> None:
     anchor = CARGO_BIN / "rustup"
     _ancestors(anchor)
     anchor_info = _immutable(anchor, executable=True)
-    current = CARGO_BIN / command
-    seen = set()
-    for _ in range(40):
-        if current in seen:
+    current = CARGO_BIN
+    info = _immutable(current)
+    pending = [command]
+    dereferences = 0
+    while pending:
+        if not stat.S_ISDIR(info.st_mode):
             _fail("rust proxy")
-        seen.add(current)
-        info = current.lstat()
-        if info.st_uid != 0 or info.st_gid != 0:
-            _fail("rust proxy")
-        if stat.S_ISLNK(info.st_mode):
-            target = Path(os.readlink(current))
-            current = Path(os.path.normpath(target if target.is_absolute() else current.parent / target))
-            if current.parent != CARGO_BIN:
-                _fail("rust proxy")
+        part = pending.pop(0)
+        if part in ("", "."):
             continue
-        _immutable(current, executable=True)
-        if (info.st_dev, info.st_ino) != (anchor_info.st_dev, anchor_info.st_ino):
-            _fail("rust proxy")
-        return
-    _fail("rust proxy")
+        if part == "..":
+            if current == CARGO_BIN:
+                _fail("rust proxy")
+            candidate = current.parent
+        else:
+            candidate = current / part
+        info = candidate.lstat()
+        _immutable_hop(candidate, info)
+        if stat.S_ISLNK(info.st_mode):
+            dereferences += 1
+            if dereferences > 40:
+                _fail("rust proxy")
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                if target != str(CARGO_BIN) and not target.startswith(str(CARGO_BIN) + "/"):
+                    _fail("rust proxy")
+                pending = target[len(str(CARGO_BIN)):].lstrip("/").split("/") + pending
+                current = CARGO_BIN
+            else:
+                pending = target.split("/") + pending
+            info = current.lstat()
+        else:
+            current = candidate
+    _immutable(current, executable=True)
+    if (info.st_dev, info.st_ino) != (anchor_info.st_dev, anchor_info.st_ino):
+        _fail("rust proxy")
 
 
 def check_collisions(tools: list[dict]) -> None:
@@ -329,7 +351,7 @@ def check_collisions(tools: list[dict]) -> None:
     names = set()
     try:
         for tool in tools:
-            name = _name(tool["name"])
+            name = _logical_name(tool["name"])
             if name in names or os.path.lexists(TOOLS_ROOT / name):
                 _fail("payload collision")
             names.add(name)
@@ -976,7 +998,7 @@ def _tool_root(tool: dict) -> Path:
     _ancestors(TOOLS_ROOT)
     TOOLS_ROOT.mkdir(mode=0o755, exist_ok=True)
     _immutable(TOOLS_ROOT)
-    root = TOOLS_ROOT / _name(tool["name"])
+    root = TOOLS_ROOT / _logical_name(tool["name"])
     _ancestors(root)
     root.mkdir(mode=0o755)
     os.chown(root, 0, 0)
@@ -1000,16 +1022,70 @@ def _export(root: Path, command: str, target: Path) -> None:
         raise
 
 
-def _json_file(path: Path) -> dict:
-    if path.stat().st_size > METADATA_LIMIT:
+def _json_object(data: bytes) -> dict:
+    if len(data) > METADATA_LIMIT:
         _fail("metadata size")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                _fail("metadata duplicate")
+            result[key] = value
+        return result
+
     try:
-        value = json.loads(path.read_bytes())
-    except (ValueError, UnicodeError):
+        value = json.loads(data, object_pairs_hook=unique,
+                           parse_constant=lambda value: _fail("metadata"))
+    except InstallerError:
+        raise
+    except (ValueError, UnicodeError, RecursionError):
         _fail("metadata")
     if not isinstance(value, dict):
         _fail("metadata")
     return value
+
+
+def _json_file(path: Path) -> dict:
+    with path.open("rb") as stream:
+        return _json_object(stream.read(METADATA_LIMIT + 1))
+
+
+def _npm_bin(metadata: dict, tool: dict) -> tuple[str, ...]:
+    bins = metadata.get("bin")
+    if isinstance(bins, str):
+        bins = {tool["package"].split("/")[-1]: bins}
+    selected = bins.get(tool["bin"]) if isinstance(bins, dict) else None
+    if not isinstance(selected, str):
+        _fail("npm bin")
+    return _parts(selected, leading_dot=True)
+
+
+def _npm_preflight(source: Path, tool: dict) -> None:
+    with source.open("rb") as stream:
+        if stream.read(2) != b"\x1f\x8b":
+            _fail("npm archive format")
+    members = _scan_archive(source, 0)
+    if not members or any(member.path[0] != "package" for member in members):
+        _fail("npm archive root")
+    stripped = []
+    for member in members:
+        if len(member.path) == 1:
+            if member.kind != "dir":
+                _fail("npm archive root")
+        else:
+            stripped.append(_Member(member.original, member.path[1:], member.kind,
+                                    member.mode, member.data, member.link))
+    graph = _graph(stripped, 1)
+    manifest = graph.get(("package.json",))
+    if manifest is None or manifest.kind != "file":
+        _fail("npm package metadata")
+    metadata = _json_object(manifest.data)
+    if metadata.get("name") != tool["package"] or metadata.get("version") != tool["version"]:
+        _fail("npm package identity")
+    selected = graph.get(_npm_bin(metadata, tool))
+    if selected is None or selected.kind != "file":
+        _fail("npm bin")
 
 
 def _npm_identity(tool: dict) -> None:
@@ -1055,12 +1131,18 @@ def install_npm(tool: dict, *, toolchain: str) -> None:
             if (metadata.get("name") != tool["package"]
                     or metadata.get("version") != tool["version"]
                     or not isinstance(metadata.get("dist"), dict)
-                    or metadata["dist"].get("integrity") != tool["integrity"]):
+                    or metadata["dist"].get("integrity") != tool["integrity"]
+                    or not isinstance(metadata["dist"].get("tarball"), str)):
                 _fail("npm metadata identity")
             artifact = artifact_dir / "package.tgz"
             _download_https(metadata["dist"]["tarball"], artifact, limit=NPM_LIMIT,
                             algorithm="sha512", digest=digest.hex(),
                             allowed_host="registry.npmjs.org")
+            _npm_preflight(artifact, tool)
+            for config in ("user.npmrc", "global.npmrc"):
+                _write_file(artifact_dir, (config,), b"", 0o640)
+                os.chown(artifact_dir / config, 0, 1002)
+                os.chmod(artifact_dir / config, 0o640)
             os.chown(staging, 0, 1002)
             os.chmod(staging, 0o710)
             os.chown(artifact_dir, 0, 1002)
@@ -1077,8 +1159,10 @@ def install_npm(tool: dict, *, toolchain: str) -> None:
                 cache.mkdir(mode=0o700)
                 for directory, _, _files in os.walk(home):
                     os.chown(directory, 1002, 1002)
-                env.update(npm_config_cache=str(cache), npm_config_userconfig="/dev/null",
-                           npm_config_globalconfig="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                env.update(npm_config_cache=str(cache),
+                           npm_config_userconfig=str(artifact_dir / "user.npmrc"),
+                           npm_config_globalconfig=str(artifact_dir / "global.npmrc"),
+                           GIT_CONFIG_NOSYSTEM="1",
                            GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
                 _run_install([
                     str(npm), "install", "--prefix", str(prefix), "--ignore-scripts",
@@ -1094,13 +1178,7 @@ def install_npm(tool: dict, *, toolchain: str) -> None:
         metadata = _json_file(manifest)
         if metadata.get("name") != tool["package"] or metadata.get("version") != tool["version"]:
             _fail("npm installed identity")
-        bins = metadata.get("bin")
-        if isinstance(bins, str):
-            bins = {tool["package"].split("/")[-1]: bins}
-        selected = bins.get(tool["bin"]) if isinstance(bins, dict) else None
-        if not isinstance(selected, str):
-            _fail("npm bin")
-        target = package_root.joinpath(*_parts(selected, leading_dot=True))
+        target = package_root.joinpath(*_npm_bin(metadata, tool))
         resolved = _contained(package_root, target)
         _immutable(resolved, executable=True)
         if not stat.S_ISREG(target.lstat().st_mode):
@@ -1307,7 +1385,7 @@ def probe(payload: dict) -> dict:
     Return only the first logical tool and a fixed reason, never child output.
     """
     for check in payload["tools"]:
-        name = _name(check["name"])
+        name = _logical_name(check["name"])
         if os.getuid() != 1002 or os.getgid() != 1002:
             return {"name": name, "reason": "uid"}
         try:

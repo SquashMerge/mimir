@@ -28,20 +28,30 @@ def npm_tool():
 
 
 @pytest.fixture
-def npm_boundary(filesystem, monkeypatch):
+def npm_boundary(filesystem, monkeypatch, tmp_path):
     tool = npm_tool()
+    source = tarball(tmp_path, [
+        ("package/package.json", "file", json.dumps({
+            "name": tool["package"], "version": tool["version"],
+            "bin": {"fixture-cli": "cli.js"},
+        }).encode(), 0o644),
+        ("package/cli.js", "file", b"#!/usr/bin/node\n", 0o755),
+    ])
+    artifact = source.read_bytes()
+    tool["integrity"] = "sha512-" + base64.b64encode(hashlib.sha512(artifact).digest()).decode()
     calls = []
     metadata = {"name": tool["package"], "version": tool["version"],
                 "dist": {"integrity": tool["integrity"],
                          "tarball": "https://registry.npmjs.org/fixture.tgz"}}
     state = SimpleNamespace(tool=tool, metadata=metadata, calls=calls,
-                            artifact=b"verified tarball", installed_bin="cli.js",
-                            process=None)
+                            artifact=artifact, original_artifact=artifact,
+                            installed_bin="cli.js", metadata_bytes=None, process=None)
     monkeypatch.setattr(installer, "_executable", lambda path: calls.append(("executable", path)))
 
     def open_https(host, path, timeout):
         calls.append(("fetch", host, path))
-        data = (json.dumps(metadata).encode() if path.startswith("/%40")
+        data = ((state.metadata_bytes if state.metadata_bytes is not None
+                 else json.dumps(metadata).encode()) if path.startswith("/%40")
                 else state.artifact)
         return Connection(), Response(data)
 
@@ -77,7 +87,7 @@ def test_npm_verified_tarball_precedes_install(filesystem, npm_boundary):
         installer.install_npm(state.tool, toolchain="node")
     assert not any(call[0] == "run" for call in state.calls)
     assert not list(filesystem.root.iterdir())
-    state.artifact = b"verified tarball"
+    state.artifact = state.original_artifact
     installer.install_npm(state.tool, toolchain="node")
     assert [call[0] for call in state.calls][-3:] == ["fetch", "fetch", "run"]
     assert (filesystem.alias / "fixture-cli").is_symlink()
@@ -119,12 +129,140 @@ def test_npm_registry_response_bounds(filesystem, npm_boundary, monkeypatch, bou
     assert not list(filesystem.root.iterdir())
 
 
+def pinned_npm_artifact(state, data):
+    state.artifact = data
+    state.tool["integrity"] = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+    state.metadata["dist"]["integrity"] = state.tool["integrity"]
+
+
+@pytest.mark.parametrize("url", [None, 42, [], {}, True])
+def test_npm_registry_tarball_type_refused(filesystem, npm_boundary, url):
+    npm_boundary.metadata["dist"]["tarball"] = url
+    with pytest.raises(installer.InstallerError, match="npm metadata identity"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_npm_registry_duplicate_json_refused(filesystem, npm_boundary, nested):
+    raw = json.dumps(npm_boundary.metadata).encode()
+    if nested:
+        raw = raw.replace(b'"dist": {', b'"dist": {"tarball":"https://registry.npmjs.org/a",')
+    else:
+        raw = raw.replace(b'"name":', b'"name":"ignored","name":', 1)
+    npm_boundary.metadata_bytes = raw
+    with pytest.raises(installer.InstallerError, match="metadata duplicate"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+
+
+@pytest.mark.parametrize("data", [b"valid digest but not an archive", b"\x1f\x8bcorrupt"])
+def test_npm_preflight_malformed_archive(filesystem, npm_boundary, data):
+    pinned_npm_artifact(npm_boundary, data)
+    with pytest.raises(installer.InstallerError, match="archive"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("bad", [
+    "wrong-name", "wrong-version", "duplicate-name", "duplicate-bin", "duplicate-nested",
+    "missing-bin", "bin-traversal", "bin-absolute", "missing-manifest",
+    "manifest-link", "missing-file", "bin-link", "bin-hardlink", "bin-directory",
+    "wrong-root", "second-root", "root-file", "traversal", "absolute", "duplicate-member",
+    "escaping-link", "dangling-link", "cyclic-link", "link-parent-traversal", "fifo",
+])
+def test_npm_preflight_package_graph_refusals(filesystem, npm_boundary, tmp_path, bad):
+    metadata = {"name": npm_boundary.tool["package"], "version": "1.2.3",
+                "bin": {"fixture-cli": "cli.js"}}
+    if bad == "wrong-name":
+        metadata["name"] = "other"
+    elif bad == "wrong-version":
+        metadata["version"] = "2.0.0"
+    elif bad == "missing-bin":
+        metadata["bin"] = {}
+    elif bad == "bin-traversal":
+        metadata["bin"]["fixture-cli"] = "../cli.js"
+    elif bad == "bin-absolute":
+        metadata["bin"]["fixture-cli"] = "/bin/sh"
+    raw = json.dumps(metadata).encode()
+    if bad == "duplicate-name":
+        raw = raw.replace(b'"name":', b'"name":"other","name":', 1)
+    elif bad == "duplicate-bin":
+        raw = raw.replace(b'"fixture-cli":', b'"fixture-cli":"other.js","fixture-cli":')
+    elif bad == "duplicate-nested":
+        raw = raw[:-1] + b',"unused":{"key":1,"key":2}}'
+    entries = [("package/package.json", "file", raw, 0o644),
+               ("package/cli.js", "file", b"#!/usr/bin/node\n", 0o755)]
+    if bad == "missing-manifest":
+        entries.pop(0)
+    elif bad == "manifest-link":
+        entries[0] = ("package/package.json", "symlink", "metadata.json", 0o777)
+        entries.append(("package/metadata.json", "file", raw, 0o644))
+    elif bad == "missing-file":
+        entries.pop()
+    elif bad in ("bin-link", "bin-hardlink"):
+        entries[1] = ("package/cli.js",
+                      "symlink" if bad == "bin-link" else "hardlink",
+                      "other.js" if bad == "bin-link" else "package/other.js", 0o777)
+        entries.append(("package/other.js", "file", b"fixture", 0o755))
+    elif bad == "bin-directory":
+        entries[1] = ("package/cli.js", "dir", b"", 0o755)
+    elif bad == "wrong-root":
+        entries = [(name.replace("package/", "other/", 1), kind, data, mode)
+                   for name, kind, data, mode in entries]
+    elif bad == "second-root":
+        entries.append(("other/", "dir", b"", 0o755))
+    elif bad == "root-file":
+        entries = [("package", "file", raw, 0o644)]
+    elif bad == "traversal":
+        entries.append(("package/../outside", "file", b"fixture", 0o644))
+    elif bad == "absolute":
+        entries.append(("/outside", "file", b"fixture", 0o644))
+    elif bad == "duplicate-member":
+        entries.append(entries[1])
+    elif bad == "escaping-link":
+        entries.append(("package/link", "symlink", "../outside", 0o777))
+    elif bad == "dangling-link":
+        entries.append(("package/link", "symlink", "absent", 0o777))
+    elif bad == "cyclic-link":
+        entries.append(("package/link", "symlink", "link", 0o777))
+    elif bad == "link-parent-traversal":
+        entries.extend([("package/pivot", "symlink", "absent", 0o777),
+                        ("package/link", "symlink", "pivot/../cli.js", 0o777)])
+    elif bad == "fifo":
+        entries.append(("package/fifo", "fifo", b"", 0o644))
+    pinned_npm_artifact(npm_boundary, tarball(tmp_path, entries).read_bytes())
+    with pytest.raises(installer.InstallerError):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("bound,value", [
+    ("FILE_LIMIT", 8), ("EXPANSION_LIMIT", 900), ("MEMBER_LIMIT", 1),
+])
+def test_npm_preflight_expansion_bounds(filesystem, npm_boundary, monkeypatch, bound, value):
+    monkeypatch.setattr(installer, bound, value)
+    with pytest.raises(installer.InstallerError, match="archive"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
 @pytest.mark.parametrize("toolchain,npm", [
     ("node", "/usr/local/bin/npm"), ("rust", "/usr/bin/npm"), ("python", "/usr/bin/npm"),
 ])
 def test_npm_install_path_and_staging_access(filesystem, npm_boundary, monkeypatch, toolchain, npm):
     ownership = {}
     events = []
+    configs_seen = []
     monkeypatch.setattr(installer.os, "chown",
                         lambda path, uid, gid, **kw: ownership.update({Path(path): (uid, gid)}))
     state = npm_boundary
@@ -147,12 +285,22 @@ def test_npm_install_path_and_staging_access(filesystem, npm_boundary, monkeypat
         assert prefix == filesystem.root / "fixture/npm"
         assert ownership[prefix] == (1002, 1002)
         assert stat.S_IMODE(prefix.stat().st_mode) == 0o700
-        assert artifact.read_bytes() == b"verified tarball"
+        assert artifact.read_bytes() == state.original_artifact
         for directory in (artifact.parent, artifact.parent.parent):
             assert ownership[directory] == (0, 1002)
             assert stat.S_IMODE(directory.stat().st_mode) == 0o710
         assert ownership[artifact] == (0, 1002)
         assert stat.S_IMODE(artifact.stat().st_mode) == 0o640
+        configs = [Path(kwargs["env"][key]) for key in
+                   ("npm_config_userconfig", "npm_config_globalconfig")]
+        configs_seen.extend(configs)
+        assert configs[0] != configs[1]
+        assert not os.path.samefile(*configs)
+        for config in configs:
+            assert config.parent == artifact.parent
+            assert config.read_bytes() == b""
+            assert ownership[config] == (0, 1002)
+            assert stat.S_IMODE(config.stat().st_mode) == 0o640
         home = Path(kwargs["env"]["HOME"])
         assert home != artifact.parent and not artifact.is_relative_to(home)
         for directory in [home, *home.iterdir()]:
@@ -171,6 +319,7 @@ def test_npm_install_path_and_staging_access(filesystem, npm_boundary, monkeypat
     assert stat.S_IMODE((filesystem.root / "fixture/npm").stat().st_mode) == 0o755
     assert {p.name for p in filesystem.root.iterdir()} == {"fixture"}
     assert {p.name for p in filesystem.alias.iterdir()} == {"fixture-cli"}
+    assert all(not path.exists() for path in configs_seen)
 
 
 def test_npm_dependency_and_lifecycle_policy(filesystem, npm_boundary, monkeypatch):
@@ -191,7 +340,9 @@ def test_npm_dependency_and_lifecycle_policy(filesystem, npm_boundary, monkeypat
         "npm_config_globalconfig", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
         "GIT_TERMINAL_PROMPT",
     }
-    assert env["npm_config_userconfig"] == env["npm_config_globalconfig"] == "/dev/null"
+    assert env["npm_config_userconfig"] != env["npm_config_globalconfig"]
+    assert not Path(env["npm_config_userconfig"]).exists()
+    assert not Path(env["npm_config_globalconfig"]).exists()
     assert env["PATH"] == installer.FIXED_PATH and env["GIT_TERMINAL_PROMPT"] == "0"
     assert not Path(env["HOME"]).exists()
     assert (filesystem.root / "fixture/npm/package-lock.json").is_file()
@@ -346,6 +497,69 @@ def test_rust_post_install_validation(filesystem, rust_boundary, failure):
         installer.install_rust({"kind": "rustup-component", "name": "clippy"},
                                toolchain="rust", toolchain_version="1.86.0")
     assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("component", list(installer.RUST_PROXIES))
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("target", [
+    "missing", "regular", "escape", "wrong-target", "escape-anchor", "file-dot", "file-slash",
+])
+def test_rust_proxy_component_traversal_refused(filesystem, rust_boundary, component, when, target):
+    rust_boundary.component = component
+    command = installer.RUST_PROXIES[component][0]
+    proxy = filesystem.cargo / command
+    if target == "regular":
+        (filesystem.cargo / "pivot").write_text("not a directory")
+        (filesystem.cargo / "pivot").chmod(0o644)
+    elif target in ("escape", "escape-anchor"):
+        (filesystem.other / "child").mkdir(mode=0o755)
+        (filesystem.cargo / "pivot").symlink_to(str(filesystem.other / "child"))
+        if target == "escape-anchor":
+            os.link(filesystem.cargo / "rustup", filesystem.other / "rustup")
+        else:
+            (filesystem.other / "rustup").write_text("wrong executable")
+            (filesystem.other / "rustup").chmod(0o755)
+    elif target == "wrong-target":
+        directory = filesystem.cargo / "nested"
+        directory.mkdir(mode=0o755)
+        (directory / "child").mkdir(mode=0o755)
+        (directory / "rustup").write_text("wrong executable")
+        (directory / "rustup").chmod(0o755)
+        (filesystem.cargo / "pivot").symlink_to("nested/child")
+
+    def replace():
+        proxy.unlink(missing_ok=True)
+        if target in ("file-dot", "file-slash"):
+            proxy.symlink_to("rustup/." if target == "file-dot" else "rustup/")
+        else:
+            proxy.symlink_to(("missing" if target == "missing" else "pivot") + "/../rustup")
+
+    if when == "before":
+        replace()
+    else:
+        rust_boundary.after = replace
+    with pytest.raises(installer.InstallerError):
+        installer.install_rust({"kind": "rustup-component", "name": component},
+                               toolchain="rust", toolchain_version="1.86.0")
+    assert len(rust_boundary.calls) == (0 if when == "before" else 2)
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("component", list(installer.RUST_PROXIES))
+@pytest.mark.parametrize("absolute", [False, True])
+def test_rust_proxy_real_contained_parent_traversal(filesystem, rust_boundary, component, absolute):
+    rust_boundary.component = component
+    (filesystem.cargo / "directory").mkdir(mode=0o755)
+    for command in installer.RUST_PROXIES[component]:
+        target = "directory/../rustup"
+        if absolute:
+            target = str(filesystem.cargo / target)
+        (filesystem.cargo / command).symlink_to(target)
+    installer.install_rust({"kind": "rustup-component", "name": component},
+                           toolchain="rust", toolchain_version="1.86.0")
+    assert len(rust_boundary.calls) == 2
+    for command in installer.RUST_PROXIES[component]:
+        assert (filesystem.alias / command).is_symlink()
 
 
 def uv_tool():
@@ -509,6 +723,62 @@ def test_uv_metadata_discovery_does_not_execute_package_code(filesystem, uv_boun
     assert (filesystem.alias / "fixture-cli").is_symlink()
 
 
+@pytest.mark.parametrize("kind", ["npm", "uv-tool"])
+@pytest.mark.parametrize("length", [129, 214])
+def test_package_logical_name_install_and_named_probe(
+        filesystem, npm_boundary, uv_boundary, monkeypatch, kind, length):
+    tool = npm_boundary.tool if kind == "npm" else uv_boundary.tool
+    tool["name"] = "a" * length
+    if kind == "npm":
+        monkeypatch.setattr(installer, "_run_install", npm_boundary.populate)
+    installer.install({"tools": [tool], "toolchain": "python", "toolchain_version": "3.12.0",
+                       "uv_version": "0.11.0"})
+    private = filesystem.root / tool["name"] / "bin" / tool["bin"]
+    alias = filesystem.alias / tool["bin"]
+    assert private.is_symlink() and alias.resolve() == private.resolve()
+    monkeypatch.setattr(installer.os, "getuid", lambda: 1002)
+    monkeypatch.setattr(installer.os, "getgid", lambda: 1002)
+    launched = []
+
+    def popen(argv, **kwargs):
+        launched.append(argv)
+        return SimpleNamespace(wait=lambda **kw: 17)
+
+    monkeypatch.setattr(installer.subprocess, "Popen", popen)
+    monkeypatch.setattr(installer, "_retire", lambda process: None)
+    assert installer.probe({"tools": [{
+        "name": tool["name"], "prefix": [str(alias)], "target": str(private),
+        "version_args": ["--version"],
+    }]}) == {"name": tool["name"], "reason": "exit"}
+    assert launched == [[str(alias), "--version"]]
+
+
+@pytest.mark.parametrize("kind", ["npm", "uv-tool"])
+@pytest.mark.parametrize("name", ["a" * 215, "with+plus", "Uppercase", "../escape"])
+def test_package_logical_name_refusals(filesystem, npm_boundary, uv_boundary, kind, name):
+    tool = npm_boundary.tool if kind == "npm" else uv_boundary.tool
+    tool["name"] = name
+    with pytest.raises(installer.InstallerError, match="logical name policy"):
+        installer.install({"tools": [tool], "toolchain": "python", "uv_version": "0.11.0"})
+    with pytest.raises(installer.InstallerError, match="logical name policy"):
+        installer._tool_root(tool)
+    with pytest.raises(installer.InstallerError, match="logical name policy"):
+        installer.probe({"tools": [{"name": name, "prefix": ["fixture-cli"]}]})
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["npm", "uv-tool", "archive"])
+def test_logical_names_do_not_expand_command_limit(filesystem, kind):
+    tool = {"kind": kind, "name": "a" * 128, "commands": ["a" * 128]}
+    installer.check_collisions([tool])
+    tool["commands"] = ["a" * 129]
+    if kind == "archive":
+        tool["name"] = tool["commands"][0]
+    with pytest.raises(installer.InstallerError, match="command policy"):
+        installer.check_collisions([tool])
+
+
 @pytest.mark.parametrize("failure", ["timeout", "exit"])
 def test_package_process_retired_before_failure(monkeypatch, failure):
     events = []
@@ -530,20 +800,28 @@ def test_package_process_retired_before_failure(monkeypatch, failure):
     assert events == ["wait", "retired"]
 
 
-@pytest.mark.parametrize("adapter", ["npm", "uv"])
-def test_package_process_failure_cleans_staging(filesystem, monkeypatch, adapter, npm_boundary,
-                                               uv_boundary):
+@pytest.mark.parametrize("adapter,toolchain", [
+    ("npm", "node"), ("npm", "rust"), ("npm", "python"), ("uv", "python"),
+])
+def test_package_process_failure_cleans_staging(filesystem, monkeypatch, adapter, toolchain,
+                                               npm_boundary, uv_boundary):
+    configs = []
+
     def fail(*args, **kwargs):
+        if adapter == "npm":
+            configs.extend(Path(args[1][key]) for key in
+                           ("npm_config_userconfig", "npm_config_globalconfig"))
         raise installer.InstallerError("install exit")
 
     monkeypatch.setattr(installer, "_run_install", fail)
     with pytest.raises(installer.InstallerError, match="install exit"):
         if adapter == "npm":
-            installer.install_npm(npm_boundary.tool, toolchain="node")
+            installer.install_npm(npm_boundary.tool, toolchain=toolchain)
         else:
             installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
     assert not list(filesystem.root.iterdir())
     assert not list(filesystem.alias.iterdir())
+    assert all(not path.exists() for path in configs)
 
 
 @pytest.mark.parametrize("bad", [
