@@ -1,0 +1,600 @@
+"""Declaration and Git object fixtures; no network, checkout, or installer inputs."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from copy import deepcopy
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from mimir_cultivate import project_tools as module
+
+
+HASH = "a" * 64
+SRI = "sha512-" + base64.b64encode(b"a" * 64).decode()
+NPM = {"kind": "npm", "package": "@scope/example", "version": "1.2.3", "integrity": SRI}
+UV = {"kind": "uv-tool", "package": "Example_Python", "version": "1.2.3",
+      "hashes": ["sha256:" + HASH],
+      "dependency": [{"package": "Some.Dependency", "version": "2.0rc1",
+                      "hashes": ["sha256:" + HASH]}]}
+ARCHIVE = {"kind": "archive", "name": "example-native", "url": "https://example.org/tool.tgz",
+           "sha256": HASH, "bin": "bin/example"}
+RUST = {"kind": "rustup-component", "name": "clippy"}
+
+
+def declaration(*rows, version=1):
+    lines = ["version = " + json.dumps(version)]
+    for row in rows:
+        lines.append("[[tool]]")
+        lines.extend(key + " = " + json.dumps(value) for key, value in row.items()
+                     if key != "dependency")
+        deps = row.get("dependency", [])
+        if not isinstance(deps, list) or not all(isinstance(dep, dict) for dep in deps):
+            lines.append("dependency = " + json.dumps(deps))
+            continue
+        for dep in deps:
+            lines.append("[[tool.dependency]]")
+            lines.extend(key + " = " + json.dumps(value) for key, value in dep.items())
+    return ("\n".join(lines) + "\n").encode()
+
+
+def parse(content, **kwargs):
+    return module.parse_project_tools(
+        content, toolchain=kwargs.get("toolchain", "rust"),
+        toolchain_version=kwargs.get("toolchain_version", "1.88.0"),
+        uv_version=kwargs.get("uv_version", "0.11.0"),
+    )
+
+
+@pytest.mark.parametrize("kind", ["npm", "archive", "uv-main", "uv-dependency"])
+def test_missing_hash_refused(kind):
+    row = deepcopy({"npm": NPM, "archive": ARCHIVE, "uv-main": UV, "uv-dependency": UV}[kind])
+    if kind == "uv-dependency":
+        del row["dependency"][0]["hashes"]
+        location = r"tool\[0\]\.dependency\[0\]\.hashes"
+    else:
+        field = {"npm": "integrity", "archive": "sha256", "uv-main": "hashes"}[kind]
+        del row[field]
+        location = rf"tool\[0\]\.{field}"
+    with pytest.raises(module.ProjectToolsError, match=location):
+        parse(declaration(row))
+
+
+@pytest.fixture
+def github(monkeypatch):
+    monkeypatch.delenv("MIMIR_CULTIVATE_BRANCH", raising=False)
+    content = declaration(NPM)
+    sha = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+    commit, tree = "c" * 40, "d" * 40
+    responses = {
+        "": {"default_branch": "release/tools"},
+        "/git/ref/heads/release%2Ftools": {
+            "ref": "refs/heads/release/tools", "object": {"type": "commit", "sha": commit}},
+        "/git/commits/" + commit: {"sha": commit, "tree": {"sha": tree}},
+        "/git/trees/" + tree + "?recursive=1": {
+            "sha": tree, "truncated": False, "tree": [
+                {"path": ".mimir", "mode": "040000", "type": "tree", "sha": "e" * 40},
+                {"path": module.DECLARATION_PATH, "mode": "100644", "type": "blob",
+                 "sha": sha, "size": len(content)},
+            ]},
+        "/git/blobs/" + sha: {"sha": sha, "size": len(content), "encoding": "base64",
+                              "content": base64.b64encode(content).decode()},
+    }
+    calls = []
+
+    def request(url, token):
+        assert token == "fixture-token"
+        prefix = "https://api.github.com/repos/owner/repo"
+        assert url.startswith(prefix)
+        route = url[len(prefix):]
+        calls.append(route)
+        assert route in responses, route
+        response = responses[route]
+        return response if isinstance(response, tuple) else (200, deepcopy(response))
+
+    def snapshot(requested=None, saved=None):
+        return module.resolve_repository_snapshot(
+            "owner/repo", requested, saved, "fixture-token", request=request)
+
+    return responses, calls, request, snapshot, content
+
+
+def test_default_explicit_and_saved_branch(github, monkeypatch):
+    responses, calls, request, snapshot, content = github
+    default = snapshot()
+    assert calls[0] == ""
+    assert (default.repository, default.branch, default.commit, default.tree_sha) == (
+        "owner/repo", "release/tools", "c" * 40, "d" * 40)
+    assert isinstance(default.tree, tuple)
+    with pytest.raises(FrozenInstanceError):
+        default.branch = "other"
+    with pytest.raises(FrozenInstanceError):
+        default.tree[0].path = "other"
+
+    for requested, saved, env, chosen in [
+        ("explicit", "saved", "environment", "explicit"),
+        (None, "saved", "environment", "environment"),
+        (None, "saved", None, "saved"),
+    ]:
+        if env is None:
+            monkeypatch.delenv("MIMIR_CULTIVATE_BRANCH", raising=False)
+        else:
+            monkeypatch.setenv("MIMIR_CULTIVATE_BRANCH", env)
+        responses["/git/ref/heads/" + chosen] = {
+            "ref": "refs/heads/" + chosen,
+            "object": {"type": "commit", "sha": "c" * 40},
+        }
+        calls.clear()
+        assert snapshot(requested, saved).branch == chosen
+        assert calls[0] == "/git/ref/heads/" + chosen
+        assert "" not in calls
+    assert module.read_project_tools(default, "fixture-token", request=request) == content
+
+
+@pytest.mark.parametrize("branch", [
+    "", "HEAD", "@", "refs/heads/main", "refs/pull/1/head", "pull/1/head", "pulls/1",
+    "pr/123", "a" * 40, "abcdef0", "/main", "main/", "main.", "main..x", "a//b",
+    ".hidden", "a/.hidden", "a.lock", "a/b.lock", "a@{b", "-main", "bad name",
+    "bad\nname", "bad~name", "bad^name", "bad:name", "bad?name", "bad*name",
+    "bad[name", "bad\\name", "a" * 256,
+])
+def test_branch_ref_refusals(github, branch):
+    _, calls, _, snapshot, _ = github
+    with pytest.raises(module.ProjectToolsError, match="branch"):
+        snapshot(branch)
+    assert calls == []
+
+
+@pytest.mark.parametrize("route,field,value", [
+    ("/git/ref/heads/release%2Ftools", "ref", "refs/heads/wrong"),
+    ("/git/ref/heads/release%2Ftools", "object", {"type": "tag", "sha": "c" * 40}),
+    ("/git/ref/heads/release%2Ftools", "object", {"type": "commit", "sha": "main"}),
+    ("/git/ref/heads/release%2Ftools", "object", None),
+    ("/git/commits/" + "c" * 40, "sha", "b" * 40),
+    ("/git/commits/" + "c" * 40, "tree", {"sha": "not-a-sha"}),
+    ("/git/commits/" + "c" * 40, "tree", None),
+])
+def test_branch_object_refusals(github, route, field, value):
+    responses, _, _, snapshot, _ = github
+    responses[route][field] = value
+    with pytest.raises(module.ProjectToolsError):
+        snapshot()
+
+
+@pytest.mark.parametrize("repository", [
+    "https://user:SECRET@example.org/repo", "../repo", "owner/../repo", "owner",
+    "owner/repo?token=SECRET", "/owner/repo", "owner/repo\n", "owner/..",
+])
+def test_repository_identity_refusals(repository):
+    def unexpected(*args):
+        pytest.fail("invalid identity reached GitHub")
+
+    with pytest.raises(module.ProjectToolsError) as error:
+        module.resolve_repository_snapshot(repository, "main", None, None, request=unexpected)
+    assert "SECRET" not in str(error.value)
+
+
+@pytest.mark.parametrize("case", [
+    "truncated", "missing-truncated", "tree-identity", "missing-list", "duplicate",
+    "parent-symlink", "parent-regular", "missing-parent", "file-symlink", "submodule",
+    "file-directory", "oversize", "negative-size", "bool-size", "missing-size",
+    "bad-mode", "bad-sha", "non-dict", "dotdot", "file-ancestor",
+])
+def test_declaration_tree_refusals(github, case):
+    responses, calls, _, snapshot, _ = github
+    listing = responses["/git/trees/" + "d" * 40 + "?recursive=1"]
+    parent, file = listing["tree"]
+    if case == "truncated":
+        listing["truncated"] = True
+    elif case == "missing-truncated":
+        del listing["truncated"]
+    elif case == "tree-identity":
+        listing["sha"] = "f" * 40
+    elif case == "missing-list":
+        del listing["tree"]
+    elif case == "duplicate":
+        listing["tree"].append(deepcopy(file))
+    elif case == "parent-symlink":
+        parent.update(type="blob", mode="120000", size=5)
+    elif case == "parent-regular":
+        parent.update(type="blob", mode="100644", size=5)
+    elif case == "missing-parent":
+        listing["tree"].remove(parent)
+    elif case == "file-symlink":
+        file["mode"] = "120000"
+    elif case == "submodule":
+        file.update(type="commit", mode="160000")
+    elif case == "file-directory":
+        file.update(type="tree", mode="040000")
+    elif case == "oversize":
+        file["size"] = 65537
+    elif case == "negative-size":
+        file["size"] = -1
+    elif case == "bool-size":
+        file["size"] = True
+    elif case == "missing-size":
+        del file["size"]
+    elif case == "bad-mode":
+        file["mode"] = "100664"
+    elif case == "bad-sha":
+        file["sha"] = "moving"
+    elif case == "non-dict":
+        listing["tree"].append(None)
+    elif case == "dotdot":
+        file["path"] = ".mimir/../tools.toml"
+    elif case == "file-ancestor":
+        listing["tree"].append({**file, "path": ".mimir/tools.toml/child"})
+    with pytest.raises(module.ProjectToolsError):
+        snapshot()
+    assert not any(route.startswith("/git/blobs/") for route in calls)
+
+
+def test_declaration_absence_requires_complete_success(github):
+    responses, calls, request, snapshot, _ = github
+    route = "/git/trees/" + "d" * 40 + "?recursive=1"
+    responses[route]["tree"] = []
+    resolved = snapshot()
+    assert module.read_project_tools(resolved, "fixture-token", request=request) is None
+    assert not any(call.startswith("/git/blobs/") for call in calls)
+    responses[route] = (404, {})
+    with pytest.raises(module.ProjectToolsError):
+        snapshot()
+
+
+def test_blob_identity_and_movement(github):
+    responses, calls, request, snapshot, content = github
+    resolved = snapshot()
+    # A moving branch does not change any subsequent request or byte identity.
+    responses["/git/ref/heads/release%2Ftools"]["object"]["sha"] = "b" * 40
+    calls.clear()
+    sha = resolved.tree[1].sha
+    blob = responses["/git/blobs/" + sha]
+    blob["content"] = "\n".join(blob["content"][i:i + 60]
+                                for i in range(0, len(blob["content"]), 60)) + "\n"
+    assert module.read_project_tools(resolved, "fixture-token", request=request) == content
+    assert calls == ["/git/blobs/" + sha]
+    tools = module.resolve_project_tools(resolved, content, toolchain="rust",
+                                         toolchain_version="1.88.0", uv_version="0.11.0")
+    assert tools.sha256 == hashlib.sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("case", [
+    "sha", "size", "bool-size", "encoding", "base64", "extra-whitespace", "encoded-limit",
+    "different-bytes", "wrong-length", "404", "non-object",
+])
+def test_blob_refusals(github, case):
+    responses, _, request, snapshot, content = github
+    resolved = snapshot()
+    route = "/git/blobs/" + resolved.tree[1].sha
+    blob = responses[route]
+    if case == "sha":
+        blob["sha"] = "f" * 40
+    elif case == "size":
+        blob["size"] += 1
+    elif case == "bool-size":
+        blob["size"] = True
+    elif case == "encoding":
+        blob["encoding"] = "utf-8"
+    elif case == "base64":
+        blob["content"] = "not!base64"
+    elif case == "extra-whitespace":
+        blob["content"] += " "
+    elif case == "encoded-limit":
+        blob["content"] = "A" * (65536 * 2 + 1)
+    elif case == "different-bytes":
+        blob["content"] = base64.b64encode(content.replace(b"1.2.3", b"2.0.0")).decode()
+    elif case == "wrong-length":
+        blob["content"] = base64.b64encode(content + b"\n").decode()
+    elif case == "404":
+        responses[route] = (404, {"content": "SECRET"})
+    elif case == "non-object":
+        responses[route] = (200, [])
+    with pytest.raises(module.ProjectToolsError) as error:
+        module.read_project_tools(resolved, "fixture-token", request=request)
+    assert "SECRET" not in str(error.value)
+
+
+def test_blob_requires_utf8(github):
+    responses, _, request, snapshot, _ = github
+    content = b"\xff"
+    sha = hashlib.sha1(b"blob 1\0" + content).hexdigest()
+    file = responses["/git/trees/" + "d" * 40 + "?recursive=1"]["tree"][1]
+    file.update(sha=sha, size=1)
+    responses["/git/blobs/" + sha] = {
+        "sha": sha, "size": 1, "encoding": "base64",
+        "content": base64.b64encode(content).decode(),
+    }
+    with pytest.raises(module.ProjectToolsError, match="UTF-8"):
+        module.read_project_tools(snapshot(), "fixture-token", request=request)
+
+
+def test_remote_errors_do_not_echo_secrets(github):
+    _, _, _, snapshot, _ = github
+
+    def failed(*args):
+        raise OSError("SECRET signed URL https://user:password@example.org")
+
+    resolved = snapshot()
+    for operation in [
+        lambda: module.resolve_repository_snapshot("owner/repo", "main", None, None, request=failed),
+        lambda: module.read_project_tools(resolved, None, request=failed),
+    ]:
+        with pytest.raises(module.ProjectToolsError) as error:
+            operation()
+        assert "SECRET" not in str(error.value)
+        assert "password" not in str(error.value)
+
+
+@pytest.mark.parametrize("route", [
+    "", "/git/ref/heads/release%2Ftools", "/git/commits/" + "c" * 40,
+    "/git/trees/" + "d" * 40 + "?recursive=1",
+])
+@pytest.mark.parametrize("status", [401, 403, 404, 500])
+def test_remote_failure_never_means_absent(github, route, status):
+    responses, _, _, snapshot, _ = github
+    responses[route] = (status, {"message": "SECRET"})
+    with pytest.raises(module.ProjectToolsError) as error:
+        snapshot()
+    assert "SECRET" not in str(error.value)
+
+
+def test_schema_acceptance_and_refusal():
+    tools = parse(declaration(NPM, RUST, UV, ARCHIVE))
+    npm, rust, uv, archive = tools
+    assert isinstance(npm, module.NpmTool)
+    assert (npm.name, npm.package, npm.bin, npm.version_args) == (
+        "scope--example", "@scope/example", "example", ("--version",))
+    assert isinstance(rust, module.RustupComponentTool)
+    assert (rust.name, rust.toolchain_version, rust.commands, rust.version_prefix) == (
+        "clippy", "1.88.0", ("cargo-clippy", "clippy-driver"), ("cargo", "clippy"))
+    assert isinstance(uv, module.UvTool)
+    assert (uv.name, uv.package, uv.bin, uv.interpreter) == (
+        "example-python", "example-python", "example-python", "/usr/local/bin/python")
+    assert uv.dependency == (
+        module.PythonRequirement("some-dependency", "2.0rc1", ("sha256:" + HASH,)),)
+    assert isinstance(archive, module.ArchiveTool)
+    assert (archive.commands, archive.bin, archive.strip_components) == (
+        ("example-native",), "bin/example", 0)
+    for tool in tools:
+        with pytest.raises(FrozenInstanceError):
+            tool.name = "changed"
+    assert parse(b"version = 1\n") == ()
+    assert parse(b"version = 1\ntool = []\n") == ()
+    assert parse(declaration({**NPM, "name": "logical", "bin": "actual", "version_args": []}))[0].commands == ("actual",)
+    assert parse(declaration({**NPM, "version": "1.2.3-rc.1+build.1"}))[0].version == "1.2.3-rc.1+build.1"
+    assert parse(declaration({**UV, "version": "1.2a1.post2.dev3"}))[0].version == "1.2a1.post2.dev3"
+    assert parse(declaration({**ARCHIVE, "version_args": ["-version", "$(touch /outside)", "; true"]}))[0].version_args == (
+        "-version", "$(touch /outside)", "; true")
+    assert parse(declaration(NPM), uv_version="99.0.0")
+
+
+@pytest.mark.parametrize("content", [
+    b"", b"version = true", b'version = "1"', b"version = 2", b"version = 1.0",
+    b"version = 1\nother = true", b"version = 1\ntool = 1", b"version = 1\ntool = [1]",
+    b"version = 1\ntool = {}", b"\xff", b"version = 1\nx = [",
+    b'version = 1\nsecret = "SECRET" !',
+    b"version = 1\n" + b"#" * 65536,
+    declaration(*[NPM] * 33),
+])
+def test_document_shape_refusals(content):
+    with pytest.raises(module.ProjectToolsError, match=r"\.mimir/tools.toml:") as error:
+        parse(content)
+    assert "SECRET" not in str(error.value)
+
+
+def test_document_bounds_and_syntax_location():
+    content = b"version = 1\n#" + b"x" * (65536 - len(b"version = 1\n#"))
+    assert len(content) == 65536
+    assert parse(content) == ()
+    with pytest.raises(module.ProjectToolsError, match="65536"):
+        parse(content + b"x")
+    with pytest.raises(module.ProjectToolsError, match=r"line 2, column"):
+        parse(b"version = 1\nbroken = !SECRET")
+    assert parse(declaration({**NPM, "version_args": ["x" * 256] * 16}))[0].version_args == (
+        "x" * 256,) * 16
+
+
+@pytest.mark.parametrize("row,field,value", [
+    (NPM, "kind", "unknown"), (NPM, "kind", 1), (NPM, "kind", ["npm"]),
+    (NPM, "unexpected", "SECRET"), (RUST, "version", "1.2.3"),
+    (NPM, "package", "UPPER"), (NPM, "package", "npm:other"),
+    (NPM, "package", "@scope/"), (NPM, "package", "https://example.org"),
+    (NPM, "package", "a" * 215), (NPM, "package", True),
+    *[(NPM, "version", value) for value in [
+        "*", "^1.2.3", "~1.2.3", "latest", "1.2", "v1.2.3", "01.2.3",
+        "1.2.3-01", "1.2.3 ", "https://example.org", 123,
+    ]],
+    *[(NPM, "integrity", value) for value in [
+        "", "sha512-wrong", "sha256-" + HASH, SRI + " " + SRI,
+        SRI.rstrip("="), SRI + "\n", 123,
+    ]],
+    *[(UV, "version", value) for value in [
+        "*", ">=1.2", "1!2.0", "1.0+local", "v1.0", "1.0.*", "1.0; python_version",
+        "1.0.dev1.post2", "https://example.org", "--index-url",
+    ]],
+    *[(UV, "package", value) for value in [
+        "example[extra]", "name @ https://example.org", "-r/file", "name;marker", ".name",
+    ]],
+    *[(UV, "hashes", value) for value in [
+        [], [HASH], ["sha256:" + "A" * 64], ["sha256:" + HASH] * 2, "sha256:" + HASH,
+        [True], ["sha512:" + HASH],
+    ]],
+    (UV, "dependency", "requirements"), (UV, "dependency", [True]),
+    (UV, "dependency", [{"package": "dep", "version": "1.0", "hashes": ["sha256:" + HASH],
+                         "index": "https://example.org"}]),
+    (UV, "dependency", [{"package": "dep", "version": "*", "hashes": ["sha256:" + HASH]}]),
+    (UV, "dependency", [{"package": "dep", "version": "1.0", "hashes": []}]),
+    (RUST, "name", "llvm-tools-preview"), (RUST, "name", "cargo"),
+    *[(ARCHIVE, "url", value) for value in [
+        "http://example.org/tool", "file:///tmp/tool", "https://user:SECRET@example.org/tool",
+        "https://example.org:444/tool", "https://example.org/tool#SECRET", "https:///tool",
+        "https://bad_host/tool", "https://example.org:bad/tool", "https://example.org/a b",
+        "https://example.org\\evil/tool",
+    ]],
+    (ARCHIVE, "sha256", "A" * 64), (ARCHIVE, "sha256", "a" * 63),
+    (ARCHIVE, "strip_components", True), (ARCHIVE, "strip_components", -1),
+    (ARCHIVE, "strip_components", 17), (ARCHIVE, "strip_components", "1"),
+])
+def test_schema_field_refusals(row, field, value):
+    with pytest.raises(module.ProjectToolsError, match=r"tool\[0\]") as error:
+        parse(declaration({**row, field: value}))
+    assert "SECRET" not in str(error.value)
+
+
+@pytest.mark.parametrize("row", [NPM, UV, ARCHIVE, RUST])
+def test_required_fields(row):
+    required = {
+        "npm": ["kind", "package", "version", "integrity"],
+        "uv-tool": ["kind", "package", "version", "hashes"],
+        "archive": ["kind", "name", "url", "sha256", "bin"],
+        "rustup-component": ["kind", "name"],
+    }
+    for key in required[row["kind"]]:
+        omitted = {field: value for field, value in row.items() if field != key}
+        with pytest.raises(module.ProjectToolsError, match=rf"tool\[0\]\.{key}"):
+            parse(declaration(omitted))
+
+
+@pytest.mark.parametrize("row", [NPM, UV, ARCHIVE, RUST])
+@pytest.mark.parametrize("args", [
+    "--version", None, [1], [""], ["--version\n"], ["x" * 257], ["x"] * 17,
+    ["\x7f"], ["\x85"], ["é" * 129],
+])
+def test_version_args_refusals(row, args):
+    # JSON null is not TOML, so this case also checks sanitized syntax refusal.
+    with pytest.raises(module.ProjectToolsError):
+        parse(declaration({**row, "version_args": args}))
+
+
+@pytest.mark.parametrize("component,commands,prefix", [
+    ("clippy", ("cargo-clippy", "clippy-driver"), ("cargo", "clippy")),
+    ("rustfmt", ("cargo-fmt", "rustfmt"), ("rustfmt",)),
+    ("rust-analyzer", ("rust-analyzer",), ("rust-analyzer",)),
+])
+def test_rust_components(component, commands, prefix):
+    tool, = parse(declaration({**RUST, "name": component}))
+    assert tool.commands == commands
+    assert tool.version_prefix == prefix
+    for toolchain in ["node", "python"]:
+        with pytest.raises(module.ProjectToolsError, match="Rust"):
+            parse(declaration({**RUST, "name": component}), toolchain=toolchain)
+
+
+def test_uv_reviewed_version_and_closure():
+    with pytest.raises(module.ProjectToolsError, match="reviewed uv"):
+        parse(declaration(UV), uv_version="0.13.10")
+    for package in ["Example.Python", "EXAMPLE--python"]:
+        row = deepcopy(UV)
+        row["dependency"][0]["package"] = package
+        with pytest.raises(module.ProjectToolsError, match="duplicate normalized"):
+            parse(declaration(row))
+    row = deepcopy(UV)
+    row["dependency"].append({**row["dependency"][0], "package": "some_dependency"})
+    with pytest.raises(module.ProjectToolsError, match="duplicate normalized"):
+        parse(declaration(row))
+    row["dependency"] = [
+        {"package": "z-last", "version": "1.0", "hashes": ["sha256:" + "b" * 64, "sha256:" + HASH]},
+        {"package": "a-first", "version": "2.0", "hashes": ["sha256:" + HASH]},
+    ]
+    tool, = parse(declaration(row))
+    assert [dep.package for dep in tool.dependency] == ["a-first", "z-last"]
+    assert tool.dependency[1].hashes == ("sha256:" + HASH, "sha256:" + "b" * 64)
+    assert parse(declaration({**UV, "dependency": []}))[0].dependency == ()
+
+
+def test_names_commands_and_duplicates():
+    for name in ["Upper", "../escape", "a/b", "", "-start", "a" * 215, "a b"]:
+        with pytest.raises(module.ProjectToolsError, match="name"):
+            parse(declaration({**NPM, "name": name}))
+    for command in ["Upper", "../escape", "a/b", "", "-start", "a" * 129, "a b", "a\\b"]:
+        for row in [NPM, UV]:
+            with pytest.raises(module.ProjectToolsError, match="bin"):
+                parse(declaration({**row, "bin": command}))
+    for command in ["uv", "node", "python", "cargo", "cargo-clippy", "gh", "opencode"]:
+        with pytest.raises(module.ProjectToolsError, match="reserved"):
+            parse(declaration({**NPM, "bin": command}))
+    for rows in [
+        [NPM, {**ARCHIVE, "name": "scope--example"}],
+        [NPM, {**UV, "bin": "example"}],
+        [RUST, {**NPM, "name": "clippy"}],
+        [UV, {**NPM, "name": "example-python"}],
+    ]:
+        with pytest.raises(module.ProjectToolsError, match="duplicate"):
+            parse(declaration(*rows))
+    tool, = parse(declaration({**NPM, "name": "logical", "bin": "actual+cli"}))
+    assert tool.name == "logical" and tool.commands == ("actual+cli",)
+
+
+def test_archive_file_itself_schema():
+    tool, = parse(declaration({**ARCHIVE, "bin": "."}))
+    assert (tool.bin, tool.strip_components, tool.commands) == (".", 0, ("example-native",))
+    assert parse(declaration({**ARCHIVE, "bin": ".", "strip_components": 0}))[0] == tool
+    with pytest.raises(module.ProjectToolsError, match="strip_components"):
+        parse(declaration({**ARCHIVE, "bin": ".", "strip_components": 1}))
+    jdk, = parse(declaration({**ARCHIVE, "name": "java", "bin": "bin/java",
+                             "strip_components": 1, "version_args": ["-version"]}))
+    assert (jdk.bin, jdk.strip_components, jdk.version_args) == ("bin/java", 1, ("-version",))
+
+
+@pytest.mark.parametrize("member", [
+    "/bin/tool", "../tool", "bin/../tool", "./tool", "bin/./tool", "bin//tool",
+    "bin/tool/", "C:/tool", "//server/tool", r"bin\tool", "a/" * 32 + "tool",
+    "é" * 513, "bin/\nfile",
+])
+def test_archive_member_path_refusals(member):
+    with pytest.raises(module.ProjectToolsError, match="bin"):
+        parse(declaration({**ARCHIVE, "bin": member}))
+
+
+def test_normalized_payload_and_record(github):
+    _, _, _, snapshot, _ = github
+    resolved_snapshot = snapshot()
+    content = declaration(NPM, RUST, UV, ARCHIVE)
+    resolved = module.resolve_project_tools(
+        resolved_snapshot, content, toolchain="rust", toolchain_version="1.88.0",
+        uv_version="0.11.0")
+    record = resolved.to_record()
+    assert {key: value for key, value in record.items() if key != "tools"} == {
+        "version": 1, "path": ".mimir/tools.toml", "repository": "owner/repo",
+        "branch": "release/tools", "commit": "c" * 40,
+        "sha256": hashlib.sha256(content).hexdigest(),
+    }
+    assert [tool["name"] for tool in record["tools"]] == [
+        "scope--example", "clippy", "example-python", "example-native"]
+    assert record["tools"][0] == {
+        "kind": "npm", "name": "scope--example", "package": "@scope/example",
+        "version": "1.2.3", "integrity": SRI, "bin": "example", "commands": ["example"],
+        "version_prefix": ["example"], "version_args": ["--version"],
+    }
+    assert record["tools"][1] == {
+        "kind": "rustup-component", "name": "clippy", "component": "clippy",
+        "toolchain_version": "1.88.0", "commands": ["cargo-clippy", "clippy-driver"],
+        "version_prefix": ["cargo", "clippy"], "version_args": ["--version"],
+    }
+    assert record["tools"][2]["dependency"] == [
+        {"package": "some-dependency", "version": "2.0rc1", "hashes": ["sha256:" + HASH]}]
+    assert record["tools"][2]["interpreter"] == "/usr/local/bin/python"
+    assert record["tools"][3]["bin"] == "bin/example"
+    assert resolved.to_payload() == {
+        **record, "toolchain": "rust", "toolchain_version": "1.88.0", "uv_version": "0.11.0"}
+    assert json.loads(json.dumps(resolved.to_payload())) == resolved.to_payload()
+    # Callers receive fresh JSON containers, not mutable references into frozen models.
+    record["tools"][0]["version_args"].append("changed")
+    assert resolved.tools[0].version_args == ("--version",)
+    assert resolved.to_record()["tools"][0]["version_args"] == ["--version"]
+    absent = module.resolve_project_tools(
+        resolved_snapshot, None, toolchain="node", toolchain_version="22.16.0",
+        uv_version="unreviewed-but-unused")
+    empty = module.resolve_project_tools(
+        resolved_snapshot, b"version = 1\n", toolchain="python",
+        toolchain_version="3.11.11", uv_version="unreviewed-but-unused")
+    assert absent.to_record()["sha256"] is None
+    assert empty.to_record()["sha256"] == hashlib.sha256(b"version = 1\n").hexdigest()
+    assert absent.to_record()["tools"] == empty.to_record()["tools"] == []
+    commented = module.resolve_project_tools(
+        resolved_snapshot, content + b"# comment\n", toolchain="rust",
+        toolchain_version="1.88.0", uv_version="0.11.0")
+    assert commented.tools == resolved.tools and commented.sha256 != resolved.sha256
