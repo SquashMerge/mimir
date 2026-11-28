@@ -49,6 +49,108 @@ def parse(content, **kwargs):
     )
 
 
+def test_drift_absent_record_added(tmp_path, github):
+    responses, calls, request, snapshot, content = github
+    resolved = snapshot()
+    record = module.resolve_project_tools(
+        resolved, None, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
+    ).to_record()
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "slug": "owner/repo", "branch": "release/tools", "project_tools": record,
+    }))
+    (tmp_path / "manifest.json").chmod(0o600)
+
+    result = module.describe_project_tools_drift(tmp_path, token="fixture-token", request=request)
+    assert result["state"] == "added"
+    assert result["old_sha256"] is None
+    assert result["new_sha256"] == hashlib.sha256(declaration(NPM)).hexdigest()
+
+
+@pytest.mark.parametrize("change", [
+    None, "version", "path", "repository", "branch", "commit", "sha256", "tools",
+    "null-with-tools", "missing-field", "extra-field", "commands", "version-prefix",
+    "interpreter", "component", "rust-version", "missing-hash", "unknown-kind",
+    "duplicate-name", "duplicate-command", "version-args", "unsafe-url", "outer-kind",
+])
+def test_drift_normalized_record_validation(tmp_path, github, change):
+    responses, calls, request, snapshot, content = github
+    resolved = snapshot()
+    normalized = module.resolve_project_tools(
+        resolved, declaration(NPM, UV, ARCHIVE, RUST), toolchain="rust",
+        toolchain_version="1.88.0", uv_version="0.11.0",
+    ).to_record()
+    record = {"slug": "owner/repo", "branch": "release/tools",
+              "toolchain": "rust", "toolchain_version": "1.88.0",
+              "project_tools": normalized}
+    if change in {"version", "path", "repository", "branch", "commit", "sha256", "tools"}:
+        normalized[change] = {
+            "version": True, "path": "other", "repository": "other/repo",
+            "branch": "other", "commit": "unknown", "sha256": False, "tools": {},
+        }[change]
+    elif change == "null-with-tools":
+        normalized["sha256"] = None
+    elif change == "missing-field":
+        del normalized["sha256"]
+    elif change == "extra-field":
+        normalized["extra"] = True
+    elif change == "commands":
+        normalized["tools"][0]["commands"] = ["other"]
+    elif change == "version-prefix":
+        normalized["tools"][0]["version_prefix"] = ["other"]
+    elif change == "interpreter":
+        normalized["tools"][1]["interpreter"] = "/tmp/python"
+    elif change == "component":
+        normalized["tools"][3]["component"] = "other"
+    elif change == "rust-version":
+        normalized["tools"][3]["toolchain_version"] = "1.89.0"
+    elif change == "missing-hash":
+        del normalized["tools"][1]["dependency"][0]["hashes"]
+    elif change == "unknown-kind":
+        normalized["tools"][0]["kind"] = "shell"
+    elif change == "duplicate-name":
+        normalized["tools"][1]["name"] = normalized["tools"][0]["name"]
+    elif change == "duplicate-command":
+        normalized["tools"][1]["bin"] = normalized["tools"][0]["bin"]
+    elif change == "version-args":
+        normalized["tools"][0]["version_args"] = ["\nsecret"]
+    elif change == "unsafe-url":
+        normalized["tools"][2]["url"] = "https://secret@example.org"
+    elif change == "outer-kind":
+        record["toolchain"] = "node"
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    calls.clear()
+    result = module.describe_project_tools_drift(tmp_path, token="fixture-token", request=request)
+    assert result["state"] == ("changed" if change is None else "invalid-record")
+    if change is not None:
+        assert not calls
+
+
+def test_drift_is_content_comparison_not_current_install_validation(tmp_path, github):
+    responses, calls, request, snapshot, content = github
+    resolved = snapshot()
+    normalized = module.resolve_project_tools(
+        resolved, None, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
+    ).to_record()
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({
+        "slug": "owner/repo", "branch": "release/tools", "project_tools": normalized,
+    }))
+    path.chmod(0o600)
+    invalid_toml = b"not a valid install declaration\n"
+    blob = hashlib.sha1(b"blob " + str(len(invalid_toml)).encode() + b"\0" + invalid_toml).hexdigest()
+    entry = responses["/git/trees/" + "d" * 40 + "?recursive=1"]["tree"][1]
+    entry.update(sha=blob, size=len(invalid_toml))
+    responses["/git/blobs/" + blob] = {
+        "sha": blob, "size": len(invalid_toml), "encoding": "base64",
+        "content": base64.b64encode(invalid_toml).decode(),
+    }
+    result = module.describe_project_tools_drift(tmp_path, token="fixture-token", request=request)
+    assert result["state"] == "added"
+    assert result["new_sha256"] == hashlib.sha256(invalid_toml).hexdigest()
+
+
 @pytest.mark.parametrize("kind", ["npm", "archive", "uv-main", "uv-dependency"])
 def test_missing_hash_refused(kind):
     row = deepcopy({"npm": NPM, "archive": ARCHIVE, "uv-main": UV, "uv-dependency": UV}[kind])
