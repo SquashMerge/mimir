@@ -2661,6 +2661,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('src/records.rs::tests::works', '(package(=fixture) & kind(lib) & test(=records::tests::works))'),
     ('src/records/mod.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/lib.rs', '(package(=fixture) & kind(lib))'),
+    ('src/lib.rs::native_records::borrowed_witness_tests::checksum', '(package(=fixture) & kind(lib) & test(=native_records::borrowed_witness_tests::checksum))'),
     ('crates/dir-name/tests/native_records.rs', '(package(=actual-package) & kind(test) & binary(=native_records))'),
     ('crates/dir-name/src/records.rs::works', '(package(=actual-package) & kind(lib) & test(=records::works))'),
 ])
@@ -2670,6 +2671,38 @@ def test_nextest_selector_mapping(tmp_path, selector, expected):
         (directory / 'src/lib.rs').write_text('')
         (directory / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
     assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-E', expected)
+
+
+@pytest.mark.parametrize('declaration,tests_allowed,lib_allowed', [
+    ('[[bin]]\nname = "tool"\npath = "src/bin/tool.rs"\n', True, True),
+    ('[[example]]\nname = "demo"\npath = "examples/demo.rs"\n', True, True),
+    ('[lib]\nname = "renamed"\n', True, False),
+    ('[lib]\npath = "other.rs"\n', True, False),
+    ('[lib]\ndoctest = false\n', True, True),
+    ('[[test]]\nname = "other"\npath = "tests/other.rs"\n', True, True),
+    ('[[test]]\nname = "x"\npath = "custom.rs"\n', False, True),
+    ('[[test]]\nname = "renamed"\npath = "tests/x.rs"\n', False, True),
+    ('[[test]]\nname = "renamed"\npath = "./tests/x.rs"\n', False, True),
+    ('autotests = false\n', False, True),
+])
+def test_nextest_target_declarations_only_affect_selected_kind(
+    tmp_path, declaration, tests_allowed, lib_allowed,
+):
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src/lib.rs').write_text('')
+    (tmp_path / 'Cargo.toml').write_text(
+        '[package]\nname = "fixture"\nversion = "0.1.0"\n' + declaration)
+    for selector, allowed, expression in (
+        ('tests/x.rs::f', tests_allowed,
+         '(package(=fixture) & kind(test) & binary(=x) & test(=f))'),
+        ('src/lib.rs::m::f', lib_allowed,
+         '(package(=fixture) & kind(lib) & test(=m::f))'),
+    ):
+        if allowed:
+            assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-E', expression)
+        else:
+            with pytest.raises(repository.ProjectTestRefusal, match='cannot be mapped'):
+                repository._nextest_selector_arguments(tmp_path, (selector,))
 
 
 @pytest.mark.parametrize('selector', [
@@ -2686,7 +2719,13 @@ def test_nextest_unmappable_selector_refused(tmp_path, selector):
 
 
 @pytest.mark.asyncio
-async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch):
+@pytest.mark.parametrize('selector,derived', [
+    ('tests/native.rs::missing', False),
+    ('src/native_records_borrowed_witness_tests.rs', True),
+    ('src/lib.rs::native_records::borrowed_witness_tests::missing', False),
+    ('crates/member/src/flat_tests.rs', True),
+])
+async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch, selector, derived):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from mimir_cultivate.setup import rust_focused_test_suites
 
@@ -2694,6 +2733,11 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch):
     root = state.checkout_lease.path
     (root / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
     (root / 'tests/native.rs').write_text('')
+    for directory in (root, root / 'crates/member'):
+        (directory / 'src').mkdir(parents=True)
+        (directory / 'src/lib.rs').write_text('')
+        (directory / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+    (root / selector.partition('::')[0]).write_text('')
     binaries = tmp_path / 'bin'
     binaries.mkdir()
     cargo = binaries / 'cargo'
@@ -2707,10 +2751,14 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch):
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
-    ).execute(('tests/native.rs::missing',))
+    ).execute((selector,))
     assert not result.ok and result.returncode == 4
     assert result.code == 'tests_failed'
     assert 'No tests matched the selectors' in result.stderr
+    assert ('derived module path matched no tests' in result.stderr) is derived
+    if derived:
+        assert 'src/lib.rs::<module::path::test_name>' in result.stderr
+        assert 'failing test names CI reports' in result.stderr
 
 
 @pytest.mark.asyncio
@@ -2737,9 +2785,17 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     root = state.checkout_lease.path
     (root / 'Cargo.toml').write_text(
         '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n'
-        '[workspace]\nmembers = ["crates/member"]\n')
-    (root / 'src').mkdir()
-    (root / 'src/lib.rs').write_text('mod records;\n')
+        '[workspace]\nmembers = ["crates/member"]\n'
+        '[[bin]]\nname = "tool"\npath = "src/bin/tool.rs"\n'
+        '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n')
+    (root / 'src/bin').mkdir(parents=True)
+    (root / 'src/bin/tool.rs').write_text('fn main() {}\n')
+    (root / 'examples').mkdir()
+    (root / 'examples/demo.rs').write_text('fn main() {}\n')
+    (root / 'src/lib.rs').write_text(
+        'mod records;\n#[path = "native_records_borrowed_witness_tests.rs"] mod native_records;\n')
+    (root / 'src/native_records_borrowed_witness_tests.rs').write_text(
+        'mod borrowed_witness_tests { #[test] fn checksum() {} }\n')
     (root / 'src/records.rs').write_text('#[test] fn selected() {}\n')
     (root / 'tests/native_records.rs').write_text('#[test] fn selected() {}\n')
     (root / 'tests/other.rs').write_text('#[test] fn unselected() { panic!("must not run"); }\n')
@@ -2771,6 +2827,7 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     for selector in (
         'tests/native_records.rs', 'tests/native_records.rs::selected',
         'src/records.rs', 'src/records.rs::selected',
+        'src/lib.rs::native_records::borrowed_witness_tests::checksum',
         'crates/member/tests/native_records.rs', 'crates/member/src/records.rs::selected',
     ):
         result = await executor.execute((selector,), suite='focused')
@@ -2781,6 +2838,10 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     result = await executor.execute(('tests/native_records.rs::missing',), suite='focused')
     assert not result.ok and result.returncode == 4
     assert 'No tests matched the selectors' in result.stderr
+    result = await executor.execute(('src/native_records_borrowed_witness_tests.rs',), suite='focused')
+    assert not result.ok and result.returncode == 4
+    assert 'derived module path matched no tests' in result.stderr
+    assert 'src/lib.rs::<module::path::test_name>' in result.stderr
 
 
 @pytest.mark.parametrize("key,value", [

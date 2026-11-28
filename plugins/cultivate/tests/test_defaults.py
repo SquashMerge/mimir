@@ -146,6 +146,9 @@ def test_rust_remediation_uses_focused_suite(name):
     assert "without the heavy lease" in text
     assert "./tools/verify" in text
     assert "shell `cargo test`" in text
+    assert "src/lib.rs::<module::path::test_name>" in text
+    assert "failing test names CI reports" in text
+    assert "`#[path]`-mounted modules" in text
 
 
 def test_current_tracker_poller_release_inventory_is_complete():

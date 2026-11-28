@@ -180,6 +180,10 @@ For each repo in `GITHUB_REPOS`:
   ids and translated to package-qualified nextest filtersets, never raw path
   name filters. Conventional integration targets and library module paths are
   supported; unmappable/custom targets are refused. Zero matches remains a failure.
+  Select lib tests by full test path via `src/lib.rs::<module::path::test_name>`
+  (prefix `crates/<crate>/` for workspace members), using the failing test names CI
+  reports. This works for any file layout, including `#[path]`-mounted modules,
+  whose module path cannot be derived from the source filename.
   Do not fall back to shell `cargo test`.
   Without selectors, omit the suite to run the configured default (`./tools/verify`
   when configured); do not pass selectors to that full-verification script.

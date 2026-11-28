@@ -5554,9 +5554,8 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
             refuse()
         if not isinstance(package, str) or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) is None:
             refuse()
-        # Explicit target declarations may rename or remap a source path.
-        if config.get("test") or config.get("lib") or config.get("bin"):
-            refuse()
+        # Only declarations affecting the selected kind can remap its target.
+        # Binary/example targets do not change library or integration tests.
         if separator and (not node or any(
             re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", segment) is None
             for segment in node.split("::")
@@ -5568,10 +5567,24 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
         if parts[0] == "tests" and len(parts) == 2:
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stem) is None or config["package"].get("autotests") is False:
                 refuse()
+            targets = config.get("test", [])
+            if not isinstance(targets, list):
+                refuse()
+            for target in targets:
+                if not isinstance(target, dict):
+                    refuse()
+                target_path = target.get("path")
+                if target.get("name") == stem or (
+                    isinstance(target_path, str) and Path(target_path).as_posix() == "/".join(parts)
+                ):
+                    refuse()
             expression = f"package(={package}) & kind(test) & binary(={stem})"
             if separator:
                 expression += f" & test(={node})"
         elif parts[0] == "src" and (package_root / "src/lib.rs").is_file():
+            library = config.get("lib", {})
+            if not isinstance(library, dict) or "name" in library or "path" in library:
+                refuse()
             module = parts[1:-1] + ([] if stem in {"lib", "mod"} else [stem])
             if stem == "main" or "bin" in module or any(
                 re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", segment) is None for segment in module
@@ -6185,7 +6198,18 @@ class RepoProjectTests:
             )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(leg_summaries) - 1] and result.exit_code == 4:
-                stderr = "No tests matched the selectors (cargo nextest exit 4).\n" + stderr
+                diagnostic = "No tests matched the selectors (cargo nextest exit 4).\n"
+                if any(
+                    (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
+                    and "/src/" in f"/{path}" and not path.endswith("/lib.rs")
+                    for selector in selected
+                ):
+                    diagnostic += (
+                        "The derived module path matched no tests; #[path]-mounted modules may use a different path. "
+                        "Select library tests by full test path using src/lib.rs::<module::path::test_name> "
+                        "(prefix crates/<crate>/ for workspace members), using the failing test names CI reports.\n"
+                    )
+                stderr = diagnostic + stderr
             code = "tests_failed"
             if result.output_overflow:
                 # Preserve the exit distinction without treating truncated evidence
