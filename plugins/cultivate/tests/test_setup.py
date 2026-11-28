@@ -32,6 +32,43 @@ REAL_SECRET = installer._secret
 REAL_FIELD = installer._field
 
 
+def snapshot_response(url, files=None, *, sha=SHA, modes=None):
+    """Serve a complete immutable Git inventory for setup's offline boundary."""
+    files = files or {}
+    modes = modes or {}
+    tree_sha = "b" * 40
+    if re.fullmatch(r"/repos/[^/]+/[^/]+", urlsplit(url).path):
+        return 200, {"permissions": {"push": True}, "default_branch": "main"}
+    if "/git/ref/heads/" in url:
+        branch = unquote(url.split("/git/ref/heads/", 1)[1])
+        return 200, {"ref": "refs/heads/" + branch,
+                     "object": {"sha": sha, "type": "commit"}}
+    if "/git/commits/" in url:
+        assert url.endswith("/git/commits/" + sha)
+        return 200, {"sha": sha, "tree": {"sha": tree_sha}}
+    blobs = {}
+    entries = {}
+    for path, text in files.items():
+        content = text.encode()
+        digest = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+        blobs[digest] = content
+        entries[path] = {"path": path, "type": "blob", "mode": modes.get(path, "100644"),
+                         "size": len(content), "sha": digest}
+        for parent in Path(path).parents:
+            if parent.as_posix() != ".":
+                name = parent.as_posix()
+                entries[name] = {"path": name, "type": "tree", "mode": "040000", "sha": "c" * 40}
+    if "/git/trees/" in url:
+        assert url.endswith("/git/trees/" + tree_sha + "?recursive=1")
+        return 200, {"sha": tree_sha, "truncated": False, "tree": list(entries.values())}
+    if "/git/blobs/" in url:
+        digest = url.rsplit("/", 1)[1]
+        content = blobs[digest]
+        return 200, {"sha": digest, "size": len(content), "encoding": "base64",
+                     "content": base64.b64encode(content).decode()}
+    return None
+
+
 @pytest.mark.parametrize("provider", ["codex-plus", "openai", "anthropic"])
 def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, provider):
     """The oracle was captured before the subscription-route renderer changes."""
@@ -110,6 +147,13 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
         "optional = {'worklink_base', 'review_tests', 'auto_review', 'worklink_gate', 'quick_gate_command', 'test_suites'}")
     expected["provision.py"]["text"] = provision
     manifest = json.loads(expected["manifest.json"]["text"])
+    # Match the new field's insertion position without relaxing the byte oracle.
+    pairs = list(manifest.items())
+    pairs.insert(next(i for i, (key, _) in enumerate(pairs) if key == "auto_review"),
+                 ("project_tools", {"version": 1, "path": ".mimir/tools.toml",
+                                    "repository": "org/repo", "branch": "main",
+                                    "commit": SHA, "sha256": None, "tools": []}))
+    manifest = dict(pairs)
     manifest["generated_sha256"]["provision.py"] = hashlib.sha256(provision.encode()).hexdigest()
     expected["manifest.json"]["text"] = json.dumps(manifest, indent=2) + "\n"
     import difflib
@@ -998,6 +1042,9 @@ def test_setup_is_idempotent_and_keeps_secrets_out_of_output(tmp_path, monkeypat
 
     def request(url, token):
         assert token == github_secret
+        response = snapshot_response(url, {"tools/verify": ""}, modes={"tools/verify": "100755"})
+        if response is not None:
+            return response
         if url.endswith("/user"):
             return 200, {"login": "bot"}
         if url.endswith("/repos/org/repo"):
@@ -1227,11 +1274,10 @@ def setup_environment(tmp_path, monkeypatch):
 
     def request(url, token):
         state['requests'].append(url)
-        if '/git/trees/' in url:
-            return 200, {'tree': [
-                {'path': path, 'type': 'blob', 'mode': '100644', 'size': len(text.encode())}
-                for path, text in state['repository_files'].items()
-            ]}
+        response = snapshot_response(url, state['repository_files'], sha=state['sha'],
+                                     modes=state.get('repository_modes'))
+        if response is not None:
+            return response
         if '/contents/' in url:
             path = unquote(urlsplit(url).path.split('/contents/', 1)[1])
             text = state['repository_files'].get(path)
@@ -1243,6 +1289,8 @@ def setup_environment(tmp_path, monkeypatch):
     def run(argv, *, cwd):
         assert cwd == deploy
         calls.append(argv)
+        if argv[:2] == ['docker', 'run']:
+            return json.dumps(state.get('project_tools_probe', {'ok': True}))
         if argv[:2] == ['docker', 'build'] and 'Dockerfile.toolchain' in argv:
             state['toolchain_builds'].append((deploy / 'Dockerfile.toolchain').read_text())
         if argv[-1] == installer._OPENCODE_DAEMON_PROBE:
@@ -2565,7 +2613,9 @@ def test_docker_failure_names_step_without_secrets(tmp_path, monkeypatch, step):
     monkeypatch.setattr(installer, '_verify_script', lambda *a: None)
 
     def request(url, token):
-        return 200, {'tree': []}
+        response = snapshot_response(url)
+        assert response is not None, url
+        return response
 
     def run(argv, *, cwd):
         if argv[-3:] == ['ps', '-q', 'agent']:
@@ -2599,7 +2649,9 @@ def test_image_build_failure_shows_redacted_build_output(tmp_path, monkeypatch, 
     monkeypatch.setattr(installer, '_verify_script', lambda *a: None)
 
     def request(url, token):
-        return 200, {'tree': []}
+        response = snapshot_response(url)
+        assert response is not None, url
+        return response
 
     def run(argv, *, cwd):
         if argv[-3:] == ['ps', '-q', 'agent']:
@@ -4314,6 +4366,19 @@ def test_provision_clones_before_declaring_and_preserves_identity(tmp_path, monk
 @pytest.mark.parametrize('sccache', [False, True])
 def test_worklink_base_and_config_reconcile_with_real_git(tmp_path, monkeypatch, toolchain, host, sccache):
     from functools import partial
+    # Effective Git config includes command-scope environment overrides, which
+    # outrank the local identity this test provisions. Own all Git inputs for
+    # these fixture repositories rather than inheriting the operator's publisher.
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GH_USER_NAME", "trellisbot-squashmerge")
+    monkeypatch.setenv("GH_USER_EMAIL", "trellisbot@example.com")
     monkeypatch.setattr(installer, '_provision_worklink', partial(
         installer._provision_worklink, toolchain=toolchain, sccache=sccache, sccache_cache_size='30G',
         model_spec="claude-code:sonnet" if host == "claude_code" else None))
@@ -5260,6 +5325,9 @@ def test_push_probe_controls_agent_start(tmp_path, monkeypatch, capsys, push_ok,
 
     def request(url, token):
         assert token == "fixture-token"
+        response = snapshot_response(url)
+        if response is not None:
+            return response
         if url.endswith("/user"):
             return 200, {"login": "bot"}
         if url.endswith("/repos/org/repo"):
@@ -5385,6 +5453,9 @@ def test_digestless_deployment_adds_tracker_after_failed_provision_then_reruns_w
     ]
 
     def request(url, token):
+        response = snapshot_response(url)
+        if response is not None:
+            return response
         if url.endswith("/user"):
             return 200, {"login": "bot"}
         if url.endswith("/repos/org/repo"):

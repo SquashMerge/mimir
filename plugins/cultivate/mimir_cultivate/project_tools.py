@@ -11,6 +11,7 @@ import stat
 import tomllib
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Callable, Literal
 from urllib.parse import quote, urlsplit
@@ -215,6 +216,36 @@ def resolve_project_tools(snapshot: RepositorySnapshot, content: bytes | None, *
         snapshot, None if content is None else hashlib.sha256(content).hexdigest(),
         tools, toolchain, toolchain_version, uv_version,
     )
+
+
+def _project_tools_command(operation: str, payload: dict[str, object]) -> list[str]:
+    source = resources.files(__package__).joinpath("project_tools_installer.py").read_bytes()
+    encoded_source = base64.b64encode(source).decode("ascii")
+    bootstrap = (
+        "import base64,sys,types; "
+        "program=types.ModuleType('mimir_project_tools'); "
+        "sys.modules[program.__name__]=program; namespace=program.__dict__; "
+        f"exec(compile(base64.b64decode({encoded_source!r}),"
+        "'<mimir-project-tools>','exec'),namespace); "
+        "raise SystemExit(namespace['main']([sys.argv[1],''.join(sys.argv[2:])]))"
+    )
+    encoded_payload = base64.b64encode(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    # A bounded declaration can still exceed execve's per-argument limit after
+    # JSON/base64 encoding. Reassemble chunks only inside the isolated bootstrap.
+    chunks = [encoded_payload[start:start + 32768] for start in range(0, len(encoded_payload), 32768)]
+    return ["/usr/local/bin/python", "-I", "-S", "-c", bootstrap, operation, *chunks]
+
+
+def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
+    """Render content-addressed instructions with no checkout or image imports."""
+    if tools.sha256 is None:
+        return ""
+    layer = 'LABEL io.mimir.project-tools.sha256=' + json.dumps(tools.sha256) + "\n"
+    if tools.tools:
+        layer += "RUN " + json.dumps(_project_tools_command("install", tools.to_payload())) + "\n"
+    return layer
 
 
 def _fail(location: str, message: str) -> None:
