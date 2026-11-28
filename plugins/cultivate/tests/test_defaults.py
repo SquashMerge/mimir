@@ -26,8 +26,8 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2247-merged-rust-focused-tests"
-CI_WATCH_RELEASE = "2247-merged-rust-focused-tests"
+GITHUB_POLLER_RELEASE = "2247-rust-selected-target-guidance"
+CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
