@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 from types import SimpleNamespace
@@ -17,6 +18,604 @@ import zipfile
 import pytest
 
 from mimir_cultivate import project_tools_installer as installer
+
+
+def npm_tool():
+    return {"kind": "npm", "name": "fixture", "package": "@example/fixture",
+            "version": "1.2.3", "integrity": "sha512-" + base64.b64encode(
+                hashlib.sha512(b"verified tarball").digest()).decode(),
+            "bin": "fixture-cli", "commands": ["fixture-cli"]}
+
+
+@pytest.fixture
+def npm_boundary(filesystem, monkeypatch):
+    tool = npm_tool()
+    calls = []
+    metadata = {"name": tool["package"], "version": tool["version"],
+                "dist": {"integrity": tool["integrity"],
+                         "tarball": "https://registry.npmjs.org/fixture.tgz"}}
+    state = SimpleNamespace(tool=tool, metadata=metadata, calls=calls,
+                            artifact=b"verified tarball", installed_bin="cli.js",
+                            process=None)
+    monkeypatch.setattr(installer, "_executable", lambda path: calls.append(("executable", path)))
+
+    def open_https(host, path, timeout):
+        calls.append(("fetch", host, path))
+        data = (json.dumps(metadata).encode() if path.startswith("/%40")
+                else state.artifact)
+        return Connection(), Response(data)
+
+    monkeypatch.setattr(installer, "_open_https", open_https)
+
+    def run(argv, env, **kwargs):
+        calls.append(("run", argv, env, kwargs))
+        if state.process:
+            state.process(argv, env, kwargs)
+        prefix = Path(argv[argv.index("--prefix") + 1])
+        package = prefix / "node_modules" / tool["package"]
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(json.dumps({
+            "name": tool["package"], "version": tool["version"],
+            "bin": {"fixture-cli": state.installed_bin, "unselected": "other.js"},
+        }))
+        (package / "cli.js").write_text("#!/usr/bin/node\n")
+        (package / "cli.js").chmod(0o755)
+        (package / "other.js").write_text("unselected")
+        (prefix / "package-lock.json").write_text('{"lockfileVersion":3}')
+        return b""
+
+    state.real_run = installer._run_install
+    state.populate = run
+    monkeypatch.setattr(installer, "_run_install", run)
+    return state
+
+
+def test_npm_verified_tarball_precedes_install(filesystem, npm_boundary):
+    state = npm_boundary
+    state.artifact = b"tampered tarball"
+    with pytest.raises(installer.InstallerError, match="download digest"):
+        installer.install_npm(state.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in state.calls)
+    assert not list(filesystem.root.iterdir())
+    state.artifact = b"verified tarball"
+    installer.install_npm(state.tool, toolchain="node")
+    assert [call[0] for call in state.calls][-3:] == ["fetch", "fetch", "run"]
+    assert (filesystem.alias / "fixture-cli").is_symlink()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "wrong"), ("version", "9.0.0"), ("dist", {}),
+    ("dist", {"integrity": "wrong", "tarball": "https://registry.npmjs.org/a"}),
+    ("dist", {"tarball": "https://private.example/a"}),
+])
+def test_npm_registry_metadata_policy(filesystem, npm_boundary, field, value):
+    npm_boundary.metadata[field] = value
+    with pytest.raises(installer.InstallerError, match="npm metadata identity"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    fetch = next(call for call in npm_boundary.calls if call[0] == "fetch")
+    assert fetch[1:] == ("registry.npmjs.org", "/%40example%2Ffixture/1.2.3")
+    assert not list(filesystem.root.iterdir())
+
+
+@pytest.mark.parametrize("url", [
+    "http://registry.npmjs.org/a", "https://other.example/a",
+    "https://secret@registry.npmjs.org/a", "https://registry.npmjs.org:444/a",
+])
+def test_npm_registry_tarball_host_policy(filesystem, npm_boundary, url):
+    npm_boundary.metadata["dist"]["tarball"] = url
+    with pytest.raises(installer.InstallerError, match="https"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+
+
+@pytest.mark.parametrize("bound", ["METADATA_LIMIT", "NPM_LIMIT"])
+def test_npm_registry_response_bounds(filesystem, npm_boundary, monkeypatch, bound):
+    # Responses intentionally omit Content-Length, exercising the actual reads.
+    monkeypatch.setattr(installer, bound, 8)
+    with pytest.raises(installer.InstallerError, match="download size"):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not any(call[0] == "run" for call in npm_boundary.calls)
+    assert not list(filesystem.root.iterdir())
+
+
+@pytest.mark.parametrize("toolchain,npm", [
+    ("node", "/usr/local/bin/npm"), ("rust", "/usr/bin/npm"), ("python", "/usr/bin/npm"),
+])
+def test_npm_install_path_and_staging_access(filesystem, npm_boundary, monkeypatch, toolchain, npm):
+    ownership = {}
+    events = []
+    monkeypatch.setattr(installer.os, "chown",
+                        lambda path, uid, gid, **kw: ownership.update({Path(path): (uid, gid)}))
+    state = npm_boundary
+    monkeypatch.setattr(installer, "_run_install", state.real_run)
+    real_seal = installer.seal_payload
+
+    def seal(root, **kwargs):
+        assert events[-1] in ("retired", "sealed")
+        events.append("sealed")
+        return real_seal(root, **kwargs)
+
+    monkeypatch.setattr(installer, "seal_payload", seal)
+
+    def popen(argv, **kwargs):
+        assert argv[0] == npm
+        assert kwargs["user"] == kwargs["group"] == 1002
+        assert kwargs["extra_groups"] == []
+        assert kwargs["start_new_session"] is True and kwargs["shell"] is False
+        prefix, artifact = Path(argv[3]), Path(argv[-1])
+        assert prefix == filesystem.root / "fixture/npm"
+        assert ownership[prefix] == (1002, 1002)
+        assert stat.S_IMODE(prefix.stat().st_mode) == 0o700
+        assert artifact.read_bytes() == b"verified tarball"
+        for directory in (artifact.parent, artifact.parent.parent):
+            assert ownership[directory] == (0, 1002)
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o710
+        assert ownership[artifact] == (0, 1002)
+        assert stat.S_IMODE(artifact.stat().st_mode) == 0o640
+        home = Path(kwargs["env"]["HOME"])
+        assert home != artifact.parent and not artifact.is_relative_to(home)
+        for directory in [home, *home.iterdir()]:
+            assert ownership[directory] == (1002, 1002)
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        events.append("launched")
+        state.populate(argv, kwargs["env"])
+        return SimpleNamespace(wait=lambda **kw: 0, pid=123456)
+
+    monkeypatch.setattr(installer.subprocess, "Popen", popen)
+    monkeypatch.setattr(installer, "_retire", lambda p: events.append("retired"))
+    installer.install_npm(state.tool, toolchain=toolchain)
+    assert events == ["launched", "retired", "sealed", "sealed"]
+    assert ("executable", Path(npm)) in state.calls
+    assert ownership[filesystem.root / "fixture/npm"] == (0, 0)
+    assert stat.S_IMODE((filesystem.root / "fixture/npm").stat().st_mode) == 0o755
+    assert {p.name for p in filesystem.root.iterdir()} == {"fixture"}
+    assert {p.name for p in filesystem.alias.iterdir()} == {"fixture-cli"}
+
+
+def test_npm_dependency_and_lifecycle_policy(filesystem, npm_boundary, monkeypatch):
+    for key in ("NODE_OPTIONS", "NPM_CONFIG_REGISTRY", "npm_config_proxy",
+                "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "HTTPS_PROXY", "NPM_TOKEN"):
+        monkeypatch.setenv(key, "secret")
+    installer.install_npm(npm_boundary.tool, toolchain="python")
+    _, argv, env, options = next(c for c in npm_boundary.calls if c[0] == "run")
+    assert argv[:-1] == [
+        "/usr/bin/npm", "install", "--prefix", str(filesystem.root / "fixture/npm"),
+        "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund",
+        "--package-lock=true", "--registry=https://registry.npmjs.org",
+    ]
+    assert options == {"worker": True}
+    assert set(env) == {
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+        "XDG_DATA_HOME", "XDG_STATE_HOME", "npm_config_cache", "npm_config_userconfig",
+        "npm_config_globalconfig", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+        "GIT_TERMINAL_PROMPT",
+    }
+    assert env["npm_config_userconfig"] == env["npm_config_globalconfig"] == "/dev/null"
+    assert env["PATH"] == installer.FIXED_PATH and env["GIT_TERMINAL_PROMPT"] == "0"
+    assert not Path(env["HOME"]).exists()
+    assert (filesystem.root / "fixture/npm/package-lock.json").is_file()
+
+
+@pytest.mark.parametrize("selected", ["missing.js", "../other.js", "/bin/sh", "a\\b", ""])
+def test_npm_bin_selection_and_escape(filesystem, npm_boundary, selected):
+    npm_boundary.installed_bin = selected
+    with pytest.raises((installer.InstallerError, FileNotFoundError)):
+        installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("link", ["outside", "directory", "symlink"])
+def test_npm_selected_bin_must_be_regular(filesystem, npm_boundary, link):
+    populate = npm_boundary.populate
+
+    def run(argv, env, **kwargs):
+        populate(argv, env, **kwargs)
+        package = Path(argv[3]) / "node_modules" / npm_boundary.tool["package"]
+        (package / "cli.js").unlink()
+        if link == "outside":
+            (package / "cli.js").symlink_to("/bin/sh")
+        elif link == "directory":
+            (package / "cli.js").mkdir()
+        else:
+            (package / "cli.js").symlink_to("other.js")
+    # Patch just the process boundary; production selection/audit remains real.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(installer, "_run_install", run)
+        with pytest.raises(installer.InstallerError):
+            installer.install_npm(npm_boundary.tool, toolchain="node")
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.fixture
+def rust_boundary(filesystem, monkeypatch):
+    anchor = filesystem.cargo / "rustup"
+    anchor.write_text("fixture rustup")
+    anchor.chmod(0o755)
+    calls = []
+    state = SimpleNamespace(calls=calls, create=True, installed=True, after=None)
+
+    def run(argv, env, **kwargs):
+        calls.append((argv, env, kwargs))
+        if argv[2] == "add":
+            if state.create:
+                for command in installer.RUST_PROXIES[argv[-1]]:
+                    path = filesystem.cargo / command
+                    if not os.path.lexists(path):
+                        os.link(anchor, path)
+            if state.after:
+                state.after()
+            return b""
+        return (state.component + "-x86_64-unknown-linux-gnu\n").encode() if state.installed else b""
+
+    monkeypatch.setattr(installer, "_run_install", run)
+    return state
+
+
+@pytest.mark.parametrize("component", list(installer.RUST_PROXIES))
+def test_rust_component_installation_homes(filesystem, rust_boundary, component):
+    state = rust_boundary
+    state.component = component
+    tool = {"kind": "rustup-component", "name": component, "component": component,
+            "toolchain_version": "1.86.0"}
+    installer.install_rust(tool, toolchain="rust", toolchain_version="1.86.0")
+    assert state.calls[0][0] == [
+        str(filesystem.cargo / "rustup"), "component", "add", "--toolchain", "1.86.0", component,
+    ]
+    assert state.calls[1][0] == [
+        str(filesystem.cargo / "rustup"), "component", "list", "--installed",
+        "--toolchain", "1.86.0",
+    ]
+    for _, env, _ in state.calls:
+        assert env["RUSTUP_HOME"] == "/opt/rustup"
+        assert env["CARGO_HOME"] == "/opt/cargo"
+        assert env["RUSTUP_TOOLCHAIN"] == "1.86.0"
+        assert not Path(env["HOME"]).exists()
+    for other in ("node", "python"):
+        with pytest.raises(installer.InstallerError, match="rust component"):
+            installer.install_rust(tool, toolchain=other, toolchain_version="1.86.0")
+    assert len(state.calls) == 2
+
+
+@pytest.mark.parametrize("component", list(installer.RUST_PROXIES))
+@pytest.mark.parametrize("layout", ["hardlink", "symlink", "chain"])
+def test_rust_proxy_existing_hardlinks_symlinks_and_aliases(
+        filesystem, rust_boundary, component, layout):
+    rust_boundary.component = component
+    anchor = filesystem.cargo / "rustup"
+    if layout == "chain":
+        (filesystem.cargo / "intermediate").symlink_to("rustup")
+    before = {}
+    for command in installer.RUST_PROXIES[component]:
+        proxy = filesystem.cargo / command
+        if layout == "hardlink":
+            os.link(anchor, proxy)
+        else:
+            proxy.symlink_to("intermediate" if layout == "chain" else "rustup")
+        alias = filesystem.alias / command
+        alias.symlink_to(str(proxy))
+        before[proxy] = proxy.lstat().st_ino
+        before[alias] = alias.lstat().st_ino
+    installer.install_rust({"kind": "rustup-component", "name": component},
+                           toolchain="rust", toolchain_version="1.86.0")
+    assert {p: p.lstat().st_ino for p in before} == before
+
+
+@pytest.mark.parametrize("component", list(installer.RUST_PROXIES))
+@pytest.mark.parametrize("bad", [
+    "regular", "escape", "dangling", "cycle", "wrong-alias", "other-directory",
+])
+def test_rust_unrecognized_proxy_refused(filesystem, rust_boundary, component, bad):
+    rust_boundary.component = component
+    command = installer.RUST_PROXIES[component][0]
+    proxy = filesystem.cargo / command
+    if bad == "regular":
+        proxy.write_text("unrelated")
+        proxy.chmod(0o755)
+    elif bad == "escape":
+        proxy.symlink_to("/bin/sh")
+    elif bad == "dangling":
+        proxy.symlink_to("absent")
+    elif bad == "cycle":
+        proxy.symlink_to(command)
+    elif bad == "wrong-alias":
+        proxy.symlink_to("rustup")
+        (filesystem.alias / command).symlink_to(str(filesystem.cargo / "rustup"))
+    else:
+        (filesystem.other / command).write_text("collision")
+    with pytest.raises(installer.InstallerError):
+        installer.install_rust({"kind": "rustup-component", "name": component},
+                               toolchain="rust", toolchain_version="1.86.0")
+    assert not rust_boundary.calls
+
+
+@pytest.mark.parametrize("failure", ["missing-proxy", "uninstalled", "changed-proxy"])
+def test_rust_post_install_validation(filesystem, rust_boundary, failure):
+    rust_boundary.component = "clippy"
+    rust_boundary.create = failure != "missing-proxy"
+    rust_boundary.installed = failure != "uninstalled"
+    if failure == "changed-proxy":
+        def replace():
+            proxy = filesystem.cargo / "cargo-clippy"
+            proxy.unlink()
+            proxy.write_text("not rustup")
+            proxy.chmod(0o755)
+        rust_boundary.after = replace
+    with pytest.raises((installer.InstallerError, FileNotFoundError)):
+        installer.install_rust({"kind": "rustup-component", "name": "clippy"},
+                               toolchain="rust", toolchain_version="1.86.0")
+    assert not list(filesystem.alias.iterdir())
+
+
+def uv_tool():
+    return {"kind": "uv-tool", "name": "python-fixture", "package": "fixture",
+            "version": "1.2.0", "hashes": ["sha256:" + "a" * 64],
+            "dependency": [{"package": "dependency", "version": "2.0",
+                            "hashes": ["sha256:" + "b" * 64, "sha256:" + "c" * 64]}],
+            "bin": "fixture-cli", "commands": ["fixture-cli"],
+            "interpreter": "/usr/local/bin/python"}
+
+
+@pytest.fixture
+def uv_boundary(filesystem, monkeypatch):
+    calls = []
+    tool = uv_tool()
+    state = SimpleNamespace(tool=tool, calls=calls, real_metadata=False,
+                            distributions=[
+                                {"name": "fixture", "version": "1.2.0",
+                                 "scripts": {"fixture-cli": "fixture.cli:main"}},
+                                {"name": "dependency", "version": "2.0", "scripts": {}},
+                            ])
+    real_run = installer._run_install
+    monkeypatch.setattr(installer, "_executable", lambda path: calls.append(("executable", path)))
+
+    def run(argv, env, **kwargs):
+        calls.append(("run", argv, env, kwargs))
+        venv = filesystem.root / tool["name"] / "venv"
+        if "venv" in argv:
+            cache = Path(env["UV_CACHE_DIR"])
+            assert cache.is_relative_to(Path(env["HOME"]))
+            assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+            assert not list(cache.iterdir())
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin/python").symlink_to(installer.IMAGE_PYTHON)
+        elif "pip" in argv:
+            script = venv / "bin/fixture-cli"
+            script.write_text("#!" + str(venv / "bin/python") + "\n")
+            script.chmod(0o755)
+        else:
+            if state.real_metadata:
+                return real_run(argv, env, **kwargs)
+            return json.dumps(state.distributions).encode()
+        return b""
+
+    monkeypatch.setattr(installer, "_run_install", run)
+    return state
+
+
+def test_uv_typed_requirements():
+    assert installer.uv_requirements(uv_tool()) == (
+        "dependency==2.0 --hash=sha256:" + "b" * 64 + " --hash=sha256:" + "c" * 64
+        + "\nfixture==1.2.0 --hash=sha256:" + "a" * 64 + "\n"
+    )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("package", "fixture --index-url evil"), ("package", "Fixture"),
+    ("version", "1.0; python_version>'3'"), ("version", ">=1.0"), ("version", "https://evil"),
+    ("hashes", []), ("hashes", ["sha256:bad"]), ("hashes", ["sha512:" + "a" * 64]),
+    ("hashes", ["sha256:" + "a" * 64] * 2),
+    ("dependency", [{"package": "fixture", "version": "1.2.0",
+                     "hashes": ["sha256:" + "a" * 64]}]),
+])
+def test_uv_typed_requirements_refusals(field, value):
+    tool = uv_tool()
+    tool[field] = value
+    with pytest.raises(installer.InstallerError, match="uv requirements"):
+        installer.uv_requirements(tool)
+
+
+def test_uv_final_path_and_interpreter(filesystem, uv_boundary):
+    installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
+    root = filesystem.root / "python-fixture"
+    calls = [call for call in uv_boundary.calls if call[0] == "run"]
+    prefix = ["/usr/local/bin/uv", "--no-config", "--no-python-downloads", "--no-preview"]
+    assert calls[0][1] == [
+        *prefix, "venv", "--no-project", "--no-relocatable", "--python",
+        "/usr/local/bin/python", str(root / "venv"),
+    ]
+    assert calls[1][1] == [
+        *prefix, "pip", "install", "--python", str(root / "venv/bin/python"),
+        "--require-hashes", "--only-binary", ":all:", "--default-index",
+        "https://pypi.org/simple", "--requirements", str(root / "requirements.txt"),
+    ]
+    assert calls[2][1] == [
+        str(root / "venv/bin/python"), "-I", "-S", "-c", installer.UV_METADATA, str(root / "venv"),
+    ]
+    assert (root / "venv/bin/fixture-cli").read_text().startswith("#!" + str(root / "venv"))
+    assert (filesystem.alias / "fixture-cli").resolve() == root / "venv/bin/fixture-cli"
+    assert {p.name for p in filesystem.alias.iterdir()} == {"fixture-cli"}
+
+
+def test_uv_hash_wheel_and_environment_policy(filesystem, uv_boundary, monkeypatch):
+    for key in ("UV_CONFIG_FILE", "UV_INDEX", "PIP_INDEX_URL", "PYTHONPATH", "VIRTUAL_ENV",
+                "HTTPS_PROXY", "UV_OVERRIDE", "UV_CONSTRAINT"):
+        monkeypatch.setenv(key, "secret")
+    installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
+    calls = [c for c in uv_boundary.calls if c[0] == "run"]
+    env = calls[0][2]
+    assert set(env) == {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME",
+                        "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "UV_CACHE_DIR"}
+    assert all(c[2] == env for c in calls)
+    assert not Path(env["UV_CACHE_DIR"]).exists()
+    assert not Path(env["HOME"]).exists()
+    assert env["PATH"] == installer.FIXED_PATH
+    assert "--no-deps" not in calls[1][1] and "--no-build" not in calls[1][1]
+    assert (filesystem.root / "python-fixture/requirements.txt").read_text() == (
+        installer.uv_requirements(uv_boundary.tool))
+    before = len(uv_boundary.calls)
+    with pytest.raises(installer.InstallerError, match="uv compatibility"):
+        installer.install_uv(uv_boundary.tool, uv_version="0.12.0")
+    assert len(uv_boundary.calls) == before
+
+
+@pytest.mark.parametrize("bad", ["missing", "extra", "duplicate", "version", "entry"])
+def test_uv_installed_metadata_refusals(filesystem, uv_boundary, bad):
+    distributions = uv_boundary.distributions
+    if bad == "missing":
+        distributions.pop()
+    elif bad == "extra":
+        distributions.append({"name": "undeclared", "version": "1", "scripts": {}})
+    elif bad == "duplicate":
+        distributions.append(distributions[0])
+    elif bad == "version":
+        distributions[0]["version"] = "9"
+    else:
+        distributions[0]["scripts"]["fixture-cli"] = "os:system('bad')"
+    with pytest.raises(installer.InstallerError):
+        installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+def test_uv_metadata_discovery_does_not_execute_package_code(filesystem, uv_boundary, monkeypatch):
+    # Only the isolated stdlib metadata reader is real; both uv calls are fakes.
+    uv_boundary.real_metadata = True
+    marker = filesystem.root / "executed"
+    populate = installer._run_install
+
+    def run(argv, env, **kwargs):
+        result = populate(argv, env, **kwargs)
+        if "pip" in argv:
+            root = filesystem.root / "python-fixture/venv"
+            site = root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+            site.mkdir(parents=True)
+            for package, version in (("fixture", "1.2.0"), ("dependency", "2.0")):
+                dist = site / f"{package}-{version}.dist-info"
+                dist.mkdir()
+                (dist / "METADATA").write_text(f"Name: {package}\nVersion: {version}\n")
+                (dist / "entry_points.txt").write_text(
+                    "[console_scripts]\nfixture-cli = fixture.cli:main\n")
+                (site / f"{package}.py").write_text(
+                    f"open({str(marker)!r}, 'w').write('imported')\nraise RuntimeError('import')\n")
+            (site / "malicious.pth").write_text(
+                f"import pathlib; pathlib.Path({str(marker)!r}).write_text('pth')\n")
+        return result
+
+    monkeypatch.setattr(installer, "_run_install", run)
+    installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
+    assert not marker.exists()
+    assert (filesystem.alias / "fixture-cli").is_symlink()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit"])
+def test_package_process_retired_before_failure(monkeypatch, failure):
+    events = []
+
+    def wait(**kwargs):
+        events.append("wait")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("fixture", 120)
+        return 17
+
+    def popen(argv, **kwargs):
+        assert kwargs["shell"] is False and kwargs["start_new_session"] is True
+        return SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(installer.subprocess, "Popen", popen)
+    monkeypatch.setattr(installer, "_retire", lambda process: events.append("retired"))
+    with pytest.raises(installer.InstallerError, match="install " + failure):
+        installer._run_install(["/fixture"], {"PATH": installer.FIXED_PATH})
+    assert events == ["wait", "retired"]
+
+
+@pytest.mark.parametrize("adapter", ["npm", "uv"])
+def test_package_process_failure_cleans_staging(filesystem, monkeypatch, adapter, npm_boundary,
+                                               uv_boundary):
+    def fail(*args, **kwargs):
+        raise installer.InstallerError("install exit")
+
+    monkeypatch.setattr(installer, "_run_install", fail)
+    with pytest.raises(installer.InstallerError, match="install exit"):
+        if adapter == "npm":
+            installer.install_npm(npm_boundary.tool, toolchain="node")
+        else:
+            installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
+    assert not list(filesystem.root.iterdir())
+    assert not list(filesystem.alias.iterdir())
+
+
+@pytest.mark.parametrize("bad", [
+    "writable-file", "writable-parent", "private-parent", "dangling", "cycle",
+])
+def test_package_manager_executable_chain(filesystem, monkeypatch, bad):
+    root = filesystem.other
+    walk = installer._walk_links
+
+    def fixture_hops(path):
+        target, hops = walk(path)
+        # Ancestors outside this fixture are the image's immutable directories,
+        # not pytest's private directory layout.
+        return target, [(hop, info) for hop, info in hops if hop.is_relative_to(root)]
+
+    monkeypatch.setattr(installer, "_walk_links", fixture_hops)
+    target = root / "manager"
+    target.write_text("fixture executable")
+    target.chmod(0o755)
+    intermediate = root / "intermediate"
+    intermediate.symlink_to("manager")
+    command = root / "npm"
+    command.symlink_to("intermediate")
+    installer._executable(command)
+    if bad == "writable-file":
+        target.chmod(0o777)
+    elif bad == "writable-parent":
+        root.chmod(0o777)
+    elif bad == "private-parent":
+        root.chmod(0o700)
+    elif bad == "dangling":
+        target.unlink()
+    else:
+        intermediate.unlink()
+        intermediate.symlink_to("npm")
+    with pytest.raises((installer.InstallerError, OSError)):
+        installer._executable(command)
+
+
+def test_install_dispatch_normalized_payload(filesystem, monkeypatch):
+    tools = [npm_tool(), uv_tool(), {"kind": "rustup-component", "name": "clippy",
+                                    "toolchain_version": "1.86.0"},
+             {"kind": "archive", "name": "archive-fixture", "bin": "."}]
+    tools[1].update(bin="python-cli", commands=["python-cli"])
+    # Each adapter receives the original normalized object; unrelated provenance
+    # is never interpreted as installation instructions.
+    seen = []
+    for name in ("archive", "npm", "uv", "rust"):
+        monkeypatch.setattr(installer, "install_" + name,
+                            lambda tool, _name=name, **kw: seen.append((_name, tool, kw)))
+    installer.install({"tools": tools, "toolchain": "rust", "toolchain_version": "1.86.0",
+                       "uv_version": "0.11.0", "repository": "owner/repository",
+                       "sha256": "f" * 64})
+    assert seen == [
+        ("npm", tools[0], {"toolchain": "rust"}),
+        ("uv", tools[1], {"uv_version": "0.11.0"}),
+        ("rust", tools[2], {"toolchain": "rust", "toolchain_version": "1.86.0"}),
+        ("archive", tools[3], {}),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["uv-tool", "rustup-component"])
+def test_install_incompatible_packages_refused_before_writes(filesystem, kind, monkeypatch):
+    tools = [{"kind": "archive", "name": "first", "bin": "."},
+             uv_tool() if kind == "uv-tool" else {"kind": kind, "name": "clippy"}]
+    calls = []
+    monkeypatch.setattr(installer, "install_archive", lambda tool: calls.append(tool))
+    with pytest.raises(installer.InstallerError):
+        installer.install({"tools": tools, "toolchain": "node", "toolchain_version": "22.0.0",
+                           "uv_version": "0.12.0"})
+    assert not calls
+    assert not list(filesystem.root.iterdir())
 
 
 @pytest.fixture

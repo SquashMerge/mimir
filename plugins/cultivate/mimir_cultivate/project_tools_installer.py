@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 import zipfile
 import zlib
 
@@ -925,17 +925,347 @@ def install_archive(tool: dict) -> None:
         raise
 
 
+def _executable(path: Path) -> None:
+    _, hops = _walk_links(path)
+    for hop, info in hops:
+        _immutable_hop(hop, info)
+        if stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o001:
+            _fail("permissions")
+    _immutable(path.resolve(strict=True), executable=True)
+
+
+def _environment(home: Path) -> dict[str, str]:
+    env = {"PATH": FIXED_PATH, "HOME": str(home), "TMPDIR": str(home),
+           "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+    for key, leaf in (("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
+                      ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state")):
+        directory = home / leaf
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    return env
+
+
+def _run_install(argv: list[str], env: dict[str, str], *, worker: bool = False,
+                 capture: bool = False) -> bytes:
+    # A file, rather than a pipe, avoids deadlocking on a noisy child. Bound
+    # diagnostic reads and never include child output in an operator error.
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            argv, env=env, cwd="/", stdin=subprocess.DEVNULL,
+            stdout=output if capture else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, shell=False, start_new_session=True,
+            **({"user": 1002, "group": 1002, "extra_groups": []} if worker else {}),
+        )
+        try:
+            code = process.wait(timeout=DOWNLOAD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _fail("install timeout")
+        finally:
+            _retire(process)
+        if code:
+            _fail("install exit")
+        output.seek(0)
+        data = output.read(METADATA_LIMIT + 1)
+        if len(data) > METADATA_LIMIT:
+            _fail("metadata size")
+        return data
+
+
+def _tool_root(tool: dict) -> Path:
+    check_collisions([tool])
+    _ancestors(TOOLS_ROOT)
+    TOOLS_ROOT.mkdir(mode=0o755, exist_ok=True)
+    _immutable(TOOLS_ROOT)
+    root = TOOLS_ROOT / _name(tool["name"])
+    _ancestors(root)
+    root.mkdir(mode=0o755)
+    os.chown(root, 0, 0)
+    os.chmod(root, 0o755)
+    return root
+
+
+def _export(root: Path, command: str, target: Path) -> None:
+    command = _name(command)
+    private_bin = root / "bin"
+    private_bin.mkdir(mode=0o755)
+    os.symlink(os.path.relpath(target, private_bin), private_bin / command)
+    seal_payload(root, allowed_targets=(IMAGE_PYTHON,) if (root / "venv").exists() else ())
+    alias = ALIAS_DIR / command
+    _ancestors(alias)
+    os.symlink(str(private_bin / command), alias)
+    try:
+        os.chown(alias, 0, 0, follow_symlinks=False)
+    except BaseException:
+        alias.unlink()
+        raise
+
+
+def _json_file(path: Path) -> dict:
+    if path.stat().st_size > METADATA_LIMIT:
+        _fail("metadata size")
+    try:
+        value = json.loads(path.read_bytes())
+    except (ValueError, UnicodeError):
+        _fail("metadata")
+    if not isinstance(value, dict):
+        _fail("metadata")
+    return value
+
+
+def _npm_identity(tool: dict) -> None:
+    if (not re.fullmatch(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*",
+                         tool["package"])
+            or not re.fullmatch(
+                r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+                r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", tool["version"])):
+        _fail("npm identity")
+
+
+def install_npm(tool: dict, *, toolchain: str) -> None:
+    """Pin the top tarball; npm resolves dependencies without lifecycle scripts.
+
+    Dependency transport/integrity is npm's responsibility, not the bounded
+    downloader's. The retained lock records that build-time resolution.
+    """
+    _npm_identity(tool)
+    try:
+        digest = base64.b64decode(tool["integrity"].removeprefix("sha512-"), validate=True)
+        if (len(digest) != 64
+                or tool["integrity"] != "sha512-" + base64.b64encode(digest).decode()):
+            _fail("download digest")
+    except ValueError:
+        _fail("download digest")
+    npm = {"node": Path("/usr/local/bin/npm"), "rust": Path("/usr/bin/npm"),
+           "python": Path("/usr/bin/npm")}.get(toolchain)
+    if npm is None:
+        _fail("toolchain")
+    _executable(npm)
+    root = _tool_root(tool)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".npm-", dir=TOOLS_ROOT) as temporary:
+            staging = Path(temporary)
+            artifact_dir = staging / "verified"
+            artifact_dir.mkdir(mode=0o700)
+            metadata_path = artifact_dir / "metadata.json"
+            endpoint = ("https://registry.npmjs.org/"
+                        + quote(tool["package"], safe="") + "/" + quote(tool["version"], safe=""))
+            _download_https(endpoint, metadata_path, limit=METADATA_LIMIT,
+                            allowed_host="registry.npmjs.org")
+            metadata = _json_file(metadata_path)
+            if (metadata.get("name") != tool["package"]
+                    or metadata.get("version") != tool["version"]
+                    or not isinstance(metadata.get("dist"), dict)
+                    or metadata["dist"].get("integrity") != tool["integrity"]):
+                _fail("npm metadata identity")
+            artifact = artifact_dir / "package.tgz"
+            _download_https(metadata["dist"]["tarball"], artifact, limit=NPM_LIMIT,
+                            algorithm="sha512", digest=digest.hex(),
+                            allowed_host="registry.npmjs.org")
+            os.chown(staging, 0, 1002)
+            os.chmod(staging, 0o710)
+            os.chown(artifact_dir, 0, 1002)
+            os.chmod(artifact_dir, 0o710)
+            os.chown(artifact, 0, 1002)
+            os.chmod(artifact, 0o640)
+            prefix = root / "npm"
+            prefix.mkdir(mode=0o700)
+            os.chown(prefix, 1002, 1002)
+            with tempfile.TemporaryDirectory(prefix=".npm-home-", dir=TOOLS_ROOT) as private:
+                home = Path(private)
+                env = _environment(home)
+                cache = home / "npm-cache"
+                cache.mkdir(mode=0o700)
+                for directory, _, _files in os.walk(home):
+                    os.chown(directory, 1002, 1002)
+                env.update(npm_config_cache=str(cache), npm_config_userconfig="/dev/null",
+                           npm_config_globalconfig="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                           GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+                _run_install([
+                    str(npm), "install", "--prefix", str(prefix), "--ignore-scripts",
+                    "--omit=dev", "--no-audit", "--no-fund", "--package-lock=true",
+                    "--registry=https://registry.npmjs.org", str(artifact),
+                ], env, worker=True)
+        # The process group is gone before any root traversal of its output.
+        seal_payload(root)
+        package_root = prefix / "node_modules" / tool["package"]
+        manifest = package_root / "package.json"
+        _contained(root, manifest)
+        _immutable(manifest)
+        metadata = _json_file(manifest)
+        if metadata.get("name") != tool["package"] or metadata.get("version") != tool["version"]:
+            _fail("npm installed identity")
+        bins = metadata.get("bin")
+        if isinstance(bins, str):
+            bins = {tool["package"].split("/")[-1]: bins}
+        selected = bins.get(tool["bin"]) if isinstance(bins, dict) else None
+        if not isinstance(selected, str):
+            _fail("npm bin")
+        target = package_root.joinpath(*_parts(selected, leading_dot=True))
+        resolved = _contained(package_root, target)
+        _immutable(resolved, executable=True)
+        if not stat.S_ISREG(target.lstat().st_mode):
+            _fail("npm bin")
+        _export(root, tool["bin"], target)
+    except BaseException:
+        shutil.rmtree(root)
+        raise
+
+
+def uv_requirements(tool: dict) -> str:
+    """Serialize the typed, exact hashed closure, never requirements syntax."""
+    rows = [tool, *tool.get("dependency", [])]
+    seen = set()
+    lines = []
+    for row in rows:
+        package, version, hashes = row["package"], row["version"], row["hashes"]
+        if (not isinstance(package, str)
+                or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", package)
+                or package in seen or not isinstance(version, str)
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?"
+                                    r"(?:\.post[0-9]+)?(?:\.dev[0-9]+)?", version)
+                or not isinstance(hashes, list) or not hashes
+                or any(not isinstance(h, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", h)
+                       for h in hashes) or len(set(hashes)) != len(hashes)):
+            _fail("uv requirements")
+        seen.add(package)
+        lines.append(package + "==" + version + "".join(" --hash=" + h for h in sorted(hashes)))
+    return "\n".join(sorted(lines)) + "\n"
+
+
+# -I -S keeps site-packages off sys.path and suppresses .pth execution. Only
+# stdlib metadata readers inspect the explicit directory; no entry point loads.
+UV_METADATA = """
+import importlib.metadata as m, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+site = root / 'lib' / ('python%d.%d' % sys.version_info[:2]) / 'site-packages'
+print(json.dumps([{'name': d.metadata['Name'], 'version': d.version,
+                  'scripts': {e.name: e.value for e in d.entry_points
+                              if e.group == 'console_scripts'}}
+                 for d in m.distributions(path=[str(site)])]))
+"""
+
+
+def install_uv(tool: dict, *, uv_version: str) -> None:
+    if uv_version != "0.11.0" or tool.get("interpreter", str(IMAGE_PYTHON)) != str(IMAGE_PYTHON):
+        _fail("uv compatibility")
+    requirements = uv_requirements(tool)
+    uv = Path("/usr/local/bin/uv")
+    _executable(uv)
+    _executable(IMAGE_PYTHON)
+    root = _tool_root(tool)
+    try:
+        requirements_path = root / "requirements.txt"
+        _write_file(root, ("requirements.txt",), requirements.encode(), 0o644)
+        venv = root / "venv"
+        with tempfile.TemporaryDirectory(prefix=".uv-home-", dir=TOOLS_ROOT) as private:
+            home = Path(private)
+            env = _environment(home)
+            cache = home / "uv-cache"
+            cache.mkdir(mode=0o700)
+            env["UV_CACHE_DIR"] = str(cache)
+            prefix = [str(uv), "--no-config", "--no-python-downloads", "--no-preview"]
+            _run_install([*prefix, "venv", "--no-project", "--no-relocatable",
+                          "--python", str(IMAGE_PYTHON), str(venv)], env)
+            _run_install([*prefix, "pip", "install", "--python", str(venv / "bin/python"),
+                          "--require-hashes", "--only-binary", ":all:", "--default-index",
+                          "https://pypi.org/simple", "--requirements", str(requirements_path)], env)
+            seal_payload(root, allowed_targets=(IMAGE_PYTHON,))
+            python = venv / "bin/python"
+            if _contained(root, python, (IMAGE_PYTHON,)) != IMAGE_PYTHON.resolve(strict=True):
+                _fail("uv interpreter")
+            _executable(python)
+            raw = _run_install([str(python), "-I", "-S", "-c", UV_METADATA, str(venv)],
+                               env, capture=True)
+        try:
+            distributions = json.loads(raw)
+            installed = {}
+            main = None
+            for distribution in distributions:
+                name = re.sub(r"[-_.]+", "-", distribution["name"]).lower()
+                if name in installed:
+                    _fail("uv installed closure")
+                installed[name] = distribution["version"]
+                if name == tool["package"]:
+                    main = distribution
+            declared = {row["package"]: row["version"]
+                        for row in [tool, *tool.get("dependency", [])]}
+            if installed != declared or main is None:
+                _fail("uv installed closure")
+            entry = main["scripts"][tool["bin"]]
+            if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+                                r":[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", entry):
+                _fail("uv console script")
+        except (ValueError, TypeError, KeyError):
+            _fail("uv metadata")
+        target = venv / "bin" / _name(tool["bin"])
+        _contained(root, target)
+        if not stat.S_ISREG(target.lstat().st_mode):
+            _fail("uv console script")
+        _immutable(target, executable=True)
+        _export(root, tool["bin"], target)
+    except BaseException:
+        shutil.rmtree(root)
+        raise
+
+
+def install_rust(tool: dict, *, toolchain: str, toolchain_version: str) -> None:
+    name = tool["name"]
+    if (toolchain != "rust" or name not in RUST_PROXIES
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", toolchain_version)
+            or tool.get("toolchain_version", toolchain_version) != toolchain_version
+            or tool.get("component", name) != name):
+        _fail("rust component")
+    check_collisions([tool])
+    rustup = CARGO_BIN / "rustup"
+    _ancestors(rustup)
+    _immutable(rustup, executable=True)
+    with tempfile.TemporaryDirectory(prefix="mimir-rust-") as private:
+        env = _environment(Path(private))
+        env.update(RUSTUP_HOME="/opt/rustup", CARGO_HOME="/opt/cargo",
+                   RUSTUP_TOOLCHAIN=toolchain_version)
+        _run_install([str(rustup), "component", "add", "--toolchain",
+                      toolchain_version, name], env)
+        installed = _run_install([str(rustup), "component", "list", "--installed",
+                                  "--toolchain", toolchain_version], env, capture=True)
+    if not any(re.fullmatch(re.escape(name) + r"(?:-[a-zA-Z0-9_.-]+)?", line)
+               for line in installed.decode("ascii", errors="replace").splitlines()):
+        _fail("rust component missing")
+    check_collisions([tool])
+    for command in RUST_PROXIES[name]:
+        _rust_proxy(command)
+    for command in RUST_PROXIES[name]:
+        alias = ALIAS_DIR / command
+        if not os.path.lexists(alias):
+            _ancestors(alias)
+            os.symlink(str(CARGO_BIN / command), alias)
+            os.chown(alias, 0, 0, follow_symlinks=False)
+
+
 def install(payload: dict) -> None:
     """Install normalized ``payload["tools"]``; unrelated provenance is ignored.
 
-    Archive entries use name/url/sha256/bin/strip_components. ``commands`` may
-    carry the normalized export list. Other installer kinds are added separately.
+    Toolchain identity and reviewed uv version accompany the typed tool entries.
     """
     tools = payload["tools"]
     check_collisions(tools)
     for tool in tools:
+        if tool["kind"] == "uv-tool" and payload.get("uv_version") != "0.11.0":
+            _fail("uv compatibility")
+        if tool["kind"] == "rustup-component" and (
+                payload.get("toolchain") != "rust"
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",
+                                    payload.get("toolchain_version", ""))):
+            _fail("rust component")
+    for tool in tools:
         if tool["kind"] == "archive":
             install_archive(tool)
+        elif tool["kind"] == "npm":
+            install_npm(tool, toolchain=payload["toolchain"])
+        elif tool["kind"] == "uv-tool":
+            install_uv(tool, uv_version=payload["uv_version"])
+        elif tool["kind"] == "rustup-component":
+            install_rust(tool, toolchain=payload["toolchain"],
+                         toolchain_version=payload["toolchain_version"])
         else:
             _fail("unsupported installer kind")
 
