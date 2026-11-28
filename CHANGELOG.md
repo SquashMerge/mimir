@@ -8,6 +8,28 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc10] — 2026-11-28
+
+- PR remediation now commits and pushes after focused tests, relying on PR CI for both full-suite legs; merge-conflict resolution retains its exact-commit full-suite requirement.
+
+- Fix the Worklink CI gate masking completed test failures while other checks are still pending: a red completed check now starts CI repair immediately.
+
+- Fix Cultivate setup refusing to upgrade a deployment whose clean Worklink leaf has an active incident: indented status annotations are no longer read as unreadable status.
+
+- Fix Rust Worklink builds with long session temporary paths by isolating sccache's startup socket in a short private directory and falling back to the compiler with a warning if sccache fails.
+
+- Persist the Cultivate Rust worker's Cargo cache (`/var/cache/mimir-cargo`) on a deployment-scoped named volume across container recreate, with its ownership reconciled on every setup.
+
+- Worklink builders retry transient network failures for up to five minutes before blocking, with operator-preserving Cargo retry defaults for builder sessions and gates.
+
+- Add session-owned `worklink-job` heavy jobs for OpenCode builders, with bounded waits and logs, existing allowlist enforcement, lease-relay deadline credit, and session cleanup.
+
+- Fix Worklink CI-repair publication when builders write publication metadata files. Repair rounds safely consume and discard those files, retaining the original commit subject and PR build summary.
+
+- Cultivate setup now provides a focused Rust `repo_test` suite using locked nextest runs without the heavy lease, while preserving the configured full-verification default and upgrading existing deployments on setup.
+
+- Persist Worklink's Playwright browser downloads in a worker-private named volume across builder attempts and evidence gates, for every setup toolchain.
+
 ## [1.0.0rc9] — 2026-11-27
 
 - Validate Cultivate deployment upgrades before writing files, restore setup-owned files on failure, and accept case-only GitHub repository differences.
