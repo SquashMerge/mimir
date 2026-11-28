@@ -1450,5 +1450,21 @@
       "tests/test_ci_watch_attention.py": "941aada8f3b8f02187dd54ef3369b32f89be260f8734e9dc926263fee03b7a1d",
       "tests/test_github_ci_watch.py": "aa1d9cba4f82e4c72c84a511c94bb51d031a348b77057624f7390856f366e43d"
     }
+  },
+  "2248-factory-epics-default-on": {
+    "chainlink-orchestrator": {
+      "SKILL.md": "2d9f3ccab9a8da2ca82fdd900bdecfd9824525ab99ea08d4395eceb81395a66a",
+      "pollers.json": "7771c3d953de5a4a299053d523a34695205888a5bb83e7e9f7fc250125ba407d",
+      "scripts/poller.py": "0f0edde6715b7776a9b72978c97d64b6ed731ffe93b60fb672ebba80e0742ab5"
+    },
+    "tracker-poller": {
+      "SKILL.md": "17a31af70a883b5aeb1f7b2d55f7cc9c10a18c831431c3c2b7d5e0a3782cfa3e",
+      "pollers.json": "29219edecb7a7793ed6e9095c3bb29366a7dfd986e7cd5c4801304e3df621bbc",
+      "scripts/poller.py": "f53c4c6eaf972c11a2c2a1d405903ac97ce69257c05183dd572db1740e714932",
+      "tests/conftest.py": "5963113dc49b4b9df59427b3bf845254ed7275a8a10cb6bb77da1842aa23d6a4",
+      "tests/test_tracker_poller_cursor.py": "2c89eafaac1fe4197cd7ffe24125bac9d1fe47d1453fa687700cf831b1925bc1",
+      "tests/test_tracker_poller_gates.py": "38d170823afe7d899830e62572d93317d82368c8dc4942197ed2c513b5497318",
+      "tests/tracker_poller_test_support.py": "e610fe1ef4ab2836d3487de44f759da361b4c87231f3ad02085af94714224de0"
+    }
   }
 }

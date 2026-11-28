@@ -26,6 +26,17 @@ def withheld_issue(**fields):
     return issue(activities=activities, title="SECRET TITLE", **fields)
 
 
+@pytest.mark.parametrize("value,epics_enabled", [(None, True), ("1", True), ("0", False)])
+def test_factory_epics_triage_uses_the_poller_environment(rig: Rig, monkeypatch, value, epics_enabled):
+    # The environment passed to this fire, not the test process, owns the policy.
+    monkeypatch.setenv("MIMIR_FACTORY_EPICS_ENABLED", "0" if epics_enabled else "1")
+    rig.adapter.put(issue())
+    env = {} if value is None else {"MIMIR_FACTORY_EPICS_ENABLED": value}
+    [item] = items(rig.fire(env=env))
+    assert ('kind "epic"' in item["prompt"]) is epics_enabled
+    assert ("Factory epics are disabled" in item["prompt"]) is not epics_enabled
+
+
 def test_untrusted_latest_activity_emits_only_a_withheld_signal(rig: Rig) -> None:
     rig.adapter.put(withheld_issue())
     records = rig.fire()

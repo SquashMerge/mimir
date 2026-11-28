@@ -138,9 +138,13 @@ Once installed and configured (see frontmatter env), the scheduler runs the
    remainder with `chainlink issue ready` actionability, and counts active
    Chainlink locks. A pre-labeled leaf blocked by open dependencies stays
    untouched until Chainlink reports it ready; once its blocker closes it is
-   eligible on the next poller fire. With `MIMIR_FACTORY_EPICS_ENABLED`, an epic
+   eligible on the next poller fire. Factory epics default on; an epic
    must carry both `worklink:ready` and `worklink:epic`; removing
    `worklink:ready` parks either dispatch path.
+   Only explicit `MIMIR_FACTORY_EPICS_ENABLED=0/false/no/off` disables epics
+   (case-insensitive; setup `--no-factory-epics`). Ready, actionable, unlocked,
+   unblocked epics then generate an operator notice naming their IDs, deduped
+   after delivery for the same set. Leaf dispatch remains unchanged.
 2. Computes free slots from `worklink.yaml` `defaults.max_concurrent` minus active claims. Default cap is 2; `WORKLINK_MAX_CONCURRENT` is only a legacy fallback when the YAML key is absent.
 3. Launches `mimir worklink run <id>` **detached** for up to that many actionable leaves,
    then returns immediately (a run can take minutes; the poller's own 60s budget

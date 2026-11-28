@@ -71,11 +71,12 @@ def attest_item(extras: Mapping[str, Any], env: Mapping[str, str]) -> ItemAttest
         return REFUSED
     if issue.adapter != adapter_name or issue.ref != ref:
         return REFUSED
-    return attestation_for(issue, decision, str(kind), event_id, url=str(url))
+    return attestation_for(issue, decision, str(kind), event_id, url=str(url), env=env)
 
 
 def attestation_for(
-    issue: TrackerIssue, decision: Decision, kind: str, event_id: str, *, url: str | None = None
+    issue: TrackerIssue, decision: Decision, kind: str, event_id: str, *,
+    url: str | None = None, env: Mapping[str, str] | None = None,
 ) -> ItemAttestation:
     """Turn a delivery ``decision`` into the verdict for the item naming ``event_id``.
 
@@ -93,7 +94,7 @@ def attestation_for(
     ):
         return REFUSED
     return ItemAttestation(
-        True, actor=decision.cutoff.actor_id, prompt=render_prompt(kind, issue)
+        True, actor=decision.cutoff.actor_id, prompt=render_prompt(kind, issue, env=env)
     )
 
 

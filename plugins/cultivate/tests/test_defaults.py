@@ -28,6 +28,8 @@ NAMES = {
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2247-rust-selected-target-guidance"
 CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
+TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
+ORCHESTRATOR_RELEASE = "2248-factory-epics-default-on"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
@@ -57,7 +59,7 @@ def test_current_repository_skill_release_hash(name):
     version = {
         "github-poller": GITHUB_POLLER_RELEASE,
         "review": "2189-caller-selected-paths",
-        "tracker-poller": "2066-pr-publication",
+        "tracker-poller": TRACKER_POLLER_RELEASE,
         "github-ci-watch": CI_WATCH_RELEASE,
     }.get(name, "0.9.10-2025")
     expected = releases[version][name]["SKILL.md"]
@@ -156,7 +158,7 @@ def test_current_tracker_poller_release_inventory_is_complete():
     [skill] = [item for item in skills_for_candidates((candidate,))
                if item.name == "tracker-poller"]
     releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    assert skill_inventory(skill) == releases["2066-pr-publication"]["tracker-poller"]
+    assert skill_inventory(skill) == releases[TRACKER_POLLER_RELEASE]["tracker-poller"]
 
 
 def test_tracker_poller_skill_publication_guidance() -> None:
@@ -174,10 +176,10 @@ def test_current_chainlink_orchestrator_release_inventory_is_complete():
     [skill] = [item for item in skills_for_candidates((candidate,))
                if item.name == "chainlink-orchestrator"]
     releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
-    assert skill_inventory(skill) == releases["2216-empty-ready-queue"]["chainlink-orchestrator"]
+    assert skill_inventory(skill) == releases[ORCHESTRATOR_RELEASE]["chainlink-orchestrator"]
+    assert next(key for key in reversed(releases) if "chainlink-orchestrator" in releases[key]) == ORCHESTRATOR_RELEASE
     # The historical 2236 aggregate release repeated this unchanged inventory.
-    # Preserve that evidence; the merged release advances only the two pollers.
-    assert next(key for key in reversed(releases) if "chainlink-orchestrator" in releases[key]) == "1.0.0rc8-2236"
+    # Preserve that upgrade evidence while advancing the current release.
     assert releases["1.0.0rc8-2236"]["chainlink-orchestrator"] == releases["2216-empty-ready-queue"]["chainlink-orchestrator"]
 
 

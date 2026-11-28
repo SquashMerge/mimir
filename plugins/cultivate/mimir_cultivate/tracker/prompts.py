@@ -2,14 +2,16 @@
 
 The prompt is rendered twice, once by the poller and once by the attestor, and
 the host accepts the item only when the two are byte-identical after redaction.
-Rendering therefore depends on nothing but the issue: authors appear as actor
-ids, never display names, and every cap is a fixed constant.
+Rendering therefore depends only on the issue and the deployment's factory-epic
+policy (passed to the poller too): authors appear as actor ids, never display
+names, and every cap is a fixed constant.
 """
 
 from __future__ import annotations
 
 import re
 from datetime import UTC
+from typing import Mapping
 
 from mimir.poller_tracker import safe_actor
 
@@ -38,8 +40,7 @@ A trusted person assigned this tracker issue to you. Decide exactly one outcome:
 1. No work is needed: reply with tracker_comment explaining why.
 2. It needs clarification: ask on the issue with tracker_comment.
 3. One leaf: call tracker_file_work with kind "leaf" and a description in this template.
-4. One epic: call tracker_file_work with kind "epic" and a description in this template.
-Never file child leaves; an epic is a single issue.
+{{epic_guidance}}
 Acceptance criteria describe the change and its tests, never PR publication. Worklink
 commits, pushes and opens the PR after its gate, and adds the tracker closing line
 (`Closes #N` / `Fixes KEY`) itself. Put reviewer or PR-description requests from the
@@ -87,14 +88,26 @@ def _comment_block(comment: Comment) -> str:
     return f"{header}\n{_text(comment.body, COMMENT_CHARS)}"
 
 
-def render_prompt(kind: str, issue: TrackerIssue) -> str:
+def render_prompt(kind: str, issue: TrackerIssue, *, env: Mapping[str, str] | None = None) -> str:
     """Render the turn prompt for ``kind`` (``triage`` or ``update``)."""
 
+    factory_epics = (env or {}).get("MIMIR_FACTORY_EPICS_ENABLED", "").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+    epic_guidance = (
+        '4. One epic: call tracker_file_work with kind "epic" and a description in this template.\n'
+        "Never file child leaves; an epic is a single issue."
+        if factory_epics else
+        "Factory epics are disabled (MIMIR_FACTORY_EPICS_ENABLED / --no-factory-epics). "
+        'File plain leaves with kind "leaf" instead, even for large issues; do not create '
+        "worklink:epic issues or epic children."
+    )
     header = _HEADERS[kind].format(
         adapter=issue.adapter,
         ref=issue.ref,
         url=issue.url,
         external_ref=f"{issue.adapter}:{issue.ref}",
+        epic_guidance=epic_guidance,
     )
     lead = "\n".join([
         f"Issue {issue.ref}: {_flat(issue.title, TITLE_CHARS)}",

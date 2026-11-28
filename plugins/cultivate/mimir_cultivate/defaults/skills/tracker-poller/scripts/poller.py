@@ -555,7 +555,7 @@ class _Fire:
         delivery_key = _item_key(kind, key, event_id, retry=retry)
         self.out.append({
             "poller": POLLER_NAME,
-            "prompt": render_prompt(kind, issue),
+            "prompt": render_prompt(kind, issue, env=self.env),
             "delivery_key": delivery_key,
             "adapter": issue.adapter,
             "ref": issue.ref,
