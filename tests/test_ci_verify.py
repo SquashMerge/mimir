@@ -536,7 +536,19 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
                 name = job_id + (" (" + ", ".join(map(str, values)) + ")" if values else "")
             names.append(name)
     assert len(names) == len(set(names))
-    assert set(required) == set(names)
+    # Public required contexts stay identical. New execution jobs are internal
+    # dependencies of the two required aggregates, not extra required checks.
+    internal = {
+        "pytest-core (3.12)", "pytest-enforced-core",
+        *(f"pytest-cultivate-{leg} ({shard})"
+          for leg in ("shadow", "enforced") for shard in range(1, 5)),
+    }
+    assert set(required).isdisjoint(internal)
+    assert set(names) == set(required) | internal
+    assert workflow["jobs"]["pytest-312"]["needs"] == ["pytest-core", "pytest-cultivate-shadow"]
+    assert workflow["jobs"]["pytest-enforced"]["needs"] == [
+        "pytest-enforced-core", "pytest-cultivate-enforced",
+    ]
     # PyYAML's YAML 1.1 loader calls unquoted `on` True.
     triggers = workflow.get("on", workflow.get(True))
     assert triggers["push"]["branches"] == ["main", "qualify/**"]

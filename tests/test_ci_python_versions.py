@@ -15,7 +15,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-JOBS = ("pytest", "pytest-macos")
+JOBS = ("pytest", "pytest-core", "pytest-macos")
 
 
 def _assert_matrix_matches(requires_python: str, versions: list[str]) -> None:
@@ -35,9 +35,18 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
     job = workflow["jobs"][job_name]
     requires_python = project["project"]["requires-python"]
     assert requires_python == ">=3.11", "#1757 extends CI; do not narrow package support"
-    _assert_matrix_matches(requires_python, job["strategy"]["matrix"]["python-version"])
+    versions = job["strategy"]["matrix"]["python-version"]
+    if job_name != "pytest-macos":
+        versions = [
+            version for name in ("pytest", "pytest-core")
+            for version in workflow["jobs"][name]["strategy"]["matrix"]["python-version"]
+        ]
+    _assert_matrix_matches(requires_python, versions)
     assert job["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
-    assert job["strategy"]["matrix"]["python-version"] == ["3.11", "3.12", "3.13"]
+    assert job["strategy"]["matrix"]["python-version"] == {
+        "pytest": ["3.11", "3.13"], "pytest-core": ["3.12"],
+        "pytest-macos": ["3.11", "3.12", "3.13"],
+    }[job_name]
     for step in job["steps"]:
         assert "UV_PYTHON" not in step.get("env", {}), "Do not override matrix selection"
 
@@ -68,12 +77,17 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
             "package", "skill-conformance", "chainlink-cli-audit", "pytest",
             "pytest-worker-uid", "pytest-macos", "pytest-fresh-resolve", "pytest-enforced",
             "worklink-image-identity", "claude-code-extra-smoke", "frontend",
+            "pytest-core", "pytest-312", "pytest-enforced-core",
+            "pytest-cultivate-shadow", "pytest-cultivate-enforced",
         }
         suites = {
             "pytest": (35, "Run mimir test suite"),
             "pytest-macos": (25, "Run mimir test suite"),
             "pytest-worker-uid": (20, "Run mimir test suite as the non-owning worker uid"),
-            "pytest-enforced": (35, "Run mimir test suite (enforcement on)"),
+            "pytest-core": (15, "Run mimir test suite"),
+            "pytest-enforced-core": (15, "Run mimir test suite (enforcement on)"),
+            "pytest-cultivate-shadow": (18, "Run selected Cultivate shard"),
+            "pytest-cultivate-enforced": (18, "Run selected Cultivate shard"),
             "pytest-fresh-resolve": (20, "Run mimir test suite against the fresh resolution"),
         }
         for name, (cap, suite_name) in suites.items():
