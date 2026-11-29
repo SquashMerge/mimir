@@ -64,6 +64,14 @@ REQUIREMENTS_REMEDY = (
 )
 
 
+def source_requirements_remedy(reference: str) -> str:
+    """Explain an empty resolver result for a leaf that already has a source."""
+    return (
+        f"the repository resolver returned no requirements for {reference}; "
+        "check that the resolver accepts that reference form"
+    )
+
+
 def resolve_worklink_source(
     checkout: Path, reference: str, *, credentials: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:

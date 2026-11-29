@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import stat
 
+from ..tracker.urls import issue_urls_equal
+
 
 def valid_run_id(value: object) -> bool:
     return (isinstance(value, str)
@@ -35,7 +37,7 @@ def feature_request_matches(text: str, issue_id: int, payload: str | None) -> bo
         except (ValueError, TypeError):
             return False
         if bound_source_item(item, issue_id):
-            return match[1] == item["source"]["url"]
+            return issue_urls_equal(match[1], item["source"]["url"])
     return match[1] == f"chainlink-{issue_id}"
 
 
@@ -63,7 +65,7 @@ def admitted_source_run(
         item = json.loads(os.read(fd, 16385))
         return (item.get("issue_id") == issue_id and item.get("attempt") == attempt
                 and item.get("run_id") == run_id and isinstance(item.get("source_reference"), str)
-                and (source_reference is None or item["source_reference"] == source_reference))
+                and (source_reference is None or issue_urls_equal(item["source_reference"], source_reference)))
     except (OSError, ValueError, AttributeError):
         return False
     finally:
