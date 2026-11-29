@@ -560,13 +560,13 @@ def _validate_worker_value(name: str, value: object) -> str:
         raise ComputeLaunchError(f"worker environment {name} contains a forbidden character")
     if name == "MIMIR_WORK_ITEM_JSON":
         import json
+        from .factory_intake import valid_run_id
 
         try:
             item = json.loads(value)
         except ValueError as exc:
             raise ComputeLaunchError("factory work item is not JSON") from exc
-        if (not isinstance(item, dict) or not isinstance(item.get("run_id"), str)
-                or re.fullmatch(r"(?:chainlink-)?[1-9][0-9]*", item["run_id"]) is None):
+        if not isinstance(item, dict) or not valid_run_id(item.get("run_id")):
             raise ComputeLaunchError("factory work item identity is invalid")
     if _refers_to_controller_home(value):
         raise ComputeLaunchError(f"worker environment {name} refers to controller home")

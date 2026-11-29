@@ -93,6 +93,7 @@ def run_factory_control(
     allow_output_truncation: bool = False,
     host: str = "opencode",
     identifier: str | None = None,
+    resolve_source: bool = False,
 ) -> FactoryControlResult:
     """Run retained-tree operations as its owner, without refreshing runtime auth.
 
@@ -103,6 +104,12 @@ def run_factory_control(
     if binding is None:
         raise ValueError("factory control requires an inner checkout")
     root, issue, attempt = binding
+    if resolve_source:
+        from ..contained_execution import worker_python_argv
+        prefix = worker_python_argv("mimir_cultivate.worklink.factory_intake", "--resolve-source")
+        if (initialize or checkout != root or list(argv[:-1]) != prefix
+                or not argv or re.fullmatch(r"https://\S+", argv[-1]) is None):
+            raise ValueError("factory source intake requires the trusted worker resolver")
     if initialize:
         from ..contained_execution import worker_python_argv
         from .backends.feature_factory import resolve_factory_entrypoint
@@ -127,8 +134,8 @@ def run_factory_control(
 
     async def run() -> FactoryControlResult:
         client = WorkerClient.for_factory_checkout(root, issue_id=issue, attempt=attempt)
-        client._launch_op = "launch_factory" if initialize else "launch_factory_control"
-        client._bounded_control_output = initialize
+        client._launch_op = "launch_factory" if initialize or resolve_source else "launch_factory_control"
+        client._bounded_control_output = initialize or resolve_source
         client._socket_timeout_s = timeout + CANCEL_SOCKET_TIMEOUT_S
         stdout, stderr = open_output_pair(None, output_limit, None, output_limit)
         try:

@@ -51,6 +51,7 @@ ENDING_NOTICES = {
     "factory_exception": "incident",
     "factory_interruption": "incident",
     "factory_recovery": "incident",
+    "factory_requirements": "incident",
     "factory_stall": "incident",
     "factory_wrapper": "incident",
     "operator_stop": None,  # Explicit operator instruction, not an agent intervention.
@@ -138,7 +139,7 @@ def test_every_factory_ending_has_one_terminal_agent_notice(tmp_path, monkeypatc
     state_dir = dispatch_failure_state_dir(tmp_path)
     expected = ENDING_NOTICES[ending]
     if ending in {"factory_exception", "factory_interruption", "factory_recovery",
-                  "factory_stall", "factory_wrapper"}:
+                  "factory_requirements", "factory_stall", "factory_wrapper"}:
         record_failure(state_dir, issue_id=700, attempt=1, exit_status=1,
                        error=f"{ending} stopped", log_path=None, run_id="700")
         _, alerts = pending_failure_alerts(state_dir)

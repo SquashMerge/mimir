@@ -4,10 +4,12 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import stat
+import re
 from typing import Any, Callable, ClassVar, Iterator, Mapping, Sequence
 
 from mimir._atomic import atomic_write_json
@@ -239,19 +241,16 @@ RETAINED_CONTROLLER_PHASES = frozenset({"failed", "parked", "stopped", "terminal
 
 
 def _valid_record_run_id(run_id: str) -> bool:
-    if run_id.isascii() and run_id.isdecimal():
-        return bool(run_id.strip("0"))
-    prefix = "chainlink-"
-    issue_id = run_id.removeprefix(prefix)
-    return (
-        run_id.startswith(prefix)
-        and issue_id.isascii()
-        and issue_id.isdecimal()
-        and issue_id[0] != "0"
-    )
+    return (isinstance(run_id, str)
+            and re.fullmatch(r"[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?", run_id) is not None
+            and (not run_id.isdecimal() or not run_id.startswith("0")))
 
 
 class FactoryRecordError(RuntimeError):
+    pass
+
+
+class FactoryRunIdentityCollision(FactoryRecordError):
     pass
 
 
@@ -295,6 +294,8 @@ class FactoryRunRecord:
     host: str = "opencode"
     lock_session: str | None = None
     launch_generation: str | None = None
+    source_reference: str | None = None
+    source_unresolved: bool = False
 
     def __post_init__(self) -> None:
         from .factory_control_output import parse_mcp_servers
@@ -351,8 +352,16 @@ class FactoryRunRecord:
         if not _valid_record_run_id(self.run_id):
             raise FactoryRecordError("factory run id is invalid")
         expected_run_ids = set(factory_record_run_ids(self.issue_id))
-        if self.run_id not in expected_run_ids or self.issue_id <= 0 or self.attempt <= 0:
+        if ((self.run_id not in expected_run_ids and self.source_reference is None)
+                or self.issue_id <= 0 or self.attempt <= 0):
             raise FactoryRecordError("factory record identity is invalid")
+        if self.source_reference is not None and (
+            not isinstance(self.source_reference, str)
+            or re.fullmatch(r"https://[^\s\x00]+", self.source_reference) is None
+        ):
+            raise FactoryRecordError("factory record source reference is invalid")
+        if type(self.source_unresolved) is not bool or self.source_unresolved and self.source_reference is None:
+            raise FactoryRecordError("factory record source resolution is invalid")
         if not Path(self.launcher).is_absolute() or not Path(self.sandbox).is_absolute():
             raise FactoryRecordError("factory launcher and sandbox must be absolute")
         if self.session_checkout is not None and (
@@ -381,7 +390,7 @@ class FactoryRunRecord:
                     "factory record status base mismatch: "
                     f"observed {self.status.pr_base!r}, expected {self.base_ref!r}"
                 )
-        if self.run_id.startswith("chainlink-") and Path(self.sandbox).name != self.run_id:
+        if (self.run_id.startswith("chainlink-") or self.source_reference is not None) and Path(self.sandbox).name != self.run_id:
             raise FactoryRecordError("factory record sandbox does not match run id")
         if self.controller_error is not None and len(self.controller_error.encode("utf-8")) > 65536:
             raise FactoryRecordError("factory record error exceeds size limit")
@@ -415,6 +424,8 @@ class FactoryRunRecord:
             "host": self.host,
             "lock_session": self.lock_session or self.opencode_session_id,
             "launch_generation": self.launch_generation,
+            "source_reference": self.source_reference,
+            "source_unresolved": self.source_unresolved,
         }
 
     @classmethod
@@ -444,6 +455,8 @@ class FactoryRunRecord:
         host = data.pop("host", "opencode")
         lock_session = data.pop("lock_session", opencode_session_id)
         launch_generation = data.pop("launch_generation", None)
+        source_reference = data.pop("source_reference", None)
+        source_unresolved = data.pop("source_unresolved", False)
         session_checkout = data.pop("session_checkout", None)
         from .factory_control_output import parse_mcp_servers
 
@@ -531,6 +544,8 @@ class FactoryRunRecord:
             host=host,
             lock_session=lock_session,
             launch_generation=launch_generation,
+            source_reference=source_reference,
+            source_unresolved=source_unresolved,
             run_id=str(data["run_id"]),
             issue_id=int(data["issue_id"]),
             attempt=int(data["attempt"]),
@@ -707,7 +722,29 @@ def _require_safe_directory(path: Path, *, create: bool) -> bool:
     return available
 
 
+@contextmanager
+def _factory_run_identity_lock(home: Path, run_id: str) -> Iterator[bool]:
+    """Serialize record replacement and archival across distinct Chainlink leaves."""
+    identity = int(hashlib.sha256(run_id.encode()).hexdigest(), 16)
+    with factory_issue_resource_lock(home, identity) as acquired:
+        yield acquired
+
+
 def save_factory_record(home: Path, record: FactoryRunRecord) -> Path:
+    _require_safe_directory(factory_records_dir(home), create=True)
+    # The per-leaf controller lock alone cannot protect a source-named record.
+    with _factory_run_identity_lock(home, record.run_id) as acquired:
+        if not acquired:
+            raise FactoryRecordError("factory run identity lock unavailable")
+        existing = load_factory_record(home, record.run_id)
+        if existing is not None and existing.issue_id != record.issue_id:
+            raise FactoryRunIdentityCollision(
+                f"factory run {record.run_id} already maps to active leaf {existing.issue_id}"
+            )
+        return _save_factory_record(home, record)
+
+
+def _save_factory_record(home: Path, record: FactoryRunRecord) -> Path:
     directory = factory_records_dir(home)
     _require_safe_directory(directory, create=True)
     path = factory_record_path(home, record.run_id)
@@ -778,11 +815,14 @@ def load_factory_record(home: Path, run_id: str) -> FactoryRunRecord | None:
     if loaded is None:
         return None
     data, _ = loaded
-    return FactoryRunRecord.from_json(data)
+    record = FactoryRunRecord.from_json(data)
+    if record.run_id != run_id:
+        raise FactoryRecordError("factory record key does not match its run id")
+    return record
 
 
 def load_factory_records_for_issue(home: Path, issue_id: int) -> list[FactoryRunRecord]:
-    """Load both live-store key shapes, newest attempt first and canonical on ties."""
+    """Load legacy keys and source mappings, newest attempt first."""
     canonical, legacy = factory_record_run_ids(issue_id)
     # Canonical-first construction is deliberate: it is a stable-sort fallback for
     # the explicit canonical tie-break below, not an interchangeable iteration order.
@@ -798,7 +838,17 @@ def load_factory_records_for_issue(home: Path, issue_id: int) -> list[FactoryRun
                 f"--home {home}'"
             ) from exc
         if record is not None:
+            if record.issue_id == issue_id:
+                records.append(record)
+    listing = list_factory_records(home)
+    for record in listing.records:
+        if record.issue_id == issue_id and record.run_id not in (canonical, legacy):
             records.append(record)
+    # A damaged source mapping cannot silently authorize a fresh launch.
+    for failure in listing.failures:
+        loaded = _read_factory_record_path(failure.path)
+        if loaded is not None and loaded[0].get("issue_id") == issue_id:
+            raise FactoryRecordError(f"factory record {failure.path} cannot be loaded: {failure.reason}")
     records.sort(
         key=lambda record: (record.attempt, record.run_id == canonical),
         reverse=True,
@@ -840,7 +890,7 @@ def archive_factory_record_for_issue(
     reason: str | None = None,
 ) -> Path | None:
     """Archive a record by trusted identity without parsing its cached status."""
-    if run_id not in factory_record_run_ids(issue_id):
+    if not _valid_record_run_id(run_id):
         raise FactoryRecordError("factory record identity is invalid")
     loaded = _read_factory_record(home, run_id)
     if loaded is None:
@@ -870,10 +920,34 @@ def archive_factory_record_for_issue(
         source_kind=source_kind,
         reason=reason,
         verify_loaded=False,
+        expected_raw=raw,
     )
 
 
 def _archive_factory_record(
+    home: Path,
+    record: FactoryRunRecord,
+    *,
+    event_logger: Callable[..., None] | None,
+    source_kind: str | None,
+    reason: str | None,
+    verify_loaded: bool,
+    expected_raw: bytes | None = None,
+) -> Path:
+    with _factory_run_identity_lock(home, record.run_id) as acquired:
+        if not acquired:
+            raise FactoryRecordError("factory run identity lock unavailable")
+        if expected_raw is not None:
+            current = _read_factory_record(home, record.run_id)
+            if current is None or current[1] != expected_raw:
+                raise FactoryRecordError("factory record changed before archival")
+        return _archive_factory_record_locked(
+            home, record, event_logger=event_logger, source_kind=source_kind,
+            reason=reason, verify_loaded=verify_loaded,
+        )
+
+
+def _archive_factory_record_locked(
     home: Path,
     record: FactoryRunRecord,
     *,
@@ -941,6 +1015,8 @@ def list_factory_records(home: Path, *, archived: bool = False) -> FactoryRecord
         try:
             loaded = _read_factory_record_path(path)
             record = FactoryRunRecord.from_json(loaded[0]) if loaded is not None else None
+            if record is not None and not archived and record.run_id != path.stem:
+                raise FactoryRecordError("factory record key does not match its run id")
         except Exception as exc:
             failures.append(
                 FactoryRecordLoadFailure(path, f"{type(exc).__name__}: {exc}")

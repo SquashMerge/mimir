@@ -1076,6 +1076,10 @@ def test_claim_refusal_dispatch_failure_accounting(
     issue = json.loads(ISSUE_JSON)
     if epic:
         issue["labels"].append("worklink:epic")
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / ".factory.json").write_text(json.dumps({
+            "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+        }))
     calls, runner = _orchestrator_runner(repo, worktree, issue_json=json.dumps(issue))
     config = WorklinkConfig(
         defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True)
@@ -6202,6 +6206,9 @@ def test_run_epic_claim_refusals_emit_leaf_event_names(
 
     repo = tmp_path / "repo"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     epic_json = json.dumps(
         {
             "id": 701,
@@ -6277,6 +6284,9 @@ def test_run_epic_refuses_review_state_before_claim_or_factory_launch(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     epic_json = json.dumps(
         {
             "id": 701,
@@ -6619,8 +6629,12 @@ def _run_factory_preflight_case(
     launch_calls: list[WorkSpec] | None = None,
     sync_entrypoint: bool = False,
     compute_launch: Any = None,
+    factory_resolver: str = 'printf %s "$MIMIR_WORK_ITEM_JSON"',
+    source_description: str = "",
+    intake_calls: list | None = None,
 ) -> tuple[object, list[WorkSpec], list[str], list[list[str]]]:
     import mimir_cultivate.worklink.orchestrator as orchestrator
+    _install_source_control_fixture(monkeypatch, intake_calls)
 
     # The checkout and launch are mocked. Keep real chmod/chown local to the
     # test user's group instead of requiring deployment accounts or privileges.
@@ -6639,14 +6653,14 @@ def _run_factory_preflight_case(
     checkout = tmp_path / "factory-checkout"
     checkout.mkdir()
     (repo / ".factory.json").write_text(
-        json.dumps({"bootstrap": "uv sync"}),
+        json.dumps({"bootstrap": "uv sync", "resolve": factory_resolver, "verify": "true"}),
         encoding="utf-8",
     )
     epic = json.dumps(
         {
             "id": 700,
             "title": "epic",
-            "description": "build",
+            "description": "build" + source_description,
             "labels": ["worklink", "worklink:epic", "worklink:ready"],
             "comments": [],
         }
@@ -6747,6 +6761,7 @@ def _run_factory_preflight_case(
     )
 
     def create_checkout(*args: object, **kwargs: Any) -> CheckoutLease:
+        (checkout / ".factory.json").write_bytes((repo / ".factory.json").read_bytes())
         if checkout_calls is not None:
             checkout_calls.append(kwargs)
         return lease
@@ -6834,6 +6849,202 @@ def _run_factory_preflight_case(
             )
         )
     return result, launched, verified_tokens, commands
+
+
+_SOURCE_URL = "https://github.com/squashmerge/trellis/issues/989"
+_SOURCE_DESCRIPTION = f"\nExternal: github_issues:squashmerge/trellis#989 {_SOURCE_URL}"
+
+
+def _install_source_control_fixture(monkeypatch, calls=None):
+    """Own the worker transport, while actually executing the fixture resolver."""
+    from mimir_cultivate.worklink import worker_client
+    from mimir_cultivate.contained_execution import worker_python_argv
+    from mimir_cultivate.worklink.backends.feature_factory import _resolve_repository_source
+    original = worker_client.run_factory_control
+    calls = [] if calls is None else calls
+    def control(checkout, argv, **kwargs):
+        if not kwargs.get("resolve_source"):
+            return original(checkout, argv, **kwargs)
+        assert argv[:-1] == worker_python_argv(
+            "mimir_cultivate.worklink.factory_intake", "--resolve-source")
+        assert "MIMIR_WORK_ITEM_JSON" not in kwargs["env"]
+        calls.append((checkout, argv, kwargs))
+        try:
+            payload = _resolve_repository_source(checkout, argv[-1])
+        except Exception:
+            return subprocess.CompletedProcess(argv, 1, b"", b"fixture resolver failed")
+        return subprocess.CompletedProcess(argv, 0,
+            json.dumps(payload).encode() if payload is not None else b"", b"")
+    monkeypatch.setattr(worker_client, "run_factory_control", control)
+    return calls
+
+
+def _source_resolver_fixture(tmp_path, monkeypatch, *, passthrough=False):
+    """A gh-shaped resolver that cannot recognize a Chainlink run id."""
+    binary = tmp_path / "resolver-bin"
+    binary.mkdir()
+    gh = binary / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "issue view 989 --json number,title,body,url" ] || exit 9\n'
+        "printf '%s' " + shlex.quote(json.dumps({
+            "run_id": "989", "number": 989, "title": "Original source title",
+            "body": "Original requirements, not the triaged build copy.", "url": _SOURCE_URL,
+        })) + "\n"
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    # Inherited Worklink input must not short-circuit original-source intake.
+    monkeypatch.setenv("MIMIR_WORK_ITEM_JSON", '{"run_id":"chainlink-700","title":"stale","body":"stale"}')
+    prefix = '[ -n "$MIMIR_WORK_ITEM_JSON" ] && { printf %s "$MIMIR_WORK_ITEM_JSON"; exit 0; }; ' if passthrough else ""
+    return prefix + (
+        'case "$FACTORY_INPUT" in '
+        + shlex.quote(_SOURCE_URL) + '|989|"#989") n=989;; *) exit 0;; esac; '
+        'gh issue view "$n" --json number,title,body,url'
+    )
+
+
+@pytest.mark.parametrize("passthrough", [False, True], ids=["trellis", "mimir"])
+def test_factory_source_resolve_original_requirements_and_mapped_identity(
+    tmp_path, monkeypatch, passthrough,
+):
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.control import archive_worklink_factory_records
+    resolver = _source_resolver_fixture(tmp_path, monkeypatch, passthrough=passthrough)
+    intakes = []
+    result, specs, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"},
+        factory_resolver=resolver, source_description=_SOURCE_DESCRIPTION,
+        outcome="needs-human",
+        intake_calls=intakes,
+    )
+    assert result.status == "needs-human", result.reason
+    assert len(specs) == 1
+    assert len(intakes) == 1
+    spec = specs[0]
+    assert spec.session_request.text.split()[-1] == _SOURCE_URL
+    assert spec.backend_config["run_id"] == "989"
+    orchestrator._require_factory_launch_binding(spec, "989", spec.backend_config["publishing_identity"], _SOURCE_URL)
+    with pytest.raises(WorklinkError, match="run_id"):
+        orchestrator._require_factory_launch_binding(spec, "989",
+            spec.backend_config["publishing_identity"], _SOURCE_URL + "/different")
+    item = json.loads(spec.env["MIMIR_WORK_ITEM_JSON"])
+    assert item["run_id"] == "989"
+    assert item["title"] == "Original source title"
+    assert item["body"] == "Original requirements, not the triaged build copy."
+    assert item["source"] == {
+        "adapter": "github_issues", "ref": "squashmerge/trellis#989", "url": _SOURCE_URL,
+    }
+    # Simulate the driver's ordinary resolver intake with its launch env.
+    env = {**os.environ, **spec.env, "FACTORY_INPUT": spec.session_request.text.split()[-1]}
+    resolved = subprocess.run(["sh", "-c", resolver], env=env, capture_output=True, check=True)
+    assert json.loads(resolved.stdout)["body"] == item["body"]
+    record, = load_factory_records_for_issue(tmp_path, 700)
+    assert (record.issue_id, record.run_id, record.source_reference) == (700, "989", _SOURCE_URL)
+    orchestrator._write_factory_host_evidence(tmp_path, record, "needs-human")
+    evidence = json.loads((tmp_path / "state/worklink/evidence/700-1.json").read_text())
+    assert (evidence["issue"], evidence["factory_run_id"], evidence["source_reference"]) == (700, "989", _SOURCE_URL)
+    events = []
+    archived = archive_worklink_factory_records(tmp_path, 700,
+        event_logger=lambda name, **fields: events.append((name, fields)))
+    assert [path.name for path in archived] == ["989-attempt-1.json"]
+    assert events[0][1]["run_id"] == "989"
+    assert not load_factory_records_for_issue(tmp_path, 700)
+
+
+def test_factory_source_resolve_duplicate_active_leaf_refused_before_launch(tmp_path, monkeypatch):
+    resolver = _source_resolver_fixture(tmp_path, monkeypatch)
+    mapped = FactoryRunRecord(
+        run_id="989", issue_id=699, attempt=1, repository="owner/repo", base_ref="main",
+        branch="feature/989", launcher="/opt/factory/bin/factory.js",
+        sandbox=str(tmp_path / ".factory-sandboxes/989"), session=None, handle=None,
+        status=None, observed_at=None, controller_phase="running", source_reference=_SOURCE_URL,
+    )
+    save_factory_record(tmp_path, mapped)
+    claims = []
+    result, specs, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"}, factory_resolver=resolver,
+        source_description=_SOURCE_DESCRIPTION, claim_calls=claims,
+    )
+    assert result.status == "blocked" and "active leaf 699" in result.reason, result.reason
+    assert claims == [1] and specs == []
+    assert load_factory_record(tmp_path, "989") == mapped
+    with pytest.raises(FactoryRecordError, match="active leaf 699"):
+        save_factory_record(tmp_path, replace(mapped, issue_id=700))
+
+
+def test_factory_source_resolve_different_references_cannot_replace_active_run(tmp_path, monkeypatch):
+    mapped = FactoryRunRecord(
+        run_id="989", issue_id=699, attempt=1, repository="owner/repo", base_ref="main",
+        branch="feature/989", launcher="/opt/factory/bin/factory.js",
+        sandbox=str(tmp_path / ".factory-sandboxes/989"), session=None, handle=None,
+        status=None, observed_at=None, controller_phase="running", source_reference=_SOURCE_URL,
+    )
+    save_factory_record(tmp_path, mapped)
+    resolver = "printf %s " + shlex.quote(json.dumps({
+        "run_id": "989", "title": "Other source", "body": "Different reference, same factory ID",
+    }))
+    claims = []
+    result, specs, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"},
+        factory_resolver=resolver,
+        source_description=_SOURCE_DESCRIPTION.replace("#989", "#990").replace("/989", "/990"),
+        claim_calls=claims,
+    )
+    assert result.status == "blocked" and "active leaf 699" in result.reason
+    assert claims == [1] and specs == []
+    assert load_factory_record(tmp_path, "989") == mapped
+
+
+@pytest.mark.parametrize("passthrough", [False, True])
+def test_factory_chainlink_only_resolve_admission_before_claim(tmp_path, monkeypatch, passthrough):
+    from mimir_cultivate.worklink import orchestrator
+    events = []
+    monkeypatch.setattr(orchestrator, "_log_event",
+        lambda name, **fields: events.append((name, fields)))
+    claims = []
+    result, specs, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"},
+        factory_resolver='printf %s "$MIMIR_WORK_ITEM_JSON"' if passthrough else "exit 0",
+        claim_calls=claims, outcome="needs-human",
+    )
+    if passthrough:
+        assert result.status == "needs-human" and claims == [1], result.reason
+        assert specs[0].session_request.text.endswith("chainlink-700")
+        assert json.loads(specs[0].env["MIMIR_WORK_ITEM_JSON"])["body"] == "build"
+    else:
+        assert result.status == "refused" and claims == [] and specs == []
+        assert "leaf 700" in result.reason, result.reason
+        assert "add an external source issue" in result.reason
+        assert "MIMIR_WORK_ITEM_JSON passthrough" in result.reason
+        assert any(name == "worklink_factory_requirements_unavailable" for name, _ in events)
+        from mimir_cultivate.worklink.dispatch_failures import dispatch_failure_state_dir, load_failure_state
+        incident = load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"]["700"]
+        assert incident["attempt_consumed"] is False
+        assert "MIMIR_WORK_ITEM_JSON passthrough" in incident["terminal_error"]
+
+
+def test_factory_source_resolve_no_payload_parks_with_remedy(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import orchestrator
+    transitions = []
+    async def finish(_supervisor, **kwargs):
+        kwargs.pop("autonomous", None)
+        record = kwargs["factory_record"]
+        status = replace(_factory_lifecycle_status(Path(record.sandbox), status="needs-human",
+            lock="absent", session=None, park_snapshot="snapshot"),
+            run_id=record.run_id, branch=record.branch, next="gate:story")
+        kwargs["factory_record"] = replace(record, status=status)
+        kwargs["claims"].transition_issue = lambda *args, **fields: transitions.append(fields)
+        return await _supervisor._finish_factory_070(**kwargs)
+    result, specs, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "github-token"},
+        factory_resolver="exit 0", source_description=_SOURCE_DESCRIPTION,
+        outcome="needs-human", terminal=finish,
+    )
+    assert specs[0].session_request.text.endswith(_SOURCE_URL)
+    assert result.status == "needs-human", result.reason
+    assert "add an external source issue" in result.reason
+    assert "MIMIR_WORK_ITEM_JSON passthrough" in transitions[0]["reason"]
 
 
 @pytest.mark.parametrize("autonomous", [False, True])
@@ -7679,7 +7890,7 @@ def test_factory_new_run_uses_resolved_base_for_single_checkout_placement(
     )
     declaration = repo / ".factory.json"
     declaration.write_text(
-        json.dumps({"bootstrap": "uv sync"}),
+        json.dumps({"bootstrap": "uv sync", "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true"}),
         encoding="utf-8",
     )
     declaration_before = declaration.read_bytes()
@@ -8759,6 +8970,9 @@ def test_every_epic_claim_uses_factory_concurrency_cap(
 
     repo = tmp_path / "repo"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     (tmp_path / "worklink.yaml").write_text(
         "defaults:\n  allow_autonomous_local_subprocess: true\n",
         encoding="utf-8",
@@ -10277,21 +10491,22 @@ def test_factory_budget_expiry_kills_then_parks_and_verifies_snapshot(
         assert recovery_events == []
 
 
-def test_factory_supervision_waits_for_manifest_then_proceeds(tmp_path: Path) -> None:
-    sandbox = tmp_path / "sandbox"
-    sandbox.mkdir()
+@pytest.mark.parametrize("run_id", ["700", "989"])
+def test_factory_supervision_waits_for_manifest_then_proceeds(tmp_path: Path, run_id: str) -> None:
+    sandbox = tmp_path / ".factory-sandboxes" / run_id
+    sandbox.mkdir(parents=True)
     handle = LaunchHandle("local_subprocess", "123", 456)
     stopped = asyncio.Event()
     statuses = [
         parse_factory_status(
             {
-                "run_id": "700",
+                "run_id": run_id,
                 "valid": False,
                 "sandbox_path": str(sandbox),
                 "error": "run.json does not exist",
             }
         ),
-        _factory_lifecycle_status(sandbox, status="needs-human"),
+        replace(_factory_lifecycle_status(sandbox, status="needs-human"), run_id=run_id),
     ]
 
     class Compute:
@@ -10312,9 +10527,12 @@ def test_factory_supervision_waits_for_manifest_then_proceeds(tmp_path: Path) ->
         poll_interval_s = 0
 
         def status(self, *args: object, **kwargs: object) -> Any:
+            if args[0] != run_id:
+                pytest.fail(f"supervision addressed {args[0]}, expected {run_id}")
             return statuses.pop(0)
 
         def heartbeat(self, *args: object, **kwargs: object) -> None:
+            assert args[0] == run_id
             return None
 
     result = asyncio.run(
@@ -10324,7 +10542,8 @@ def test_factory_supervision_waits_for_manifest_then_proceeds(tmp_path: Path) ->
             claims=_FactoryLifecycleClaims(),
             backend=Backend(),
             compute=Compute(),
-            factory_record=_factory_lifecycle_record(sandbox, handle),
+            factory_record=replace(_factory_lifecycle_record(sandbox, handle), run_id=run_id,
+                source_reference=_SOURCE_URL if run_id == "989" else None),
             test_cmd="pytest -q",
             runner=lambda args: cp(args),
             started_at=datetime.now(UTC),
@@ -13281,18 +13500,33 @@ def test_factory_recovery_parks_running_before_resume(
     assert load_factory_record(tmp_path, "700") == retained
 
 
-@pytest.mark.parametrize("run_id", ["chainlink-700", "700"], ids=["canonical", "legacy"])
+@pytest.mark.parametrize(("run_id", "source_result"), [
+    ("chainlink-700", "original"), ("700", "original"), ("989", "original"),
+    ("989", "empty"), ("989", "changed"),
+], ids=["canonical", "legacy", "source", "source-empty", "source-changed"])
 def test_factory_recovery_binds_work_item_to_retained_run_id(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str, source_result: str,
 ) -> None:
     """The real canonical render must not refuse a legacy retained run after its lock moved."""
     _stub_factory_launch_identity(monkeypatch)
     import mimir_cultivate.worklink.orchestrator as orchestrator
 
     _configure_opencode_oauth(tmp_path, monkeypatch)
+    if run_id == "989":
+        intakes = _install_source_control_fixture(monkeypatch)
+        resolver = _source_resolver_fixture(tmp_path, monkeypatch, passthrough=True)
+        if source_result == "empty":
+            resolver = "exit 0"
+        elif source_result == "changed":
+            resolver = "printf %s " + shlex.quote(json.dumps({
+                "run_id": "990", "title": "Changed", "body": "Original issue now selects another run",
+            }))
+        (tmp_path / ".factory.json").write_text(json.dumps({"resolve": resolver, "verify": "true"}))
     operator_checkout = tmp_path / "checkout"
     sandbox = operator_checkout / ".factory-sandboxes" / run_id
     sandbox.mkdir(parents=True)
+    if run_id == "989":
+        (operator_checkout / ".factory.json").write_bytes((tmp_path / ".factory.json").read_bytes())
 
     def lifecycle(status: str, **changes: Any) -> Any:
         return parse_factory_status({
@@ -13304,6 +13538,7 @@ def test_factory_recovery_binds_work_item_to_retained_run_id(
     retained = replace(
         _factory_lifecycle_record(sandbox, LaunchHandle("opencode_daemon", "ses_test1", opencode_session_id="ses_test1", launch_generation="test-generation")),
         run_id=run_id, attempt=3, status=pre, controller_phase="parked",
+        source_reference=_SOURCE_URL if run_id == "989" else None,
     )
     save_factory_record(tmp_path, retained)
     launched: list[WorkSpec] = []
@@ -13311,6 +13546,7 @@ def test_factory_recovery_binds_work_item_to_retained_run_id(
 
     class Backend(FeatureFactoryBackend):
         def status(self, *args: object, **kwargs: object) -> Any:
+            assert args[0] == run_id
             return released if "released" in events else pre
 
         def resume(self, *args: object, **kwargs: object) -> Any:
@@ -13347,7 +13583,8 @@ def test_factory_recovery_binds_work_item_to_retained_run_id(
 
     from mimir_cultivate.worklink import daemon_health
     monkeypatch.setattr(daemon_health, "daemon_health", lambda env: {"ok": True})
-    issue = IssueContext(700, "epic", "build", {"worklink:epic"})
+    issue = IssueContext(700, "epic", "build" + (_SOURCE_DESCRIPTION if run_id == "989" else ""),
+                         {"worklink:epic"})
     recovery = WorklinkRunner(home=tmp_path, repo=tmp_path)._recover_factory_070(
         issue=issue,
         claim_record=ClaimRecord(700, 3, "agent", datetime.now(UTC)),
@@ -13367,15 +13604,26 @@ def test_factory_recovery_binds_work_item_to_retained_run_id(
             asyncio.run(recovery)
         assert launched == [] and events == []
         return
+    if source_result != "original":
+        with pytest.raises(WorklinkError, match="no longer resolves|different retained run id"):
+            asyncio.run(recovery)
+        assert launched == [] and events == []
+        assert load_factory_record(tmp_path, run_id) == retained
+        return
     result = asyncio.run(recovery)
     assert result == "supervised"
     [spec] = launched
     assert spec.local_argv is None
     assert spec.local_checkout == operator_checkout
     assert spec.session_request.kind == "epic"
-    assert spec.session_request.text.split()[-1] == run_id
+    assert spec.session_request.text.split()[-1] == (_SOURCE_URL if run_id == "989" else run_id)
     work_item = json.loads(spec.env["MIMIR_WORK_ITEM_JSON"])
-    assert work_item == {"run_id": run_id, "title": "epic", "body": "build"}
+    if run_id == "989":
+        assert len(intakes) == 1
+        assert work_item["run_id"] == "989" and work_item["title"] == "Original source title"
+        assert work_item["source"]["url"] == _SOURCE_URL
+    else:
+        assert work_item == {"run_id": run_id, "title": "epic", "body": "build"}
 
 
 def test_factory_terminal_recovery_cancels_retained_live_process_without_lock_or_resume(

@@ -478,6 +478,7 @@ def _open_factory_checkout(
 
 
 def _factory_file_relative(request: dict[str, Any]) -> PurePosixPath:
+    from .factory_intake import admitted_source_run
     raw = request.get("relative_path")
     if not isinstance(raw, str) or not raw or "\x00" in raw:
         raise RuntimeError("factory file path is invalid")
@@ -496,7 +497,9 @@ def _factory_file_relative(request: dict[str, Any]) -> PurePosixPath:
         or not run_id
         or not isinstance(issue, int)
         or isinstance(issue, bool)
-        or run_id not in {str(issue), f"chainlink-{issue}"}
+        or (run_id not in {str(issue), f"chainlink-{issue}"}
+            and not admitted_source_run(Path(request.get("path", "")), issue,
+                                        request.get("attempt"), run_id))
         or len(relative.parts) < 3
         or relative.parts[:2] != (".factory-sandboxes", run_id)
     ):
@@ -1617,7 +1620,11 @@ def _open_epic_session_checkout(request: dict[str, Any], *, for_launch: bool) ->
     """Open a run sandbox beneath the attempt's existing private boundary."""
     path = Path(request["path"])
     issue = _positive_integer(request, "issue")
-    if path.parent.name != ".factory-sandboxes" or path.name not in {str(issue), f"chainlink-{issue}"}:
+    from .factory_intake import admitted_source_run
+    if path.parent.name != ".factory-sandboxes" or (
+        path.name not in {str(issue), f"chainlink-{issue}"}
+        and not admitted_source_run(path.parent.parent, issue, request.get("attempt"), path.name)
+    ):
         raise RuntimeError("epic session sandbox identity is invalid")
     outer = path.parent.parent
     outer_fd = _open_factory_checkout({**request, "path": str(outer)}, for_launch=for_launch)
@@ -1673,9 +1680,9 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         # FD capability (which proves a different checkout layout).
         raise RuntimeError("epic creation requires a path-addressed factory checkout")
     if create and "MIMIR_WORK_ITEM_JSON" in request.get("pass_env", {}):
+        from .factory_intake import factory_work_item_admitted
         item = json.loads(request["pass_env"]["MIMIR_WORK_ITEM_JSON"])
-        if (request.get("request", {}).get("kind") != "epic" or not isinstance(item, dict)
-                or item.get("run_id") != f"chainlink-{_positive_integer(request, 'issue')}"):
+        if not factory_work_item_admitted(request, item):
             raise RuntimeError("factory work item is outside the admitted epic")
     if path_addressed:
         validated = {**request, "run_uid": get_identities().worklink_uid}

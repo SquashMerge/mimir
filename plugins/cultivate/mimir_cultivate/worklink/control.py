@@ -339,7 +339,19 @@ def _archive_worklink_factory_records_locked(
 ) -> list[Path]:
     archived: list[Path] = []
     with _claim_mutex(home):
-        for run_id in factory_record_run_ids(issue_id):
+        from .factory_state import list_factory_records, _read_factory_record_path, _read_factory_record
+
+        keys = set(factory_record_run_ids(issue_id))
+        listing = list_factory_records(home)
+        keys.update(record.run_id for record in listing.records if record.issue_id == issue_id)
+        for failure in listing.failures:
+            loaded = _read_factory_record_path(failure.path)
+            if loaded is not None and loaded[0].get("issue_id") == issue_id:
+                keys.add(failure.path.stem)
+        for run_id in sorted(keys):
+            loaded = _read_factory_record(home, run_id)
+            if loaded is not None and loaded[0].get("issue_id") != issue_id:
+                continue
             destination = archive_factory_record_for_issue(
                 home,
                 run_id,
