@@ -574,7 +574,14 @@ def uv_tool():
 @pytest.fixture
 def uv_boundary(filesystem, monkeypatch):
     calls = []
+    # CI hosts need not have the deployment image's /usr/local/bin/python.
+    # Keep real link validation and the isolated metadata subprocess, but bind
+    # both to this fixture's image entry point and the running interpreter.
+    image_python = filesystem.root.parent / "image-python"
+    image_python.symlink_to(Path(sys.executable).resolve(strict=True))
+    monkeypatch.setattr(installer, "IMAGE_PYTHON", image_python)
     tool = uv_tool()
+    tool["interpreter"] = str(image_python)
     state = SimpleNamespace(tool=tool, calls=calls, real_metadata=False,
                             distributions=[
                                 {"name": "fixture", "version": "1.2.0",
@@ -633,11 +640,15 @@ def test_uv_typed_requirements_refusals(field, value):
 def test_uv_final_path_and_interpreter(filesystem, uv_boundary):
     installer.install_uv(uv_boundary.tool, uv_version="0.11.0")
     root = filesystem.root / "python-fixture"
+    image_python = Path(uv_boundary.tool["interpreter"])
+    assert image_python.is_symlink()
+    assert image_python.resolve(strict=True) == Path(sys.executable).resolve(strict=True)
+    assert os.readlink(root / "venv/bin/python") == str(image_python)
     calls = [call for call in uv_boundary.calls if call[0] == "run"]
     prefix = ["/usr/local/bin/uv", "--no-config", "--no-python-downloads", "--no-preview"]
     assert calls[0][1] == [
         *prefix, "venv", "--no-project", "--no-relocatable", "--python",
-        "/usr/local/bin/python", str(root / "venv"),
+        uv_boundary.tool["interpreter"], str(root / "venv"),
     ]
     assert calls[1][1] == [
         *prefix, "pip", "install", "--python", str(root / "venv/bin/python"),
