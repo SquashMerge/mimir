@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from typing import Any, Callable, ClassVar, Mapping, Sequence
 
 from ..compute import ComputeResult, WorkSpec
@@ -56,6 +57,117 @@ _UNKNOWN_STRUCTURE = re.compile(r"(?im)\b(?:unknown|unrecognized)\b[^\n]*\bcomma
 _VALIDATOR_VERDICTS = frozenset({"GO", "GO-WITH-NITS", "NO-GO"})
 
 Runner = Callable[..., subprocess.CompletedProcess[Any]]
+
+REQUIREMENTS_REMEDY = (
+    "add an external source issue, or add the MIMIR_WORK_ITEM_JSON passthrough "
+    "to the repository resolver"
+)
+
+
+def resolve_worklink_source(
+    checkout: Path, reference: str, *, credentials: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve only inside the contained worker, never in the controller."""
+    from ...contained_execution import worker_python_argv
+    from ..worker_client import run_factory_control
+    try:
+        result = run_factory_control(
+            checkout, worker_python_argv("mimir_cultivate.worklink.factory_intake",
+                                        "--resolve-source", reference),
+            env={"PATH": "/opt/mimir-opencode/bin:/usr/local/bin:/usr/bin:/bin",
+                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", **dict(credentials or {})},
+            timeout=60, resolve_source=True,
+        )
+    except Exception as exc:
+        error = FactoryContractError(f"factory resolve failed for {reference}; exit status unavailable")
+        error.quiescent = bool(getattr(exc, "quiescent", False))
+        error.uncertain = not error.quiescent
+        raise error from None
+    try:
+        return _source_payload(result, reference)
+    except FactoryContractError as exc:
+        exc.quiescent = True
+        raise
+
+
+def _resolve_repository_source(
+    checkout: Path, reference: str, *, runner: Runner = subprocess.run,
+) -> dict[str, Any] | None:
+    """Worker-only command implementation; the installed entrypoint checks UID."""
+    try:
+        config = json.loads((checkout / ".factory.json").read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(config, dict):
+        raise FactoryContractError("factory repository config must be an object")
+    command = config.get("resolve")
+    if not isinstance(command, str) or not command.strip():
+        raise FactoryContractError("factory repository has no resolve command")
+    environment = dict(os.environ)
+    environment.pop("MIMIR_WORK_ITEM_JSON", None)
+    environment["FACTORY_INPUT"] = reference
+    try:
+        result = _invoke_bounded_or_injected(
+            runner, ["sh", "-c", command], cwd=checkout, env=environment,
+            timeout=60, output_limit=_MAX_STATUS_BYTES,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise FactoryContractError(f"factory resolve failed for {reference}; exit status unavailable") from None
+    return _source_payload(result, reference)
+
+
+def _source_payload(result: subprocess.CompletedProcess[Any], reference: str) -> dict[str, Any] | None:
+    # Resolver commands and diagnostics can contain credentials. Report only the
+    # contract classification, not stderr or the expanded command.
+    if result.returncode != 0:
+        raise FactoryContractError(
+            f"factory resolve failed for {reference} with exit status {result.returncode}"
+        )
+    if not result.stdout:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+        run_id = payload["run_id"]
+        if (not isinstance(run_id, str) or _RUN_ID.fullmatch(run_id) is None
+                or run_id.isdecimal() and (run_id.startswith("0") or not int(run_id))
+                or not isinstance(payload["title"], str) or not payload["title"].strip()
+                or not isinstance(payload["body"], str)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise FactoryContractError(f"factory resolve returned malformed payload for {reference}") from exc
+    return payload
+
+
+def factory_accepts_work_item(checkout: Path) -> bool:
+    try:
+        command = json.loads((checkout / ".factory.json").read_text()).get("resolve")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(command, str) and "MIMIR_WORK_ITEM_JSON" in command
+
+
+def unresolved_source_run_id(reference: str) -> str:
+    """Factory's no-payload derivation on a fresh issue/<n>-a<n> checkout."""
+    keys = {key.lower() for key in re.findall(
+        r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*-[1-9][0-9]*)(?![A-Za-z0-9])",
+        reference,
+    )}
+    if len(keys) > 1:
+        raise FactoryContractError("ambiguous ticket keys in original source reference")
+    if keys:
+        return next(iter(keys))
+    normalized = "".join(char for char in unicodedata.normalize("NFKD", reference.strip())
+                         if not unicodedata.combining(char)).lower()
+    run_id = re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+    if _RUN_ID.fullmatch(run_id) is None:
+        raise FactoryContractError("cannot derive a canonical run id from original source reference")
+    return run_id
+
+
+def work_item_request(payload: str | None, run_id: str) -> str:
+    item = json.loads(payload) if payload is not None else {}
+    source = item.get("source")
+    return source["url"] if isinstance(source, dict) else run_id
 
 
 def _factory_max_retries(environ: Mapping[str, str] | None = None) -> int:
@@ -806,7 +918,8 @@ class FeatureFactoryBackend:
                 "publishing_identity": order.env.get(FACTORY_PUBLISHING_IDENTITY_ENV),
             },
             local_checkout=order.checkout,
-            session_request=SessionRequest("epic", model, self.feature_text(run_id, max_retries=max_retries)),
+            session_request=SessionRequest("epic", model, self.feature_text(
+                work_item_request(work_item_json, run_id), max_retries=max_retries)),
             output_root=order.transcript_root,
             execution=self.capabilities().execution,
         )
@@ -814,7 +927,7 @@ class FeatureFactoryBackend:
     def _claude_work_spec(self, order: WorkOrder, *, attempt: int, repo_url: str,
                          base_ref: str, branch: str, test_command: str,
                          session: str | None, run_id: str | None,
-                         max_retries: int | None) -> WorkSpec:
+                          max_retries: int | None) -> WorkSpec:
         import uuid
         from mimir.config import model_spec_at_call_time
         from ...claude_code import leaf_environment, resolve_model, secret_scrubber
@@ -837,7 +950,9 @@ class FeatureFactoryBackend:
                 environment[name] = order.env[name]
         remember_execution_secrets(environment)
         run_id = run_id or epic_run_id(order.issue_id)
-        request = self.feature_text(run_id, max_retries=max_retries)
+        request = self.feature_text(
+            work_item_request(environment.get("MIMIR_WORK_ITEM_JSON"), run_id),
+            max_retries=max_retries)
         if "MIMIR_WORK_ITEM_JSON" in environment:
             item = json.loads(environment["MIMIR_WORK_ITEM_JSON"])
             if not isinstance(item, dict) or item.get("run_id") != run_id:
@@ -850,6 +965,9 @@ class FeatureFactoryBackend:
         identifier = str(uuid.uuid4())
         payload = {"entrypoint": str(self.entrypoint), "session": identifier,
                    "request": request, "model": model}
+        item = json.loads(environment.get("MIMIR_WORK_ITEM_JSON", "{}"))
+        if item.get("source_unresolved") is True:
+            environment.pop("MIMIR_WORK_ITEM_JSON", None)
         return WorkSpec(
             issue_id=order.issue_id, attempt=attempt, repo_url=repo_url, base_ref=base_ref,
             branch=branch, prompt=secret_scrubber(values).scrub_text(order.prompt),
@@ -868,7 +986,8 @@ class FeatureFactoryBackend:
 
     @staticmethod
     def feature_text(run_id: str, *, max_retries: int | None = None) -> str:
-        if _RUN_ID.fullmatch(run_id) is None:
+        if (_RUN_ID.fullmatch(run_id) is None
+                and re.fullmatch(r"https://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+", run_id) is None):
             raise FactoryContractError("factory launch run_id has an invalid shape")
         retries = _factory_max_retries() if max_retries is None else max_retries
         if type(retries) is not int or not 0 < retries <= _MAX_FACTORY_MAX_RETRIES:

@@ -186,7 +186,9 @@ def local_factory_capture(package, root):
 
     git("init", "-b", "main")
     (repo / ".gitignore").write_text(".factory/\n.factory-sandboxes/\n")
-    (repo / ".factory.json").write_text(json.dumps({"resolve": "true", "verify": "true", "mcp_servers": ["fixture-mcp"]}))
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true", "mcp_servers": ["fixture-mcp"],
+    }))
     git("add", ".")
     git("commit", "-m", "Seed offline factory fixture")
     cli = ["node", str(entrypoint(package))]
@@ -406,6 +408,9 @@ async def test_factory_admission_follows_durable_process_binding(real_package, t
 
     repo, checkout = tmp_path / "repo", tmp_path / "operator"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     checkout.mkdir()
     events = []
     selected = FeatureFactoryBackend(host="claude_code", entrypoint=str(entrypoint(real_package)))
@@ -782,6 +787,9 @@ async def test_factory_compute_binding_overrides_configured_daemon_after_recorde
 
     repo, operator = tmp_path / "repo", tmp_path / "operator"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     sandbox = operator / ".factory-sandboxes/chainlink-2126"
     sandbox.mkdir(parents=True)
     launcher = str(entrypoint(real_package))
@@ -1102,6 +1110,9 @@ async def test_claude_epic_quota_uses_ledger_and_exact_claim(real_package, tmp_p
 
     repo, checkout = tmp_path / "repo", tmp_path / "operator"
     repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
+    }))
     checkout.mkdir()
     claim = ClaimRecord(2126, 1, "fixture", datetime.now(UTC))
     events, calls = [], []

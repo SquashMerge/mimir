@@ -126,8 +126,14 @@ class ControllerRecord:
     cleanup_error: str | None = None
     cleanup_processes: list[list[int]] = field(default_factory=list)
     operator_resume: str = "none"
+    factory_run_id: str | None = None
 
     def validate(self) -> None:
+        from .factory_intake import valid_run_id
+        if self.factory_run_id is not None and (
+            self.kind != "epic" or not valid_run_id(self.factory_run_id)
+        ):
+            raise ValueError("invalid factory run identity")
         if self.operator_resume not in {"none", "dispatching", "admitted"}:
             raise ValueError("invalid operator resume state")
         if (not isinstance(self.operation_id, str)
@@ -302,11 +308,20 @@ class SessionController:
             raise ValueError("session requires a verified absolute checkout")
         if type(timeout_s) is not int or timeout_s <= 0 or path.exists():
             raise ValueError("invalid session operation")
-        if request.kind == "epic" and re.fullmatch(
-            rf"--autonomous --max-retries [0-9]+ chainlink-{issue_id}", request.text
-        ) is None:
+        from .factory_intake import bound_source_item, feature_request_matches
+        if request.kind == "epic" and not feature_request_matches(
+            request.text, issue_id, environment.get("MIMIR_WORK_ITEM_JSON")
+        ):
             raise ValueError("invalid feature command")
         environment = dict(environment)
+        factory_run_id = None
+        if request.kind == "epic":
+            item = json.loads(environment.get("MIMIR_WORK_ITEM_JSON", "{}"))
+            factory_run_id = item.get("run_id") or f"chainlink-{issue_id}"
+            if bound_source_item(item, issue_id) and item.get("source_unresolved") is True:
+                # No source payload exists. Do not let a passthrough-first
+                # resolver mistake the triaged copy for successful resolution.
+                environment.pop("MIMIR_WORK_ITEM_JSON", None)
         model_spec = f"{request.model['providerID']}/{request.model['id']}"
         if "variant" in request.model:
             model_spec += "#" + request.model["variant"]
@@ -323,7 +338,8 @@ class SessionController:
         record = ControllerRecord(1, str(uuid.uuid4()), issue_id, attempt, request.kind, sid,
                                   generation, str(checkout), info.st_dev, info.st_ino, 0, 0, [],
                                   None, "created", "pending", False, "none",
-                                  deadline)
+                                   deadline)
+        record = replace(record, factory_run_id=factory_run_id)
         controller = cls(client, path, record)
         controller.sensitive_values = tuple(environment[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if k in environment)
         controller._persist()
@@ -877,7 +893,7 @@ class SessionController:
                           execution_state="pending", stop_requested=False, cancellation_state="none",
                           deadline_at_ms=int(time.time() * 1000) + 86400000,
                           operator_resume="dispatching")
-            text = (f"Continue the persisted factory run chainlink-{issue} using factory resume semantics. "
+            text = (f"Continue the persisted factory run {self.record.factory_run_id or f'chainlink-{issue}'} using factory resume semantics. "
                     "Resume its saved state and next step; do not create a new run or story.")
             admitted = await self.client.prompt(self.record.opencode_session_id, text, resume=True)
             _message(admitted["data"], session_id=self.record.opencode_session_id)

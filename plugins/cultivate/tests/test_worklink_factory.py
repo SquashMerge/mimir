@@ -281,6 +281,7 @@ async def test_provider_completion_uses_emitted_record_and_worker_gate(
     repo.mkdir()
     (repo / ".factory.json").write_text(json.dumps({
         "bootstrap": "uv sync",
+        "resolve": 'printf %s "$MIMIR_WORK_ITEM_JSON"', "verify": "true",
     }))
     gate_command = "uv run python -c 'print(1949)'"
     (repo / ".git").mkdir()

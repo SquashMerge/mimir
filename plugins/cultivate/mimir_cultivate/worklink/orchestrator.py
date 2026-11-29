@@ -886,8 +886,13 @@ def render_work_item(issue: IssueContext) -> str:
     run_id = epic_run_id(issue.issue_id)
     if _WORK_ITEM_RUN_ID_RE.fullmatch(run_id) is None:
         raise WorklinkError(f"chainlink issue {issue.issue_id} produced an invalid run_id")
+    item = {"run_id": run_id, "title": issue.title, "body": strip_external_record(issue.description)}
+    source = parse_external_record(issue.description)
+    if source is not None:
+        item.update(source={"adapter": source.adapter, "ref": source.ref, "url": source.url},
+                    url=source.url, worklink_issue_id=issue.issue_id)
     return json.dumps(
-        {"run_id": run_id, "title": issue.title, "body": strip_external_record(issue.description)},
+        item,
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
@@ -923,20 +928,21 @@ def _validate_epic_work_item(payload: str, issue_id: int) -> str:
 
 
 def _require_factory_launch_binding(
-    spec: WorkSpec, run_id: str, publishing_identity: str
+    spec: WorkSpec, run_id: str, publishing_identity: str,
+    source_reference: str | None = None,
 ) -> None:
     request = spec.session_request
     if spec.execution.home_projection_profile == "claude_factory":
         try:
             payload = json.loads(spec.local_argv[-1])
-            bound = (request is None and payload["request"].split()[-1] == run_id
+            bound = (request is None and payload["request"].split()[-1] == (source_reference or run_id)
                      and spec.backend_config["lock_session"] == "claude-code:" + payload["session"]
                      and spec.backend_config["entrypoint"] == payload["entrypoint"])
         except (KeyError, IndexError, TypeError, ValueError):
             bound = False
     else:
         bound = (request is not None and request.kind == "epic"
-                 and bool(request.text.split()) and request.text.split()[-1] == run_id
+                 and bool(request.text.split()) and request.text.split()[-1] == (source_reference or run_id)
                  and spec.local_argv is None)
     if (
         spec.backend_config.get("run_id") != run_id
@@ -3435,6 +3441,26 @@ class WorklinkRunner:
         issue = issue_reader.read(issue_id)
         work_item_json = render_work_item(issue)
         run_id = _validate_epic_work_item(work_item_json, issue.issue_id)
+        if recorded_hosts:
+            run_id = recorded_hosts[0].run_id
+        from .backends.feature_factory import (
+            REQUIREMENTS_REMEDY, factory_accepts_work_item, resolve_worklink_source,
+            unresolved_source_run_id,
+        )
+        source = parse_external_record(issue.description)
+        source_reference = source.url if source is not None else None
+        unresolved_source = False
+        if not recorded_hosts:
+            if source_reference is None and not factory_accepts_work_item(self.repo):
+                reason = f"requirements unavailable for leaf {issue_id}: {REQUIREMENTS_REMEDY}"
+                _log_event("worklink_epic_refused", issue_id=issue_id, reason=reason)
+                _log_event("worklink_factory_requirements_unavailable", issue_id=issue_id, reason=reason)
+                self._incident_owner.record(
+                    producer="factory_requirements", home=self.home, issue_id=issue_id,
+                    attempt=None, error=reason, exit_status=None,
+                    autonomous=True, work_started=False,
+                )
+                return WorklinkRunResult(issue_id, None, "refused", reason=reason, incident_recorded=True)
         retained: FactoryRunRecord | None = None
         initial_retained = recorded_hosts
         if autonomous and not initial_retained:
@@ -3537,7 +3563,8 @@ class WorklinkRunner:
                     if not daemon_host and not factory_process_is_verified_dead(candidate):
                         raise WorklinkError("factory recovery cannot verify the retained process is dead")
                     if candidate.host != "claude_code" and not daemon_host and not (live.is_parked and candidate.children_reaped
-                                                and candidate.run_id == epic_run_id(candidate.issue_id)):
+                                                and (candidate.source_reference is not None
+                                                     or candidate.run_id == epic_run_id(candidate.issue_id))):
                         raise WorklinkError("legacy factory host requires operator parking and fresh daemon recovery")
                     if live.status == "needs-human" and live.park_snapshot is None:
                         raise WorklinkError("factory recovery requires a published park snapshot")
@@ -3569,6 +3596,7 @@ class WorklinkRunner:
                 before_claim=prepare_factory_claim,
             )
         except _AutonomousAdmissionRefused as exc:
+            _log_event("worklink_epic_refused", issue_id=issue_id, reason=str(exc))
             return WorklinkRunResult(issue_id, None, "refused", reason=str(exc))
         except FactoryRecoveryBlocked as exc:
             incident_owner = self._incident_owner
@@ -3706,12 +3734,38 @@ class WorklinkRunner:
                 from .daemon_health import daemon_health
                 if execution.substrate == "opencode_daemon" and daemon_health(epic_environment).get("ok") is not True:
                     raise WorklinkError("OpenCode daemon admission unavailable before factory initialization")
+                if source_reference is not None:
+                    try:
+                        original = await _await_factory_control(
+                            resolve_worklink_source, lease.path, source_reference,
+                            credentials={name: order.env[name] for name in (
+                                "GH_TOKEN", "GITHUB_TOKEN", FACTORY_PUBLISHING_IDENTITY_ENV
+                            ) if name in order.env},
+                        )
+                    except BaseException as exc:
+                        factory_launch_uncertain = not bool(getattr(exc, "quiescent", False))
+                        raise
+                    item = json.loads(work_item_json)
+                    if original is not None:
+                        run_id = original["run_id"]
+                        item.update(original)
+                        item.pop("source_unresolved", None)
+                    else:
+                        run_id = unresolved_source_run_id(source_reference)
+                        unresolved_source = True
+                    item.update(run_id=run_id, worklink_issue_id=issue_id,
+                                source={"adapter": source.adapter, "ref": source.ref, "url": source_reference},
+                                url=source_reference)
+                    if unresolved_source:
+                        item["source_unresolved"] = True
+                    work_item_json = json.dumps(item, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                    order = replace(order, env={**order.env, "MIMIR_WORK_ITEM_JSON": work_item_json})
                 from .backends.feature_factory import _factory_max_retries
                 retry_budget = _factory_max_retries()
                 spec = selected.work_spec(order, attempt=claim_record.attempt, repo_url=repo_url,
                     base_ref=lease.base_ref, branch=f"feature/{run_id}", test_command=test_cmd,
-                    max_retries=retry_budget)
-                _require_factory_launch_binding(spec, run_id, publishing_identity)
+                    max_retries=retry_budget, run_id=run_id)
+                _require_factory_launch_binding(spec, run_id, publishing_identity, source_reference)
                 spec = replace(spec, factory_credential_settings=(*_git_credential_settings(self.repo),
                     ("user.name", order.env["GIT_AUTHOR_NAME"]), ("user.email", order.env["GIT_AUTHOR_EMAIL"])))
                 from .daemon_sessions import session_environment
@@ -3723,11 +3777,17 @@ class WorklinkRunner:
                     session=spec.backend_config.get("lock_session"), handle=None, status=None,
                     observed_at=None, controller_phase="running", host=selected.host,
                     lock_session=spec.backend_config.get("lock_session"),
-                    launch_generation=spec.backend_config.get("launch_generation"))
+                    launch_generation=spec.backend_config.get("launch_generation"),
+                    source_reference=source_reference, source_unresolved=unresolved_source)
                 # The driver owns init, from O. Bind the future sandbox now and
                 # accept it only after qualified status confirms that exact path.
                 factory_record = replace(pending, session_checkout=str(lease.path))
                 save_factory_record(self.home, factory_record)
+                if source_reference is not None:
+                    atomic_write_json(lease.path.parent / "factory-source.json", {
+                        "issue_id": issue_id, "attempt": claim_record.attempt,
+                        "run_id": run_id, "source_reference": source_reference,
+                    }, mode=0o640)
                 try:
                     handle = await compute.launch(spec)
                 except BaseException as exc:
@@ -3901,7 +3961,9 @@ class WorklinkRunner:
                 raise
             quota_hold = bool(quota_failure and incident is not None
                               and incident.get("failure_kind") == "quota_exhausted")
-            failure_status = "blocked" if published or isinstance(exc, FactoryPRHeadMismatch) else "failed"
+            from .factory_state import FactoryRunIdentityCollision
+            failure_status = ("blocked" if published or isinstance(
+                exc, (FactoryPRHeadMismatch, FactoryRunIdentityCollision)) else "failed")
             if quota_hold:
                 hold = ShutdownAbortRecord(
                     issue_id=issue_id, attempt=claim_record.attempt,
@@ -4128,7 +4190,8 @@ class WorklinkRunner:
         if retained.host == "claude_code" and not legacy_quiescent:
             raise WorklinkError("Claude factory recovery requires verified descendant retirement")
         if not daemon_host and not (legacy_quiescent and (retained.host == "claude_code" or pre.is_terminal or (
-                pre.is_parked and retained.run_id == epic_run_id(retained.issue_id)))):
+                pre.is_parked and (retained.source_reference is not None
+                                  or retained.run_id == epic_run_id(retained.issue_id))))):
             raise WorklinkError("legacy factory host requires operator parking and fresh daemon recovery")
         if isinstance(compute, OpenCodeDaemonComputeBackend):
             compute.bind_retained_checkout(Path(retained.session_checkout or retained.sandbox),
@@ -4162,7 +4225,7 @@ class WorklinkRunner:
         fresh_running = fresh_running or (retained.host == "claude_code" and pre.status == "running")
         if not pre.is_parked and not fresh_running:
             raise WorklinkError("factory recovery status is not resumable")
-        if retained.run_id != epic_run_id(retained.issue_id):
+        if retained.source_reference is None and retained.run_id != epic_run_id(retained.issue_id):
             raise WorklinkError("fresh host recovery requires a canonical factory run id")
         if pre.park_snapshot is None and not fresh_running:
             raise WorklinkError("factory recovery requires a published park snapshot")
@@ -4175,13 +4238,40 @@ class WorklinkRunner:
         order, publishing_identity = self._factory_launch_order(issue=issue, checkout=operator_checkout,
             work_item_json=_bind_work_item_run_id(work_item_json, retained.run_id), runner=runner,
             environ=epic_environment)
+        if retained.source_reference is not None:
+            from .backends.feature_factory import (
+                REQUIREMENTS_REMEDY, resolve_worklink_source, unresolved_source_run_id,
+            )
+            original = await _await_factory_control(
+                resolve_worklink_source, operator_checkout, retained.source_reference,
+                credentials={name: order.env[name] for name in (
+                    "GH_TOKEN", "GITHUB_TOKEN", FACTORY_PUBLISHING_IDENTITY_ENV
+                ) if name in order.env},
+            )
+            item = json.loads(work_item_json)
+            if original is not None:
+                if original["run_id"] != retained.run_id:
+                    raise WorklinkError("factory source resolved to a different retained run id")
+                item.update(original)
+                item.pop("source_unresolved", None)
+            else:
+                if unresolved_source_run_id(retained.source_reference) != retained.run_id:
+                    raise WorklinkError(
+                        f"requirements unavailable for retained factory run {retained.run_id}: "
+                        f"the original reference no longer resolves to this run; {REQUIREMENTS_REMEDY}"
+                    )
+                item["source_unresolved"] = True
+            item.update(run_id=retained.run_id, worklink_issue_id=retained.issue_id,
+                        source=json.loads(render_work_item(issue))["source"])
+            work_item_json = json.dumps(item, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            order = replace(order, env={**order.env, "MIMIR_WORK_ITEM_JSON": work_item_json})
         from .daemon_health import daemon_health
         if backend.host == "opencode" and daemon_health(epic_environment).get("ok") is not True:
             raise WorklinkError("OpenCode daemon admission unavailable before fresh factory recovery")
         spec = backend.work_spec(order, attempt=retained.attempt, repo_url=_repo_remote_url(sandbox, runner=runner),
                                  base_ref=retained.base_ref, branch=retained.branch, test_command=test_cmd,
                                  run_id=retained.run_id)
-        _require_factory_launch_binding(spec, retained.run_id, publishing_identity)
+        _require_factory_launch_binding(spec, retained.run_id, publishing_identity, retained.source_reference)
         spec = replace(spec, factory_credential_settings=(*_git_credential_settings(self.repo),
             ("user.name", order.env["GIT_AUTHOR_NAME"]), ("user.email", order.env["GIT_AUTHOR_EMAIL"])))
         from .daemon_sessions import session_environment
@@ -4218,7 +4308,8 @@ class WorklinkRunner:
             session=spec.backend_config.get("lock_session"), lock_session=spec.backend_config.get("lock_session"),
             launch_generation=spec.backend_config.get("launch_generation"),
             opencode_session_id=None, children_reaped=False, controller_phase="running", transcript=None,
-            session_checkout=str(operator_checkout))
+            session_checkout=str(operator_checkout),
+            source_unresolved=json.loads(work_item_json).get("source_unresolved") is True)
         save_factory_record(self.home, pending)
         if isinstance(compute, OpenCodeDaemonComputeBackend):
             compute.prepare_fresh_checkout()
@@ -5226,6 +5317,11 @@ class WorklinkRunner:
         if status.is_parked:
             self._archive_factory_park(claim_record, factory_record)
             diagnosis = factory_record.controller_error or "factory run is parked"
+            if factory_record.source_reference is not None and (
+                factory_record.source_unresolved or "requirements unavailable" in diagnosis
+            ):
+                from .backends.feature_factory import REQUIREMENTS_REMEDY
+                diagnosis += f"; requirements unavailable for {factory_record.source_reference}; {REQUIREMENTS_REMEDY}"
             park_report = (
                 f"{diagnosis}; control-plane snapshot: {status.park_snapshot}"
                 if status.park_snapshot is not None
@@ -5408,7 +5504,8 @@ def _write_factory_host_evidence(home: Path, record: FactoryRunRecord, status: s
         pr_url=record.status.pr_url if record.status else None, status=status,
         base_ref=record.base_ref, diff_observed=False, failure_reason=error,
         transcript=record.transcript, opencode_session_id=record.opencode_session_id,
-        mcp_servers=record.mcp_servers))
+        mcp_servers=record.mcp_servers, factory_run_id=record.run_id,
+        source_reference=record.source_reference))
 
 
 async def _finish_factory_wait_task(
@@ -5555,10 +5652,18 @@ def _verify_factory_recovery_target(
     base: str,
     command_runner: Runner,
 ) -> Path:
-    if retained.issue_id != issue.issue_id or retained.run_id not in factory_record_run_ids(
-        issue.issue_id
-    ):
+    source = parse_external_record(issue.description)
+    if (retained.issue_id != issue.issue_id
+            or retained.source_reference is None and retained.run_id not in factory_record_run_ids(issue.issue_id)
+            or retained.source_reference is not None and (
+                source is None or source.url != retained.source_reference)):
         raise WorklinkError("retained factory issue identity does not match recovery request")
+    if source is not None and retained.source_reference is None:
+        raise WorklinkError(
+            f"retained factory run {retained.run_id} has no original-source binding; "
+            f"retire its host and use 'mimir worklink archive-factory-run {issue.issue_id}', "
+            f"then launch again from {source.url}"
+        )
     if retained.repository.lower() != repo_slug.lower():
         raise WorklinkError("retained factory repository does not match recovery request")
     current_repo_slug = _repo_slug_from_url(
@@ -5571,14 +5676,16 @@ def _verify_factory_recovery_target(
     if retained.launcher != str(launcher):
         raise WorklinkError("retained factory launcher does not match recovery request")
     if not retained.session and not (retained.handle is None and retained.opencode_session_id is None
-                                     and retained.children_reaped and retained.run_id == epic_run_id(retained.issue_id)):
+                                     and retained.children_reaped and (
+                                         retained.source_reference is not None
+                                         or retained.run_id == epic_run_id(retained.issue_id))):
         raise WorklinkError("retained factory session is missing")
     sandbox = Path(retained.sandbox)
     from .worker_client import worklink_checkout_root, factory_checkout_for_path
 
     binding = factory_checkout_for_path(sandbox)
     if (sandbox.is_relative_to(worklink_checkout_root()) or retained.opencode_session_id is not None
-            or retained.host == "claude_code") and binding is None:
+            or retained.host == "claude_code" or retained.source_reference is not None) and binding is None:
         raise WorklinkError(
             "legacy factory checkout has no private ownership-transfer boundary; "
             "retain it for offline migration, not privileged in-place normalization"
@@ -5899,6 +6006,8 @@ async def _verify_factory_completion(
         opencode_session_id=record.opencode_session_id,
         mcp_servers=record.mcp_servers,
         transcript=record.transcript,
+        factory_run_id=record.run_id,
+        source_reference=record.source_reference,
     )
     try:
         if status is None:
@@ -5963,6 +6072,7 @@ async def _verify_factory_completion(
             ),
         )
         evidence = replace(validation.evidence, opencode_session_id=record.opencode_session_id,
+                           factory_run_id=record.run_id, source_reference=record.source_reference,
                            mcp_servers=record.mcp_servers, transcript=record.transcript or validation.evidence.transcript)
         _log_gate_flaky_tests(evidence)
         if evidence.issue != issue.issue_id:

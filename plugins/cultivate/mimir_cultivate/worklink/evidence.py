@@ -138,6 +138,8 @@ class WorklinkEvidence:
     test_env: dict[str, str] = field(default_factory=dict)
     opencode_session_id: str | None = None
     mcp_servers: tuple[str, ...] = ()
+    factory_run_id: str | None = None
+    source_reference: str | None = None
 
 
 @dataclass(frozen=True)
