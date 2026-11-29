@@ -219,8 +219,11 @@ Both bot choices build the matching image extra and limit inbound messages to
 that channel with mentions required.
 Setup prefers executable `tools/verify` or `scripts/verify` (including `.sh`
 variants) over language-default test commands. Rust nextest uses a versioned
-prebuilt binary, taking a `cargo-nextest@X.Y.Z` workflow pin when present
-(default `0.9.148`); Python uv is explicitly pinned (default `0.11.0`).
+prebuilt binary, taking a `cargo-nextest@X.Y.Z` workflow pin when present;
+Python uv is explicitly pinned. For additional repository-declared tools, see
+[project tools](project-tools.md): schema, trusted branch provenance, installation
+limits, worker image checks (including `--no-start`) and read-only drift inspection.
+Installing tools does not add bash permissions.
 The target working checkout is `/workspace/<repo-name>`. Setup also clones the
 same origin and base branch into the persistent Worklink volume at
 `/workspace/worklink/base/<repo-name>` and sets `WORKLINK_REPO` to that dedicated

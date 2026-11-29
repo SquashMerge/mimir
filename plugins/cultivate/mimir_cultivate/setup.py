@@ -40,6 +40,11 @@ from mimir.scaffold_docker import DEFAULT_BASE_IMAGE
 
 from .repository import valid_repository_slug
 from .release_resolver import ReleaseError, resolve_release
+from .project_tools import (
+    ProjectToolsError, ResolvedProjectTools, RustupComponentTool, UvTool,
+    _project_tools_command, read_project_tools, render_project_tools_layer,
+    resolve_project_tools, resolve_repository_snapshot,
+)
 
 
 # Saved deployments use this stdlib-only program, never the operator's current
@@ -239,9 +244,10 @@ class SetupError(Exception):
 class _CommandFailed(SetupError):
     """A failed command; only a caller that redacts may relay its output."""
 
-    def __init__(self, message: str, output: str) -> None:
+    def __init__(self, message: str, output: str, *, stdout: str = "") -> None:
         super().__init__(message)
         self.output = output
+        self.stdout = stdout
 
 
 _SECRET_ENV_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PAT\b|OTLP_HEADERS", re.IGNORECASE)
@@ -800,7 +806,8 @@ def render_layer(kind: str, version: str, root_image: str, *,
                  uv_version: str = DEFAULT_UV_VERSION,
                  sccache: bool = True, sccache_version: str = DEFAULT_SCCACHE_VERSION,
                  sccache_cache_size: str = DEFAULT_SCCACHE_CACHE_SIZE,
-                 system_packages: list[str] | None = None) -> str:
+                 system_packages: list[str] | None = None,
+                 project_tools: ResolvedProjectTools | None = None) -> str:
     """Keep version-pinned tools on /usr/local/bin, without changing shell policy."""
     packages = validate_system_packages(system_packages or [])
     if kind == "rust":
@@ -881,7 +888,57 @@ def render_layer(kind: str, version: str, root_image: str, *,
                    f"RUN set -eu; uv python install {version} && chmod -R a+rX /opt/uv-python\n")
     extra = ("RUN set -eu; apt-get update && apt-get install -y --no-install-recommends "
              + " ".join(packages) + " && rm -rf /var/lib/apt/lists/*\n") if packages else ""
-    return f"FROM {root_image}\nUSER root\n{extra}{install}RUN set -eu; mkdir -p /workspace /workspace/pr-leases /workspace/worklink && chown -R 1001:1001 /workspace\nUSER root\n"
+    if project_tools and any(isinstance(tool, UvTool) for tool in project_tools.tools) and kind != "python":
+        install += (
+            f"RUN set -eu; curl -fsSLo /tmp/uv-install.sh https://astral.sh/uv/{uv_version}/install.sh && "
+            "sh /tmp/uv-install.sh && rm /tmp/uv-install.sh && "
+            "cp /root/.local/bin/uv /usr/local/bin/uv && cp /root/.local/bin/uvx /usr/local/bin/uvx\n"
+        )
+    tools_layer = render_project_tools_layer(project_tools) if project_tools else ""
+    return f"FROM {root_image}\nUSER root\n{extra}{install}{tools_layer}RUN set -eu; mkdir -p /workspace /workspace/pr-leases /workspace/worklink && chown -R 1001:1001 /workspace\nUSER root\n"
+
+
+def _verify_project_tools_image(image: str, tools: ResolvedProjectTools, *, run) -> None:
+    """Probe only the disposable image, before touching deployment containers."""
+    if not tools.tools:
+        return
+    checks = []
+    environment = {}
+    for tool in tools.tools:
+        command = tool.version_prefix[0]
+        target = (f"/opt/cargo/bin/{command}" if isinstance(tool, RustupComponentTool)
+                  else f"/opt/mimir-tools/{tool.name}/bin/{command}")
+        checks.append({"name": tool.name, "prefix": list(tool.version_prefix),
+                       "target": target, "version_args": list(tool.version_args)})
+        if isinstance(tool, RustupComponentTool):
+            environment = {"RUSTUP_HOME": "/opt/rustup", "CARGO_HOME": "/opt/cargo",
+                           "RUSTUP_TOOLCHAIN": tools.toolchain_version}
+    command = _project_tools_command("probe", {"tools": checks, "environment": environment})
+    argv = ["docker", "run", "--rm", "--network", "none", "--user", "1002:1002",
+            "--workdir", "/tmp", "--entrypoint", command[0], image, *command[1:]]
+    succeeded = False
+    try:
+        output = run(argv)
+        succeeded = True
+    except _CommandFailed as exc:
+        output = exc.stdout
+    except subprocess.CalledProcessError as exc:
+        output = exc.stdout
+    except Exception:
+        output = None
+    try:
+        result = json.loads(output)
+        if succeeded and isinstance(result, dict) and result.get("ok") is True:
+            return
+        name = result.get("name")
+        reason = result.get("reason")
+        if name not in {tool.name for tool in tools.tools} or reason not in {
+            "uid", "path", "permissions", "exit", "timeout",
+        }:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        name, reason = tools.tools[0].name, "probe"
+    raise SetupError(f"Project tool image verification failed: {name} ({reason}).")
 
 
 HEAVY_LOCK_MOUNT = "/mimir-heavy-locks"
@@ -1640,7 +1697,8 @@ def _run(args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None
                                  f"mimir skills install cultivate:{name} --restore "
                                  "(or rerun setup with --force to back up and restore it).")
         raise _CommandFailed(f"{args[0]} operation failed (exit {result.returncode}); inspect the deployment without publishing secrets.",
-                             (result.stdout or "") + "\n" + (result.stderr or ""))
+                             (result.stdout or "") + "\n" + (result.stderr or ""),
+                             stdout=result.stdout or "")
     return result.stdout.strip()
 
 
@@ -1969,7 +2027,7 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     setup = parser.add_subparsers(dest="cultivate_action").add_parser("setup", help="Guide and verify a pinned Docker deployment.")
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
-        ("branch", "Base branch on the target repository (default: main)."),
+        ("branch", "Base branch on the target repository (default: saved branch or GitHub default)."),
         ("bot-login", "GitHub login of the invited bot collaborator; factory epics publish as this bot login."),
         ("bot-email", "Git commit email configured for the bot."),
         ("owner", "Canonical owner identity for authorized web chat."),
@@ -2041,7 +2099,7 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
                        help="Capture trace content (off by default; use MIMIR_CULTIVATE_TRACING_CAPTURE_CONTENT=false to clear).")
     setup.add_argument("--rotate-web-key", action="store_true", help="Replace the owner's existing web key intentionally.")
     setup.add_argument("--reembed", action="store_true", help="Re-embed existing Saga vectors offline when changing embeddings.")
-    setup.add_argument("--no-start", action="store_true", help="Build and provision but leave the agent stopped; start it later from the deployment directory.")
+    setup.add_argument("--no-start", action="store_true", help="Build, check declared tools in the image, and provision but leave the agent stopped; live verification has not run.")
     setup.add_argument("--force", action="store_true", help="Override generated-file edits and in-flight checks; replace an edited worklink.yaml and back up/restore modified Cultivate skills.")
     return parser
 
@@ -2084,7 +2142,6 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
             raise SetupError("--quick-gate-command is only valid with --worklink-gate ci.")
     _license_gate(args)
     repo = _field(args, "repo", "Target owner/name: find it in the GitHub repository URL; used for clone and policy.")
-    branch = _field(args, "branch", "Base branch: select the repository's default branch on GitHub; used for PRs.", default="main")
     bot = _field(args, "bot_login", "Bot login: create a separate GitHub account; used to check token identity.")
     bot_email = _field(args, "bot_email", "Bot commit email: find it under the bot's GitHub email settings; used by git.")
     owner = _field(args, "owner", "Owner canonical name: choose a stable identifier for admin and chat authorization.")
@@ -2208,10 +2265,20 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     if previous and requested_version == previous.get("mimir_version") and wheels != previous.get("wheels"):
         raise SetupError("Resolved wheels differ from manifest.json for the saved Mimir version; refusing changed release files.")
     identity = _image_identity(mimir_version, wheels, architecture, worklink_host=host)
-    files = {name: _content(repo, branch, name, token, request) for name in
+    try:
+        snapshot = resolve_repository_snapshot(
+            repo, getattr(args, "branch", None),
+            previous.get("branch") if str(previous.get("slug", "")).lower() == repo.lower() else None,
+            token, request=request,
+        )
+        declaration = read_project_tools(snapshot, token, request=request)
+    except ProjectToolsError as exc:
+        raise SetupError(str(exc)) from None
+    branch = snapshot.branch
+    files = {name: _content(repo, snapshot.commit, name, token, request) for name in
              ("rust-toolchain.toml", "Cargo.toml", "package.json", "pyproject.toml", "uv.lock", ".python-version")}
-    tree = _repository_tree(repo, branch, token, request)
-    files.update(_tool_pin_files(repo, branch, token, tree, request))
+    tree = [vars(entry) for entry in snapshot.tree]
+    files.update(_tool_pin_files(repo, snapshot.commit, token, tree, request))
     kind, version, suggestion = detect_toolchain(files)
     sccache = getattr(args, "sccache", None)
     sccache = previous.get("sccache", True) if sccache is None else sccache
@@ -2224,9 +2291,20 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         toolchain_test_env(kind, sccache=sccache, sccache_cache_size=sccache_cache_size)
     except ValueError as exc:
         raise SetupError(str(exc)) from None
-    suggestion = _verify_script(repo, branch, token, request, tree) or suggestion
+    suggestion = _verify_script(repo, snapshot.commit, token, request, tree) or suggestion
     nextest_version = _tool_pin(files, "nextest", DEFAULT_NEXTEST_VERSION)
     uv_version = _tool_pin(files, "uv", DEFAULT_UV_VERSION)
+    try:
+        project_tools = resolve_project_tools(
+            snapshot, declaration, toolchain=kind, toolchain_version=version, uv_version=uv_version,
+        )
+    except ProjectToolsError as exc:
+        raise SetupError(str(exc)) from None
+    print(f"Project tools: {repo} branch={branch} commit={snapshot.commit} "
+          f"sha256={project_tools.sha256 or 'absent'}")
+    for record in project_tools.to_record()["tools"]:
+        print(json.dumps({key: value for key, value in record.items() if key != "url"},
+                         sort_keys=True))
     sccache_version = (_tool_pin(files, "sccache", DEFAULT_SCCACHE_VERSION)
                        if kind == "rust" and sccache else DEFAULT_SCCACHE_VERSION)
     print(f"Detected {kind} {version}; suggested test command: {suggestion}")
@@ -2348,8 +2426,9 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     # pinned image; values are passed through compose.env or a non-secret manifest.
     manifest = {"slug": repo.lower(), "branch": branch, "toolchain": kind, "owner": owner, "display": display,
                    "email": owner_email, "test": test, "review_tests": review_tests,
-                    "auto_review": auto_review,
-                    "factory_epics": factory_epics,
+                   "project_tools": project_tools.to_record(),
+                   "auto_review": auto_review,
+                   "factory_epics": factory_epics,
                    "worklink_gate": gate, "quick_gate_command": quick_gate_command,
                    "trackers": trackers, "tracker_settings": tracker_settings,
                    "tracker_config": _tracker_config(trackers, tracker_settings),
@@ -2374,7 +2453,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         "Dockerfile.toolchain": (render_layer(kind, version, tag, nextest_version=nextest_version,
                                              uv_version=uv_version, system_packages=system_packages,
                                              sccache=sccache, sccache_version=sccache_version,
-                                             sccache_cache_size=sccache_cache_size), 0o644),
+                                             sccache_cache_size=sccache_cache_size,
+                                             project_tools=project_tools), 0o644),
         "build.sh": (build_script, 0o755),
         **{name: (text, 0o644) for name, text in generated.items()},
         # The layer has no COPY instructions; never send secrets to the daemon.
@@ -2452,6 +2532,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                 image="Mimir root image")
     docker_step("build", ["docker", "build", "--platform", docker_platform, "-t", layer_tag, "-f", "Dockerfile.toolchain", "."],
                 image="agent toolchain layer")
+    _verify_project_tools_image(layer_tag, project_tools, run=lambda argv: run(argv, cwd=deploy))
     docker_step("init", ["docker", "compose", "run", "--rm", "init"])
     if was_running:
         docker_step("stop", ["docker", "compose", "stop", "agent"])
@@ -2489,6 +2570,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     if not no_start and not claude:
         _verify_opencode_daemon(deploy, run=run)
     if no_start:
+        if project_tools.tools:
+            print("Declared project tool image checks passed as uid 1002.")
         print(f"Build and provisioning complete. To start the agent later, from {deploy} run: docker compose up -d agent")
         if codex:
             print("First log in for this deployment: " + _codex_login_command(deploy))
