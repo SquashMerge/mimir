@@ -955,6 +955,10 @@ def prepare_pypi_deployment(directory: Path, agent_wheel: Path, cultivate_wheel:
             return 200, {"login": "proof-bot"}
         if url == repository_url:
             return 200, {"permissions": {"push": True}}
+        if url == repository_url + "/pulls?per_page=1":
+            return 200, []
+        if url == repository_url + "/actions/runs?per_page=1":
+            return 200, {"total_count": 0, "workflow_runs": []}
         if url == repository_url + "/git/ref/heads/main":
             return 200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit_sha}}
         if url == repository_url + "/git/commits/" + commit_sha:
