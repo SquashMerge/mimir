@@ -820,7 +820,7 @@ def test_detects_repo_pins_and_pinned_path(files, expected):
     if expected[0] == "node":
         assert "/usr/local/bin/node" in layer
     if expected[0] == "python":
-        assert "/usr/local/bin/uv" in layer
+        assert '"/tmp/uv-install/$archive/uv" "/tmp/uv-install/$archive/uvx" /usr/local/bin/' in layer
 
 
 @pytest.mark.parametrize('kind, version', [('rust', '1.99.1'), ('node', '22.16.0'), ('python', '3.11.11')])
@@ -840,7 +840,7 @@ def test_native_build_tools_are_installed_fail_closed(kind, packages):
     install = next(line for line in layer.splitlines() if 'apt-get install' in line)
     assert install.startswith('RUN set -eu; ')
     assert f'apt-get update && apt-get install -y --no-install-recommends {packages} && ' in install
-    assert 'rm -rf /var/lib/apt/lists/* && ' in install
+    assert re.search(r'rm -rf /var/lib/apt/lists/\*(?: && |$)', install)
 
 
 @pytest.mark.parametrize('kind', ['rust', 'node', 'python'])
@@ -2845,7 +2845,7 @@ def test_pinned_auxiliary_tools_and_repo_override():
     assert "cargo install" not in layer and "sh.rustup.rs" not in layer
     assert "/rustup/archive/1.28.2/" in layer
     assert installer._tool_pin({}, "nextest", installer.DEFAULT_NEXTEST_VERSION) == installer.DEFAULT_NEXTEST_VERSION
-    assert "https://astral.sh/uv/" + installer.DEFAULT_UV_VERSION + "/install.sh" in installer.render_layer("python", "3.11.11", "root:sha")
+    assert "https://github.com/astral-sh/uv/releases/download/" + installer.DEFAULT_UV_VERSION + "/$archive.tar.gz" in installer.render_layer("python", "3.11.11", "root:sha")
     files["another"] = "cargo-nextest@0.9.150"
     with pytest.raises(installer.SetupError, match="Conflicting"):
         installer._tool_pin(files, "nextest", installer.DEFAULT_NEXTEST_VERSION)
@@ -2884,7 +2884,7 @@ def test_setup_discovers_tool_pins(setup_environment, path, tool, declaration, p
     invoke()
     layer = (deploy / "Dockerfile.toolchain").read_text()
     assert (f"https://get.nexte.st/{pin}/$platform" if tool == "nextest"
-            else f"https://astral.sh/uv/{pin}/install.sh") in layer
+            else f"https://github.com/astral-sh/uv/releases/download/{pin}/$archive.tar.gz") in layer
     requests = state["requests"]
     assert sum("/git/trees/" in url for url in requests) == 1
     assert sum(f"/contents/{path}?" in url for url in requests) == 1
@@ -2903,6 +2903,129 @@ def test_setup_conflicting_action_workflow_pins_fail_before_build(setup_environm
         invoke()
     assert not calls
     assert not deploy.exists()
+
+
+@pytest.mark.parametrize("version,amd64,arm64", [
+    ("0.11.0", "cc0fbb42b3642125f600a55b0b095bea65cddaadb94c6ea2b6ba5d79c5825089",
+     "8e179ca110343a17f801444ff9ef117dba56ef5fc9f6a4c9bb77b318ddba5f24"),
+    ("0.11.1", "7c0c8069053e6e99e5911ff32b916be571f3419cd8e11bd28fb7da2c7dcaa553",
+     "1340e62da1ee3c1109764340e1247e8a1a232c30dde4a0f0548976dcaa90f06d"),
+])
+def test_uv_layer_pins_archives_and_root_owned_binaries(version, amd64, arm64):
+    assert installer.DEFAULT_UV_VERSION == "0.11.0"
+    layer = installer.render_layer("python", "3.11.11", "root:sha", uv_version=version)
+    assert "FROM root:sha\nUSER root\n" in layer
+    assert f"https://github.com/astral-sh/uv/releases/download/{version}/$archive.tar.gz" in layer
+    assert "archive=uv-$triple" in layer
+    assert f"amd64) triple=x86_64-unknown-linux-gnu; sha256={amd64}" in layer
+    assert f"arm64) triple=aarch64-unknown-linux-gnu; sha256={arm64}" in layer
+    assert 'echo "$sha256  /tmp/uv.tar.gz" | sha256sum -c - && ' in layer
+    assert ('install -o root -g root -m 0755 "/tmp/uv-install/$archive/uv" '
+            '"/tmp/uv-install/$archive/uvx" /usr/local/bin/') in layer
+    assert "astral.sh" not in layer and "install.sh" not in layer and "/root/.local/bin" not in layer
+    assert "ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python\n" in layer
+    assert "apt-get install -y --no-install-recommends gcc libc6-dev" in layer
+    assert "RUN set -eu; uv python install 3.11.11 && chmod -R a+rX /opt/uv-python\n" in layer
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64", "unsupported"])
+@pytest.mark.parametrize("download", ["verified", "mismatch", "failed"])
+def test_uv_layer_checksum_check_executes_before_extraction(tmp_path, monkeypatch, arch, download):
+    payload = b"downloaded uv archive"
+    if download == "verified" and arch != "unsupported":
+        # Positive control owns the download and its pin; sha256sum is real.
+        monkeypatch.setitem(installer.UV_SHA256, installer.DEFAULT_UV_VERSION, {
+            **installer.UV_SHA256[installer.DEFAULT_UV_VERSION], arch: hashlib.sha256(payload).hexdigest()})
+    layer = installer.render_layer("python", "3.11.11", "root:sha")
+    script = next(line.removeprefix("RUN ") for line in layer.splitlines() if "/tmp/uv.tar.gz" in line)
+    script = script.replace("/tmp/uv", str(tmp_path / "uv")).replace("/usr/local/bin/", str(tmp_path) + "/")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    extracted, installed = tmp_path / "extracted", tmp_path / "installed"
+    downloaded = tmp_path / "downloaded"
+    for name, body in [
+        ("dpkg", f"echo {arch}"),
+        ("curl", f"touch {shlex.quote(str(downloaded))}\n" + (
+            "exit 22" if download == "failed" else f"printf %s {shlex.quote(payload.decode())} > \"$2\"")),
+        ("tar", f"touch {shlex.quote(str(extracted))}"),
+        ("install", f"touch {shlex.quote(str(installed))}"),
+    ]:
+        path = bin_dir / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+    result = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                            env=dict(os.environ, PATH=str(bin_dir) + ":/usr/bin:/bin"))
+    if arch == "unsupported":
+        assert result.returncode == 2
+        assert not downloaded.exists()
+    elif download == "verified":
+        assert result.returncode == 0, result.stderr
+        assert extracted.exists() and installed.exists()
+    else:
+        assert result.returncode != 0
+        if download == "mismatch":
+            assert "FAILED" in result.stdout
+    if arch == "unsupported" or download != "verified":
+        assert not extracted.exists() and not installed.exists()
+
+
+def test_uv_unreviewed_version_fails_before_writes_or_build(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+    state["repository_files"] = {
+        "pyproject.toml": "[project]", ".python-version": "3.11.11",
+        ".github/workflows/test.yml": "uv-version: 999.0.0",
+    }
+    with pytest.raises(installer.SetupError, match="No verified uv checksums for 999.0.0; add reviewed pins"):
+        invoke()
+    assert not deploy.exists()
+    assert not any(argv[:2] == ["docker", "build"] for argv in calls)
+
+
+def test_uv_re_setup_replaces_installer_without_force(setup_environment, monkeypatch):
+    deploy, args, state, calls, invoke = setup_environment
+    state["repository_files"] = {"pyproject.toml": "[project]", ".python-version": "3.11.11"}
+    render = installer.render_layer
+
+    def previous_render(kind, version, root_image, **kwargs):
+        assert kind == "python"
+        return (
+            f"FROM {root_image}\nUSER root\nENV UV_PYTHON_INSTALL_DIR=/opt/uv-python\n"
+            "RUN set -eu; apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && "
+            "rm -rf /var/lib/apt/lists/* && "
+            f"curl -fsSLo /tmp/uv-install.sh https://astral.sh/uv/{kwargs['uv_version']}/install.sh && "
+            "sh /tmp/uv-install.sh && rm /tmp/uv-install.sh && "
+            "cp /root/.local/bin/uv /usr/local/bin/uv && cp /root/.local/bin/uvx /usr/local/bin/uvx\n"
+            f"RUN set -eu; uv python install {version} && chmod -R a+rX /opt/uv-python\n"
+            "RUN set -eu; mkdir -p /workspace /workspace/pr-leases /workspace/worklink && chown -R 1001:1001 /workspace\nUSER root\n")
+
+    with monkeypatch.context() as old:
+        old.setattr(installer, "render_layer", previous_render)
+        invoke()
+    prior = (deploy / "Dockerfile.toolchain").read_text()
+    manifest = json.loads((deploy / "manifest.json").read_text())
+    assert "https://astral.sh/uv/0.11.0/install.sh" in prior
+    assert manifest["generated_sha256"]
+    for name, digest in manifest["generated_sha256"].items():
+        assert hashlib.sha256((deploy / name).read_bytes()).hexdigest() == digest
+    calls.clear()
+    assert args.force is False
+    invoke()
+    upgraded = (deploy / "Dockerfile.toolchain").read_text()
+    assert upgraded == render("python", "3.11.11", prior.splitlines()[0].removeprefix("FROM "))
+    assert "sha256sum -c -" in upgraded and "install.sh" not in upgraded
+    assert state["toolchain_builds"] == [prior, upgraded]
+    assert sum(argv[:2] == ["docker", "build"] and "Dockerfile.toolchain" in argv for argv in calls) == 1
+    updated = json.loads((deploy / "manifest.json").read_text())
+    assert updated["generated_sha256"] == manifest["generated_sha256"]
+    assert updated["layer_tag"] == manifest["layer_tag"]
+    invoke()  # Same-release re-setup is also safe without --force.
+    assert (deploy / "Dockerfile.toolchain").read_text() == upgraded
+
+
+@pytest.mark.parametrize("kind,version", [("rust", "1.99.1"), ("node", "22.16.0")])
+def test_non_python_layer_does_not_install_uv(kind, version):
+    layer = installer.render_layer(kind, version, "root:sha", uv_version="unreviewed")
+    assert "astral-sh/uv" not in layer and "/usr/local/bin/uv" not in layer
 
 
 @pytest.mark.parametrize("source", ["default", "composite"])
@@ -3666,10 +3789,11 @@ def test_sccache_test_env_rejects_unsafe_values(key, values):
 @pytest.mark.parametrize('kind,digest', [
     ('rust', 'f42061aa822a85caa52058027b404e45eda753e6dd3edd7648c5cb7b7aed8d34'),
     ('node', 'a0afe9b11dfa69081a6a920256fb34049ddb27948003d47f5a49b31dcb1f6dbd'),
-    ('python', 'f329c75e5c2ac3b0ff3321faa535d7f64c9b654ddcda4cea707eea4e4cc1d35b'),
+    ('python', '12919e52b99a62f515e5225777eb559546ec24c552d324224f5192834f848e8f'),
 ])
-def test_sccache_opt_out_layer_matches_pre_cache_bytes(kind, digest):
-    # Captured from the parent revision's renderer, including the nextest pin.
+def test_sccache_opt_out_layer_matches_reviewed_bytes(kind, digest):
+    # Rust/Node retain the pre-cache bytes, including the nextest pin.
+    # Python's oracle includes the reviewed checksum-verified uv archive install.
     layer = installer.render_layer(kind, '1.99.1', 'root:sha', sccache=False)
     assert hashlib.sha256(layer.encode()).hexdigest() == digest
     if kind != 'rust':
