@@ -271,6 +271,37 @@ def test_missing_hash_refused(kind):
         parse(declaration(row))
 
 
+@pytest.mark.parametrize("integrity", [
+    pytest.param(SRI.replace("sha512-", "sha256-", 1), id="wrong-algorithm"),
+    pytest.param("sha512-!not-base64!", id="invalid-base64"),
+    pytest.param("sha512-" + base64.b64encode(b"a" * 32).decode(), id="short-digest"),
+    pytest.param("sha512-" + base64.b64encode(b"a" * 65).decode(), id="long-digest"),
+    pytest.param(SRI + "=", id="extra-padding"),
+    pytest.param(SRI[:20] + "=" + SRI[20:], id="middle-padding"),
+    # Nonzero pad bits decode successfully, to the same 64 bytes as SRI.
+    # This must reach the canonical re-encoding check, not fail in b64decode.
+    pytest.param(SRI[:-3] + "R==", id="noncanonical-pad-bits"),
+    pytest.param(SRI.removeprefix("sha512-"), id="missing-algorithm"),
+])
+def test_npm_integrity_refusals(integrity):
+    with pytest.raises(
+        module.ProjectToolsError,
+        match=r"^\.mimir/tools\.toml: tool\[0\]\.integrity: required single canonical sha512 SRI$",
+    ):
+        parse(declaration({**NPM, "integrity": integrity}))
+
+
+def test_npm_integrity_canonical_acceptance():
+    tools = parse(declaration(NPM))
+    assert len(tools) == 1
+    assert isinstance(tools[0], module.NpmTool)
+    assert tools[0].integrity == SRI
+    assert base64.b64decode(SRI.removeprefix("sha512-"), validate=True) == b"a" * 64
+    noncanonical = SRI[:-3] + "R=="
+    assert noncanonical != SRI
+    assert base64.b64decode(noncanonical.removeprefix("sha512-"), validate=True) == b"a" * 64
+
+
 @pytest.fixture
 def github(monkeypatch):
     monkeypatch.delenv("MIMIR_CULTIVATE_BRANCH", raising=False)
