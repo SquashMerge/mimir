@@ -8,6 +8,14 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc12] — 2026-11-29
+
+- Cultivate setup installs uv from pinned, SHA-256-verified Linux release archives instead of running the upstream installer script.
+
+- Prevent PR remediation from rebasing, committing or pushing a PR while an active Worklink leaf owns its CI gate or repair rounds; report skipped remediation to operators.
+
+- Fix Cultivate project-tool image builds exceeding BuildKit's Dockerfile line limit by using hash-verified installer and payload files from the generated build context.
+
 ## [1.0.0rc11] — 2026-11-29
 
 - Enable Cultivate factory epics by default, add setup's persistent `--factory-epics` / `--no-factory-epics` choice, and notify operators about actionable epics stalled by an explicit opt-out. Disabled tracker triage files plain leaves.
