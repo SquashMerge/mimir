@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shlex
 import subprocess
 import sys
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
+from importlib import resources
 
 import pytest
 
@@ -25,6 +27,10 @@ UV = {"kind": "uv-tool", "package": "Example_Python", "version": "1.2.3",
 ARCHIVE = {"kind": "archive", "name": "example-native", "url": "https://example.org/tool.tgz",
            "sha256": HASH, "bin": "bin/example"}
 RUST = {"kind": "rustup-component", "name": "clippy"}
+TRELLIS = {
+    "kind": "npm", "package": "@sourcegraph/scip-typescript",
+    "version": "0.4.0", "integrity": SRI, "bin": "scip-typescript",
+}
 
 
 def declaration(*rows, version=1):
@@ -59,13 +65,21 @@ def test_render_project_tools_layer(github, rows):
         snapshot(), content, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
     )
     layer = module.render_project_tools_layer(resolved)
-    label, instruction = layer.splitlines()
+    label = layer.splitlines()[0]
     assert json.loads(label.split("=", 1)[1]) == hashlib.sha256(content).hexdigest()
-    command = json.loads(instruction.removeprefix("RUN "))
+    context = module.project_tools_context(resolved)
+    command = install_command(layer)
     assert command[:4] == ["/usr/local/bin/python", "-I", "-S", "-c"]
-    assert command[-2] == "install"
-    assert json.loads(base64.b64decode(command[-1])) == resolved.to_payload()
-    assert "COPY " not in layer
+    assert "'install'" in command[4]
+    assert json.loads(base64.b64decode(context[module.PROJECT_TOOLS_PAYLOAD])) == resolved.to_payload()
+    source = resources.files("mimir_cultivate").joinpath("project_tools_installer.py").read_bytes()
+    assert context[module.PROJECT_TOOLS_INSTALLER].encode("utf-8") == source
+    assert f"echo '{hashlib.sha256(source).hexdigest()}  {command[-2]}' | sha256sum -c -" in layer
+    assert "RUN install -d -o root -g root -m 0700 /root/.mimir-project-tools\n" in layer
+    for name in context:
+        assert (f"COPY --chown=root:root --chmod=0644 {name} "
+                f"/root/.mimir-project-tools/{name}\n") in layer
+    assert layer.endswith(" && rm -rf /root/.mimir-project-tools\n")
     assert "import mimir" not in command[4]
     assert module.render_project_tools_layer(module.resolve_project_tools(
         snapshot(), None, toolchain="rust", toolchain_version="1.88.0", uv_version="0.11.0",
@@ -82,6 +96,13 @@ def test_render_project_tools_layer(github, rows):
     assert module.render_project_tools_layer(changed) != layer
 
 
+def install_command(layer):
+    script = next(line.removeprefix("RUN ") for line in layer.splitlines()
+                  if line.startswith("RUN ") and "/usr/local/bin/python -I -S -c " in line)
+    return shlex.split(next(part for part in script.split(" && ")
+                           if part.startswith("/usr/local/bin/python ")))
+
+
 def test_embedded_program_runs_without_installed_package(tmp_path):
     command = module._project_tools_command("probe", {"tools": [], "environment": {}})
     result = subprocess.run(
@@ -89,6 +110,27 @@ def test_embedded_program_runs_without_installed_package(tmp_path):
         capture_output=True, text=True, check=True,
     )
     assert json.loads(result.stdout) == {"ok": True}
+
+
+def test_file_program_runs_without_installed_package(tmp_path):
+    snapshot = module.RepositorySnapshot("owner/repo", "main", "a" * 40, "b" * 40, ())
+    resolved = module.resolve_project_tools(
+        snapshot, declaration(NPM), toolchain="node",
+        toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    context = module.project_tools_context(resolved)
+    installer = tmp_path / module.PROJECT_TOOLS_INSTALLER
+    installer.write_text(context[module.PROJECT_TOOLS_INSTALLER])
+    payload = tmp_path / module.PROJECT_TOOLS_PAYLOAD
+    # Run the actual wheel program through the rendered bootstrap, without
+    # installing anything or importing the operator's package.
+    payload.write_bytes(base64.b64encode(b'{"tools":[]}'))
+    command = install_command(module.render_project_tools_layer(resolved))
+    result = subprocess.run(
+        [sys.executable, *command[1:-2], str(installer), str(payload)],
+        cwd=tmp_path, env={}, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture(params=["\U00010000" * 64, '"' * 256, "\\" * 256],
@@ -136,13 +178,9 @@ def test_bounded_declaration_install_transport(bounded_project_tools_declaration
     assert len(resolved.tools) == 14
     assert all(tool.version_args == (argument,) * 16 for tool in resolved.tools)
     layer = module.render_project_tools_layer(resolved)
-    label, instruction = layer.splitlines()
+    label = layer.splitlines()[0]
     assert json.loads(label.split("=", 1)[1]) == hashlib.sha256(content).hexdigest()
-    command = json.loads(instruction.removeprefix("RUN "))
-    assert command[:4] == ["/usr/local/bin/python", "-I", "-S", "-c"]
-    assert command[5] == "install"
-    assert len(command[6:]) > 1
-    assert_payload_roundtrip(command, resolved.to_payload(), tmp_path)
+    assert_context_payload_roundtrip(resolved, tmp_path)
     # The real embedded program also reassembles multiple chunks. Empty checks
     # keep this launch inert; the complete declaration remains in the payload.
     check = module._project_tools_command("probe", {
@@ -153,6 +191,127 @@ def test_bounded_declaration_install_transport(bounded_project_tools_declaration
         capture_output=True, text=True, check=True,
     )
     assert json.loads(result.stdout) == {"ok": True}
+
+
+def assert_context_payload_roundtrip(resolved, tmp_path):
+    """Execute the rendered bootstrap with an inert installer and real payload."""
+    context = module.project_tools_context(resolved)
+    installer = tmp_path / module.PROJECT_TOOLS_INSTALLER
+    installer.write_text(
+        "import base64,hashlib,json\n"
+        "def main(args):\n"
+        "    assert args[0] == 'install'\n"
+        "    raw = base64.b64decode(args[1], validate=True)\n"
+        "    json.loads(raw)\n"
+        "    print(hashlib.sha256(raw).hexdigest())\n"
+        "    return 0\n"
+    )
+    payload = tmp_path / module.PROJECT_TOOLS_PAYLOAD
+    payload.write_text(context[module.PROJECT_TOOLS_PAYLOAD])
+    command = install_command(module.render_project_tools_layer(resolved))
+    result = subprocess.run(
+        [sys.executable, *command[1:-2], str(installer), str(payload)],
+        cwd=tmp_path, env={}, capture_output=True, text=True, check=True,
+    )
+    decoded = base64.b64decode(payload.read_bytes(), validate=True)
+    assert json.loads(decoded) == resolved.to_payload()
+    assert result.stdout.strip() == hashlib.sha256(decoded).hexdigest()
+
+
+@pytest.fixture(params=["\U00010000" * 64, '"' * 256, "\\" * 256],
+                ids=["unicode", "quotes", "backslashes"])
+def maximal_project_tools_declaration(request):
+    # Maximal table count and byte budget, including JSON-escaping expansion.
+    args = "[" + ",".join("'" + request.param + "'" for _ in range(7)) + "]"
+    rows = [
+        f'[[tool]]\nkind="archive"\nname="tool-{index}"\n'
+        f'url="https://example.org/tool"\nsha256="{HASH}"\nbin="."\nversion_args={args}\n'
+        for index in range(32)
+    ]
+    content = ("version=1\n" + "".join(rows)).encode("utf-8")
+    # Use the remaining budget for normalized payload, not a discarded comment.
+    content = content.replace(
+        b"https://example.org/tool",
+        b"https://example.org/tool" + b"x" * (module.MAX_DECLARATION_BYTES - len(content)), 1,
+    )
+    assert len(content) == module.MAX_DECLARATION_BYTES
+    return content
+
+
+def assert_dockerfile_line_limit(resolved):
+    from mimir_cultivate import setup
+
+    for text in [
+        module.render_project_tools_layer(resolved),
+        setup.render_layer(resolved.toolchain, resolved.toolchain_version, "root:fixed",
+                           uv_version=resolved.uv_version, project_tools=resolved),
+    ]:
+        assert all(len(line) <= 65535 for line in text.encode("utf-8").splitlines())
+
+
+@pytest.mark.parametrize("kind,version", [
+    ("node", "22.16.0"), ("rust", "1.88.0"), ("python", "3.11.11"),
+])
+def test_maximal_declaration_dockerfile_line_limit(
+    maximal_project_tools_declaration, tmp_path, kind, version,
+):
+    snapshot = module.RepositorySnapshot("owner/repo", "main", "a" * 40, "b" * 40, ())
+    resolved = module.resolve_project_tools(
+        snapshot, maximal_project_tools_declaration, toolchain=kind,
+        toolchain_version=version, uv_version="0.11.0",
+    )
+    assert len(resolved.tools) == 32
+    assert_dockerfile_line_limit(resolved)
+    assert_context_payload_roundtrip(resolved, tmp_path)
+
+
+def test_trellis_declaration_dockerfile_line_limit():
+    snapshot = module.RepositorySnapshot("squashmerge/trellis", "main", "a" * 40, "b" * 40, ())
+    resolved = module.resolve_project_tools(
+        snapshot, declaration(TRELLIS), toolchain="node",
+        toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    assert len(resolved.tools) == 1
+    assert_dockerfile_line_limit(resolved)
+
+
+@pytest.mark.parametrize("tamper", [None, module.PROJECT_TOOLS_INSTALLER, module.PROJECT_TOOLS_PAYLOAD])
+def test_context_checksum_executes_before_installer(tmp_path, tamper):
+    snapshot = module.RepositorySnapshot("owner/repo", "main", "a" * 40, "b" * 40, ())
+    resolved = module.resolve_project_tools(
+        snapshot, declaration(NPM), toolchain="node",
+        toolchain_version="22.16.0", uv_version="0.11.0",
+    )
+    layer = module.render_project_tools_layer(resolved)
+    # Relocate only fixed container paths. The rendered checksum pipeline and
+    # && ordering execute unchanged with the real shell and sha256sum.
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    for name, text in module.project_tools_context(resolved).items():
+        (private / name).write_text(text)
+    if tamper:
+        with (private / tamper).open("a") as stream:
+            stream.write("# tampered\n")
+    witness = tmp_path / "executed"
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\n: > " + shlex.quote(str(witness)) + "\n")
+    python.chmod(0o755)
+    script = layer.splitlines()[-1].removeprefix("RUN ")
+    script = script.replace("/root/.mimir-project-tools", shlex.quote(str(private)))
+    script = script.replace("/usr/local/bin/python", shlex.quote(str(python)))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], capture_output=True, text=True,
+        env={"PATH": "/usr/bin:/bin"}, check=False,
+    )
+    if tamper:
+        assert result.returncode != 0
+        assert "FAILED" in result.stdout
+        assert not witness.exists()
+        assert private.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert witness.exists()
+        assert not private.exists()
 
 
 def test_drift_absent_record_added(tmp_path, github):

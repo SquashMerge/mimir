@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import tomllib
 from contextlib import contextmanager
@@ -19,6 +20,10 @@ from urllib.parse import quote, urlsplit
 
 DECLARATION_PATH = ".mimir/tools.toml"
 MAX_DECLARATION_BYTES = 65536
+PROJECT_TOOLS_INSTALLER = "project_tools_installer.py"
+PROJECT_TOOLS_PAYLOAD = "project_tools_payload.b64"
+PROJECT_TOOLS_CONTEXT_FILES = frozenset({PROJECT_TOOLS_INSTALLER, PROJECT_TOOLS_PAYLOAD})
+_INSTALL_DIRECTORY = "/root/.mimir-project-tools"
 REVIEWED_UV_VERSIONS = frozenset({"0.11.0"})
 RUST_COMPONENT_PROXIES = {
     "clippy": ("cargo-clippy", "clippy-driver"),
@@ -238,13 +243,51 @@ def _project_tools_command(operation: str, payload: dict[str, object]) -> list[s
     return ["/usr/local/bin/python", "-I", "-S", "-c", bootstrap, operation, *chunks]
 
 
+def project_tools_context(tools: ResolvedProjectTools) -> dict[str, str]:
+    """Return only wheel-owned code and the frozen normalized declaration."""
+    source = resources.files(__package__).joinpath(PROJECT_TOOLS_INSTALLER).read_bytes()
+    payload = json.dumps(
+        tools.to_payload(), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        PROJECT_TOOLS_INSTALLER: source.decode("utf-8"),
+        PROJECT_TOOLS_PAYLOAD: base64.b64encode(payload).decode("ascii"),
+    }
+
+
 def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
     """Render content-addressed instructions with no checkout or image imports."""
     if tools.sha256 is None:
         return ""
     layer = 'LABEL io.mimir.project-tools.sha256=' + json.dumps(tools.sha256) + "\n"
     if tools.tools:
-        layer += "RUN " + json.dumps(_project_tools_command("install", tools.to_payload())) + "\n"
+        context = project_tools_context(tools)
+        layer += f"RUN install -d -o root -g root -m 0700 {_INSTALL_DIRECTORY}\n"
+        for name in context:
+            layer += (f"COPY --chown=root:root --chmod=0644 {name} "
+                      f"{_INSTALL_DIRECTORY}/{name}\n")
+        checks = [
+            f"echo '{hashlib.sha256(text.encode('utf-8')).hexdigest()}  "
+            f"{_INSTALL_DIRECTORY}/{name}' | sha256sum -c -"
+            for name, text in context.items()
+        ]
+        # Read the payload inside Python, not via execve: JSON/base64 expansion
+        # can exceed both Dockerfile's line limit and Linux's per-argument limit.
+        # The installer itself is unchanged, as is the worker-uid probe transport.
+        bootstrap = (
+            "import pathlib,runpy,sys; "
+            "program=runpy.run_path(sys.argv[1]); "
+            "raise SystemExit(program['main'](['install',"
+            "pathlib.Path(sys.argv[2]).read_text(encoding='ascii')]))"
+        )
+        command = shlex.join([
+            "/usr/local/bin/python", "-I", "-S", "-c", bootstrap,
+            f"{_INSTALL_DIRECTORY}/{PROJECT_TOOLS_INSTALLER}",
+            f"{_INSTALL_DIRECTORY}/{PROJECT_TOOLS_PAYLOAD}",
+        ])
+        layer += "RUN " + " && ".join([
+            *checks, command, f"rm -rf {_INSTALL_DIRECTORY}",
+        ]) + "\n"
     return layer
 
 

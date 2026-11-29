@@ -41,8 +41,8 @@ from mimir.scaffold_docker import DEFAULT_BASE_IMAGE
 from .repository import valid_repository_slug
 from .release_resolver import ReleaseError, resolve_release
 from .project_tools import (
-    ProjectToolsError, ResolvedProjectTools, RustupComponentTool, UvTool,
-    _project_tools_command, read_project_tools, render_project_tools_layer,
+    PROJECT_TOOLS_CONTEXT_FILES, ProjectToolsError, ResolvedProjectTools, RustupComponentTool, UvTool,
+    _project_tools_command, project_tools_context, read_project_tools, render_project_tools_layer,
     resolve_project_tools, resolve_repository_snapshot,
 )
 
@@ -1079,19 +1079,20 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
 def _check_write(path: Path, text: str, *, replace: bool = False) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise SetupError(f"Refusing non-regular deployment file {path}; move it aside and retry.")
-    if path.exists() and not replace and path.read_text() != text:
+    if path.exists() and not replace and path.read_bytes() != text.encode():
         raise SetupError(f"{path} already differs; reconcile it manually before retrying.")
 
 
 def _write(path: Path, text: str, *, mode: int = 0o644, replace: bool = False) -> bool:
     _check_write(path, text, replace=replace)
     if path.exists():
-        if path.read_text() == text:
+        if path.read_bytes() == text.encode():
             path.chmod(mode)
             return False
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     else:
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode), "w") as out:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode),
+                       "w", encoding="utf-8") as out:
             out.write(text)
     path.chmod(mode)
     return True
@@ -1196,12 +1197,13 @@ def _previous_image(deploy: Path, previous: dict) -> tuple[str, str] | None:
 
 
 def _check_generated(deploy: Path, generated: dict[str, str], previous: dict,
-                     *, force: bool) -> None:
+                     *, force: bool, new_files: frozenset[str] = frozenset()) -> None:
     """Validate *all* owned files before replacing any of them."""
     hashes = previous.get("generated_sha256")
-    if hashes is not None and (not isinstance(hashes, dict) or
-                               any(not isinstance(hashes.get(name), str) or
-                                   not re.fullmatch(r"[0-9a-f]{64}", hashes[name]) for name in generated)):
+    if hashes is not None and (not isinstance(hashes, dict) or any(
+        not isinstance(hashes.get(name), str) or not re.fullmatch(r"[0-9a-f]{64}", hashes[name])
+        for name in generated if name not in new_files or name in hashes
+    )):
         raise SetupError("Invalid generated file hashes in manifest.json; reconcile it before retrying.")
     if hashes is None and (deploy / "compose.yml").exists():
         raise SetupError("Previous generated file hashes are missing; choose a new deployment directory.")
@@ -1209,9 +1211,16 @@ def _check_generated(deploy: Path, generated: dict[str, str], previous: dict,
         path = deploy / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise SetupError(f"Refusing non-regular deployment file {path}; move it aside and retry.")
+        if hashes is not None and name not in hashes:
+            # An upgrade may introduce only explicitly named, absent files.
+            # Never adopt an unrecorded file already present in the deployment.
+            # Hash validation above permits missing keys only for new_files.
+            if not path.exists():
+                continue
+            raise SetupError(f"{path} has no recorded hash; move it aside before retrying.")
         if path.exists() and not force:
-            content = path.read_text()
-            trusted = hashes is None or _digest(content) == hashes[name]
+            content = path.read_bytes()
+            trusted = hashes is None or hashlib.sha256(content).hexdigest() == hashes[name]
             if not trusted:
                 raise SetupError(f"{path} already differs; reconcile it manually before retrying.")
         elif hashes is not None and not force:
@@ -2391,7 +2400,28 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                                           worklink_host=host, sccache=sccache)
     generated = {"compose.yml": compose, ".gitignore": "*\n", "build_context.py": context_helper,
                  "provision.py": provision, "compose.provision.yml": provenance + _PROVISION_COMPOSE}
-    _check_generated(deploy, generated, previous, force=bool(getattr(args, "force", False)))
+    previous_hashes = previous.get("generated_sha256")
+    # Keep ownership after tools are removed so a later re-addition does not
+    # encounter unrecorded stale files. Never add these files to tool-free setups.
+    has_tools_context = bool(project_tools.tools) or (
+        isinstance(previous_hashes, dict) and bool(PROJECT_TOOLS_CONTEXT_FILES & previous_hashes.keys()))
+    tools_context = project_tools_context(project_tools) if has_tools_context else {}
+    generated.update(tools_context)
+    dockerignore = "*\n!Dockerfile.toolchain\n" + "".join(f"!{name}\n" for name in tools_context)
+    if has_tools_context:
+        generated[".dockerignore"] = dockerignore
+    if previous_hashes is None:
+        _check_write(deploy / ".dockerignore", dockerignore)
+    # Older setups owned a fixed, deny-all context allowlist without recording
+    # its hash. Accept only that exact legacy file when adding hash bookkeeping.
+    generated_previous = previous
+    if isinstance(previous_hashes, dict):
+        generated_previous = {**previous, "generated_sha256": {
+            ".dockerignore": _digest("*\n!Dockerfile.toolchain\n"),
+            **previous_hashes,
+        }}
+    _check_generated(deploy, generated, generated_previous, force=bool(getattr(args, "force", False)),
+                     new_files=PROJECT_TOOLS_CONTEXT_FILES)
     # Query the old running container before publishing the new Compose image.
     was_running = bool(run(["docker", "compose", "ps", "-q", "agent"], cwd=deploy)) if old_image else False
     if was_running and not getattr(args, "force", False):
@@ -2460,13 +2490,12 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                                              project_tools=project_tools), 0o644),
         "build.sh": (build_script, 0o755),
         **{name: (text, 0o644) for name, text in generated.items()},
-        # The layer has no COPY instructions; never send secrets to the daemon.
-        ".dockerignore": ("*\n!Dockerfile.toolchain\n", 0o644),
+        ".dockerignore": (dockerignore, 0o644),
         "compose.env": (env_text, 0o600),
         "manifest.json": (json.dumps(manifest, indent=2) + "\n", 0o644),
     }
     for name, (text, mode) in writes.items():
-        _check_write(deploy / name, text, replace=name != ".dockerignore")
+        _check_write(deploy / name, text, replace=name != ".dockerignore" or has_tools_context)
     key_path = deploy / "owner-web-key"
     if not getattr(args, "no_start", False) and (key_path.is_symlink() or (key_path.exists() and not key_path.is_file())):
         raise SetupError("Owner web key path must be a regular file; move it aside and retry.")
@@ -2507,7 +2536,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
             path.write_bytes(wheel.data)
         path.chmod(0o600)
     for name, (text, mode) in writes.items():
-        _write(deploy / name, text, mode=mode, replace=name != ".dockerignore")
+        _write(deploy / name, text, mode=mode, replace=name != ".dockerignore" or has_tools_context)
     # The provision script and manifest are mounted read-only for a one-shot
     # non-root container, never into the long-running agent.
     no_start = bool(getattr(args, "no_start", False))

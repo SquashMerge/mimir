@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import subprocess
+from importlib import resources
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -14,6 +15,7 @@ import yaml
 from mimir_cultivate import project_tools, setup
 from test_project_tools import (  # noqa: F401
     ARCHIVE, NPM, RUST, UV, assert_payload_roundtrip, bounded_project_tools_declaration, declaration,
+    install_command,
 )
 from test_setup import (  # noqa: F401
     SHA, isolated_license_record, setup_environment, snapshot_response, worklink_script_config,
@@ -175,9 +177,9 @@ def test_non_python_uv_tool_uses_verified_archive(setup_environment, kind, files
 
 def decode_install(deploy):
     layer = (deploy / "Dockerfile.toolchain").read_text()
-    commands = [json.loads(line[4:]) for line in layer.splitlines() if line.startswith("RUN [")]
-    assert len(commands) == 1
-    return commands[0], json.loads(base64.b64decode(commands[0][-1]))
+    return install_command(layer), json.loads(base64.b64decode(
+        (deploy / project_tools.PROJECT_TOOLS_PAYLOAD).read_bytes(),
+    ))
 
 
 def test_immediate_and_saved_build_payload_parity(setup_environment, capsys):
@@ -186,7 +188,7 @@ def test_immediate_and_saved_build_payload_parity(setup_environment, capsys):
     content = install_declaration(state, NPM, UV, RUST, ARCHIVE)
     invoke()
     command, payload = decode_install(deploy)
-    assert command[-2] == "install"
+    assert "'install'" in command[4]
     assert payload["sha256"] == hashlib.sha256(content).hexdigest()
     assert payload["toolchain"] == "rust"
     assert payload["toolchain_version"] == "1.88.0"
@@ -198,9 +200,18 @@ def test_immediate_and_saved_build_payload_parity(setup_environment, capsys):
                      and "Dockerfile.toolchain" in argv)
     import shlex
     assert shlex.split(saved) == immediate
-    assert (deploy / ".dockerignore").read_bytes() == b"*\n!Dockerfile.toolchain\n"
+    assert (deploy / ".dockerignore").read_bytes() == (
+        b"*\n!Dockerfile.toolchain\n!project_tools_installer.py\n!project_tools_payload.b64\n"
+    )
     assert "secret" not in json.dumps(payload)
-    assert "COPY " not in (deploy / "Dockerfile.toolchain").read_text()
+    source = resources.files("mimir_cultivate").joinpath("project_tools_installer.py").read_bytes()
+    assert (deploy / project_tools.PROJECT_TOOLS_INSTALLER).read_bytes() == source
+    assert (f"echo '{hashlib.sha256(source).hexdigest()}  {command[-2]}' | sha256sum -c -"
+            in (deploy / "Dockerfile.toolchain").read_text())
+    for name in project_tools.PROJECT_TOOLS_CONTEXT_FILES:
+        assert record(deploy)["generated_sha256"][name] == hashlib.sha256(
+            (deploy / name).read_bytes(),
+        ).hexdigest()
     output = capsys.readouterr().out
     assert output.index(payload["sha256"]) < output.index("Building verified PyPI")
 
@@ -243,7 +254,7 @@ def test_saved_helper_inventory_is_unchanged(setup_environment):
     install_declaration(state, ARCHIVE)
     invoke()
     assert (deploy / "build_context.py").read_bytes() == helper
-    assert record(deploy)["generated_sha256"] == generated
+    assert {name: record(deploy)["generated_sha256"][name] for name in generated} == generated
     assert hashlib.sha256(helper).hexdigest() == generated["build_context.py"]
 
 
@@ -516,7 +527,7 @@ def test_generated_hash_upgrade_contract(setup_environment):
         assert hashlib.sha256((deploy / name).read_bytes()).hexdigest() == digest
     install_declaration(state, ARCHIVE)
     invoke()
-    assert record(deploy)["generated_sha256"] == old
+    assert {name: record(deploy)["generated_sha256"][name] for name in old} == old
     path = deploy / "provision.py"
     path.write_bytes(path.read_bytes() + b"# operator edit\n")
     calls.clear()
@@ -524,6 +535,125 @@ def test_generated_hash_upgrade_contract(setup_environment):
         invoke()
     assert not calls
     assert path.read_bytes().endswith(b"# operator edit\n")
+
+
+def legacy_context_manifest(deploy):
+    manifest = record(deploy)
+    for name in project_tools.PROJECT_TOOLS_CONTEXT_FILES:
+        manifest["generated_sha256"].pop(name)
+        (deploy / name).unlink()
+    manifest["generated_sha256"].pop(".dockerignore")
+    (deploy / ".dockerignore").write_text("*\n!Dockerfile.toolchain\n")
+    (deploy / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_context_files_upgrade_without_force(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    invoke()
+    legacy_context_manifest(deploy)
+    invoke()
+    assert not args.force
+    for name in project_tools.PROJECT_TOOLS_CONTEXT_FILES | {".dockerignore"}:
+        assert record(deploy)["generated_sha256"][name] == hashlib.sha256(
+            (deploy / name).read_bytes(),
+        ).hexdigest()
+
+
+def test_context_files_removed_then_readded_without_force(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    invoke()
+    del state["repository_files"][".mimir/tools.toml"]
+    invoke()
+    assert "io.mimir.project-tools" not in (deploy / "Dockerfile.toolchain").read_text()
+    assert project_tools.PROJECT_TOOLS_CONTEXT_FILES <= record(deploy)["generated_sha256"].keys()
+    install_declaration(state, NPM)
+    invoke()
+    assert not args.force
+    assert decode_install(deploy)[1]["tools"] == record(deploy)["project_tools"]["tools"]
+
+
+@pytest.mark.parametrize("name", [
+    "project_tools_installer.py", "project_tools_payload.b64", ".dockerignore",
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_context_files_edits_refused_before_build(setup_environment, name, legacy):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    invoke()
+    original = (deploy / name).read_bytes()
+    if legacy:
+        legacy_context_manifest(deploy)
+    # Even byte-identical but unrecorded new inputs must not be adopted.
+    (deploy / name).write_bytes(original if legacy else original + b"# operator edit\n")
+    calls.clear()
+    with pytest.raises(setup.SetupError, match="already differs|no recorded hash"):
+        invoke()
+    assert not calls
+    assert (deploy / name).read_bytes() == (
+        original if legacy else original + b"# operator edit\n"
+    )
+
+
+@pytest.mark.parametrize("name", ["project_tools_installer.py", "project_tools_payload.b64"])
+@pytest.mark.parametrize("change", ["symlink", "missing", "invalid-hash", "crlf"])
+def test_context_files_integrity_refused(setup_environment, tmp_path, name, change):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    invoke()
+    path = deploy / name
+    if change == "invalid-hash":
+        manifest = record(deploy)
+        manifest["generated_sha256"][name] = "not-a-hash"
+        (deploy / "manifest.json").write_text(json.dumps(manifest))
+        args.force = True  # Malformed recorded hashes are never overridden.
+    elif change == "crlf":
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n") if name.endswith(".py")
+                         else path.read_bytes() + b"\r\n")
+    else:
+        content = path.read_bytes()
+        path.unlink()
+        if change == "symlink":
+            target = tmp_path / "target"
+            target.write_bytes(content)
+            path.symlink_to(target)
+    calls.clear()
+    with pytest.raises(setup.SetupError, match="non-regular|already differs|Invalid generated file hashes"):
+        invoke()
+    assert not calls
+
+
+def test_new_context_inputs_never_read_from_worker_checkout(
+    setup_environment, tmp_path, monkeypatch,
+):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    for name in project_tools.PROJECT_TOOLS_CONTEXT_FILES:
+        (worker / name).write_text("untrusted worker input\n")
+    monkeypatch.chdir(worker)
+    invoke()
+    for name, text in project_tools.project_tools_context(project_tools.resolve_project_tools(
+        project_tools.RepositorySnapshot("org/repo", "main", SHA, "b" * 40, ()),
+        declaration(NPM), toolchain="node", toolchain_version="22.16.0", uv_version="0.11.0",
+    )).items():
+        assert (deploy / name).read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("name", ["project_tools_installer.py", "project_tools_payload.b64"])
+def test_context_files_force_restores_exact_bytes(setup_environment, name):
+    deploy, args, state, calls, invoke = setup_environment
+    install_declaration(state, NPM)
+    invoke()
+    path = deploy / name
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b"\n", b"\r\n") if name.endswith(".py")
+                     else original + b"\r\n")
+    args.force = True
+    invoke()
+    assert path.read_bytes() == original
 
 
 def test_worklink_policy_unchanged(worklink_script_config):
