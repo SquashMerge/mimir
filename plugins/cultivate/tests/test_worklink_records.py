@@ -57,7 +57,7 @@ def test_factory_record_round_trips_v2_and_reads_v1(tmp_path: Path) -> None:
     legacy = record.to_json()
     legacy["version"] = 1
     del legacy["transcript"]
-    for key in ("host", "lock_session", "launch_generation"):
+    for key in ("host", "lock_session", "launch_generation", "source_reference", "source_unresolved"):
         del legacy[key]
     assert FactoryRunRecord.from_json(legacy) == record
     with pytest.raises(FactoryRecordError, match="fields are invalid"):
@@ -75,18 +75,39 @@ def test_factory_record_adds_session_checkout_and_mcp_without_changing_version(t
         "branch", "launcher", "sandbox", "session", "handle", "status",
         "observed_at", "controller_phase", "controller_error", "transcript",
         "children_reaped", "opencode_session_id", "mcp_servers", "session_checkout",
-        "host", "lock_session", "launch_generation",
+        "host", "lock_session", "launch_generation", "source_reference", "source_unresolved",
     }
     assert FactoryRunRecord.from_json(payload) == record
     assert payload["opencode_session_id"] is None
     assert payload["session_checkout"] is None
     assert payload["mcp_servers"] == []
+    assert payload["source_reference"] is None
+    assert payload["source_unresolved"] is False
     historical = {key: value for key, value in payload.items()
-                  if key not in {"opencode_session_id", "mcp_servers", "session_checkout",
-                                 "host", "lock_session", "launch_generation"}}
+                   if key not in {"opencode_session_id", "mcp_servers", "session_checkout",
+                                  "host", "lock_session", "launch_generation",
+                                  "source_reference", "source_unresolved"}}
     assert FactoryRunRecord.from_json(historical) == record
     with pytest.raises(FactoryRecordError, match="fields are invalid"):
         FactoryRunRecord.from_json({**payload, "issue_title": "Display only"})
+
+
+@pytest.mark.parametrize("source_unresolved", [False, True])
+def test_factory_record_round_trips_source_mapping(tmp_path: Path, source_unresolved: bool) -> None:
+    record = replace(
+        _factory_record(tmp_path), run_id="989", issue_id=7,
+        sandbox=str(tmp_path / "989"),
+        source_reference="https://github.com/squashmerge/trellis/issues/989",
+        source_unresolved=source_unresolved,
+    )
+    payload = record.to_json()
+    assert payload["run_id"] == "989"
+    assert payload["issue_id"] == 7
+    assert payload["source_reference"] == "https://github.com/squashmerge/trellis/issues/989"
+    assert payload["source_unresolved"] is source_unresolved
+    assert FactoryRunRecord.from_json(payload) == record
+    save_factory_record(tmp_path, record)
+    assert load_factory_record(tmp_path, "989") == record
 
 
 def test_factory_session_and_mcp_record_roundtrip(tmp_path: Path) -> None:
@@ -178,7 +199,7 @@ def test_populated_factory_record_recovers_legacy_status_and_handle(tmp_path: Pa
     legacy = populated.to_json()
     legacy["version"] = 1
     del legacy["transcript"]
-    for key in ("host", "lock_session", "launch_generation"):
+    for key in ("host", "lock_session", "launch_generation", "source_reference", "source_unresolved"):
         del legacy[key]
     assert FactoryRunRecord.from_json(legacy) == populated
     assert FactoryRunRecord.from_json(populated.to_json()).handle == populated.handle
