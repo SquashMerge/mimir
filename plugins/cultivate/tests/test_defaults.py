@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2253-worklink-pr-ownership"
+GITHUB_POLLER_RELEASE = "2259-review-request-author-verdict"
 CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2248-factory-epics-default-on"
