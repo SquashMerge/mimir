@@ -166,7 +166,7 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ac
             if condition == "form":
                 form["metadata"]["kind"] = "other"
         elif condition == "leaf":
-            boundary.controller._persist(kind="leaf")
+            boundary.controller._persist(kind="leaf", factory_run_id=None)
         calls = []
         def run(argv):
             calls.append(argv)
