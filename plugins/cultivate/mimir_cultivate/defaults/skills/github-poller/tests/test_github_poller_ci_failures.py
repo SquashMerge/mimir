@@ -682,11 +682,19 @@ def test_cancelled_run_never_authorizes_remediation(
         return
     assert count == 1
     event = json.loads(output)
-    # Exact keys make adding any mutation-bearing field a regression.
-    assert set(event) == {
+    # Attention stays content-only, without checkout or remediation authority.
+    # Other authors additionally carry the paired trust verdict.
+    expected_fields = {
         "poller", "source_platform", "prompt", "subject_type", "event_type",
         "repo", "number", "url", "head_sha", "cancelled_run_ids", "delivery_key",
     }
+    if author != "mimir-bot":
+        expected_fields.update({
+            "pr_author_is_trusted", "pr_author_trust_cause",
+        })
+        assert event["pr_author_is_trusted"] is True
+        assert event["pr_author_trust_cause"] is None
+    assert set(event) == expected_fields
     assert event["event_type"] == "pr_ci_attention"
     assert event["cancelled_run_ids"] == [50]
     assert event["head_sha"] == HEAD
