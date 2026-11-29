@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc11] — 2026-11-29
+
+- Enable Cultivate factory epics by default, add setup's persistent `--factory-epics` / `--no-factory-epics` choice, and notify operators about actionable epics stalled by an explicit opt-out. Disabled tracker triage files plain leaves.
+
+- Cultivate setup now defaults the factory publishing identity to `--bot-login`, including on re-setup, while preserving operator-set values.
+
+- Fix factory supervision, stop ownership checks and retained-runtime cleanup on isolated Worklink deployments by using the installed worker Python and modules instead of controller-home paths. Unreachable control executables now fail the attempt once with an operator-required incident instead of repeatedly polling.
+
+- Add repository-declared pinned project tools to Cultivate images, with trusted branch provenance, worker-uid image checks and read-only deployment drift inspection (#2251).
+
 ## [1.0.0rc10] — 2026-11-28
 
 - PR remediation now commits and pushes after focused tests, relying on PR CI for both full-suite legs; merge-conflict resolution retains its exact-commit full-suite requirement.
