@@ -117,6 +117,19 @@ def _build_context_helper(host: str = "opencode") -> str:
 # GHSA-vc25-qg58-w57c affects cargo-nextest 0.9.125 through 0.9.149.
 DEFAULT_NEXTEST_VERSION = "0.9.150"
 DEFAULT_UV_VERSION = "0.11.0"
+# https://github.com/astral-sh/uv/releases/download/<version>/sha256.sum,
+# matched against the immutable GitHub release asset digests. Version overrides
+# require a reviewed checksum pair here; never download trust data at build time.
+UV_SHA256 = {
+    "0.11.0": {
+        "amd64": "cc0fbb42b3642125f600a55b0b095bea65cddaadb94c6ea2b6ba5d79c5825089",
+        "arm64": "8e179ca110343a17f801444ff9ef117dba56ef5fc9f6a4c9bb77b318ddba5f24",
+    },
+    "0.11.1": {
+        "amd64": "7c0c8069053e6e99e5911ff32b916be571f3419cd8e11bd28fb7da2c7dcaa553",
+        "arm64": "1340e62da1ee3c1109764340e1247e8a1a232c30dde4a0f0548976dcaa90f06d",
+    },
+}
 DEFAULT_SCCACHE_VERSION = "0.20.1"
 DEFAULT_SCCACHE_CACHE_SIZE = "20G"
 SCCACHE_DIR = "/var/cache/mimir-sccache"
@@ -848,12 +861,23 @@ def render_layer(kind: str, version: str, root_image: str, *,
                    "&& ln -sf /opt/node/bin/node /usr/local/bin/node && ln -sf /opt/node/bin/npm /usr/local/bin/npm "
                    "&& ln -sf /opt/node/bin/npx /usr/local/bin/npx && rm /tmp/node.tar.xz\n")
     else:
+        if uv_version not in UV_SHA256:
+            raise SetupError(f"No verified uv checksums for {uv_version}; add reviewed pins.")
+        hashes = UV_SHA256[uv_version]
         install = ("ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python\n"
-                    "RUN set -eu; apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && "
-                    "rm -rf /var/lib/apt/lists/* && "
-                    f"curl -fsSLo /tmp/uv-install.sh https://astral.sh/uv/{uv_version}/install.sh && "
-                   "sh /tmp/uv-install.sh && rm /tmp/uv-install.sh && "
-                   "cp /root/.local/bin/uv /usr/local/bin/uv && cp /root/.local/bin/uvx /usr/local/bin/uvx\n"
+                   "RUN set -eu; apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && "
+                   "rm -rf /var/lib/apt/lists/*\n"
+                   "RUN set -eu; arch=$(dpkg --print-architecture); case $arch in "
+                   f"amd64) triple=x86_64-unknown-linux-gnu; sha256={hashes['amd64']};; "
+                   f"arm64) triple=aarch64-unknown-linux-gnu; sha256={hashes['arm64']};; *) exit 2;; esac && "
+                   "archive=uv-$triple && "
+                   f"curl -fsSLo /tmp/uv.tar.gz https://github.com/astral-sh/uv/releases/download/{uv_version}/$archive.tar.gz && "
+                   "echo \"$sha256  /tmp/uv.tar.gz\" | sha256sum -c - && "
+                   "mkdir /tmp/uv-install && "
+                   "tar -xzf /tmp/uv.tar.gz -C /tmp/uv-install \"$archive/uv\" \"$archive/uvx\" && "
+                   "install -o root -g root -m 0755 \"/tmp/uv-install/$archive/uv\" "
+                   "\"/tmp/uv-install/$archive/uvx\" /usr/local/bin/ && "
+                   "rm -r /tmp/uv-install /tmp/uv.tar.gz\n"
                    f"RUN set -eu; uv python install {version} && chmod -R a+rX /opt/uv-python\n")
     extra = ("RUN set -eu; apt-get update && apt-get install -y --no-install-recommends "
              + " ".join(packages) + " && rm -rf /var/lib/apt/lists/*\n") if packages else ""
