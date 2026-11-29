@@ -552,7 +552,9 @@ def test_builtin_pins_unchanged(setup_environment):
     assert setup.DEFAULT_UV_VERSION == "0.11.0"
     assert setup.DEFAULT_SCCACHE_VERSION == "0.20.1"
     assert "https://get.nexte.st/0.9.150/$platform" in layer
-    assert "https://astral.sh/uv/0.11.0/install.sh" in layer
+    assert "https://github.com/astral-sh/uv/releases/download/0.11.0/$archive.tar.gz" in layer
+    assert "sha256sum -c -" in layer
+    assert "astral.sh/uv" not in layer
     assert "sccache@0.20.1" in layer or "v0.20.1/" in layer
     assert "/rustup/archive/1.28.2/" in layer
 
@@ -560,10 +562,13 @@ def test_builtin_pins_unchanged(setup_environment):
 @pytest.mark.parametrize("kind,version", [("node", "22.16.0"), ("rust", "1.88.0"), ("python", "3.11.11")])
 def test_no_manifest_compatibility(kind, version):
     snapshot = project_tools.RepositorySnapshot("org/repo", "main", SHA, "b" * 40, ())
+    # Python must use a source-pinned uv release even without a tools manifest.
+    # Non-Python layers without uv-tool entries still ignore unreviewed uv pins.
+    uv_version = setup.DEFAULT_UV_VERSION if kind == "python" else "0.12.0"
     absent = project_tools.resolve_project_tools(
-        snapshot, None, toolchain=kind, toolchain_version=version, uv_version="0.12.0",
+        snapshot, None, toolchain=kind, toolchain_version=version, uv_version=uv_version,
     )
-    assert setup.render_layer(kind, version, "root:fixed", uv_version="0.12.0",
+    assert setup.render_layer(kind, version, "root:fixed", uv_version=uv_version,
                               project_tools=absent) == setup.render_layer(
-                                  kind, version, "root:fixed", uv_version="0.12.0")
+                                  kind, version, "root:fixed", uv_version=uv_version)
     setup._verify_project_tools_image("image", absent, run=lambda *a: pytest.fail("new probe"))
