@@ -8,6 +8,10 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc13] — 2026-11-29
+
+- Worklink factory epics now resolve original tracker issues before launch, retain source-named run mappings through supervision and recovery, and refuse Chainlink-only launches whose repository resolver cannot accept work-item JSON.
+
 ## [1.0.0rc12] — 2026-11-29
 
 - Cultivate setup installs uv from pinned, SHA-256-verified Linux release archives instead of running the upstream installer script.
