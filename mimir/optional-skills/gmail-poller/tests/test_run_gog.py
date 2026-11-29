@@ -102,9 +102,12 @@ def gog_stub(tmp_path: Path, request):
     })
 
     def run(*args: str, account: str | None = "agent@example.test",
-            state_dir: Path | None = None):
+            state_dir: Path | None = None, home: str | None = None):
         output.unlink(missing_ok=True)
         command_env = env.copy()
+        command_env.pop("GOG_HOME", None)
+        if home is not None:
+            command_env["GOG_HOME"] = home
         if account is None:
             command_env.pop("GOG_ACCOUNT", None)
         else:
@@ -139,11 +142,12 @@ def _configured_accounts(state_dir: Path) -> None:
     ("auth", "list"),
 ])
 @pytest.mark.parametrize("explicit_account", [False, True])
+@pytest.mark.parametrize("home", [None, "/elsewhere"], ids=["default-home", "inherited-home"])
 def test_read_commands_force_runtime_guards(
-    gog_stub, arguments: tuple[str, ...], explicit_account: bool,
+    gog_stub, arguments: tuple[str, ...], explicit_account: bool, home: str | None,
 ) -> None:
     account_args = ["--account", "agent@example.test"] if explicit_account and arguments[0] == "gmail" else []
-    result, invocation = gog_stub(*arguments, *account_args)
+    result, invocation = gog_stub(*arguments, *account_args, home=home)
     assert result.returncode == 0, result.stderr
     assert invocation is not None
     normalized = ("gmail", "get", *arguments[3:]) if arguments[:3] == (
@@ -153,7 +157,7 @@ def test_read_commands_force_runtime_guards(
         ["--account", "agent@example.test"] if arguments[0] == "gmail" else []
     )]
     assert invocation["account"] == "agent@example.test"
-    assert invocation["home"].endswith("/.local/share/gog")
+    assert invocation["home"] is None
 
 
 @pytest.mark.parametrize("arguments", [
@@ -202,7 +206,9 @@ def test_refuses_unsafe_or_malformed_invocations(gog_stub, arguments: tuple[str,
 def test_refuses_missing_config_and_account(gog_stub, arguments) -> None:
     result, invocation = gog_stub(*arguments, account=None)
     assert result.returncode == 2, result.stderr
-    assert result.stderr == "run-gog.sh: pass --account for a configured account name: (none)\n"
+    assert result.stderr == (
+        "run-gog.sh: pass --account <address> for a configured account (accounts: (none))\n"
+    )
     assert invocation is None
 
 
@@ -232,6 +238,8 @@ def test_multi_account_get_uses_configured_email(gog_stub, tmp_path: Path, email
 
 @pytest.mark.parametrize("args", [
     ("gmail", "get", "msg1"),
+    ("gmail", "get", "msg1", "--account", "home"),
+    ("gmail", "get", "msg1", "--account", "work"),
     ("gmail", "get", "msg1", "--account", "outsider@example.test"),
     ("gmail", "get", "msg1", "--account", "home@example.test", "--account", "outsider@example.test"),
 ])
@@ -241,8 +249,27 @@ def test_multi_account_refusals_list_names_only(gog_stub, tmp_path: Path, args) 
     result, invocation = gog_stub(*args, account=None, state_dir=state_dir)
     assert result.returncode == 2
     assert invocation is None
-    assert "--account" in result.stderr
-    assert "home, work" in result.stderr
+    assert result.stderr == (
+        "run-gog.sh: pass --account <address> for a configured account (accounts: home, work)\n"
+    )
+    assert "@" not in result.stderr
+
+
+def test_account_error_redacts_names_containing_addresses(gog_stub, tmp_path: Path) -> None:
+    state_dir = tmp_path / "poller-state"
+    _configured_accounts(state_dir)
+    config = state_dir / "config.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["accounts"][1]["name"] = "private@example.test"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    result, invocation = gog_stub(
+        "gmail", "get", "msg1", account=None, state_dir=state_dir,
+    )
+    assert result.returncode == 2
+    assert invocation is None
+    assert result.stderr == (
+        "run-gog.sh: pass --account <address> for a configured account (accounts: home, (unnamed))\n"
+    )
     assert "@" not in result.stderr
 
 
@@ -279,5 +306,5 @@ def test_multi_account_invalid_config_fails_closed(gog_stub, tmp_path: Path) -> 
     )
     assert result.returncode == 2
     assert invocation is None
-    assert "configured account name: (none)" in result.stderr
+    assert "configured account (accounts: (none))" in result.stderr
     assert "@" not in result.stderr
