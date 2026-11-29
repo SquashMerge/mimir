@@ -1332,19 +1332,35 @@ async def test_explicit_epic_stop_is_bound_to_the_actual_host(tmp_path, requeste
 @pytest.mark.parametrize("verified_evidence", [False, True])
 async def test_operator_stop_consumer_retains_or_releases_only_after_owned_quiescence(tmp_path, monkeypatch, ending, verified_evidence):
     from mimir_cultivate.worklink import control, identities
+    from mimir_cultivate.worklink import worker_client
     from mimir_cultivate.worklink.worker_client import WorkerClient
+    from tests.opencode_fixtures import seed_factory_install
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         _, boundary, _, handle, record = await admit(tmp_path, daemon, client)
+        launcher = seed_factory_install(tmp_path / "installed-factory")
+        record = replace(record, launcher=str(launcher))
+        save_factory_record(tmp_path, record)
         owned = specialist_shells(daemon, handle, record)
         loop = asyncio.get_running_loop()
         lookups = 0
-        def status(self, *a, **kw):
+        def owner_control(path, argv, **kw):
             nonlocal lookups
+            assert path == Path(record.sandbox)
+            assert argv[:5] == [
+                "/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+                "mimir_cultivate.worklink.factory_control_output", "status",
+            ]
+            assert all("/home/mimir" not in arg for arg in argv)
             lookups += 1
+            status = record.status
             if ending == "foreign":
-                return replace(record.status, lock_session="ses_foreign")
-            return replace(record.status, status="completed") if ending == "completed" and lookups > 1 else record.status
-        monkeypatch.setattr(FeatureFactoryBackend, "status", status)
+                status = replace(status, lock_session="ses_foreign")
+            elif ending == "completed" and lookups > 1:
+                status = replace(status, status="completed")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(status.to_json()).encode(), b"")
+        monkeypatch.setattr(worker_client, "factory_checkout_for_path",
+                            lambda path: (Path(record.session_checkout), 2125, 1))
+        monkeypatch.setattr(worker_client, "run_factory_control", owner_control)
         monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
         class Peer:
             async def session_cancel(self, requested):
@@ -1376,8 +1392,12 @@ async def test_operator_stop_consumer_retains_or_releases_only_after_owned_quies
                 assert not result.stopped and not result.claim_released
                 assert calls == [] and not retained.children_reaped
                 assert boundary.controller.path.exists()
+                if ending == "foreign":
+                    assert boundary.controller.record.cancellation_state == "none"
+                    assert all(daemon.shells[s]["status"] == "running" for s in owned)
             else:
                 assert result.stopped and result.claim_released and retained.children_reaped
+                assert lookups == 2  # Both ownership reads used worker-side control.
                 assert all(daemon.shells[s]["status"] == "killed" for s in owned)
                 assert retained.controller_phase == ("terminal" if ending == "completed" else "stopped")
                 if verified_evidence:

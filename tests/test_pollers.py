@@ -6801,7 +6801,7 @@ def test_factory_transition_main_delivers_without_ready_work(
     monkeypatch.setattr(consumer.WorklinkConfig, "load", lambda path: None)
     monkeypatch.setattr(consumer, "BackendRegistry", lambda config: None)
     monkeypatch.setattr(consumer, "_active_lock_issue_ids", lambda home: set())
-    monkeypatch.setattr(consumer, "_worklink_dispatch_plan", lambda *a, **kw: ([], 0, 0, 0, set()))
+    monkeypatch.setattr(consumer, "_worklink_dispatch_plan", lambda *a, **kw: ([], 0, 0, 0, set(), []))
     dispatch = Mock()
     monkeypatch.setattr(consumer, "_dispatch", dispatch)
     assert consumer.main() == 0

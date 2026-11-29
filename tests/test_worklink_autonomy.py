@@ -3099,6 +3099,7 @@ def test_poller_dispatches_only_after_failure_alert_is_durably_acked(
             0,
             0,
             set(),
+            [],
         ),
     )
     monkeypatch.setattr(poller, "_configured_cap", lambda _home: 2)
@@ -3388,11 +3389,8 @@ def test_record_success_clears_active_failure_and_notification_history(tmp_path:
 
 
 @pytest.mark.skipif(not POLLER.exists(), reason="poller not present")
-def test_poller_does_not_dispatch_worklink_epic_issues(tmp_path: Path) -> None:
-    """chainlink #833: with MIMIR_FACTORY_EPICS_ENABLED unset (the default), an
-    actionable epic is excluded from leaf dispatch and NOT dispatched to the
-    feature-factory — so a deployment that hasn't opted in never
-    dispatches-then-refuses the epic every poll cycle."""
+def test_poller_dispatches_worklink_epic_by_default(tmp_path: Path) -> None:
+    """An unset factory-epics variable must dispatch via run-epic, never run."""
     home = tmp_path / "home"
     home.mkdir()
     repo = tmp_path / "repo"
@@ -3416,7 +3414,102 @@ def test_poller_does_not_dispatch_worklink_epic_issues(tmp_path: Path) -> None:
     })
 
     dispatched = [e for e in events if e.get("signal") == "worklink_dispatched"]
-    assert dispatched == []
+    assert [(e["issue_id"], e["mode"]) for e in dispatched] == [(100, "epic")]
+    expected = [f"worklink run-epic 100 --home {home} --repo {repo} --autonomous"]
+    assert _wait_for_dispatch_lines(tmp_path, expected) == expected
+    assert not [e for e in events if e.get("kind") == "worklink_factory_epics_disabled"]
+
+
+@pytest.mark.parametrize("value,enabled", [
+    (None, True), ("", True), ("1", True), ("true", True), ("unexpected", True),
+    ("0", False), ("false", False), ("no", False), ("off", False), (" OFF ", False),
+])
+def test_poller_factory_epics_only_explicit_false_disables(monkeypatch, value, enabled):
+    poller = _load_poller_module()
+    if value is None:
+        monkeypatch.delenv("MIMIR_FACTORY_EPICS_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("MIMIR_FACTORY_EPICS_ENABLED", value)
+    assert poller._factory_epics_enabled() is enabled
+
+
+def test_poller_disabled_factory_epics_notice_once_per_set_keeps_leaf_cap(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    chainlink = _fake_chainlink_script(
+        tmp_path,
+        ready=[100, 101, 102, 103, 104, 201, 202],
+        epics=[100, 101, 102, 103, 104, 105],
+        blocked=[101],
+        actionable=[100, 101, 102, 104, 105, 201, 202],
+        active_locks=[104],
+    )
+    env = {
+        "MIMIR_HOME": str(home),
+        "CHAINLINK_BIN": str(chainlink),
+        "WORKLINK_RUN_BIN": sys.executable + " " + str(_fake_run_bin(tmp_path)),
+        "WORKLINK_REPO": str(repo),
+        "WORKLINK_MAX_CONCURRENT": "1",
+        "MIMIR_FACTORY_EPICS_ENABLED": "0",
+    }
+    first = _run_poller(tmp_path, env)
+    notices = [e for e in first if e.get("kind") == "worklink_factory_epics_disabled"]
+    assert len(notices) == 1
+    notice = notices[0]
+    assert notice["issue_ids"] == [100, 102]
+    assert all(text in notice["prompt"] for text in (
+        "#100", "#102", "Factory epics are disabled", "MIMIR_FACTORY_EPICS_ENABLED",
+        "--no-factory-epics", "operator_alert",
+    ))
+    assert notice["source_id"] == notice["delivery_key"]
+    # Like failure alerts, a lost delivery retries with the same identity.
+    retry = _run_poller(tmp_path, env)
+    assert [e["delivery_key"] for e in retry if e.get("kind") == notice["kind"]] == [
+        notice["delivery_key"],
+    ]
+    state_dir = dispatch_failure_state_dir(home)
+    _write_delivery_receipt(state_dir, notice["delivery_key"])
+    second = _run_poller(tmp_path, env)
+    assert not [e for e in second if e.get("kind") == notice["kind"]]
+    # Once acknowledged, reclaiming the receipt cannot re-alert this set.
+    for receipt in (state_dir / ".delivery-receipts").iterdir():
+        receipt.unlink()
+    third = _run_poller(tmp_path, env)
+    assert not [e for e in third if e.get("kind") == notice["kind"]]
+    for events in (first, retry, second, third):
+        assert [(e["mode"], e["issue_id"]) for e in events
+                if e.get("signal") == "worklink_dispatched"] == [("leaf", 201)]
+        scan = [e for e in events if e.get("signal") == "worklink_ready_scan"][-1]
+        assert scan["ready_count"] == 2
+        assert scan["labeled_ready_count"] == 7
+        assert scan["blocked_ready_count"] == 1
+        assert scan["label_blocked_ready_count"] == 1
+        assert scan["actionable_epic_count"] == 6  # Preserve the existing field's meaning.
+        assert scan["backed_off"] == 0
+
+    _fake_chainlink_script(tmp_path, ready=[100, 105], epics=[100, 105])
+    changed = _run_poller(tmp_path, env)
+    changed_notices = [e for e in changed if e.get("kind") == notice["kind"]]
+    assert len(changed_notices) == 1
+    assert changed_notices[0]["issue_ids"] == [100, 105]
+    assert changed_notices[0]["delivery_key"] != notice["delivery_key"]
+
+
+def test_poller_disabled_factory_epics_notice_clears_when_enabled_or_empty(tmp_path, monkeypatch):
+    poller = _load_poller_module()
+    events = []
+    monkeypatch.setattr(poller, "_emit", events.append)
+    monkeypatch.setenv("MIMIR_FACTORY_EPICS_ENABLED", "0")
+    poller._deliver_disabled_epic_notice(tmp_path, [100])
+    assert len(events) == 1
+    poller._deliver_disabled_epic_notice(tmp_path, [])
+    assert "disabled_factory_epics" not in load_failure_state(tmp_path)
+    monkeypatch.delenv("MIMIR_FACTORY_EPICS_ENABLED")
+    poller._deliver_disabled_epic_notice(tmp_path, [100])
+    assert len(events) == 1
+    assert "disabled_factory_epics" not in load_failure_state(tmp_path)
 
 
 @pytest.mark.skipif(not POLLER.exists(), reason="poller not present")

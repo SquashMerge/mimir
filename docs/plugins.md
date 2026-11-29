@@ -251,6 +251,12 @@ saves it in the manifest and `repositories.yaml`, and preserves it on upgrade.
 An existing repository declaration without `auto_review` defaults to `all`;
 setup back-fills the field. Explicit conflicting values require `--force` or
 manual reconciliation.
+Factory epics default on. Use `--factory-epics` / `--no-factory-epics` to set
+`MIMIR_FACTORY_EPICS_ENABLED=1` / `0` in the agent environment. Setup records
+`factory_epics` in the deployment manifest; omitting the flag preserves a saved
+choice, and existing manifests without a value become enabled without `--force`.
+When disabled, tracker triage files plain leaves; existing ready, actionable epics
+produce a deduplicated operator notice naming their IDs rather than stalling silently.
 Pass `--heavy-lock-dir <host dir>` to join a heavy-run lease shared with other
 agents on the same host. Setup mounts the directory into the agent at
 `/mimir-heavy-locks` and sets `MIMIR_HEAVY_LOCK_FILE=/mimir-heavy-locks/heavy.lock`

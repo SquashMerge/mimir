@@ -104,6 +104,7 @@ def run_factory_control(
         raise ValueError("factory control requires an inner checkout")
     root, issue, attempt = binding
     if initialize:
+        from ..contained_execution import worker_python_argv
         from .backends.feature_factory import resolve_factory_entrypoint
         try:
             node = list(argv).index("node")
@@ -119,9 +120,8 @@ def run_factory_control(
         if (len(flags) % 2 or len(set(flags[::2])) != len(flags[::2])
                 or any(flag not in allowed for flag in flags[::2])):
             raise ValueError("initial factory control flags are invalid")
-        if node != 0 and (node != 4 or not Path(argv[0]).is_absolute() or argv[1] != "-I"
-                or Path(argv[2]).resolve() != Path(__file__).with_name("factory_control_output.py").resolve()
-                or argv[3] != "other"):
+        if node != 0 and list(argv[:node]) != worker_python_argv(
+                "mimir_cultivate.worklink.factory_control_output", "other"):
             raise ValueError("initial factory control requires the trusted output projector")
         resolve_factory_entrypoint(entrypoint, host=host)
 
@@ -176,7 +176,8 @@ def run_factory_control(
 
 
 def _factory_control_name(argv: Sequence[str]) -> str:
-    if "factory_control_output.py" in (Path(arg).name for arg in argv):
+    if ("mimir_cultivate.worklink.factory_control_output" in argv
+            or "factory_control_output.py" in (Path(arg).name for arg in argv)):
         return next((arg for arg in argv if arg in {
             "status", "snapshot", "resume", "heartbeat", "terminal", "lock",
         }), "factory")

@@ -106,6 +106,17 @@ def test_update_kind_renders_the_update_prompt(wire, home) -> None:
     assert result.prompt == render_prompt("update", issue())
 
 
+def test_disabled_factory_epics_attestation_renders_matching_leaf_guidance(wire, home, monkeypatch):
+    wire(FakeAdapter(issue()))
+    # Policy comes from the trusted poller environment, not ambient process state.
+    monkeypatch.setenv("MIMIR_FACTORY_EPICS_ENABLED", "1")
+    env = {**env_for(home), "MIMIR_FACTORY_EPICS_ENABLED": "0"}
+    result = attest_item(extras(), env)
+    assert result.trusted is True
+    assert result.prompt == render_prompt("triage", issue(), env=env)
+    assert 'File plain leaves with kind "leaf" instead' in result.prompt
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

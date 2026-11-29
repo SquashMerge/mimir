@@ -135,8 +135,11 @@ Factory epics use the same repository declaration and isolated-checkout allocato
 but have separate admission and concurrency. The image installs
 `feature-factory@0.14.3` and `opencode2-feature-factory@0.14.3` under
 `/opt/mimir-opencode`; `MIMIR_FACTORY_ENTRYPOINT` names the absolute
-`feature-factory/bin/factory.js`. Set `MIMIR_FACTORY_EPICS_ENABLED=1` to let the
-poller dispatch `worklink:epic` issues. `MIMIR_FACTORY_MAX_CONCURRENT` defaults
+`feature-factory/bin/factory.js`. The poller dispatches `worklink:epic` issues by
+default. Only explicit `MIMIR_FACTORY_EPICS_ENABLED=0/false/no/off`
+(case-insensitive; setup `--no-factory-epics`) disables this path. Disabled ready,
+actionable epics raise an operator notice naming their IDs, deduped after delivery
+for the same set; leaves continue normally. `MIMIR_FACTORY_MAX_CONCURRENT` defaults
 to `1`, independently of the leaf default `2`.
 
 In 0.14.3, slice builders run targeted slice tests; by default the full repository
