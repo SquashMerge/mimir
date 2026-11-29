@@ -4676,6 +4676,13 @@ class WorklinkRunner:
             if host_stop_requested():
                 status = None
                 return  # The loop reconciles stop before any write or heartbeat.
+            # An inaccessible control executable cannot recover by polling. Keep
+            # the original path in the terminal operator_required incident; the
+            # normal finally still verifies owned-host cancellation before cleanup.
+            if isinstance(exc, PermissionError) or (
+                "[Errno 13]" in str(exc) and "Permission denied" in str(exc)
+            ):
+                raise exc
             turn_finished = successful_host_turn()
             if turn_finished and _factory_lock_refusal(wait_task.result()):
                 raise WorklinkError("factory driver did not acquire the retained run lock: "

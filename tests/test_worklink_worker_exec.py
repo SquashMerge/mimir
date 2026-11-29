@@ -3052,6 +3052,67 @@ def test_initial_factory_control_uses_bounded_capture(tmp_path, monkeypatch, siz
     assert (calls[-1]["stdout_bytes"], calls[-1]["stderr_bytes"]) == (size, size)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux factory supervisor")
+def test_factory_init_worker_module_runs_through_executor(tmp_path, monkeypatch):
+    from mimir_cultivate import contained_execution
+    from mimir_cultivate.worklink import daemon_service, worker_client
+    from tests.opencode_fixtures import seed_factory_install
+    from tests.worklink_control_helpers import install_local_control_executor
+
+    assert contained_execution.WORKER_PYTHON == daemon_service.PYTHON
+    assert contained_execution.WORKER_PYTHON == "/opt/mimir-worklink/venv/bin/python"
+    # Substitute only the installed worker venv location on non-image runners.
+    monkeypatch.setattr(contained_execution, "WORKER_PYTHON", sys.executable)
+    calls = install_local_control_executor(monkeypatch, tmp_path)
+    root = tmp_path / "checkouts"
+    checkout = root / "repo/41-2/checkout"
+    checkout.mkdir(parents=True)
+    monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(root))
+    launcher = seed_factory_install(tmp_path / "installed")
+    node = tmp_path / "node"
+    node.write_text(f"#!{sys.executable}\nprint('init completed')\n")
+    node.chmod(0o755)
+    # -I -m must not resolve a projector from the builder-writable cwd.
+    (checkout / "mimir_cultivate.py").write_text("raise RuntimeError('checkout module executed')")
+    argv = contained_execution.worker_python_argv(
+        "mimir_cultivate.worklink.factory_control_output", "other",
+        "node", str(launcher), "init", "chainlink-41", "--repo", str(checkout),
+    )
+    result = worker_client.run_factory_control(
+        checkout, argv, env={"PATH": str(tmp_path)}, initialize=True,
+    )
+    assert result.returncode == 0 and result.stderr == b""
+    assert len(calls) == 1 and calls[0]["children_reaped"]
+
+
+@pytest.mark.parametrize("defect", ["interpreter", "module", "isolation", "mode", "script"])
+def test_factory_init_refuses_untrusted_worker_projector(tmp_path, monkeypatch, defect):
+    from mimir_cultivate.worklink import worker_client
+    from tests.opencode_fixtures import seed_factory_install
+
+    launcher = seed_factory_install(tmp_path / "installed")
+    monkeypatch.setattr(worker_client, "factory_checkout_for_path", lambda path: (tmp_path, 41, 2))
+    prefix = ["/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+              "mimir_cultivate.worklink.factory_control_output", "other"]
+    if defect == "script":
+        prefix = ["/home/mimir/venv/bin/python3", "-I", "/home/mimir/factory_control_output.py", "other"]
+    else:
+        index, value = {
+            "interpreter": (0, "/home/mimir/venv/bin/python3"),
+            "module": (3, "untrusted_projector"),
+            "isolation": (1, "-E"),
+            "mode": (4, "status"),
+        }[defect]
+        prefix[index] = value
+    monkeypatch.setattr(worker_client.WorkerClient, "for_factory_checkout",
+                        lambda *a, **kw: pytest.fail("untrusted init reached the executor"))
+    with pytest.raises(ValueError, match="trusted output projector"):
+        worker_client.run_factory_control(tmp_path, [
+            *prefix, "node", str(launcher), "init", "chainlink-41",
+            "--repo", str(tmp_path),
+        ], env={}, initialize=True)
+
+
 @pytest.mark.parametrize("operation,value", [
     ("launch_factory", False), ("launch_factory", 1),
     ("launch_factory_control", True), ("launch_path", True),

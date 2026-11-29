@@ -258,6 +258,7 @@ def test_factory_git_recovery_uses_owner_not_safe_directory(tmp_path, monkeypatc
 def test_factory_backend_controls_use_retained_owner(tmp_path, monkeypatch, command):
     from mimir_cultivate.worklink.backends import feature_factory
     monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", "/home/mimir/venv/bin/python3")
     entrypoint = tmp_path / "installed/bin/factory.js"
 
     def resolve(path, *, host):
@@ -273,8 +274,8 @@ def test_factory_backend_controls_use_retained_owner(tmp_path, monkeypatch, comm
     monkeypatch.setattr(worker_client, "run_factory_control", control)
     backend = feature_factory.FeatureFactoryBackend(runner=Mock(side_effect=AssertionError("controller ran worker control")))
     backend._control(entrypoint, [command, "run", "--repo", str(sandbox)], sandbox=sandbox)
-    assert calls == [(sandbox, [sys.executable, "-I",
-        str(Path(feature_factory.__file__).resolve().parent.parent / "factory_control_output.py"),
+    assert calls == [(sandbox, ["/opt/mimir-worklink/venv/bin/python", "-I", "-m",
+        "mimir_cultivate.worklink.factory_control_output",
         "status" if command == "status" else "other", "node", str(entrypoint), command, "run", "--repo", str(sandbox)])]
 
 
