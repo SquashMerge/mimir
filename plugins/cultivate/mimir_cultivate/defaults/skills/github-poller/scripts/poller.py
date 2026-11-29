@@ -1044,6 +1044,24 @@ def _emit(prompt: str, **extras: object) -> None:
     ``poller_review_missed_submission`` algedonically.
     """
     event_type = extras.get("event_type")
+    # Also cover trusted feedback, not just CI/base-drift derived events. The
+    # head field distinguishes PR conversation comments from issue comments.
+    if extras.get("head_sha") and event_type in {
+        "pr_changes_requested_stale", "pr_ci_failure", "pr_mergeability_rebase",
+        "pr_mergeability_conflicting", "pr_review", "pr_review_comment", "issue_comment",
+    }:
+        from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+
+        repo, number = extras.get("repo"), extras.get("number")
+        if isinstance(repo, str) and type(number) is int:
+            refusal = remediation_ownership_refusal(repo, number)
+            if refusal is not None:
+                _eprint(f"Skipping PR remediation for {repo}#{number}: {refusal}")
+                _emit_signal(
+                    "pr_remediation_worklink_owned", repo=repo, number=number,
+                    reason=refusal, event_type=event_type,
+                )
+                return
     if (extras.get("repo") and extras.get("number")
             and event_type not in REVIEW_NEEDED_EVENT_TYPES):
         prompt = _PR_STATE_GUIDANCE + "\n\n" + prompt
