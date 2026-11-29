@@ -103,7 +103,10 @@ def test_every_linux_job_that_builds_the_root_image_primes_its_base_image() -> N
     jobs = _jobs_that_build_root_image()
     # worklink-image-identity builds the root image through
     # scripts/worklink_image_identity.py rather than pytest.
-    assert {"pytest", "pytest-fresh-resolve", "pytest-enforced", "worklink-image-identity"} <= set(jobs)
+    assert {
+        "pytest", "pytest-core", "pytest-fresh-resolve", "pytest-enforced-core",
+        "pytest-cultivate-shadow", "pytest-cultivate-enforced", "worklink-image-identity",
+    } <= set(jobs)
     for name, job in jobs.items():
         steps = job["steps"]
         prime = next((i for i, step in enumerate(steps) if step.get("uses") == PRIME_USES), None)

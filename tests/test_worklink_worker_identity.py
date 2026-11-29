@@ -369,13 +369,13 @@ def test_ci_evidence_fixtures_stay_outside_controller_home() -> None:
     assert root.startswith("mimir-pytest-evidence-")
     assert "${{ github.run_id }}" in root
     assert "${{ github.run_attempt }}" in root
-    evidence_jobs = 0
-    for job in workflow["jobs"].values():
+    evidence_jobs = set()
+    for name, job in workflow["jobs"].items():
         steps = job["steps"]
         uploads = [step for step in steps if step.get("name") == "Upload pytest evidence"]
         if not uploads:
             continue
-        evidence_jobs += 1
+        evidence_jobs.add(name)
         runs = "\n".join(step.get("run", "") for step in steps)
         assert '--basetemp "$PYTEST_EVIDENCE_ROOT/' in runs
         assert "$RUNNER_TEMP/pytest-evidence" not in runs
@@ -415,7 +415,11 @@ def test_ci_evidence_fixtures_stay_outside_controller_home() -> None:
             assert all(path.startswith("${{ env.PYTEST_EVIDENCE_ROOT }}/") for path in paths)
             for suffix in ("", ".wakeup", ".diagnostics", ".stacks"):
                 assert "${{ env.PYTEST_EVIDENCE_ROOT }}/**/child-progress" + suffix in paths
-    assert evidence_jobs == 7
+    assert evidence_jobs == {
+        "skill-conformance", "chainlink-cli-audit", "pytest", "pytest-core",
+        "pytest-cultivate-shadow", "pytest-cultivate-enforced", "pytest-worker-uid",
+        "pytest-macos", "pytest-fresh-resolve", "pytest-enforced-core",
+    }
     worker_runs = "\n".join(step.get("run", "") for step in _worker_uid_job()["steps"])
     assert 'sudo install -d -m 710 -o worklink -g worklink "$evidence_root"' in worker_runs
     assert (

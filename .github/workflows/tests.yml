@@ -372,7 +372,9 @@ jobs:
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
 
   pytest:
-    # Full mimir test suite under py 3.11 + 3.12 + 3.13 matrix. ``needs:
+    # Core-only 3.11/3.13 checks retain their existing names. Python 3.12
+    # runs below in parallel with Cultivate, behind its required aggregate.
+    # Full mimir test suite under the Python matrix. ``needs:
     # skill-conformance`` makes the fast gate fail-fast PRs that bust
     # frontmatter, instead of waiting for the slower full matrix to
     # come back red on the same root cause.
@@ -382,10 +384,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.13"]
     env:
       UV_PYTHON: ${{ matrix.python-version }}
-    steps:
+    steps: &pytest-core-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -442,17 +444,6 @@ jobs:
         # Keep tracebacks short; upload raw evidence files on failure instead of huge logs.
         run: env -u MIMIR_PLUGINS uv run pytest -q --tb=short --durations=25 --basetemp "$PYTEST_EVIDENCE_ROOT/main"
 
-      - name: Install pinned OpenCode for required child-session resume coverage
-        if: matrix.python-version == '3.12'
-        run: npm install --global opencode-ai@1.19.4
-
-      - name: Run selected Cultivate suite (shadow, Python 3.12)
-        if: matrix.python-version == '3.12'
-        env:
-          MIMIR_PLUGINS: cultivate
-          MIMIR_REQUIRE_OPENCODE_RESUME: "1"
-        run: env -u MIMIR_ACCESS_CONTROL_ENFORCED uv run --locked --all-packages --extra dev --extra bench pytest -q --tb=short tests plugins/cultivate/tests --basetemp "$PYTEST_EVIDENCE_ROOT/cultivate-shadow"
-
       - name: Run optional-skills tests (per-skill, isolated)
         # Each optional skill under mimir/optional-skills/ ships its own
         # poller.py + tests/conftest.py. Run together they collide
@@ -493,6 +484,144 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
+
+  pytest-core:
+    needs: skill-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15  # Core + isolated optional skills: about 7 minutes.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps: *pytest-core-steps
+
+  pytest-cultivate-shadow:
+    needs: skill-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18  # Roughly 8–9 minutes including setup, not 19m sequential.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      UV_PYTHON: "3.12"
+      MIMIR_PLUGINS: cultivate
+      MIMIR_REQUIRE_OPENCODE_RESUME: "1"
+      CULTIVATE_LEG: shadow
+    steps: &cultivate-shard-steps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Prime Dockerfile base image (avoids registry 429s)
+        uses: ./.github/actions/prime-base-image
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.11.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync selected Cultivate dependencies (with dev and bench extras)
+        run: uv sync --locked --all-packages --extra dev --extra bench
+
+      - name: Verify selected Python
+        run: |
+          uv run --locked --all-packages --extra dev --extra bench python -c 'import os, sys; actual = ".".join(map(str, sys.version_info[:2])); print(sys.version); assert actual == os.environ["UV_PYTHON"], (actual, os.environ["UV_PYTHON"])'
+
+      - name: Install AppArmor syntax checker (no kernel enforcement required)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apparmor
+          /usr/sbin/apparmor_parser --version
+
+      - name: Prepare pytest evidence directory
+        run: |
+          set -euo pipefail
+          evidence_root="/tmp/$PYTEST_EVIDENCE_DIR_NAME"
+          mkdir -p "$evidence_root"
+          chgrp "$(id -g)" "$evidence_root"
+          chmod 700 "$evidence_root"
+          evidence_root="$(cd "$evidence_root" && pwd -P)"
+          mkdir -p "$evidence_root/optional-skills"
+          echo "PYTEST_EVIDENCE_ROOT=$evidence_root" >> "$GITHUB_ENV"
+
+      - name: Install pinned OpenCode for required child-session resume coverage
+        run: npm install --global opencode-ai@1.19.4
+
+      - name: Report pytest worker capacity
+        run: uv run --locked --all-packages --extra dev --extra bench python -c 'import os; from types import SimpleNamespace; from xdist.plugin import pytest_xdist_auto_num_workers as workers; print("logical CPUs:", os.cpu_count(), "; xdist -n auto workers:", workers(SimpleNamespace(option=SimpleNamespace(numprocesses="auto"))))'
+
+      - name: Run selected Cultivate shard
+        # Same selection and xdist settings as before. Each worker records its
+        # full collection and partition; the required aggregate checks exact IDs.
+        run: |
+          set -euo pipefail
+          if [ "$CULTIVATE_LEG" = shadow ]; then
+            unset MIMIR_ACCESS_CONTROL_ENFORCED
+          fi
+          uv run --locked --all-packages --extra dev --extra bench python -m pytest \
+            -p scripts.ci_shard_parity -q --tb=short --durations=25 tests plugins/cultivate/tests \
+            --ci-shard ${{ matrix.shard }} --ci-shards 4 \
+            --ci-shard-manifests "$RUNNER_TEMP/shard-manifests" \
+            --basetemp "$PYTEST_EVIDENCE_ROOT/cultivate-$CULTIVATE_LEG-${{ matrix.shard }}"
+
+      - name: Upload shard collection manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          # A run has one immutable revision. Reuse successful siblings on
+          # "rerun failed jobs"; replace only this shard's earlier manifest.
+          # Diagnostic evidence below remains attempt-specific.
+          name: cultivate-parity-${{ env.CULTIVATE_LEG }}-${{ matrix.shard }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shard-manifests/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - *stage-pytest-evidence
+
+      - name: Upload pytest evidence
+        if: ${{ failure() && steps.stage-pytest-evidence.outputs.path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pytest-evidence-${{ github.job }}-3.12-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: ${{ steps.stage-pytest-evidence.outputs.path }}
+
+  pytest-312:
+    name: pytest (3.12)
+    needs: [pytest-core, pytest-cultivate-shadow]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CORE_JOB: pytest-core
+      SHARD_JOB: pytest-cultivate-shadow
+      CULTIVATE_LEG: shadow
+    steps: &pytest-aggregate-steps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Require every core and shard job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_shard_parity.py needs --core-job "$CORE_JOB" --shard-job "$SHARD_JOB"
+
+      - name: Download shard collection manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: cultivate-parity-${{ env.CULTIVATE_LEG }}-*-${{ github.run_id }}
+          path: shard-manifests
+          merge-multiple: true
+
+      - name: Require exact disjoint shard coverage
+        run: python3 scripts/ci_shard_parity.py parity shard-manifests --shards 4
 
   pytest-worker-uid:
     # Runs the suite as a uid that owns neither the checkout nor $HOME. That is the
@@ -854,7 +983,7 @@ jobs:
           retention-days: 14
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
 
-  pytest-enforced:
+  pytest-enforced-core:
     # The same suite with MIMIR_ACCESS_CONTROL_ENFORCED=1.
     #
     # Why this job exists: authorization regressions are invisible to the
@@ -878,7 +1007,10 @@ jobs:
     # enforced failure with a skipif on the flag.
     needs: skill-conformance
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 15  # Core + setup: about 7 minutes.
+    env:
+      UV_PYTHON: "3.12"
+      MIMIR_ACCESS_CONTROL_ENFORCED: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -924,26 +1056,45 @@ jobs:
           MIMIR_ACCESS_CONTROL_ENFORCED: "1"
         run: env -u MIMIR_PLUGINS uv run pytest -q --tb=short --durations=25 --basetemp "$PYTEST_EVIDENCE_ROOT/main"
 
-      - name: Install pinned OpenCode for required child-session resume coverage
-        run: npm install --global opencode-ai@1.19.4
-
-      - name: Run selected Cultivate suite (enforcement on)
-        env:
-          MIMIR_PLUGINS: cultivate
-          MIMIR_ACCESS_CONTROL_ENFORCED: "1"
-          MIMIR_REQUIRE_OPENCODE_RESUME: "1"
-        run: uv run --locked --all-packages --extra dev --extra bench pytest -q --tb=short tests plugins/cultivate/tests --basetemp "$PYTEST_EVIDENCE_ROOT/cultivate-enforced"
-
       - *stage-pytest-evidence
 
       - name: Upload pytest evidence
         if: ${{ failure() && steps.stage-pytest-evidence.outputs.path != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: pytest-evidence-pytest-enforced-3.12-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pytest-evidence-pytest-enforced-core-3.12-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           retention-days: 14
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
+
+  pytest-cultivate-enforced:
+    needs: skill-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      UV_PYTHON: "3.12"
+      MIMIR_PLUGINS: cultivate
+      MIMIR_ACCESS_CONTROL_ENFORCED: "1"
+      MIMIR_REQUIRE_OPENCODE_RESUME: "1"
+      CULTIVATE_LEG: enforced
+    steps: *cultivate-shard-steps
+
+  # Keep branch protection and merge-queue contexts unchanged. These aggregates
+  # fail even when a dependency is skipped/cancelled, or a shard artifact is lost.
+  pytest-enforced:
+    needs: [pytest-enforced-core, pytest-cultivate-enforced]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CORE_JOB: pytest-enforced-core
+      SHARD_JOB: pytest-cultivate-enforced
+      CULTIVATE_LEG: enforced
+    steps: *pytest-aggregate-steps
 
   worklink-image-identity:
     runs-on: ubuntu-24.04
