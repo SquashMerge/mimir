@@ -3852,6 +3852,12 @@ class RepoGitTools:
                 )
             return
         assert isinstance(self._scope, RepoPRActionScope)
+        if any(action in {RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH} for action in actions):
+            from .worklink.pr_ownership import remediation_ownership_refusal
+
+            refusal = remediation_ownership_refusal(self._scope.canonical_repo, self._scope.pr_number)
+            if refusal is not None:
+                raise GitRefusal("worklink_pr_owned", refusal, execution_started=False)
         decision = authorize_repo_pr_tool(
             tool_name,
             self._scope,

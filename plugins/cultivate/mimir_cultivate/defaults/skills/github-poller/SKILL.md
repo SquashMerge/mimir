@@ -28,6 +28,12 @@ env:
 
 For remediation events and their `repo_test_complete` continuations:
 
+An active Worklink leaf owns its published PR through CI and repair rounds.
+The poller drops remediation for that PR with a `pr_remediation_worklink_owned`
+operator notice; checkout and git writes also recheck durable ownership.
+Do not work around an ownership refusal. Base drift belongs to Worklink or CI/the
+merge queue until the run releases the PR. Comments do not grant git-write authority.
+
 1. Start with `repo_checkout(repository, pull_request)` for the bound PR.
 2. Use typed PR and repository tools for state: `pr_metadata`, `pr_reviews`,
    `pr_comments`, `pr_checks`, `repo_status`, and `repo_test`.

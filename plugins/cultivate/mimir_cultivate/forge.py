@@ -1854,6 +1854,12 @@ def remediation_checkout_preflight(
     from mimir.access_control import (
         get_trusted_service_from_auth_context, heartbeat_git_authority_enabled,
     )
+    from .worklink.pr_ownership import remediation_ownership_refusal
+
+    ownership_refusal = remediation_ownership_refusal(repository, pull_request)
+    if ownership_refusal is not None:
+        log.warning("PR remediation stopped for %s#%s: %s", repository, pull_request, ownership_refusal)
+        return None, ownership_refusal
 
     if heartbeat_git_authority_enabled(get_trusted_service_from_auth_context(context)) or heartbeat_git_authority_enabled(
         getattr(context, "service_authority", None),
