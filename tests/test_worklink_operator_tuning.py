@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import UTC, datetime, timedelta
+import hashlib
+import io
 import json
+import os
+from pathlib import Path
 import subprocess
+from copy import deepcopy
 
 import pytest
 import yaml
@@ -148,6 +154,310 @@ def test_overlay_config_describe_cli(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "defaults.max_concurrent = 7 (from worklink.local.yaml)" in out
     assert 'backends.opencode.bash_allowlist_extra = ["git *", "uv *", "npm *"] (from worklink.local.yaml)' in out
+
+
+@pytest.fixture
+def project_tools_drift(tmp_path, monkeypatch):
+    deployment = tmp_path / "deployment"
+    deployment.mkdir(mode=0o700)
+    content = b"version = 1\n"
+    blob = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+    commit, tree = "c" * 40, "d" * 40
+    responses = {
+        "/git/ref/heads/release%2Ftools": {
+            "ref": "refs/heads/release/tools", "object": {"type": "commit", "sha": commit}},
+        "/git/commits/" + commit: {"sha": commit, "tree": {"sha": tree}},
+        "/git/trees/" + tree + "?recursive=1": {
+            "sha": tree, "truncated": False, "tree": [
+                {"path": ".mimir", "mode": "040000", "type": "tree", "sha": "e" * 40},
+                {"path": ".mimir/tools.toml", "mode": "100644", "type": "blob",
+                 "sha": blob, "size": len(content)},
+            ]},
+        "/git/blobs/" + blob: {"sha": blob, "size": len(content), "encoding": "base64",
+                               "content": base64.b64encode(content).decode()},
+    }
+    record = {
+        "slug": "owner/repo", "branch": "release/tools",
+        "project_tools": {
+            "version": 1, "path": ".mimir/tools.toml", "repository": "owner/repo",
+            "branch": "release/tools", "commit": "a" * 40,
+            "sha256": hashlib.sha256(content).hexdigest(), "tools": [],
+        },
+    }
+    calls = []
+
+    def request(url, token):
+        prefix = "https://api.github.com/repos/owner/repo"
+        assert url.startswith(prefix)
+        route = url[len(prefix):]
+        calls.append((route, token))
+        response = responses[route]
+        return response if isinstance(response, tuple) else (200, deepcopy(response))
+
+    def save():
+        path = deployment / "manifest.json"
+        path.write_text(json.dumps(record))
+        path.chmod(0o600)
+
+    def invoke(*flags):
+        parser = argparse.ArgumentParser()
+        commands.add_argparse(parser.add_subparsers(dest="command"))
+        args = parser.parse_args([
+            "worklink", "config-describe", "--home", str(tmp_path / "no-home"), *flags,
+        ])
+        return commands.dispatch(args, parser)
+
+    save()
+    transport = commands._project_tools_request
+    monkeypatch.setattr(commands, "_project_tools_request", request)
+    monkeypatch.delenv("MIMIR_CULTIVATE_GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("MIMIR_CULTIVATE_BRANCH", "must-not-override-recorded-branch")
+    return deployment, record, responses, calls, save, invoke, transport
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "relative", "missing-directory", "missing-record", "directory-link",
+    "ancestor-link", "directory-writable", "directory-owner", "record-link",
+    "record-writable", "record-owner", "record-fifo", "record-directory",
+    "oversize", "malformed", "duplicate-key", "token-file", "token-env", "anonymous",
+    "token-link", "token-mode", "token-owner", "token-fifo", "token-oversize",
+    "token-missing", "token-invalid", "token-without-deployment", "no-flags",
+    "http-anonymous", "http-token", "http-error", "http-network",
+    "record-growing", "token-growing",
+])
+def test_project_tools_deployment_input(tmp_path, monkeypatch, capsys, project_tools_drift, case):
+    from mimir_cultivate import project_tools
+
+    deployment, record, responses, calls, save, invoke, transport = project_tools_drift
+    if case.startswith("http-"):
+        import urllib.error
+        import urllib.request
+
+        seen = []
+
+        class Response(io.BytesIO):
+            status = 200
+
+        class Opener:
+            def open(self, request, timeout):
+                seen.append(request)
+                assert timeout == 15
+                if case == "http-error":
+                    raise urllib.error.HTTPError(
+                        request.full_url, 401, "secret-token", {}, io.BytesIO(b"secret-token"),
+                    )
+                if case == "http-network":
+                    raise OSError("secret-token")
+                return Response(b'{"sha":"fixture"}')
+
+        def build_opener(proxy, redirects):
+            assert proxy.proxies == {}
+            assert redirects.redirect_request(None, None, 302, "", {}, "https://bad/") is None
+            return Opener()
+
+        monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+        token = "private-fixture-token" if case == "http-token" else None
+        if case == "http-network":
+            with pytest.raises(ValueError, match="^GitHub connection failed\\.$") as exc:
+                transport("https://api.github.com/repos/owner/repo", token)
+            assert "secret-token" not in str(exc.value)
+        else:
+            assert transport(
+                "https://api.github.com/repos/owner/repo", token,
+            ) == ((401, {}) if case == "http-error" else (200, {"sha": "fixture"}))
+        assert seen[0].get_header("Authorization") == (
+            "Bearer private-fixture-token" if token else None
+        )
+        return
+
+    manifest = deployment / "manifest.json"
+    token_file = tmp_path / "token"
+    token_file.write_text("private-fixture-token\n")
+    token_file.chmod(0o600)
+    flags = ["--deployment", str(deployment)]
+    expected = 0
+    if case in {"relative", "missing-directory"}:
+        flags[1] = "relative-deployment" if case == "relative" else str(tmp_path / "missing")
+    elif case in {"directory-link", "ancestor-link"}:
+        link = tmp_path / "link"
+        link.symlink_to(deployment if case == "directory-link" else tmp_path, target_is_directory=True)
+        flags[1] = str(link if case == "directory-link" else link / "deployment")
+    elif case == "directory-writable":
+        deployment.chmod(0o720)
+    elif case == "record-writable":
+        manifest.chmod(0o620)
+    elif case in {"directory-owner", "record-owner", "token-owner"}:
+        original = os.fstat
+        target = (deployment if case == "directory-owner" else
+                  manifest if case == "record-owner" else token_file).stat().st_ino
+
+        def fstat(fd):
+            info = original(fd)
+            if info.st_ino != target:
+                return info
+            from types import SimpleNamespace
+            return SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode,
+                                   st_size=info.st_size)
+
+        monkeypatch.setattr(project_tools.os, "fstat", fstat)
+    elif case in {"missing-record", "record-link", "record-fifo", "record-directory"}:
+        manifest.unlink()
+        if case == "record-link":
+            manifest.symlink_to(token_file)
+        elif case == "record-fifo":
+            os.mkfifo(manifest, 0o600)
+        elif case == "record-directory":
+            manifest.mkdir()
+    elif case in {"oversize", "malformed", "duplicate-key"}:
+        manifest.write_bytes({
+            "oversize": b" " * (1024 * 1024 + 1),
+            "malformed": b'{"secret":"private-fixture-token",',
+            "duplicate-key": b'{"slug":"owner/repo","slug":"evil/repo","branch":"main"}',
+        }[case])
+    elif case in {"record-growing", "token-growing"}:
+        from types import SimpleNamespace
+
+        target_path = manifest if case == "record-growing" else token_file
+        target_path.write_bytes(b"x" * (1024 * 1024 + 1 if case == "record-growing" else 4097))
+        target = target_path.stat().st_ino
+        original = os.fstat
+
+        def fstat(fd):
+            info = original(fd)
+            if info.st_ino != target:
+                return info
+            return SimpleNamespace(st_uid=info.st_uid, st_mode=info.st_mode, st_size=0)
+
+        monkeypatch.setattr(project_tools.os, "fstat", fstat)
+    elif case == "token-env":
+        monkeypatch.setenv("MIMIR_CULTIVATE_GITHUB_TOKEN", "environment-fixture-token")
+    elif case == "token-link":
+        link = tmp_path / "token-link"
+        link.symlink_to(token_file)
+        token_file = link
+    elif case == "token-mode":
+        token_file.chmod(0o640)
+    elif case in {"token-fifo", "token-missing"}:
+        token_file.unlink()
+        if case == "token-fifo":
+            os.mkfifo(token_file, 0o600)
+    elif case in {"token-oversize", "token-invalid"}:
+        token_file.write_bytes(b"x" * 4097 if case == "token-oversize" else b"secret\ninjected")
+    elif case in {"no-flags", "token-without-deployment"}:
+        flags = []
+    if case.startswith("token-") and case != "token-env":
+        flags.extend(["--github-token-file", str(token_file)])
+        monkeypatch.setenv("MIMIR_CULTIVATE_GITHUB_TOKEN", "must-not-fallback")
+    if case not in {"valid", "token-file", "token-env", "anonymous", "no-flags"}:
+        expected = 1
+    assert invoke(*flags) == expected
+    output = capsys.readouterr()
+    assert "private-fixture-token" not in output.out + output.err
+    assert "environment-fixture-token" not in output.out + output.err
+    assert "must-not-fallback" not in output.out + output.err
+    assert not (tmp_path / "no-home").exists()
+    if case in {"valid", "token-file", "token-env", "anonymous"}:
+        assert "Project tools: unchanged" in output.out
+        expected_token = {"token-file": "private-fixture-token",
+                          "token-env": "environment-fixture-token"}.get(case)
+        assert calls and all(token == expected_token for _, token in calls)
+    else:
+        assert not calls
+    if case == "no-flags":
+        assert output.out == "No worklink.local.yaml overrides.\n"
+
+
+@pytest.mark.parametrize("case,state", [
+    ("equal", "unchanged"), ("both-absent", "unchanged"), ("added", "added"),
+    ("changed", "changed"), ("removed", "removed"), ("legacy", "unrecorded"),
+    ("legacy-absent", "unrecorded"), ("legacy-unavailable", "unavailable"),
+    ("ref-failure", "unavailable"), ("commit-failure", "unavailable"),
+    ("tree-failure", "unavailable"), ("blob-failure", "unavailable"),
+    ("blob-identity", "unavailable"), ("tree-type", "unavailable"),
+    ("network", "unavailable"), ("conflict", "invalid-record"),
+    ("bad-repository", "invalid-record"), ("bad-branch", "invalid-record"),
+    ("null-record", "invalid-record"),
+])
+def test_project_tools_drift_states_and_no_build(
+    tmp_path, monkeypatch, capsys, project_tools_drift, case, state,
+):
+    from mimir_cultivate import setup
+
+    deployment, record, responses, calls, save, invoke, transport = project_tools_drift
+    old = record["project_tools"]
+    if case in {"legacy", "legacy-absent", "legacy-unavailable"}:
+        del record["project_tools"]
+    if case in {"both-absent", "added"}:
+        old["sha256"] = None
+    if case == "changed":
+        old["sha256"] = "b" * 64
+    if case in {"both-absent", "removed", "legacy-absent"}:
+        responses["/git/trees/" + "d" * 40 + "?recursive=1"]["tree"] = []
+    for prefix in ("ref", "commit", "tree", "blob"):
+        if case == prefix + "-failure" or (case == "legacy-unavailable" and prefix == "ref"):
+            route = next(key for key in responses if key.startswith("/git/" + {
+                "ref": "ref/", "commit": "commits/", "tree": "trees/", "blob": "blobs/",
+            }[prefix]))
+            responses[route] = (403, {"message": "secret-credential https://bad/?secret"})
+    if case == "blob-identity":
+        responses[next(key for key in responses if "/blobs/" in key)]["sha"] = "f" * 40
+    if case == "tree-type":
+        responses["/git/trees/" + "d" * 40 + "?recursive=1"]["tree"][1]["mode"] = "120000"
+    if case == "conflict":
+        old["repository"] = "other/repo"
+    if case == "bad-repository":
+        record["slug"] = "https://secret-credential@bad/?secret"
+    if case == "bad-branch":
+        record["branch"] = "refs/pull/1/head"
+    if case == "null-record":
+        record["project_tools"] = None
+    if case == "network":
+        def failed(url, token):
+            raise OSError("secret-credential https://bad/?secret")
+        monkeypatch.setattr(commands, "_project_tools_request", failed)
+    save()
+    before = (deployment / "manifest.json").read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("config-describe attempted a build, process launch, or file write")
+
+    for name in ("setup", "_setup", "_run"):
+        monkeypatch.setattr(setup, name, forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    original_open = os.open
+
+    def read_only_open(path, flags, *args, **kwargs):
+        assert not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as reads:
+        reads.setattr(os, "open", read_only_open)
+        reads.setattr(Path, "write_text", forbidden)
+        reads.setattr(Path, "write_bytes", forbidden)
+        assert invoke("--deployment", str(deployment)) == (
+            1 if state in {"unavailable", "invalid-record"} else 0
+        )
+    output = capsys.readouterr()
+    assert f"Project tools: {state}" in output.out
+    assert "secret-credential" not in output.out + output.err
+    assert "https://bad/" not in output.out + output.err
+    assert (deployment / "manifest.json").read_bytes() == before
+    assert sorted(path.name for path in deployment.iterdir()) == ["manifest.json"]
+    assert not (tmp_path / "no-home").exists()
+    if state == "invalid-record":
+        assert not calls
+    else:
+        assert "repository: owner/repo" in output.out
+        assert "branch: release/tools" in output.out
+    if state not in {"invalid-record", "unavailable"}:
+        old_commit = "unrecorded" if case.startswith("legacy") else "a" * 40
+        assert f"commits: {old_commit} -> {'c' * 40}" in output.out
+        old_hash = "unrecorded" if case.startswith("legacy") else old["sha256"] or "absent"
+        new_hash = "absent" if case in {"both-absent", "removed", "legacy-absent"} else (
+            hashlib.sha256(b"version = 1\n").hexdigest()
+        )
+        assert f"sha256: {old_hash} -> {new_hash}" in output.out
 
 
 @pytest.fixture
