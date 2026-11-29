@@ -114,6 +114,30 @@ def test_exact_id_parity_accepts_identical_workers(tmp_path) -> None:
     assert "80 unique test IDs" in (tmp_path / "summary").read_text()
 
 
+def test_parity_rejects_missing_manifest_when_missing_shard_would_be_empty(tmp_path) -> None:
+    # Isolate manifest presence from union and empty-selection checks: every
+    # collected ID belongs to a present shard, and each present shard is nonempty.
+    candidates = [f"tests/test_{index}.py::test_case" for index in range(40)]
+    full = sorted(
+        next(nodeid for nodeid in candidates if ci.shard_for(nodeid, 4) == shard)
+        for shard in (1, 2, 3)
+    )
+    selections = {
+        shard: [nodeid for nodeid in full if ci.shard_for(nodeid, 4) == shard]
+        for shard in (1, 2, 3)
+    }
+    assert all(selections.values())
+    assert all(ci.shard_for(nodeid, 4) != 4 for nodeid in full)
+    assert sorted(nodeid for selected in selections.values() for nodeid in selected) == full
+    for shard, selected in selections.items():
+        (tmp_path / f"shard-{shard}-gw0.json").write_text(json.dumps({
+            "shard": shard, "shards": 4, "full": full, "selected": selected,
+        }))
+
+    with pytest.raises(ValueError, match="missing shard manifests"):
+        ci.check_parity(tmp_path, 4)
+
+
 @pytest.mark.parametrize("damage", [
     "dropped-shard", "missing-id", "duplicate-id", "count-preserving-substitution",
     "full-drift", "worker-drift", "bad-index", "bad-count", "empty-full", "duplicate-full",
