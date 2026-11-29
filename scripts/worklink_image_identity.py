@@ -937,20 +937,35 @@ def prepare_pypi_deployment(directory: Path, agent_wheel: Path, cultivate_wheel:
         for name, path, digest in (("mimir-agent", agent_wheel, agent_hash),
                                   ("mimir-cultivate", cultivate_wheel, cultivate_hash))))
 
+    # A complete two-file repository snapshot, with no project-tools declaration.
+    commit_sha, tree_sha = "c" * 40, "d" * 40
+    contents = {
+        "pyproject.toml": b"[project]\nname = 'proof'\nversion = '1.0'\n",
+        ".python-version": b"3.11.15",
+    }
+    tree = [
+        {"path": name, "mode": "100644", "type": "blob", "size": len(content),
+         "sha": hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()}
+        for name, content in contents.items()
+    ]
+    repository_url = "https://api.github.com/repos/fixture/proof"
+
     def request(url, token):
-        import base64
         if url.endswith("/user"):
             return 200, {"login": "proof-bot"}
-        if url.endswith("/repos/fixture/proof"):
+        if url == repository_url:
             return 200, {"permissions": {"push": True}}
-        if "/git/trees/" in url:
-            return 200, {"tree": []}
-        if "/contents/" in url:
-            content = ("[project]\nname = 'proof'\nversion = '1.0'\n" if "/pyproject.toml?" in url
-                       else "3.11.15" if "/.python-version?" in url else None)
-            return ((200, {"encoding": "base64", "content": base64.b64encode(content.encode()).decode()})
-                    if content else (404, {}))
-        return 200, {}
+        if url == repository_url + "/git/ref/heads/main":
+            return 200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit_sha}}
+        if url == repository_url + "/git/commits/" + commit_sha:
+            return 200, {"sha": commit_sha, "tree": {"sha": tree_sha}}
+        if url == repository_url + "/git/trees/" + tree_sha + "?recursive=1":
+            return 200, {"sha": tree_sha, "truncated": False, "tree": tree}
+        for entry in tree:
+            if url == repository_url + "/contents/" + entry["path"] + "?ref=" + commit_sha:
+                return 200, {"sha": entry["sha"], "size": entry["size"], "encoding": "base64",
+                             "content": base64.b64encode(contents[entry["path"]]).decode("ascii")}
+        return 404, {}
 
     class Prepared(Exception):
         pass
