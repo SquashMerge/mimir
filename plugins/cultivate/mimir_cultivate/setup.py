@@ -801,6 +801,26 @@ def _tool_pin(files: dict[str, str | None], tool: str, default: str) -> str:
     return next(iter(pins), default)
 
 
+def _render_uv_install(uv_version: str) -> str:
+    """Render the shared, source-pinned uv/uvx archive installation."""
+    if uv_version not in UV_SHA256:
+        raise SetupError(f"No verified uv checksums for {uv_version}; add reviewed pins.")
+    hashes = UV_SHA256[uv_version]
+    return (
+        "RUN set -eu; arch=$(dpkg --print-architecture); case $arch in "
+        f"amd64) triple=x86_64-unknown-linux-gnu; sha256={hashes['amd64']};; "
+        f"arm64) triple=aarch64-unknown-linux-gnu; sha256={hashes['arm64']};; *) exit 2;; esac && "
+        "archive=uv-$triple && "
+        f"curl -fsSLo /tmp/uv.tar.gz https://github.com/astral-sh/uv/releases/download/{uv_version}/$archive.tar.gz && "
+        "echo \"$sha256  /tmp/uv.tar.gz\" | sha256sum -c - && "
+        "mkdir /tmp/uv-install && "
+        "tar -xzf /tmp/uv.tar.gz -C /tmp/uv-install \"$archive/uv\" \"$archive/uvx\" && "
+        "install -o root -g root -m 0755 \"/tmp/uv-install/$archive/uv\" "
+        "\"/tmp/uv-install/$archive/uvx\" /usr/local/bin/ && "
+        "rm -r /tmp/uv-install /tmp/uv.tar.gz\n"
+    )
+
+
 def render_layer(kind: str, version: str, root_image: str, *,
                  nextest_version: str = DEFAULT_NEXTEST_VERSION,
                  uv_version: str = DEFAULT_UV_VERSION,
@@ -868,32 +888,15 @@ def render_layer(kind: str, version: str, root_image: str, *,
                    "&& ln -sf /opt/node/bin/node /usr/local/bin/node && ln -sf /opt/node/bin/npm /usr/local/bin/npm "
                    "&& ln -sf /opt/node/bin/npx /usr/local/bin/npx && rm /tmp/node.tar.xz\n")
     else:
-        if uv_version not in UV_SHA256:
-            raise SetupError(f"No verified uv checksums for {uv_version}; add reviewed pins.")
-        hashes = UV_SHA256[uv_version]
         install = ("ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python\n"
                    "RUN set -eu; apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && "
                    "rm -rf /var/lib/apt/lists/*\n"
-                   "RUN set -eu; arch=$(dpkg --print-architecture); case $arch in "
-                   f"amd64) triple=x86_64-unknown-linux-gnu; sha256={hashes['amd64']};; "
-                   f"arm64) triple=aarch64-unknown-linux-gnu; sha256={hashes['arm64']};; *) exit 2;; esac && "
-                   "archive=uv-$triple && "
-                   f"curl -fsSLo /tmp/uv.tar.gz https://github.com/astral-sh/uv/releases/download/{uv_version}/$archive.tar.gz && "
-                   "echo \"$sha256  /tmp/uv.tar.gz\" | sha256sum -c - && "
-                   "mkdir /tmp/uv-install && "
-                   "tar -xzf /tmp/uv.tar.gz -C /tmp/uv-install \"$archive/uv\" \"$archive/uvx\" && "
-                   "install -o root -g root -m 0755 \"/tmp/uv-install/$archive/uv\" "
-                   "\"/tmp/uv-install/$archive/uvx\" /usr/local/bin/ && "
-                   "rm -r /tmp/uv-install /tmp/uv.tar.gz\n"
-                   f"RUN set -eu; uv python install {version} && chmod -R a+rX /opt/uv-python\n")
+                   + _render_uv_install(uv_version)
+                   + f"RUN set -eu; uv python install {version} && chmod -R a+rX /opt/uv-python\n")
     extra = ("RUN set -eu; apt-get update && apt-get install -y --no-install-recommends "
              + " ".join(packages) + " && rm -rf /var/lib/apt/lists/*\n") if packages else ""
     if project_tools and any(isinstance(tool, UvTool) for tool in project_tools.tools) and kind != "python":
-        install += (
-            f"RUN set -eu; curl -fsSLo /tmp/uv-install.sh https://astral.sh/uv/{uv_version}/install.sh && "
-            "sh /tmp/uv-install.sh && rm /tmp/uv-install.sh && "
-            "cp /root/.local/bin/uv /usr/local/bin/uv && cp /root/.local/bin/uvx /usr/local/bin/uvx\n"
-        )
+        install += _render_uv_install(uv_version)
     tools_layer = render_project_tools_layer(project_tools) if project_tools else ""
     return f"FROM {root_image}\nUSER root\n{extra}{install}{tools_layer}RUN set -eu; mkdir -p /workspace /workspace/pr-leases /workspace/worklink && chown -R 1001:1001 /workspace\nUSER root\n"
 

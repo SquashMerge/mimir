@@ -124,15 +124,53 @@ def test_uv_override_and_cross_language_prerequisites(setup_environment, kind, f
     assert not deploy.exists()
     assert not calls
     del state["repository_files"][".mimir/tools.toml"]
-    invoke()
-    no_tools = (deploy / "Dockerfile.toolchain").read_text()
-    assert ("https://astral.sh/uv/0.12.0/install.sh" in no_tools) == (kind == "python")
+    if kind == "python":
+        with pytest.raises(setup.SetupError, match="No verified uv checksums.*add reviewed pins"):
+            invoke()
+        assert not deploy.exists()
+        assert not calls
+    else:
+        invoke()
+        no_tools = (deploy / "Dockerfile.toolchain").read_text()
+        assert "astral-sh/uv" not in no_tools
+        assert "astral.sh/uv" not in no_tools
     state["repository_files"][path] = "uv-version: 0.11.0"
     install_declaration(state, UV)
     invoke()
     layer = (deploy / "Dockerfile.toolchain").read_text()
-    assert layer.count("https://astral.sh/uv/0.11.0/install.sh") == 1
+    assert layer.count("https://github.com/astral-sh/uv/releases/download/0.11.0/$archive.tar.gz") == 1
+    assert "sha256sum -c -" in layer
+    assert "astral.sh/uv" not in layer
     assert record(deploy)["project_tools"]["tools"][0]["interpreter"] == "/usr/local/bin/python"
+
+
+@pytest.mark.parametrize("kind,files", [
+    ("node", {"package.json": '{"engines":{"node":"22.16.0"}}'}),
+    ("rust", {"rust-toolchain.toml": '[toolchain]\nchannel="1.88.0"'}),
+])
+def test_non_python_uv_tool_uses_verified_archive(setup_environment, kind, files):
+    deploy, args, state, calls, invoke = setup_environment
+    uv_version = setup.DEFAULT_UV_VERSION
+    state["repository_files"] = {
+        **files, ".github/workflows/check.yml": f"uv-version: {uv_version}",
+    }
+    install_declaration(state, UV)
+    invoke()
+    layer = (deploy / "Dockerfile.toolchain").read_text()
+    assert record(deploy)["toolchain"] == kind
+    assert f"https://github.com/astral-sh/uv/releases/download/{uv_version}/$archive.tar.gz" in layer
+    assert 'echo "$sha256  /tmp/uv.tar.gz" | sha256sum -c - && ' in layer
+    for arch, triple in [("amd64", "x86_64-unknown-linux-gnu"), ("arm64", "aarch64-unknown-linux-gnu")]:
+        assert f"{arch}) triple={triple}; sha256={setup.UV_SHA256[uv_version][arch]}" in layer
+    assert ('install -o root -g root -m 0755 "/tmp/uv-install/$archive/uv" '
+            '"/tmp/uv-install/$archive/uvx" /usr/local/bin/') in layer
+    assert "astral.sh" not in layer and "install.sh" not in layer
+    assert "/root/.local/bin" not in layer
+    # Both call sites emit the same RUN whose fail-closed behavior is exercised
+    # with real sha256sum in test_uv_layer_checksum_check_executes_before_extraction.
+    python_layer = setup.render_layer("python", "3.11.11", "root:sha", uv_version=uv_version)
+    uv_run = next(line for line in python_layer.splitlines() if "/tmp/uv.tar.gz" in line)
+    assert layer.splitlines().count(uv_run) == 1
 
 
 def decode_install(deploy):
