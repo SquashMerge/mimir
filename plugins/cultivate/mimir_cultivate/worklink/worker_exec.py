@@ -31,6 +31,7 @@ from .worker_client import (
     ENABLED_CHECKOUT_ROOT,
     MAX_PROJECTION_BYTES,
     MAX_REQUEST_BYTES,
+    SESSION_BASE_SYNC_TIMEOUT_S,
     _validate_identifier,
     worklink_checkout_root,
 )
@@ -1666,6 +1667,9 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     common = {"version", "op", "executor_identity", "issue", "attempt", "device", "inode", "path", "generation"}
     create = request["op"] == "session_create"
     expected = common | ({"request", "timeout_s", "pass_env", "git_settings"} if create else {"opencode_session_id"})
+    sync_base = request["op"] == "session_resume" and request.get("sync_base") is True
+    if sync_base:
+        expected |= {"sync_base"}
     observe = request["op"] == "session_observe"
     if observe:
         expected |= {"stdout_limit"}
@@ -1737,7 +1741,8 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     process = subprocess.run(
         [UID_HELPER, "worklink", PYTHON, "-I", "-m", "mimir_cultivate.worklink.daemon_sessions"],
         input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=environment, cwd="/", timeout=SESSION_HELPER_TIMEOUT_S, check=False,
+        env=environment, cwd="/",
+        timeout=SESSION_BASE_SYNC_TIMEOUT_S if sync_base else SESSION_HELPER_TIMEOUT_S, check=False,
         pass_fds=(fds[1],) if observe else (),
     )
     if process.returncode != 0 or len(process.stdout) > MAX_REQUEST_BYTES:

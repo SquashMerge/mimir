@@ -859,7 +859,7 @@ class SessionController:
         finally:
             self._cancelling = False
 
-    async def recover_epic(self, *, issue: int, attempt: int, action: str) -> dict:
+    async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False) -> dict:
         self.require_attempt(issue, attempt)
         if action == "session_rearm" and self._retired:
             return {"recovery": "fresh"}
@@ -888,6 +888,15 @@ class SessionController:
             users = [m["id"] for m in messages if m["type"] == "user"]
             if len(users) > 16:
                 raise DaemonClientError("retained_resume_history_bound")
+            base_sync = None
+            if sync_base:
+                from .session_base_sync import operator_base_sync
+
+                base_sync = await asyncio.to_thread(operator_base_sync, self.record, self.path)
+                # Bootstrap/verify can take time. Do not admit input over work
+                # that arrived while the operator sync was running.
+                if await self.quiescence():
+                    raise DaemonClientError("base_sync_session_not_quiescent")
             # Persist intent BEFORE delivery. A lost ACK must not send twice.
             self._persist(baseline_message_ids=users, input_id=None, admission_state="dispatching",
                           execution_state="pending", stop_requested=False, cancellation_state="none",
@@ -898,7 +907,7 @@ class SessionController:
             admitted = await self.client.prompt(self.record.opencode_session_id, text, resume=True)
             _message(admitted["data"], session_id=self.record.opencode_session_id)
             self._persist(input_id=admitted["data"]["id"], admission_state="admitted", operator_resume="admitted")
-            return {"resumed": True}
+            return {"resumed": True, **({"base_sync": base_sync} if base_sync is not None else {})}
         await self.release()
         return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
 
@@ -1070,7 +1079,7 @@ async def _executor_operation(request: dict) -> dict:
                         return {"recovery": "fresh"}
                     raise DaemonClientError("retained_session_absent")
                 return await controller.recover_epic(issue=request["issue"], attempt=request["attempt"],
-                                                     action=request["op"])
+                                                     action=request["op"], sync_base=request.get("sync_base") is True)
             if request["op"] == "session_tree_activity":
                 if controller is None:
                     raise ValueError("session activity unavailable after daemon replacement")
