@@ -1050,6 +1050,91 @@ def factory_manifest_candidates(record: FactoryRunRecord) -> tuple[Path, Path]:
     return repository / ".factory" / record.run_id, sandbox / ".factory" / record.run_id
 
 
+def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
+    """Read diagnostic facts only, without following worker-controlled symlinks."""
+    directory = os.open(sandbox, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _STATUS_MAX_BYTES:
+                raise ValueError("unbounded factory stop evidence")
+            raw = os.read(fd, _STATUS_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    if len(raw) > _STATUS_MAX_BYTES or b"\x00" in raw:
+        raise ValueError("unbounded factory stop evidence")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("factory stop evidence is not an object")
+    return payload
+
+
+def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
+    """Recover the factory's verify refusal, never the host's final-answer prose.
+
+    Missing/old/malformed evidence cannot diagnose verify exhaustion. It does not
+    turn a qualified clean, unlocked stop into a failed launch, either.
+    """
+    fallback = "factory driver stopped cleanly; recorded factory stop reason unavailable"
+    try:
+        sandbox = Path(record.sandbox)
+        evidence = _read_stop_evidence(sandbox, (".factory", record.run_id, "evidence", "test-verifier.json"))
+        manifest = _read_stop_evidence(sandbox, (".factory", record.run_id, "run.json"))
+        config = _read_stop_evidence(sandbox, (".factory.json",))
+        tests = evidence.get("tests")
+        commit = evidence.get("commit")
+        rows = manifest.get("slices")
+        if (
+            evidence.get("run_id") != record.run_id
+            or evidence.get("subject") != "test-verifier"
+            or type(evidence.get("attempt")) is not int or evidence["attempt"] != 2
+            or evidence.get("branch") != record.branch
+            or evidence.get("worktree") != record.sandbox
+            or evidence.get("status") != "completed"
+            or evidence.get("observed_by") != "orchestrator"
+            or evidence.get("worktree_clean") is not True
+            or evidence.get("diff_observed") is not True
+            or evidence.get("review_ready") is not False
+            or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is None
+            or manifest.get("run_id") != record.run_id
+            or manifest.get("branch") != record.branch
+            or manifest.get("worktree") != record.sandbox
+            or not isinstance(rows, list)
+            or not any(isinstance(row, dict) and row.get("status") == "merged"
+                       and row.get("merge_commit") == commit for row in rows)
+            or not isinstance(tests, dict)
+            or not isinstance(config.get("verify"), str) or not config["verify"].strip()
+            or tests.get("cmd") != config["verify"]
+            or tests.get("skipped_reason") is not None
+        ):
+            return fallback
+        unavailable = config.get("verify_unavailable_exit")
+        if (type(unavailable) is int and 1 <= unavailable <= 255
+                and tests.get("observed") is True
+                and type(tests.get("exit")) is int and tests["exit"] == unavailable):
+            return (
+                f"factory config entry 'verify' was unavailable twice after recorded merge {commit} "
+                f"(exit {unavailable}, its verify_unavailable_exit); merged slice remains recorded; stop before advancing."
+            )
+        if tests.get("observed") is False and tests.get("exit") is None:
+            return (
+                f"factory config entry 'verify' failed after recorded merge {commit}; "
+                "exit status unavailable; merged slice remains recorded; stop before advancing."
+            )
+    except (OSError, ValueError, RecursionError):
+        pass
+    return fallback
+
+
 def report_retained_factory_records(
     home: Path,
     *,

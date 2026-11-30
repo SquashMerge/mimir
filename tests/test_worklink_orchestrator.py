@@ -11771,6 +11771,271 @@ def test_factory_recovery_absent_lock_is_bounded_by_startup_deadline(
     assert load_factory_record(tmp_path, "700").session == "ses_test1"
 
 
+def _factory_verify_exhausted_evidence(sandbox: Path, run_id: str = "700") -> tuple[Path, str]:
+    run = sandbox / ".factory" / run_id
+    (run / "evidence").mkdir(parents=True)
+    sha = "463bde736" + "a" * 31
+    (sandbox / ".factory.json").write_text(json.dumps({
+        "verify": "sh tools/ci-verify.sh", "verify_unavailable_exit": 75,
+    }))
+    (run / "run.json").write_text(json.dumps({
+        "run_id": run_id, "branch": "epic/700", "worktree": str(sandbox),
+        "slices": [{"id": "implementation", "status": "merged", "merge_commit": sha}],
+    }))
+    path = run / "evidence" / "test-verifier.json"
+    path.write_text(json.dumps({
+        "run_id": run_id, "subject": "test-verifier", "attempt": 2,
+        "branch": "epic/700", "worktree": str(sandbox), "commit": sha,
+        "status": "completed", "observed_by": "orchestrator", "diff_observed": True,
+        "worktree_clean": True, "review_ready": False,
+        "tests": {"cmd": "sh tools/ci-verify.sh", "exit": 75, "observed": True, "skipped_reason": None},
+    }))
+    return path, sha
+
+
+@pytest.mark.parametrize("guard", [
+    "clean", "clean_after_owned", "clean_recovery", "live", "foreign", "absent_owner", "dead", "stale", "historical",
+    "changed_owner", "changed_lock", "changed_dead", "changed_result", "changed_status",
+])
+def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory_clock: SimpleNamespace, guard: str,
+) -> None:
+    from mimir_cultivate.worklink import orchestrator, dispatch_failures
+    from mimir_cultivate.worklink.backends.base import SessionOutcome
+
+    run_id = "chainlink-700"
+    sandbox = tmp_path / "checkout" / ".factory-sandboxes" / run_id
+    sandbox.mkdir(parents=True)
+    _, sha = _factory_verify_exhausted_evidence(sandbox, run_id)
+    snapshot = sandbox.parent.parent / ".factory" / ".parked" / run_id
+    handle = LaunchHandle("opencode_daemon", "ses_clean", opencode_session_id="ses_clean",
+                          launch_generation="clean-generation")
+    record = replace(_factory_lifecycle_record(sandbox, handle), run_id=run_id,
+                     session_checkout=str(sandbox.parent.parent))
+    claim = ClaimRecord(700, 1, "agent", datetime.now(UTC))
+    stopped = asyncio.Event()
+    ended = threading.Event()
+    events = []
+    commands = []
+    parked = False
+    status_reads = 0
+    released = _factory_lifecycle_status(sandbox, status="running", lock="absent", session=None)
+    released = replace(released, run_id=run_id,
+                       slices=tuple({**row, "status": "merged"} for row in released.slices))
+
+    class Compute:
+        async def wait(self, selected, timeout_s):
+            ended.set()
+            if guard == "live":
+                await stopped.wait()
+                return ComputeResult(-15, "", "cancelled", handle=selected)
+            return ComputeResult(0, "UNTRUSTED driver prose: everything is fine", "", handle=selected,
+                                 session_outcome=SessionOutcome("ses_clean", "succeeded"))
+
+        def job_alive(self, selected):
+            # A daemon's conservative hint remains true even after an idle turn.
+            return not stopped.is_set()
+
+        async def cancel(self, selected):
+            events.append("cancel")
+            stopped.set()
+
+        async def cleanup(self, selected):
+            events.append("cleanup")
+
+    class Backend:
+        poll_interval_s = 1
+
+        def status(self, *args, **kwargs):
+            nonlocal status_reads
+            assert ended.wait(1)
+            status_reads += 1
+            if parked:
+                return replace(released, status="needs-human",
+                               park_snapshot=str(snapshot) if snapshot.is_dir() else None)
+            if guard == "clean_after_owned" and status_reads == 1:
+                return replace(released, lock="fresh", lock_session="ses_clean")
+            if guard == "foreign" or (guard == "changed_owner" and stopped.is_set()):
+                return replace(released, lock="fresh", lock_session="ses_foreign")
+            if guard == "absent_owner":
+                return replace(released, lock_session="ses_clean")
+            if guard == "dead" or (guard == "changed_dead" and stopped.is_set()):
+                return replace(released, dead_lock=True)
+            if guard == "stale" or (guard == "changed_lock" and stopped.is_set()):
+                return replace(released, lock="stale")
+            if guard == "historical" or (guard == "changed_result" and stopped.is_set()):
+                return replace(released, terminal_result={"reason": "historical"})
+            if guard == "changed_status" and stopped.is_set():
+                return replace(released, status="unexpected")
+            return released
+
+        def terminal(self, run_id, status, *, reason, **kwargs):
+            nonlocal parked
+            assert guard.startswith("clean"), "unsafe stop must not invoke a factory writer"
+            assert stopped.is_set() and events == ["cancel", "origin", "local"]
+            assert (run_id, status) == ("chainlink-700", "needs-human")
+            assert sha in reason and "unavailable twice" in reason
+            events.append("terminal")
+            parked = True
+
+        def snapshot(self, *args, **kwargs):
+            events.append("snapshot")
+            snapshot.mkdir(parents=True)
+
+        def heartbeat(self, *args, **kwargs):
+            assert guard == "clean_after_owned"
+
+    def preserve(**kwargs):
+        assert stopped.is_set()
+        assert kwargs["record"].children_reaped
+        events.append("origin")
+        return "origin/epic/700", None
+
+    def preserve_local(self, *args):
+        events.append("local")
+        return SimpleNamespace(ref="refs/worklink/700/1")
+
+    real_sleep = asyncio.sleep
+    async def advance(delay):
+        factory_clock.now += delay
+        await real_sleep(0)
+
+    monkeypatch.setattr(orchestrator, "_preserve_failed_factory_run", preserve)
+    monkeypatch.setattr(WorklinkRunner, "_preserve_factory_attempt", preserve_local)
+    monkeypatch.setattr(orchestrator.asyncio, "sleep", advance)
+    monkeypatch.setenv("MIMIR_FACTORY_STARTUP_STATUS_TIMEOUT_S", "3")
+    claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path,
+                            runner=lambda args: commands.append(args) or cp(args))
+    run = WorklinkRunner(home=tmp_path, repo=tmp_path)._supervise_factory_070(
+        issue=IssueContext(700, "epic", "build", {"worklink:epic"}),
+        claim_record=claim, claims=claims, backend=Backend(), compute=Compute(),
+        factory_record=record, test_cmd="pytest -q", runner=lambda args: cp(args),
+        started_at=datetime.now(UTC), autonomous=True,
+        recovery_session="ses_clean" if guard == "clean_recovery" else None,
+    )
+    if not guard.startswith("clean"):
+        expected = (
+            "lock session does not match" if guard == "foreign" else
+            "absent lock unexpectedly" if guard == "absent_owner" else
+            "lock owner changed during cancellation" if guard == "changed_owner" else
+            "clean-stop state changed" if guard.startswith("changed_") else
+            "did not acquire the run lock before startup deadline"
+        )
+        with pytest.raises(WorklinkError, match=expected):
+            asyncio.run(run)
+        assert not parked and "origin" not in events and "local" not in events
+        assert claims.attempts_used([claim.to_comment()]) == 1
+        return
+
+    result = asyncio.run(run)
+    assert result.status == "needs-human"
+    assert result.preserved_ref == "origin/epic/700"
+    assert ["chainlink", "issue", "label", "700", "worklink:blocked"] in commands
+    state = dispatch_failures.load_failure_state(dispatch_failures.dispatch_failure_state_dir(tmp_path))
+    notice, = state["factory_transitions"].values()
+    incident = state["issues"]["700"]
+    comment, = [cmd[4] for cmd in commands if cmd[1:3] == ["issue", "comment"]
+                and cmd[4].startswith("WORKLINK_BLOCKED ")]
+    for text in (result.reason, notice["reason"], incident["terminal_error"], comment):
+        for required in (run_id, "unavailable twice", sha, "exit 75", "origin/epic/700",
+                         "refs/worklink/700/1", "restore the repository verify", "resume"):
+            assert required in text
+        assert "did not acquire the run lock" not in text
+        assert "UNTRUSTED" not in text
+    retained = load_factory_record(tmp_path, run_id)
+    assert retained.controller_phase == "parked" and retained.children_reaped
+    assert retained.status.is_parked and retained.status.park_snapshot == str(snapshot)
+    assert retained.session_checkout == record.session_checkout and retained.handle == handle
+    assert sandbox.is_dir() and snapshot.is_dir()
+    assert claims.attempts_used([claim.to_comment()]) == 0
+    # The unchanged operator recovery accepts this retained daemon binding and
+    # clears its incident/rearms the epic without granting another build attempt.
+    from mimir_cultivate import commands as cli
+    from mimir_cultivate.worklink import control, identities, worker_client
+
+    recovery_calls = []
+    async def recover_session(selected):
+        assert selected == retained.handle
+        recovery_calls.append(selected)
+
+    def recovery_runner(args):
+        commands.append(args)
+        return cp(args, stdout="[]" if args[1:3] == ["locks", "list"] else "")
+
+    client = SimpleNamespace(session_resume=recover_session, session_release_quiescent=recover_session)
+    monkeypatch.setattr(control, "_runner", lambda home: recovery_runner)
+    monkeypatch.setattr(worker_client.WorkerClient, "for_path_checkout", lambda *args, **kw: client)
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
+    for action in ("release-session", "resume-session"):
+        assert cli._recover_session(SimpleNamespace(
+            home=tmp_path, confirm_quiescent=True, issue_id=700, attempt=1, worklink_action=action,
+        )) == 0
+    assert recovery_calls == [handle, handle]
+    assert ["chainlink", "issue", "label", "700", "worklink:ready"] in commands
+    assert not any("grant-attempt" in cmd for cmd in commands)
+    assert dispatch_failures.load_failure_state(
+        dispatch_failures.dispatch_failure_state_dir(tmp_path),
+    )["issues"]["700"]["active"] is False
+    # Resume replacing the live status cannot remove already archived park credit.
+    save_factory_record(tmp_path, replace(retained, status=released, controller_phase="running"))
+    assert claims.attempts_used([claim.to_comment()]) == 0
+    assert events == ["cancel", "origin", "local", "terminal", "snapshot", "cleanup"]
+
+
+@pytest.mark.parametrize("defect", [
+    None, "missing", "run_id", "branch", "worktree", "attempt", "green", "command",
+    "wrong_exit", "merge", "symlink", "parent_symlink", "oversize", "directory",
+    "no_exit",
+])
+def test_factory_verify_stop_reason_uses_only_bound_recorded_evidence(tmp_path: Path, defect) -> None:
+    from mimir_cultivate.worklink.factory_state import factory_driver_stop_reason
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    path, sha = _factory_verify_exhausted_evidence(sandbox)
+    payload = json.loads(path.read_text())
+    if defect in {"run_id", "branch", "worktree"}:
+        payload[defect] = "foreign"
+    elif defect == "attempt":
+        payload["attempt"] = 1
+    elif defect == "green":
+        payload["review_ready"] = True
+    elif defect == "command":
+        payload["tests"]["cmd"] = "unrelated verify"
+    elif defect == "wrong_exit":
+        payload["tests"]["exit"] = 1
+    elif defect == "merge":
+        payload["commit"] = "b" * 40
+    elif defect == "no_exit":
+        payload["tests"].update(observed=False, exit=None)
+    path.write_text(json.dumps(payload))
+    if defect == "missing":
+        path.unlink()
+    elif defect == "symlink":
+        target = tmp_path / "foreign.json"
+        path.rename(target)
+        path.symlink_to(target)
+    elif defect == "parent_symlink":
+        parent = path.parent
+        target = tmp_path / "foreign-evidence"
+        parent.rename(target)
+        parent.symlink_to(target, target_is_directory=True)
+    elif defect == "oversize":
+        path.write_text(" " * (1024 * 1024 + 1))
+    elif defect == "directory":
+        path.unlink()
+        path.mkdir()
+    reason = factory_driver_stop_reason(
+        _factory_lifecycle_record(sandbox, LaunchHandle("local_subprocess", "123", 456)),
+    )
+    if defect is None or defect == "no_exit":
+        assert sha in reason and "unavailable" in reason
+        if defect is None:
+            assert "unavailable twice" in reason and "exit 75" in reason
+    else:
+        assert reason == "factory driver stopped cleanly; recorded factory stop reason unavailable"
+
+
 @pytest.mark.parametrize("record_session", ["session-1", None], ids=["recovery", "initial-launch"])
 @pytest.mark.parametrize("pre_manifest", [False, True])
 @pytest.mark.parametrize("guard", ["dead", "live_driver", "live_lock", "unverified", "not_running"])
