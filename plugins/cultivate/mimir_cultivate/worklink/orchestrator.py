@@ -113,6 +113,7 @@ from .factory_state import (
     FactoryRunRecord,
     factory_checkout_interlock,
     factory_issue_resource_lock,
+    factory_driver_stop_reason,
     factory_process_is_alive,
     factory_process_is_verified_dead,
     factory_record_run_ids,
@@ -4497,6 +4498,7 @@ class WorklinkRunner:
 
         async def park_for_reason(
             current: FactoryStatus, reason: str, *, startup_failure: bool = False,
+            clean_driver_stop: bool = False,
         ) -> WorklinkRunResult:
             nonlocal factory_record, failed, wait_result
             await cancel_once()
@@ -4528,6 +4530,35 @@ class WorklinkRunner:
                         compute=compute, factory_record=factory_record, test_cmd=test_cmd,
                         runner=runner, started_at=started_at,
                     )
+            preserved_ref = preservation_error = None
+            if clean_driver_stop:
+                # The backend's ended turn is not proof of tree quiescence.
+                # cancel_once above reconciles descendants, then qualified status
+                # must STILL prove a released, ownerless, non-dead lock.
+                if not (
+                    current.status == "running" and current.terminal_result is None
+                    and current.lock == "absent" and current.lock_session is None
+                    and current.dead_lock is False
+                ):
+                    raise WorklinkError("factory clean-stop state changed before park")
+                factory_reason = await asyncio.to_thread(factory_driver_stop_reason, factory_record)
+                reason = f"factory run {factory_record.run_id}: {factory_reason}"
+                preserved_ref, preservation_error = await asyncio.to_thread(
+                    _preserve_failed_factory_run, home=self.home, trusted_repo=self.repo, record=factory_record,
+                )
+                if preserved_ref is not None:
+                    reason += f"; completed work preserved at {preserved_ref}"
+                elif preservation_error is not None:
+                    reason += f"; completed work preservation failed: {preservation_error}"
+                local = await asyncio.to_thread(
+                    self._preserve_factory_attempt, claims, factory_record, reason, runner,
+                )
+                if local is not None and local.ref is not None:
+                    reason += f"; attempt preserved locally at {local.ref}"
+                reason += (
+                    f"; retained sandbox: {factory_record.sandbox}; fix or restore the repository verify, "
+                    "then resume the retained run (resume-session / release-session); no grant-attempt required"
+                )
             if startup_failure:
                 if not factory_process_is_verified_dead(factory_record):
                     raise WorklinkError(reason)
@@ -4630,7 +4661,7 @@ class WorklinkRunner:
                 )
                 save_factory_record(self.home, factory_record)
             failed = False
-            return await self._finish_factory_070(
+            result = await self._finish_factory_070(
                 issue=issue,
                 claim_record=claim_record,
                 claims=claims,
@@ -4641,6 +4672,20 @@ class WorklinkRunner:
                 runner=runner,
                 started_at=started_at,
             )
+            if clean_driver_stop:
+                incident_owner.record(
+                    producer="factory_clean_driver_stop", home=self.home,
+                    issue_id=issue.issue_id, attempt=claim_record.attempt,
+                    error=reason, exit_status=None, autonomous=autonomous,
+                    run_id=factory_record.run_id, work_path=factory_record.sandbox,
+                    transcript_path=factory_record.transcript, preserved_ref=preserved_ref,
+                    preservation_error=preservation_error, work_started=True,
+                )
+                _log_event("worklink_factory_clean_driver_stop", issue_id=issue.issue_id,
+                           run_id=factory_record.run_id, attempt=factory_record.attempt, reason=reason)
+                result = replace(result, preserved_ref=preserved_ref,
+                                 preservation_error=preservation_error, incident_recorded=autonomous)
+            return result
 
         async def repark_startup_failure(reason: str) -> WorklinkRunResult:
             if host_identity is not None:
@@ -4934,6 +4979,19 @@ class WorklinkRunner:
                         raise WorklinkError(f"factory lock session does not match the {host_label} host session")
                     if host_identity is not None and status.lock == "absent" and status.lock_session is not None:
                         raise WorklinkError("factory absent lock unexpectedly reports a host owner")
+                    if (
+                        host_identity is not None and observed and successful_host_turn()
+                        and not _factory_lock_refusal(wait_task.result(), host=factory_record.host,
+                            run_id=factory_record.run_id, status=status, session=host_identity)
+                        and status.status == "running" and status.terminal_result is None
+                        and status.lock == "absent" and status.lock_session is None
+                        and status.dead_lock is False
+                    ):
+                        # Classify an ended driver before arming lock startup again.
+                        # A live turn, foreign owner, dead/stale lock or historical
+                        # terminal result must keep the existing supervision path.
+                        # Explicit lock refusals retain their existing handler below.
+                        return await park_for_reason(status, "", clean_driver_stop=True)
                     if host_identity is not None:
                         owned = status.lock == "fresh" and not status.dead_lock and status.lock_session == host_identity
                         if status.is_terminal or status.is_parked or owned:

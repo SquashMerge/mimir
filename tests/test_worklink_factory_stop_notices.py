@@ -46,6 +46,7 @@ ENDING_NOTICES = {
     "budget_park": "factory_needs_human",
     "idle_park": "factory_needs_human",
     "lock_refusal_park": "factory_needs_human",
+    "factory_clean_driver_stop": "factory_needs_human",
     "blocked": "factory_blocked",
     "partial": "factory_partial",
     "factory_exception": "incident",
@@ -126,7 +127,7 @@ def test_factory_ending_inventory_is_closed():
     assert set(ENDING_NOTICES.values()) - {None, "incident", "factory_success"} == FACTORY_STOP_KINDS
     # Each independent parked exit must continue recording, even outside _finish_factory_070.
     source = inspect.getsource(WorklinkRunner._supervise_factory_070)
-    assert source.count("return await park_for_reason(") == 5
+    assert source.count("return await park_for_reason(") == 6
     assert 'kind="factory_needs_human"' in source  # lock refusal
     finish = inspect.getsource(WorklinkRunner._finish_factory_070)
     # The third milestone is the publication notice on a completed epic, not an ending.
@@ -158,7 +159,7 @@ def test_every_factory_ending_has_one_terminal_agent_notice(tmp_path, monkeypatc
 
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
-    factory_status = "needs-human" if ending.endswith("park") else (
+    factory_status = "needs-human" if ending.endswith("park") or ending == "factory_clean_driver_stop" else (
         "completed" if ending == "success" else ending
     )
     reason = f"{ending} requires a decision"
@@ -166,7 +167,7 @@ def test_every_factory_ending_has_one_terminal_agent_notice(tmp_path, monkeypatc
                      terminal_result={"reason": reason})
     record = _factory_lifecycle_record(sandbox, LaunchHandle("local_subprocess", "123", 456))
     record = record.observed(status, datetime.now(UTC).isoformat())
-    if ending in {"budget_park", "idle_park", "lock_refusal_park"}:
+    if ending in {"budget_park", "idle_park", "lock_refusal_park", "factory_clean_driver_stop"}:
         record = replace(record, controller_error=reason, controller_phase="parked")
     class Claims:
         def transition_issue(self, *args, **kwargs):

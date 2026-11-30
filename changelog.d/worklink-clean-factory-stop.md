@@ -1,0 +1,1 @@
+- Park clean, unlocked factory-driver stops with the recorded repository verify reason and retain their work for resume, rather than reporting a run-lock startup failure.
