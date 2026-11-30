@@ -1243,6 +1243,8 @@ print(json.dumps(sorted(leases)))
 
 def _check_in_flight(deploy: Path, run) -> None:
     """A running agent must be idle before setup can recreate or restart it."""
+    from .worklink.control import NON_BLOCKING_CLASSIFICATIONS, RETAINED_CLASSIFICATIONS
+
     status = run(["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
                   "mimir", "worklink", "status"], cwd=deploy)
     rows = status.splitlines()
@@ -1257,7 +1259,9 @@ def _check_in_flight(deploy: Path, run) -> None:
             fields = row.split()
             if len(fields) < 2 or not fields[0].isdigit():
                 raise SetupError("Cannot read Worklink status; retry after inspecting the agent.")
-            if fields[1] != "clean":
+            if fields[1] in RETAINED_CLASSIFICATIONS:
+                print(f"Retained Worklink work (not in flight): #{fields[0]} ({fields[1]})")
+            if fields[1] not in NON_BLOCKING_CLASSIFICATIONS:
                 active.append(f"Worklink #{fields[0]} ({fields[1]})")
     else:
         raise SetupError("Cannot read Worklink status; retry after inspecting the agent.")
