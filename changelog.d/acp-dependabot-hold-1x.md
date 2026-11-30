@@ -1,0 +1,1 @@
+- Hold Dependabot on agent-client-protocol 0.12.0 across the whole 1.x line (a 2.x release still opens a PR) until the ACP 1.x migration planned for 1.1.
