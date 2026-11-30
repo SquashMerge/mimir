@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -924,35 +925,56 @@ def test_pypi_provenance_rejects_missing_or_source_inputs(change, message) -> No
     assert message in result.stdout
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker is unavailable")
-# Hang guard above the subprocess bounds this test already owns (60s ls-remote,
-# 1200s build, 60s run). The suite-wide 300s default killed a cold-cache image
-# build that was still inside its own 1200s bound.
-@pytest.mark.timeout(1500)
-def test_built_image_provides_process_tools() -> None:
-    """The shipped artifact must provide the process tools used by runbooks."""
-    image = f"mimir-process-tools-test:{os.getpid()}"
+_MERGE_QUEUE_REF_PREFIX = "refs/heads/gh-readonly-queue/"
+
+
+def _resolve_source_ref() -> str:
+    source_ref = os.environ.get("MIMIR_GIT_REF") or os.environ.get("GITHUB_REF")
+    if source_ref:
+        return source_ref
     try:
-        source_commit = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
-            stdout=subprocess.PIPE, check=True,
+        branch = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ROOT,
+            text=True, stdout=subprocess.PIPE, check=True,
         ).stdout.strip()
-        source_ref = os.environ.get("MIMIR_GIT_REF") or os.environ.get("GITHUB_REF")
-        if not source_ref:
-            branch = subprocess.run(
-                ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ROOT,
-                text=True, stdout=subprocess.PIPE, check=True,
-            ).stdout.strip()
-            source_ref = subprocess.run(
-                ["git", "config", "--get", f"branch.{branch}.merge"], cwd=ROOT,
-                text=True, stdout=subprocess.PIPE, check=True,
-            ).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        pytest.skip("detached HEAD has no source ref")
+    try:
+        return subprocess.run(
+            ["git", "config", "--get", f"branch.{branch}.merge"], cwd=ROOT,
+            text=True, stdout=subprocess.PIPE, check=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        pytest.skip(f"branch {branch} has no upstream source ref")
+
+
+def _check_source_publication(
+    source_ref: str, source_commit: str, *, after_build_failure: bool = False,
+) -> None:
+    queue_ref = source_ref.startswith(_MERGE_QUEUE_REF_PREFIX)
+    superseded = f"merge-queue ref {source_ref} no longer published (group superseded)"
+    try:
         remote_commit = subprocess.run(
             ["git", "ls-remote", "--exit-code", "origin", source_ref], cwd=ROOT,
             text=True, stdout=subprocess.PIPE, check=True, timeout=60,
         ).stdout.split()[0]
-        if remote_commit != source_commit:
-            pytest.skip(f"HEAD is not published at {source_ref}")
+    except subprocess.CalledProcessError as exc:
+        # Exit 2 means no matching ref; transport/authentication errors must fail.
+        if queue_ref and exc.returncode == 2:
+            pytest.skip(superseded)
+        raise
+    if remote_commit != source_commit:
+        if queue_ref and after_build_failure:
+            pytest.skip(superseded)
+        pytest.skip(f"HEAD is not published at {source_ref}")
+
+
+def _build_process_tools_image(image: str, source_ref: str, source_commit: str) -> None:
+    try:
         subprocess.run(
             [
                 "docker", "build",
@@ -966,6 +988,28 @@ def test_built_image_provides_process_tools() -> None:
             check=True,
             timeout=1200,
         )
+    except subprocess.CalledProcessError:
+        if source_ref.startswith(_MERGE_QUEUE_REF_PREFIX):
+            _check_source_publication(source_ref, source_commit, after_build_failure=True)
+        raise
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker is unavailable")
+# Hang guard above the subprocess bounds this test already owns (60s ls-remote,
+# 1200s build, 60s run). The suite-wide 300s default killed a cold-cache image
+# build that was still inside its own 1200s bound.
+@pytest.mark.timeout(1500)
+def test_built_image_provides_process_tools() -> None:
+    """The shipped artifact must provide the process tools used by runbooks."""
+    image = f"mimir-process-tools-test:{os.getpid()}"
+    try:
+        source_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+            stdout=subprocess.PIPE, check=True,
+        ).stdout.strip()
+        source_ref = _resolve_source_ref()
+        _check_source_publication(source_ref, source_commit)
+        _build_process_tools_image(image, source_ref, source_commit)
         subprocess.run(
             [
                 "docker",
@@ -990,6 +1034,179 @@ def test_built_image_provides_process_tools() -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+
+
+@pytest.fixture
+def source_ref_run(monkeypatch):
+    """Own the environment and subprocess boundary; never contact Git or Docker."""
+    monkeypatch.delenv("MIMIR_GIT_REF", raising=False)
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    return run
+
+
+@pytest.mark.parametrize("env_ref", ["MIMIR_GIT_REF", "GITHUB_REF", "both"])
+@pytest.mark.parametrize("local_state", ["detached", "no-upstream"])
+def test_source_ref_environment_bypasses_local_resolution(source_ref_run, monkeypatch, env_ref, local_state):
+    # Either local failure would raise if resolution incorrectly invoked Git.
+    source_ref_run.side_effect = subprocess.CalledProcessError(
+        1, ["git", "symbolic-ref" if local_state == "detached" else "config"],
+    )
+    if env_ref in {"GITHUB_REF", "both"}:
+        monkeypatch.setenv("GITHUB_REF", "refs/heads/github")
+    if env_ref in {"MIMIR_GIT_REF", "both"}:
+        monkeypatch.setenv("MIMIR_GIT_REF", "refs/heads/explicit")
+    expected = "refs/heads/github" if env_ref == "GITHUB_REF" else "refs/heads/explicit"
+    assert _resolve_source_ref() == expected
+    source_ref_run.assert_not_called()
+
+
+@pytest.mark.parametrize("local_state,reason", [
+    ("detached", "detached HEAD"),
+    ("no-upstream", "branch local has no upstream"),
+])
+def test_source_ref_local_unpublished_skips(source_ref_run, local_state, reason):
+    error = subprocess.CalledProcessError(1, ["git"])
+    source_ref_run.side_effect = (
+        [error] if local_state == "detached" else [SimpleNamespace(stdout="local\n"), error]
+    )
+    with pytest.raises(pytest.skip.Exception, match=reason):
+        _resolve_source_ref()
+    assert source_ref_run.call_count == (1 if local_state == "detached" else 2)
+
+
+def test_source_ref_local_upstream(source_ref_run):
+    source_ref_run.side_effect = [
+        SimpleNamespace(stdout="local\n"), SimpleNamespace(stdout="refs/heads/main\n"),
+    ]
+    assert _resolve_source_ref() == "refs/heads/main"
+    assert source_ref_run.call_args_list == [
+        call(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ROOT,
+             text=True, stdout=subprocess.PIPE, check=True),
+        call(["git", "config", "--get", "branch.local.merge"], cwd=ROOT,
+             text=True, stdout=subprocess.PIPE, check=True),
+    ]
+
+
+@pytest.mark.parametrize("local_state", ["detached", "no-upstream"])
+def test_source_ref_local_git_errors_fail(source_ref_run, local_state):
+    error = subprocess.CalledProcessError(128, ["git"])
+    source_ref_run.side_effect = (
+        [error] if local_state == "detached" else [SimpleNamespace(stdout="local\n"), error]
+    )
+    with pytest.raises((subprocess.CalledProcessError, pytest.skip.Exception)) as raised:
+        _resolve_source_ref()
+    assert raised.value is error
+
+
+@pytest.mark.parametrize("source_ref", [
+    _MERGE_QUEUE_REF_PREFIX + "main/pr-265-abc", "refs/heads/main", "refs/tags/v1", "misconfigured",
+])
+@pytest.mark.parametrize("failure", [2, 128, "timeout"])
+def test_source_publication_absence_is_only_skipped_for_queue_refs(source_ref_run, source_ref, failure):
+    command = ["git", "ls-remote", "--exit-code", "origin", source_ref]
+    error = (subprocess.TimeoutExpired(command, 60) if failure == "timeout"
+             else subprocess.CalledProcessError(failure, command))
+    source_ref_run.side_effect = error
+    if source_ref.startswith(_MERGE_QUEUE_REF_PREFIX) and failure == 2:
+        with pytest.raises(pytest.skip.Exception) as raised:
+            _check_source_publication(source_ref, "a" * 40)
+        assert str(raised.value) == (
+            f"merge-queue ref {source_ref} no longer published (group superseded)"
+        )
+    else:
+        # Catch an unexpected skip too, so an over-broad skip is a test failure,
+        # not a silently skipped regression test.
+        with pytest.raises((type(error), pytest.skip.Exception)) as raised:
+            _check_source_publication(source_ref, "a" * 40)
+        assert raised.value is error
+    source_ref_run.assert_called_once_with(
+        command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=True, timeout=60,
+    )
+
+
+@pytest.mark.parametrize("source_ref", [_MERGE_QUEUE_REF_PREFIX + "main/pr-265-abc", "refs/heads/main"])
+@pytest.mark.parametrize("matches", [True, False])
+def test_source_publication_commit_comparison(source_ref_run, source_ref, matches):
+    source_ref_run.return_value = SimpleNamespace(
+        stdout=f"{'a' * 40 if matches else 'b' * 40}\t{source_ref}\n",
+    )
+    if matches:
+        _check_source_publication(source_ref, "a" * 40)
+    else:
+        with pytest.raises(pytest.skip.Exception) as raised:
+            _check_source_publication(source_ref, "a" * 40)
+        assert str(raised.value) == f"HEAD is not published at {source_ref}"
+
+
+@pytest.mark.parametrize("queue_ref", [True, False])
+@pytest.mark.parametrize("publication", ["absent", "moved", "same", "network", "timeout"])
+def test_process_tools_build_failure_publication_recheck(source_ref_run, queue_ref, publication):
+    source_ref = _MERGE_QUEUE_REF_PREFIX + "main/pr-265-abc" if queue_ref else "refs/heads/main"
+    build_error = subprocess.CalledProcessError(1, ["docker", "build"])
+    if publication in {"absent", "network"}:
+        recheck = subprocess.CalledProcessError(2 if publication == "absent" else 128, ["git", "ls-remote"])
+    elif publication == "timeout":
+        recheck = subprocess.TimeoutExpired(["git", "ls-remote"], 60)
+    else:
+        recheck = SimpleNamespace(stdout=f"{'a' * 40 if publication == 'same' else 'b' * 40}\t{source_ref}\n")
+    source_ref_run.side_effect = [build_error, recheck]
+    if queue_ref and publication in {"absent", "moved"}:
+        with pytest.raises(pytest.skip.Exception) as raised:
+            _build_process_tools_image("test-image", source_ref, "a" * 40)
+        assert str(raised.value) == f"merge-queue ref {source_ref} no longer published (group superseded)"
+    else:
+        expected = recheck if queue_ref and publication in {"network", "timeout"} else build_error
+        with pytest.raises((type(expected), pytest.skip.Exception)) as raised:
+            _build_process_tools_image("test-image", source_ref, "a" * 40)
+        assert raised.value is expected
+    assert source_ref_run.call_count == (2 if queue_ref else 1)
+    build = source_ref_run.call_args_list[0]
+    assert build.kwargs == {"cwd": ROOT, "check": True, "timeout": 1200}
+    assert build.args[0] == [
+        "docker", "build", "--build-arg", f"MIMIR_GIT_REF={source_ref}",
+        "--build-arg", "MIMIR_INSTALL_MODE=source",
+        "--build-arg", f"MIMIR_CONTROLLER_COMMIT={'a' * 40}",
+        "--build-arg", f"MIMIR_EXECUTOR_COMMIT={'a' * 40}", "--tag", "test-image", ".",
+    ]
+    if queue_ref:
+        assert source_ref_run.call_args_list[1] == call(
+            ["git", "ls-remote", "--exit-code", "origin", source_ref], cwd=ROOT,
+            text=True, stdout=subprocess.PIPE, check=True, timeout=60,
+        )
+
+
+@pytest.mark.parametrize("outcome", ["success", "superseded", "build-error", "run-error"])
+def test_process_tools_image_always_cleaned_up(source_ref_run, monkeypatch, outcome):
+    source_ref = _MERGE_QUEUE_REF_PREFIX + "main/pr-265-abc"
+    monkeypatch.setenv("GITHUB_REF", source_ref)
+    published = SimpleNamespace(stdout=f"{'a' * 40}\t{source_ref}\n")
+    error = subprocess.CalledProcessError(1, ["docker"])
+    steps = [SimpleNamespace(stdout="a" * 40), published]
+    if outcome in {"superseded", "build-error"}:
+        steps += [error, subprocess.CalledProcessError(2, ["git"]) if outcome == "superseded" else published]
+    else:
+        steps += [SimpleNamespace(returncode=0), error if outcome == "run-error" else SimpleNamespace(returncode=0)]
+    source_ref_run.side_effect = steps + [SimpleNamespace(returncode=0)]
+    if outcome == "success":
+        test_built_image_provides_process_tools()
+    else:
+        expected = pytest.skip.Exception if outcome == "superseded" else subprocess.CalledProcessError
+        with pytest.raises(expected):
+            test_built_image_provides_process_tools()
+    image = f"mimir-process-tools-test:{os.getpid()}"
+    assert source_ref_run.call_args_list[-1] == call(
+        ["docker", "image", "rm", "--force", image], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, check=False,
+    )
+    if outcome in {"success", "run-error"}:
+        run = source_ref_run.call_args_list[-2]
+        assert run.kwargs == {"check": True, "timeout": 60}
+        assert run.args[0][:7] == ["docker", "run", "--rm", "--entrypoint", "/bin/sh", image, "-ceu"]
+        assert "command -v ps && command -v pgrep" in run.args[0][-1]
+        assert "test -e /usr/local/lib/libjemalloc.so.2" in run.args[0][-1]
+        assert "for l in open('/proc/self/maps')" in run.args[0][-1]
 
 
 def test_apt_layer_keeps_cache_hygiene() -> None:
