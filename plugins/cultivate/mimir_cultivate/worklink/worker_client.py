@@ -30,6 +30,8 @@ WORKLINK_CHECKOUT_ROOT = Path("/workspace/.worklink")
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_PROJECTION_BYTES = 1024 * 1024
 CANCEL_SOCKET_TIMEOUT_S = 20.0
+# A base sync includes factory's repository bootstrap/verify, not just a daemon RPC.
+SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
 EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v23-leaf-retirement"
@@ -345,7 +347,8 @@ class WorkerClient:
 
             # The helper may legitimately run up to SESSION_HELPER_TIMEOUT_S; a
             # shorter response budget would abandon it and retain the checkout.
-            sock = await asyncio.to_thread(self._connect, SESSION_RPC_TIMEOUT_S)
+            timeout = SESSION_BASE_SYNC_TIMEOUT_S + 15 if payload.get("sync_base") is True else SESSION_RPC_TIMEOUT_S
+            sock = await asyncio.to_thread(self._connect, timeout)
             rights = ([fd] if fd >= 0 else []) + ([output.fd] if output is not None else [])
             ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights))] if rights else []
             sock.sendmsg([raw], ancillary)
@@ -505,9 +508,25 @@ class WorkerClient:
         if await self._session_handle_rpc("session_release_quiescent", handle) != {"released": True}:
             raise RuntimeError("retained_release_unverified")
 
-    async def session_resume(self, handle: LaunchHandle) -> None:
-        if await self._session_handle_rpc("session_resume", handle) != {"resumed": True}:
+    async def session_resume(self, handle: LaunchHandle, *, sync_base: bool = False) -> dict[str, str] | None:
+        if not sync_base:
+            if await self._session_handle_rpc("session_resume", handle) != {"resumed": True}:
+                raise RuntimeError("retained_resume_unverified")
+            return None
+        if (handle.substrate != "opencode_daemon" or handle.identifier != handle.opencode_session_id
+                or not handle.launch_generation):
+            raise ValueError("invalid daemon session handle")
+        response = await self._session_rpc("session_resume", {
+            "generation": handle.launch_generation, "opencode_session_id": handle.opencode_session_id,
+            "sync_base": True,
+        })
+        if (set(response) != {"resumed", "base_sync"} or response["resumed"] is not True
+                or not isinstance(response["base_sync"], dict)
+                or set(response["base_sync"]) != {"merge_commit", "branch_point"}
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None
+                       for value in response["base_sync"].values())):
             raise RuntimeError("retained_resume_unverified")
+        return response["base_sync"]
 
     def __init__(
         self,

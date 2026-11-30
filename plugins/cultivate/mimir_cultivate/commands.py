@@ -100,6 +100,11 @@ def add_argparse(
         recovery_p.add_argument("--attempt", type=int, required=True)
         recovery_p.add_argument("--confirm-quiescent", action="store_true", required=True)
         recovery_p.add_argument("--home", type=Path, default=None)
+        if action == "resume-session":
+            recovery_p.add_argument(
+                "--sync-base", action="store_true",
+                help="Perform a contained operator base sync before resuming the retained run.",
+            )
 
     recover_runtime_p = worklink_sub.add_parser(
         "clear-factory-runtime", help="Operator-confirmed cleanup of a quiescent legacy factory store."
@@ -550,6 +555,7 @@ def _recover_session(args: argparse.Namespace) -> int:
         clear_operator_incident, current_failure_record, dispatch_failure_state_dir,
     )
     from .worklink.factory_state import load_factory_records_for_issue
+    from .worklink.factory_intake import admitted_source_run
     from .worklink.identities import get_identities
     from .worklink.worker_client import WorkerClient
 
@@ -566,7 +572,12 @@ def _recover_session(args: argparse.Namespace) -> int:
             record = records[0]
             if record.issue_id != args.issue_id or record.attempt != args.attempt:
                 raise ValueError("retained_attempt_mismatch")
-            if (record.run_id != f"chainlink-{args.issue_id}" or record.handle is None
+            bound_run = record.run_id == f"chainlink-{args.issue_id}" or (
+                record.session_checkout is not None and record.source_reference is not None
+                and not record.source_unresolved
+                and admitted_source_run(Path(record.session_checkout), args.issue_id, args.attempt,
+                                        record.run_id, record.source_reference))
+            if (not bound_run or record.handle is None
                     or record.handle.substrate != "opencode_daemon" or record.session_checkout is None
                     or record.session != record.opencode_session_id
                     or record.opencode_session_id != record.handle.opencode_session_id):
@@ -576,7 +587,18 @@ def _recover_session(args: argparse.Namespace) -> int:
                 run_uid=get_identities().worklink_uid)
             operation = (client.session_resume if args.worklink_action == "resume-session"
                          else client.session_release_quiescent)
-            asyncio.run(operation(record.handle))
+            sync_base = args.worklink_action == "resume-session" and getattr(args, "sync_base", False)
+            if sync_base:
+                from mimir._atomic import atomic_write_json
+
+                evidence = asyncio.run(client.session_resume(record.handle, sync_base=True))
+                atomic_write_json(
+                    home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}-base-sync.json",
+                    {"issue_id": args.issue_id, "attempt": args.attempt, "run_id": record.run_id,
+                     **evidence},
+                )
+            else:
+                asyncio.run(operation(record.handle))
             if args.worklink_action == "resume-session":
                 state_dir = dispatch_failure_state_dir(home)
                 incident = current_failure_record(state_dir, args.issue_id)
