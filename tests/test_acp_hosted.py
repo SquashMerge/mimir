@@ -1008,7 +1008,8 @@ async def test_shell_cancel_and_close_kill_pipe_holding_owned_grandchild(
                 assert group != os.getpgrp()
                 try:
                     os.killpg(group, 9)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
+                    # macOS can report EPERM for an exited, unreaped group.
                     pass
         for task in tasks:
             if not task.done():
@@ -1141,6 +1142,33 @@ async def test_shell_grandchild_stall_has_named_diagnostics(
     assert "_signalled_processes=0" in message
     assert "pending asyncio tasks=" in message
     assert "in stalled" in message
+
+
+@pytest.mark.parametrize("action", ["cancel", "close"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(PermissionError(errno.EPERM, "zombie group"), id="EPERM"),
+        pytest.param(ProcessLookupError(errno.ESRCH, "gone"), id="ESRCH"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_shell_grandchild_failure_cleanup_preserves_named_stall_on_signal_error(
+    tmp_path: Path, action: str, error: OSError, shell_timers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A saved identity exercises emergency cleanup even when initialization
+    # stalls. No real child or signal is needed to reproduce macOS zombie EPERM.
+    group = os.getpgrp() + 1
+    (tmp_path / f"{action}-child").write_text(f"1 {group}")
+    killpg = Mock(side_effect=error)
+    monkeypatch.setattr(sys.modules[__name__], "os", SimpleNamespace(**{
+        **vars(os), "killpg": killpg,
+    }))
+    await test_shell_grandchild_stall_has_named_diagnostics(
+        tmp_path, action, "provider initialization", shell_timers, monkeypatch,
+    )
+    killpg.assert_called_once_with(group, 9)
 
 
 @pytest.mark.asyncio
