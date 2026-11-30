@@ -1,4 +1,4 @@
-"""Operator status, stop, and startup reconciliation for leaf Worklink runs."""
+"""Operator status, stop, and startup reconciliation for Worklink runs."""
 
 from __future__ import annotations
 
@@ -16,6 +16,11 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .compute import LaunchHandle, LocalSubprocessComputeBackend
 from .factory_state import (
+    FactoryRecordListing,
+    FactoryRecordLoadFailure,
+    FactoryRunRecord,
+    LIVE_CONTROLLER_PHASES,
+    RETAINED_CONTROLLER_PHASES,
     archive_factory_record_for_issue,
     factory_checkout_interlock,
     factory_issue_resource_lock,
@@ -23,6 +28,7 @@ from .factory_state import (
     factory_process_is_alive,
     factory_process_is_verified_dead,
     load_factory_records_for_issue,
+    list_factory_records,
     save_factory_record,
 )
 from .run_state import (
@@ -90,12 +96,14 @@ def clear_legacy_factory_stop(home: Path, issue_id: int, attempt: int) -> None:
 
 @dataclass(frozen=True)
 class WorklinkStatus:
-    issue_id: int
+    issue_id: int | None
     classification: str
     label_in_progress: bool | None
     state: WorklinkRunState | None
     elapsed_s: float | None
     disagreement: str | None = None
+    factory_record: FactoryRunRecord | None = None
+    factory_run_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,7 +177,8 @@ def _open_issue_ids(run: Runner, chainlink_bin: str) -> tuple[set[int], str | No
 
 
 def _worklink_issue_labels(
-    run: Runner, chainlink_bin: str, issue_ids: set[int]
+    run: Runner, chainlink_bin: str, issue_ids: set[int],
+    *, details: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[dict[int, set[str]], dict[int, str]]:
     labels_by_issue: dict[int, set[str]] = {}
     errors: dict[int, str] = {}
@@ -191,6 +200,8 @@ def _worklink_issue_labels(
         if not isinstance(payload, dict) or "labels" not in payload:
             errors[issue_id] = f"chainlink issue show {issue_id} omitted labels"
             continue
+        if details is not None:
+            details[issue_id] = payload
         raw_labels = payload["labels"]
         if not isinstance(raw_labels, (list, dict)):
             errors[issue_id] = f"chainlink issue show {issue_id} returned invalid labels"
@@ -212,6 +223,27 @@ def _worklink_issue_labels(
     return labels_by_issue, errors
 
 
+def _factory_elapsed(record: FactoryRunRecord, detail: dict[str, Any], *,
+                     now: datetime | None) -> float | None:
+    from .claims import claim_records_from_comments
+
+    comments = detail.get("comments")
+    texts = []
+    for item in comments if isinstance(comments, list) else ():
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            texts.append(str(item.get("content") or item.get("text") or item.get("body") or ""))
+    claims = [
+        claim for claim in claim_records_from_comments(texts)
+        if claim.issue_id == record.issue_id and claim.attempt == record.attempt
+    ]
+    if not claims:
+        return None
+    started = claims[-1].claimed_at
+    return max(0.0, ((now or datetime.now(UTC)) - started).total_seconds())
+
+
 def worklink_status(
     home: Path,
     *,
@@ -220,8 +252,26 @@ def worklink_status(
     chainlink_bin: str = "chainlink",
     now: datetime | None = None,
 ) -> list[WorklinkStatus]:
-    """Classify Worklink leaves from run state and current Chainlink labels."""
+    """Read leaf and factory state alongside current Chainlink labels, without locks."""
     states = {state.issue_id: state for state in list_run_states(home)}
+    try:
+        listing = list_factory_records(home)
+    except (OSError, RuntimeError) as exc:
+        listing = FactoryRecordListing((), (FactoryRecordLoadFailure(
+            home / "state" / "worklink" / "factory-runs",
+            f"{type(exc).__name__}: {exc}",
+        ),))
+    factories: dict[int, FactoryRunRecord] = {}
+    for record in sorted(
+        listing.records,
+        key=lambda record: (record.attempt, record.run_id == f"chainlink-{record.issue_id}"),
+        reverse=True,
+    ):
+        factories.setdefault(record.issue_id, record)
+    factory_errors: dict[int, list[FactoryRecordLoadFailure]] = {}
+    for failure in listing.failures:
+        if failure.issue_id is not None:
+            factory_errors.setdefault(failure.issue_id, []).append(failure)
     intents = {
         int(path.stem): path
         for path in (home / "state" / "worklink" / "publications").glob("*.json")
@@ -236,15 +286,18 @@ def worklink_status(
         open_issue_ids, discovery_error = _open_issue_ids(run, chainlink_bin)
         if discovery_error is not None:
             raise RuntimeError(discovery_error)
-        candidates = set(states) | set(intents) | open_issue_ids
+        candidates = set(states) | set(factories) | set(factory_errors) | set(intents) | open_issue_ids
+    details: dict[int, dict[str, Any]] = {}
     labels_by_issue, label_errors = _worklink_issue_labels(
-        run, chainlink_bin, candidates
+        run, chainlink_bin, candidates, details=details,
     )
     selected = (
         explicit
         if explicit
         else (
             set(states)
+            | set(factories)
+            | set(factory_errors)
             | set(intents)
             | set(label_errors)
             | {
@@ -257,6 +310,7 @@ def worklink_status(
     rows: list[WorklinkStatus] = []
     for issue_id in sorted(selected):
         state = states.get(issue_id)
+        factory = factories.get(issue_id) if state is None else None
         labels = labels_by_issue.get(issue_id)
         in_progress = None if labels is None else "worklink:in-progress" in labels
         disagreement = None
@@ -267,6 +321,39 @@ def worklink_status(
             elif not in_progress:
                 disagreement = "run state present but worklink:in-progress label absent"
             elapsed = elapsed_seconds(state, now=now)
+        elif issue_id in factory_errors:
+            classification = "unknown"
+            disagreement = "; ".join(
+                f"factory record {failure.path}: {failure.reason}"
+                for failure in factory_errors[issue_id]
+            )
+            elapsed = None
+        elif factory is not None:
+            phase = factory.controller_phase
+            parked = phase in {"parked", "needs-human"} or (
+                factory.status is not None and factory.status.is_parked
+            )
+            active = phase in LIVE_CONTROLLER_PHASES and not parked
+            if parked:
+                classification = "parked"
+            elif active:
+                classification = "running" if factory_process_is_alive(factory) else "orphaned"
+            elif phase in RETAINED_CONTROLLER_PHASES:
+                classification = phase
+            else:
+                classification = "unknown"
+                disagreement = f"unknown factory controller phase: {phase}"
+            if in_progress is None:
+                detail = f"labels unavailable: {label_errors[issue_id]}"
+            elif active and not in_progress:
+                detail = "factory record active but worklink:in-progress label absent"
+            elif in_progress and not active:
+                detail = "worklink:in-progress label present but no active factory record"
+            else:
+                detail = None
+            if detail:
+                disagreement = f"{disagreement}; {detail}" if disagreement else detail
+            elapsed = _factory_elapsed(factory, details.get(issue_id, {}), now=now)
         elif in_progress:
             classification = "unrecorded"
             disagreement = "worklink:in-progress label present but run state absent"
@@ -296,8 +383,23 @@ def worklink_status(
                 state=state,
                 elapsed_s=elapsed,
                 disagreement=disagreement,
+                factory_record=factory,
+                factory_run_id=factory.run_id if factory is not None else (
+                    factory_errors[issue_id][0].path.stem
+                    if state is None and issue_id in factory_errors else None
+                ),
             )
         )
+    # A corrupt source-named file cannot safely be assigned to its numeric key.
+    # Keep the diagnostic visible, even when there are no discoverable issues.
+    for failure in listing.failures:
+        if failure.issue_id is None:
+            rows.append(WorklinkStatus(
+                issue_id=None, classification="unknown", label_in_progress=None,
+                state=None, elapsed_s=None,
+                disagreement=f"factory record {failure.path}: {failure.reason}",
+                factory_run_id=failure.path.stem,
+            ))
     return rows
 
 

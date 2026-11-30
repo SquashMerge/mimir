@@ -60,6 +60,8 @@ _PROVIDER_CLI_CASES = frozenset({
     "test_stop_cli_no_live_run_is_successful_noop",
     "test_stop_cli_reports_rejected_factory_identity",
     "test_stop_cli_refuses_unverified_live_leaf",
+    "test_status_factory_cli_shows_source_run_and_existing_columns",
+    "test_status_leaf_cli_output_is_unchanged",
 })
 
 
@@ -1155,6 +1157,287 @@ def test_status_classifies_all_states_and_disagreements(tmp_path: Path) -> None:
             for issue_id in range(1, 6)
         ],
     ]
+
+
+@pytest.fixture
+def status_factory_record(tmp_path: Path) -> FactoryRunRecord:
+    record = FactoryRunRecord(
+        run_id="989", issue_id=7, attempt=6, repository="owner/repo",
+        base_ref="main", branch="feature/989", launcher="/opt/factory.js",
+        sandbox=str(tmp_path / ".factory-sandboxes" / "989"),
+        session="ses_status", opencode_session_id="ses_status",
+        handle=LaunchHandle(
+            substrate="opencode_daemon", identifier="ses_status",
+            opencode_session_id="ses_status", launch_generation="generation",
+        ),
+        status=None, observed_at="2026-11-30T00:23:00Z",
+        controller_phase="running",
+        source_reference="https://github.com/owner/repo/issues/989",
+        session_checkout=str(tmp_path),
+    )
+    _write_status_factory_record(tmp_path, record)
+    return record
+
+
+def _write_status_factory_record(home: Path, record: FactoryRunRecord) -> None:
+    # These are read-path tests; do not involve the controller's writer locks.
+    path = home / "state/worklink/factory-runs" / f"{record.run_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record.to_json()))
+
+
+def _factory_status_runner(*, labels: list[str] | None = None):
+    from mimir_cultivate.worklink.claims import ClaimRecord
+
+    claim = ClaimRecord(7, 6, "worker", datetime(2026, 11, 30, tzinfo=UTC))
+
+    def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        # No open issues: retained factory records must participate in discovery.
+        payload = [] if args[2] == "list" else {
+            "id": int(args[3]),
+            "labels": labels if labels is not None else ["worklink:epic", "worklink:in-progress"],
+            "comments": [{"content": claim.to_comment()}],
+        }
+        assert args[1:3] in (["issue", "list"], ["issue", "show"])
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+    return runner
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_status_factory_source_record_running(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, explicit: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mimir_cultivate.worklink.control as control
+
+    def no_lock(*args, **kwargs):
+        pytest.fail("status must not acquire locks")
+
+    for name in ("_claim_mutex", "factory_checkout_interlock", "factory_issue_resource_lock"):
+        monkeypatch.setattr(control, name, no_lock)
+    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    rows = worklink_status(
+        tmp_path, issue_ids=[7] if explicit else [], runner=_factory_status_runner(),
+        now=datetime(2026, 11, 30, 0, 25, tzinfo=UTC),
+    )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.issue_id == 7
+    assert row.classification == "running"
+    assert row.state is None
+    assert row.factory_record == status_factory_record
+    assert row.factory_record.attempt == 6
+    assert row.factory_run_id == "989"
+    assert row.elapsed_s == 1500  # Claim start, not the 00:23 observation.
+    assert row.disagreement is None
+    assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("phase,needs_human", [("parked", False), ("needs-human", False), ("running", True)])
+def test_status_factory_parked(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, phase: str, needs_human: bool,
+) -> None:
+    from mimir_cultivate.worklink.factory_state import FactoryStatus
+
+    status = FactoryStatus(
+        run_id="989", valid=True, sandbox_path=status_factory_record.sandbox, status="needs-human",
+    ) if needs_human else None
+    _write_status_factory_record(tmp_path, replace(status_factory_record, controller_phase=phase, status=status))
+    row = worklink_status(tmp_path, runner=_factory_status_runner(labels=["worklink:epic"]))[0]
+    assert row.classification == "parked"
+    assert row.factory_run_id == "989"
+    assert row.disagreement is None
+
+
+@pytest.mark.parametrize("driver", ["daemon", "local"])
+def test_status_factory_dead_driver_is_orphaned(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, driver: str,
+) -> None:
+    record = replace(status_factory_record, children_reaped=True)
+    if driver == "local":
+        record = replace(
+            record, session=None, opencode_session_id=None, lock_session=None,
+            handle=LaunchHandle(substrate="local_subprocess", identifier="999999999",
+                                shim_pid=999_999_999, process_start_ticks=1),
+        )
+    _write_status_factory_record(tmp_path, record)
+    row = worklink_status(tmp_path, runner=_factory_status_runner())[0]
+    assert row.classification == "orphaned"
+    assert row.disagreement is None
+
+
+@pytest.mark.parametrize("labels,disagreement", [
+    ([], "factory record active but worklink:in-progress label absent"),
+    (None, "labels unavailable: offline"),
+])
+def test_status_factory_label_disagreement(
+    tmp_path: Path, status_factory_record: FactoryRunRecord,
+    labels: list[str] | None, disagreement: str,
+) -> None:
+    def offline(args):
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="offline")
+
+    row = worklink_status(
+        tmp_path, issue_ids=[7],
+        runner=offline if labels is None else _factory_status_runner(labels=labels),
+    )[0]
+    assert row.classification == "running"
+    assert row.disagreement == disagreement
+
+
+def test_status_factory_inactive_label_disagreement(
+    tmp_path: Path, status_factory_record: FactoryRunRecord,
+) -> None:
+    _write_status_factory_record(tmp_path, replace(status_factory_record, controller_phase="parked"))
+    row = worklink_status(tmp_path, runner=_factory_status_runner())[0]
+    assert row.classification == "parked"
+    assert row.disagreement == "worklink:in-progress label present but no active factory record"
+
+
+def test_status_factory_newest_attempt_wins(
+    tmp_path: Path, status_factory_record: FactoryRunRecord,
+) -> None:
+    older = replace(
+        status_factory_record, run_id="chainlink-7", attempt=5, controller_phase="parked",
+        sandbox=str(tmp_path / ".factory-sandboxes" / "chainlink-7"),
+    )
+    _write_status_factory_record(tmp_path, older)
+    row = worklink_status(tmp_path, runner=_factory_status_runner())[0]
+    assert row.classification == "running"
+    assert row.factory_run_id == "989"
+
+
+def test_status_epic_without_any_record_is_still_unrecorded(tmp_path: Path) -> None:
+    row = worklink_status(tmp_path, issue_ids=[7], runner=_factory_status_runner())[0]
+    assert row.classification == "unrecorded"
+    assert row.disagreement == "worklink:in-progress label present but run state absent"
+    assert row.factory_record is None
+    assert row.factory_run_id is None
+
+
+@pytest.mark.parametrize("with_label", [False, True])
+def test_status_factory_malformed_record_is_unknown(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, with_label: bool,
+) -> None:
+    path = tmp_path / "state/worklink/factory-runs/989.json"
+    payload = status_factory_record.to_json()
+    payload["version"] = 999
+    path.write_text(json.dumps(payload))
+    row = worklink_status(
+        tmp_path, runner=_factory_status_runner(labels=["worklink:in-progress"] if with_label else []),
+    )[0]
+    assert row.issue_id == 7
+    assert row.classification == "unknown"
+    assert row.factory_run_id == "989"
+    assert "unsupported factory record version" in row.disagreement
+    assert str(path) in row.disagreement
+
+
+@pytest.mark.parametrize("key", ["chainlink-7", "989"])
+def test_status_factory_unparseable_record_does_not_guess_source_issue(tmp_path: Path, key: str) -> None:
+    path = tmp_path / "state/worklink/factory-runs" / f"{key}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("corrupt")
+    rows = worklink_status(tmp_path, runner=_factory_status_runner(labels=[]))
+    assert len(rows) == 1
+    assert rows[0].issue_id == (7 if key == "chainlink-7" else None)
+    assert rows[0].classification == "unknown"
+    assert rows[0].factory_run_id == key
+    assert "factory record is malformed" in rows[0].disagreement
+
+
+def test_status_factory_unreadable_record_is_unknown(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mimir_cultivate.worklink.factory_state as factory_state
+
+    original = factory_state.os.open
+
+    def unreadable(path, *args, **kwargs):
+        if Path(path).name == "989.json":
+            raise PermissionError("unreadable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(factory_state.os, "open", unreadable)
+    rows = worklink_status(tmp_path, runner=_factory_status_runner(labels=[]))
+    assert len(rows) == 1
+    assert rows[0].classification == "unknown"
+    assert "factory record cannot be read" in rows[0].disagreement
+
+
+def test_status_factory_directory_read_error_is_unknown(tmp_path: Path) -> None:
+    directory = tmp_path / "state/worklink/factory-runs"
+    directory.parent.mkdir(parents=True)
+    directory.write_text("not a directory")
+    rows = worklink_status(tmp_path, runner=_factory_status_runner(labels=[]))
+    assert len(rows) == 1
+    assert rows[0].classification == "unknown"
+    assert "factory record directory" in rows[0].disagreement
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_status_factory_does_not_change_leaf_row(
+    tmp_path: Path, status_factory_record: FactoryRunRecord,
+    corrupt: bool,
+) -> None:
+    from mimir_cultivate.worklink.control import WorklinkStatus
+
+    now = datetime.now(UTC)
+    state = _state(tmp_path, 7, os.getpid(), ticks=process_start_ticks(os.getpid()), started_at=now)
+    if corrupt:
+        path = tmp_path / "state/worklink/factory-runs/989.json"
+        payload = status_factory_record.to_json()
+        payload["version"] = 999
+        path.write_text(json.dumps(payload))
+    row = worklink_status(tmp_path, runner=_factory_status_runner(), now=now)[0]
+    assert row == WorklinkStatus(7, "running", True, state, 0)
+
+
+@pytest.mark.parametrize("use_checkout", [False, True])
+def test_status_factory_cli_shows_source_run_and_existing_columns(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], use_checkout: bool,
+) -> None:
+    import mimir_cultivate.worklink.control as control
+
+    if not use_checkout:
+        _write_status_factory_record(tmp_path, replace(status_factory_record, session_checkout=None))
+    monkeypatch.setattr(control, "_runner", lambda *a: _factory_status_runner())
+    with pytest.raises(SystemExit) as exc:
+        main(["worklink", "status", "7", "--home", str(tmp_path)])
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert output.splitlines()[0] == (
+        "ISSUE  STATE       ATTEMPT  BACKEND           BRANCH                    CHECKOUT  ELAPSED"
+    )
+    assert output.splitlines()[1].split()[:6] == [
+        "7", "running", "6", "feature_factory", "feature/989",
+        str(tmp_path) if use_checkout else status_factory_record.sandbox,
+    ]
+    assert "factory run: 989" in output
+    assert "disagreement" not in output
+
+
+def test_status_leaf_cli_output_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mimir_cultivate.worklink.control as control
+
+    _state(tmp_path, 7, os.getpid(), ticks=process_start_ticks(os.getpid()),
+           started_at=datetime.now(UTC) - timedelta(minutes=2))
+    monkeypatch.setattr(control, "_runner", lambda *a: _factory_status_runner())
+    monkeypatch.setattr(control, "elapsed_seconds", lambda *a, **kw: 120)
+    with pytest.raises(SystemExit) as exc:
+        main(["worklink", "status", "7", "--home", str(tmp_path)])
+    assert exc.value.code == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "ISSUE  STATE       ATTEMPT  BACKEND           BRANCH                    CHECKOUT  ELAPSED"
+    assert lines[1] == (
+        f"{7:<6} {'running':<11} {'2':<8} {'opencode':<17} "
+        f"{'issue/7-a2':<25} {'/repo/.worklink/7-2':<9} 0:02:00"
+    )
 
 
 @pytest.mark.parametrize("content", ['{"issue": 4, "attempt": 1}', "", "corrupt"])
