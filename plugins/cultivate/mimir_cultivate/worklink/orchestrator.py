@@ -4981,6 +4981,8 @@ class WorklinkRunner:
                         raise WorklinkError("factory absent lock unexpectedly reports a host owner")
                     if (
                         host_identity is not None and observed and successful_host_turn()
+                        and not _factory_lock_refusal(wait_task.result(), host=factory_record.host,
+                            run_id=factory_record.run_id, status=status, session=host_identity)
                         and status.status == "running" and status.terminal_result is None
                         and status.lock == "absent" and status.lock_session is None
                         and status.dead_lock is False
@@ -4988,6 +4990,7 @@ class WorklinkRunner:
                         # Classify an ended driver before arming lock startup again.
                         # A live turn, foreign owner, dead/stale lock or historical
                         # terminal result must keep the existing supervision path.
+                        # Explicit lock refusals retain their existing handler below.
                         return await park_for_reason(status, "", clean_driver_stop=True)
                     if host_identity is not None:
                         owned = status.lock == "fresh" and not status.dead_lock and status.lock_session == host_identity
