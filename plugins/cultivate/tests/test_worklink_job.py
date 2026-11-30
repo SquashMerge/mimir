@@ -86,6 +86,38 @@ async def service(tmp_path):
                     await until(lambda: not _alive(witness))
 
 
+@pytest.fixture
+def service_clock(tmp_path, monkeypatch):
+    """Advance only the job service's loop clock, after the test arms expiry."""
+    trigger = tmp_path / "expire-deadline"
+    spawn = asyncio.create_subprocess_exec
+    entrypoint = "from mimir_cultivate.worklink.jobs import service_main; service_main()"
+    controlled_entrypoint = textwrap.dedent(f"""
+        import asyncio
+        import json
+        from pathlib import Path
+        import sys
+        from mimir_cultivate.worklink.jobs import serve
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            trigger = Path({str(trigger)!r})
+            loop.time = lambda: clock() + (120 if trigger.exists() else 0)
+            await serve(json.loads(sys.stdin.buffer.readline(262144)))
+
+        asyncio.run(main())
+    """)
+
+    async def start(*argv, **kwargs):
+        if argv == (sys.executable, "-I", "-c", entrypoint):
+            argv = (*argv[:3], controlled_entrypoint)
+        return await spawn(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    return trigger
+
+
 async def start_job(reference, tmp_path, code="print('complete')", **extra):
     return await jobs.rpc(reference, "start", argv=[sys.executable, "-c", code],
                           cwd=str(tmp_path), tier="medium", **extra)
@@ -552,13 +584,12 @@ async def test_worklink_job_nested_installed_heavy_helper_does_not_deadlock(
 
 @pytest.mark.parametrize("ending", ["cancel", "session", "deadline"])
 async def test_worklink_job_ending_kills_escaped_descendant_and_releases_lease(
-    service, tmp_path, lease_env, ending,
+    service, tmp_path, lease_env, service_clock, ending,
 ):
     relay = LeaseRelay(lease_env)
     await relay.start()
     child = tmp_path / "child.json"
-    sid, reference, _ = await service(environment={**lease_env, **relay.env},
-                                      deadline_s=2 if ending == "deadline" else 60)
+    sid, reference, _ = await service(environment={**lease_env, **relay.env}, deadline_s=60)
     # A double-forked setsid child exercises the service's subreaper, not just
     # the command's process group.
     code = (
@@ -576,7 +607,10 @@ async def test_worklink_job_ending_kills_escaped_descendant_and_releases_lease(
     witness = None
     try:
         job = await start_job(reference, tmp_path, code)
-        await until(lambda: child.exists() and child.stat().st_size > 0)
+        try:
+            await until(lambda: child.exists() and child.stat().st_size > 0)
+        except TimeoutError:
+            pytest.fail("escaped descendant witness startup: child.json was not written within 8 s")
         witness = json.loads(child.read_text())
         assert _alive(witness)
         if ending == "cancel":
@@ -585,7 +619,14 @@ async def test_worklink_job_ending_kills_escaped_descendant_and_releases_lease(
         elif ending == "session":
             await jobs.session_jobs(tmp_path / "controller.json", sid, close=True)
         else:
-            await until(lambda: not _alive([reference["pid"], reference["ticks"]]))
+            # The real wait_for deadline is already scheduled. Move its clock
+            # past expiry only after the double-forked witness is known alive.
+            service_clock.touch()
+            try:
+                await until(lambda: not _alive([reference["pid"], reference["ticks"]]))
+            except TimeoutError:
+                assert not _alive(witness), "escaped descendant survived service deadline expiry"
+                pytest.fail("job service did not exit after deadline expiry")
         assert not _alive(witness)
         # A fresh large holder proves BOTH slots were freed, not just telemetry.
         next_holder = await asyncio.wait_for(holder(lease_env), 8)
