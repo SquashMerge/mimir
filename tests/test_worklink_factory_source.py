@@ -69,6 +69,40 @@ def test_factory_source_binding_preserves_chainlink_only_contract():
     assert not factory_work_item_admitted(request, {"run_id": "chainlink-8"})
 
 
+@pytest.mark.parametrize("reference, accepted", [
+    ("https://github.com/SquashMerge/Trellis/issues/989", True),
+    ("https://github.com/other/trellis/issues/989", False),
+    ("https://github.com/squashmerge/other/issues/989", False),
+    ("https://github.com/squashmerge/trellis/issues/990", False),
+    ("https://github.com/squashmerge/trellis/Issues/989", False),
+    ("https://example.com/squashmerge/trellis/issues/989", False),
+    ("https://github.com/squashmerge/trellis/issues/989?x=1", False),
+    ("https://github.com/squashmerge/trellis/issues/989#x", False),
+    ("https://github.com/squashmerge/trellis/issues/989/", False),
+])
+def test_factory_source_legacy_url_comparison(tmp_path, monkeypatch, reference, accepted):
+    from mimir_cultivate.worklink import identities
+
+    monkeypatch.setattr(identities, "get_identities",
+        lambda: SimpleNamespace(mimir_uid=os.geteuid()))
+    checkout = tmp_path / "7-1" / "checkout"
+    checkout.mkdir(parents=True)
+    checkout.parent.chmod(0o750)
+    binding = checkout.parent / "factory-source.json"
+    binding.write_text(json.dumps({
+        "issue_id": 7, "attempt": 1, "run_id": "989", "source_reference": SOURCE,
+    }))
+    binding.chmod(0o640)
+    assert admitted_source_run(checkout, 7, 1, "989", reference) is accepted
+    assert feature_request_matches(
+        f"--autonomous --max-retries 5 {reference}", 7, json.dumps(source_item()),
+    ) is accepted
+    request = {"issue": 7, "attempt": 1, "path": str(checkout),
+               "request": {"kind": "epic", "text": f"--autonomous --max-retries 5 {reference}"}}
+    item = source_item(source={**source_item()["source"], "url": reference})
+    assert factory_work_item_admitted(request, item) is accepted
+
+
 @pytest.mark.parametrize("reference", [SOURCE + "\nextra", SOURCE + " extra", "../989"])
 def test_factory_source_feature_text_denies_invalid_reference(reference):
     from mimir_cultivate.worklink.backends.feature_factory import FactoryContractError, FeatureFactoryBackend
@@ -282,6 +316,9 @@ def test_factory_source_record_denies_noncanonical_run_id(tmp_path, run_id):
 
 @pytest.mark.parametrize("description", [
     None, f"External: github_issues:squashmerge/trellis#989 {SOURCE}",
+    "External: github_issues:squashmerge/trellis#989 https://github.com/SquashMerge/Trellis/issues/989",
+    "External: github_issues:squashmerge/trellis#989 https://github.com/other/trellis/issues/989",
+    "External: github_issues:squashmerge/trellis#989 https://github.com/squashmerge/other/issues/989",
     f"External: github_issues:squashmerge/trellis#990 {SOURCE}/different",
     "missing-private-boundary",
 ])
@@ -303,7 +340,10 @@ def test_factory_source_recovery_requires_same_leaf_source(tmp_path, monkeypatch
         retained=record, launcher=Path(record.launcher), repo_slug=record.repository,
         base="main", command_runner=lambda args: subprocess.CompletedProcess(
             args, 0, "https://github.com/owner/repo.git", ""))
-    if Path(record.sandbox).is_relative_to(root) and description is not None and description.endswith(SOURCE):
+    if Path(record.sandbox).is_relative_to(root) and description is not None and description in {
+        f"External: github_issues:squashmerge/trellis#989 {SOURCE}",
+        "External: github_issues:squashmerge/trellis#989 https://github.com/SquashMerge/Trellis/issues/989",
+    }:
         assert orchestrator._verify_factory_recovery_target(**invocation) == Path(record.sandbox)
     else:
         with pytest.raises(orchestrator.WorklinkError, match="issue identity|private ownership-transfer"):

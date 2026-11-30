@@ -139,6 +139,71 @@ def test_read_normalizes_the_thread() -> None:
     assert [c.body for c in issue.comments] == ["please triage"]
 
 
+@pytest.mark.parametrize("path", ["list", "thread"])
+def test_github_reported_casing_preserves_normalized_ref(path: str) -> None:
+    repo = "squashmerge/trellis"
+    url = "https://github.com/SquashMerge/trellis/issues/989"
+    exchanges = read_exchange("list_assigned" if path == "list" else "attest_trusted")
+    if path == "list":
+        exchanges[0]["request"]["url"] = exchanges[0]["request"]["url"].replace("acme/widgets", repo)
+        node = exchanges[0]["response"]["json"][0]
+        node.update(number=989, html_url=url)
+        exchanges[0]["response"]["json"] = [node]
+    else:
+        exchanges[0]["request"]["json"]["variables"].update(owner="squashmerge", name="trellis", number=989)
+        exchanges[0]["response"]["json"]["data"]["repository"]["issue"].update(number=989, url=url)
+        assert "number url title" in exchanges[0]["request"]["json"]["query"]
+    transport = ReplayTransport(exchanges)
+    adapter = build_adapter(
+        ADAPTER, TrackerAdapterConfig(name=ADAPTER, repos=(repo,)), ENV, transport,
+    )
+    issue = adapter.list_assigned()[0][0] if path == "list" else adapter.read(f"{repo}#989")
+    assert issue.url == url
+    assert issue.ref == "squashmerge/trellis#989"
+    assert issue.stable_id == "9042"
+    if path == "thread":
+        from mimir_cultivate.tracker.attest import attestation_for
+
+        decision = delivery_decision(issue, adapter.trust)
+        assert decision.cutoff is not None
+        assert attestation_for(
+            issue, decision, "triage", decision.cutoff.id,
+            url="https://github.com/squashmerge/trellis/issues/989",
+        ).trusted is True
+    transport.finish()
+
+
+@pytest.mark.parametrize("path", ["list", "thread"])
+@pytest.mark.parametrize("url", [
+    None, 42, "",
+    "https://github.com/other/widgets/issues/42",
+    "https://github.com/acme/renamed/issues/42",
+    "https://github.com/acme/widgets/issues/43",
+    "https://example.com/acme/widgets/issues/42",
+    "https://github.com/acme/widgets/issues/42?x=1",
+    "https://github.com/acme/widgets/issues/42#fragment",
+    "https://github.com/acme/widgets/issues/42?",
+    "https://github.com/acme/widgets/issues/42#",
+    "https://github.com/acme/widgets/pulls/42",
+    "https://github.com/acme/widgets/issues/042",
+    "https://github.com/acme/widgets/issues/42/",
+    "http://github.com/acme/widgets/issues/42",
+    "https://github.com:443/acme/widgets/issues/42",
+    "https://github.com/acme/widgets/extra/issues/42",
+])
+def test_reported_url_must_name_configured_github_issue(path: str, url: Any) -> None:
+    exchanges = read_exchange("list_assigned" if path == "list" else "attest_trusted")
+    if path == "list":
+        exchanges[0]["response"]["json"][0]["html_url"] = url
+        issues, complete = inline(exchanges)[1].list_assigned()
+        assert [i.ref for i in issues] == ["acme/widgets#44"]
+        assert complete is False
+    else:
+        exchanges[0]["response"]["json"]["data"]["repository"]["issue"]["url"] = url
+        with pytest.raises(TrackerUnavailable, match="malformed_payload"):
+            inline(exchanges)[1].read(REF)
+
+
 def test_read_records_one_activity_per_rename_and_per_edit() -> None:
     issue = make(ReplayTransport.from_fixture(ADAPTER, "attest_untrusted_title_edit")).read(REF)
     assert [(a.kind, a.actor_id) for a in issue.activities if a.kind == "title_edit"] == [
@@ -345,6 +410,8 @@ def test_a_url_that_is_not_a_safe_issue_url_is_never_emitted() -> None:
     ref = f"{repo}#42"
     listing = read_exchange("list_assigned")
     listing[0]["request"]["url"] = listing[0]["request"]["url"].replace("acme/widgets", repo)
+    for node in listing[0]["response"]["json"]:
+        node["html_url"] = f"https://github.com/{repo}/issues/{node['number']}"
     transport = ReplayTransport(listing)
     adapter = build_adapter(
         ADAPTER, TrackerAdapterConfig(name=ADAPTER, repos=(repo,)), ENV, transport
@@ -352,6 +419,9 @@ def test_a_url_that_is_not_a_safe_issue_url_is_never_emitted() -> None:
     assert adapter.list_assigned() == ([], False)
     thread = read_exchange()
     thread[0]["request"]["json"]["variables"].update(owner="a" * 200, name="b" * 200)
+    thread[0]["response"]["json"]["data"]["repository"]["issue"]["url"] = (
+        f"https://github.com/{repo}/issues/42"
+    )
     adapter = build_adapter(
         ADAPTER,
         TrackerAdapterConfig(name=ADAPTER, repos=(repo,)),

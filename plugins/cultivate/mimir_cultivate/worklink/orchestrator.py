@@ -4240,7 +4240,7 @@ class WorklinkRunner:
             environ=epic_environment)
         if retained.source_reference is not None:
             from .backends.feature_factory import (
-                REQUIREMENTS_REMEDY, resolve_worklink_source, unresolved_source_run_id,
+                source_requirements_remedy, resolve_worklink_source, unresolved_source_run_id,
             )
             original = await _await_factory_control(
                 resolve_worklink_source, operator_checkout, retained.source_reference,
@@ -4258,7 +4258,8 @@ class WorklinkRunner:
                 if unresolved_source_run_id(retained.source_reference) != retained.run_id:
                     raise WorklinkError(
                         f"requirements unavailable for retained factory run {retained.run_id}: "
-                        f"the original reference no longer resolves to this run; {REQUIREMENTS_REMEDY}"
+                        f"the original reference no longer resolves to this run; "
+                        f"{source_requirements_remedy(retained.source_reference)}"
                     )
                 item["source_unresolved"] = True
             item.update(run_id=retained.run_id, worklink_issue_id=retained.issue_id,
@@ -5317,11 +5318,13 @@ class WorklinkRunner:
         if status.is_parked:
             self._archive_factory_park(claim_record, factory_record)
             diagnosis = factory_record.controller_error or "factory run is parked"
+            source_remedy = None
             if factory_record.source_reference is not None and (
                 factory_record.source_unresolved or "requirements unavailable" in diagnosis
             ):
-                from .backends.feature_factory import REQUIREMENTS_REMEDY
-                diagnosis += f"; requirements unavailable for {factory_record.source_reference}; {REQUIREMENTS_REMEDY}"
+                from .backends.feature_factory import source_requirements_remedy
+                source_remedy = source_requirements_remedy(factory_record.source_reference)
+                diagnosis += f"; {source_remedy}"
             park_report = (
                 f"{diagnosis}; control-plane snapshot: {status.park_snapshot}"
                 if status.park_snapshot is not None
@@ -5361,6 +5364,7 @@ class WorklinkRunner:
                 self.home, kind="factory_needs_human", issue=issue,
                 run_id=factory_record.run_id, attempt=factory_record.attempt,
                 factory_record=factory_record,
+                reason=source_remedy,
             )
             return result
         if status.status in {"blocked", "partial"}:
@@ -5652,11 +5656,13 @@ def _verify_factory_recovery_target(
     base: str,
     command_runner: Runner,
 ) -> Path:
+    from ..tracker.urls import issue_urls_equal
+
     source = parse_external_record(issue.description)
     if (retained.issue_id != issue.issue_id
             or retained.source_reference is None and retained.run_id not in factory_record_run_ids(issue.issue_id)
             or retained.source_reference is not None and (
-                source is None or source.url != retained.source_reference)):
+                source is None or not issue_urls_equal(source.url, retained.source_reference))):
         raise WorklinkError("retained factory issue identity does not match recovery request")
     if source is not None and retained.source_reference is None:
         raise WorklinkError(
@@ -8239,7 +8245,7 @@ def _record_factory_milestone(
                 # The delivery kind, not an optional/stale factory projection,
                 # defines the receipt validator's status contract.
                 "status": stop_status,
-                "reason": (
+                "reason": reason or (
                     factory_reason
                     if isinstance(factory_reason, str) and factory_reason.strip()
                     else None

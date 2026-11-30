@@ -8,6 +8,7 @@ rendered. The host, not this module, compares that prompt with the emitted one.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -28,6 +29,7 @@ from .adapters import build_adapter
 from .prompts import render_prompt
 from .thread import Decision, TrackerIssue, delivery_decision
 from .transport import TrackerUnavailable
+from .urls import issue_urls_equal
 
 REFUSED = ItemAttestation(False)
 UNAVAILABLE = ItemAttestation(None)
@@ -80,7 +82,7 @@ def attestation_for(
 ) -> ItemAttestation:
     """Turn a delivery ``decision`` into the verdict for the item naming ``event_id``.
 
-    When ``url`` is given the issue's canonical url must equal it. Pure: no
+    When ``url`` is given it must name the same URL (GitHub repo casing aside). Pure: no
     network access, so the contract harness can reuse it on a decision it already made.
     """
 
@@ -90,9 +92,13 @@ def attestation_for(
         decision.kind != "deliver"
         or decision.cutoff is None
         or decision.cutoff.id != event_id
-        or (url is not None and issue.url != url)
+        or (url is not None and not issue_urls_equal(issue.url, url))
     ):
         return REFUSED
+    # In-flight poller payloads can still carry the old spelling. The host compares
+    # the whole rendered prompt, so attest that spelling without rewriting records.
+    if url is not None:
+        issue = replace(issue, url=url)
     return ItemAttestation(
         True, actor=decision.cutoff.actor_id, prompt=render_prompt(kind, issue, env=env)
     )

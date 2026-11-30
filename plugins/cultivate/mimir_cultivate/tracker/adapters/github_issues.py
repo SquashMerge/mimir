@@ -13,12 +13,11 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from mimir.poller_tracker import safe_url
-
 from ..config import TrackerAdapterConfig
 from ..record import REF_PATTERNS
 from ..thread import Activity, Comment, TrackerIssue, activity_id, parse_timestamp
 from ..transport import TrackerTransport, TrackerUnavailable, unavailable_for_status
+from ..urls import github_issue_url
 from .base import REQUEST_TIMEOUT_SECONDS, ActionResult, TrackerAdapter
 
 ADAPTER = "github_issues"
@@ -29,7 +28,7 @@ _ACTOR_ID = re.compile(r"[a-z0-9-]{1,39}(\[bot\])?")
 _EDITS = "userContentEdits(first:100){totalCount pageInfo{hasNextPage} nodes{id editedAt editor{__typename login}}}"
 _QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
-    "{issue(number:$number){id databaseId number title body state createdAt author{__typename login} "
+    "{issue(number:$number){id databaseId number url title body state createdAt author{__typename login} "
     f"lastEditedAt {_EDITS} assignees(first:20){{nodes{{__typename login}}}} "
     "timelineItems(first:100, itemTypes:[ASSIGNED_EVENT, ISSUE_COMMENT, RENAMED_TITLE_EVENT])"
     "{totalCount pageInfo{hasNextPage} nodes{__typename "
@@ -231,7 +230,7 @@ class GithubIssuesAdapter:
         except ValueError:
             return None
         ref = f"{repo}#{number}"
-        url = _canonical_url(repo, number, ref)
+        url = github_issue_url(item.get("html_url"), ref)
         if url is None:
             return None
         return TrackerIssue(
@@ -248,7 +247,7 @@ class GithubIssuesAdapter:
         if not _is_positive_int(database_id):
             raise ValueError("issue has no database id")
         ref = f"{repo}#{number}"
-        url = _canonical_url(repo, number, ref)
+        url = github_issue_url(node.get("url"), ref)
         if url is None:
             raise ValueError("no canonical url")
         state = node["state"]
@@ -323,11 +322,6 @@ class GithubIssuesAdapter:
 
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _canonical_url(repo: str, number: int, ref: str) -> str | None:
-    url = f"https://github.com/{repo}/issues/{number}"
-    return url if safe_url(url, ref) == url else None
 
 
 def _connection_truncated(connection: Mapping[str, Any]) -> bool:

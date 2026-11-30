@@ -6851,7 +6851,7 @@ def _run_factory_preflight_case(
     return result, launched, verified_tokens, commands
 
 
-_SOURCE_URL = "https://github.com/squashmerge/trellis/issues/989"
+_SOURCE_URL = "https://github.com/SquashMerge/trellis/issues/989"
 _SOURCE_DESCRIPTION = f"\nExternal: github_issues:squashmerge/trellis#989 {_SOURCE_URL}"
 
 
@@ -6899,7 +6899,8 @@ def _source_resolver_fixture(tmp_path, monkeypatch, *, passthrough=False):
     prefix = '[ -n "$MIMIR_WORK_ITEM_JSON" ] && { printf %s "$MIMIR_WORK_ITEM_JSON"; exit 0; }; ' if passthrough else ""
     return prefix + (
         'case "$FACTORY_INPUT" in '
-        + shlex.quote(_SOURCE_URL) + '|989|"#989") n=989;; *) exit 0;; esac; '
+        'https://github.com/SquashMerge/trellis/issues/*) n=${FACTORY_INPUT##*/};; '
+        '989|"#989") n=989;; *) exit 0;; esac; '
         'gh issue view "$n" --json number,title,body,url'
     )
 
@@ -7043,8 +7044,17 @@ def test_factory_source_resolve_no_payload_parks_with_remedy(tmp_path, monkeypat
     )
     assert specs[0].session_request.text.endswith(_SOURCE_URL)
     assert result.status == "needs-human", result.reason
-    assert "add an external source issue" in result.reason
-    assert "MIMIR_WORK_ITEM_JSON passthrough" in transitions[0]["reason"]
+    expected = (
+        f"the repository resolver returned no requirements for {_SOURCE_URL}; "
+        "check that the resolver accepts that reference form"
+    )
+    from mimir_cultivate.worklink.dispatch_failures import dispatch_failure_state_dir, load_failure_state
+    incident, = load_failure_state(dispatch_failure_state_dir(tmp_path))["factory_transitions"].values()
+    assert incident["kind"] == "factory_needs_human"
+    for message in (result.reason, transitions[0]["reason"], incident["reason"]):
+        assert expected in message
+        assert "add an external source issue" not in message
+        assert "MIMIR_WORK_ITEM_JSON passthrough" not in message
 
 
 @pytest.mark.parametrize("autonomous", [False, True])

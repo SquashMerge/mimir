@@ -148,6 +148,34 @@ def test_canonical_url_drift_is_refused(wire, home) -> None:
     assert attest_item(extras(), env_for(home)) == ItemAttestation(False)
 
 
+@pytest.mark.parametrize("recorded_url, trusted", [
+    ("https://github.com/squashmerge/trellis/issues/989", True),
+    ("https://github.com/SquashMerge/Trellis/issues/989", True),
+    ("https://github.com/other/trellis/issues/989", False),
+    ("https://github.com/squashmerge/other/issues/989", False),
+    ("https://github.com/squashmerge/trellis/issues/990", False),
+    ("https://github.com/squashmerge/trellis/Issues/989", False),
+    ("https://example.com/squashmerge/trellis/issues/989", False),
+    ("https://github.com/squashmerge/trellis/issues/989?x=1", False),
+    ("https://github.com/squashmerge/trellis/issues/989#x", False),
+])
+def test_existing_github_record_attests_with_reported_casing(wire, home, recorded_url, trusted):
+    from dataclasses import replace
+
+    (home / "worklink.yaml").write_text(
+        "tracker:\n  adapters:\n    github_issues:\n      repos: [squashmerge/trellis]\n"
+    )
+    current = issue(adapter="github_issues", ref="squashmerge/trellis#989",
+                    url="https://github.com/SquashMerge/trellis/issues/989")
+    wire(FakeAdapter(current))
+    result = attest_item(extras(adapter=current.adapter, ref=current.ref, url=recorded_url), env_for(home))
+    assert result.trusted is trusted
+    if trusted:
+        assert result.prompt == render_prompt("triage", replace(current, url=recorded_url))
+    else:
+        assert result == ItemAttestation(False)
+
+
 def test_issue_reporting_another_ref_is_refused(wire, home) -> None:
     wire(FakeAdapter(issue(ref="ENG-2")))
 
