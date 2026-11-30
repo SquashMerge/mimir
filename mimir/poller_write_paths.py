@@ -40,6 +40,13 @@ def refused_poller_write_paths(
             tree = ast.parse(script.read_text(encoding="utf-8"))
         except (OSError, SyntaxError, UnicodeError):
             continue
+        # Only the first string expression in these bodies is a docstring;
+        # other strings, including those nested in the same body, remain prompts.
+        docstrings = {
+            id(node.body[0].value) for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and ast.get_docstring(node, clean=False) is not None
+        }
         aliases: dict[str, str] = {"STATE_DIR": "$STATE_DIR"}
         # Common pattern: DRAFTS_DIR = STATE_DIR / "drafts", then an
         # f-string prompt interpolates {DRAFTS_DIR}. Resolve only simple
@@ -64,7 +71,7 @@ def refused_poller_write_paths(
                     else "{expression}" for part in node.values
                 ))
             elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                  and id(node) not in formatted_parts):
+                  and id(node) not in formatted_parts and id(node) not in docstrings):
                 fragments.append(node.value)
     declared = entry.get("agent_write_paths", ())
     if isinstance(declared, list):
