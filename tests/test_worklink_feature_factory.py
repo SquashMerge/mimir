@@ -1578,6 +1578,8 @@ def test_status_control_rejects_malformed_trailing_and_nonfinite_output(tmp_path
 
 
 def test_migrated_factory_consumers_have_finite_legacy_free_inventory() -> None:
+    import ast
+
     root = Path(__file__).parent.parent
     consumers = (
         "plugins/cultivate/mimir_cultivate/worklink/orchestrator.py",
@@ -1595,7 +1597,6 @@ def test_migrated_factory_consumers_have_finite_legacy_free_inventory() -> None:
     )
     forbidden = (
         '".opencode" / "factory"',
-        "run.json",
         "FactoryRunMetadata",
         "primary_factory",
         "has_concurrent_factory_session",
@@ -1604,6 +1605,35 @@ def test_migrated_factory_consumers_have_finite_legacy_free_inventory() -> None:
     for relative in consumers:
         source = (root / relative).read_text(encoding="utf-8")
         assert all(token not in source for token in forbidden), relative
+        if relative != "plugins/cultivate/mimir_cultivate/worklink/factory_state.py":
+            assert "run.json" not in source, relative
+            continue
+
+        # Status/ownership must still come from qualified factory controls.
+        # The pinned status schema has no post-merge verify stop reason or merge
+        # SHA, so diagnostics cross-check recorded verify evidence against the
+        # current manifest. Allow only this bounded, no-follow read, not a return
+        # to legacy manifest-based lifecycle/status discovery.
+        tree = ast.parse(source)
+        reads = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value == "run.json"
+        ]
+        assert len(reads) == 1
+        reason_reader, = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "factory_driver_stop_reason"
+        ]
+        calls = [
+            node for node in ast.walk(reason_reader)
+            if isinstance(node, ast.Call) and reads[0] in ast.walk(node)
+        ]
+        expected = ast.parse(
+            '_read_stop_evidence(sandbox, (".factory", record.run_id, "run.json"))',
+            mode="eval",
+        ).body
+        assert len(calls) == 1 and ast.dump(calls[0]) == ast.dump(expected)
+        assert source.count("run.json") == 1
 
 
 def test_control_environment_forwards_the_factory_publishing_identity(monkeypatch) -> None:
