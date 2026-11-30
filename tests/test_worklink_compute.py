@@ -98,13 +98,43 @@ async def test_daemon_observation_backs_off_to_a_bounded_interval(monkeypatch):
     assert max(sleeps) == compute._OBSERVE_INTERVAL_CAP_S
 
 
-def test_session_helper_timeout_outlasts_its_bounded_work():
-    """The executor's helper backstop is the shared constant and exceeds the 25 s cancel window."""
-    import inspect
-    from mimir_cultivate.worklink import daemon_config, worker_exec
+@pytest.mark.parametrize("sync_base", [False, True])
+def test_session_helper_timeout_outlasts_its_bounded_work(tmp_path, monkeypatch, sync_base):
+    """Ordinary helpers keep their backstop; explicit base sync gets its longer budget."""
+    from mimir_cultivate.worklink import daemon_config, daemon_service, worker_exec
+    from mimir_cultivate.worklink.worker_client import SESSION_BASE_SYNC_TIMEOUT_S
 
     assert daemon_config.SESSION_HELPER_TIMEOUT_S >= 120
-    assert "timeout=SESSION_HELPER_TIMEOUT_S" in inspect.getsource(worker_exec._handle_session)
+    assert SESSION_BASE_SYNC_TIMEOUT_S > daemon_config.SESSION_HELPER_TIMEOUT_S
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    info = checkout.stat()
+    generation = "00000000-0000-4000-8000-000000000001"
+    monkeypatch.setattr(worker_exec, "_validate_checkout", Mock())
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.geteuid(), worklink_uid=os.geteuid(), worklink_gid=os.getegid()))
+    monkeypatch.setattr(daemon_service, "read_json", lambda *args, **kwargs: {
+        "version": 1, "launch_generation": generation, "bot_token": "fixture-token",
+        "publishing_identity": None,
+    })
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"resumed":true}'))
+    monkeypatch.setattr(worker_exec.subprocess, "run", run)
+    request = {
+        "version": 1, "op": "session_resume", "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+        "path": str(checkout), "issue": 7, "attempt": 6, "device": info.st_dev, "inode": info.st_ino,
+        "generation": generation, "opencode_session_id": "ses_fixture",
+    }
+    if sync_base:
+        request["sync_base"] = True
+    fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        worker_exec._handle_session(Mock(), request, [fd])
+    finally:
+        os.close(fd)
+    run.assert_called_once()
+    assert run.call_args.kwargs["timeout"] == (
+        SESSION_BASE_SYNC_TIMEOUT_S if sync_base else daemon_config.SESSION_HELPER_TIMEOUT_S
+    )
 
 
 @pytest.mark.asyncio
