@@ -1111,7 +1111,7 @@ async def _executor_operation(request: dict) -> dict:
                     await controller.release()
                 from mimir._rmtree import rmtree_missing_ok
                 if not already_retired:
-                    rmtree_missing_ok(home)
+                    rmtree_missing_ok(home, make_writable=True)
                 return {"released": True}
             raise ValueError("invalid session operation")
     finally:
