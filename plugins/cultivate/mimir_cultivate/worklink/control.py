@@ -197,11 +197,11 @@ def _worklink_issue_labels(
         except json.JSONDecodeError:
             errors[issue_id] = f"chainlink issue show {issue_id} returned invalid JSON"
             continue
+        if details is not None and isinstance(payload, dict):
+            details[issue_id] = payload
         if not isinstance(payload, dict) or "labels" not in payload:
             errors[issue_id] = f"chainlink issue show {issue_id} omitted labels"
             continue
-        if details is not None:
-            details[issue_id] = payload
         raw_labels = payload["labels"]
         if not isinstance(raw_labels, (list, dict)):
             errors[issue_id] = f"chainlink issue show {issue_id} returned invalid labels"
@@ -311,6 +311,8 @@ def worklink_status(
     for issue_id in sorted(selected):
         state = states.get(issue_id)
         factory = factories.get(issue_id) if state is None else None
+        issue_status = details.get(issue_id, {}).get("status")
+        factory_issue_status = issue_status.casefold() if isinstance(issue_status, str) else None
         labels = labels_by_issue.get(issue_id)
         in_progress = None if labels is None else "worklink:in-progress" in labels
         disagreement = None
@@ -328,6 +330,19 @@ def worklink_status(
                 for failure in factory_errors[issue_id]
             )
             elapsed = None
+        elif factory is not None and factory_issue_status != "open":
+            elapsed = None
+            if factory_issue_status == "closed":
+                classification = "closed-retained"
+                disagreement = (
+                    "retained factory record for a closed issue; archive with "
+                    f"mimir worklink archive-factory-run {issue_id}"
+                )
+            else:
+                classification = "unknown"
+                disagreement = "issue open/closed state unavailable"
+                if issue_id in label_errors:
+                    disagreement += f"; labels unavailable: {label_errors[issue_id]}"
         elif factory is not None:
             phase = factory.controller_phase
             parked = phase in {"parked", "needs-human"} or (
@@ -366,7 +381,7 @@ def worklink_status(
             classification = "clean"
             elapsed = None
         if issue_id in intents:
-            if state is None:
+            if state is None and (factory is None or factory_issue_status == "open"):
                 classification = "publication-pending"
             detail = (
                 f"retained publication intent: {intents[issue_id]}; "

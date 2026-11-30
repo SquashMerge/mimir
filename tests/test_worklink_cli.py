@@ -1186,7 +1186,7 @@ def _write_status_factory_record(home: Path, record: FactoryRunRecord) -> None:
     path.write_text(json.dumps(record.to_json()))
 
 
-def _factory_status_runner(*, labels: list[str] | None = None):
+def _factory_status_runner(*, labels: list[str] | None = None, status: object = "open"):
     from mimir_cultivate.worklink.claims import ClaimRecord
 
     claim = ClaimRecord(7, 6, "worker", datetime(2026, 11, 30, tzinfo=UTC))
@@ -1195,6 +1195,7 @@ def _factory_status_runner(*, labels: list[str] | None = None):
         # No open issues: retained factory records must participate in discovery.
         payload = [] if args[2] == "list" else {
             "id": int(args[3]),
+            "status": status,
             "labels": labels if labels is not None else ["worklink:epic", "worklink:in-progress"],
             "comments": [{"content": claim.to_comment()}],
         }
@@ -1282,8 +1283,87 @@ def test_status_factory_label_disagreement(
         tmp_path, issue_ids=[7],
         runner=offline if labels is None else _factory_status_runner(labels=labels),
     )[0]
-    assert row.classification == "running"
-    assert row.disagreement == disagreement
+    assert row.classification == ("unknown" if labels is None else "running")
+    assert row.disagreement == (
+        f"issue open/closed state unavailable; {disagreement}" if labels is None else disagreement
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("phase", ["parked", "published-with-controller-error", "running"])
+@pytest.mark.parametrize("publication", [False, True])
+def test_status_factory_closed_issue_is_retained(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, explicit: bool,
+    phase: str, publication: bool,
+) -> None:
+    _write_status_factory_record(tmp_path, replace(status_factory_record, controller_phase=phase))
+    if publication:
+        path = tmp_path / "state/worklink/publications/7.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
+    row = worklink_status(
+        tmp_path, issue_ids=[7] if explicit else [],
+        runner=_factory_status_runner(status="closed"),
+    )[0]
+    assert row.classification == "closed-retained"
+    assert row.factory_run_id == "989"
+    assert row.elapsed_s is None
+    assert row.disagreement.startswith(
+        "retained factory record for a closed issue; archive with "
+        "mimir worklink archive-factory-run 7"
+    )
+    assert "no active factory record" not in row.disagreement
+    if publication:
+        assert "retained publication intent" in row.disagreement
+
+
+@pytest.mark.parametrize("phase", ["running", "parked", "published-with-controller-error"])
+@pytest.mark.parametrize("failure", ["missing", "null", "invalid", "offline", "json"])
+@pytest.mark.parametrize("publication", [False, True])
+def test_status_factory_unavailable_issue_state_is_unknown(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, phase: str,
+    failure: str, publication: bool,
+) -> None:
+    _write_status_factory_record(tmp_path, replace(status_factory_record, controller_phase=phase))
+    if publication:
+        path = tmp_path / "state/worklink/publications/7.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
+    base_runner = _factory_status_runner(status=None if failure == "null" else "invalid")
+
+    def runner(args):
+        if failure == "offline":
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="offline")
+        if failure == "json":
+            return subprocess.CompletedProcess(args, 0, stdout="not JSON", stderr="")
+        result = base_runner(args)
+        if failure == "missing":
+            payload = json.loads(result.stdout)
+            payload.pop("status")
+            result.stdout = json.dumps(payload)
+        return result
+
+    row = worklink_status(tmp_path, issue_ids=[7], runner=runner)[0]
+    assert row.classification == "unknown"
+    assert "issue open/closed state unavailable" in row.disagreement
+    assert row.elapsed_s is None
+    if publication:
+        assert "retained publication intent" in row.disagreement
+
+
+@pytest.mark.parametrize("status,expected", [("open", "running"), ("closed", "closed-retained")])
+def test_status_factory_issue_state_independent_of_labels(
+    tmp_path: Path, status_factory_record: FactoryRunRecord, status: str, expected: str,
+) -> None:
+    def runner(args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": status}), stderr="")
+
+    row = worklink_status(tmp_path, issue_ids=[7], runner=runner)[0]
+    assert row.classification == expected
+    if status == "open":
+        assert row.disagreement == "labels unavailable: chainlink issue show 7 omitted labels"
+    else:
+        assert "retained factory record for a closed issue" in row.disagreement
 
 
 def test_status_factory_inactive_label_disagreement(
