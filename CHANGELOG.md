@@ -8,6 +8,18 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc14] — 2026-11-30
+
+- Gmail poller: the agent-turn `run-gog.sh` wrapper no longer overrides `GOG_HOME`, so message reads use the same credential store as the poller, and its account error asks for the configured address.
+
+- GitHub poller review-request events now carry the PR author's trust verdict from the poller's cached attestation, so operator- and Dependabot-opened PRs are no longer refused on first sight with `verdict_missing`. CI-attention events reuse the same cache and tick budget.
+
+- Preserve GitHub's reported issue URL casing while keeping tracker refs stable and existing lowercase source records compatible. Clarify the remedy when a repository resolver does not recognize a tracker source.
+
+- Fix `mimir worklink status` to show factory epics from their factory-run records, including source run IDs, liveness, parked state, and read errors.
+
+- Freeze background repository test snapshots before acknowledging the queued job, so later commits or checkout cleanup cannot invalidate the run. Report snapshot admission failures immediately and include bounded cause categories in containment diagnostics and job failures.
+
 ## [1.0.0rc13] — 2026-11-29
 
 - Worklink factory epics now resolve original tracker issues before launch, retain source-named run mappings through supervision and recovery, and refuse Chainlink-only launches whose repository resolver cannot accept work-item JSON.
