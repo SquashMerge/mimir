@@ -8,6 +8,20 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc15] — 2026-11-30
+
+- The poller write-path audit no longer reports docstring and comment text as live-state writes.
+
+- Fix Worklink session release failing on worker-owned read-only test fixtures, without following symlinks or hiding genuine cleanup failures.
+
+- Allow source-mapped retained epic sessions to resume or release, and add opt-in `resume-session --sync-base` for contained operator base synchronization.
+
+- Fix built-in skill refreshes getting stuck on read-only staging trees, exclude staging copies from skill discovery, and warn when built-in skills are skipped.
+
+- Dependency updates: deepagents 0.7.42, langchain-core 1.8.5, langchain-anthropic, langsmith 0.16.3, openai, botocore, hypothesis and pypdf (lockfile only).
+
+- Park clean, unlocked factory-driver stops with the recorded repository verify reason and retain their work for resume, rather than reporting a run-lock startup failure.
+
 ## [1.0.0rc14] — 2026-11-30
 
 - Gmail poller: the agent-turn `run-gog.sh` wrapper no longer overrides `GOG_HOME`, so message reads use the same credential store as the poller, and its account error asks for the configured address.
