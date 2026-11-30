@@ -3541,6 +3541,7 @@ def _check_pr_ci_failures(
             emitted, entry = _deliver_pr_ci(
                 repo, pr, token, me, items, prior.get(delivery_cursor),
                 observed_at, since_dt, attention=is_attention,
+                trust_cache=trust_cache, tick_budget=tick_budget,
                 evidence_checks=[
                     check for check in checks
                     if isinstance(check, dict) and belongs_to_cancelled(check, attention)
@@ -3565,6 +3566,8 @@ def _deliver_pr_ci(
     repo: str, pr: dict, token: str, me: str, failures: list[dict],
     entry: object, observed_at: datetime, since_dt: datetime | None,
     *, attention: bool = False, evidence_checks: list[dict] | None = None,
+    trust_cache: dict[tuple[str, object], object] | None = None,
+    tick_budget: TickBudget | None = None,
 ) -> tuple[int, dict]:
     """Share receipt, claim, baseline and retry semantics across CI deliveries."""
     number = pr["number"]
@@ -3634,7 +3637,10 @@ def _deliver_pr_ci(
             # boundary while transporting the other author's paired verdict.
             **(
                 {key: value for key, value in
-                 _pr_scope_fields(pr, repo, token=token, me=me).items()
+                 _pr_scope_fields(
+                     pr, repo, token=token, me=me,
+                     trust_cache=trust_cache, tick_budget=tick_budget,
+                 ).items()
                  if key in {"pr_author_is_trusted", "pr_author_trust_cause"}}
                 if (pr.get("user") or {}).get("login") != me
                 else {}

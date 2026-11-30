@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from unittest.mock import Mock
 
 from github_poller_test_support import poller
 import pytest
@@ -10,6 +11,9 @@ import pytest
 
 SINCE = "2026-08-16T10:00:00Z"
 HEAD = "a" * 40
+_REAL_PR_AUTHOR_IS_TRUSTED = poller._pr_author_is_trusted
+_REAL_PR_AUTHOR_TRUST = poller._pr_author_trust
+_REAL_AUTHOR_IS_TRUSTED = poller._github_author_is_trusted
 
 
 def test_ci_remediation_dispatch_classifies_before_editing(monkeypatch, tmp_path):
@@ -702,6 +706,75 @@ def test_cancelled_run_never_authorizes_remediation(
     assert "https://github.com/o/r/actions/runs/50" in event["prompt"]
     assert "CI log limitation:" in event["prompt"]
     assert cursor["42:attention"]["delivery_key"] == event["delivery_key"]
+
+
+def _real_attention_trust(monkeypatch):
+    """Undo legacy policy stubs; replace only the two GitHub API boundaries."""
+    monkeypatch.setattr(poller, "_pr_author_is_trusted", _REAL_PR_AUTHOR_IS_TRUSTED)
+    monkeypatch.setattr(poller, "_pr_author_trust", _REAL_PR_AUTHOR_TRUST)
+    monkeypatch.setattr(poller, "_github_author_is_trusted", _REAL_AUTHOR_IS_TRUSTED)
+    author = Mock(return_value="contributor")
+    collaborator = Mock(return_value=(204, None))
+    monkeypatch.setattr(poller, "_github_content_author", author)
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", collaborator)
+    return author, collaborator
+
+
+def test_external_cancelled_run_reuses_admission_trust_at_delivery(
+    monkeypatch, captured_emits,
+):
+    author, collaborator = _real_attention_trust(monkeypatch)
+    api = _api(_pr("contributor"), [], [_run()])
+
+    def after_admission(endpoint, token):
+        if "/check-runs?" in endpoint:
+            # Both lookups already happened before CI collection and delivery.
+            author.assert_called_once()
+            collaborator.assert_called_once_with("repos/o/r/collaborators/contributor", "token")
+        return api(endpoint, token)
+
+    monkeypatch.setattr(poller, "_gh_api", after_admission)
+    cache = {}
+    count, _ = poller._check_pr_ci_failures(
+        "o/r", SINCE, "token", "mimir-bot", {},
+        trust_cache=cache, tick_budget=poller.TickBudget(),
+    )
+    assert count == 1
+    event, = captured_emits
+    assert event["event_type"] == "pr_ci_attention"
+    assert event["pr_author_is_trusted"] is True
+    assert event["pr_author_trust_cause"] is None
+    author.assert_called_once()
+    collaborator.assert_called_once_with("repos/o/r/collaborators/contributor", "token")
+    assert cache == {("o/r", 42): "contributor", ("o/r", "contributor"): True}
+    assert "head_ref" not in event and "failed_checks" not in event
+
+
+@pytest.mark.parametrize("cache_state", ["empty", "author_only", "fully_attested"])
+def test_external_ci_attention_exhausted_delivery_budget_never_looks_up(
+    monkeypatch, captured_emits, cache_state,
+):
+    author, collaborator = _real_attention_trust(monkeypatch)
+    cache = {}
+    if cache_state != "empty":
+        cache[("o/r", 42)] = "contributor"
+    if cache_state == "fully_attested":
+        cache[("o/r", "contributor")] = True
+    spent = poller.TickBudget(hard_deadline_seconds=0.0)
+    assert poller._deliver_pr_ci(
+        "o/r", _pr("contributor"), "token", "mimir-bot", [_run()], {},
+        datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc), None,
+        attention=True, trust_cache=cache, tick_budget=spent,
+    )[0] == 1
+    event, = captured_emits
+    assert event["event_type"] == "pr_ci_attention"
+    assert event["pr_author_is_trusted"] is (True if cache_state == "fully_attested" else None)
+    assert event["pr_author_trust_cause"] == (
+        None if cache_state == "fully_attested" else "budget_exhausted"
+    )
+    author.assert_not_called()
+    collaborator.assert_not_called()
+    assert "head_ref" not in event and "failed_checks" not in event
 
 
 def test_attention_and_independent_failure_have_separate_deliveries(monkeypatch, captured_emits):
