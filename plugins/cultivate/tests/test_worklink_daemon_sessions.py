@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 import asyncio
+import errno
+import hashlib
 import os
+import stat
 import time
 from copy import deepcopy
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ from mimir_cultivate.worklink.backends.base import SessionRequest
 from mimir_cultivate.worklink.daemon_client import DaemonClientError, OpenCodeDaemonClient, ServerEvent
 from mimir_cultivate.worklink.daemon_sessions import ControllerRecord, SessionController, session_environment
 from tests.worklink_daemon_fixtures import FIXTURES, FakeOpenCodeDaemon, SyntheticFault, effective_permission
+from tests.rmtree_fixtures import readonly_tree  # noqa: F401
 
 
 async def create(client, tmp_path, kind="leaf"):
@@ -1520,6 +1524,167 @@ async def test_executor_reports_a_session_that_ended_with_its_daemon(tmp_path, m
         assert (checkout / "work.txt").read_text() == "retained work"
         if op != "session_release":
             assert (home / "tmp" / "sentinel").exists()
+
+
+@pytest.fixture
+async def release_session(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import daemon_config, daemon_health, daemon_service, identities
+
+    root = tmp_path / "daemon"
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True, mode=0o700)
+    checkout = (tmp_path / "checkout").resolve()
+    checkout.mkdir()
+    (checkout / "work").write_text("preserve checkout")
+    key = hashlib.sha256(f"{checkout}:2266:1".encode()).hexdigest()
+    path = sessions / f"{key}.json"
+    home = sessions / f"{key}.home"
+    monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
+    monkeypatch.setattr(identities, "assert_worklink_identity", lambda ids: None)
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: SimpleNamespace(daemon=root))
+    original_read = daemon_service.read_json
+
+    def read_json(path, **kwargs):
+        if path.name == "launch.json":
+            return {"launch_generation": "generation-1"}
+        return original_read(path, **kwargs)
+
+    monkeypatch.setattr(daemon_service, "read_json", read_json)
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        monkeypatch.setattr(daemon_health, "load_api", lambda paths, uid: {
+            "url": daemon.base_url, "username": daemon.username, "password": daemon.password})
+        controller = await SessionController.create(
+            client, path, request=SessionRequest(
+                "leaf", {"providerID": "openai", "id": "gpt-5"}, "build", ("git *",),
+            ), issue_id=2266, attempt=1, generation="generation-1", checkout=checkout,
+            environment={"PATH": "/usr/bin:/bin"}, timeout_s=60,
+        )
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid)
+        info = checkout.stat()
+        request = {"op": "session_release", "issue": 2266, "attempt": 1,
+                   "device": info.st_dev, "inode": info.st_ino, "path": str(checkout),
+                   "generation": "generation-1", "opencode_session_id": sid}
+        yield SimpleNamespace(
+            request=request, home=home, controller=path, checkout=checkout,
+            retired=path.with_name(f"{path.stem}.{sid}.retired.json"),
+            lock=sessions / f"{key}.lock",
+        )
+
+
+async def test_session_release_removes_readonly_home(release_session, readonly_tree, monkeypatch):
+    import fcntl
+    from mimir import _rmtree
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+
+    session = release_session
+    readonly_tree(session.home)
+    original = _rmtree.rmtree_missing_ok
+    removed = []
+
+    def remove(path, **kwargs):
+        assert path == session.home
+        assert not session.controller.exists()
+        assert json.loads(session.retired.read_text())["cancellation_state"] == "verified"
+        lock = os.open(session.lock, os.O_WRONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lock)
+        removed.append(path)
+        original(path, **kwargs)
+
+    monkeypatch.setattr(_rmtree, "rmtree_missing_ok", remove)
+    assert await _executor_operation(session.request) == {"released": True}
+    assert removed == [session.home]
+    assert not session.home.exists()
+    assert session.lock.exists()
+    assert (session.checkout / "work").read_text() == "preserve checkout"
+
+    # A replay of a retired release must not remove a subsequently reused home.
+    session.home.mkdir()
+    (session.home / "reused").write_text("keep")
+    assert await _executor_operation(session.request) == {"released": True}
+    assert (session.home / "reused").read_text() == "keep"
+    assert removed == [session.home]
+
+
+async def test_session_release_does_not_chmod_outside_symlink(release_session, readonly_tree, tmp_path):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+
+    outside = readonly_tree(tmp_path / "outside")
+    home = readonly_tree(release_session.home)
+    nested = home / "nested"
+    nested.chmod(0o755)
+    (nested / "outside").symlink_to(outside, target_is_directory=True)
+    nested.chmod(0o555)
+    assert await _executor_operation(release_session.request) == {"released": True}
+    assert not home.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o555
+    assert stat.S_IMODE((outside / "nested").stat().st_mode) == 0o555
+    assert stat.S_IMODE((outside / "nested" / "fixture").stat().st_mode) == 0o444
+
+
+async def test_session_release_surfaces_busy_after_repair(release_session, readonly_tree, monkeypatch):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+
+    session = release_session
+    readonly_tree(session.home)
+    original = os.rmdir
+    calls = []
+
+    def busy(path, *, dir_fd=None):
+        if path == "nested":
+            calls.append(path)
+            if len(calls) == 1:
+                raise PermissionError(errno.EACCES, "first attempt", path)
+            raise OSError(errno.EBUSY, "still busy", path)
+        return original(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "rmdir", busy)
+    with pytest.raises(OSError) as caught:
+        await _executor_operation(session.request)
+    assert caught.value.errno == errno.EBUSY
+    assert len(calls) == 2
+    assert session.home.exists()
+    assert session.retired.exists()
+    assert session.lock.exists()
+    assert (session.checkout / "work").read_text() == "preserve checkout"
+
+
+async def test_session_release_requires_worker_identity(release_session, readonly_tree, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions, identities
+
+    home = readonly_tree(release_session.home)
+
+    def refuse(ids):
+        raise PermissionError("wrong session uid")
+
+    monkeypatch.setattr(identities, "assert_worklink_identity", refuse)
+    with pytest.raises(PermissionError, match="wrong session uid"):
+        await daemon_sessions._executor_operation(release_session.request)
+    assert release_session.controller.exists()
+    assert stat.S_IMODE(home.stat().st_mode) == 0o555
+
+
+async def test_session_release_does_not_remove_home_after_failed_cancel(
+    release_session, readonly_tree, monkeypatch,
+):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+
+    home = readonly_tree(release_session.home)
+
+    async def fail_cancel(self):
+        return False
+
+    monkeypatch.setattr(SessionController, "cancel", fail_cancel)
+    with pytest.raises(RuntimeError, match="cleanup unverified"):
+        await _executor_operation(release_session.request)
+    assert release_session.controller.exists()
+    assert not release_session.retired.exists()
+    assert stat.S_IMODE(home.stat().st_mode) == 0o555
 
 
 async def test_idle_with_an_owned_background_shell_is_not_quiescent(tmp_path):
