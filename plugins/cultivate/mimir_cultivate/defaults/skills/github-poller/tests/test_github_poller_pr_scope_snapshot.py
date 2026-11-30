@@ -13,6 +13,9 @@ value the validator rejects.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from unittest.mock import Mock
+
 import pytest
 
 from github_poller_test_support import poller
@@ -24,12 +27,16 @@ from mimir_cultivate.policy import RepoPRAction, RepoPRScopeProvenance
 
 REPO = "owner/repo"
 SELF = "mimir-carreira"
+_REAL_PR_AUTHOR_IS_TRUSTED = poller._pr_author_is_trusted
+_REAL_PR_AUTHOR_TRUST = poller._pr_author_trust
+_REAL_AUTHOR_IS_TRUSTED = poller._github_author_is_trusted
 
 
 @pytest.fixture(autouse=True)
-def _scope_preconditions(monkeypatch: pytest.MonkeyPatch):
+def _scope_preconditions(monkeypatch: pytest.MonkeyPatch, tmp_path):
     """Satisfy the validator's environment so only the snapshot is under test."""
     monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", SELF)
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
     monkeypatch.setattr(
         access_control, "_canonical_repo_binding_resolution",
         lambda _repo: access_control.RepoBindingResolution(
@@ -240,6 +247,61 @@ def _framework_scope_from(event: dict, monkeypatch):
     ), enforce=True).repo_pr_action_scope
 
 
+def _requested_collaborator_event(monkeypatch, captured, *, head_repo=REPO):
+    """Use real admission and snapshot trust, stubbing only the API boundary."""
+    pr = _full_pr(20, author="collaborator", head_repo=head_repo)
+    pr["draft"] = False
+    monkeypatch.setattr(poller, "_pr_author_is_trusted", _REAL_PR_AUTHOR_IS_TRUSTED)
+    monkeypatch.setattr(poller, "_pr_author_trust", _REAL_PR_AUTHOR_TRUST)
+    monkeypatch.setattr(poller, "_github_author_is_trusted", _REAL_AUTHOR_IS_TRUSTED)
+    author = Mock(return_value="collaborator")
+    collaborator_api = Mock(return_value=(204, None))
+    monkeypatch.setattr(poller, "_github_content_author", author)
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", collaborator_api)
+
+    assert _drive_trust_event(monkeypatch, pr, "review_requested") == 1
+    author.assert_called_once()
+    collaborator_api.assert_called_once_with(
+        f"repos/{REPO}/collaborators/collaborator", "token",
+    )
+    return _only_of(captured, "pr_review_requested"), pr
+
+
+@pytest.mark.parametrize("head_repo,remote", [(REPO, "origin"), ("alice/repo", "source")])
+def test_pr_review_requested_emits_attested_snapshot(
+    monkeypatch, captured, head_repo, remote,
+):
+    event, pr = _requested_collaborator_event(monkeypatch, captured, head_repo=head_repo)
+
+    assert event["pr_author_is_trusted"] is True
+    assert event["pr_author_trust_cause"] is None
+    assert event["head_repo"] == head_repo
+    assert event["head_remote"] == remote
+    assert event["head_ref"] == pr["head"]["ref"]
+    assert event["head_sha"] == pr["head"]["sha"]
+    assert event["base_ref"] == pr["base"]["ref"]
+    assert event["base_sha"] == pr["base"]["sha"]
+    assert event["pr_draft"] is False
+    assert event["review_request_at"] == "2026-06-02T00:00:00Z"
+
+
+def test_pr_review_requested_payload_grants_framework_scope(monkeypatch, captured):
+    event, pr = _requested_collaborator_event(monkeypatch, captured)
+    logged = []
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda name, **fields: logged.append((name, fields)),
+    )
+
+    scope = _framework_scope_from(event, monkeypatch)
+
+    assert scope is not None
+    assert scope.pull_request_author == "collaborator"
+    assert scope.observed_head_sha == pr["head"]["sha"]
+    assert RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+    assert not any(name == "github_outsider_pr_refused" for name, _ in logged)
+
+
 def _drive_trust_event(monkeypatch, pr, path):
     review = {
         "user": {"login": "reviewer"}, "state": "COMMENTED",
@@ -252,6 +314,9 @@ def _drive_trust_event(monkeypatch, pr, path):
             return [review]
         if "/compare/" in endpoint:
             return {"commits": [], "ahead_by": 0}
+        if "/timeline?" in endpoint:
+            return [{"event": "review_requested", "requested_reviewer": {"login": SELF},
+                     "created_at": "2026-06-02T00:00:00Z"}]
         if endpoint == f"repos/{REPO}/pulls/{pr['number']}":
             return pr
         return [pr]
@@ -259,6 +324,12 @@ def _drive_trust_event(monkeypatch, pr, path):
     monkeypatch.setattr(poller, "_gh_api", api)
     if path == "opened":
         return poller._check_prs(REPO, "2026-01-01T00:00:00Z", "token", SELF)
+    if path == "review_requested":
+        pr["requested_reviewers"] = [{"login": SELF}]
+        return poller._check_pr_pushes(
+            REPO, "token", SELF, {str(pr["number"]): pr["head"]["sha"]},
+            trust_cache={}, tick_budget=poller.TickBudget(),
+        )[0]
     if path == "synchronize":
         return poller._emit_pr_synchronize(
             REPO, pr["number"], pr["title"], pr["html_url"],
@@ -268,6 +339,12 @@ def _drive_trust_event(monkeypatch, pr, path):
         return poller._check_pr_reviews(
             REPO, "2026-01-01T00:00:00Z", "token", SELF,
         )
+    if path == "ci_attention":
+        return poller._deliver_pr_ci(
+            REPO, pr, "token", SELF,
+            [{"id": 100, "completed_at": "2026-06-02T00:00:00Z"}], {},
+            datetime(2026, 6, 2, tzinfo=timezone.utc), None, attention=True,
+        )[0]
     return poller._emit_pr_review_needed(
         "trusted comment", token="token", reviewer=SELF,
         activity_at="2026-06-02T00:00:00Z", event_type="issue_comment",
@@ -276,7 +353,9 @@ def _drive_trust_event(monkeypatch, pr, path):
     )
 
 
-@pytest.mark.parametrize("path", ["opened", "synchronize", "review", "comment"])
+@pytest.mark.parametrize("path", [
+    "opened", "synchronize", "review", "comment", "review_requested",
+])
 @pytest.mark.parametrize("author,verdict", [
     ("outsider", False), ("outsider", None), ("collaborator", True),
 ])
@@ -299,13 +378,14 @@ def test_scope_verdict_survives_each_poller_emitter(
         return {"outsider": verdict, "collaborator": True}[author]
 
     monkeypatch.setattr(poller, "_pr_author_is_trusted", author_trust)
+    cause = "collaborator_timeout" if verdict is None else None
     monkeypatch.setattr(poller, "_pr_author_trust",
-                        lambda *args, **kwargs: (author_trust(*args, **kwargs), None))
+                        lambda *args, **kwargs: (author_trust(*args, **kwargs), cause))
     monkeypatch.setattr(
         poller, "_github_author_is_trusted",
         lambda repo, login, token: login in {"collaborator", "reviewer", SELF},
     )
-    if path == "opened":
+    if path in {"opened", "review_requested"}:
         if author == "outsider":
             monkeypatch.setattr(
                 poller, "_partition_activity", lambda *args, **kwargs: (args[2], []),
@@ -319,11 +399,20 @@ def test_scope_verdict_survives_each_poller_emitter(
     event_type = {
         "opened": "pr_opened", "synchronize": "pr_synchronize",
         "review": "pr_review", "comment": "issue_comment",
+        "review_requested": "pr_review_requested",
     }[path]
     event = _only_of(captured, event_type)
     assert event["pr_author_is_trusted"] is verdict
-    expected_lookups = 2 if author == "collaborator" and path in {"opened", "review"} else 1
+    assert event["pr_author_trust_cause"] == cause
+    expected_lookups = 2 if author == "collaborator" and path in {
+        "opened", "review", "review_requested",
+    } else 1
     assert calls == [(REPO, 21, "token")] * expected_lookups
+    logged = []
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda name, **fields: logged.append((name, fields)),
+    )
     scope = _framework_scope_from(event, monkeypatch)
     if verdict is True:
         assert scope is not None
@@ -331,9 +420,15 @@ def test_scope_verdict_survives_each_poller_emitter(
         assert scope.observed_head_sha == "a" * 40
     else:
         assert scope is None
+        refusal, = [fields for name, fields in logged if name == "github_outsider_pr_refused"]
+        assert refusal["reason"] == (
+            "attestation_unavailable" if verdict is None else "non_collaborator"
+        )
+        if verdict is None:
+            assert refusal["cause"] == cause
 
 
-@pytest.mark.parametrize("path", ["opened", "review"])
+@pytest.mark.parametrize("path", ["opened", "review", "review_requested"])
 @pytest.mark.parametrize("verdict", [False, None])
 def test_outsider_admission_withholds_before_scope_emission(
     monkeypatch, captured, path, verdict,
@@ -362,3 +457,68 @@ def test_check_prs_skips_self_without_attestation(monkeypatch, captured):
     monkeypatch.setattr(poller, "_pr_author_is_trusted", unexpected)
     assert _drive_trust_event(monkeypatch, _full_pr(23, author=SELF), "opened") == 0
     assert captured == []
+
+
+@pytest.mark.parametrize("verdict,cause", [
+    (True, None), (False, None), (None, "collaborator_timeout"),
+])
+def test_external_ci_attention_carries_verdict_without_granting_scope(
+    monkeypatch, captured, verdict, cause,
+):
+    pr = _full_pr(23)
+    trust = Mock(return_value=(verdict, cause))
+    monkeypatch.setattr(poller, "_pr_author_trust", trust)
+    assert _drive_trust_event(monkeypatch, pr, "ci_attention") == 1
+    event = _only_of(captured, "pr_ci_attention")
+    trust.assert_called_once()
+    assert event["pr_author_is_trusted"] is verdict
+    assert event["pr_author_trust_cause"] == cause
+    assert "head_ref" not in event
+    assert "head_repo" not in event
+    assert _framework_scope_from(event, monkeypatch) is None
+
+
+@pytest.mark.parametrize("author", [SELF, "factory-publisher"])
+@pytest.mark.parametrize("verdict,cause", [
+    (True, None), (False, None), (None, "collaborator_timeout"),
+])
+def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
+    monkeypatch, captured, author, verdict, cause,
+):
+    """The configured publisher is a separate author, not a new admission rule."""
+    pr = _full_pr(24, author=author)
+    pr["mergeable"] = False
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    trust = Mock(return_value=(verdict, cause))
+    monkeypatch.setattr(poller, "_pr_author_trust", trust)
+    monkeypatch.setattr(poller, "_pr_merge_queue_status", lambda *args: False)
+
+    def api(endpoint, token):
+        if endpoint.endswith("/reviews"):
+            return []
+        if "/compare/" in endpoint:
+            return {"behind_by": 1}
+        if endpoint.endswith("/pulls/24"):
+            return pr
+        return [pr]
+
+    monkeypatch.setattr(poller, "_gh_api", api)
+    cache = {}
+    budget = poller.TickBudget()
+    assert poller._check_own_mergeability(
+        REPO, "token", SELF, {}, trust_cache=cache, tick_budget=budget,
+    )[0] == 1
+    event = _only_of(captured, "pr_mergeability_conflicting")
+    if author == SELF:
+        trust.assert_not_called()
+        assert "pr_author_is_trusted" not in event
+        assert "pr_author_trust_cause" not in event
+        assert "pr_draft" not in event
+    else:
+        trust.assert_called_once_with(
+            REPO, 24, pr["html_url"], "token", cache, tick_budget=budget,
+        )
+        assert event["pr_author_is_trusted"] is verdict
+        assert event["pr_author_trust_cause"] == cause
+    # The existing deployment-owned conflict authorization is unchanged.
+    assert _framework_scope_from(event, monkeypatch) is not None

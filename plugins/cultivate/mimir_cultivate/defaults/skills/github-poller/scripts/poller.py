@@ -2354,14 +2354,9 @@ def _check_pr_pushes(
                             author=pr_author,
                             attempt=attempt,
                             max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
-                            head_sha=current_sha,
-                            head_repo=(pr.get("head") or {}).get("repo", {}).get("full_name"),
-                            head_remote="source",
-                            head_ref=(pr.get("head") or {}).get("ref"),
-                            base_ref=(pr.get("base") or {}).get("ref"),
-                            base_sha=(pr.get("base") or {}).get("sha"),
+                            **_pr_scope_fields(pr, repo, token=token, me=me,
+                                               trust_cache=trust_cache, tick_budget=tick_budget),
                             related_comment=review_context.get(key, ""),
-                            pr_draft=pr.get("draft"),
                         )
                         if not emitted:
                             continue
@@ -3546,6 +3541,7 @@ def _check_pr_ci_failures(
             emitted, entry = _deliver_pr_ci(
                 repo, pr, token, me, items, prior.get(delivery_cursor),
                 observed_at, since_dt, attention=is_attention,
+                trust_cache=trust_cache, tick_budget=tick_budget,
                 evidence_checks=[
                     check for check in checks
                     if isinstance(check, dict) and belongs_to_cancelled(check, attention)
@@ -3570,6 +3566,8 @@ def _deliver_pr_ci(
     repo: str, pr: dict, token: str, me: str, failures: list[dict],
     entry: object, observed_at: datetime, since_dt: datetime | None,
     *, attention: bool = False, evidence_checks: list[dict] | None = None,
+    trust_cache: dict[tuple[str, object], object] | None = None,
+    tick_budget: TickBudget | None = None,
 ) -> tuple[int, dict]:
     """Share receipt, claim, baseline and retry semantics across CI deliveries."""
     number = pr["number"]
@@ -3635,6 +3633,18 @@ def _deliver_pr_ci(
             prompt,
             event_type="pr_ci_attention", repo=repo, number=number,
             url=pr.get("html_url", ""), head_sha=head_sha,
+            # Attention is content-only, not a PR action scope. Preserve that
+            # boundary while transporting the other author's paired verdict.
+            **(
+                {key: value for key, value in
+                 _pr_scope_fields(
+                     pr, repo, token=token, me=me,
+                     trust_cache=trust_cache, tick_budget=tick_budget,
+                 ).items()
+                 if key in {"pr_author_is_trusted", "pr_author_trust_cause"}}
+                if (pr.get("user") or {}).get("login") != me
+                else {}
+            ),
             cancelled_run_ids=[run.get("id") for run in failures],
             delivery_key=delivery_key,
         )
@@ -3957,7 +3967,13 @@ def _check_own_mergeability(
             event_type=event_type,
             behind_by=behind_by,
             **({"reviewers": reviewers} if not mergeable else {}),
-            **common,
+            **(
+                {**common, **_pr_scope_fields(
+                    pr, repo, token=token, me=me,
+                    trust_cache=trust_cache, tick_budget=tick_budget,
+                )}
+                if author != me else common
+            ),
         )
         new[key] = {
             "head_sha": head_sha,
