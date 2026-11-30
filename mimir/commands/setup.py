@@ -1058,6 +1058,7 @@ def _skill_env_summary(home: str) -> list[dict]:
     not abort the whole scan.
     """
     from ..skill_md import parse_env_block
+    from ..skill_defs import is_builtin_skill_staging
 
     home_path = Path(home)
     seen: set[str] = set()
@@ -1073,6 +1074,8 @@ def _skill_env_summary(home: str) -> list[dict]:
         if not root.is_dir():
             continue
         for skill_dir in sorted(root.iterdir()):
+            if is_builtin_skill_staging(skill_dir):
+                continue
             if not skill_dir.is_dir():
                 continue
             name = skill_dir.name

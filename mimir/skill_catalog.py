@@ -160,11 +160,15 @@ def _load_catalog_inner(
     errors).  Each parse failure also emits a ``WARNING:`` line to
     *stderr* via :func:`load_skill`.
     """
+    from .skill_defs import is_builtin_skill_staging
+
     if not skills_root.is_dir():
         return [], 0
     entries: list[SkillEntry] = []
     error_count = 0
     for entry in sorted(skills_root.iterdir(), key=lambda p: p.name):
+        if is_builtin_skill_staging(entry):
+            continue
         if not entry.is_dir():
             continue
         skill_md = entry / "SKILL.md"

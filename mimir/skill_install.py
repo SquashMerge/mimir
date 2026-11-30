@@ -637,11 +637,15 @@ def required_extras(home: Path) -> list[str]:
     frontmatter contribute nothing and never raise — this runs at
     container boot and must degrade gracefully.
     """
+    from .skill_defs import is_builtin_skill_staging
+
     extras: set[str] = set()
     for root in (home_skills_dir(home), home_builtin_skills_dir(home)):
         if not root.is_dir():
             continue
         for entry in sorted(root.iterdir()):
+            if is_builtin_skill_staging(entry):
+                continue
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             skill_md = entry / "SKILL.md"
@@ -1958,10 +1962,14 @@ def find_skill_path(home: Path, name: str) -> Path | None:
     then bundled built-ins (``<home>/.mimir_builtin_skills/<name>/``).
     Returns ``None`` when the skill isn't found in either location.
     """
-    from mimir.skill_defs import home_builtin_skills_dir, home_skills_dir
+    from mimir.skill_defs import (
+        home_builtin_skills_dir, home_skills_dir, is_builtin_skill_staging,
+    )
 
     for root in (home_skills_dir(home), home_builtin_skills_dir(home)):
         candidate = root / name
+        if is_builtin_skill_staging(candidate):
+            continue
         if candidate.is_dir() and (candidate / "SKILL.md").is_file():
             return candidate
     return None

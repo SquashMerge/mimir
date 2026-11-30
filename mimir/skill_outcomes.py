@@ -209,12 +209,14 @@ def load_skill_success_criteria(home: Path) -> dict[str, SkillSuccessCriteria]:
     same-named entries, mirroring SkillsMiddleware's last-source-wins
     rule.
     """
-    from .skill_defs import home_builtin_skills_dir, home_skills_dir
+    from .skill_defs import home_builtin_skills_dir, home_skills_dir, is_builtin_skill_staging
     out: dict[str, SkillSuccessCriteria] = {}
     for src in (home_builtin_skills_dir(home), home_skills_dir(home)):
         if not src.is_dir():
             continue
         for skill_md in src.glob("*/SKILL.md"):
+            if is_builtin_skill_staging(skill_md):
+                continue
             from ._paths import live_loader_path_allowed
             if not live_loader_path_allowed(skill_md, home):
                 continue
@@ -250,7 +252,11 @@ def _skill_from_read_path(
     file_path: str,
     roots: tuple[Path, ...],
 ) -> str | None:
+    from .skill_defs import is_builtin_skill_staging
+
     path = Path(file_path)
+    if is_builtin_skill_staging(path):
+        return None
     if not path.is_absolute():
         # File-tool relative paths are rooted at the deployment home.
         path = roots[0].parent / path

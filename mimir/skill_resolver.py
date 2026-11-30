@@ -49,6 +49,7 @@ import logging
 from pathlib import Path
 from typing import Iterable
 
+from .skill_defs import is_builtin_skill_staging
 from .skill_md import strip_frontmatter as _strip_frontmatter  # canonical; dedup via chainlink #212
 
 log = logging.getLogger(__name__)
@@ -79,6 +80,8 @@ def _skill_dirs_for_poller(
         except OSError:
             continue
         for skill_dir in entries:
+            if is_builtin_skill_staging(skill_dir):
+                continue
             if not skill_dir.is_dir() or skill_dir in hidden:
                 continue
             pollers_json = skill_dir / "pollers.json"

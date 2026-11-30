@@ -1933,6 +1933,8 @@ class Agent:
             )
 
         def scan() -> tuple:
+            from .skill_defs import is_builtin_skill_staging
+
             signature = []
             for source in skill_sources:
                 root = Path(source)
@@ -1940,6 +1942,8 @@ class Agent:
                 exists = root.is_dir()
                 if exists:
                     for path in sorted(root.rglob("SKILL.md")):
+                        if is_builtin_skill_staging(path):
+                            continue
                         try:
                             stat = path.stat()
                             metadata = (

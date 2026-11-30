@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,25 @@ from mimir.skill_defs import (
     reject_escaping_symlinks,
     seed_skills,
 )
+
+
+@pytest.fixture(autouse=True)
+def restore_tmp_permissions(tmp_path):
+    """Always unseal test-owned publication trees, even after assertion failures.
+
+    Keep this independent of the production removal helper (and Path.chmod,
+    which security tests patch), so a regression cannot break session cleanup.
+    """
+    try:
+        yield
+    finally:
+        for root, dirs, files in os.walk(tmp_path, topdown=True, followlinks=False):
+            for entry in (Path(root), *(Path(root) / name for name in (*dirs, *files))):
+                mode = entry.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                bits = stat.S_IRWXU if stat.S_ISDIR(mode) else stat.S_IWUSR
+                os.chmod(entry, stat.S_IMODE(mode) | bits, follow_symlinks=False)
 
 
 # ─── #500: escaping-symlink guard ──────────────────────────────────────
@@ -389,3 +411,184 @@ def test_builtin_refresh_does_not_follow_redirected_skill(publication_bundle):
     (source / "SKILL.md").write_text("new package")
     assert skill_defs.refresh_builtin_skills(home) == {"example": "skipped"}
     assert (outside / "SKILL.md").read_text() == "# Package documentation\n"
+
+
+@pytest.fixture
+def readonly_publication(tmp_path, monkeypatch):
+    """Model read-only deployments, including permission enforcement under root."""
+    package = tmp_path / "package"
+    for name in ("alpha", "beta"):
+        source = package / name
+        (source / "nested").mkdir(parents=True)
+        (source / "SKILL.md").write_text(f"# {name}\n")
+        (source / "nested/script.py").write_text("original")
+    monkeypatch.setattr(skill_defs, "_BUNDLED_ROOT", package)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    real_publish = access_control.publish_framework_files
+    real_rmtree = shutil.rmtree
+
+    def seal(tree):
+        for path in tree.rglob("*"):
+            if not path.is_symlink():
+                path.chmod(0o555 if path.is_dir() else 0o444)
+        tree.chmod(0o555)
+
+    def publish(home, files, callback):
+        result = real_publish(home, files, callback)
+        for name in skill_defs._bundled_skill_names():
+            tree = skill_defs.home_builtin_skills_dir(home) / name
+            if tree.exists():
+                seal(tree)
+        return result
+
+    def permission_checked_rmtree(path, *args, **kwargs):
+        # Root bypasses POSIX write checks. Require the permission repair there
+        # too, so the regression/mutation tests discriminate in root CI.
+        tree = Path(path)
+        if tree.exists() and tree.name.endswith(".tmp"):
+            for entry in (tree, *tree.rglob("*")):
+                if entry.is_symlink():
+                    continue
+                mode = entry.stat().st_mode
+                required = stat.S_IRWXU if entry.is_dir() else stat.S_IWUSR
+                if mode & required != required:
+                    if kwargs.get("ignore_errors"):
+                        return
+                    raise PermissionError(f"read-only staging entry: {entry}")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(access_control, "publish_framework_files", publish)
+    monkeypatch.setattr(shutil, "rmtree", permission_checked_rmtree)
+    return home, package, seal
+
+
+def test_refresh_readonly_two_consecutive_calls_leave_no_tmp(readonly_publication):
+    home, package, _ = readonly_publication
+    expected = {"alpha": "refreshed", "beta": "refreshed"}
+    assert skill_defs.refresh_builtin_skills(home) == expected
+    root = skill_defs.home_builtin_skills_dir(home)
+    for version in ("second", "third"):
+        for name in expected:
+            assert (root / name).stat().st_mode & 0o222 == 0
+            (package / name / "SKILL.md").write_text(version)
+        assert skill_defs.refresh_builtin_skills(home) == expected
+        assert list(root.glob("*.tmp")) == []
+        for name in expected:
+            assert (root / name / "SKILL.md").read_text() == version
+            assert (root / name).stat().st_mode & 0o222 == 0
+
+
+def test_refresh_recovers_readonly_leftover(readonly_publication):
+    home, package, seal = readonly_publication
+    root = skill_defs.home_builtin_skills_dir(home)
+    leftover = root / "alpha.tmp"
+    shutil.copytree(package / "alpha", leftover)
+    seal(leftover)
+    assert skill_defs.refresh_builtin_skills(home) == {
+        "alpha": "refreshed", "beta": "refreshed",
+    }
+    assert list(root.glob("*.tmp")) == []
+    assert (root / "alpha/SKILL.md").is_file()
+
+
+@pytest.mark.parametrize("root_link", [False, True])
+def test_remove_skill_tree_never_follows_symlinks(tmp_path, root_link):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret"
+    secret.write_text("untouched")
+    secret.chmod(0o400)
+    outside.chmod(0o500)
+    staging = tmp_path / "example.tmp"
+    if root_link:
+        staging.symlink_to(outside, target_is_directory=True)
+    else:
+        staging.mkdir()
+        (staging / "directory-link").symlink_to(outside, target_is_directory=True)
+        (staging / "file-link").symlink_to(secret)
+        (staging / "dangling-link").symlink_to(tmp_path / "absent")
+        staging.chmod(0o500)
+    skill_defs._remove_skill_tree(staging)
+    assert not staging.exists()
+    assert not staging.is_symlink()
+    assert secret.read_text() == "untouched"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o400
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+
+
+def test_remove_skill_tree_chmod_refuses_symlink_substitution(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.write_text("untouched")
+    outside.chmod(0o400)
+    staging = tmp_path / "example.tmp"
+    staging.mkdir()
+    entry = staging / "file"
+    entry.write_text("staged")
+    real_chmod = Path.chmod
+
+    def substitute(path, mode, **kwargs):
+        if path == entry:
+            path.unlink()
+            path.symlink_to(outside)
+        return real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", substitute)
+    with pytest.raises((OSError, NotImplementedError)):
+        skill_defs._remove_skill_tree(staging)
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o400
+    assert outside.read_text() == "untouched"
+
+
+def test_remove_skill_tree_restores_directory_traversal(tmp_path):
+    staging = tmp_path / "example.tmp"
+    child = staging / "nested"
+    child.mkdir(parents=True)
+    (child / "file").write_text("staged")
+    child.chmod(0o000)
+    staging.chmod(0o000)
+    skill_defs._remove_skill_tree(staging)
+    assert not staging.exists()
+
+
+@pytest.mark.parametrize("when", ["before_copy", "after_exchange"])
+def test_refresh_cleanup_failure_warns_and_continues(
+    readonly_publication, monkeypatch, caplog, when,
+):
+    home, _, _ = readonly_publication
+    assert set(skill_defs.refresh_builtin_skills(home).values()) == {"refreshed"}
+    real_remove = skill_defs._remove_skill_tree
+    target = skill_defs.home_builtin_skills_dir(home) / "alpha.tmp"
+    if when == "before_copy":
+        target.mkdir()
+
+    def fail(path):
+        if path == target and path.exists():
+            raise PermissionError("fixture cleanup denied")
+        return real_remove(path)
+
+    monkeypatch.setattr(skill_defs, "_remove_skill_tree", fail)
+    caplog.clear()
+    assert skill_defs.refresh_builtin_skills(home) == {
+        "alpha": "skipped", "beta": "refreshed",
+    }
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("alpha" in message and "PermissionError" in message for message in warnings)
+    summaries = [message for message in warnings if "skipped built-in skills:" in message]
+    assert summaries == ["refresh_builtin_skills: skipped built-in skills: alpha"]
+
+
+def test_refresh_summarizes_all_skipped_skills_once(readonly_publication, monkeypatch, caplog):
+    home, _, _ = readonly_publication
+
+    def fail(*args, **kwargs):
+        raise OSError("fixture copy denied")
+
+    monkeypatch.setattr(shutil, "copytree", fail)
+    assert skill_defs.refresh_builtin_skills(home) == {"alpha": "skipped", "beta": "skipped"}
+    summaries = [
+        record.message for record in caplog.records
+        if record.levelname == "WARNING" and "skipped built-in skills:" in record.message
+    ]
+    assert summaries == ["refresh_builtin_skills: skipped built-in skills: alpha, beta"]

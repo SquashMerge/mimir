@@ -52,6 +52,10 @@ def _skill_from_path(path: str, skill_sources: tuple[Path, ...]) -> str | None:
     """
     if not path or not skill_sources:
         return None
+    from ..skill_defs import is_builtin_skill_staging
+
+    if is_builtin_skill_staging(Path(path)):
+        return None
     try:
         candidate = Path(path).resolve(strict=False)
     except (OSError, RuntimeError):

@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 from .config import Config, _normalize_chat_skill_name
 from .skill_catalog import load_skill
-from .skill_defs import home_builtin_skills_dir, home_skills_dir
+from .skill_defs import home_builtin_skills_dir, home_skills_dir, is_builtin_skill_staging
 from .skill_md import strip_frontmatter
 
 
@@ -217,6 +217,8 @@ def _load_effective_chat_skills(
         except OSError:
             continue
         for skill_dir in entries:
+            if is_builtin_skill_staging(skill_dir):
+                continue
             if skill_dir in hidden:
                 continue
             skill = _load_effective_chat_skill(skill_dir)
