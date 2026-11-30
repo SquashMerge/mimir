@@ -149,6 +149,38 @@ async def test_repo_test_completion_content_names_pr_without_snapshot_path(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("detail, expected", [
+    (None, "other:RuntimeError"),
+    ("checkout_missing", "checkout_missing"),
+    ("head_moved", "head_moved"),
+    ("tree_changed_during_copy", "tree_changed_during_copy"),
+    ("lease_expired", "lease_expired"),
+    ("other:PermissionError", "other:PermissionError"),
+    ("/private/checkout", "other:RuntimeError"),
+    ("other:" + "A" * 65, "other:RuntimeError"),
+])
+async def test_repo_test_failure_detail_is_bounded_and_path_free(tmp_path, detail, expected):
+    delivered = AsyncMock(return_value=True)
+    registry = RepoTestJobRegistry(tmp_path / "jobs", delivered)
+
+    async def run(job):
+        error = RuntimeError("/private/checkout: raw repository output")
+        error.detail = detail
+        raise error
+
+    queued = enqueue(registry, run)
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    assert job.record["status"] == "failed"
+    assert job.record["result"]["detail"] == expected
+    persisted = (registry.directory / f"{job.job_id}.json").read_text()
+    assert json.loads(persisted)["result"]["detail"] == expected
+    assert "/private" not in persisted
+    assert "raw repository output" not in delivered.call_args.args[0].content
+    assert json.loads(delivered.call_args.args[0].content)["result"]["detail"] == expected
+
+
+@pytest.mark.asyncio
 async def test_repo_test_job_deduplication_and_durable_private_result(tmp_path):
     delivered = AsyncMock(return_value=True)
     registry = RepoTestJobRegistry(tmp_path / "jobs", delivered)
@@ -380,6 +412,25 @@ async def test_repo_test_turn_cancel_does_not_cancel_job_but_operator_does(tmp_p
     assert reaped.is_set()
     assert job.record["status"] == "cancelled"
     assert "No result exists" in complete.call_args.args[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["cancel", "close"])
+async def test_repo_test_prestart_cleanup_failure_is_recorded_without_paths(tmp_path, operation):
+    registry = RepoTestJobRegistry(tmp_path, AsyncMock(return_value=True))
+    cleanup = AsyncMock(side_effect=RuntimeError("/private/snapshot: cleanup failed"))
+    run = AsyncMock()
+    queued = enqueue(registry, run, cleanup=cleanup)
+    job = registry.jobs[queued["job_id"]]
+    if operation == "cancel":
+        await registry.cancel(job.job_id)
+    else:
+        await registry.close()
+    run.assert_not_called()
+    cleanup.assert_awaited_once()
+    assert job.record["status"] == "failed"
+    assert job.record["result"]["detail"] == "other:RuntimeError"
+    assert "/private" not in (tmp_path / f"{job.job_id}.json").read_text()
 
 
 @pytest.mark.asyncio

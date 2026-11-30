@@ -5148,11 +5148,13 @@ class ProjectTestRefusal(RuntimeError):
         *,
         execution_started: bool = True,
         fixed_message: bool = False,
+        detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.execution_started = execution_started
         self.fixed_message = fixed_message
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -5808,6 +5810,41 @@ def _git_execution_context() -> str:
     )
 
 
+@dataclass(frozen=True)
+class _PreparedProjectTest:
+    checkout: ContainedCheckout
+    root: Path
+    scope: RepoPRActionScope | RetainedFactoryScope
+    repository: str
+    issue: int
+    selectors: tuple[str, ...]
+    selected: tuple[str, ...]
+    legs: tuple[_ResolvedTestLeg, ...]
+    paths_by_leg: tuple[tuple[str, ...], ...]
+    nextest_legs: tuple[bool, ...]
+    lease_environment: dict[str, str]
+    command_source: str
+    suite_name: str
+    is_default: bool
+    git_tools: RepoGitTools
+    tested_head: str | None
+    clean_snapshot: bool
+    conflict_resolution: bool
+    node_inventory: frozenset[str]
+    scrubber: SensitiveMaterialScrubber
+
+
+def _repo_test_failure_detail(exc: BaseException) -> str:
+    """Only host-owned categories, never exception messages or paths."""
+    from mimir.contained_snapshot import SnapshotSourceChanged
+
+    if isinstance(exc, FileNotFoundError):
+        return "checkout_missing"
+    if isinstance(exc, SnapshotSourceChanged):
+        return "tree_changed_during_copy"
+    return "other:" + re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
+
+
 class RepoProjectTests:
     """Execute the fixed project test command in a disposable contained checkout."""
 
@@ -5837,6 +5874,16 @@ class RepoProjectTests:
         record_evidence: bool = True,
         job_checkpoint: Callable[..., None] | None = None,
     ) -> ProjectTestResult:
+        prepared = await self.prepare(selectors, suite=suite)
+        return await self.execute_prepared(
+            prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
+        )
+
+    async def prepare(
+        self, selectors: tuple[str, ...] = (), *, suite: str | None = None,
+        execution_started: bool = True,
+    ) -> _PreparedProjectTest:
+        """Freeze all checkout-dependent inputs before a background job is published."""
         scope = (
             self._state.action_scope
             if self._state is not None else self._retained_scope
@@ -5952,14 +5999,16 @@ class RepoProjectTests:
             await safe_log_event(
                 "repo_test_containment_refused",
                 reason_code="snapshot_credentials",
+                detail=_repo_test_failure_detail(exc),
                 repository=repository,
                 pull_request=issue,
             )
             raise ProjectTestRefusal(
                 "test_snapshot_credentials_refused",
                 "project test snapshot contains credential-like material",
-                execution_started=True,
+                execution_started=execution_started,
                 fixed_message=True,
+                detail=_repo_test_failure_detail(exc),
             ) from exc
         except SnapshotEmbeddedRepository as exc:
             # Distinct from the generic branch below on purpose: this one is an
@@ -5969,29 +6018,104 @@ class RepoProjectTests:
             await safe_log_event(
                 "repo_test_containment_refused",
                 reason_code="snapshot_embedded_repository",
+                detail=_repo_test_failure_detail(exc),
                 repository=repository,
                 pull_request=issue,
             )
             raise ProjectTestRefusal(
                 "test_snapshot_embedded_repository",
                 "project test snapshot source contains an embedded Git repository",
-                execution_started=True,
+                execution_started=execution_started,
                 fixed_message=True,
+                detail=_repo_test_failure_detail(exc),
             ) from exc
         except (ContainedSnapshotError, OSError, RuntimeError, ValueError) as exc:
             await safe_log_event(
                 "repo_test_containment_refused",
                 reason_code="snapshot_unavailable",
+                detail=_repo_test_failure_detail(exc),
                 repository=repository,
                 pull_request=issue,
             )
             raise ProjectTestRefusal(
                 "test_snapshot_unavailable",
                 "project test snapshot is unavailable",
-                execution_started=True,
+                execution_started=execution_started,
                 fixed_message=True,
+                detail=_repo_test_failure_detail(exc),
             ) from exc
 
+        return _PreparedProjectTest(
+            checkout, root, scope, repository, issue, selectors, selected, legs,
+            paths_by_leg, nextest_legs, lease_environment, command_source, suite_name,
+            is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
+            node_inventory, scrubber,
+        )
+
+    async def execute_prepared(
+        self, prepared: _PreparedProjectTest, *, record_evidence: bool = True,
+        job_checkpoint: Callable[..., None] | None = None,
+        close_checkout: bool = True,
+    ) -> ProjectTestResult:
+        closed = False
+
+        async def close() -> None:
+            nonlocal closed
+            if close_checkout and not closed:
+                closed = True
+                await self.close_prepared(prepared)
+
+        try:
+            result = await self._execute_prepared(
+                prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
+                close=close,
+            )
+        finally:
+            # Also covers configuration failures before the first worker.
+            await close()
+        if record_evidence and result.full_suite_evidence:
+            assert self._state is not None
+            head = self._state.git_expected_head
+            if head is None:
+                raise ProjectTestRefusal(
+                    "inactive_checkout", "the checkout has no current HEAD",
+                    execution_started=True, fixed_message=True,
+                )
+            self._state.record_full_test(prepared.scope.scope_id, head)
+        return result
+
+    async def close_prepared(
+        self, prepared: _PreparedProjectTest, *, execution_started: bool = True,
+    ) -> None:
+        try:
+            await _checkout_io(prepared.checkout.close)
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = _repo_test_failure_detail(exc)
+            await safe_log_event(
+                "repo_test_containment_refused", reason_code="cleanup_failed",
+                detail=detail, repository=prepared.repository, pull_request=prepared.issue,
+            )
+            raise ProjectTestRefusal(
+                "test_snapshot_cleanup_failed", "project test snapshot cleanup failed",
+                execution_started=execution_started, fixed_message=True, detail=detail,
+            ) from exc
+
+    async def _execute_prepared(
+        self, prepared: _PreparedProjectTest, *, record_evidence: bool,
+        job_checkpoint: Callable[..., None] | None,
+        close: Callable[[], Awaitable[None]],
+    ) -> ProjectTestResult:
+        checkout, root, scope = prepared.checkout, prepared.root, prepared.scope
+        repository, issue = prepared.repository, prepared.issue
+        selectors, selected = prepared.selectors, prepared.selected
+        legs, paths_by_leg = prepared.legs, prepared.paths_by_leg
+        nextest_legs, lease_environment = prepared.nextest_legs, prepared.lease_environment
+        command_source, suite_name = prepared.command_source, prepared.suite_name
+        is_default, git_tools = prepared.is_default, prepared.git_tools
+        tested_head, clean_snapshot = prepared.tested_head, prepared.clean_snapshot
+        conflict_resolution = prepared.conflict_resolution
+        node_inventory, scrubber = prepared.node_inventory, prepared.scrubber
+        retained = isinstance(scope, RetainedFactoryScope)
         scrubber.add_path(checkout.path)
         # Focused Rust tests follow the builder policy: no host heavy lease.
         # Other toolchains and selector-free/full runs retain their lease.
@@ -6007,7 +6131,7 @@ class RepoProjectTests:
                 repository=repository, pull_request=issue,
             )
             leased = False
-        prepared = []
+        prepared_legs = []
         for leg in legs:
             identifier = str(uuid.uuid4())
             stdout_path, stderr_path, stdout_relative, stderr_relative = _live_output_paths(
@@ -6036,35 +6160,17 @@ class RepoProjectTests:
                     if name in os.environ:
                         environment[name] = os.environ[name]
             if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
-                try:
-                    await _checkout_io(checkout.close)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    await safe_log_event(
-                        "repo_test_containment_refused", reason_code="cleanup_failed",
-                        repository=repository, pull_request=issue,
-                    )
-                    raise ProjectTestRefusal(
-                        "test_snapshot_cleanup_failed", "project test snapshot cleanup failed",
-                        execution_started=True, fixed_message=True,
-                    ) from exc
                 raise ProjectTestRefusal(
                     "test_config_invalid", "project test command or environment contains a controller path",
                     execution_started=True, fixed_message=True,
                 )
-            prepared.append((command, environment, identifier, stdout_path, stderr_path,
-                             stdout_relative, stderr_relative))
+            prepared_legs.append((command, environment, identifier, stdout_path, stderr_path,
+                                  stdout_relative, stderr_relative))
         result: CollectedExecutionResult | None = None
         leg_summaries: list[dict[str, object]] = []
         deadline: float | None = None
         try:
-            if job_checkpoint is not None:
-                metadata = checkout.path.stat()
-                job_checkpoint(snapshot={
-                    "path": str(checkout.path), "device": metadata.st_dev,
-                    "inode": metadata.st_ino,
-                    "head_sha": self._state.git_expected_head if self._state is not None else None,
-                })
-            for leg, paths, prepared_leg in zip(legs, paths_by_leg, prepared):
+            for leg, paths, prepared_leg in zip(legs, paths_by_leg, prepared_legs):
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative) = prepared_leg
                 try:
@@ -6109,38 +6215,46 @@ class RepoProjectTests:
                     except StaleWorkerExecutorError as exc:
                         await safe_log_event(
                             "repo_test_containment_refused", reason_code="stale_root_executor",
+                            detail=_repo_test_failure_detail(exc),
                             repository=repository, pull_request=issue,
                         )
-                        raise ProjectTestRefusal("test_stale_root_executor", str(exc), execution_started=True) from exc
+                        raise ProjectTestRefusal(
+                            "test_stale_root_executor", str(exc), execution_started=True,
+                            detail=_repo_test_failure_detail(exc),
+                        ) from exc
                     except (OSError, RuntimeError, ValueError) as exc:
                         diagnostic = _permission_diagnostic_from_error(exc)
                         if diagnostic is not None:
                             await safe_log_event(
                                 "repo_test_containment_refused", reason_code="path_permission_denied",
+                                detail=_repo_test_failure_detail(exc),
                                 repository=repository, pull_request=issue, **diagnostic,
                             )
                             raise ProjectTestRefusal(
                                 "test_path_permission_denied", _permission_refusal_message(diagnostic),
-                                execution_started=True,
+                                execution_started=True, detail=_repo_test_failure_detail(exc),
                             ) from exc
                         await safe_log_event(
                             "repo_test_containment_refused", reason_code="containment_unavailable",
+                            detail=_repo_test_failure_detail(exc),
                             repository=repository, pull_request=issue,
                         )
                         raise ProjectTestRefusal(
                             "test_containment_unavailable", "contained project test execution is unavailable",
                             execution_started=True, fixed_message=True,
+                            detail=_repo_test_failure_detail(exc),
                         ) from exc
                     if result.exit_code not in {None, 0}:
                         diagnostic = _permission_diagnostic_from_error(result.stderr)
                         if diagnostic is not None:
                             await safe_log_event(
                                 "repo_test_containment_refused", reason_code="path_permission_denied",
+                                detail="other:PermissionError",
                                 repository=repository, pull_request=issue, **diagnostic,
                             )
                             raise ProjectTestRefusal(
                                 "test_path_permission_denied", _permission_refusal_message(diagnostic),
-                                execution_started=True,
+                                execution_started=True, detail="other:PermissionError",
                             )
                     leg_summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -6158,21 +6272,8 @@ class RepoProjectTests:
                     if result is None or not result.timed_out:
                         _remove_live_output(stdout_path, stderr_path)
         finally:
-            try:
-                await _checkout_io(checkout.close)
-            except (OSError, RuntimeError, ValueError) as exc:
-                await safe_log_event(
-                    "repo_test_containment_refused",
-                    reason_code="cleanup_failed",
-                    repository=repository,
-                    pull_request=issue,
-                )
-                raise ProjectTestRefusal(
-                    "test_snapshot_cleanup_failed",
-                    "project test snapshot cleanup failed",
-                    execution_started=True,
-                    fixed_message=True,
-                ) from exc
+            # Preserve the synchronous path's cleanup-before-evidence ordering.
+            await close()
 
         assert result is not None
 
@@ -6248,27 +6349,23 @@ class RepoProjectTests:
                 for leg, summary in zip(legs, leg_summaries)
             )
         )
-        conflict_snapshot_matches = (
-            clean_snapshot
-            and self._state.git_expected_head == tested_head
-            and git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
-            and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
-        ) if conflict_resolution else True
+        try:
+            conflict_snapshot_matches = (
+                clean_snapshot
+                and self._state.git_expected_head == tested_head
+                and git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
+                and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
+            ) if conflict_resolution else True
+        except (GitRefusal, OSError, RuntimeError, ValueError):
+            if record_evidence:
+                raise
+            # The frozen run still has a result after cleanup/reclamation, but
+            # cannot authorize publication of a missing or rebound live tree.
+            conflict_snapshot_matches = False
         full_suite_evidence = (
             not retained and not selectors and is_default
             and all_legs_passed and conflict_snapshot_matches
         )
-        if record_evidence and full_suite_evidence:
-            assert self._state is not None
-            head = self._state.git_expected_head
-            if head is None:
-                raise ProjectTestRefusal(
-                    "inactive_checkout",
-                    "the checkout has no current HEAD",
-                    execution_started=True,
-                    fixed_message=True,
-                )
-            self._state.record_full_test(scope.scope_id, head)
         return ProjectTestResult(
             True, "tests_passed", 0, stdout, stderr, command, command_source,
             **truncation, **parsed, **leg_report, git_context=_git_execution_context(),
@@ -7133,6 +7230,55 @@ async def _queue_repo_test(
     registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
     selectors: tuple[str, ...], suite: str | None,
 ) -> dict[str, Any]:
+    # Freeze under checkout authority, but release its root flock before any
+    # heavy-lease wait: another turn's synchronous acquisition could deadlock
+    # the event loop if the job kept it.
+    if isinstance(state, RetainedFactoryScope):
+        from .worklink.retained_scope import retained_factory_effect_lease
+        from mimir.access_control import retained_invocation_lease_active
+
+        root = RepoGitTools(
+            retained_scope=state, runner=retained_factory_git_runner,
+        ).validated_checkout_root()
+        _, _, _, suite_name, _ = _configured_command(state.repository, selectors, suite, root)
+        _validated_selectors(root, selectors, suite=suite_name)
+        host_held = retained_invocation_lease_active(state, getattr(runtime, "context", None))
+        lease_context = (nullcontext(state) if host_held else
+                         retained_factory_effect_lease(Path(os.environ["MIMIR_HOME"]), state))
+        with lease_context as lease:
+            if not host_held and lease.scope is None:
+                await safe_log_event(
+                    "repo_test_containment_refused", reason_code="snapshot_unavailable",
+                    detail="lease_expired", repository=state.repository, pull_request=state.issue_id,
+                )
+                raise ProjectTestRefusal(
+                    "test_snapshot_unavailable", "project test snapshot is unavailable",
+                    execution_started=False, fixed_message=True, detail="lease_expired",
+                )
+            return await _queue_repo_test_locked(registry, runtime, state, selectors, suite)
+    stack = ExitStack()
+    try:
+        stack.enter_context(hold_pr_checkout_lease(state.checkout_lease))
+    except (OSError, RuntimeError, ValueError) as exc:
+        detail = ("checkout_missing" if isinstance(exc, FileNotFoundError)
+                  else "lease_expired")
+        await safe_log_event(
+            "repo_test_containment_refused", reason_code="snapshot_unavailable",
+            detail=detail, repository=state.action_scope.canonical_repo,
+            pull_request=state.action_scope.pr_number,
+        )
+        raise ProjectTestRefusal(
+            "test_snapshot_unavailable", "project test snapshot is unavailable",
+            execution_started=False, fixed_message=True, detail=detail,
+        ) from exc
+    with stack:
+        return await _queue_repo_test_locked(registry, runtime, state, selectors, suite)
+
+
+async def _queue_repo_test_locked(
+    registry: Any, runtime: Any, state: RepoReviewState | RetainedFactoryScope,
+    selectors: tuple[str, ...], suite: str | None,
+) -> dict[str, Any]:
     from mimir._context import get_current_turn, is_same_turn_auth_carrier
     from .forge import _client, _live_pr_head
 
@@ -7203,49 +7349,30 @@ async def _queue_repo_test(
     labels = labels.with_source(source)
 
     async def run(job: Any) -> dict[str, Any]:
-        stack = ExitStack()
-
         def checkpoint(**updates: Any) -> None:
             worker = updates.pop("worker", None)
             if worker is not None:
                 updates["workers"] = [*job.record["workers"], worker]
             registry.save(job, **updates)
-            if "snapshot" in updates:
-                # The disposable snapshot is now independent of the mutable
-                # checkout. Never hold its root flock across the heavy queue:
-                # another turn's synchronous lease acquisition could deadlock
-                # the event loop.
-                stack.close()
 
         # Use the frozen scoped carrier, not whatever channel is currently active.
-        # The contained runner owns cancellation/reaping and snapshot disposal.
-        with stack:
-            if retained:
-                from .worklink.retained_scope import retained_factory_effect_lease
-
-                lease = stack.enter_context(retained_factory_effect_lease(
-                    Path(os.environ["MIMIR_HOME"]), scope,
-                ))
-                if lease.scope is None:
-                    raise ToolPolicyRefusal("retained repository test scope expired")
-                executor = RepoProjectTests(retained_scope=scope)
-            else:
-                stack.enter_context(hold_pr_checkout_lease(state.checkout_lease))
-                executor = RepoProjectTests(state)
-            try:
-                result = asdict(await executor.execute(
-                    selected, suite=suite_name, record_evidence=False,
-                    job_checkpoint=checkpoint,
-                ))
-            finally:
-                if binding is not None:
-                    # The snapshot checkpoint released the root lock before
-                    # waiting for the heavy lease. That wait (and the run) does
-                    # not consume the completion turn's checkout TTL.
+        # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
+        try:
+            result = asdict(await executor.execute_prepared(
+                prepared, record_evidence=False, job_checkpoint=checkpoint,
+                close_checkout=False,
+            ))
+        finally:
+            if binding is not None:
+                # A removed/reclaimed checkout cannot invalidate execution on
+                # the frozen snapshot, nor may it be renewed as fresh authority.
+                try:
                     with hold_pr_checkout_lease(checkout_lease):
                         _renew_pr_checkout_handoff(
                             checkout_lease, last_turn_id=checkout_lease.last_turn_id,
                         )
+                except (OSError, RuntimeError, ValueError):
+                    registry.release_binding(binding)
         result.pop("failure_summary", None)
         if retained:
             result["evidence"] = False
@@ -7270,21 +7397,70 @@ async def _queue_repo_test(
 
     from mimir.access_control import bind_repo_test_grant
 
-    starting_turn_id = getattr(ctx, "turn_id", None)
-    binding = (None if retained else
-               bind_repo_test_grant(auth, scope, state, starting_turn_id, tested_head=head))
-    if binding is not None:
-        object.__setattr__(state.checkout_lease, "last_turn_id", starting_turn_id)
-        (state.checkout_lease.path / _METADATA).write_text(
-            json.dumps(_metadata(state.checkout_lease), sort_keys=True) + "\n", encoding="utf-8",
+    executor = RepoProjectTests(retained_scope=scope) if retained else RepoProjectTests(state)
+    prepared = await executor.prepare(selected, suite=suite_name, execution_started=False)
+    handed_off = False
+    try:
+        if git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() != head:
+            await safe_log_event(
+                "repo_test_containment_refused", reason_code="snapshot_unavailable",
+                detail="head_moved", repository=repository, pull_request=pull_request,
+            )
+            raise ProjectTestRefusal(
+                "test_snapshot_unavailable", "project test snapshot is unavailable",
+                execution_started=False, fixed_message=True, detail="head_moved",
+            )
+        metadata = await _checkout_io(prepared.checkout.path.stat)
+        snapshot = {
+            "path": str(prepared.checkout.path), "device": metadata.st_dev,
+            "inode": metadata.st_ino, "head_sha": head,
+        }
+        # Preparation yields to IO. Preserve atomic enqueue deduplication without
+        # leaking the losing caller's disposable snapshot.
+        key = [repository.casefold(), pull_request, head, suite_name, list(selected)]
+        pending = None if retained else registry.pending_for_scope(repository, pull_request)
+        if pending is not None and (
+            pending.grant_binding.queue_grants is not runtime.context.scoped_pr_grants
+            or pending.record["starting_turn_id"] != getattr(ctx, "turn_id", None)
+            or pending.record["key"] != key
+        ):
+            raise RepoTestPendingRefusal(pending.job_id)
+        for existing in tuple(registry.jobs.values()):
+            if existing.record["key"] == key and existing.record["status"] == "queued":
+                return registry.queued(existing)
+        starting_turn_id = getattr(ctx, "turn_id", None)
+        binding = (None if retained else
+                   bind_repo_test_grant(auth, scope, state, starting_turn_id, tested_head=head))
+        if binding is not None:
+            object.__setattr__(state.checkout_lease, "last_turn_id", starting_turn_id)
+            (state.checkout_lease.path / _METADATA).write_text(
+                json.dumps(_metadata(state.checkout_lease), sort_keys=True) + "\n", encoding="utf-8",
+            )
+        queued = registry.enqueue(
+            repository=repository, pull_request=pull_request,
+            head_sha=head, suite=suite_name, selectors=selected,
+            channel_id=auth.channel_id,
+            starting_turn_id=starting_turn_id,
+            auth=auth, labels=labels, run=run, grant_binding=binding,
+            snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
         )
-    return registry.enqueue(
-        repository=repository, pull_request=pull_request,
-        head_sha=head, suite=suite_name, selectors=selected,
-        channel_id=auth.channel_id,
-        starting_turn_id=starting_turn_id,
-        auth=auth, labels=labels, run=run, grant_binding=binding,
-    )
+        handed_off = True
+        return queued
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ProjectTestRefusal):
+            raise
+        detail = _repo_test_failure_detail(exc)
+        await safe_log_event(
+            "repo_test_containment_refused", reason_code="snapshot_unavailable",
+            detail=detail, repository=repository, pull_request=pull_request,
+        )
+        raise ProjectTestRefusal(
+            "test_snapshot_unavailable", "project test snapshot is unavailable",
+            execution_started=False, fixed_message=True, detail=detail,
+        ) from exc
+    finally:
+        if not handed_off:
+            await executor.close_prepared(prepared, execution_started=False)
 
 
 @tool
