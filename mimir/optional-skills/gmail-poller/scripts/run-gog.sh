@@ -111,7 +111,7 @@ if not sys.argv[2:] or any(account not in accounts for account in sys.argv[2:]):
     names = ", ".join(
         name if "@" not in name else "(unnamed)" for name in accounts.values()
     ) or "(none)"
-    print(f"run-gog.sh: pass --account for a configured account name: {names}", file=sys.stderr)
+    print(f"run-gog.sh: pass --account <address> for a configured account (accounts: {names})", file=sys.stderr)
     sys.exit(2)
 PY
   fi
@@ -120,5 +120,6 @@ fi
 if [[ -n "${GOG_ACCOUNT:-}" ]]; then
   export GOG_ACCOUNT
 fi
-export GOG_HOME="$HOME/.local/share/gog"
+# Match the poller's default credential store; do not accept a caller override.
+unset GOG_HOME
 exec /usr/local/bin/gog --readonly --gmail-no-send "${SUBCOMMAND[@]}" "$@"
