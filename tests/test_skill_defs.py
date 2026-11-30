@@ -518,7 +518,10 @@ def test_remove_skill_tree_never_follows_symlinks(tmp_path, root_link):
     assert stat.S_IMODE(outside.stat().st_mode) == 0o500
 
 
-def test_remove_skill_tree_chmod_refuses_symlink_substitution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("simulate_lchmod", [False, True])
+def test_remove_skill_tree_chmod_refuses_symlink_substitution(
+    tmp_path, monkeypatch, simulate_lchmod,
+):
     outside = tmp_path / "outside"
     outside.write_text("untouched")
     outside.chmod(0o400)
@@ -532,11 +535,21 @@ def test_remove_skill_tree_chmod_refuses_symlink_substitution(tmp_path, monkeypa
         if path == entry:
             path.unlink()
             path.symlink_to(outside)
+            if simulate_lchmod and kwargs.get("follow_symlinks") is False:
+                # Exercise successful link-only chmod even on Linux, which
+                # does not support it. The target must still stay untouched.
+                return
         return real_chmod(path, mode, **kwargs)
 
     monkeypatch.setattr(Path, "chmod", substitute)
-    with pytest.raises((OSError, NotImplementedError)):
+    try:
         skill_defs._remove_skill_tree(staging)
+    except (OSError, NotImplementedError):
+        # Linux may reject chmod on the substituted link; macOS can chmod the
+        # link itself and finish removal. Both must leave its target untouched.
+        assert not simulate_lchmod
+    else:
+        assert not staging.exists()
     assert stat.S_IMODE(outside.stat().st_mode) == 0o400
     assert outside.read_text() == "untouched"
 
