@@ -4667,6 +4667,7 @@ async def test_project_test_containment_unavailable_fails_closed(
     assert str(failure) not in str(refusal.value)
     assert events == [("repo_test_containment_refused", {
         "reason_code": "containment_unavailable",
+        "detail": "other:" + type(failure).__name__,
         "repository": "owner/repo",
         "pull_request": 7,
     })]
@@ -4706,6 +4707,7 @@ async def test_project_test_names_stale_root_executor_and_rebuild_action(
     assert "rebuild the image and restart the container" in str(refusal.value)
     assert events == [("repo_test_containment_refused", {
         "reason_code": "stale_root_executor",
+        "detail": "other:StaleWorkerExecutorError",
         "repository": "owner/repo",
         "pull_request": 7,
     })]
@@ -4767,6 +4769,7 @@ async def test_project_test_permission_refusal_names_path_metadata_and_identity(
     assert "file-content-must-not-be-logged" not in message
     assert events == [("repo_test_containment_refused", {
         "reason_code": "path_permission_denied",
+        "detail": "other:PermissionError",
         "repository": "owner/repo",
         "pull_request": 7,
         "path": str(failed_path),
@@ -4945,6 +4948,7 @@ async def test_project_test_snapshot_cleanup_failure_is_not_silent(
     assert refusal.value.code == "test_snapshot_cleanup_failed"
     assert events == [("repo_test_containment_refused", {
         "reason_code": "cleanup_failed",
+        "detail": "other:OSError",
         "repository": "owner/repo",
         "pull_request": 7,
     })]

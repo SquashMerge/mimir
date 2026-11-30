@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Awaitable, Callable
 import uuid
@@ -33,6 +34,7 @@ class RepoTestJob:
     labels: InformationFlowLabels = field(default_factory=InformationFlowLabels)
     task: asyncio.Task | None = None
     grant_binding: Any = None
+    cleanup: Callable[[], Awaitable[None]] | None = None
 
     @property
     def job_id(self) -> str:
@@ -169,6 +171,8 @@ class RepoTestJobRegistry:
         auth: AuthContext, labels: InformationFlowLabels,
         run: Callable[[RepoTestJob], Awaitable[dict[str, Any]]],
         grant_binding: Any = None,
+        snapshot: dict[str, Any] | None = None,
+        cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         key = [repository.casefold(), pull_request, head_sha, suite, list(selectors)]
         # No await between lookup, publication and task creation: atomic on the
@@ -181,8 +185,8 @@ class RepoTestJobRegistry:
             "repository": repository, "pull_request": pull_request,
             "head_sha": head_sha, "suite": suite, "selectors": list(selectors),
             "channel_id": channel_id, "starting_turn_id": starting_turn_id,
-            "workers": [], "snapshot": None, "delivered": False,
-        }, auth, labels, grant_binding=grant_binding)
+            "workers": [], "snapshot": snapshot, "delivered": False,
+        }, auth, labels, grant_binding=grant_binding, cleanup=cleanup)
         self.save(job)
         self.jobs[job.job_id] = job
         job.task = asyncio.create_task(self._run(job, run), name=job.job_id)
@@ -227,19 +231,45 @@ class RepoTestJobRegistry:
 
     async def _run(self, job: RepoTestJob, run: Callable) -> None:
         try:
-            result = await run(job)
+            try:
+                result = await run(job)
+            finally:
+                await self._cleanup(job)
             status = "completed"
         except asyncio.CancelledError:
             status = "interrupted" if job.record.get("interrupting") else "cancelled"
             result = {"ok": False, "code": status, "message": f"No result exists: job {status}."}
         except Exception as exc:
             # Exceptions may include raw repository output or controller paths.
-            result = {"ok": False, "code": getattr(exc, "code", "project_test_failed"),
-                      "message": "No result exists: project test execution was refused."}
+            result = self._failure_result(exc)
             status = "failed"
         self.save(job, status=status, result=result)
         if not job.record.get("interrupting"):
             await self.deliver(job)
+
+    @staticmethod
+    def _failure_detail(exc: Exception) -> str:
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, str) and (
+            detail in {"checkout_missing", "head_moved", "tree_changed_during_copy", "lease_expired"}
+            or re.fullmatch(r"other:[A-Za-z0-9_]{1,64}", detail)
+        ):
+            return detail
+        return "other:" + re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
+
+    @classmethod
+    def _failure_result(cls, exc: Exception) -> dict[str, Any]:
+        return {
+            "ok": False, "code": getattr(exc, "code", "project_test_failed"),
+            "detail": cls._failure_detail(exc),
+            "message": "No result exists: project test execution was refused.",
+        }
+
+    @staticmethod
+    async def _cleanup(job: RepoTestJob) -> None:
+        if job.cleanup is not None:
+            cleanup, job.cleanup = job.cleanup, None
+            await cleanup()
 
     async def deliver(self, job: RepoTestJob) -> None:
         record = job.record
@@ -305,9 +335,14 @@ class RepoTestJobRegistry:
                 await job.task
             except asyncio.CancelledError:
                 # Cancellation before the coroutine's first instruction.
-                self.save(job, status="cancelled", result={
-                    "ok": False, "code": "cancelled", "message": "No result exists: job cancelled.",
-                })
+                try:
+                    await self._cleanup(job)
+                except Exception as exc:
+                    self.save(job, status="failed", result=self._failure_result(exc))
+                else:
+                    self.save(job, status="cancelled", result={
+                        "ok": False, "code": "cancelled", "message": "No result exists: job cancelled.",
+                    })
                 await self.deliver(job)
 
     async def close(self) -> None:
@@ -319,9 +354,14 @@ class RepoTestJobRegistry:
                 await asyncio.gather(job.task, return_exceptions=True)
                 # Also covers cancellation before the task's first instruction.
                 if job.record["status"] == "queued":
-                    self.save(job, status="interrupted", result={
-                        "ok": False, "code": "interrupted", "message": "No result exists after shutdown.",
-                    })
+                    try:
+                        await self._cleanup(job)
+                    except Exception as exc:
+                        self.save(job, status="failed", result=self._failure_result(exc))
+                    else:
+                        self.save(job, status="interrupted", result={
+                            "ok": False, "code": "interrupted", "message": "No result exists after shutdown.",
+                        })
             job.grant_binding = None
 
 

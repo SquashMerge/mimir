@@ -1,0 +1,1 @@
+- Freeze background repository test snapshots before acknowledging the queued job, so later commits or checkout cleanup cannot invalidate the run. Report snapshot admission failures immediately and include bounded cause categories in containment diagnostics and job failures.

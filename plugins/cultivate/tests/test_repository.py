@@ -19,6 +19,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 
 from mimir_cultivate import repository
+from mimir.contained_snapshot import SnapshotSourceChanged
 from mimir._context import reset_current_turn, set_current_turn
 from mimir_cultivate.policy import RepoPRScopeRegistry, RepoReviewState
 from mimir.plugins.manager import load_plugins
@@ -2279,6 +2280,7 @@ async def test_repo_test_threaded_factory_preserves_refusals(
     assert events == [("repo_test_containment_refused", {
         "reason_code": reason, "repository": scope.canonical_repo,
         "pull_request": scope.pr_number,
+        "detail": "other:" + type(failure).__name__,
     })]
 
 
@@ -3352,6 +3354,400 @@ async def test_repo_test_async_head_binding(tmp_path, monkeypatch, head_move):
         assert state.full_tested_head is None
         assert result["evidence"] is False
         assert "stale: head moved" in event.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["commit", "cleanup", "reclaim", "cancel", "shutdown"])
+async def test_repo_test_freezes_snapshot_before_queue_returns(tmp_path, monkeypatch, mutation):
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+    from mimir.contained_snapshot import create_git_snapshot
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    import shutil
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    lease, scope = state.checkout_lease, state.action_scope
+    root = lease.path
+    queued_head = _git(root, "rev-parse", "HEAD")
+    (root / "tracked.txt").write_text("queue-time draft\n")
+    frozen = tmp_path / "snapshot"
+    calls, closed = [], []
+    loop_thread = threading.get_ident()
+
+    def checkout(source, **kwargs):
+        assert threading.get_ident() != loop_thread
+        # Snapshot copying must be protected from checkout reclamation.
+        with ExitStack() as stack:
+            fd = os.open(lease.lease_root, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        create_git_snapshot(source, frozen, scan_tracked_credentials=False)
+
+        def close():
+            assert threading.get_ident() != loop_thread
+            closed.append(True)
+            shutil.rmtree(frozen)
+
+        return SimpleNamespace(path=frozen, capability=SimpleNamespace(path=frozen), close=close)
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        calls.append(argv)
+        assert capability.path == frozen
+        assert _git(frozen, "rev-parse", "HEAD") == queued_head
+        assert (frozen / "tracked.txt").read_text() == "queue-time draft\n"
+        return CollectedExecutionResult(
+            0, b"1 passed in 0.01s\n",
+            _lease_start(kwargs["identifier"], repository.time.monotonic()),
+            False, False, 0, 0,
+        )
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=checkout,
+    ))
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="frozen-test"))
+    if mutation == "reclaim":
+        from mimir import access_control
+
+        binding = access_control.RepoTestGrantBinding(
+            scope, frozenset(), (str(root), lease.recovery_id),
+            queued_head, scope.observed_head_sha, None, None,
+        )
+        monkeypatch.setattr(access_control, "bind_repo_test_grant", lambda *args, **kwargs: binding)
+    queued = await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+    job = registry.jobs[queued["job_id"]]
+    # No yield: mutation happens before the job's first instruction, not just
+    # after a delayed worker has already copied the mutable checkout.
+    assert not calls
+    assert job.record["snapshot"]["head_sha"] == queued_head
+    assert frozen.is_dir()
+    # The root flock must not survive into the heavy-lease wait.
+    fd = os.open(lease.lease_root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+    if mutation == "commit":
+        (root / "tracked.txt").write_text("later committed content\n")
+        _git(root, "add", "tracked.txt")
+        _git(root, "-c", "user.name=test", "-c", "user.email=test@example.test",
+             "commit", "-m", "change after queue")
+        object.__setattr__(state, "git_expected_head", _git(root, "rev-parse", "HEAD"))
+        assert state.git_expected_head != queued_head
+    elif mutation == "cleanup":
+        result = repository.repo_cleanup.func(state.repo, state.pr_number, runtime=runtime)
+        assert result["status"] == "cleaned" and not root.exists()
+    elif mutation == "reclaim":
+        shutil.rmtree(root)
+        lease.revoke()
+    elif mutation == "cancel":
+        await registry.cancel(job.job_id)
+    else:
+        await registry.close()
+    await asyncio.gather(job.task, return_exceptions=True)
+    assert closed == [True] and not frozen.exists()
+    if mutation in {"cancel", "shutdown"}:
+        assert not calls
+    else:
+        assert job.record["status"] == "completed"
+        assert job.record["result"]["code"] == "tests_passed"
+        assert len(calls) == 2
+        if mutation == "reclaim":
+            assert job.grant_binding is None
+
+
+@pytest.mark.asyncio
+async def test_repo_test_background_failure_detail_reaches_event_and_record(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    events = AsyncMock()
+    monkeypatch.setattr(repository, "safe_log_event", events)
+    real = repository.RepoProjectTests
+
+    async def runner(*args, **kwargs):
+        raise RuntimeError("/private/controller: repository output must not escape")
+
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    queued = await repository._queue_repo_test(
+        registry, SimpleNamespace(context=_untainted_ifc_auth()), state, (), None,
+    )
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    assert job.record["status"] == "failed"
+    assert job.record["result"]["detail"] == "other:RuntimeError"
+    assert job.record["result"]["code"] == "test_containment_unavailable"
+    assert events.call_args.kwargs["detail"] == "other:RuntimeError"
+    assert "/private" not in str(events.call_args)
+    assert "/private" not in registry.on_complete.call_args.args[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_held", [False, True])
+async def test_repo_test_retained_freezes_under_effect_lease(tmp_path, monkeypatch, host_held):
+    from contextlib import contextmanager, nullcontext
+    from unittest.mock import AsyncMock
+    from mimir import access_control, repo_test_jobs
+    from mimir_cultivate.policy import RetainedFactoryScope
+    from mimir_cultivate.worklink import retained_scope
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=False)
+    root = state.checkout_lease.path
+    scope = RetainedFactoryScope(
+        issue_id=state.pr_number, signature="signature", occurrence_id="occurrence",
+        run_id="run", attempt=1, session="session", repository=state.repo,
+        branch="worklink/fix", sandbox=str(root),
+    )
+    held = []
+    closed = []
+
+    @contextmanager
+    def effect_lease(*args):
+        held.append(True)
+        try:
+            yield SimpleNamespace(scope=scope)
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(retained_scope, "retained_factory_effect_lease", effect_lease)
+    monkeypatch.setattr(access_control, "retained_invocation_lease_active", lambda *args: host_held)
+    monkeypatch.setattr(repository, "RepoGitTools", lambda **kwargs: SimpleNamespace(
+        validated_checkout_root=lambda: root,
+        _command=lambda args: SimpleNamespace(stdout=state.git_expected_head),
+    ))
+
+    def checkout(source, **kwargs):
+        assert held == [True]
+        assert kwargs["excluded_prefixes"] == (b".factory",)
+        assert kwargs["source_git_runner"] is repository.retained_factory_subprocess_runner
+        assert kwargs["bundle_provider"] is repository.retained_factory_snapshot_bundle
+        return SimpleNamespace(
+            path=source, capability=SimpleNamespace(path=source), close=lambda: closed.append(True),
+        )
+
+    async def runner(*args, **kwargs):
+        assert not held
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda **kwargs: real(
+        **kwargs, runner=runner, checkout_factory=checkout,
+    ))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    with effect_lease() if host_held else nullcontext():
+        queued = await repository._queue_repo_test(
+            registry, SimpleNamespace(context=_untainted_ifc_auth()), scope, (), None,
+        )
+    assert not held
+    job = registry.jobs[queued["job_id"]]
+    assert job.record["snapshot"]["head_sha"] == state.git_expected_head
+    await job.task
+    assert job.record["result"]["code"] == "tests_passed"
+    assert job.record["result"]["evidence"] is False
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure, detail, code", [
+    (FileNotFoundError("/private/checkout"), "checkout_missing", "test_snapshot_unavailable"),
+    (repository.ContainedSnapshotError("/private/checkout"), "other:ContainedSnapshotError",
+     "test_snapshot_unavailable"),
+    (SnapshotSourceChanged("/private/checkout"), "tree_changed_during_copy",
+     "test_snapshot_unavailable"),
+    (repository.SnapshotCredentialsRefused(), "other:SnapshotCredentialsRefused",
+     "test_snapshot_credentials_refused"),
+    (repository.SnapshotEmbeddedRepository(), "other:SnapshotEmbeddedRepository",
+     "test_snapshot_embedded_repository"),
+])
+async def test_repo_test_queue_snapshot_refusal_is_immediate(
+    tmp_path, monkeypatch, failure, detail, code,
+):
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    events = AsyncMock()
+    monkeypatch.setattr(repository, "safe_log_event", events)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    real = repository.RepoProjectTests
+
+    def checkout(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, checkout_factory=checkout,
+    ))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    runtime = SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="frozen-test"))
+    with pytest.raises(repository.ToolPolicyRefusal, match=code) as refusal:
+        await repository.repo_test.coroutine(state.repo, state.pr_number, runtime=runtime)
+    cause = refusal.value.__cause__
+    assert isinstance(cause, repository.ProjectTestRefusal)
+    assert not cause.execution_started
+    assert cause.detail == detail
+    assert registry.jobs == {} and not list(registry.directory.glob("rt_*.json"))
+    events.assert_awaited_once()
+    assert events.call_args.args == ("repo_test_containment_refused",)
+    assert events.call_args.kwargs["detail"] == detail
+    assert "/private" not in str(events.call_args)
+    assert "/private" not in str(refusal.value)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_queue_refuses_head_moved_during_snapshot(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    root = state.checkout_lease.path
+    closed = []
+    real = repository.RepoProjectTests
+
+    def checkout(source, **kwargs):
+        # A broken/non-cooperating source mutator must not mislabel evidence.
+        (root / "tracked.txt").write_text("concurrent commit\n")
+        _git(root, "add", "tracked.txt")
+        _git(root, "-c", "user.name=test", "-c", "user.email=test@example.test",
+             "commit", "-m", "during copy")
+        return SimpleNamespace(path=source, close=lambda: closed.append(True))
+
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, checkout_factory=checkout,
+    ))
+    events = AsyncMock()
+    monkeypatch.setattr(repository, "safe_log_event", events)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    with pytest.raises(repository.ProjectTestRefusal) as refusal:
+        await repository._queue_repo_test(
+            registry, SimpleNamespace(context=_untainted_ifc_auth()), state, (), None,
+        )
+    assert refusal.value.detail == "head_moved"
+    assert not refusal.value.execution_started
+    assert events.call_args.kwargs["detail"] == "head_moved"
+    assert registry.jobs == {} and closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["selectors", "grants", "turn", "identical"])
+async def test_repo_test_snapshot_io_rechecks_pending_reservation(tmp_path, monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from mimir import access_control, repo_test_jobs
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    scope, lease = state.action_scope, state.checkout_lease
+    auth = _untainted_ifc_auth()
+    binding = access_control.RepoTestGrantBinding(
+        scope, frozenset(), (str(lease.path), lease.recovery_id),
+        state.git_expected_head, scope.observed_head_sha, None, auth.scoped_pr_grants,
+    )
+    monkeypatch.setattr(access_control, "bind_repo_test_grant", lambda *args, **kwargs: binding)
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [threading.Event(), threading.Event()]
+    copies, closed = [], []
+    loop = asyncio.get_running_loop()
+
+    def checkout(source, **kwargs):
+        index = len(copies)
+        copies.append(index)
+        loop.call_soon_threadsafe(entered[index].set)
+        assert release[index].wait(5)
+        return SimpleNamespace(path=source, close=lambda: closed.append(index))
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, checkout_factory=checkout,
+    ))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    # Keep the published job pending without launching a real contained worker.
+    run_job = registry._run
+    async def wait_for_cancel(job, run):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(registry, "_run", wait_for_cancel)
+    runtime = SimpleNamespace(context=auth)
+    turn = _ifc_turn(auth)
+    turn.turn_id = "first"
+    token = set_current_turn(turn)
+    try:
+        first = asyncio.create_task(repository._queue_repo_test(registry, runtime, state, (), None))
+    finally:
+        reset_current_turn(token)
+    second = None
+    try:
+        await asyncio.wait_for(entered[0].wait(), 5)
+        second_auth = replace(auth, scoped_pr_grants=object()) if case == "grants" else auth
+        second_turn = _ifc_turn(second_auth)
+        second_turn.turn_id = "second" if case == "turn" else "first"
+        token = set_current_turn(second_turn)
+        try:
+            second = asyncio.create_task(repository._queue_repo_test(
+                registry, SimpleNamespace(context=second_auth), state,
+                ("tests/test_changed.py",) if case == "selectors" else (), None,
+            ))
+        finally:
+            reset_current_turn(token)
+        await asyncio.wait_for(entered[1].wait(), 5)
+        release[0].set()
+        queued = await first
+        release[1].set()
+        if case == "identical":
+            assert await second == queued
+        else:
+            with pytest.raises(repository.RepoTestPendingRefusal, match=queued["job_id"]):
+                await second
+        assert len(registry.jobs) == 1
+        assert closed == [1]
+    finally:
+        for signal in release:
+            signal.set()
+        await asyncio.gather(*(task for task in (first, second) if task), return_exceptions=True)
+        monkeypatch.setattr(registry, "_run", run_job)
+        await registry.close()
+    assert sorted(closed) == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_repo_test_missing_live_conflict_tree_is_not_publication_evidence(tmp_path, monkeypatch):
+    import shutil
+    from mimir.contained_snapshot import create_git_snapshot
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, _, state = _repo_scope_and_state(tmp_path, event_type="pr_mergeability_conflicting")
+    root = state.checkout_lease.path
+    home = tmp_path / "home"
+    _configure_worklink_test(home, "/usr/bin/true")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    frozen = tmp_path / "snapshot"
+
+    def checkout(source, **kwargs):
+        create_git_snapshot(source, frozen)
+        return SimpleNamespace(
+            path=frozen, capability=SimpleNamespace(path=frozen), close=lambda: shutil.rmtree(frozen),
+        )
+
+    async def runner(*args, **kwargs):
+        shutil.rmtree(root)
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    executor = repository.RepoProjectTests(state, runner=runner, checkout_factory=checkout)
+    prepared = await executor.prepare()
+    assert prepared.clean_snapshot  # Isolate the post-run live-tree refusal.
+    result = await executor.execute_prepared(prepared, record_evidence=False)
+    assert result.code == "tests_passed" and not result.full_suite_evidence
+    assert state.full_tested_head is None
 
 
 @pytest.mark.asyncio
@@ -4552,6 +4948,10 @@ async def test_repo_test_async_attestation_integrity_fails_closed(tmp_path, monk
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(access_control, "pr_checkout_lease_attestation",
                         lambda *args: SimpleNamespace(ok=attested))
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, checkout_factory=_test_checkout_factory,
+    ))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
     queued = await repository._queue_repo_test(
         registry, SimpleNamespace(context=_untainted_ifc_auth()), state, (), None,
@@ -4604,16 +5004,23 @@ async def test_repo_test_retained_async_refuses_expired_effect_scope(tmp_path, m
 
     monkeypatch.setattr(retained_scope, "retained_factory_effect_lease", expired)
     executor = AsyncMock(return_value=repository.ProjectTestResult(True, "tests_passed", 0))
+    prepare = AsyncMock(return_value=SimpleNamespace(
+        checkout=SimpleNamespace(path=tmp_path),
+    ))
     monkeypatch.setattr(repository, "RepoProjectTests",
-                        lambda **kwargs: SimpleNamespace(execute=executor))
+                        lambda **kwargs: SimpleNamespace(
+                            prepare=prepare, execute_prepared=executor, close_prepared=AsyncMock(),
+                        ))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
-    queued = await repository._queue_repo_test(
-        registry, SimpleNamespace(context=_untainted_ifc_auth()), scope, (), None,
-    )
-    job = registry.jobs[queued["job_id"]]
-    await job.task
-    assert job.record["status"] == "failed"
+    with pytest.raises(repository.ProjectTestRefusal) as refusal:
+        await repository._queue_repo_test(
+            registry, SimpleNamespace(context=_untainted_ifc_auth()), scope, (), None,
+        )
+    assert refusal.value.detail == "lease_expired"
+    assert not refusal.value.execution_started
+    assert registry.jobs == {}
     executor.assert_not_called()
+    prepare.assert_not_called()
 
 
 @pytest.mark.asyncio
