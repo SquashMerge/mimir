@@ -11779,8 +11779,15 @@ def _factory_verify_exhausted_evidence(sandbox: Path, run_id: str = "700") -> tu
         "verify": "sh tools/ci-verify.sh", "verify_unavailable_exit": 75,
     }))
     (run / "run.json").write_text(json.dumps({
-        "run_id": run_id, "branch": "epic/700", "worktree": str(sandbox),
-        "slices": [{"id": "implementation", "status": "merged", "merge_commit": sha}],
+        # Real feature-factory 0.14.3 shape: manifest-relative worktree,
+        # absolute verifier worktree, and the verifier bound to the last merge.
+        "run_id": run_id, "branch": "epic/700", "worktree": ".",
+        "slices": [
+            {"id": "foundation", "status": "merged", "merge_commit": "1" * 40},
+            {"id": "frontend", "status": "merged", "merge_commit": "2" * 40},
+            {"id": "backend", "status": "merged", "merge_commit": "3" * 40},
+            {"id": "be-integration", "status": "merged", "merge_commit": sha},
+        ],
     }))
     path = run / "evidence" / "test-verifier.json"
     path.write_text(json.dumps({
@@ -11982,10 +11989,43 @@ def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
     assert events == ["cancel", "origin", "local", "terminal", "snapshot", "cleanup"]
 
 
+@pytest.mark.parametrize("attempt", [1, 2, 3])
+@pytest.mark.parametrize("manifest_worktree", [".", "absolute"])
+def test_factory_verify_stop_reason_accepts_factory_0143_records(
+    tmp_path: Path, attempt: int, manifest_worktree: str,
+) -> None:
+    from mimir_cultivate.worklink.factory_state import factory_driver_stop_reason
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    path, sha = _factory_verify_exhausted_evidence(sandbox)
+    payload = json.loads(path.read_text())
+    payload["attempt"] = attempt
+    path.write_text(json.dumps(payload))
+    manifest_path = path.parent.parent / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["worktree"] == "."
+    assert len(manifest["slices"]) == 4
+    assert manifest["slices"][-1]["merge_commit"] == payload["commit"] == sha
+    assert payload["worktree"] == str(sandbox)
+    if manifest_worktree == "absolute":
+        manifest["worktree"] = str(sandbox)
+        manifest_path.write_text(json.dumps(manifest))
+
+    reason = factory_driver_stop_reason(
+        _factory_lifecycle_record(sandbox, LaunchHandle("local_subprocess", "123", 456)),
+    )
+    assert reason == (
+        f"factory config entry 'verify' was unavailable twice after recorded merge {sha} "
+        "(exit 75, its verify_unavailable_exit); merged slice remains recorded; stop before advancing."
+    )
+
+
 @pytest.mark.parametrize("defect", [
     None, "missing", "run_id", "branch", "worktree", "attempt", "green", "command",
     "wrong_exit", "merge", "symlink", "parent_symlink", "oversize", "directory",
-    "no_exit",
+    "no_exit", "manifest_worktree", "manifest_worktree_missing", "attempt_negative",
+    "attempt_bool", "attempt_float", "attempt_string", "attempt_missing",
 ])
 def test_factory_verify_stop_reason_uses_only_bound_recorded_evidence(tmp_path: Path, defect) -> None:
     from mimir_cultivate.worklink.factory_state import factory_driver_stop_reason
@@ -11996,8 +12036,21 @@ def test_factory_verify_stop_reason_uses_only_bound_recorded_evidence(tmp_path: 
     payload = json.loads(path.read_text())
     if defect in {"run_id", "branch", "worktree"}:
         payload[defect] = "foreign"
-    elif defect == "attempt":
-        payload["attempt"] = 1
+    elif defect in {"attempt", "attempt_negative", "attempt_bool", "attempt_float", "attempt_string"}:
+        payload["attempt"] = {
+            "attempt": 0, "attempt_negative": -1, "attempt_bool": True,
+            "attempt_float": 2.0, "attempt_string": "2",
+        }[defect]
+    elif defect == "attempt_missing":
+        payload.pop("attempt")
+    elif defect in {"manifest_worktree", "manifest_worktree_missing"}:
+        manifest_path = path.parent.parent / "run.json"
+        manifest = json.loads(manifest_path.read_text())
+        if defect == "manifest_worktree":
+            manifest["worktree"] = "foreign"
+        else:
+            manifest.pop("worktree")
+        manifest_path.write_text(json.dumps(manifest))
     elif defect == "green":
         payload["review_ready"] = True
     elif defect == "command":

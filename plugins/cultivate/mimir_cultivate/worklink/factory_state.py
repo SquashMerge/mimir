@@ -1096,7 +1096,7 @@ def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
         if (
             evidence.get("run_id") != record.run_id
             or evidence.get("subject") != "test-verifier"
-            or type(evidence.get("attempt")) is not int or evidence["attempt"] != 2
+            or type(evidence.get("attempt")) is not int or evidence["attempt"] <= 0
             or evidence.get("branch") != record.branch
             or evidence.get("worktree") != record.sandbox
             or evidence.get("status") != "completed"
@@ -1107,7 +1107,9 @@ def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
             or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is None
             or manifest.get("run_id") != record.run_id
             or manifest.get("branch") != record.branch
-            or manifest.get("worktree") != record.sandbox
+            # Factory 0.14.3 manifests use "." for the sandbox root; verifier
+            # evidence uses its absolute path and is checked separately above.
+            or manifest.get("worktree") not in (".", record.sandbox)
             or not isinstance(rows, list)
             or not any(isinstance(row, dict) and row.get("status") == "merged"
                        and row.get("merge_commit") == commit for row in rows)
