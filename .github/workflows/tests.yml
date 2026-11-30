@@ -827,7 +827,10 @@ jobs:
     # Keep this separate from the required pytest matrix so its existing
     # ``pytest (3.11)`` and ``pytest (3.12)`` check names remain unchanged.
     runs-on: macos-latest
-    timeout-minutes: 25
+    # 35, not 25: a slow hosted macOS runner took 22m for the core suite on
+    # 2026-11-30 (normally ~11m) and the 25m cap cut off the passing job during
+    # the skills step, ejecting the 1.0.0rc15 release from the merge queue.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
