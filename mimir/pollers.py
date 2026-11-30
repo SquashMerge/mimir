@@ -2055,8 +2055,11 @@ def discover_pollers(
     # which skill lost.
     seen_names: dict[str, Path] = {}
 
+    from .skill_defs import is_builtin_skill_staging
+
     manifests: dict[Path, str | None] = {
         path: None for path in skills_dir.rglob("pollers.json")
+        if not is_builtin_skill_staging(path)
     } if skills_dir.exists() else {}
     validated_seeds: set[Path] = set()
     # Packaged manifest -> the byte-identical home seed that supersedes it.

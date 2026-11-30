@@ -1,4 +1,4 @@
-"""Keep skills seeded by a deselected plugin out of the agent's view.
+"""Keep staging copies and deselected plugin seeds out of the agent's view.
 
 ``seed_plugin_defaults`` copies a plugin's default skills into
 ``<home>/skills/<plugin>-<skill>/``. Those copies outlive the plugin's
@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from deepagents.backends.protocol import LsResult
 from deepagents.middleware.skills import SkillsMiddleware
 
 from .plugins.defaults import selected_plugin_owners, unselected_seeded_skills
-from .skill_defs import home_skills_dir
+from .skill_defs import home_skills_dir, is_builtin_skill_staging
 
 if TYPE_CHECKING:
     from .plugins.registry import PolicyRegistry
@@ -53,8 +55,37 @@ def visible_skill_names(home: Path, names: list[str], policy: "PolicyRegistry | 
             if name not in hidden or (builtin / name / "SKILL.md").is_file()]
 
 
+class _StagingFilteredSkillBackend:
+    """Hide staging trees before deepagents downloads/parses skill metadata.
+
+    Only the skills middleware uses this view. Ordinary backend operations and
+    operator skill directories keep their existing behavior.
+    """
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._backend, name)
+
+    @staticmethod
+    def _filter(result: Any) -> Any:
+        entries = result.entries if isinstance(result, LsResult) else result
+        if entries is None:
+            return result
+        kept = [entry for entry in entries
+                if not is_builtin_skill_staging(PurePosixPath(entry["path"]))]
+        return replace(result, entries=kept) if isinstance(result, LsResult) else kept
+
+    def ls(self, path: str) -> Any:
+        return self._filter(self._backend.ls(path))
+
+    async def als(self, path: str) -> Any:
+        return self._filter(await self._backend.als(path))
+
+
 class SeedFilteredSkillsMiddleware(SkillsMiddleware):
-    """deepagents' skills catalog, minus home skills seeded by deselected plugins.
+    """deepagents' catalog, minus built-in staging trees and deselected seeds.
 
     Keeps the ``SkillsMiddleware`` name so ``create_deep_agent`` puts it in the
     default skills slot for the main agent and the general-purpose subagent.
@@ -65,7 +96,7 @@ class SeedFilteredSkillsMiddleware(SkillsMiddleware):
 
     def __init__(self, *, backend: Any, sources: list[str], home: Path,
                  policy: "PolicyRegistry | None") -> None:
-        super().__init__(backend=backend, sources=sources)
+        super().__init__(backend=_StagingFilteredSkillBackend(backend), sources=sources)
         self._home = Path(home)
         self._policy = policy
         self._reported_hidden: set[PurePath] = set()
@@ -81,6 +112,9 @@ class SeedFilteredSkillsMiddleware(SkillsMiddleware):
         self.source_labels = rebuilt.source_labels
 
     def _filter(self, skills: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Checkpointed metadata can predate the discovery filter.
+        skills = [skill for skill in skills
+                  if not is_builtin_skill_staging(PurePath(str(skill.get("path", ""))))]
         hidden = hidden_home_skill_dirs(self._home, self._policy)
         if not hidden:
             return skills

@@ -115,6 +115,8 @@ def collect_fragments(home: Path) -> list[Fragment]:
     skill dir, so the operator's home lacks the new file even though
     they have the skill.
     """
+    from .skill_defs import is_builtin_skill_staging
+
     operator_dir = home / "skills"
     builtin_dir = home / ".mimir_builtin_skills"
     seen: dict[str, Path] = {}
@@ -122,6 +124,8 @@ def collect_fragments(home: Path) -> list[Fragment]:
         if not src.is_dir():
             continue
         for skill_dir in src.iterdir():
+            if is_builtin_skill_staging(skill_dir):
+                continue
             if not skill_dir.is_dir() or skill_dir.name.startswith("."):
                 continue
             seen[skill_dir.name] = src  # operator dir wins (iterated second)
@@ -151,6 +155,8 @@ def collect_required_env_vars(home: Path) -> list[str]:
     ``pass_env`` requirements surfaced into ``compose.env`` without the
     operator having to duplicate the skill into ``<home>/skills/``.
     """
+    from .skill_defs import is_builtin_skill_staging
+
     baseline = [
         "MIMIR_API_KEY",           # auth gate for non-shell HTTP routes
         "ANTHROPIC_API_KEY",       # if using anthropic provider (not claude_code)
@@ -169,6 +175,8 @@ def collect_required_env_vars(home: Path) -> list[str]:
         if not root.is_dir():
             continue
         for skill_dir in sorted(root.iterdir()):
+            if is_builtin_skill_staging(skill_dir):
+                continue
             if not skill_dir.is_dir() or skill_dir.name.startswith("."):
                 continue
             pollers_json = skill_dir / "pollers.json"

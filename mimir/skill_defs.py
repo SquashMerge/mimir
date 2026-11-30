@@ -51,8 +51,9 @@ import ctypes
 import logging
 import os
 import shutil
+import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath
 
 log = logging.getLogger(__name__)
 
@@ -179,6 +180,44 @@ def home_builtin_skills_dir(home: Path) -> Path:
     return home / BUILTIN_SKILLS_DIR_NAME
 
 
+def is_builtin_skill_staging(path: PurePath) -> bool:
+    """Whether a host or backend path is inside a built-in staging tree."""
+    return any(
+        parent.name == BUILTIN_SKILLS_DIR_NAME
+        and path.relative_to(parent).parts[0].endswith(".tmp")
+        for parent in path.parents
+    )
+
+
+def _remove_skill_tree(path: Path) -> None:
+    """Make a staging tree owner-writable and remove it, without following links."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+
+    def make_writable(entry: Path) -> None:
+        mode = entry.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return
+        bits = stat.S_IRWXU if stat.S_ISDIR(mode) else stat.S_IWUSR
+        entry.chmod(stat.S_IMODE(mode) | bits, follow_symlinks=False)
+
+    make_writable(path)
+    if not stat.S_ISDIR(mode):
+        path.unlink()
+        return
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    # Top-down: restore traversal permissions before descending into children.
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=fail):
+        for name in (*dirs, *files):
+            make_writable(Path(root) / name)
+    shutil.rmtree(path)
+
+
 def _bundled_skill_names() -> list[str]:
     """List skill folders that ship with the package."""
     if not _BUNDLED_ROOT.is_dir():
@@ -205,6 +244,8 @@ def installed_skill_names(home: Path) -> list[str]:
         if not d.is_dir():
             continue
         for entry in d.iterdir():
+            if is_builtin_skill_staging(entry):
+                continue
             if entry.is_dir() and (entry / "SKILL.md").is_file():
                 names.add(entry.name)
     if not names:
@@ -267,7 +308,7 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
     last-source-wins shadowing picks up the operator copy.
 
     Returns ``{name: status}`` where status is ``"refreshed"`` or
-    ``"skipped"`` (copy failed). Per-skill copy is atomic: each lands
+    ``"skipped"`` (refresh failed). Per-skill copy is atomic: each lands
     in a sibling ``<name>.tmp`` directory then renames into place.
     """
     target_root = home_builtin_skills_dir(home)
@@ -280,11 +321,9 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
         dst = target_root / name
         tmp = target_root / f"{name}.tmp"
 
-        # Clean up any half-copy from a prior crashed run.
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
-
         try:
+            # Also recover read-only old trees left by an earlier exchange.
+            _remove_skill_tree(tmp)
             # Defense-in-depth (#500): bundled skills are trusted, but reject
             # any escaping symlink and preserve safe links instead of
             # dereferencing their contents.
@@ -300,18 +339,28 @@ def refresh_builtin_skills(home: Path) -> dict[str, str]:
                 # tmp names the old tree, including removed package assets.
                 if dst.exists():
                     _atomic_exchange_directories(tmp, dst)
-                    shutil.rmtree(tmp, ignore_errors=True)
+                    _remove_skill_tree(tmp)
                 else:
                     tmp.rename(dst)
 
             publish_framework_files(home, files, publish)
             out[name] = "refreshed"
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, NotImplementedError) as exc:
             log.warning(
-                "refresh_builtin_skills: failed to copy %s: %s", name, exc,
+                "refresh_builtin_skills: failed to refresh %s: %s: %s",
+                name, type(exc).__name__, exc,
             )
-            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                _remove_skill_tree(tmp)
+            except (OSError, NotImplementedError) as cleanup_exc:
+                log.warning(
+                    "refresh_builtin_skills: failed to remove staging tree for %s: %s: %s",
+                    name, type(cleanup_exc).__name__, cleanup_exc,
+                )
             out[name] = "skipped"
+    skipped = sorted(name for name, status in out.items() if status == "skipped")
+    if skipped:
+        log.warning("refresh_builtin_skills: skipped built-in skills: %s", ", ".join(skipped))
     return out
 
 

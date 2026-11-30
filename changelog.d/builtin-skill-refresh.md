@@ -1,0 +1,1 @@
+- Fix built-in skill refreshes getting stuck on read-only staging trees, exclude staging copies from skill discovery, and warn when built-in skills are skipped.
