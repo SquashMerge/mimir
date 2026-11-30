@@ -468,16 +468,25 @@ def _status(args: argparse.Namespace) -> int:
     print("ISSUE  STATE       ATTEMPT  BACKEND           BRANCH                    CHECKOUT  ELAPSED")
     for row in rows:
         state = row.state
+        factory = row.factory_record
+        attempt = state.attempt if state else factory.attempt if factory else "-"
+        backend = state.backend if state else "feature_factory" if factory else "-"
+        branch = state.branch if state else factory.branch if factory else "-"
+        checkout = state.checkout if state else (factory.session_checkout or factory.sandbox) if factory else None
         elapsed = _format_elapsed(row.elapsed_s) if row.elapsed_s is not None else "-"
         print(
-            f"{row.issue_id:<6} {row.classification:<11} "
-            f"{str(state.attempt if state else '-'):<8} "
-            f"{(state.backend if state else '-'):<17} "
-            f"{(state.branch if state else '-'):<25} "
-            f"{(state.checkout if state and state.checkout else '-'):<9} {elapsed}"
+            f"{row.issue_id if row.issue_id is not None else '-':<6} {row.classification:<11} "
+            f"{str(attempt):<8} "
+            f"{backend:<17} "
+            f"{branch:<25} "
+            f"{(checkout or '-'):<9} {elapsed}"
         )
+        if row.factory_run_id is not None:
+            print(f"  factory run: {row.factory_run_id}")
         if row.disagreement:
             print(f"  disagreement: {row.disagreement}")
+        if row.issue_id is None:
+            continue
         try:
             incident = current_failure_record(dispatch_failure_state_dir(home), row.issue_id)
         except (OSError, ValueError) as exc:

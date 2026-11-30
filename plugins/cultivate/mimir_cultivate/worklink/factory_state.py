@@ -258,6 +258,7 @@ class FactoryRunIdentityCollision(FactoryRecordError):
 class FactoryRecordLoadFailure:
     path: Path
     reason: str
+    issue_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1012,14 +1013,23 @@ def list_factory_records(home: Path, *, archived: bool = False) -> FactoryRecord
     for path in sorted(directory.iterdir(), key=lambda item: item.name):
         if not path.name.endswith(".json") or (not archived and not _valid_record_run_id(path.stem)):
             continue
+        loaded = None
         try:
             loaded = _read_factory_record_path(path)
             record = FactoryRunRecord.from_json(loaded[0]) if loaded is not None else None
             if record is not None and not archived and record.run_id != path.stem:
                 raise FactoryRecordError("factory record key does not match its run id")
         except Exception as exc:
+            issue_id = loaded[0].get("issue_id") if loaded is not None else None
+            if type(issue_id) is not int or issue_id <= 0:
+                # Numeric keys can be source IDs, not Chainlink issue IDs.
+                key = path.stem.removeprefix("chainlink-")
+                issue_id = (
+                    int(key) if path.stem.startswith("chainlink-")
+                    and key.isascii() and key.isdecimal() and int(key) > 0 else None
+                )
             failures.append(
-                FactoryRecordLoadFailure(path, f"{type(exc).__name__}: {exc}")
+                FactoryRecordLoadFailure(path, f"{type(exc).__name__}: {exc}", issue_id)
             )
             continue
         if record is not None:
