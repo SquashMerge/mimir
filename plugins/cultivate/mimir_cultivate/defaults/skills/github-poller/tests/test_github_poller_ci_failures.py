@@ -761,8 +761,12 @@ def test_external_ci_attention_exhausted_delivery_budget_never_looks_up(
     if cache_state == "fully_attested":
         cache[("o/r", "contributor")] = True
     spent = poller.TickBudget(hard_deadline_seconds=0.0)
+    # Production projects cancelled runs to delivery items with completed_at;
+    # without it, first observation is baselined before trust resolution.
+    cancelled = _run()
+    attention = dict(cancelled, completed_at=cancelled["updated_at"])
     assert poller._deliver_pr_ci(
-        "o/r", _pr("contributor"), "token", "mimir-bot", [_run()], {},
+        "o/r", _pr("contributor"), "token", "mimir-bot", [attention], {},
         datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc), None,
         attention=True, trust_cache=cache, tick_budget=spent,
     )[0] == 1
