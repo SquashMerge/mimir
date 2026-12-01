@@ -1,1 +1,0 @@
-- Raise the hosted macOS test job limit from 25 to 35 minutes so a slow runner no longer cuts off a passing run.
