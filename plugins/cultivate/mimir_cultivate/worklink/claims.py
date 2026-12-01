@@ -24,14 +24,14 @@ import uuid
 from typing import Any, Callable, Iterable, Sequence
 
 from .checkout import _default_runner
-from .control import operator_stop_requested
+from .control import _claim_mutex, operator_stop_requested
 from .dispatch_failures import _find_latest_evidence_file_for_issue, record_leaf_transition_best_effort
 from .factory_state import (
     FactoryRecordError, FactoryRunRecord, _require_safe_directory,
     factory_issue_resource_lock, load_factory_record, load_factory_records_for_issue,
     _read_factory_record_path,
 )
-from .run_state import run_state_path
+from .run_state import ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
 from mimir._atomic import atomic_write_json
 
 CLAIM_PREFIX = "WORKLINK_CLAIM "
@@ -551,6 +551,10 @@ class ChainlinkClaims:
             return ClaimResult(False, reason="lifecycle_state_incompatible")
 
         claim_home = Path(home_path) if home_path is not None else self.home_path
+        if issue_id in ci_wait_states(claim_home, {issue_id}):
+            # Heartbeat expiry is not permission to overwrite a published
+            # waiter's recovery pointer. Reattach/reaping owns its retirement.
+            return ClaimResult(False, reason="ci_wait_recovery_required")
         if claim_home is not None:
             intent_path = claim_home / "state" / "worklink" / "publications" / f"{issue_id}.json"
             # Presence, not parseability, is the publication fence. Do not park
@@ -660,6 +664,8 @@ class ChainlinkClaims:
                         label=active_label,
                         exclude_label=exclude_active_label,
                     )
+                    # A retained CI marker must never exempt a *new* reservation.
+                    active_ids.add(issue_id)
                     active = len(active_ids)
                 except Exception:
                     self.release_issue(issue_id)
@@ -679,6 +685,14 @@ class ChainlinkClaims:
                             f"claims before this reservation{ids_suffix})"
                         ),
                     )
+                try:
+                    earlier_waiter = active_label != WORKLINK_EPIC_LABEL and self._earlier_ci_slot_waiter(issue_id)
+                except Exception:
+                    self.release_issue(issue_id)
+                    raise
+                if earlier_waiter:
+                    self.release_issue(issue_id)
+                    return ClaimResult(False, reason="earlier CI repair waiting for concurrency slot")
 
             record = ClaimRecord(
                 issue_id=issue_id,
@@ -899,6 +913,57 @@ class ChainlinkClaims:
         """
         result = self._run("locks", "release", str(issue_id), check=False)
         return result.returncode == 0
+
+    def _earlier_ci_slot_waiter(self, issue_id: int) -> bool:
+        """Use the ready poller's ascending issue-id order for pending repairs."""
+        if self.home_path is None:
+            return False
+        locks = self._active_worklink_lock_ids(require_identity=True)
+        return any(
+            key < issue_id and state.phase == "ci_slot_wait"
+            for key, state in ci_wait_states(self.home_path, locks).items()
+        )
+
+    def try_acquire_ci_slot(self, record: ClaimRecord, *, cap: int) -> bool:
+        """Atomically turn a remote reservation into a local one, without re-claiming.
+
+        Admission shares the claim mutex with fresh dispatch. A crash before the
+        durable phase change remains remote; a crash after it conservatively
+        retains a local slot. No builder or gate may run until this returns True.
+        """
+        if self.home_path is None:
+            raise RuntimeError("CI slot admission requires durable run state")
+        with _claim_mutex(self.home_path):
+            token = _CLAIM_CRITICAL_SECTION.set(True)
+            try:
+                return self._try_acquire_ci_slot_locked(record, cap=cap)
+            finally:
+                _CLAIM_CRITICAL_SECTION.reset(token)
+
+    def _try_acquire_ci_slot_locked(self, record: ClaimRecord, *, cap: int) -> bool:
+        state = load_run_state(self.home_path, record.issue_id)
+        if (state is None or state.issue_id != record.issue_id
+                or state.attempt != record.attempt
+                or state.handle_substrate != "controller"
+                or state.phase not in {"ci_wait", "ci_slot_wait"}):
+            raise RuntimeError("CI slot admission lost its attempt state")
+        if not self._lock_still_held_by(record):
+            raise RuntimeError("CI slot admission lost its issue lock")
+        latest = None
+        for candidate in claim_records_from_comments(self._issue_comments(record.issue_id, strict=True)):
+            if candidate.issue_id == record.issue_id and (latest is None or _claim_is_newer(candidate, latest)):
+                latest = candidate
+        if (latest is None or latest.attempt != record.attempt
+                or latest.agent_id != record.agent_id or latest.claimed_at != record.claimed_at):
+            raise RuntimeError("CI slot admission lost its claim ownership")
+        if state.phase != "ci_slot_wait":
+            state = replace(state, phase="ci_slot_wait")
+            save_run_state(self.home_path, state)
+        active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
+        if len(active) >= cap or self._earlier_ci_slot_waiter(record.issue_id):
+            return False
+        save_run_state(self.home_path, replace(state, phase="ci_repair"))
+        return True
 
     def _reconciliation_locks(self, result: subprocess.CompletedProcess[str]) -> dict[int, dict[str, Any]]:
         if result.returncode != 0:
@@ -1511,7 +1576,7 @@ class ChainlinkClaims:
         return label in labels
 
     def _lock_still_held_by(self, record: ClaimRecord) -> bool:
-        """Return whether the issue still consumes a Chainlink lock.
+        """Return whether the issue still owns a Chainlink exclusivity lock.
 
         If the original worker already released the lock during its normal
         transition, do not steal/relabel the issue back to ready. The lock's
@@ -1519,7 +1584,7 @@ class ChainlinkClaims:
         is the Worklink process identity; comparing them made every normally
         shaped live lock invisible to the reaper. Claim ownership and freshness
         therefore come from the latest structured claim comment, while this
-        guard checks only that the concurrency-slot lock still exists.
+        guard checks only that the issue lock still exists.
         """
         result = self._run("locks", "list", "--json", check=False)
         if result.returncode != 0:
@@ -1621,7 +1686,7 @@ class ChainlinkClaims:
         label: str | None = None,
         exclude_label: str | None = None,
     ) -> int:
-        """Number of active Chainlink locks — the autonomous hard-cap surface.
+        """Number of local-phase reservations (all locks for an epic scope).
 
         RAISES if the lock table can't be read or parsed, so the cap fails
         closed. Chainlink locks are the atomic reservation mechanism; counting
@@ -1648,11 +1713,15 @@ class ChainlinkClaims:
         )
         label_ids = self._list_issue_ids(label) if label is not None else None
         exclude_ids = self._list_issue_ids(exclude_label) if exclude_label is not None else None
-        return scope_active_worklink_lock_ids(
+        scoped = scope_active_worklink_lock_ids(
             active_ids,
             label_ids=label_ids,
             exclude_ids=exclude_ids,
         )
+        # Factory/epic accounting intentionally keeps its historical lock count.
+        if label != WORKLINK_EPIC_LABEL:
+            return local_phase_lock_ids(self.home_path, scoped)
+        return scoped
 
     def _active_worklink_lock_ids(self, *, require_identity: bool) -> set[int]:
         result = self._run("locks", "list", "--json", check=False)

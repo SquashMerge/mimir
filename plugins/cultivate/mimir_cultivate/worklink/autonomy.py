@@ -4,7 +4,7 @@ The deterministic executor (``orchestrator.py``) and claim protocol
 (``claims.py``) stay backend-shaped and operator-invokable. This module adds
 the thin *autonomous-dispatch* layer they don't need on their own:
 
-* the concurrent-claim cap (``worklink:in-progress`` count vs
+* the local-phase reservation cap (excluding hosted CI waits, vs
   ``defaults.max_concurrent``), enforced by both the in-turn ``worklink_run``
   tool and the ready-queue poller before they start new work;
 * the TTL-reaper entry point the scheduler callable runs to recover claims
@@ -224,7 +224,8 @@ def check_concurrency(
     """Whether autonomous dispatch may start one more leaf right now.
 
     ``allowed`` is ``active < cap`` where ``active`` is the active non-epic
-    Chainlink lock count. Per-issue exclusivity and the final hard-cap reservation
+    Chainlink local-phase reservation count (hosted CI waiters are excluded).
+    Per-issue exclusivity and the final hard-cap reservation
     are both enforced by ``chainlink locks claim`` inside
     :meth:`ChainlinkClaims.claim_issue`; this preflight is advisory/fail-closed
     so callers can skip work before entering the executor when the cap is

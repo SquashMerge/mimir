@@ -2986,6 +2986,30 @@ def test_poller_excludes_actively_locked_issue_from_candidates(tmp_path: Path) -
     assert 100 not in dispatched
 
 
+def test_poller_ci_wait_slot_dispatches_second_leaf_at_cap_one(tmp_path: Path) -> None:
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, save_run_state
+
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    (home / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
+    save_run_state(home, WorklinkRunState(
+        100, 1, "opencode", "local_subprocess", "controller", str(os.getpid()),
+        "issue/100-a1", "main", "main", str(repo), "", None,
+        datetime.now(UTC).isoformat(), phase="ci_wait",
+    ))
+    events = _run_poller(tmp_path, {
+        "MIMIR_HOME": str(home),
+        "CHAINLINK_BIN": str(_fake_chainlink_script(tmp_path, ready=[100, 200], active_locks=[100])),
+        "WORKLINK_RUN_BIN": sys.executable + " " + str(_fake_run_bin(tmp_path)),
+        "WORKLINK_REPO": str(repo),
+        "STATE_DIR": str(tmp_path / "state"),
+    })
+    assert [e["issue_id"] for e in events if e.get("signal") == "worklink_dispatched"] == [200]
+    scan = next(e for e in events if e.get("signal") == "worklink_ready_scan")
+    assert scan["active"] == 0 and scan["cap"] == 1
+
+
 @pytest.mark.skipif(not cultivate_selected(), reason="Cultivate poller is not selected")
 def test_poller_reads_flow_style_cap_through_worklink_config(tmp_path: Path) -> None:
     home = tmp_path / "home"

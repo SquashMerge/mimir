@@ -15886,6 +15886,20 @@ async def test_contained_leaf_and_ci_repair_retirement_boundaries(tmp_path, monk
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir()
     calls, runner = _orchestrator_runner(repo, checkout)
+    base_runner = runner
+    claim_comments = []
+
+    def runner(args, **kwargs):
+        result = base_runner(args, **kwargs)
+        if args == ["chainlink", "locks", "list", "--json"]:
+            return cp(args, stdout='{"locks":{"441":{"issue_id":441}}}')
+        if args[:3] == ["chainlink", "issue", "comment"]:
+            claim_comments.append(args[-1])
+        if args[:3] == ["chainlink", "issue", "show"]:
+            data = json.loads(result.stdout)
+            data["comments"] = claim_comments
+            return cp(args, stdout=json.dumps(data))
+        return result
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     launches, cancellations = [], []
     target = 1 if phase == "initial" else 2

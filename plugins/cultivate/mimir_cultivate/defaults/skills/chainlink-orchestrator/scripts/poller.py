@@ -65,6 +65,7 @@ from mimir_cultivate.worklink.dispatch_failures import (
     record_failure,
 )
 from mimir_cultivate.worklink.detached_dispatch import launch_detached_worklink
+from mimir_cultivate.worklink.run_state import local_phase_lock_ids
 
 
 READY_LABEL = "worklink:ready"
@@ -764,7 +765,9 @@ def main() -> int:
     dispatch_ready = [item for item in ready if item.issue_id not in backed_off_ids]
     leaf_cap = _configured_cap(home)
     factory_cap = factory_max_concurrent()
-    active = len(scope_active_worklink_lock_ids(active_lock_ids, exclude_ids=epic_ids))
+    active = len(local_phase_lock_ids(
+        home, scope_active_worklink_lock_ids(active_lock_ids, exclude_ids=epic_ids),
+    ))
     factory_active = len(
         scope_active_worklink_lock_ids(active_lock_ids, label_ids=epic_ids)
     )

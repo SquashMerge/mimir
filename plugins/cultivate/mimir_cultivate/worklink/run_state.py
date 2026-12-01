@@ -209,6 +209,31 @@ def load_run_state(home: Path, issue_id: int) -> WorklinkRunState | None:
         return None
 
 
+def local_phase_lock_ids(home: Path | None, lock_ids: set[int]) -> set[int]:
+    """Retain reservations unless durable controller state proves remote-only work.
+
+    The Chainlink lock itself stays held for exclusivity and TTL recovery. Missing,
+    malformed and unknown state counts as local (including pre-publication claims).
+    Never use process liveness here: a crashed CI waiter still owns its issue.
+    """
+    return lock_ids - set(ci_wait_states(home, lock_ids))
+
+
+def ci_wait_states(
+    home: Path | None, lock_ids: set[int],
+) -> dict[int, WorklinkRunState]:
+    if home is None:
+        return {}
+    states = {}
+    for issue_id in lock_ids:
+        state = load_run_state(home, issue_id)
+        if (state is not None and state.issue_id == issue_id
+                and state.handle_substrate == "controller"
+                and state.phase in {"ci_wait", "ci_slot_wait"}):
+            states[issue_id] = state
+    return states
+
+
 def clear_run_state(home: Path, issue_id: int) -> None:
     """Best-effort delete of an issue's run state (no-op if already gone)."""
     try:

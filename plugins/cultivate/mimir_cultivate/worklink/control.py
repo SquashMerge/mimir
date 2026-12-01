@@ -328,6 +328,8 @@ def worklink_status(
         disagreement = None
         if state is not None:
             classification = "running" if process_is_alive(state) else "orphaned"
+            if classification == "running" and state.phase in {"ci_wait", "ci_slot_wait"}:
+                classification = "ci-waiting" if state.phase == "ci_wait" else "slot-waiting"
             if in_progress is None:
                 disagreement = f"labels unavailable: {label_errors[issue_id]}"
             elif not in_progress:
@@ -727,7 +729,7 @@ def stop_worklink(
                 label_cleared=unlabel.returncode == 0,
                 reason="; ".join(problems) or None,
             )
-        if state.phase == "ci_wait":
+        if state.phase in {"ci_wait", "ci_slot_wait", "ci_repair"}:
             if not process_identity_verified(state):
                 return WorklinkStopResult(issue_id, False, reason="CI waiter identity could not be verified")
             _mark_operator_stop(home, issue_id, state.attempt)
