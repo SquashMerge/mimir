@@ -7787,13 +7787,21 @@ def repo_file_at_revision(
 ) -> dict[str, Any]:
     """Read old versions from repository history in bounded, byte-exact pages.
 
-    Use byte offset/limit to inspect long files. content is readable UTF-8 when
-    the whole window decodes, otherwise base64 (including split characters).
+    Use byte offset/limit to inspect long files. Maximum page size is 8192 bytes;
+    larger limits are clamped and reported as limit_clamped_to: 8192.
+    content is readable UTF-8 when the whole window decodes, otherwise base64
+    (including split characters).
     encoding identifies the format; next_offset is null at EOF. Pages are
     never silently truncated. Decode each page according to encoding to recover exact bytes.
     """
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= _HISTORY_PAGE_CAP:
-        raise ToolPolicyRefusal("repository history rejected: invalid page window")
+    if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+        raise ToolPolicyRefusal(
+            "repository history rejected: invalid page window: "
+            f"offset must be an integer >= 0 and limit an integer 1..{_HISTORY_PAGE_CAP} "
+            "(larger limits are clamped)"
+        )
+    limit_clamped = limit > _HISTORY_PAGE_CAP
+    limit = min(limit, _HISTORY_PAGE_CAP)
     with _history_file(runtime, repository, pull_request, revision, path, write=False) as (state, content, _mode):
         if offset > len(content):
             raise ToolPolicyRefusal("repository history rejected: offset exceeds file size")
@@ -7806,11 +7814,14 @@ def repo_file_at_revision(
             page_content = base64.b64encode(window).decode("ascii")
             encoding = "base64"
         _publish_attested_lease_result(runtime, state)
-        return {
+        result = {
             "encoding": encoding, "content": page_content,
             "offset": offset, "total_bytes": len(content),
             "next_offset": end if end < len(content) else None,
         }
+        if limit_clamped:
+            result["limit_clamped_to"] = _HISTORY_PAGE_CAP
+        return result
 
 
 @tool

@@ -453,6 +453,120 @@ def _history_runtime(scope, state, *, tainted=False):
     ))
 
 
+def test_file_at_revision_description_names_page_cap() -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    for description in (repo_file_at_revision.func.__doc__, repo_file_at_revision.description):
+        assert "Maximum page size is 8192 bytes" in description
+        assert "larger limits are clamped" in description
+        assert "limit_clamped_to: 8192" in description
+
+
+@pytest.mark.parametrize("data", [
+    b"historical text\n" * 1600,
+    b"a" * 8191 + "é € 😀 café\n".encode("utf-8") * 1000,
+    b"\xff\x00\xfe historical\n" * 1600,
+], ids=["utf8", "split-utf8", "binary"])
+def test_file_at_revision_clamps_oversized_limit(tmp_path: Path, data: bytes) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files={"paged": data})
+    runtime = _history_runtime(scope, state)
+    offset = 0
+    pages = bytearray()
+    while True:
+        page = repo_file_at_revision.func(
+            "owner/repo", 7, scope.observed_base_sha, "paged",
+            offset=offset, limit=16000, runtime=runtime,
+        )
+        end = min(offset + 8192, len(data))
+        assert page["limit_clamped_to"] == 8192
+        assert page["offset"] == offset
+        assert page["total_bytes"] == len(data)
+        assert page["next_offset"] == (end if end < len(data) else None)
+        expected = data[offset:end]
+        try:
+            text = expected.decode("utf-8")
+        except UnicodeDecodeError:
+            assert page["encoding"] == "base64"
+            decoded = base64.b64decode(page["content"], validate=True)
+        else:
+            assert page["encoding"] == "utf-8"
+            assert page["content"] == text
+            decoded = page["content"].encode("utf-8")
+        assert decoded == expected
+        assert len(decoded) == min(8192, len(data) - offset)
+        pages.extend(decoded)
+        if page["next_offset"] is None:
+            break
+        offset = page["next_offset"]
+    assert bytes(pages) == data
+
+
+@pytest.mark.parametrize("offset", [0, 5])
+def test_file_at_revision_reports_clamp_on_short_file_and_eof(tmp_path: Path, offset: int) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    page = repo_file_at_revision.func(
+        "owner/repo", 7, scope.observed_base_sha, "tracked.txt",
+        offset=offset, limit=8193, runtime=_history_runtime(scope, state),
+    )
+    assert page == {
+        "encoding": "utf-8", "content": "base\n"[offset:],
+        "offset": offset, "total_bytes": 5, "next_offset": None,
+        "limit_clamped_to": 8192,
+    }
+
+
+def test_file_at_revision_clamped_read_requires_inspect_action(tmp_path: Path) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, allowed_operations=frozenset({RepoPRAction.CHECKOUT.value}),
+    )
+    runtime = _history_runtime(scope, state)
+    runtime.context = replace(runtime.context, enforcement_enabled=False)
+    with pytest.raises(ToolPolicyRefusal, match="scope_action_denied"):
+        repo_file_at_revision.func(
+            "owner/repo", 7, scope.observed_base_sha, "tracked.txt",
+            limit=16000, runtime=runtime,
+        )
+
+
+@pytest.mark.parametrize("field", ["offset", "limit"])
+@pytest.mark.parametrize("value", [-1, 1.5, 1.0, "1", None, True, False])
+def test_file_at_revision_invalid_page_window(field, value) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    with pytest.raises(ToolPolicyRefusal, match=(
+        r"invalid page window: offset must be an integer >= 0 and limit an integer 1\.\.8192"
+    )):
+        repo_file_at_revision.func("owner/repo", 7, "a" * 40, "paged", **{field: value})
+
+
+def test_file_at_revision_zero_limit_refuses() -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    with pytest.raises(ToolPolicyRefusal, match=(
+        r"invalid page window: offset must be an integer >= 0 and limit an integer 1\.\.8192"
+    )):
+        repo_file_at_revision.func("owner/repo", 7, "a" * 40, "paged", limit=0)
+
+
+@pytest.mark.parametrize("limit", [8192, 16000])
+def test_file_at_revision_offset_beyond_eof_refuses(tmp_path: Path, limit: int) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    runtime = _history_runtime(scope, state)
+    with pytest.raises(ToolPolicyRefusal, match="offset exceeds file size"):
+        repo_file_at_revision.func(
+            "owner/repo", 7, scope.observed_base_sha, "tracked.txt",
+            offset=6, limit=limit, runtime=runtime,
+        )
+
+
 def test_historical_restore_and_binary_paging(tmp_path: Path) -> None:
     from mimir_cultivate.repository import repo_file_at_revision, repo_restore_file
 
@@ -472,6 +586,7 @@ def test_historical_restore_and_binary_paging(tmp_path: Path) -> None:
         page = repo_file_at_revision.func("owner/repo", 7, scope.observed_base_sha,
                                           "fixture.bin", offset=offset, limit=8192, runtime=runtime)
         assert page["total_bytes"] == len(data)
+        assert "limit_clamped_to" not in page
         assert page["encoding"] == "base64"
         pages.extend(base64.b64decode(page["content"], validate=True))
         if page["next_offset"] is None:
@@ -604,6 +719,7 @@ def test_historical_utf8_paging(tmp_path: Path, limit: int) -> None:
         assert page["offset"] == offset
         assert page["total_bytes"] == len(data)
         assert page["next_offset"] == (end if end < len(data) else None)
+        assert "limit_clamped_to" not in page
         pages.extend(decoded)
         if page["next_offset"] is None:
             break
@@ -635,7 +751,7 @@ def test_historical_file_refusals(tmp_path: Path) -> None:
 
     with pytest.raises(ToolException):
         restore(revision="HEAD")
-    for offset, limit in ((-1, 10), (0, 8193), (0, 0), (3, 10)):
+    for offset, limit in ((-1, 10), (0, 0), (3, 10)):
         with pytest.raises(ToolException):
             repo_file_at_revision.func("owner/repo", 7, scope.observed_base_sha,
                                         "small", offset=offset, limit=limit, runtime=runtime)
