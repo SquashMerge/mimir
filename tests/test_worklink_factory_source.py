@@ -470,6 +470,12 @@ async def test_factory_source_daemon_intake_and_resume_address_mapped_run(tmp_pa
     tmp_path.chmod(0o700)
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    # The fake daemon never executes factory, which would create the retained
+    # state under the source-mapped run ID before an operator can resume it.
+    manifest = checkout / ".factory-sandboxes/989/.factory/989/run.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    manifest.chmod(0o600)
     item = source_item(source_unresolved=unresolved)
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await SessionController.create(
