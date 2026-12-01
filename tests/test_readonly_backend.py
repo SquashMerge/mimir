@@ -22,12 +22,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from deepagents.backends.protocol import _method_accepts_max_count
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import StructuredTool
 
 from mimir._context import reset_current_turn, set_current_turn
 from mimir.access_control import (
@@ -47,7 +50,9 @@ from mimir.readonly_backend import (
     FileToolRouter,
     MimirFilesystemMiddleware,
     ReadOnlyFilesystemBackend,
+    RetainedCheckoutFilesystemBackend,
     WriteGuardBackend,
+    _BoundedFilesystemBackend,
     _RootAwareFilesystemBackend,
     build_file_tool_routes,
 )
@@ -122,6 +127,291 @@ def home(tmp_path: Path) -> Path:
     (tmp_path / ".mimir").mkdir()
     (tmp_path / "logs" / "existing.txt").write_text("preexisting log line\n")
     return tmp_path
+
+
+_READ_WRAPPERS = (
+    WriteGuardBackend, ReadOnlyFilesystemBackend, RetainedCheckoutFilesystemBackend,
+    FileToolRouter, _RootAwareFilesystemBackend, _BoundedFilesystemBackend,
+)
+
+
+@pytest.fixture(params=_READ_WRAPPERS, ids=lambda cls: cls.__name__)
+def read_wrapper(request, tmp_path):
+    cls = request.param
+    if cls is WriteGuardBackend:
+        backend = cls(tmp_path, ["state"])
+    elif cls is FileToolRouter:
+        backend = cls(default=WriteGuardBackend(tmp_path, ["state"]), routes={})
+    elif issubclass(cls, _BoundedFilesystemBackend):
+        backend = cls(root_dir=tmp_path, virtual_mode=True)
+    else:
+        backend = cls(tmp_path)
+    return backend
+
+
+@pytest.mark.parametrize("cls", _READ_WRAPPERS, ids=lambda cls: cls.__name__)
+def test_read_wrapper_class_level_signatures(cls, caplog):
+    # This is deliberately class-level, like deepagents' capability check, not
+    # getattr(instance, ...), which masked the missing-method regression.
+    _method_accepts_max_count.cache_clear()
+    for method in WriteGuardBackend._ALLOWED_READS:
+        assert callable(getattr(cls, method))
+    for method in ("grep", "agrep"):
+        assert _method_accepts_max_count(cls, method) is True
+    assert "Could not inspect signature" not in caplog.text
+
+
+@pytest.mark.parametrize("method", sorted(WriteGuardBackend._ALLOWED_READS))
+@pytest.mark.parametrize("cls", _READ_WRAPPERS[:3], ids=lambda cls: cls.__name__)
+def test_read_wrapper_preserves_named_parameters(cls, method):
+    # LangChain and file-tool authorization infer schemas from these names.
+    # A generic *args/**kwargs forwarder is callable but loses path authority.
+    inner = _RootAwareFilesystemBackend
+    expected = {
+        name for name, parameter in inspect.signature(getattr(inner, method)).parameters.items()
+        if name != "self"
+        and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+    }
+    assert expected <= inspect.signature(getattr(cls, method)).parameters.keys()
+
+
+@pytest.mark.parametrize("method", ["read", "aread", "ls", "als", "glob", "aglob", "grep", "agrep"])
+@pytest.mark.asyncio
+async def test_read_wrapper_inferred_tool_accepts_named_arguments(read_wrapper, tmp_path, method):
+    (tmp_path / "many.txt").write_text("needle\n" * 10)
+    operation = method[1:] if method.startswith("a") else method
+    arguments = {
+        "read": {"file_path": "/many.txt", "offset": 1, "limit": 2},
+        "ls": {"path": "/"},
+        "glob": {"pattern": "*.txt", "path": "/"},
+        "grep": {"pattern": "needle", "path": "/", "max_count": 3},
+    }[operation]
+    invoke = getattr(read_wrapper, method)
+    tool = StructuredTool.from_function(
+        **({"coroutine": invoke} if method.startswith("a") else {"func": invoke}),
+        name=operation, description="Read fixture",
+    )
+    expected = invoke(**arguments)
+    if method.startswith("a"):
+        expected = await expected
+        result = await tool.ainvoke(arguments)
+    else:
+        result = tool.invoke(arguments)
+    assert result == expected
+    assert result.error is None
+    if operation == "grep":
+        assert len(result.matches) == 3
+
+
+@pytest.mark.parametrize("method", ["grep", "agrep"])
+@pytest.mark.asyncio
+async def test_read_wrapper_forwards_max_count(read_wrapper, tmp_path, monkeypatch, method):
+    (tmp_path / "many.txt").write_text("needle\n" * 100)
+    backend = read_wrapper
+    delegate = backend.default if isinstance(backend, FileToolRouter) else backend
+    inner = getattr(delegate, "_fs", delegate)
+    spy = (AsyncMock(wraps=inner.agrep) if method == "agrep"
+           else Mock(wraps=inner.grep))
+    # Patching the instance preserves the real class signature checked upstream.
+    monkeypatch.setattr(inner, method, spy)
+    result = getattr(backend, method)("needle", path="/", max_count=3)
+    if method == "agrep":
+        result = await result
+    assert result.error is None
+    assert len(result.matches) == 3
+    assert result.truncated is True
+    assert spy.call_args.kwargs["max_count"] == 3
+
+
+@pytest.mark.parametrize("method", ["grep", "agrep"])
+@pytest.mark.parametrize("max_count", [10, 20])
+@pytest.mark.asyncio
+async def test_read_wrapper_uncapped_results_unchanged(read_wrapper, tmp_path, method, max_count):
+    (tmp_path / "many.txt").write_text("needle\n" * 10)
+    invoke = getattr(read_wrapper, method)
+    full = invoke("needle", path="/")
+    bounded = invoke("needle", path="/", max_count=max_count)
+    if method == "agrep":
+        full, bounded = await full, await bounded
+    assert full == bounded
+    assert len(full.matches) == 10
+    assert bounded.truncated is False
+
+
+def test_read_wrapper_bounds_context_and_zero_count(read_wrapper, tmp_path):
+    (tmp_path / "many.txt").write_text("before\nneedle\nafter\n" * 10)
+    invoke = read_wrapper.grep
+    contextual = invoke("needle", path="/", max_count=3, before_context=1, after_context=1)
+    empty = invoke("needle", path="/", max_count=0)
+    assert contextual.error is None
+    assert len(contextual.matches) == 3
+    assert empty.error is None
+    assert empty.matches == []
+    assert empty.truncated is True
+
+
+@pytest.mark.parametrize("cls", _READ_WRAPPERS[:3], ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("method", sorted(WriteGuardBackend._ALLOWED_READS))
+@pytest.mark.asyncio
+async def test_read_wrapper_forwards_optional_keywords(cls, method, tmp_path, monkeypatch):
+    backend = cls(tmp_path, ["state"]) if cls is WriteGuardBackend else cls(tmp_path)
+    expected = object()
+    spy = AsyncMock(return_value=expected) if method.startswith("a") else Mock(return_value=expected)
+    monkeypatch.setattr(backend._fs, method, spy)
+    result = getattr(backend, method)("argument", max_count=3, optional_keyword="supported")
+    if method.startswith("a"):
+        result = await result
+    assert result is expected
+    defaults = {
+        "read": (0, 2000),
+        "grep": (None, None, 0, 0),
+        "glob": (None,),
+    }.get(method.removeprefix("a"), ())
+    spy.assert_called_once_with("argument", *defaults, max_count=3, optional_keyword="supported")
+
+
+@pytest.mark.parametrize("cls", _READ_WRAPPERS[:4], ids=lambda cls: cls.__name__)
+def test_read_wrapper_unknown_method_stays_denied(cls, tmp_path, monkeypatch):
+    if cls is WriteGuardBackend:
+        backend = cls(tmp_path, ["state"])
+    elif cls is FileToolRouter:
+        backend = cls(default=WriteGuardBackend(tmp_path, ["state"]), routes={})
+    else:
+        backend = cls(tmp_path)
+    delegate = backend.default if isinstance(backend, FileToolRouter) else backend
+    monkeypatch.setattr(delegate._fs, "future_mutator", lambda: "unsafe", raising=False)
+    with pytest.raises(AttributeError):
+        getattr(backend, "future_mutator")
+
+
+@pytest.mark.parametrize("method", ["grep", "agrep"])
+@pytest.mark.asyncio
+async def test_router_forwards_remaining_grep_budget(tmp_path, monkeypatch, method):
+    default_root = tmp_path / "home"
+    default_root.mkdir()
+    (default_root / "one.txt").write_text("needle\n")
+    route_root = tmp_path / "repo"
+    route_root.mkdir()
+    (route_root / "many.txt").write_text("needle\n" * 100)
+    default = WriteGuardBackend(default_root, ["state"])
+    route = ReadOnlyFilesystemBackend(route_root)
+    spy = AsyncMock(wraps=route._fs.agrep) if method == "agrep" else Mock(wraps=route._fs.grep)
+    monkeypatch.setattr(route._fs, method, spy)
+    router = FileToolRouter(default=default, routes={"/repo/": route})
+    result = getattr(router, method)("needle", path="/", max_count=3)
+    if method == "agrep":
+        result = await result
+    assert len(result.matches) == 3
+    assert result.matches[0]["path"] == "/one.txt"
+    assert result.matches[1]["path"] == "/repo/many.txt"
+    assert spy.call_args.kwargs["max_count"] == 2
+
+
+def test_python_grep_stops_collecting_at_max_count(tmp_path, monkeypatch):
+    target = tmp_path / "many.txt"
+    target.write_text("needle\n" * 100)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr(backend, "_ripgrep_search", lambda *args: None)
+
+    def candidates(*args, **kwargs):
+        yield target
+        pytest.fail("grep continued scanning after reaching max_count")
+
+    monkeypatch.setattr(backend, "_walk_files", candidates)
+    result = backend.grep("needle", path="/", max_count=3)
+    assert len(result.matches) == 3
+    assert result.truncated is True
+
+
+def test_ripgrep_read_filter_keeps_python_policy_checks(tmp_path, monkeypatch):
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr("mimir.read_policy.non_admin_read_filter_enabled", lambda: True)
+    popen = Mock(side_effect=AssertionError("protected reads must use the Python filter"))
+    monkeypatch.setattr("mimir.readonly_backend.subprocess.Popen", popen)
+    assert backend._ripgrep_search("needle", tmp_path, None, max_count=3) is None
+    popen.assert_not_called()
+
+
+def test_ripgrep_stream_stops_collecting_at_max_count(tmp_path, monkeypatch):
+    target = tmp_path / "many.txt"
+    target.write_text("needle\n" * 100)
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr("mimir.read_policy.non_admin_read_filter_enabled", lambda: False)
+
+    class Output(io.StringIO):
+        def __next__(self):
+            if self.tell() == len(self.getvalue()):
+                pytest.fail("grep materialized the full ripgrep output")
+            return super().__next__()
+
+    frames = [{
+        "type": "match", "data": {
+            "path": {"text": str(tmp_path / ".git" / "hidden.txt")}, "line_number": 1,
+            "lines": {"text": "needle hidden\n"},
+        },
+    }]
+    frames.extend({
+        "type": "match", "data": {
+            "path": {"text": str(target)}, "line_number": line,
+            "lines": {"text": "needle\n"},
+        },
+    } for line in range(1, 5))
+    output = Output("".join(json.dumps(frame) + "\n" for frame in frames))
+    process = SimpleNamespace(stdout=output, kill=Mock(), wait=Mock())
+    popen = Mock(return_value=process)
+    monkeypatch.setattr("mimir.readonly_backend.subprocess.Popen", popen)
+    result = backend.grep("needle", path="/", max_count=3)
+    assert len(result.matches) == 3
+    assert {match["path"] for match in result.matches} == {"/many.txt"}
+    assert result.truncated is True
+    assert popen.call_count == 1
+    process.kill.assert_called_once()
+    process.wait.assert_called_once()
+    assert output.closed
+
+
+def test_ripgrep_stream_timeout_reaps_process(tmp_path, monkeypatch):
+    backend = _RootAwareFilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    monkeypatch.setattr("mimir.read_policy.non_admin_read_filter_enabled", lambda: False)
+    output = io.StringIO("")
+    process = SimpleNamespace(stdout=output, kill=Mock(), wait=Mock())
+    monkeypatch.setattr("mimir.readonly_backend.subprocess.Popen", lambda *a, **kw: process)
+
+    class Timer:
+        def __init__(self, interval, callback):
+            self.start = callback
+            self.cancel = Mock()
+            self.join = Mock()
+
+    monkeypatch.setattr("mimir.readonly_backend.threading.Timer", Timer)
+    result = backend.grep("needle", path="/", max_count=3)
+    assert result.matches == []
+    assert result.truncated is True
+    process.wait.assert_called_once()
+    assert output.closed
+
+
+def test_build_agent_with_read_wrapper_has_no_signature_warning(read_wrapper, caplog):
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    _method_accepts_max_count.cache_clear()
+    graph = create_deep_agent(
+        model=Model(messages=iter(())), backend=read_wrapper,
+    )
+    assert graph is not None
+    # Exercise the capability checks even if this deepagents build defers them
+    # until the first grep tool invocation rather than agent construction.
+    for method in ("grep", "agrep"):
+        assert _method_accepts_max_count(type(read_wrapper), method) is True
+    assert not any(
+        record.name.startswith("deepagents") and "Could not inspect signature" in record.message
+        for record in caplog.records
+    )
 
 
 _INSTRUCTION_FILES = (
