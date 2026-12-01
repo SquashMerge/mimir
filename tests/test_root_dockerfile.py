@@ -1314,13 +1314,16 @@ def test_claude_install_metadata_guard_rejects_previous_patch(tmp_path, package)
     entrypoint.parent.mkdir()
     entrypoint.write_text("// fixture-owned installed entrypoint\n")
     program = match[1].replace("/opt/mimir-claude/lib/node_modules/", str(prefix) + "/")
-    good = subprocess.run([node, "-e", program], capture_output=True, timeout=5)
+    # This is a hang guard, not a Node startup latency contract. Leave room for
+    # process scheduling in the parallel worker-uid CI lane; assert exit codes
+    # below so a stale install still fails closed.
+    good = subprocess.run([node, "-e", program], capture_output=True, timeout=30)
     assert good.returncode == 0, good.stderr
     manifest = prefix / package / "package.json"
     data = json.loads(manifest.read_text())
     data["version"] = f"0.14.{int(FACTORY_VERSION.split('.')[2]) - 1}"
     manifest.write_text(json.dumps(data))
-    stale = subprocess.run([node, "-e", program], capture_output=True, timeout=5)
+    stale = subprocess.run([node, "-e", program], capture_output=True, timeout=30)
     assert stale.returncode == 1
 
 

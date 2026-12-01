@@ -21,6 +21,10 @@ from tests.rmtree_fixtures import readonly_tree  # noqa: F401
 
 
 async def create(client, tmp_path, kind="leaf"):
+    if kind == "epic":
+        state = tmp_path / ".factory-sandboxes/chainlink-2125/.factory/chainlink-2125/run.json"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text("{}")
     return await SessionController.create(
         client, tmp_path / "controller.json", request=SessionRequest(
             kind, {"providerID": "openai", "id": "gpt-5", "variant": "high"},

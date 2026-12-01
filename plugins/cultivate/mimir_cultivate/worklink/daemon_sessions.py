@@ -883,6 +883,9 @@ class SessionController:
                 return {"recovery": "reattach"}
             raise DaemonClientError(reason)
         if action == "session_resume":
+            from .session_base_sync import require_retained_checkout_access
+
+            require_retained_checkout_access(self.record)
             self._persist(deadline_at_ms=int(time.time() * 1000) + 86400000)
             messages = await self._messages()
             users = [m["id"] for m in messages if m["type"] == "user"]

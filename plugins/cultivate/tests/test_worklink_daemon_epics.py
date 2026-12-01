@@ -86,6 +86,12 @@ class EpicBoundary:
 async def admit(tmp_path, daemon, client):
     sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-2125"
     sandbox.mkdir(parents=True)
+    # The synthetic daemon does not execute factory, which normally creates
+    # this state before an operator can resume the retained run.
+    manifest = sandbox / ".factory/chainlink-2125/run.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    manifest.chmod(0o600)
     checkout = sandbox.parent.parent
     order = WorkOrder(2125, checkout, "not a second prompt", None, 30,
         {"MIMIR_MODEL_SPEC": "codex-plus:gpt-test#high",
@@ -144,8 +150,8 @@ def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
 
 @pytest.mark.parametrize("action", ["release-session", "resume-session"])
 @pytest.mark.parametrize("condition", ["success", "shell", "pending-resume", "question", "form", "wrong-attempt",
-                                       "wrong-issue", "leaf", "active-claim", "unconfirmed"])
-async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, action, condition):
+                                       "wrong-issue", "leaf", "active-claim", "unconfirmed", "missing-run-state"])
+async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, capsys, action, condition):
     import argparse
     from contextlib import nullcontext
     from mimir_cultivate import commands
@@ -167,6 +173,9 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ac
                 form["metadata"]["kind"] = "other"
         elif condition == "leaf":
             boundary.controller._persist(kind="leaf", factory_run_id=None)
+        elif condition == "missing-run-state":
+            (Path(record.sandbox) / ".factory/chainlink-2125/run.json").unlink()
+        before = boundary.controller.path.read_bytes()
         calls = []
         def run(argv):
             calls.append(argv)
@@ -179,12 +188,16 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ac
             attempt=2 if condition == "wrong-attempt" else 1, confirm_quiescent=condition != "unconfirmed",
             worklink_action=action)
         result = await asyncio.to_thread(commands.dispatch, args, argparse.ArgumentParser())
-        assert result == (0 if condition == "success" else 1)
+        success = condition == "success" or condition == "missing-run-state" and action == "release-session"
+        assert result == (0 if success else 1)
+        if condition == "missing-run-state" and action == "resume-session":
+            assert "retained_checkout_access_invalid: run_state" in capsys.readouterr().err
+            assert boundary.controller.path.read_bytes() == before
         prompts = [body for method, route, _, body in daemon.requests if method == "POST" and route.endswith("/prompt")]
-        assert len(prompts) == (1 if condition == "success" and action == "resume-session" else 0)
-        assert boundary.controller.path.exists() == (condition != "success" or action != "release-session")
+        assert len(prompts) == (1 if success and action == "resume-session" else 0)
+        assert boundary.controller.path.exists() == (not success or action != "release-session")
         assert len([1 for method, route, _, _ in daemon.requests if method == "POST" and route == "/api/session"]) == 1
-        assert any(argv[-1] == "worklink:ready" for argv in calls) == (condition == "success" and action == "resume-session")
+        assert any(argv[-1] == "worklink:ready" for argv in calls) == (success and action == "resume-session")
         assert load_factory_record(tmp_path, record.run_id) == record
 
 

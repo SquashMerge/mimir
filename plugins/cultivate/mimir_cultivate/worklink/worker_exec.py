@@ -393,6 +393,7 @@ def _open_path_checkout(request: dict[str, Any]) -> int:
 
 def _open_factory_checkout(
     request: dict[str, Any], *, for_launch: bool = False, hold_boundary: bool = False,
+    restore_retained: bool = False,
 ) -> int | tuple[int, int]:
     """Validate, then transfer/reopen; launch platform checks precede mutation."""
     issue = _positive_integer(request, "issue")
@@ -422,6 +423,10 @@ def _open_factory_checkout(
         # replace the boundary while root walks or chowns the checkout.
         for component in path.parent.parts[1:]:
             parent = os.fstat(boundary_fd)
+            if restore_retained and not parent.st_mode & (
+                    0o010 if parent.st_gid == identities.worklink_gid else 0o001):
+                # Repair is confined to the attempt, never private ancestors.
+                raise RuntimeError("retained_checkout_access_invalid: ancestor")
             if parent.st_uid not in {0, identities.mimir_uid} or (
                 (parent.st_mode & 0o002 or (
                     parent.st_gid == identities.worklink_gid and parent.st_mode & 0o020
@@ -434,6 +439,59 @@ def _open_factory_checkout(
         fcntl.flock(boundary_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boundary = os.fstat(boundary_fd)
         mode = stat.S_IMODE(boundary.st_mode)
+        if restore_retained and boundary.st_gid != identities.worklink_gid:
+            from .checkout import _preflight_controller_tree
+
+            # Init's recursive chown, not failure retention, can reclaim every
+            # inode while leaving the 2750 barrier intact. Never re-walk a tree
+            # accessible to the worker: validate the private barrier first.
+            if boundary.st_uid != identities.mimir_uid or mode != 0o2750:
+                raise RuntimeError("retained_checkout_access_invalid: boundary")
+            checkout_fd = os.open("checkout", flags, dir_fd=boundary_fd)
+            info = os.fstat(checkout_fd)
+            if (info.st_dev, info.st_ino) != (request["device"], request["inode"]):
+                raise RuntimeError("retained_checkout_access_invalid: checkout_identity")
+            _preflight_controller_tree(checkout_fd, identities.mimir_uid, identities.worklink_gid)
+            # The admission mapping stays controller-owned and non-writable by
+            # the worker. Only its read group is restored, outside the walk.
+            mapping_fd = -1
+            runtime_fd = -1
+            try:
+                try:
+                    runtime_fd = os.open(".factory-runtime", flags, dir_fd=boundary_fd)
+                except FileNotFoundError:
+                    pass
+                if runtime_fd >= 0:
+                    _preflight_controller_tree(runtime_fd, identities.mimir_uid, identities.worklink_gid)
+                try:
+                    mapping_fd = os.open("factory-source.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                         dir_fd=boundary_fd)
+                except FileNotFoundError:
+                    pass  # Canonical runs have no source mapping.
+                if mapping_fd >= 0:
+                    mapping = os.fstat(mapping_fd)
+                    if (not stat.S_ISREG(mapping.st_mode) or mapping.st_uid != identities.mimir_uid
+                            or mapping.st_nlink != 1 or stat.S_IMODE(mapping.st_mode) != 0o640):
+                        raise RuntimeError("retained_checkout_access_invalid: source_mapping")
+                _normalize_checkout_fd(checkout_fd, owner_uid=identities.worklink_uid,
+                                       group_gid=identities.worklink_gid)
+                if runtime_fd >= 0:
+                    _normalize_checkout_fd(runtime_fd, owner_uid=identities.worklink_uid,
+                                           group_gid=identities.worklink_gid)
+                if mapping_fd >= 0:
+                    os.fchown(mapping_fd, -1, identities.worklink_gid)
+                # Last change exposes the now-normalized tree, never its parent
+                # or the session controller record/lock in daemon state.
+                os.fchown(boundary_fd, -1, identities.worklink_gid)
+                os.fchmod(boundary_fd, 0o2750)
+            finally:
+                if mapping_fd >= 0:
+                    os.close(mapping_fd)
+                if runtime_fd >= 0:
+                    os.close(runtime_fd)
+            os.close(checkout_fd)
+            checkout_fd = -1
+            boundary = os.fstat(boundary_fd)
         if (
             boundary.st_uid != identities.mimir_uid
             or boundary.st_gid != identities.worklink_gid
@@ -1695,7 +1753,15 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         elif Path(request["path"]).parent.name == ".factory-sandboxes":
             directory_fd = _open_epic_session_checkout(validated, for_launch=create)
         elif Path(request["path"]).name == "checkout":
-            directory_fd = _open_factory_checkout(validated, for_launch=create)
+            try:
+                directory_fd = _open_factory_checkout(
+                    validated, for_launch=create, restore_retained=request["op"] == "session_resume")
+            except (OSError, RuntimeError) as exc:
+                if request["op"] != "session_resume":
+                    raise
+                if str(exc).startswith("retained_checkout_access_invalid:"):
+                    raise
+                raise RuntimeError("retained_checkout_access_invalid: checkout") from None
         else:
             directory_fd = _open_path_checkout(validated)
         fds.insert(0, directory_fd)
