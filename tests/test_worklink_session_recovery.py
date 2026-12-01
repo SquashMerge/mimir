@@ -9,6 +9,7 @@ import json
 import inspect
 import os
 import stat
+import sys
 from pathlib import Path
 import subprocess
 import textwrap
@@ -1257,6 +1258,42 @@ def test_reclaimed_restore_does_not_follow_links(reclaimed_repo):
     assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
     assert outside.read_text() == "controller secret"
     assert (repo.checkout / "outside-hardlink").stat().st_ino != before.st_ino
+
+
+def test_reported_reclaimed_operator_command_uses_validated_restore(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink.autonomy import _RECLAIMED_ATTEMPT_RESTORE_SCRIPT
+
+    repo = reclaimed_repo
+    before = repo.manifest.stat()
+    monkeypatch.setattr(sys, "argv", ["-c", str(repo.checkout.parent)])
+    exec(compile(_RECLAIMED_ATTEMPT_RESTORE_SCRIPT, "<operator-repair>", "exec"), {})
+    assert repo.manifest.stat().st_uid == repo.ids.worklink_uid
+    assert repo.checkout.parent.stat().st_gid == repo.ids.worklink_gid
+    assert repo.manifest.stat().st_ino == before.st_ino
+    assert repo.mapping.stat().st_uid == repo.ids.mimir_uid
+    assert stat.S_IMODE(repo.checkout.parent.stat().st_mode) == 0o2750
+
+
+@pytest.mark.parametrize("defect", ["boundary-mode", "entry-owner", "worker-writable"])
+def test_reported_reclaimed_operator_command_refuses_unsafe_tree(reclaimed_repo, monkeypatch, defect):
+    from mimir_cultivate.worklink.autonomy import _RECLAIMED_ATTEMPT_RESTORE_SCRIPT
+
+    repo = reclaimed_repo
+    if defect == "boundary-mode":
+        repo.checkout.parent.chmod(0o2770)
+    else:
+        info = repo.manifest.stat()
+        repo.owners[info.st_dev, info.st_ino] = (
+            repo.ids.worklink_uid if defect == "entry-owner" else repo.ids.mimir_uid,
+            repo.ids.worklink_gid)
+        if defect == "worker-writable":
+            repo.manifest.chmod(0o660)
+    before = repo.manifest.stat()
+    monkeypatch.setattr(sys, "argv", ["-c", str(repo.checkout.parent)])
+    with pytest.raises(RuntimeError):
+        exec(compile(_RECLAIMED_ATTEMPT_RESTORE_SCRIPT, "<operator-repair>", "exec"), {})
+    after = repo.manifest.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
 
 
 @pytest.mark.parametrize("sync_base", [False, True])

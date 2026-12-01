@@ -1051,8 +1051,13 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
         agent.setdefault("depends_on", {})["init"] = {"condition": "service_completed_successfully"}
         doc["services"]["init"] = {
             "image": layer_tag, "user": "root", "entrypoint": ["/bin/sh", "-c"],
+            # Attempt descendants belong to workers, including retained runtime
+            # state. Never re-own them on upgrade, or follow workspace symlinks.
             "command": ["mkdir -p /workspace/pr-leases /workspace/worklink /workspace/.worklink /home/mimir/agent /home/mimir/.cache "
-                         "&& chown -R 1001:1001 /workspace /home/mimir/agent /home/mimir/.cache "
+                         "&& find /workspace -path /workspace/.worklink -prune -o -exec chown -h 1001:1001 {} + "
+                         "&& chown -h 1001:1001 /workspace/.worklink "
+                         "&& chown -R 1001:1001 /home/mimir/agent /home/mimir/.cache "
+                         "&& chmod 0755 /workspace /workspace/pr-leases /workspace/worklink "
                          "&& chmod 0755 /workspace/.worklink"
                          f" && install -d -o worklink -g worklink -m 0700 {PLAYWRIGHT_CACHE_DIR}" +
                         (" && chown -R 1001:1001 /home/mimir/.codex && chmod 0700 /home/mimir/.codex" if codex else "")],
