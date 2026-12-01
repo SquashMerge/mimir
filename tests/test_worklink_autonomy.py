@@ -12,12 +12,14 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 import importlib.util
+import inspect
 import json
 import logging
 import os
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
@@ -1609,6 +1611,143 @@ def test_prune_runtime_repeated_refusal_logs_once_across_ticks(
         "attempt_path": str(child), "reason": "runtime has no authoritative factory record",
     }]
     assert child.exists()
+
+
+@pytest.fixture
+def reclaimed_prune_attempt(runtime_prune_attempt, monkeypatch):
+    from mimir_cultivate.worklink import identities
+
+    repo, child, record = runtime_prune_attempt
+    # Entire fixture is controller-owned, as after the old init. No privileged
+    # chown needed: model the deployment identities, not the stat observations.
+    ids = SimpleNamespace(mimir_uid=os.geteuid(), worklink_uid=os.geteuid() + 100,
+                          worklink_gid=os.getegid() + 100)
+    monkeypatch.setattr(identities, "get_identities", lambda: ids)
+    child.chmod(0o2750)
+    return repo, child, record
+
+
+@pytest.mark.parametrize("retained", ["none", "leaf", "factory", "no-runtime"])
+def test_reclaimed_attempt_reported_once_before_retention_or_prune(
+    tmp_path, reclaimed_prune_attempt, monkeypatch, retained,
+):
+    from mimir_cultivate.worklink import factory_store
+
+    repo, child, record = reclaimed_prune_attempt
+    if retained == "leaf":
+        monkeypatch.setattr(autonomy, "list_run_states", lambda home: [
+            SimpleNamespace(checkout=str(child))])
+    elif retained == "factory":
+        record = replace(record, controller_phase="failed", observed_at=datetime.now(UTC).isoformat())
+    elif retained == "no-runtime":
+        (child / ".factory-runtime/data/store").unlink()
+        (child / ".factory-runtime/data").rmdir()
+        (child / ".factory-runtime").rmdir()
+        os.utime(child, (0, 0))
+    save_factory_record(tmp_path, record)
+    before = (child / "checkout").stat()
+    monkeypatch.setattr(factory_store, "clear_prunable_runtime",
+                        lambda *args: pytest.fail("reclaimed runtime must not be touched"))
+    events = []
+    monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
+    for _ in range(3):
+        assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    # Changing authority/refusal reasons must not reset reclaimed suppression.
+    archive_worklink_factory_records(tmp_path, record.issue_id)
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    reports = [fields for name, fields in events if name == "reclaimed_attempt_needs_operator"]
+    assert len(reports) == 1
+    assert reports[0]["attempt_path"] == str(child)
+    remediation = reports[0]["remediation"]
+    assert "Stop the agent/daemon and all workers" in remediation
+    assert "back up this attempt" in remediation
+    assert "_open_factory_checkout" in remediation
+    assert "restore_retained=True" in remediation
+    assert "--entrypoint python agent -I -B -c" in remediation
+    assert str(child) in remediation
+    assert not any(name == "worklink_factory_runtime_prune_refused" for name, _ in events)
+    after = (child / "checkout").stat()
+    assert (before.st_uid, before.st_gid, before.st_ctime_ns) == (
+        after.st_uid, after.st_gid, after.st_ctime_ns)
+    assert child.is_dir()
+
+
+def test_reclaimed_prune_direct_call_holds_until_operator_repair(
+    reclaimed_prune_attempt, monkeypatch,
+):
+    from mimir_cultivate.worklink import identities, factory_store
+
+    _, child, record = reclaimed_prune_attempt
+    calls = []
+    monkeypatch.setattr(factory_store, "clear_prunable_runtime", lambda path: calls.append(path))
+    events = []
+    monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
+    assert not autonomy._prepare_factory_runtime_prune(child, [record])
+    assert not autonomy._prepare_factory_runtime_prune(child, [])
+    assert calls == []
+    assert [name for name, _ in events] == ["reclaimed_attempt_needs_operator"]
+    # Simulate a successful operator restore of the boundary group. Decisions
+    # are rechecked each sweep; report suppression is not a permanent prune ban.
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.geteuid(), worklink_uid=os.geteuid() + 100, worklink_gid=os.getegid()))
+    assert autonomy._prepare_factory_runtime_prune(child, [record])
+    assert calls == [child]
+    # Even a later re-reclamation at this path cannot emit twice in this daemon.
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.geteuid(), worklink_uid=os.geteuid() + 100, worklink_gid=os.getegid() + 100))
+    assert not autonomy._prepare_factory_runtime_prune(child, [record])
+    assert [name for name, _ in events] == ["reclaimed_attempt_needs_operator"]
+
+
+def test_reclaimed_reporting_is_independent_per_attempt(reclaimed_prune_attempt, monkeypatch):
+    _, child, _ = reclaimed_prune_attempt
+    other = child.parent / "842-1"
+    other.mkdir(mode=0o2750)
+    other.chmod(0o2750)
+    events = []
+    monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
+    for path in [child, other, child, other]:
+        assert autonomy._report_reclaimed_attempt(path)
+    assert [fields["attempt_path"] for _, fields in events] == [str(child), str(other)]
+
+
+@pytest.mark.parametrize("defect", ["mode", "owner", "group", "symlink"])
+def test_reclaimed_diagnostic_does_not_claim_unrelated_boundaries(
+    reclaimed_prune_attempt, monkeypatch, defect,
+):
+    from mimir_cultivate.worklink import identities
+
+    _, child, _ = reclaimed_prune_attempt
+    if defect == "mode":
+        child.chmod(0o2770)
+    elif defect == "owner":
+        monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
+            mimir_uid=os.geteuid() + 1, worklink_gid=os.getegid() + 100))
+    elif defect == "group":
+        monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
+            mimir_uid=os.geteuid(), worklink_gid=os.getegid()))
+    else:
+        link = child.with_name("842-1")
+        link.symlink_to(child, target_is_directory=True)
+        child = link
+    events = []
+    monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
+    assert not autonomy._report_reclaimed_attempt(child)
+    assert events == []
+
+
+def test_reclaimed_prune_hold_mutation_is_killed(reclaimed_prune_attempt, monkeypatch):
+    original = autonomy._prepare_factory_runtime_prune
+    source = textwrap.dedent(inspect.getsource(original))
+    guard = "if _report_reclaimed_attempt(child):\n        return False"
+    assert source.count(guard) == 1
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(guard, guard.replace("return False", "return True")),
+                 "<reclaimed-prune-mutant>", "exec"), namespace)
+    monkeypatch.setattr(autonomy, original.__name__, namespace[original.__name__])
+    with pytest.raises(AssertionError):
+        test_reclaimed_prune_direct_call_holds_until_operator_repair(
+            reclaimed_prune_attempt, monkeypatch)
 
 
 def test_prune_runtime_refusal_logs_reason_changes_and_recovery(

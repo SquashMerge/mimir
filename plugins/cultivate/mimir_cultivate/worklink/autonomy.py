@@ -30,6 +30,8 @@ import logging
 import os
 from pathlib import Path
 import re
+import shlex
+import stat
 import subprocess
 import time
 from typing import Callable, Sequence
@@ -76,6 +78,9 @@ log = logging.getLogger(__name__)
 # Process-local edge-triggered telemetry; refusal decisions are always rechecked.
 # Ready paths are removed; paths deleted externally can remain until process exit.
 _factory_runtime_prune_refusals: dict[Path, str] = {}
+# A reclaimed attempt is held until operator repair, even if records/reasons
+# change between sweeps. Unlike ordinary refusal edges this lasts until exit.
+_reclaimed_attempt_reports: set[Path] = set()
 
 
 def chainlink_bin() -> str:
@@ -401,7 +406,8 @@ def prune_stale_attempt_checkouts_for_home(
             older_than=timedelta(seconds=defaults.reaper_ttl_s),
             now=now,
             is_active=lambda child: (
-                child.resolve() in retained_run_paths
+                _report_reclaimed_attempt(child)
+                or child.resolve() in retained_run_paths
                 or _attempt_is_active(child, factory_records, now=now)
                 or _attempt_held_by_factory_observation(
                     child,
@@ -525,6 +531,8 @@ def _prepare_factory_runtime_prune(
     archived_record_unreadable: bool = False, unidentified_archive_failure: bool = False,
 ) -> bool:
     """Empty worker-owned subdirectories before the controller removes the attempt."""
+    if _report_reclaimed_attempt(child):
+        return False
     runtime = child / ".factory-runtime"
     attempt_path = child.resolve()
     # The same interlock protects the record read and this operation. An unknown
@@ -567,6 +575,64 @@ def _prepare_factory_runtime_prune(
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return refuse(f"runtime cleanup failed: {type(exc).__name__}: {exc}")
     return ready()
+
+
+# Operator-only invocation of the unchanged resume validator, not a new root
+# walk or a TTL-driven transfer. It pins checkout identity and retains all of
+# #2275's private-boundary, owner, no-follow and preflight checks.
+_RECLAIMED_ATTEMPT_RESTORE_SCRIPT = (
+    "import os, sys; from pathlib import Path; "
+    "from mimir_cultivate.worklink.identities import get_identities; "
+    "from mimir_cultivate.worklink.worker_exec import _open_factory_checkout; "
+    "p = Path(sys.argv[1]); issue, attempt = map(int, p.name.split('-')); "
+    "c = p / 'checkout'; s = c.lstat(); "
+    "fd = _open_factory_checkout(dict(path=str(c), issue=issue, attempt=attempt, "
+    "run_uid=get_identities().worklink_uid, device=s.st_dev, inode=s.st_ino), "
+    "restore_retained=True); os.close(fd)"
+)
+
+
+def _report_reclaimed_attempt(child: Path) -> bool:
+    """Hold and diagnose init-reclaimed barriers, never authorize a root repair.
+
+    Only inspect the boundary itself, not private descendants. This is a
+    conservative diagnostic: mixed or otherwise unsafe trees must still pass
+    the existing resume validator before an operator can restore them.
+    """
+    from .identities import get_identities
+
+    try:
+        boundary = child.lstat()
+        identities = get_identities()
+    except (OSError, RuntimeError):
+        return False
+    if not (
+        stat.S_ISDIR(boundary.st_mode)
+        and boundary.st_uid == identities.mimir_uid
+        and boundary.st_gid != identities.worklink_gid
+        and stat.S_IMODE(boundary.st_mode) == 0o2750
+    ):
+        return False
+    attempt_path = child.absolute()
+    if attempt_path not in _reclaimed_attempt_reports:
+        _reclaimed_attempt_reports.add(attempt_path)
+        command = shlex.join([
+            "docker", "compose", "--env-file", "compose.env", "run", "--rm",
+            "--no-deps", "--user", "root", "--entrypoint", "python", "agent",
+            "-I", "-B", "-c", _RECLAIMED_ATTEMPT_RESTORE_SCRIPT, str(attempt_path),
+        ])
+        _log_best_effort(
+            "reclaimed_attempt_needs_operator", attempt_path=str(attempt_path),
+            remediation=(
+                "Stop the agent/daemon and all workers; back up this attempt. "
+                "From the deployment directory, restore using the validated private-tree "
+                f"repair:\n{command}\nRestart the agent only after successful repair. "
+                "If validation refuses, keep the backup and investigate; do not chown -R. "
+                "Retained sessions can instead use resume-session with --attempt and "
+                "--confirm-quiescent, which performs the same validated restore."
+            ),
+        )
+    return True
 
 
 def recover_factory_runtime(

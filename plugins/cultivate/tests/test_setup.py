@@ -32,6 +32,23 @@ REAL_SECRET = installer._secret
 REAL_FIELD = installer._field
 
 
+OLD_WORKSPACE_INIT = (
+    "&& chown -R 1001:1001 /workspace /home/mimir/agent /home/mimir/.cache "
+)
+SAFE_WORKSPACE_INIT = (
+    "&& find /workspace -path /workspace/.worklink -prune -o -exec chown -h 1001:1001 {} + "
+    "&& chown -h 1001:1001 /workspace/.worklink "
+    "&& chown -R 1001:1001 /home/mimir/agent /home/mimir/.cache "
+    "&& chmod 0755 /workspace /workspace/pr-leases /workspace/worklink "
+)
+
+
+def _previous_workspace_init(command):
+    """Authorize only the reviewed init change in historical byte oracles."""
+    assert command.count(SAFE_WORKSPACE_INIT) == 1
+    return command.replace(SAFE_WORKSPACE_INIT, OLD_WORKSPACE_INIT)
+
+
 def snapshot_response(url, files=None, *, sha=SHA, modes=None):
     """Serve a complete immutable Git inventory for setup's offline boundary."""
     files = files or {}
@@ -125,6 +142,9 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
         "&& chmod 0755 /workspace/.worklink",
         "&& chmod 0755 /workspace/.worklink"
         " && install -d -o worklink -g worklink -m 0700 /var/cache/mimir-playwright")
+    assert compose["services"]["init"]["command"][0].count(OLD_WORKSPACE_INIT) == 1
+    compose["services"]["init"]["command"][0] = compose["services"]["init"]["command"][0].replace(
+        OLD_WORKSPACE_INIT, SAFE_WORKSPACE_INIT)
     compose["volumes"]["playwright"] = None
     old_digest = hashlib.sha256(expected["compose.yml"]["text"].encode()).hexdigest()
     header = expected["compose.yml"]["text"].split("services:\n", 1)[0]
@@ -3863,6 +3883,8 @@ def test_sccache_compose_persists_private_worker_cache_and_opt_out():
     # Pin the combined renderer against the historical Playwright rendering,
     # authorizing only main's exact cargo mounts, volume and init addition.
     historical = yaml.safe_load(uncached)
+    historical['services']['init']['command'][0] = _previous_workspace_init(
+        historical['services']['init']['command'][0])
     assert historical['volumes'].pop('cargo') is None
     for service in ('agent', 'init'):
         historical['services'][service]['volumes'].remove('cargo:/var/cache/mimir-cargo')
@@ -3897,6 +3919,8 @@ def test_sccache_compose_persists_private_worker_cache_and_opt_out():
     # Independently preserve main's byte oracle, removing only this PR's
     # browser mount, init and pass-through additions from the combined tree.
     historical = yaml.safe_load(uncached)
+    historical['services']['init']['command'][0] = _previous_workspace_init(
+        historical['services']['init']['command'][0])
     assert historical['volumes'].pop('playwright') is None
     for service in ('agent', 'init'):
         historical['services'][service]['volumes'].remove('playwright:/var/cache/mimir-playwright')
@@ -3928,7 +3952,7 @@ def test_rust_cache_volume_init_repairs_owner_mode_and_preserves_contents(tmp_pa
     # account resolution are mapped; install/chown/chmod are the real utilities.
     worker_uid = 1002 if os.geteuid() == 0 else os.geteuid()
     worker_gid = 1002 if os.geteuid() == 0 else os.getegid()
-    command = command.replace('chown -R 1001:1001', f'chown -R {os.geteuid()}:{os.getegid()}')
+    command = command.replace('1001:1001', f'{os.geteuid()}:{os.getegid()}')
     command = command.replace('-o worklink -g worklink', f'-o {worker_uid} -g {worker_gid}')
     for path in ['/workspace', '/home/mimir', *caches]:
         command = command.replace(path, str(tmp_path / path.lstrip('/')))
@@ -3961,7 +3985,7 @@ def test_rust_cache_volume_init_fails_closed_on_permission_error(cache):
     template = render_compose_yml(service_name='agent', web_port=8123, mode='pypi')
     init = yaml.safe_load(installer.render_compose(template, 'image:sha', 'rust', 'repo'))['services']['init']
     # Inject an install failure without touching host paths or needing root.
-    functions = ('mkdir() { :; }; chown() { :; }; chmod() { :; }; '
+    functions = ('mkdir() { :; }; find() { :; }; chown() { :; }; chmod() { :; }; '
                  'install() { echo "$*"; case "$*" in *' + cache + ') return 23;; esac; }; ')
     result = subprocess.run([*init['entrypoint'], functions + init['command'][0]],
                             capture_output=True, text=True)
