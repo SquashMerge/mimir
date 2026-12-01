@@ -4124,7 +4124,8 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
         real_zip = zip
         def skip_leg(*items):
             rows = real_zip(*items)
-            return iter(list(rows)[:1]) if len(items) == 3 else rows
+            # The execution loop includes each leg's widening diagnostics.
+            return iter(list(rows)[:1]) if len(items) == 4 else rows
         monkeypatch.setattr(repository, "zip", skip_leg, raising=False)
     monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
         state, runner=runner, checkout_factory=_test_checkout_factory,
