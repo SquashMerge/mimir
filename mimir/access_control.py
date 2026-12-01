@@ -2851,12 +2851,14 @@ def _repo_review_git_read_arguments(subcommand: str, arguments: list[str]) -> bo
     if subcommand in {"diff", "show"}:
         if subcommand == "diff":
             # Two file operands can implicitly enable --no-index, even inside
-            # a repository. Admit only one revision and no pathspec separator.
+            # a repository. Admit only one revision or two-dot range operand
+            # with revision-only endpoints, and no pathspec separator.
+            revision = r"(?:HEAD(?:[~^][0-9]*)*|[0-9a-fA-F]{4,40})"
             operands = [value for value in arguments if not value.startswith("-")]
             if (
                 "--" in arguments
                 or len(operands) > 1
-                or any(not re.fullmatch(r"(?:HEAD(?:[~^][0-9]*)*|[0-9a-fA-F]{4,40})", value)
+                or any(not re.fullmatch(rf"{revision}(?:\.\.{revision})?", value)
                        for value in operands)
             ):
                 return False
@@ -4494,18 +4496,19 @@ def _service_shell_not_admitted_reason(
             "do not retry through shell or HTTP commands."
         )
     if destination == "repo_review":
-        # Name a range operand precisely; keep the review allowlist unchanged.
+        range_detail = ""
         if len(argv) >= 3 and Path(argv[0]).name == "git" and argv[1] == "diff":
             revision_range = next((token for token in argv[2:]
                                    if ".." in token and not token.startswith("-")), None)
             if revision_range is not None:
-                return (
-                    f"revision range {revision_range[:255]} is not bound to this lease; "
-                    "use repo_diff"
-                )
+                range_detail = f"Requested revision range {revision_range[:255]}. "
         return (
-            "The repo_review shell profile admits only hardened local read-only Git "
+            range_detail
+            + "The repo_review shell profile admits only hardened local read-only Git "
             "inspection bound to a server-owned PR state with inspect permission. "
+            "git diff accepts at most one revision or a single <rev>..<rev> range "
+            "operand, with endpoints of 4-40 hex characters or HEAD with ~N/^N "
+            "suffixes; two separate operands, ... ranges, and -- are refused. "
             "All gh commands, Git mutations and network operations, generic commands, "
             "and shell test/install commands are refused, including declared-command "
             "and project-test overrides."

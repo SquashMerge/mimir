@@ -116,7 +116,41 @@ def test_repo_review_git_range_refusal_names_token(revision: str) -> None:
     reason = _service_shell_not_admitted_reason(
         ["git", "diff", "--stat", revision], "repo_review",
     )
-    assert f"revision range {revision} is not bound to this lease; use repo_diff" in reason
+    assert f"revision range {revision}" in reason
+    assert "<rev>..<rev>" in reason
+    assert "4-40 hex characters or HEAD" in reason
+    assert "inspect permission" in reason
+
+
+@pytest.mark.parametrize("arguments", [
+    [], ["--stat"], ["HEAD"], ["deadBEEF"],
+    ["abcd..ef01"], ["abcd..ef01", "--stat"],
+    ["--stat", "HEAD~1..HEAD"],
+    ["HEAD~1..HEAD"], ["HEAD~1..HEAD", "--stat"],
+    ["HEAD^2~3..HEAD~1^"], ["HEAD..abcd"], ["abcd..HEAD~1"],
+    ["a" * 40 + ".." + "b" * 40],
+])
+def test_repo_review_diff_revision_arguments_admitted(arguments: list[str]) -> None:
+    assert access_control._repo_review_git_read_arguments("diff", arguments)
+
+
+@pytest.mark.parametrize("arguments", [
+    ["abcd", "ef01"], ["abcd", "ef01", "--stat"], ["HEAD~1", "HEAD"],
+    ["HEAD~1..HEAD", "HEAD"], ["abcd..ef01", "abcd..ef01"],
+    ["HEAD~1..HEAD", "--"], ["HEAD~1..HEAD", "--", "path"],
+    ["--", "HEAD~1..HEAD"],
+    ["HEAD~1...HEAD"], ["abcd...ef01"], ["HEAD....HEAD"],
+    ["HEAD.."], ["..HEAD"], ["HEAD..HEAD..HEAD"],
+    ["a/..b"], ["../x..y"], ["foo..bar"], ["HEAD..foo"], ["foo..HEAD"],
+    ["abc..ef01"], ["abcd..ef0"], ["a" * 41 + "..abcd"], ["abcd.." + "a" * 41],
+    ["HEAD~x..HEAD"], ["head..HEAD"], ["HEAD..HEAD^{tree}"],
+    ["HEAD..HEAD:path"], ["HEAD..HEAD\n"], ["HEAD..HEAD --output=/tmp/leak"],
+    ["--no-index", "abcd..ef01"], ["--output=/tmp/leak", "abcd..ef01"],
+    ["abcd..ef01", "--ext-diff"], ["abcd..ef01", "--textconv"],
+    ["-c", "diff.external=attacker", "HEAD~1..HEAD"],
+])
+def test_repo_review_diff_revision_arguments_refused(arguments: list[str]) -> None:
+    assert not access_control._repo_review_git_read_arguments("diff", arguments)
 
 
 def test_core_checkout_observation_does_not_import_repository_provider(tmp_path: Path) -> None:
@@ -9642,6 +9676,8 @@ def test_dynamic_trigger_write_denies_symlinked_protected_paths(
         "git status --short",
         "git log --oneline --max-count=10",
         "git diff --stat HEAD~1",
+        "git diff HEAD~1..HEAD --stat",
+        "git diff abcd..ef01",
     ],
 )
 @pytest.mark.usefixtures("selected_repository_policy")
@@ -9682,6 +9718,11 @@ def test_repo_review_shell_profile_admits_local_inspection_commands(
         ("git blame mimir/agent.py", "blame", ["--no-textconv"]),
         ("git merge-base main HEAD", "merge-base", []),
         ("git rev-list --count HEAD", "rev-list", []),
+        ("git diff abcd..ef01", "diff", ["--no-ext-diff", "--no-textconv"]),
+        ("git diff abcd..ef01 --stat", "diff", ["--no-ext-diff", "--no-textconv"]),
+        ("git diff HEAD~1..HEAD", "diff", ["--no-ext-diff", "--no-textconv"]),
+        ("git diff HEAD~1..HEAD --stat", "diff", ["--no-ext-diff", "--no-textconv"]),
+        ("git log HEAD~1..HEAD --oneline", "log", ["--no-ext-diff", "--no-textconv"]),
     ],
 )
 @pytest.mark.usefixtures("selected_repository_policy")
@@ -9713,6 +9754,7 @@ def test_repo_review_git_admits_named_inspection_shapes_with_hardened_argv(
     assert "--no-optional-locks" in argv
     subcommand_index = argv.index(subcommand)
     assert argv[subcommand_index + 1:subcommand_index + 1 + len(safety_options)] == safety_options
+    assert argv[subcommand_index + 1 + len(safety_options):] == shlex.split(command)[2:]
 
 
 @pytest.mark.usefixtures("selected_repository_policy")
@@ -9923,11 +9965,12 @@ def test_repo_review_cutover_refuses_legacy_forms_at_admission_and_binding(
 
 
 @pytest.mark.parametrize("missing", ["state", "scope", "inspect"])
+@pytest.mark.parametrize("command", ["git status", "git diff HEAD~1..HEAD"])
 def test_repo_review_local_inspection_requires_explicit_inspect_authority(
-    missing: str, repo_review_state: RepoReviewState,
+    missing: str, command: str, repo_review_state: RepoReviewState,
 ) -> None:
     state = repo_review_state
-    assert parse_service_shell_argv("git status", "repo_review", review_state=state)
+    assert parse_service_shell_argv(command, "repo_review", review_state=state)
     if missing == "state":
         state = None
     elif missing == "scope":
@@ -9938,7 +9981,7 @@ def test_repo_review_local_inspection_requires_explicit_inspect_authority(
             allowed_operations=state.action_scope.allowed_operations - {RepoPRAction.INSPECT.value},
         ))
     argv, reason, rule = access_control.parse_service_shell_argv_with_diagnostics(
-        "git status", "repo_review", review_state=state,
+        command, "repo_review", review_state=state,
     )
     assert argv is None
     assert rule is ServiceShellBindingRule.PROFILE_ALLOWLIST
@@ -10068,6 +10111,10 @@ def test_repo_review_git_deliberately_excludes_ls_remote() -> None:
     "../outside ../outside", "escape escape", "escape-dir/outside escape-dir/outside",
     "-- /dev/null {outside}", "HEAD -- ../outside", "{outside}",
     "escape", "../outside", "HEAD HEAD", "-- HEAD",
+    "abcd ef01 --stat", "HEAD~1..HEAD -- path", "HEAD~1..HEAD --",
+    "HEAD~1...HEAD", "a/..b", "../x..y", "foo..bar", "HEAD..foo", "foo..HEAD",
+    "--no-index abcd..ef01", "abcd..ef01 --output=/tmp/review-output",
+    "abcd..ef01 --ext-diff", "-c diff.external=attacker HEAD~1..HEAD",
 ])
 def test_repo_review_diff_rejects_outside_operands_at_parser_and_binding(
     operands: str, tool_name: str, repo_review_state: RepoReviewState,
@@ -10080,9 +10127,12 @@ def test_repo_review_diff_rejects_outside_operands_at_parser_and_binding(
     (root / "escape").symlink_to(outside)
     (root / "escape-dir").symlink_to(root.parent, target_is_directory=True)
     command = "git diff " + operands.format(outside=outside)
-    assert parse_service_shell_argv(
+    argv, reason, rule = access_control.parse_service_shell_argv_with_diagnostics(
         command, "repo_review", review_state=repo_review_state,
-    ) is None
+    )
+    assert argv is None
+    assert rule is ServiceShellBindingRule.PROFILE_ALLOWLIST
+    assert "<rev>..<rev>" in reason
     service = build_trigger_service_principal(
         canonical="poller:github-activity", trigger="poller", profile="github",
         tier=CapabilityTier.CODE_EXECUTION,
@@ -10095,6 +10145,7 @@ def test_repo_review_diff_rejects_outside_operands_at_parser_and_binding(
     assert bound["mimir_direct_argv"] == [
         "/usr/bin/false", "trusted-service shell argv binding failed closed",
     ]
+    assert "<rev>..<rev>" in bound["mimir_shell_refusal"]
 
 
 @pytest.mark.parametrize("config_source", ["global", "global-include", "local-include"])
@@ -10175,6 +10226,23 @@ def test_repo_review_git_inspection_suppresses_hostile_repository_helpers(
         ],
         check=True,
     )
+    sample.write_text("pattern\nchanged\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(repo), "-c", "user.name=test",
+            "-c", "user.email=test@example.com", "commit", "-qm", "update",
+        ],
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
 
     marker = tmp_path / "helper-fired"
     helper = tmp_path / "helper.sh"
@@ -10198,10 +10266,13 @@ def test_repo_review_git_inspection_suppresses_hostile_repository_helpers(
         "git blame sample.txt",
         "git merge-base HEAD HEAD",
         "git rev-list --count HEAD",
+        "git diff HEAD~1..HEAD",
+        f"git diff {base}..{head} --stat",
+        "git log HEAD~1..HEAD --oneline",
     ):
         argv = parse_service_shell_argv(command, "repo_review", review_state=state)
         assert argv is not None, command
-        subprocess.run(
+        result = subprocess.run(
             argv,
             cwd=tmp_path,
             env={**os.environ, "GIT_PAGER": str(helper)},
@@ -10209,6 +10280,8 @@ def test_repo_review_git_inspection_suppresses_hostile_repository_helpers(
             capture_output=True,
             text=True,
         )
+        if command.startswith("git diff"):
+            assert "sample.txt" in result.stdout
 
     assert marker.exists() is False
 
