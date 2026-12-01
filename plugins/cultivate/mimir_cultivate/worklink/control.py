@@ -52,6 +52,16 @@ EventLogger = Callable[..., None]
 
 _CHAINLINK_COMMAND_TIMEOUT_SECONDS = 10
 
+# Status consumers must allow only known quiescent classifications; everything
+# else (including future classifications) requires operator reconciliation.
+CLEAN_CLASSIFICATION = "clean"
+CLOSED_RETAINED_CLASSIFICATION = "closed-retained"
+PARKED_CLASSIFICATION = "parked"
+RETAINED_CLASSIFICATIONS = RETAINED_CONTROLLER_PHASES | frozenset({
+    CLOSED_RETAINED_CLASSIFICATION, PARKED_CLASSIFICATION,
+})
+NON_BLOCKING_CLASSIFICATIONS = RETAINED_CLASSIFICATIONS | frozenset({CLEAN_CLASSIFICATION})
+
 
 def _operator_stop_path(home: Path, issue_id: int) -> Path:
     return runs_dir(home).parent / "operator-stops" / f"{issue_id}.json"
@@ -333,7 +343,7 @@ def worklink_status(
         elif factory is not None and factory_issue_status != "open":
             elapsed = None
             if factory_issue_status == "closed":
-                classification = "closed-retained"
+                classification = CLOSED_RETAINED_CLASSIFICATION
                 disagreement = (
                     "retained factory record for a closed issue; archive with "
                     f"mimir worklink archive-factory-run {issue_id}"
@@ -350,7 +360,7 @@ def worklink_status(
             )
             active = phase in LIVE_CONTROLLER_PHASES and not parked
             if parked:
-                classification = "parked"
+                classification = PARKED_CLASSIFICATION
             elif active:
                 classification = "running" if factory_process_is_alive(factory) else "orphaned"
             elif phase in RETAINED_CONTROLLER_PHASES:
@@ -378,7 +388,7 @@ def worklink_status(
             disagreement = f"labels unavailable: {label_errors[issue_id]}"
             elapsed = None
         else:
-            classification = "clean"
+            classification = CLEAN_CLASSIFICATION
             elapsed = None
         if issue_id in intents:
             if state is None and (factory is None or factory_issue_status == "open"):

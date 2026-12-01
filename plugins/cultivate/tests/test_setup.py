@@ -2261,8 +2261,59 @@ def test_upgrade_allows_clean_worklink_status_annotations(upgrade_setup, annotat
     assert json.loads((deploy / 'manifest.json').read_text())['mimir_version'] == '1.0.1'
 
 
+@pytest.mark.parametrize('classification', [
+    'failed', 'parked', 'closed-retained', 'stopped', 'terminal', 'published-with-controller-error',
+])
+@pytest.mark.parametrize('annotation', ['', '\n  active incident: operator_required'])
+def test_upgrade_allows_retained_worklink_not_in_flight(upgrade_setup, capsys, classification, annotation):
+    deploy, args, state, calls, invoke = upgrade_setup
+    args.mimir_version = '1.0.1'
+    state['status'] = f'ISSUE  STATE       ATTEMPT\n7     {classification}     1{annotation}'
+
+    invoke()
+
+    assert not args.force
+    assert f'Retained Worklink work (not in flight): #7 ({classification})' in capsys.readouterr().out
+    assert any(argv[-1] == installer._PR_LEASE_PROBE for argv in calls)
+    assert any(argv == ['docker', 'compose', 'up', '-d', 'agent'] for argv in calls)
+    assert json.loads((deploy / 'manifest.json').read_text())['mimir_version'] == '1.0.1'
+
+
+@pytest.mark.parametrize('classification', [
+    'running', 'orphaned', 'unknown', 'future-state', 'unrecorded', 'publication-pending',
+])
+def test_upgrade_refuses_live_or_unverifiable_in_flight(upgrade_setup, capsys, classification):
+    deploy, args, state, calls, invoke = upgrade_setup
+    state['status'] = f'ISSUE  STATE       ATTEMPT\n42     {classification}     1'
+
+    with pytest.raises(installer.SetupError) as exc:
+        invoke()
+
+    assert str(exc.value) == (
+        f'Agent is busy: Worklink #42 ({classification}); retry when idle or use --force.')
+    assert 'Retained Worklink work' not in capsys.readouterr().out
+    assert not any(argv[:2] == ['docker', 'build'] for argv in calls)
+
+
+def test_upgrade_refuses_only_running_in_mixed_in_flight_status(upgrade_setup, capsys):
+    deploy, args, state, calls, invoke = upgrade_setup
+    state['status'] = ('ISSUE  STATE       ATTEMPT\n'
+                       '7     failed     1\n'
+                       '  active incident: operator_required\n'
+                       '42     running     1')
+
+    with pytest.raises(installer.SetupError) as exc:
+        invoke()
+
+    assert str(exc.value) == (
+        'Agent is busy: Worklink #42 (running); retry when idle or use --force.')
+    assert 'Retained Worklink work (not in flight): #7 (failed)' in capsys.readouterr().out
+    assert not any(argv[:2] == ['docker', 'build'] for argv in calls)
+
+
 @pytest.mark.parametrize('activity,detail', [('worklink', 'Worklink #42 (running)'),
-                                           ('lease', 'PR checkout lease org/repo#17')])
+                                           ('lease', 'PR checkout lease org/repo#17'),
+                                           ('retained-lease', 'PR checkout lease org/repo#17')])
 @pytest.mark.parametrize('mode', ['reembed', 'no_start'])
 def test_upgrade_refuses_in_flight_before_stop(upgrade_setup, activity, detail, mode):
     deploy, args, state, calls, invoke = upgrade_setup
@@ -2274,9 +2325,12 @@ def test_upgrade_refuses_in_flight_before_stop(upgrade_setup, activity, detail, 
                            '  active incident: failure_kind=operator_required signature=test '
                            'occurrence_id=test-incident failed_at=2026-11-27T14:30:00Z')
     else:
+        if activity == 'retained-lease':
+            state['status'] = 'ISSUE  STATE       ATTEMPT\n7     failed     1'
         state['leases'] = '["org/repo#17"]'
-    with pytest.raises(installer.SetupError, match='Agent is busy: ' + re.escape(detail)):
+    with pytest.raises(installer.SetupError) as exc:
         invoke()
+    assert str(exc.value) == f'Agent is busy: {detail}; retry when idle or use --force.'
     assert not any(argv[-2:] == ['stop', 'agent'] for argv in calls)
     assert not any(argv[:2] == ['docker', 'build'] for argv in calls)
     assert VERSION in (deploy / 'compose.yml').read_text()
@@ -2292,6 +2346,8 @@ def test_upgrade_refuses_in_flight_before_stop(upgrade_setup, activity, detail, 
     pytest.param('status', '', id='empty-status-output'),
     pytest.param('leases', 'Error: lease registry unavailable', id='non-json-leases'),
     pytest.param('leases', '', id='empty-lease-output'),
+    pytest.param('leases', '{}', id='non-list-leases'),
+    pytest.param('leases', '[17]', id='non-string-lease'),
 ])
 def test_upgrade_refuses_unreadable_activity_before_mutation_until_forced(upgrade_setup, probe, output):
     deploy, args, state, calls, invoke = upgrade_setup
