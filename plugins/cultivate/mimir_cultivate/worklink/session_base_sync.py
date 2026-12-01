@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,35 @@ from .factory_state import _read_stop_evidence
 
 if TYPE_CHECKING:
     from .daemon_sessions import ControllerRecord
+
+
+def require_retained_checkout_access(record: ControllerRecord) -> None:
+    """Probe as the actual worker, before persisting intent or touching Git."""
+    run_id = record.factory_run_id or f"chainlink-{record.issue_id}"
+    directory = None
+    path_class = "checkout"
+    try:
+        directory = os.open(record.checkout_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for component in (None, ".factory-sandboxes", run_id, ".factory", run_id):
+            if component is not None:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=directory, effective_ids=True):
+                raise PermissionError
+            path_class = "sandbox" if component in (None, ".factory-sandboxes") else "run_state"
+        fd = os.open("run.json", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError
+        finally:
+            os.close(fd)
+    except OSError:
+        raise DaemonClientError(f"retained_checkout_access_invalid: {path_class}") from None
+    finally:
+        if directory is not None:
+            os.close(directory)
 
 
 def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[str, str]:

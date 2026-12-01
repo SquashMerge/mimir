@@ -373,6 +373,35 @@ def _preflight_directory_fd(directory_fd: int) -> None:
             raise RuntimeError(f"special checkout entry refused: {name}")
 
 
+def _preflight_controller_tree(directory_fd: int, controller_uid: int, worker_gid: int) -> None:
+    """Only re-transfer a private tree wholly reclaimed by the controller.
+
+    Deployment init can re-own a retained tree. This is NOT permission to walk
+    an exposed worker tree as root. Pin directories and refuse mixed ownership
+    before changing anything; normalization separately breaks file hardlinks.
+    """
+    root = os.fstat(directory_fd)
+    if (root.st_uid != controller_uid or root.st_mode & 0o002
+            or root.st_gid == worker_gid and root.st_mode & 0o020):
+        raise RuntimeError("retained_checkout_access_invalid: checkout_owner")
+    for name in os.listdir(directory_fd):
+        value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (value.st_uid != controller_uid or not stat.S_ISLNK(value.st_mode) and (
+                value.st_mode & 0o002 or value.st_gid == worker_gid and value.st_mode & 0o020)):
+            raise RuntimeError("retained_checkout_access_invalid: checkout_owner")
+        if stat.S_ISDIR(value.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                observed = os.fstat(child)
+                if (observed.st_dev, observed.st_ino) != (value.st_dev, value.st_ino):
+                    raise RuntimeError("retained_checkout_access_invalid: checkout_identity")
+                _preflight_controller_tree(child, controller_uid, worker_gid)
+            finally:
+                os.close(child)
+        elif not (stat.S_ISREG(value.st_mode) or stat.S_ISLNK(value.st_mode)):
+            raise RuntimeError("retained_checkout_access_invalid: checkout_entry")
+
+
 def _copy_unlinked_file(directory_fd: int, name: str, value: os.stat_result) -> None:
     source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
     temporary = f".mimir-normalize-{os.urandom(12).hex()}"

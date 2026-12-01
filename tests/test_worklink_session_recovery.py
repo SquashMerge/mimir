@@ -7,9 +7,11 @@ from dataclasses import replace
 import json
 import inspect
 import os
+import stat
 from pathlib import Path
 import subprocess
 import textwrap
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -29,6 +31,7 @@ from mimir_cultivate.worklink.dispatch_failures import (
 from mimir_cultivate.worklink.factory_state import FactoryRunRecord, save_factory_record
 from mimir_cultivate.worklink.worker_client import WorkerClient
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
+from tests.stat_helpers import stat_with
 
 SOURCE = "https://github.com/example/project/issues/989"
 
@@ -41,7 +44,16 @@ def git(path, *args, check=True):
 
 
 @pytest.fixture
-def retained_repo(tmp_path, monkeypatch):
+def recovery_home():
+    # FD-anchored privileged-path tests must be able to open every ancestor.
+    # The inherited daemon TMPDIR can be traverse-only for the builder uid.
+    with tempfile.TemporaryDirectory(prefix="retained-resume-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def retained_repo(recovery_home, monkeypatch):
+    tmp_path = recovery_home
     monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
         mimir_uid=os.geteuid(), worklink_uid=os.geteuid()))
     checkout = tmp_path / "7-6/checkout"
@@ -79,7 +91,7 @@ def retained_repo(tmp_path, monkeypatch):
 
 async def wire_recovery(repo, monkeypatch, daemon, daemon_client):
     controller = await SessionController.create(
-        daemon_client, repo.home / "controller.json",
+        daemon_client, getattr(repo, "controller_home", repo.home) / "controller.json",
         request=SessionRequest("epic", {"providerID": "openai", "id": "fixture"},
                                f"--autonomous --max-retries 5 {SOURCE}"),
         issue_id=7, attempt=6, generation="fixture-generation", checkout=repo.checkout,
@@ -417,6 +429,495 @@ def mutant(function, before, after):
     namespace = dict(function.__globals__)
     exec(compile(source.replace(before, after), "<session-recovery-mutant>", "exec"), namespace)
     return namespace[function.__name__]
+
+
+@pytest.fixture
+def reclaimed_repo(retained_repo, monkeypatch):
+    """Real retained modes, modeled chown/worker DAC (also runs without root).
+
+    The worker has only its own gid, never the controller's group. Ownership
+    syscalls are modeled like executor uid tests; chmod and no-follow opens are
+    real. Teardown restores modes before pytest removes the fixture.
+    """
+    from mimir_cultivate.worklink import worker_exec
+
+    repo = retained_repo
+    ids = SimpleNamespace(mimir_uid=os.geteuid() + 100, worklink_uid=os.geteuid(),
+                          worklink_gid=os.getegid())
+    controller_gid = os.getegid() + 100
+    monkeypatch.setattr(identities, "get_identities", lambda: ids)
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: ids)
+    monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(repo.home))
+    # Production shape is <root>/<repo>/<issue>-<attempt>/checkout.
+    root = repo.home / "repo"
+    root.mkdir()
+    root.chmod(0o755)
+    repo.checkout.parent.rename(root / "7-6")
+    old_checkout = repo.checkout
+    for name in ("checkout", "sandbox", "manifest", "mapping"):
+        path = getattr(repo, name)
+        setattr(repo, name, root / "7-6" / path.relative_to(old_checkout.parent))
+    runtime = repo.checkout.parent / ".factory-runtime"
+    runtime.mkdir()
+    (runtime / "session.db").write_text("retained")
+    repo.checkout.parent.chmod(0o2750)
+    repo.checkout.chmod(0o2770)
+    repo.manifest.chmod(0o600)
+    repo.mapping.chmod(0o640)
+    real_stat, real_fstat, real_open = os.stat, os.fstat, os.open
+    owners = {}
+    paths = [repo.home, root, repo.checkout.parent, *repo.checkout.parent.rglob("*")]
+    modes = {path: stat.S_IMODE(path.lstat().st_mode) for path in paths}
+    repo.home.chmod(0o755)  # Fixture contains separate worker controller state too.
+    for path in paths:
+        info = path.lstat()
+        owners[info.st_dev, info.st_ino] = (ids.mimir_uid, controller_gid)
+    def modeled(info):
+        uid, gid = owners.get((info.st_dev, info.st_ino), (info.st_uid, info.st_gid))
+        return stat_with(info, st_uid=uid, st_gid=gid)
+    monkeypatch.setattr(os, "stat", lambda *a, **kw: modeled(real_stat(*a, **kw)))
+    monkeypatch.setattr(os, "fstat", lambda fd: modeled(real_fstat(fd)))
+    def chown_info(info, uid, gid):
+        old = modeled(info)
+        owners[info.st_dev, info.st_ino] = (
+            old.st_uid if uid == -1 else uid, old.st_gid if gid == -1 else gid)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chown_info(real_fstat(fd), uid, gid))
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid, **kw:
+                        chown_info(real_stat(path, **kw), uid, gid))
+    role = ["controller"]
+    def absolute(path, dir_fd=None):
+        if isinstance(path, int):
+            return Path(os.readlink(f"/proc/self/fd/{path}"))
+        path = Path(path)
+        return path if path.is_absolute() else (
+            Path(os.readlink(f"/proc/self/fd/{dir_fd}")) if dir_fd is not None else Path.cwd()) / path
+    def allows(path, mode):
+        info = modeled(real_stat(path, follow_symlinks=False))
+        shift = 6 if info.st_uid == ids.worklink_uid else 3 if info.st_gid == ids.worklink_gid else 0
+        return ((info.st_mode >> shift) & mode) == mode
+    def access(path, mode, *, dir_fd=None, **kwargs):
+        return allows(absolute(path, dir_fd), mode)
+    monkeypatch.setattr(os, "access", access)
+    def opened(path, flags, *args, dir_fd=None, **kwargs):
+        target = absolute(path, dir_fd)
+        if role[0] == "worker":
+            for parent in target.parents:
+                if not allows(parent, os.X_OK):
+                    raise PermissionError("modeled worker traversal denied")
+            needed = (os.R_OK | os.W_OK if flags & os.O_RDWR
+                      else os.W_OK if flags & os.O_WRONLY else os.R_OK)
+            checked = target.parent if flags & os.O_CREAT and not target.exists() else target
+            if not allows(checked, needed):
+                raise PermissionError("modeled worker open denied")
+        return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+    monkeypatch.setattr(os, "open", opened)
+    info = repo.checkout.stat()
+    repo.restore_request = {"path": str(repo.checkout), "issue": 7, "attempt": 6,
+                            "device": info.st_dev, "inode": info.st_ino, "run_uid": ids.worklink_uid}
+    repo.role, repo.ids, repo.owners = role, ids, owners
+    repo.controller_home = repo.home / "daemon"
+    repo.controller_home.mkdir(mode=0o700)
+    try:
+        yield repo
+    finally:
+        role[0] = "controller"
+        for path, mode in modes.items():
+            if path.exists() and not path.is_symlink():
+                path.chmod(mode)
+
+
+def restore_reclaimed(repo):
+    from mimir_cultivate.worklink import worker_exec
+    fd = worker_exec._open_factory_checkout(repo.restore_request, restore_retained=True)
+    os.close(fd)
+
+
+def executor_restore_reclaimed(repo, monkeypatch, operation="session_resume"):
+    """Exercise the real path-addressed resume wiring; fake only helper transport."""
+    from mimir_cultivate.worklink import daemon_service, worker_exec
+    generation = "00000000-0000-4000-8000-000000000001"
+    with monkeypatch.context() as patch:
+        patch.setattr(daemon_service, "read_json", lambda *args, **kwargs: {
+            "version": 1, "launch_generation": generation, "bot_token": "fixture-token",
+            "publishing_identity": None})
+        patch.setattr(worker_exec.subprocess, "run",
+                      Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"resumed":true}')))
+        request = {key: value for key, value in repo.restore_request.items() if key != "run_uid"}
+        request.update(version=1, op=operation, generation=generation,
+                       executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+                       opencode_session_id="ses_fixture")
+        fds = []
+        try:
+            worker_exec._handle_session(Mock(), request, fds)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["session_release", "session_rearm", "session_release_quiescent"])
+def test_only_resume_restores_reclaimed(reclaimed_repo, monkeypatch, operation):
+    before = reclaimed_repo.manifest.stat()
+    with pytest.raises(RuntimeError, match="isolation boundary is invalid"):
+        executor_restore_reclaimed(reclaimed_repo, monkeypatch, operation)
+    after = reclaimed_repo.manifest.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+
+
+def test_restore_never_rewalks_exposed_boundary(reclaimed_repo):
+    repo = reclaimed_repo
+    info = repo.checkout.parent.stat()
+    repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid)
+    before = repo.manifest.stat()
+    with pytest.raises(RuntimeError, match="checkout ownership or mode is invalid"):
+        restore_reclaimed(repo)
+    after = repo.manifest.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+
+
+def test_restore_refuses_inaccessible_ancestor(reclaimed_repo):
+    repo = reclaimed_repo
+    repo.checkout.parent.parent.chmod(0o700)
+    before = repo.manifest.stat()
+    with pytest.raises(RuntimeError, match="retained_checkout_access_invalid: ancestor"):
+        restore_reclaimed(repo)
+    after = repo.manifest.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+
+
+@pytest.mark.parametrize("sync_base", [False, True])
+async def test_resume_reclaimed_permissions(reclaimed_repo, monkeypatch, sync_base):
+    repo = reclaimed_repo
+    (repo.origin / "verify.sh").write_text("fixed verify\n")
+    git(repo.origin, "add", ".")
+    git(repo.origin, "commit", "-m", "base fix")
+    target = git(repo.origin, "rev-parse", "HEAD").stdout.strip()
+    real_run = feature_factory._run_bounded
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != "node":
+            return real_run(argv, **kwargs)
+        head = git(repo.sandbox, "rev-parse", "HEAD").stdout.strip()
+        assert "--merge-commit" in argv
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "run_id": "989", "branch_point": target, "base_sync": {"merge_commit": head}}).encode(), b"")
+    monkeypatch.setattr(feature_factory, "_run_bounded", run)
+    monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda path: Path("/fixture/factory.js"))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
+        before = controller.path.read_bytes()
+        lock = controller.path.with_suffix(".lock")
+        lock.write_text("stable lock")
+        lock.chmod(0o600)
+        # Access really fails in the worker's modeled uid/group before repair.
+        repo.role[0] = "worker"
+        with pytest.raises(DaemonClientError, match="retained_checkout_access_invalid: checkout"):
+            session_base_sync.require_retained_checkout_access(controller.record)
+        repo.role[0] = "controller"
+        executor_restore_reclaimed(repo, monkeypatch)
+        assert controller.path.read_bytes() == before
+        assert stat.S_IMODE(controller.path.stat().st_mode) == 0o600
+        assert lock.read_text() == "stable lock"
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+        assert repo.mapping.stat().st_uid == repo.ids.mimir_uid
+        assert stat.S_IMODE(repo.mapping.stat().st_mode) == 0o640
+        repo.role[0] = "worker"
+        result = await controller.recover_epic(issue=7, attempt=6, action="session_resume", sync_base=sync_base)
+        assert result["resumed"] is True
+        assert controller.record.operator_resume == "admitted"
+        assert any("--no-ff" in argv for argv in calls) == sync_base
+        assert any("sync-base" in argv for argv in calls) == sync_base
+        assert repo.manifest.stat().st_uid == repo.ids.worklink_uid
+        assert repo.manifest.stat().st_mode & 0o007 == 0
+
+
+@pytest.mark.parametrize("sync_base", [False, True])
+async def test_resume_access_failure_is_state_free(reclaimed_repo, monkeypatch, sync_base):
+    repo = reclaimed_repo
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
+        restore_reclaimed(repo)
+        # A controller-protected manifest in an otherwise transferred tree
+        # cannot be silently opened up or bypassed by either resume mode.
+        info = repo.manifest.stat()
+        repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
+        repo.manifest.chmod(0o600)
+        before, record = controller.path.read_bytes(), controller.record
+        head = git(repo.sandbox, "rev-parse", "HEAD").stdout
+        calls = Mock(side_effect=AssertionError("sync started before access check"))
+        monkeypatch.setattr(feature_factory, "_run_bounded", calls)
+        repo.role[0] = "worker"
+        with pytest.raises(DaemonClientError, match="retained_checkout_access_invalid: run_state"):
+            await controller.recover_epic(issue=7, attempt=6, action="session_resume", sync_base=sync_base)
+        assert controller.path.read_bytes() == before
+        assert controller.record == record
+        assert controller.record.operator_resume == "none"
+        assert git(repo.sandbox, "rev-parse", "HEAD").stdout == head
+        calls.assert_not_called()
+        assert not any(route.endswith("/prompt") for _, route, _, _ in daemon.requests)
+
+
+@pytest.mark.parametrize("defect", ["boundary-owner", "boundary-mode", "checkout-owner",
+                                     "checkout-worker-writable", "checkout-world-writable",
+                                     "entry-owner", "worker-writable", "world-writable",
+                                     "mapping-owner", "mapping-fifo", "mapping-link", "mapping-mode", "identity"])
+def test_reclaimed_restore_refuses_unsafe_tree(reclaimed_repo, defect):
+    repo = reclaimed_repo
+    target = (repo.checkout.parent if defect.startswith("boundary") else repo.checkout
+              if defect.startswith("checkout") else repo.mapping if defect.startswith("mapping") else repo.manifest)
+    if defect.endswith("owner"):
+        info = target.stat()
+        repo.owners[info.st_dev, info.st_ino] = (repo.ids.worklink_uid, repo.ids.worklink_gid + 100)
+    elif defect == "boundary-mode":
+        target.chmod(0o2770)
+    elif defect.endswith("worker-writable"):
+        info = target.stat()
+        repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid)
+        target.chmod(0o2770 if target.is_dir() else 0o660)
+    elif defect.endswith("world-writable"):
+        target.chmod(0o2772 if target.is_dir() else 0o606)
+    elif defect == "mapping-link":
+        os.link(repo.mapping, repo.home / "mapping-alias")
+    elif defect == "mapping-mode":
+        repo.mapping.chmod(0o660)
+    elif defect == "mapping-fifo":
+        repo.mapping.unlink()
+        os.mkfifo(repo.mapping, 0o640)
+        info = repo.mapping.stat()
+        repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
+    elif defect == "identity":
+        repo.restore_request["inode"] += 1
+    before = repo.manifest.stat()
+    with pytest.raises(RuntimeError, match="retained_checkout_access_invalid:"):
+        restore_reclaimed(repo)
+    after = repo.manifest.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+
+
+@pytest.mark.parametrize("entry", ["checkout", "runtime", "mapping"])
+def test_reclaimed_restore_refuses_control_path_symlinks(reclaimed_repo, entry):
+    repo = reclaimed_repo
+    target = {"checkout": repo.checkout, "runtime": repo.checkout.parent / ".factory-runtime",
+              "mapping": repo.mapping}[entry]
+    saved = target.with_name(target.name + "-saved")
+    target.rename(saved)
+    target.symlink_to(saved, target_is_directory=entry != "mapping")
+    before = repo.manifest if entry != "checkout" else saved / ".factory-sandboxes/989/.factory/989/run.json"
+    info = before.stat()
+    with pytest.raises(OSError):
+        restore_reclaimed(repo)
+    assert before.stat().st_mode == info.st_mode
+    assert before.stat().st_uid == info.st_uid
+    target.unlink()
+    saved.rename(target)
+
+
+def test_reclaimed_restore_refuses_directory_replacement(reclaimed_repo, monkeypatch):
+    repo = reclaimed_repo
+    original = os.fstat
+    raced = [False]
+    def race(fd):
+        info = original(fd)
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        if path == str(repo.manifest.parent) and not raced[0]:
+            raced[0] = True
+            return stat_with(info, st_ino=info.st_ino + 1)
+        return info
+    monkeypatch.setattr(os, "fstat", race)
+    with pytest.raises(RuntimeError, match="checkout_identity"):
+        restore_reclaimed(repo)
+    assert repo.manifest.stat().st_uid == repo.ids.mimir_uid
+
+
+@pytest.mark.parametrize("defect", ["directory-write", "file-write", "hardlink", "fifo",
+                                     "state-symlink", "sandbox-symlink"])
+async def test_worker_resume_access_guards(reclaimed_repo, monkeypatch, defect):
+    repo = reclaimed_repo
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
+        restore_reclaimed(repo)
+        if defect == "directory-write":
+            repo.sandbox.chmod(0o2550)
+        elif defect == "file-write":
+            repo.manifest.chmod(0o440)
+        elif defect == "hardlink":
+            os.link(repo.manifest, repo.manifest.with_name("alias"))
+        elif defect == "fifo":
+            repo.manifest.unlink()
+            os.mkfifo(repo.manifest, 0o600)
+        elif defect == "state-symlink":
+            saved = repo.manifest.with_name("saved.json")
+            repo.manifest.rename(saved)
+            repo.manifest.symlink_to(saved)
+        else:
+            saved = repo.sandbox.with_name("saved")
+            repo.sandbox.rename(saved)
+            repo.sandbox.symlink_to(saved, target_is_directory=True)
+        before = controller.path.read_bytes()
+        repo.role[0] = "worker"
+        with pytest.raises(DaemonClientError, match="retained_checkout_access_invalid"):
+            await controller.recover_epic(issue=7, attempt=6, action="session_resume")
+        assert controller.path.read_bytes() == before
+
+
+def test_reclaimed_restore_does_not_follow_links(reclaimed_repo):
+    repo = reclaimed_repo
+    outside = repo.home / "private"
+    outside.write_text("controller secret")
+    outside.chmod(0o600)
+    before = outside.stat()
+    (repo.checkout / "outside-link").symlink_to(outside)
+    os.link(outside, repo.checkout / "outside-hardlink")
+    for path in (outside, repo.checkout / "outside-link"):
+        info = path.lstat()
+        repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
+    before = outside.stat()
+    restore_reclaimed(repo)
+    after = outside.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+    assert outside.read_text() == "controller secret"
+    assert (repo.checkout / "outside-hardlink").stat().st_ino != before.st_ino
+
+
+@pytest.mark.parametrize("sync_base", [False, True])
+async def test_skip_retained_restoration_mutation_killed(reclaimed_repo, monkeypatch, sync_base):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
+        'restore_retained=request["op"] == "session_resume"', "restore_retained=False"))
+    with pytest.raises(RuntimeError, match="retained_checkout_access_invalid"):
+        await test_resume_reclaimed_permissions(reclaimed_repo, monkeypatch, sync_base)
+
+
+def test_resume_restoration_scope_mutation_killed(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
+        'restore_retained=request["op"] == "session_resume"', "restore_retained=True"))
+    with pytest.raises(pytest.fail.Exception):
+        test_only_resume_restores_reclaimed(reclaimed_repo, monkeypatch, "session_release")
+
+
+def test_exposed_boundary_restoration_mutation_killed(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_open_factory_checkout", mutant(worker_exec._open_factory_checkout,
+        "restore_retained and boundary.st_gid != identities.worklink_gid", "restore_retained"))
+    with pytest.raises(pytest.fail.Exception):
+        test_restore_never_rewalks_exposed_boundary(reclaimed_repo)
+
+
+def test_ancestor_access_mutation_killed(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_open_factory_checkout", mutant(worker_exec._open_factory_checkout,
+        'raise RuntimeError("retained_checkout_access_invalid: ancestor")', "pass"))
+    with pytest.raises(pytest.fail.Exception):
+        test_restore_refuses_inaccessible_ancestor(reclaimed_repo)
+
+
+@pytest.mark.parametrize("sync_base", [False, True])
+async def test_dispatch_before_access_mutation_killed(reclaimed_repo, monkeypatch, sync_base):
+    monkeypatch.setattr(SessionController, "recover_epic", mutant(SessionController.recover_epic,
+        "require_retained_checkout_access(self.record)",
+        'self._persist(operator_resume="dispatching")\n        require_retained_checkout_access(self.record)'))
+    with pytest.raises(AssertionError):
+        await test_resume_access_failure_is_state_free(reclaimed_repo, monkeypatch, sync_base)
+
+
+@pytest.mark.parametrize("guard,defect", [
+    ("boundary", "boundary-mode"), ("boundary", "boundary-owner"),
+    ("checkout_identity", "identity"), ("source_mapping", "mapping-mode"),
+    ("source_mapping", "mapping-link"), ("source_mapping", "mapping-owner"),
+    ("source_mapping", "mapping-fifo"),
+])
+def test_restore_boundary_mutations_killed(reclaimed_repo, monkeypatch, guard, defect):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_open_factory_checkout", mutant(worker_exec._open_factory_checkout,
+        f'raise RuntimeError("retained_checkout_access_invalid: {guard}")', "pass"))
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        test_reclaimed_restore_refuses_unsafe_tree(reclaimed_repo, defect)
+
+
+@pytest.mark.parametrize("defect", ["entry-owner", "worker-writable", "world-writable"])
+def test_restore_tree_mutations_killed(reclaimed_repo, monkeypatch, defect):
+    from mimir_cultivate.worklink import checkout
+    before = 'raise RuntimeError("retained_checkout_access_invalid: checkout_owner")'
+    # Root and entry guards share a label; mutate the entry guard only.
+    original = checkout._preflight_controller_tree
+    source = textwrap.dedent(inspect.getsource(original))
+    assert source.count(before) == 2
+    namespace = dict(original.__globals__)
+    index = source.rindex(before)
+    exec(compile(source[:index] + source[index:].replace(before, "pass", 1),
+                 "<retained-tree-mutant>", "exec"), namespace)
+    monkeypatch.setattr(checkout, "_preflight_controller_tree", namespace[original.__name__])
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        test_reclaimed_restore_refuses_unsafe_tree(reclaimed_repo, defect)
+
+
+@pytest.mark.parametrize("defect", ["checkout-owner", "checkout-worker-writable", "checkout-world-writable"])
+def test_restore_tree_root_mutations_killed(reclaimed_repo, monkeypatch, defect):
+    from mimir_cultivate.worklink import checkout
+    original = checkout._preflight_controller_tree
+    before = 'raise RuntimeError("retained_checkout_access_invalid: checkout_owner")'
+    source = textwrap.dedent(inspect.getsource(original))
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(before, "pass", 1), "<retained-root-mutant>", "exec"), namespace)
+    monkeypatch.setattr(checkout, original.__name__, namespace[original.__name__])
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        test_reclaimed_restore_refuses_unsafe_tree(reclaimed_repo, defect)
+
+
+def test_restore_race_mutation_killed(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink import checkout
+    monkeypatch.setattr(checkout, "_preflight_controller_tree", mutant(checkout._preflight_controller_tree,
+        'raise RuntimeError("retained_checkout_access_invalid: checkout_identity")', "pass"))
+    with pytest.raises(pytest.fail.Exception):
+        test_reclaimed_restore_refuses_directory_replacement(reclaimed_repo, monkeypatch)
+
+
+@pytest.mark.parametrize("entry", ["checkout", "runtime", "mapping"])
+def test_restore_no_follow_mutations_killed(reclaimed_repo, monkeypatch, entry):
+    from mimir_cultivate.worklink import worker_exec
+    original = worker_exec._open_factory_checkout
+    source = textwrap.dedent(inspect.getsource(original)).replace(" | os.O_NOFOLLOW", "")
+    namespace = dict(original.__globals__)
+    exec(compile(source, "<restore-no-follow-mutant>", "exec"), namespace)
+    monkeypatch.setattr(worker_exec, original.__name__, namespace[original.__name__])
+    with pytest.raises(pytest.fail.Exception):
+        test_reclaimed_restore_refuses_control_path_symlinks(reclaimed_repo, entry)
+
+
+@pytest.mark.parametrize("guard,defect", [
+    ("raise PermissionError", "directory-write"),
+    ("raise PermissionError", "hardlink"), ("raise PermissionError", "fifo"),
+])
+async def test_worker_access_mutations_killed(reclaimed_repo, monkeypatch, guard, defect):
+    original = session_base_sync.require_retained_checkout_access
+    # Mutate the relevant directory-DAC or regular/unlinked-file denial.
+    source = textwrap.dedent(inspect.getsource(original))
+    index = source.index(guard) if defect == "directory-write" else source.rindex(guard)
+    namespace = dict(original.__globals__)
+    exec(compile(source[:index] + source[index:].replace(guard, "pass", 1),
+                 "<worker-access-mutant>", "exec"), namespace)
+    monkeypatch.setattr(session_base_sync, original.__name__, namespace[original.__name__])
+    with pytest.raises(pytest.fail.Exception):
+        await test_worker_resume_access_guards(reclaimed_repo, monkeypatch, defect)
+
+
+@pytest.mark.parametrize("defect", ["state-symlink", "sandbox-symlink"])
+async def test_worker_no_follow_mutations_killed(reclaimed_repo, monkeypatch, defect):
+    original = session_base_sync.require_retained_checkout_access
+    source = textwrap.dedent(inspect.getsource(original)).replace(" | os.O_NOFOLLOW", "")
+    namespace = dict(original.__globals__)
+    exec(compile(source, "<worker-no-follow-mutant>", "exec"), namespace)
+    monkeypatch.setattr(session_base_sync, original.__name__, namespace[original.__name__])
+    with pytest.raises(pytest.fail.Exception):
+        await test_worker_resume_access_guards(reclaimed_repo, monkeypatch, defect)
+
+
+async def test_worker_write_access_mutation_killed(reclaimed_repo, monkeypatch):
+    original = session_base_sync.require_retained_checkout_access
+    monkeypatch.setattr(session_base_sync, original.__name__, mutant(original, "os.O_RDWR", "os.O_RDONLY"))
+    with pytest.raises(pytest.fail.Exception):
+        await test_worker_resume_access_guards(reclaimed_repo, monkeypatch, "file-write")
 
 
 @pytest.mark.parametrize("mutation,scenario", [
