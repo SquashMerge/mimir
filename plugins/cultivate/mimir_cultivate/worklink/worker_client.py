@@ -504,6 +504,24 @@ class WorkerClient:
             raise RuntimeError("retained_recovery_unverified")
         return response["recovery"]
 
+    async def session_rearm_sync_base(self, handle: LaunchHandle, *, run_id: str) -> dict[str, str]:
+        from .factory_intake import valid_run_id
+
+        if (handle.substrate != "opencode_daemon" or handle.identifier != handle.opencode_session_id
+                or not handle.launch_generation or not valid_run_id(run_id)):
+            raise ValueError("invalid daemon session handle or factory run")
+        response = await self._session_rpc("session_rearm", {
+            "generation": handle.launch_generation, "opencode_session_id": handle.opencode_session_id,
+            "sync_base": True, "factory_run_id": run_id,
+        })
+        if (set(response) != {"recovery", "base_sync"} or response["recovery"] != "fresh"
+                or not isinstance(response["base_sync"], dict)
+                or set(response["base_sync"]) != {"merge_commit", "branch_point"}
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None
+                       for value in response["base_sync"].values())):
+            raise RuntimeError("retained_recovery_unverified")
+        return response["base_sync"]
+
     async def session_release_quiescent(self, handle: LaunchHandle) -> None:
         if await self._session_handle_rpc("session_release_quiescent", handle) != {"released": True}:
             raise RuntimeError("retained_release_unverified")

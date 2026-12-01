@@ -94,16 +94,18 @@ def add_argparse(
     clear_p.add_argument("--occurrence", help="Require this exact incident occurrence id.")
     clear_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
-    for action in ("release-session", "resume-session"):
+    for action in ("release-session", "resume-session", "rearm-session"):
         recovery_p = worklink_sub.add_parser(action, help="Recover a quiescent retained epic driver.")
         recovery_p.add_argument("issue_id", type=int)
         recovery_p.add_argument("--attempt", type=int, required=True)
         recovery_p.add_argument("--confirm-quiescent", action="store_true", required=True)
         recovery_p.add_argument("--home", type=Path, default=None)
-        if action == "resume-session":
+        if action in {"resume-session", "rearm-session"}:
             recovery_p.add_argument(
                 "--sync-base", action="store_true",
-                help="Perform a contained operator base sync before resuming the retained run.",
+                help=("Perform a contained base sync before enabling a fresh driver on the same run "
+                      "and attempt (retired sessions only)." if action == "rearm-session" else
+                      "Perform a contained operator base sync before resuming the live retained run."),
             )
 
     recover_runtime_p = worklink_sub.add_parser(
@@ -235,7 +237,7 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.worklink_action == "clear-incident":
         return _clear_incident(args)
 
-    if args.worklink_action in {"release-session", "resume-session"}:
+    if args.worklink_action in {"release-session", "resume-session", "rearm-session"}:
         return _recover_session(args)
 
     if args.worklink_action == "clear-factory-runtime":
@@ -585,13 +587,16 @@ def _recover_session(args: argparse.Namespace) -> int:
             client = WorkerClient.for_path_checkout(
                 Path(record.session_checkout), issue_id=args.issue_id, attempt=args.attempt,
                 run_uid=get_identities().worklink_uid)
-            operation = (client.session_resume if args.worklink_action == "resume-session"
-                         else client.session_release_quiescent)
-            sync_base = args.worklink_action == "resume-session" and getattr(args, "sync_base", False)
+            operation = {"resume-session": client.session_resume, "rearm-session": client.session_rearm,
+                         "release-session": client.session_release_quiescent}[args.worklink_action]
+            sync_base = getattr(args, "sync_base", False)
             if sync_base:
                 from mimir._atomic import atomic_write_json
 
-                evidence = asyncio.run(client.session_resume(record.handle, sync_base=True))
+                evidence = asyncio.run(
+                    client.session_rearm_sync_base(record.handle, run_id=record.run_id)
+                    if args.worklink_action == "rearm-session"
+                    else client.session_resume(record.handle, sync_base=True))
                 atomic_write_json(
                     home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}-base-sync.json",
                     {"issue_id": args.issue_id, "attempt": args.attempt, "run_id": record.run_id,
@@ -599,11 +604,11 @@ def _recover_session(args: argparse.Namespace) -> int:
                 )
             else:
                 asyncio.run(operation(record.handle))
-            if args.worklink_action == "resume-session":
+            if args.worklink_action in {"resume-session", "rearm-session"}:
                 state_dir = dispatch_failure_state_dir(home)
                 incident = current_failure_record(state_dir, args.issue_id)
                 if incident is not None and incident.get("active") is True:
-                    clear_operator_incident(state_dir, args.issue_id, reason="operator resume-session",
+                    clear_operator_incident(state_dir, args.issue_id, reason=f"operator {args.worklink_action}",
                                             signature=incident["signature"], occurrence_id=incident["occurrence_id"])
                 for label in ("worklink:blocked", "worklink:failed"):
                     if run([binary, "issue", "unlabel", str(args.issue_id), label]).returncode:

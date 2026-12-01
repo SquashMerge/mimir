@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 from dataclasses import replace
 import json
 import inspect
@@ -28,7 +29,9 @@ from mimir_cultivate.worklink.daemon_sessions import SessionController
 from mimir_cultivate.worklink.dispatch_failures import (
     current_failure_record, dispatch_failure_state_dir, record_failure,
 )
-from mimir_cultivate.worklink.factory_state import FactoryRunRecord, save_factory_record
+from mimir_cultivate.worklink.factory_state import (
+    FactoryRunRecord, load_factory_records_for_issue, save_factory_record,
+)
 from mimir_cultivate.worklink.worker_client import WorkerClient
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 from tests.stat_helpers import stat_with
@@ -131,6 +134,399 @@ def recovery_args(repo, action="resume-session", sync_base=False):
     commands.add_argparse(parser.add_subparsers())
     return parser.parse_args(["worklink", action, "7", "--attempt", "6", "--confirm-quiescent",
                               "--home", str(repo.home), *(["--sync-base"] if sync_base else [])])
+
+
+@pytest.fixture
+async def retired_driver(retained_repo, monkeypatch):
+    """Real executor lock/controller recovery and Git, with a synthetic daemon."""
+    from mimir_cultivate.worklink import daemon_config, daemon_health, daemon_service, daemon_sessions
+
+    repo = retained_repo
+    root = repo.home / "daemon"
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True, mode=0o700)
+    key = hashlib.sha256(f"{repo.checkout}:7:6".encode()).hexdigest()
+    path = sessions / f"{key}.json"
+    launch = {"launch_generation": "fixture-generation"}
+    monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: SimpleNamespace(daemon=root))
+    read_json = daemon_service.read_json
+    monkeypatch.setattr(daemon_service, "read_json", lambda path, **kw:
+                        launch if path.name == "launch.json" else read_json(path, **kw))
+    monkeypatch.setattr(identities, "assert_worklink_identity", lambda ids: None)
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        monkeypatch.setattr(daemon_health, "load_api", lambda paths, uid: {
+            "url": daemon.base_url, "username": daemon.username, "password": daemon.password})
+        controller, record, calls = await wire_recovery(repo, monkeypatch, daemon, client)
+        controller.path.rename(path)
+        controller.path = controller._record_path = path
+        await controller.release()
+        owner_loop = asyncio.get_running_loop()
+        info = repo.checkout.stat()
+
+        async def rpc(self, operation, payload):
+            request = {"op": operation, "path": str(repo.checkout), "issue": 7, "attempt": 6,
+                       "device": info.st_dev, "inode": info.st_ino, **payload}
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                daemon_sessions._executor_operation(request), owner_loop))
+
+        monkeypatch.setattr(WorkerClient, "_session_rpc", rpc)
+
+        async def fresh():
+            # Normal Worklink recovery uses the original attempt and run id.
+            current = load_factory_records_for_issue(repo.home, 7)[0]
+            peer = WorkerClient.for_path_checkout(repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+            assert await peer.session_rearm(current.handle) == "fresh"
+            response = await daemon_sessions._executor_operation({
+                "op": "session_create", "path": str(repo.checkout), "issue": 7, "attempt": 6,
+                "device": info.st_dev, "inode": info.st_ino, "generation": launch["launch_generation"],
+                "request": {"kind": "epic", "model": {"providerID": "openai", "id": "fixture"},
+                            "text": f"--autonomous --max-retries 5 {SOURCE}"},
+                "timeout_s": 60, "git_settings": [], "pass_env": {
+                    "MIMIR_WORK_ITEM_JSON": json.dumps({
+                        "run_id": "989", "worklink_issue_id": 7, "source": {"url": SOURCE}})},
+            })
+            sid = response["opencode_session_id"]
+            handle = LaunchHandle("opencode_daemon", sid, opencode_session_id=sid,
+                                  launch_generation=launch["launch_generation"])
+            updated = replace(current, session=sid, opencode_session_id=sid, lock_session=sid, handle=handle)
+            save_factory_record(repo.home, updated)
+            return SessionController.recover(client, path, generation=launch["launch_generation"],
+                                             checkout=repo.checkout)
+
+        created = []
+        def run(argv):
+            calls.append(argv)
+            if argv[-1] == "worklink:ready":
+                # Model a scheduler that consumes ready immediately. An
+                # early-ready mutation therefore really starts a driver early.
+                created.append(asyncio.run_coroutine_threadsafe(fresh(), owner_loop).result(timeout=25))
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        monkeypatch.setattr(control, "_runner", lambda home: run)
+        yield SimpleNamespace(repo=repo, controller=controller, record=record, calls=calls,
+                              daemon=daemon, client=client, path=path, launch=launch, created=created)
+
+
+def sync_factory_fixture(driver, monkeypatch):
+    """Keep merge/fetch real; model factory's durable sync acknowledgement."""
+    real_run = feature_factory._run_bounded
+    syncs = []
+
+    def run(argv, **kwargs):
+        if argv[0] != "node":
+            return real_run(argv, **kwargs)
+        # Neither ready dispatch nor a fresh driver is allowed before factory
+        # acknowledges the merge. This assertion also kills early-start mutants.
+        assert not any(call[-1] == "worklink:ready" for call in driver.calls)
+        assert driver.path.exists() is False
+        # For later generations, find the witness currently being synced.
+        assert any(json.loads(path.read_text())["operator_base_sync"] == "dispatching"
+                   for path in driver.path.parent.glob("*.retired.json"))
+        import fcntl
+        lock = os.open(driver.path.with_suffix(".lock"), os.O_WRONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lock)
+        repo = driver.repo
+        manifest = json.loads(repo.manifest.read_text())
+        head = git(repo.sandbox, "rev-parse", "HEAD").stdout.strip()
+        base = git(repo.origin, "rev-parse", "HEAD").stdout.strip()
+        assert argv[2:6] == ["sync-base", "989", "--merge-commit", head]
+        manifest.setdefault("base_syncs", []).append({"base": base, "merge_commit": head})
+        repo.manifest.write_text(json.dumps(manifest))
+        syncs.append(head)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "run_id": "989", "branch_point": base, "base_sync": {"merge_commit": head}}).encode(), b"")
+
+    monkeypatch.setattr(feature_factory, "_run_bounded", run)
+    monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda path: Path("/fixture/factory.js"))
+    return syncs
+
+
+def advance_retained_base(repo, text="fixed verify\n"):
+    (repo.origin / "verify.sh").write_text(text)
+    git(repo.origin, "add", ".")
+    git(repo.origin, "commit", "-m", "advance base")
+
+
+@pytest.mark.parametrize("absent", [False, True])
+async def test_retired_sync_rearm_then_one_fresh_driver(retired_driver, monkeypatch, absent):
+    driver = retired_driver
+    repo = driver.repo
+    if absent:
+        # Container recreation lost the daemon's controller store as well.
+        driver.controller._record_path.unlink()
+        driver.daemon.sessions.pop(driver.record.session)
+        driver.launch["launch_generation"] = "next-daemon-generation"
+    advance_retained_base(repo)
+    syncs = sync_factory_fixture(driver, monkeypatch)
+    assert await asyncio.to_thread(commands.dispatch,
+        recovery_args(repo, "rearm-session", sync_base=True), argparse.ArgumentParser()) == 0
+    assert len(syncs) == 1
+    assert len(driver.created) == 1
+    fresh = driver.created[0]
+    assert fresh.record.opencode_session_id != driver.record.session
+    assert (fresh.record.issue_id, fresh.record.attempt, fresh.record.factory_run_id) == (7, 6, "989")
+    commands_seen = [body for method, route, _, body in driver.daemon.requests
+                     if method == "POST" and route.endswith("/command")]
+    assert len(commands_seen) == 2  # initial driver plus exactly one fresh driver
+    for _ in range(2):
+        peer = WorkerClient.for_path_checkout(repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+        with pytest.raises(DaemonClientError, match="retained_resume_already_dispatched"):
+            await peer.session_rearm_sync_base(driver.record.handle, run_id="989")
+    assert len(syncs) == 1
+    assert len(json.loads(repo.manifest.read_text())["base_syncs"]) == 1
+    # A CLI retry now resolves the fresh driver's record, but must not dispatch
+    # it again either.
+    assert await asyncio.to_thread(commands._recover_session,
+        recovery_args(repo, "rearm-session", sync_base=True)) == 1
+    assert len(driver.created) == 1
+    # A new retained driver is a new generation, not a lifetime ban on syncing.
+    driver.daemon.finish(fresh.record.opencode_session_id, outcome="interrupted")
+    await fresh.release()
+    driver.calls.clear()
+    advance_retained_base(repo, "another base fix\n")
+    assert await asyncio.to_thread(commands._recover_session,
+        recovery_args(repo, "rearm-session", sync_base=True)) == 0
+    assert len(driver.created) == 2
+    second = driver.created[1]
+    assert second.record.opencode_session_id != fresh.record.opencode_session_id
+    assert len(syncs) == 2
+    assert len(json.loads(repo.manifest.read_text())["base_syncs"]) == 2
+
+
+@pytest.mark.parametrize("absent", [False, True])
+@pytest.mark.parametrize("failure", ["fetch", "conflict", "factory", "access"])
+async def test_retired_sync_failure_has_no_dispatch_or_controller_change(
+    retired_driver, monkeypatch, capsys, failure, absent,
+):
+    driver = retired_driver
+    repo = driver.repo
+    if absent:
+        driver.controller._record_path.unlink()
+        driver.daemon.sessions.pop(driver.record.session)
+        driver.launch["launch_generation"] = "next-daemon-generation"
+    advance_retained_base(repo)
+    if failure == "conflict":
+        (repo.sandbox / "verify.sh").write_text("conflicting slice\n")
+        git(repo.sandbox, "add", ".")
+        git(repo.sandbox, "commit", "-m", "conflicting slice")
+    elif failure == "fetch":
+        git(repo.sandbox, "remote", "set-url", "origin", str(repo.home / "missing-origin"))
+    elif failure == "access":
+        repo.manifest.unlink()
+    real_run = feature_factory._run_bounded
+    monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda path: Path("/fixture/factory.js"))
+    monkeypatch.setattr(feature_factory, "_run_bounded", lambda argv, **kw:
+        subprocess.CompletedProcess(argv, 1, b"", b"secret") if argv[0] == "node" else real_run(argv, **kw))
+    before = driver.controller._record_path.read_bytes() if not absent else None
+    manifest = repo.manifest.read_bytes() if repo.manifest.exists() else None
+    requests = len(driver.daemon.requests)
+    state_dir = dispatch_failure_state_dir(repo.home)
+    record_failure(state_dir, issue_id=7, attempt=6, exit_status=1, error="retained failure",
+                   log_path=None, run_id="989", work_started=True)
+    incident = current_failure_record(state_dir, 7)
+    assert await asyncio.to_thread(commands._recover_session,
+        recovery_args(repo, "rearm-session", sync_base=True)) == 1
+    assert (driver.controller._record_path.read_bytes()
+            if driver.controller._record_path.exists() else None) == before
+    assert current_failure_record(state_dir, 7) == incident
+    assert (repo.manifest.read_bytes() if repo.manifest.exists() else None) == manifest
+    assert not driver.path.exists()
+    assert not any(call[-1] == "worklink:ready" for call in driver.calls)
+    assert all(method == "GET" for method, _, _, _ in driver.daemon.requests[requests:])
+    output = capsys.readouterr().err
+    assert ("retained_checkout_access_invalid" if failure == "access" else "base_sync_failed:") in output
+    assert "secret" not in output
+    assert not (repo.sandbox / ".git/MERGE_HEAD").exists()
+
+
+async def test_retired_sync_concurrent_and_lost_ack_replay(retired_driver, monkeypatch):
+    driver = retired_driver
+    advance_retained_base(driver.repo)
+    syncs = sync_factory_fixture(driver, monkeypatch)
+    peer = WorkerClient.for_path_checkout(driver.repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+    results = await asyncio.gather(*[
+        peer.session_rearm_sync_base(driver.record.handle, run_id="989") for _ in range(2)
+    ], return_exceptions=True)
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert sum(isinstance(result, DaemonClientError) and
+               result.reason == "retained_resume_already_dispatched" for result in results) == 1
+    assert len(syncs) == 1
+    with pytest.raises(DaemonClientError, match="retained_resume_already_dispatched"):
+        await peer.session_rearm_sync_base(driver.record.handle, run_id="989")
+    assert len(syncs) == 1
+
+
+async def test_retired_sync_lost_ack_does_not_merge_or_dispatch_twice(retired_driver, monkeypatch):
+    driver = retired_driver
+    advance_retained_base(driver.repo)
+    syncs = sync_factory_fixture(driver, monkeypatch)
+    rpc = WorkerClient._session_rpc
+    async def lose_ack(self, operation, payload):
+        await rpc(self, operation, payload)
+        raise RuntimeError("fixture acknowledgement lost")
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkerClient, "_session_rpc", lose_ack)
+        assert await asyncio.to_thread(commands._recover_session,
+            recovery_args(driver.repo, "rearm-session", sync_base=True)) == 1
+    assert driver.created == []
+    assert len(syncs) == 1
+    assert await asyncio.to_thread(commands._recover_session,
+        recovery_args(driver.repo, "rearm-session", sync_base=True)) == 1
+    assert len(syncs) == 1
+    # Normal re-arm can dispatch the already-synced run without re-merging it.
+    assert await asyncio.to_thread(commands._recover_session,
+        recovery_args(driver.repo, "rearm-session")) == 0
+    assert len(driver.created) == 1
+    assert len(syncs) == 1
+
+
+async def test_retired_plain_resume_hint_and_unsynced_rearm_unchanged(retired_driver, capsys):
+    driver = retired_driver
+    before = driver.controller._record_path.read_bytes()
+    assert await asyncio.to_thread(commands._recover_session, recovery_args(driver.repo)) == 1
+    assert "retained_already_released: use rearm-session --sync-base" in capsys.readouterr().err
+    assert driver.controller._record_path.read_bytes() == before
+    assert await driver.controller.recover_epic(issue=7, attempt=6, action="session_rearm") == {"recovery": "fresh"}
+
+
+@pytest.mark.parametrize("guard,reason", [
+    ("live", "retained_sync_rearm_requires_retired"),
+    ("dispatching", "retained_resume_already_dispatched"),
+    ("synced", "retained_resume_already_dispatched"),
+    ("active", "retained_resume_already_dispatched"),
+    ("unverified", "retained_process_cleanup_unverified"),
+    ("process", "retained_process_cleanup_unverified"),
+    ("access", "retained_checkout_access_invalid"),
+])
+async def test_retired_sync_guards_are_state_free(retired_driver, monkeypatch, guard, reason):
+    driver = retired_driver
+    controller = driver.controller
+    if guard == "live":
+        controller._retired = False
+    elif guard in {"dispatching", "synced"}:
+        controller._persist(operator_base_sync=guard)
+    elif guard == "active":
+        driver.path.write_text("new driver owns this attempt")
+    elif guard == "unverified":
+        controller._persist(cancellation_state="unverified")
+    elif guard == "process":
+        controller._persist(cleanup_processes=[[200, 100]])
+    elif guard == "access":
+        driver.repo.manifest.unlink()
+    before = controller._record_path.read_bytes()
+    sync = Mock(side_effect=AssertionError("sync crossed a recovery guard"))
+    monkeypatch.setattr(session_base_sync, "operator_base_sync", sync)
+    with pytest.raises(DaemonClientError, match=reason):
+        await controller.recover_epic(issue=7, attempt=6, action="session_rearm", sync_base=True)
+    assert controller._record_path.read_bytes() == before
+    sync.assert_not_called()
+
+
+async def test_retired_sync_requires_record_run_binding(retired_driver, monkeypatch):
+    driver = retired_driver
+    sync = Mock(side_effect=AssertionError("sync crossed the run binding"))
+    monkeypatch.setattr(session_base_sync, "operator_base_sync", sync)
+    peer = WorkerClient.for_path_checkout(driver.repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+    with pytest.raises(DaemonClientError, match="base_sync_binding_invalid"):
+        await peer.session_rearm_sync_base(driver.record.handle, run_id="990")
+    sync.assert_not_called()
+
+
+@pytest.mark.parametrize("defect", ["substrate", "session", "generation", "run"])
+async def test_retired_sync_client_handle_fails_closed(retained_repo, monkeypatch, defect):
+    peer = WorkerClient.for_path_checkout(retained_repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+    rpc = Mock(side_effect=AssertionError("invalid handle reached executor"))
+    monkeypatch.setattr(peer, "_session_rpc", rpc)
+    handle = LaunchHandle("local_subprocess" if defect == "substrate" else "opencode_daemon", "ses_fixture",
+                          opencode_session_id="ses_other" if defect == "session" else "ses_fixture",
+                          launch_generation=None if defect == "generation" else "fixture")
+    with pytest.raises(ValueError, match="invalid daemon session handle or factory run"):
+        await peer.session_rearm_sync_base(handle, run_id="../989" if defect == "run" else "989")
+    rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("response", [
+    {"recovery": "fresh"}, {"recovery": "continued", "base_sync": {"merge_commit": "a" * 40, "branch_point": "b" * 40}},
+    {"recovery": "fresh", "base_sync": {"merge_commit": "a" * 40}},
+    {"recovery": "fresh", "base_sync": {"merge_commit": "bad", "branch_point": "b" * 40}},
+])
+async def test_retired_sync_client_response_fails_closed(retained_repo, monkeypatch, response):
+    peer = WorkerClient.for_path_checkout(retained_repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
+    async def rpc(*args):
+        return response
+    monkeypatch.setattr(peer, "_session_rpc", rpc)
+    with pytest.raises(RuntimeError, match="retained_recovery_unverified"):
+        await peer.session_rearm_sync_base(LaunchHandle("opencode_daemon", "ses_fixture",
+            opencode_session_id="ses_fixture", launch_generation="fixture"), run_id="989")
+
+
+@pytest.mark.parametrize("guard,reason,before,after", [
+    ("live", "retained_sync_rearm_requires_retired", "if not self._retired:", "if False:"),
+    ("dispatching", "retained_resume_already_dispatched",
+     'self.record.operator_base_sync != "none" or self.path.exists()', "self.path.exists()"),
+    ("active", "retained_resume_already_dispatched",
+     'self.record.operator_base_sync != "none" or self.path.exists()', 'self.record.operator_base_sync != "none"'),
+    ("unverified", "retained_process_cleanup_unverified",
+     'self.record.cancellation_state != "verified" or self.record.cleanup_processes', "self.record.cleanup_processes"),
+    ("process", "retained_process_cleanup_unverified",
+     'self.record.cancellation_state != "verified" or self.record.cleanup_processes',
+     'self.record.cancellation_state != "verified"'),
+    ("access", "retained_checkout_access_invalid", "require_retained_checkout_access(self.record)", "pass"),
+])
+async def test_retired_sync_guard_mutations_killed(retired_driver, monkeypatch, guard, reason, before, after):
+    monkeypatch.setattr(SessionController, "_sync_retired_base", mutant(
+        SessionController._sync_retired_base, before, after))
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        await test_retired_sync_guards_are_state_free(retired_driver, monkeypatch, guard, reason)
+
+
+@pytest.mark.parametrize("mutation", ["skip-replay", "permanent-guard", "skip-intent", "start-before-sync"])
+async def test_retired_sync_lifecycle_mutations_killed(retired_driver, monkeypatch, mutation):
+    if mutation == "start-before-sync":
+        monkeypatch.setattr(commands, "_recover_session", mutant(commands._recover_session,
+            "evidence = asyncio.run(",
+            'run([binary, "issue", "label", str(args.issue_id), "worklink:ready"])\n                evidence = asyncio.run('))
+    else:
+        before, after = {
+            "skip-replay": ('self.record.operator_base_sync != "none" or self.path.exists()', "False"),
+            "permanent-guard": ('self.record.operator_base_sync != "none" or self.path.exists()',
+                'self.record.operator_base_sync != "none" or self.path.exists() or any('
+                'json.loads(p.read_text()).get("operator_base_sync") == "synced" '
+                'for p in self.path.parent.glob("*.retired.json"))'),
+            "skip-intent": ('self._persist(operator_base_sync="dispatching")', "pass"),
+        }[mutation]
+        monkeypatch.setattr(SessionController, "_sync_retired_base", mutant(
+            SessionController._sync_retired_base, before, after))
+    with pytest.raises((AssertionError, pytest.fail.Exception, DaemonClientError)):
+        await test_retired_sync_rearm_then_one_fresh_driver(retired_driver, monkeypatch, False)
+
+
+async def test_retired_sync_binding_mutation_killed(retired_driver, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions
+    monkeypatch.setattr(daemon_sessions, "_executor_operation", mutant(daemon_sessions._executor_operation,
+        'raise DaemonClientError("base_sync_binding_invalid")', "pass"))
+    with pytest.raises(AssertionError):
+        await test_retired_sync_requires_record_run_binding(retired_driver, monkeypatch)
+
+
+@pytest.mark.parametrize("defect", ["substrate", "session", "generation", "run"])
+async def test_retired_sync_handle_mutation_killed(retained_repo, monkeypatch, defect):
+    monkeypatch.setattr(WorkerClient, "session_rearm_sync_base", mutant(WorkerClient.session_rearm_sync_base,
+        'raise ValueError("invalid daemon session handle or factory run")', "pass"))
+    with pytest.raises(AssertionError):
+        await test_retired_sync_client_handle_fails_closed(retained_repo, monkeypatch, defect)
+
+
+async def test_retired_sync_response_mutation_killed(retained_repo, monkeypatch):
+    monkeypatch.setattr(WorkerClient, "session_rearm_sync_base", mutant(WorkerClient.session_rearm_sync_base,
+        'raise RuntimeError("retained_recovery_unverified")', "pass"))
+    with pytest.raises(pytest.fail.Exception):
+        await test_retired_sync_client_response_fails_closed(retained_repo, monkeypatch, {
+            "recovery": "continued", "base_sync": {"merge_commit": "a" * 40, "branch_point": "b" * 40}})
 
 
 @pytest.mark.parametrize("action", ["resume-session", "release-session"])
@@ -362,9 +758,10 @@ async def test_sync_resume_handle_fails_closed(retained_repo, monkeypatch, defec
 
 @pytest.mark.parametrize("operation,value", [
     ("session_resume", False), ("session_resume", 1), ("session_resume", "true"),
+    ("session_rearm", False), ("session_rearm", 1), ("session_rearm", "true"), ("session_rearm", True),
     ("session_release_quiescent", True), ("session_create", True),
 ])
-def test_sync_base_rpc_is_explicit_resume_only(operation, value):
+def test_sync_base_rpc_is_explicit_recovery_only(operation, value):
     from mimir_cultivate.worklink.worker_exec import _handle_session
     request = dict.fromkeys(("version", "op", "executor_identity", "issue", "attempt", "device", "inode",
                              "path", "generation", "opencode_session_id"), "fixture")
@@ -373,7 +770,8 @@ def test_sync_base_rpc_is_explicit_resume_only(operation, value):
         _handle_session(None, request, [123])
 
 
-def test_sync_resume_executor_keeps_contained_uid_and_extended_budget(retained_repo, monkeypatch):
+@pytest.mark.parametrize("operation", ["session_resume", "session_rearm"])
+def test_sync_resume_executor_keeps_contained_uid_and_extended_budget(retained_repo, monkeypatch, operation):
     from mimir_cultivate.worklink import daemon_service, worker_exec
     from mimir_cultivate.worklink.worker_client import SESSION_BASE_SYNC_TIMEOUT_S
     checkout = retained_repo.checkout
@@ -387,10 +785,12 @@ def test_sync_resume_executor_keeps_contained_uid_and_extended_budget(retained_r
     run = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"resumed":true}'))
     monkeypatch.setattr(worker_exec.subprocess, "run", run)
     request = {
-        "version": 1, "op": "session_resume", "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+        "version": 1, "op": operation, "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
         "path": str(checkout), "issue": 7, "attempt": 6, "device": info.st_dev, "inode": info.st_ino,
         "generation": generation, "opencode_session_id": "ses_fixture", "sync_base": True,
     }
+    if operation == "session_rearm":
+        request["factory_run_id"] = "989"
     fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
     try:
         worker_exec._handle_session(Mock(), request, [fd])
@@ -405,21 +805,29 @@ def test_sync_resume_executor_keeps_contained_uid_and_extended_budget(retained_r
 
 
 @pytest.mark.parametrize("sync_base", [False, True])
-async def test_resume_client_wire_opt_in_and_budget(retained_repo, monkeypatch, sync_base):
+@pytest.mark.parametrize("operation", ["session_resume", "session_rearm"])
+async def test_resume_client_wire_opt_in_and_budget(retained_repo, monkeypatch, sync_base, operation):
     from mimir_cultivate.worklink.daemon_config import SESSION_RPC_TIMEOUT_S
     from mimir_cultivate.worklink.worker_client import SESSION_BASE_SYNC_TIMEOUT_S
     peer = WorkerClient.for_path_checkout(retained_repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
     evidence = {"merge_commit": "a" * 40, "branch_point": "b" * 40}
-    response = {"resumed": True, **({"base_sync": evidence} if sync_base else {})}
+    response = {**({"resumed": True} if operation == "session_resume" else {"recovery": "fresh"}),
+                **({"base_sync": evidence} if sync_base else {})}
     sock = SimpleNamespace(sendmsg=Mock(), recv=lambda size: json.dumps(response).encode(), close=Mock())
     connect = Mock(return_value=sock)
     monkeypatch.setattr(peer, "_connect", connect)
-    result = await peer.session_resume(LaunchHandle("opencode_daemon", "ses_fixture",
-        opencode_session_id="ses_fixture", launch_generation="fixture"), sync_base=sync_base)
+    handle = LaunchHandle("opencode_daemon", "ses_fixture",
+                          opencode_session_id="ses_fixture", launch_generation="fixture")
+    if operation == "session_rearm":
+        result = (await peer.session_rearm_sync_base(handle, run_id="989") if sync_base
+                  else await peer.session_rearm(handle))
+    else:
+        result = await peer.session_resume(handle, sync_base=sync_base)
     packet = json.loads(sock.sendmsg.call_args.args[0][0])
     assert packet.get("sync_base") is (True if sync_base else None)
+    assert packet.get("factory_run_id") == ("989" if operation == "session_rearm" and sync_base else None)
     connect.assert_called_once_with(SESSION_BASE_SYNC_TIMEOUT_S + 15 if sync_base else SESSION_RPC_TIMEOUT_S)
-    assert result == (evidence if sync_base else None)
+    assert result == (evidence if sync_base else "fresh" if operation == "session_rearm" else None)
 
 
 def mutant(function, before, after):
@@ -532,7 +940,7 @@ def restore_reclaimed(repo):
     os.close(fd)
 
 
-def executor_restore_reclaimed(repo, monkeypatch, operation="session_resume"):
+def executor_restore_reclaimed(repo, monkeypatch, operation="session_resume", sync_base=False):
     """Exercise the real path-addressed resume wiring; fake only helper transport."""
     from mimir_cultivate.worklink import daemon_service, worker_exec
     generation = "00000000-0000-4000-8000-000000000001"
@@ -546,6 +954,8 @@ def executor_restore_reclaimed(repo, monkeypatch, operation="session_resume"):
         request.update(version=1, op=operation, generation=generation,
                        executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
                        opencode_session_id="ses_fixture")
+        if sync_base:
+            request.update(sync_base=True, factory_run_id="989")
         fds = []
         try:
             worker_exec._handle_session(Mock(), request, fds)
@@ -561,6 +971,46 @@ def test_only_resume_restores_reclaimed(reclaimed_repo, monkeypatch, operation):
         executor_restore_reclaimed(reclaimed_repo, monkeypatch, operation)
     after = reclaimed_repo.manifest.stat()
     assert (before.st_uid, before.st_gid, before.st_mode) == (after.st_uid, after.st_gid, after.st_mode)
+
+
+async def test_retired_sync_restores_reclaimed_permissions(reclaimed_repo, monkeypatch):
+    repo = reclaimed_repo
+    advance_retained_base(repo)
+    target = git(repo.origin, "rev-parse", "HEAD").stdout.strip()
+    real_run = feature_factory._run_bounded
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != "node":
+            return real_run(argv, **kwargs)
+        head = git(repo.sandbox, "rev-parse", "HEAD").stdout.strip()
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "run_id": "989", "branch_point": target, "base_sync": {"merge_commit": head}}).encode(), b"")
+    monkeypatch.setattr(feature_factory, "_run_bounded", run)
+    monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda path: Path("/fixture/factory.js"))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
+        await controller.release()
+        before = controller._record_path.read_bytes()
+        executor_restore_reclaimed(repo, monkeypatch, "session_rearm", sync_base=True)
+        assert controller._record_path.read_bytes() == before
+        assert repo.mapping.stat().st_uid == repo.ids.mimir_uid
+        repo.role[0] = "worker"
+        result = await controller.recover_epic(issue=7, attempt=6, action="session_rearm", sync_base=True)
+        assert result["recovery"] == "fresh"
+        assert controller.record.operator_base_sync == "synced"
+        assert any("--no-ff" in argv for argv in calls)
+        assert any("sync-base" in argv for argv in calls)
+        assert repo.manifest.stat().st_uid == repo.ids.worklink_uid
+
+
+async def test_retired_sync_restoration_mutation_killed(reclaimed_repo, monkeypatch):
+    from mimir_cultivate.worklink import worker_exec
+    monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
+        'restore_retained=request["op"] == "session_resume" or sync_base',
+        'restore_retained=request["op"] == "session_resume"'))
+    with pytest.raises(RuntimeError, match="retained_checkout_access_invalid"):
+        await test_retired_sync_restores_reclaimed_permissions(reclaimed_repo, monkeypatch)
 
 
 def test_restore_never_rewalks_exposed_boundary(reclaimed_repo):
@@ -783,7 +1233,7 @@ def test_reclaimed_restore_does_not_follow_links(reclaimed_repo):
 async def test_skip_retained_restoration_mutation_killed(reclaimed_repo, monkeypatch, sync_base):
     from mimir_cultivate.worklink import worker_exec
     monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
-        'restore_retained=request["op"] == "session_resume"', "restore_retained=False"))
+        'restore_retained=request["op"] == "session_resume" or sync_base', "restore_retained=False"))
     with pytest.raises(RuntimeError, match="retained_checkout_access_invalid"):
         await test_resume_reclaimed_permissions(reclaimed_repo, monkeypatch, sync_base)
 
@@ -791,7 +1241,7 @@ async def test_skip_retained_restoration_mutation_killed(reclaimed_repo, monkeyp
 def test_resume_restoration_scope_mutation_killed(reclaimed_repo, monkeypatch):
     from mimir_cultivate.worklink import worker_exec
     monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
-        'restore_retained=request["op"] == "session_resume"', "restore_retained=True"))
+        'restore_retained=request["op"] == "session_resume" or sync_base', "restore_retained=True"))
     with pytest.raises(pytest.fail.Exception):
         test_only_resume_restores_reclaimed(reclaimed_repo, monkeypatch, "session_release")
 
@@ -997,10 +1447,10 @@ async def test_sync_handle_guard_mutation_killed(retained_repo, monkeypatch, def
 def test_sync_rpc_scope_mutation_killed(monkeypatch):
     from mimir_cultivate.worklink import worker_exec
     monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
-        'request["op"] == "session_resume" and request.get("sync_base") is True',
-        'request["op"] == "session_resume" or request.get("sync_base") is True'))
+        'request["op"] in {"session_resume", "session_rearm"} and request.get("sync_base") is True',
+        'request["op"] in {"session_resume", "session_rearm"} or request.get("sync_base") is True'))
     with pytest.raises(AssertionError):
-        test_sync_base_rpc_is_explicit_resume_only("session_release_quiescent", True)
+        test_sync_base_rpc_is_explicit_recovery_only("session_release_quiescent", True)
 
 
 def test_sync_rpc_opt_in_mutation_killed(monkeypatch):
@@ -1008,7 +1458,7 @@ def test_sync_rpc_opt_in_mutation_killed(monkeypatch):
     monkeypatch.setattr(worker_exec, "_handle_session", mutant(worker_exec._handle_session,
         'request.get("sync_base") is True', 'bool(request.get("sync_base"))'))
     with pytest.raises(AssertionError):
-        test_sync_base_rpc_is_explicit_resume_only("session_resume", 1)
+        test_sync_base_rpc_is_explicit_recovery_only("session_resume", 1)
 
 
 def test_synced_branch_point_mutation_killed(retained_repo, monkeypatch):
@@ -1029,7 +1479,7 @@ async def test_sync_quiescence_recheck_mutation_killed(retained_repo, monkeypatc
 async def test_base_sync_requires_opt_in_mutation_killed(retained_repo, monkeypatch, capsys, layer):
     if layer == "command":
         monkeypatch.setattr(commands, "_recover_session", mutant(commands._recover_session,
-            'args.worklink_action == "resume-session" and getattr(args, "sync_base", False)', "True"))
+            'getattr(args, "sync_base", False)', "True"))
     else:
         monkeypatch.setattr(SessionController, "recover_epic", mutant(SessionController.recover_epic,
             "if sync_base:", "if True:"))

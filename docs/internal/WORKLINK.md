@@ -307,6 +307,20 @@ executor together by rebuilding the executor image before enabling this layout.
   context; its `reason` never selects an
   action. `needs-human` and lock-refusal exits are parked and resumable, not
   terminal. A relaunch never archives, replaces, or removes a retained run.
+- **Operator base sync after deployment**: A retired epic driver cannot accept
+  `resume-session` input. Use
+  `mimir worklink rearm-session <issue> --attempt <attempt> --confirm-quiescent --sync-base`.
+  This runs the guarded worker-side merge and `factory sync-base --merge-commit`
+  first, then clears the incident and enables the normal ready-queue recovery.
+  The fresh driver uses the same issue, attempt and factory run; no attempt
+  budget is reset or granted. A live retained driver still uses
+  `resume-session ... --sync-base`. Re-arm without the flag retains its existing
+  fresh/reattach/continued behavior and does not sync.
+  Sync failures leave dispatch disabled and retain the incident. Factory-owned
+  state and any merge it already references are never reset after a factory
+  verification refusal. A lost acknowledgement or interrupted sync fails closed:
+  the same retired session cannot sync twice (`retained_resume_already_dispatched`).
+  Once the fresh driver itself ends and is retired, another base sync is allowed.
 - **Park alerts**: The server checks live `factory-runs/*.json` every five minutes,
   independently of the optional TTL reaper. A `parked` / `needs-human` record
   sends a fixed-field notice to `MIMIR_OPERATOR_ALERT_CHANNEL` only. It never

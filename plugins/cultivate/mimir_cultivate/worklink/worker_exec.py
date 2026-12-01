@@ -1725,9 +1725,11 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     common = {"version", "op", "executor_identity", "issue", "attempt", "device", "inode", "path", "generation"}
     create = request["op"] == "session_create"
     expected = common | ({"request", "timeout_s", "pass_env", "git_settings"} if create else {"opencode_session_id"})
-    sync_base = request["op"] == "session_resume" and request.get("sync_base") is True
+    sync_base = request["op"] in {"session_resume", "session_rearm"} and request.get("sync_base") is True
     if sync_base:
         expected |= {"sync_base"}
+        if request["op"] == "session_rearm":
+            expected |= {"factory_run_id"}
     observe = request["op"] == "session_observe"
     if observe:
         expected |= {"stdout_limit"}
@@ -1755,9 +1757,10 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         elif Path(request["path"]).name == "checkout":
             try:
                 directory_fd = _open_factory_checkout(
-                    validated, for_launch=create, restore_retained=request["op"] == "session_resume")
+                    validated, for_launch=create,
+                    restore_retained=request["op"] == "session_resume" or sync_base)
             except (OSError, RuntimeError) as exc:
-                if request["op"] != "session_resume":
+                if request["op"] != "session_resume" and not sync_base:
                     raise
                 if str(exc).startswith("retained_checkout_access_invalid:"):
                     raise
