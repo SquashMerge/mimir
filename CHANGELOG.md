@@ -8,6 +8,20 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc16] — 2026-12-01
+
+- Allow Cultivate setup upgrades with terminal or parked retained Worklink epics, while still blocking live or unverifiable work and active PR checkout leases.
+
+- Fix retained epic resume, including `--sync-base`, after deployment init reclaims worker checkout ownership; restore only validated private trees and refuse inaccessible run state before dispatch.
+
+- Hold Dependabot on agent-client-protocol 0.12.0 across the whole 1.x line (a 2.x release still opens a PR) until the ACP 1.x migration planned for 1.1.
+
+- Dependency updates: claude-agent-sdk 0.2.189, botocore 1.44.13, and the frontend npm group (vite 8.4.0, vitest 5.1.2, @tanstack/react-query 5.108.4, react-router-dom 7.18.7, @types/node, @types/react).
+
+- Raise the hosted macOS test job limit from 25 to 35 minutes so a slow runner no longer cuts off a passing run.
+
+- Test reliability: the escaped-descendant `[deadline]` Worklink job test no longer races job startup, and the built-image process-tools test skips (rather than fails) when its merge-queue ref was superseded.
+
 ## [1.0.0rc15] — 2026-11-30
 
 - The poller write-path audit no longer reports docstring and comment text as live-state writes.
