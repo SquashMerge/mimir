@@ -2246,6 +2246,10 @@ def _tool_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from mimir.tools import registry
     from mimir.plugins.manager import load_plugins
 
+    # Registration imports commands.py, which binds orchestrator.run_worklink.
+    # Finish those imports before installing the tool-only fake, or the CLI
+    # retains it after monkeypatch restores the orchestrator module.
+    selected_tool = load_plugins(enable="cultivate").policy.tools["worklink_run"].factory()
     dispatched: list[dict] = []
 
     def fake_run_worklink(*, home, repo, issue_id, backend=None, **kwargs):
@@ -2263,10 +2267,43 @@ def _tool_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(provider_orchestrator, "run_worklink", fake_run_worklink, raising=True)
     # keep concurrency below cap by default (0 active)
     monkeypatch.setattr(provider_autonomy, "check_concurrency", lambda home, **_: provider_autonomy.ConcurrencyCheck(True, 0, 2))
-    selected_tool = load_plugins(enable="cultivate").policy.tools["worklink_run"].factory()
     yield (SimpleNamespace(worklink_run=selected_tool, set_arbiter=registry.set_arbiter),
            dispatched, repo_dir, provider_autonomy, provider_orchestrator)
     registry.set_arbiter(None)
+
+
+def test_tool_env_does_not_leak_dispatch_into_cli(tmp_path: Path) -> None:
+    """Exercise first registration, fixture teardown, then all six claim cases."""
+    # A fresh interpreter owns the import state: pre-importing commands in this
+    # process would hide the original first-load leak rather than test it.
+    script = """
+import sys
+import pytest
+from mimir_cultivate.worklink import orchestrator
+
+original = orchestrator.run_worklink
+result = pytest.main([
+    "-q", "-o", "addopts=", "--basetemp", sys.argv[1],
+    "tests/test_worklink_autonomy.py::test_worklink_run_sheds_under_tight",
+    "tests/test_worklink_orchestrator.py::test_interrupted_claim_is_reapable",
+])
+from mimir_cultivate import commands
+assert orchestrator.run_worklink is original
+assert commands.run_worklink is original, "tool fixture leaked its fake into the CLI"
+raise SystemExit(result)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "child-pytest")],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **os.environ, "MIMIR_PLUGINS": "cultivate", "PYTEST_ADDOPTS": "",
+            # Load only the required plugins, excluding random ordering/xdist.
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_PLUGINS": "pytest_asyncio.plugin,pytest_timeout",
+        },
+        capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.asyncio
