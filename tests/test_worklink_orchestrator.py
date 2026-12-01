@@ -3116,6 +3116,11 @@ def test_interrupted_claim_is_reapable(
         assert caught.value is error
 
     if via_cli:
+        # Own the dispatch binding where the CLI looks it up, even when an
+        # earlier import captured another caller's replacement.
+        from mimir_cultivate import commands
+
+        monkeypatch.setattr(commands, "run_worklink", run_worklink)
         monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
         monkeypatch.setattr(orchestrator, "BackendRegistry", lambda _: registry)
         with pytest.raises(interruption) as caught:
@@ -3146,6 +3151,21 @@ def test_interrupted_claim_is_reapable(
     assert not held
     assert "worklink:in-progress" not in labels
     assert "worklink:ready" in labels
+
+
+@pytest.mark.parametrize("interruption", [asyncio.CancelledError, KeyboardInterrupt, SystemExit])
+def test_interrupted_claim_owns_preexisting_cli_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: type[BaseException],
+) -> None:
+    from mimir_cultivate import commands
+
+    def unrelated_dispatch(**kwargs):
+        pytest.fail("interrupted-claim test used pre-existing CLI dispatch")
+
+    monkeypatch.setattr(commands, "run_worklink", unrelated_dispatch)
+    with monkeypatch.context() as owned:
+        test_interrupted_claim_is_reapable(tmp_path, owned, interruption, via_cli=True)
+    assert commands.run_worklink is unrelated_dispatch
 
 
 @pytest.mark.parametrize("failure_step", ["unlabel", "label"])
