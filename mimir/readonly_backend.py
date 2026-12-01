@@ -2086,41 +2086,67 @@ def _normalize_writable_dir(name: str) -> str | None:
 class _ReadForwardingBackend:
     """Expose only audited reads at class level for DeepAgents introspection.
 
+    Keep named parameters for LangChain tool schemas and path authorization;
+    generic *args/**kwargs forwarding hides the resource being requested.
     Do not inherit FilesystemBackend/BackendProtocol: new upstream mutators must
     remain absent until explicitly audited and guarded by the wrappers.
     """
 
     _fs: _RootAwareFilesystemBackend
 
-    def read(self, *args: Any, **kwargs: Any) -> ReadResult:
-        return self._fs.read(*args, **kwargs)
+    def read(
+        self, file_path: str, offset: int = 0, limit: int = 2000, **kwargs: Any,
+    ) -> ReadResult:
+        return self._fs.read(file_path, offset, limit, **kwargs)
 
-    async def aread(self, *args: Any, **kwargs: Any) -> ReadResult:
-        return await self._fs.aread(*args, **kwargs)
+    async def aread(
+        self, file_path: str, offset: int = 0, limit: int = 2000, **kwargs: Any,
+    ) -> ReadResult:
+        return await self._fs.aread(file_path, offset, limit, **kwargs)
 
-    def ls(self, *args: Any, **kwargs: Any) -> LsResult:
-        return self._fs.ls(*args, **kwargs)
+    def ls(self, path: str, **kwargs: Any) -> LsResult:
+        return self._fs.ls(path, **kwargs)
 
-    async def als(self, *args: Any, **kwargs: Any) -> LsResult:
-        return await self._fs.als(*args, **kwargs)
+    async def als(self, path: str, **kwargs: Any) -> LsResult:
+        return await self._fs.als(path, **kwargs)
 
-    def grep(self, *args: Any, max_count: int | None = None, **kwargs: Any) -> GrepResult:
-        return self._fs.grep(*args, max_count=max_count, **kwargs)
+    def grep(
+        self, pattern: str, path: str | None = None, glob: str | None = None,
+        before_context: int = 0, after_context: int = 0, *,
+        max_count: int | None = None, **kwargs: Any,
+    ) -> GrepResult:
+        return self._fs.grep(
+            pattern, path, glob, before_context, after_context, max_count=max_count, **kwargs,
+        )
 
-    async def agrep(self, *args: Any, max_count: int | None = None, **kwargs: Any) -> GrepResult:
-        return await self._fs.agrep(*args, max_count=max_count, **kwargs)
+    async def agrep(
+        self, pattern: str, path: str | None = None, glob: str | None = None,
+        before_context: int = 0, after_context: int = 0, *,
+        max_count: int | None = None, **kwargs: Any,
+    ) -> GrepResult:
+        return await self._fs.agrep(
+            pattern, path, glob, before_context, after_context, max_count=max_count, **kwargs,
+        )
 
-    def glob(self, *args: Any, **kwargs: Any) -> GlobResult:
-        return self._fs.glob(*args, **kwargs)
+    def glob(
+        self, pattern: str, path: str | None = None, **kwargs: Any,
+    ) -> GlobResult:
+        return self._fs.glob(pattern, path, **kwargs)
 
-    async def aglob(self, *args: Any, **kwargs: Any) -> GlobResult:
-        return await self._fs.aglob(*args, **kwargs)
+    async def aglob(
+        self, pattern: str, path: str | None = None, **kwargs: Any,
+    ) -> GlobResult:
+        return await self._fs.aglob(pattern, path, **kwargs)
 
-    def download_files(self, *args: Any, **kwargs: Any) -> list[FileDownloadResponse]:
-        return self._fs.download_files(*args, **kwargs)
+    def download_files(
+        self, paths: list[str], **kwargs: Any,
+    ) -> list[FileDownloadResponse]:
+        return self._fs.download_files(paths, **kwargs)
 
-    async def adownload_files(self, *args: Any, **kwargs: Any) -> list[FileDownloadResponse]:
-        return await self._fs.adownload_files(*args, **kwargs)
+    async def adownload_files(
+        self, paths: list[str], **kwargs: Any,
+    ) -> list[FileDownloadResponse]:
+        return await self._fs.adownload_files(paths, **kwargs)
 
 
 class WriteGuardBackend(_ReadForwardingBackend):

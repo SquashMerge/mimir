@@ -30,6 +30,7 @@ from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import StructuredTool
 
 from mimir._context import reset_current_turn, set_current_turn
 from mimir.access_control import (
@@ -160,6 +161,48 @@ def test_read_wrapper_class_level_signatures(cls, caplog):
     assert "Could not inspect signature" not in caplog.text
 
 
+@pytest.mark.parametrize("method", sorted(WriteGuardBackend._ALLOWED_READS))
+@pytest.mark.parametrize("cls", _READ_WRAPPERS[:3], ids=lambda cls: cls.__name__)
+def test_read_wrapper_preserves_named_parameters(cls, method):
+    # LangChain and file-tool authorization infer schemas from these names.
+    # A generic *args/**kwargs forwarder is callable but loses path authority.
+    inner = _RootAwareFilesystemBackend
+    expected = {
+        name for name, parameter in inspect.signature(getattr(inner, method)).parameters.items()
+        if name != "self"
+        and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+    }
+    assert expected <= inspect.signature(getattr(cls, method)).parameters.keys()
+
+
+@pytest.mark.parametrize("method", ["read", "aread", "ls", "als", "glob", "aglob", "grep", "agrep"])
+@pytest.mark.asyncio
+async def test_read_wrapper_inferred_tool_accepts_named_arguments(read_wrapper, tmp_path, method):
+    (tmp_path / "many.txt").write_text("needle\n" * 10)
+    operation = method[1:] if method.startswith("a") else method
+    arguments = {
+        "read": {"file_path": "/many.txt", "offset": 1, "limit": 2},
+        "ls": {"path": "/"},
+        "glob": {"pattern": "*.txt", "path": "/"},
+        "grep": {"pattern": "needle", "path": "/", "max_count": 3},
+    }[operation]
+    invoke = getattr(read_wrapper, method)
+    tool = StructuredTool.from_function(
+        **({"coroutine": invoke} if method.startswith("a") else {"func": invoke}),
+        name=operation, description="Read fixture",
+    )
+    expected = invoke(**arguments)
+    if method.startswith("a"):
+        expected = await expected
+        result = await tool.ainvoke(arguments)
+    else:
+        result = tool.invoke(arguments)
+    assert result == expected
+    assert result.error is None
+    if operation == "grep":
+        assert len(result.matches) == 3
+
+
 @pytest.mark.parametrize("method", ["grep", "agrep"])
 @pytest.mark.asyncio
 async def test_read_wrapper_forwards_max_count(read_wrapper, tmp_path, monkeypatch, method):
@@ -219,7 +262,12 @@ async def test_read_wrapper_forwards_optional_keywords(cls, method, tmp_path, mo
     if method.startswith("a"):
         result = await result
     assert result is expected
-    spy.assert_called_once_with("argument", max_count=3, optional_keyword="supported")
+    defaults = {
+        "read": (0, 2000),
+        "grep": (None, None, 0, 0),
+        "glob": (None,),
+    }.get(method.removeprefix("a"), ())
+    spy.assert_called_once_with("argument", *defaults, max_count=3, optional_keyword="supported")
 
 
 @pytest.mark.parametrize("cls", _READ_WRAPPERS[:4], ids=lambda cls: cls.__name__)
