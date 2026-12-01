@@ -127,6 +127,7 @@ class ControllerRecord:
     cleanup_processes: list[list[int]] = field(default_factory=list)
     operator_resume: str = "none"
     factory_run_id: str | None = None
+    operator_base_sync: str = "none"
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -136,6 +137,8 @@ class ControllerRecord:
             raise ValueError("invalid factory run identity")
         if self.operator_resume not in {"none", "dispatching", "admitted"}:
             raise ValueError("invalid operator resume state")
+        if self.operator_base_sync not in {"none", "dispatching", "synced"}:
+            raise ValueError("invalid operator base sync state")
         if (not isinstance(self.operation_id, str)
                 or not re.fullmatch(r"[0-9a-f-]{36}", self.operation_id)
                 or not isinstance(self.launch_generation, str)
@@ -298,6 +301,7 @@ class SessionController:
         if controller.record.opencode_session_id != session_id or controller.record.cancellation_state != "verified":
             raise ValueError("invalid session retirement witness")
         controller._retired = True
+        controller.path = path
         return controller
 
     @classmethod
@@ -861,10 +865,12 @@ class SessionController:
 
     async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False) -> dict:
         self.require_attempt(issue, attempt)
+        if action == "session_rearm" and sync_base:
+            return await self._sync_retired_base()
         if action == "session_rearm" and self._retired:
             return {"recovery": "fresh"}
         if self._retired:
-            raise DaemonClientError("retained_already_released")
+            raise DaemonClientError("retained_already_released: use rearm-session --sync-base")
         # A dispatched resume is never replayed, including after a lost ACK.
         if action == "session_rearm" and self.record.operator_resume != "none":
             self._persist(operator_resume="none")
@@ -913,6 +919,38 @@ class SessionController:
             return {"resumed": True, **({"base_sync": base_sync} if base_sync is not None else {})}
         await self.release()
         return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
+
+    async def _sync_retired_base(self) -> dict:
+        """Sync before enabling normal fresh-host recovery of this same attempt.
+
+        The executor holds the stable attempt lock throughout. Persist intent
+        before Git/factory: an interrupted helper or lost ACK must fail closed,
+        not repeat a merge whose factory acknowledgement may already be durable.
+        The marker belongs to this retired session, not the lifetime of the run.
+        """
+        from .session_base_sync import operator_base_sync, require_retained_checkout_access
+
+        if not self._retired:
+            raise DaemonClientError("retained_sync_rearm_requires_retired: use resume-session --sync-base")
+        if self.record.operator_base_sync != "none" or self.path.exists():
+            raise DaemonClientError("retained_resume_already_dispatched")
+        # Retired sessions use the durable verified cancellation witness (or
+        # the executor's previous-daemon absence proof), not a vanished daemon's
+        # inbox. Never cancel live work merely to qualify an operator sync.
+        if self.record.cancellation_state != "verified" or self.record.cleanup_processes:
+            raise DaemonClientError("retained_process_cleanup_unverified")
+        require_retained_checkout_access(self.record)
+        existed = self._record_path.exists()
+        self._persist(operator_base_sync="dispatching")
+        try:
+            base_sync = await asyncio.to_thread(operator_base_sync, self.record, self.path)
+        except DaemonClientError as exc:
+            self._persist(operator_base_sync="none")
+            if not existed:
+                self._record_path.unlink()
+            raise DaemonClientError(f"base_sync_failed: {exc.reason}") from None
+        self._persist(operator_base_sync="synced")
+        return {"recovery": "fresh", "base_sync": base_sync}
 
 
 def session_environment(pass_env: object, *, home: Path, git_settings: object,
@@ -1078,9 +1116,30 @@ async def _executor_operation(request: dict) -> dict:
                     raise DaemonClientError("retained_attempt_mismatch")
             if request["op"] in {"session_rearm", "session_release_quiescent", "session_resume"}:
                 if controller is None:
-                    if request["op"] == "session_rearm":
+                    if request["op"] == "session_rearm" and request.get("sync_base") is True:
+                        # _ended_with_previous_daemon proved both a new daemon
+                        # generation and absence of the old session. Rebuild only
+                        # that retirement witness, never a live session.
+                        record = ControllerRecord(
+                            1, str(uuid.uuid4()), request["issue"], request["attempt"], "epic",
+                            request["opencode_session_id"], request["generation"], str(checkout),
+                            info.st_dev, info.st_ino, 0, 0, [], None, "created", "interrupted",
+                            True, "verified", int(time.time() * 1000) + 86400000,
+                            factory_run_id=request["factory_run_id"],
+                        )
+                        controller = SessionController(client, path, record)
+                        controller._retired = True
+                        controller._record_path = path.with_name(
+                            f"{path.stem}.{record.opencode_session_id}.retired.json")
+                    elif request["op"] == "session_rearm":
                         return {"recovery": "fresh"}
-                    raise DaemonClientError("retained_session_absent")
+                    else:
+                        raise DaemonClientError(
+                            "retained_already_released: use rearm-session --sync-base"
+                            if request["op"] == "session_resume" else "retained_session_absent")
+                if request.get("sync_base") is True and request["op"] == "session_rearm":
+                    if (controller.record.factory_run_id or f"chainlink-{request['issue']}") != request["factory_run_id"]:
+                        raise DaemonClientError("base_sync_binding_invalid")
                 return await controller.recover_epic(issue=request["issue"], attempt=request["attempt"],
                                                      action=request["op"], sync_base=request.get("sync_base") is True)
             if request["op"] == "session_tree_activity":

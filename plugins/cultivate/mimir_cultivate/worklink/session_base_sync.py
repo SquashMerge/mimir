@@ -75,6 +75,9 @@ def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[
         if not isinstance(point, str) or re.fullmatch(r"[0-9a-f]{40}", point) is None:
             raise DaemonClientError("base_sync_branch_point_invalid")
         home = controller_path.with_suffix(".home")
+        # A retired driver's private home may have been removed on release.
+        home.mkdir(mode=0o700, exist_ok=True)
+        (home / "tmp").mkdir(mode=0o700, exist_ok=True)
         credentials = {k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY")
                        if k in os.environ}
         environment = session_environment({}, home=home, git_settings=(
