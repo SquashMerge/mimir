@@ -658,6 +658,36 @@ async def test_resume_session_operator_base_sync(retained_repo, monkeypatch, cap
         assert controller.record.operator_resume == ("admitted" if success else "none")
 
 
+@pytest.mark.parametrize("action,operation", [
+    ("resume-session", "session_resume"),
+    ("rearm-session", "session_rearm"),
+    ("release-session", "session_release_quiescent"),
+])
+def test_recovery_cli_looks_up_only_selected_operation(retained_repo, monkeypatch, action, operation):
+    repo = retained_repo
+    handle = LaunchHandle("opencode_daemon", "ses_fixture", opencode_session_id="ses_fixture",
+                          launch_generation="fixture-generation")
+    save_factory_record(repo.home, FactoryRunRecord(
+        run_id="989", issue_id=7, attempt=6, repository="example/project", base_ref="main",
+        branch="feature/989", launcher="/opt/factory/bin/factory.js", sandbox=str(repo.sandbox),
+        session="ses_fixture", opencode_session_id="ses_fixture", handle=handle, status=None,
+        observed_at=None, controller_phase="parked", session_checkout=str(repo.checkout),
+        source_reference=SOURCE))
+    calls = []
+
+    async def recover(selected):
+        calls.append(selected)
+
+    # Unselected operations are deliberately absent, not permissive mocks.
+    client = SimpleNamespace(**{operation: recover})
+    monkeypatch.setattr(WorkerClient, "for_path_checkout", lambda *args, **kwargs: client)
+    monkeypatch.setattr(control, "_runner", lambda home: lambda argv:
+                        subprocess.CompletedProcess(argv, 0, "[]", ""))
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "fixture-chainlink")
+    assert commands._recover_session(recovery_args(repo, action)) == 0
+    assert calls == [handle]
+
+
 def test_release_session_does_not_accept_sync_base(retained_repo):
     with pytest.raises(SystemExit):
         recovery_args(retained_repo, "release-session", sync_base=True)

@@ -587,8 +587,8 @@ def _recover_session(args: argparse.Namespace) -> int:
             client = WorkerClient.for_path_checkout(
                 Path(record.session_checkout), issue_id=args.issue_id, attempt=args.attempt,
                 run_uid=get_identities().worklink_uid)
-            operation = {"resume-session": client.session_resume, "rearm-session": client.session_rearm,
-                         "release-session": client.session_release_quiescent}[args.worklink_action]
+            operation_name = {"resume-session": "session_resume", "rearm-session": "session_rearm",
+                              "release-session": "session_release_quiescent"}[args.worklink_action]
             sync_base = getattr(args, "sync_base", False)
             if sync_base:
                 from mimir._atomic import atomic_write_json
@@ -603,7 +603,7 @@ def _recover_session(args: argparse.Namespace) -> int:
                      **evidence},
                 )
             else:
-                asyncio.run(operation(record.handle))
+                asyncio.run(getattr(client, operation_name)(record.handle))
             if args.worklink_action in {"resume-session", "rearm-session"}:
                 state_dir = dispatch_failure_state_dir(home)
                 incident = current_failure_record(state_dir, args.issue_id)
