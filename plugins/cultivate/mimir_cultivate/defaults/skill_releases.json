@@ -1516,5 +1516,12 @@
       "tests/test_github_poller_worklink_ownership.py": "d3bdc000cbdad0f5a2111ad0245b2e1d56faf9ce98758b89c12e0d8b6282fb5c",
       "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
     }
+  },
+  "2284-ci-wait-local-slots": {
+    "chainlink-orchestrator": {
+      "SKILL.md": "2d9f3ccab9a8da2ca82fdd900bdecfd9824525ab99ea08d4395eceb81395a66a",
+      "pollers.json": "7771c3d953de5a4a299053d523a34695205888a5bb83e7e9f7fc250125ba407d",
+      "scripts/poller.py": "9cfc5d28cbfd889bd2861a5018e595bd35b423dbadff8c1e4c11c6d3eb8aca08"
+    }
   }
 }
