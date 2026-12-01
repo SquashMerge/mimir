@@ -29,7 +29,7 @@ DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2259-review-request-author-verdict"
 CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
-ORCHESTRATOR_RELEASE = "2248-factory-epics-default-on"
+ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
