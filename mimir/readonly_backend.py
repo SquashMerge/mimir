@@ -32,6 +32,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
@@ -48,6 +49,7 @@ except ImportError:
     _get_backend_read_file_type = None
 from deepagents.backends.protocol import (
     EditResult,
+    FileDownloadResponse,
     FileUploadResponse,
     GlobResult,
     GrepResult,
@@ -1148,6 +1150,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
 
     def _ripgrep_search(
         self, pattern: str, base_full: Path, include_glob: str | None,
+        max_count: int | None = None,
     ) -> tuple[dict[str, list[tuple[int, str]]], str | None] | None:
         """Search with ripgrep while excluding expensive dirs and bounding time."""
         from .read_policy import non_admin_read_filter_enabled
@@ -1164,59 +1167,80 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         cmd.extend(["--", pattern, str(base_full)])
 
         try:
-            proc = subprocess.run(  # noqa: S603
+            proc = subprocess.Popen(  # noqa: S603
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=self._grep_timeout_seconds,
-                check=False,
             )
-        except subprocess.TimeoutExpired:
-            return {}, f"ran longer than {self._grep_timeout_seconds}s"
         except (FileNotFoundError, PermissionError):
             return None
 
         results: dict[str, list[tuple[int, str]]] = {}
         match_count = 0
         truncated: str | None = None
-        for line in proc.stdout.splitlines():
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if data.get("type") != "match":
-                continue
-            pdata = data.get("data", {})
-            ftext = pdata.get("path", {}).get("text")
-            if not ftext:
-                continue
-            p = Path(ftext)
-            if self._is_excluded(p, tool="grep"):
-                continue
-            if self.virtual_mode:
+        timed_out = threading.Event()
+
+        def kill_on_timeout() -> None:
+            timed_out.set()
+            proc.kill()
+
+        # A blocking stdout read must also be bounded when rg finds no matches.
+        timer = threading.Timer(self._grep_timeout_seconds, kill_on_timeout)
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
                 try:
-                    virt = self._to_virtual_path(p)
-                except ValueError:
-                    log.debug("Skipping grep result outside root: %s", p)
+                    data = json.loads(line)
+                except json.JSONDecodeError:
                     continue
-                except (OSError, RuntimeError):
-                    log.warning("Could not resolve grep result path: %s", p, exc_info=True)
+                if data.get("type") != "match":
                     continue
-            else:
-                virt = str(p)
-            ln = pdata.get("line_number")
-            lt = pdata.get("lines", {}).get("text", "").rstrip("\n")
-            if ln is None:
-                continue
-            results.setdefault(virt, []).append((int(ln), lt))
-            match_count += 1
-            if match_count >= self._max_grep_matches:
-                truncated = f"matched more than {self._max_grep_matches} lines"
-                break
+                pdata = data.get("data", {})
+                ftext = pdata.get("path", {}).get("text")
+                if not ftext:
+                    continue
+                p = Path(ftext)
+                if self._is_excluded(p, tool="grep"):
+                    continue
+                if self.virtual_mode:
+                    try:
+                        virt = self._to_virtual_path(p)
+                    except ValueError:
+                        log.debug("Skipping grep result outside root: %s", p)
+                        continue
+                    except (OSError, RuntimeError):
+                        log.warning("Could not resolve grep result path: %s", p, exc_info=True)
+                        continue
+                else:
+                    virt = str(p)
+                ln = pdata.get("line_number")
+                lt = pdata.get("lines", {}).get("text", "").rstrip("\n")
+                if ln is None:
+                    continue
+                if max_count is not None and match_count >= max_count:
+                    truncated = f"matched more than {max_count} lines"
+                    break
+                results.setdefault(virt, []).append((int(ln), lt))
+                match_count += 1
+                if match_count >= self._max_grep_matches:
+                    truncated = f"matched more than {self._max_grep_matches} lines"
+                    break
+        finally:
+            timer.cancel()
+            timer.join()
+            proc.kill()
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if timed_out.is_set():
+            return {}, f"ran longer than {self._grep_timeout_seconds}s"
         return results, truncated
 
     def _python_search(
         self, pattern: str, base_full: Path, include_glob: str | None,
+        max_count: int | None = None,
     ) -> tuple[dict[str, list[tuple[int, str]]], str | None]:  # noqa: C901, PLR0912
         """Fallback search with excluded dirs and file/match caps."""
         regex = re.compile(pattern)
@@ -1280,6 +1304,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                             continue
                     else:
                         virt_path = str(fp)
+                    if max_count is not None and matches >= max_count:
+                        return results, f"matched more than {max_count} lines"
                     results.setdefault(virt_path, []).append((line_num, line))
                     matches += 1
                     if matches >= self._max_grep_matches:
@@ -1293,6 +1319,8 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         glob: str | None = None,
         before_context: int = 0,
         after_context: int = 0,
+        *,
+        max_count: int | None = None,
     ) -> GrepResult:
         """Search for literal text with bounded traversal and result caps."""
         if before_context == 0 and after_context == 0:
@@ -1327,9 +1355,9 @@ class _BoundedFilesystemBackend(FilesystemBackend):
             search_path = path or "."
             return GrepResult(error=f"Error searching path '{search_path}': {e}", matches=[])
 
-        rg_results = self._ripgrep_search(pattern, base_full, glob)
+        rg_results = self._ripgrep_search(pattern, base_full, glob, max_count)
         if rg_results is None:
-            results, truncated = self._python_search(re.escape(pattern), base_full, glob)
+            results, truncated = self._python_search(re.escape(pattern), base_full, glob, max_count)
         else:
             results, truncated = rg_results
 
@@ -1342,11 +1370,12 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 matches,
                 before_context=before_context,
                 after_context=after_context,
+                max_count=max_count,
             )
             truncated = truncated or context_truncated
         if truncated:
             _log_truncation("Grep", truncated)
-        return GrepResult(matches=matches)
+        return GrepResult(matches=matches, truncated=truncated is not None)
 
     def _add_grep_context(
         self,
@@ -1354,13 +1383,17 @@ class _BoundedFilesystemBackend(FilesystemBackend):
         *,
         before_context: int,
         after_context: int,
+        max_count: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
+        max_lines = self._max_grep_matches
+        if max_count is not None:
+            max_lines = min(max_lines, max_count)
         return _contextualize_grep_matches(
             matches,
             reader=self.read,
             before_context=before_context,
             after_context=after_context,
-            max_lines=self._max_grep_matches,
+            max_lines=max_lines,
         )
 
     def glob(
@@ -1915,8 +1948,12 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         glob: str | None = None,
         before_context: int = 0,
         after_context: int = 0,
+        *,
+        max_count: int | None = None,
     ) -> GrepResult:
-        result = super().grep(pattern, path, glob, before_context, after_context)
+        result = super().grep(
+            pattern, path, glob, before_context, after_context, max_count=max_count,
+        )
         if result.error is None:
             self._publish_read_paths([
                 str(match.get("path"))
@@ -1932,9 +1969,11 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         glob: str | None = None,
         before_context: int = 0,
         after_context: int = 0,
+        *,
+        max_count: int | None = None,
     ) -> GrepResult:
         return await asyncio.to_thread(
-            self.grep, pattern, path, glob, before_context, after_context,
+            self.grep, pattern, path, glob, before_context, after_context, max_count=max_count,
         )
 
     def _git_metadata_write_denied(self, file_path: str) -> bool:
@@ -2044,7 +2083,47 @@ def _normalize_writable_dir(name: str) -> str | None:
     return cleaned
 
 
-class WriteGuardBackend:
+class _ReadForwardingBackend:
+    """Expose only audited reads at class level for DeepAgents introspection.
+
+    Do not inherit FilesystemBackend/BackendProtocol: new upstream mutators must
+    remain absent until explicitly audited and guarded by the wrappers.
+    """
+
+    _fs: _RootAwareFilesystemBackend
+
+    def read(self, *args: Any, **kwargs: Any) -> ReadResult:
+        return self._fs.read(*args, **kwargs)
+
+    async def aread(self, *args: Any, **kwargs: Any) -> ReadResult:
+        return await self._fs.aread(*args, **kwargs)
+
+    def ls(self, *args: Any, **kwargs: Any) -> LsResult:
+        return self._fs.ls(*args, **kwargs)
+
+    async def als(self, *args: Any, **kwargs: Any) -> LsResult:
+        return await self._fs.als(*args, **kwargs)
+
+    def grep(self, *args: Any, max_count: int | None = None, **kwargs: Any) -> GrepResult:
+        return self._fs.grep(*args, max_count=max_count, **kwargs)
+
+    async def agrep(self, *args: Any, max_count: int | None = None, **kwargs: Any) -> GrepResult:
+        return await self._fs.agrep(*args, max_count=max_count, **kwargs)
+
+    def glob(self, *args: Any, **kwargs: Any) -> GlobResult:
+        return self._fs.glob(*args, **kwargs)
+
+    async def aglob(self, *args: Any, **kwargs: Any) -> GlobResult:
+        return await self._fs.aglob(*args, **kwargs)
+
+    def download_files(self, *args: Any, **kwargs: Any) -> list[FileDownloadResponse]:
+        return self._fs.download_files(*args, **kwargs)
+
+    async def adownload_files(self, *args: Any, **kwargs: Any) -> list[FileDownloadResponse]:
+        return await self._fs.adownload_files(*args, **kwargs)
+
+
+class WriteGuardBackend(_ReadForwardingBackend):
     """Filesystem backend that restricts writes to specific directories.
 
     ``writable_dirs`` are path fragments (e.g. ``"state"`` or
@@ -2541,7 +2620,7 @@ class WriteGuardBackend:
         return await asyncio.to_thread(self.upload_files, files)
 
 
-class ReadOnlyFilesystemBackend:
+class ReadOnlyFilesystemBackend(_ReadForwardingBackend):
     """Read-only wrapper: every write/edit/upload returns an error.
 
     Use via ``CompositeBackend`` to scope read-only treatment to a
@@ -2791,6 +2870,8 @@ class FileToolRouter(CompositeBackend):
         glob: str | None = None,
         before_context: int = 0,
         after_context: int = 0,
+        *,
+        max_count: int | None = None,
     ) -> GrepResult:
         if before_context == 0 and after_context == 0:
             before_context, after_context = _grep_context.get()
@@ -2811,7 +2892,7 @@ class FileToolRouter(CompositeBackend):
             )
         token = _grep_context.set((before_context, after_context))
         try:
-            return super().grep(pattern, path, glob)
+            return super().grep(pattern, path, glob, max_count=max_count)
         finally:
             _grep_context.reset(token)
 
@@ -2822,11 +2903,13 @@ class FileToolRouter(CompositeBackend):
         glob: str | None = None,
         before_context: int = 0,
         after_context: int = 0,
+        *,
+        max_count: int | None = None,
     ) -> GrepResult:
         if before_context == 0 and after_context == 0:
             before_context, after_context = _grep_context.get()
         token = _grep_context.set((before_context, after_context))
         try:
-            return await super().agrep(pattern, path, glob)
+            return await super().agrep(pattern, path, glob, max_count=max_count)
         finally:
             _grep_context.reset(token)
