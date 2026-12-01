@@ -1,0 +1,1 @@
+- Fix scoped Rust tests for Cargo directory integration-test suites and binary roots; widen unmappable files to their owning package and report the widened files instead of refusing the entire run.
