@@ -5529,12 +5529,15 @@ def _validated_selectors(
     return tuple(validated)
 
 
-def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple[str, ...]:
+def _nextest_selector_arguments(
+    root: Path, selectors: tuple[str, ...], *, widened_files: list[str] | None = None,
+) -> tuple[str, ...]:
     """Map conventional Rust source paths to a union of nextest filtersets.
 
     Never treat a file path as a test-name substring. Only Rust identifiers
     enter regexes; package/target names use exact matchers with a narrow alphabet.
-    Custom Cargo targets and non-conventional source layouts are refused.
+    Custom targets and unknown layouts widen to their owning package, never to
+    guessed target or test names. Callers validate selector containment first.
     """
     import tomllib
 
@@ -5544,15 +5547,122 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
             execution_started=False,
         )
 
-    expressions = []
+    def identifier(value: str) -> bool:
+        return re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is not None
+
+    def conventional_target(config: dict, kind: str, name: str, path: str) -> bool:
+        if config["package"].get(f"auto{kind}s") is False:
+            return False
+        targets = config.get(kind, [])
+        if not isinstance(targets, list):
+            return False
+        for target in targets:
+            if not isinstance(target, dict):
+                return False
+            target_path = target.get("path")
+            if target.get("name") == name or (
+                isinstance(target_path, str) and os.path.normpath(target_path) == path
+            ):
+                return False
+        return True
+
+    def source_root(package_root: Path, path: str) -> bool:
+        candidate = package_root / path
+        return not candidate.is_symlink() and candidate.is_file()
+
+    def target_expression(
+        config: dict, package_root: Path, parts: list[str], node: str, separator: str, package: str,
+    ) -> str | None:
+        if separator and (not node or not all(identifier(segment) for segment in node.split("::"))):
+            return None
+        if len(parts) < 2 or not parts[-1].endswith(".rs"):
+            return None
+        # An explicit target can place its root in another kind's source tree
+        # (for example [[test]] path = "src/custom.rs"). Do not call it a library
+        # module just because src/lib.rs also exists.
+        library_path = config.get("lib", {})
+        if isinstance(library_path, dict):
+            library_path = library_path.get("path")
+        if isinstance(library_path, str) and os.path.normpath(library_path) == "/".join(parts):
+            return None
+        for kind in ("test", "bin", "example", "bench"):
+            targets = config.get(kind, [])
+            if isinstance(targets, list) and any(
+                isinstance(target, dict) and isinstance(target.get("path"), str)
+                and os.path.normpath(target["path"]) == "/".join(parts)
+                for target in targets
+            ):
+                return None
+        stem = parts[-1][:-3]
+        module: list[str] = []
+        if parts[0] == "tests":
+            if len(parts) == 2:
+                name, target_path = stem, "/".join(parts)
+            else:
+                name = parts[1]
+                target_path = f"tests/{name}/main.rs"
+                if not source_root(package_root, target_path):
+                    return None
+                module = parts[2:-1] + (
+                    [] if stem == "mod" or parts[2:] == ["main.rs"] else [stem]
+                )
+            if not identifier(name) or not conventional_target(config, "test", name, target_path):
+                return None
+            expression = f"package(={package}) & kind(test) & binary(={name})"
+        elif parts == ["src", "main.rs"] or parts[:2] == ["src", "bin"]:
+            if parts == ["src", "main.rs"]:
+                name, target_path = package, "src/main.rs"
+            elif len(parts) == 3:
+                name, target_path = stem, "/".join(parts)
+            elif len(parts) >= 4:
+                name = parts[2]
+                target_path = f"src/bin/{name}/main.rs"
+                if not source_root(package_root, target_path):
+                    return None
+                module = parts[3:-1] + (
+                    [] if stem == "mod" or parts[3:] == ["main.rs"] else [stem]
+                )
+            else:
+                return None
+            if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name) is None or not conventional_target(
+                config, "bin", name, target_path,
+            ):
+                return None
+            expression = f"package(={package}) & kind(bin) & binary(={name})"
+        elif parts[0] == "src" and source_root(package_root, "src/lib.rs"):
+            library = config.get("lib", {})
+            if not isinstance(library, dict) or "name" in library or "path" in library:
+                return None
+            module = parts[1:-1] + ([] if stem in {"lib", "mod"} else [stem])
+            if stem == "main" or "bin" in module or (stem == "lib" and len(parts) != 2):
+                return None
+            expression = f"package(={package}) & kind(lib)"
+        else:
+            return None
+        if not all(identifier(segment) for segment in module):
+            return None
+        if separator:
+            expression += f" & test(={'::'.join([*module, node])})"
+        elif module and parts[0] == "src":
+            expression += f" & test(/^{'::'.join(module)}::/)"
+        return expression
+
+    expressions: list[tuple[str, str]] = []
     packages: list[str] = []
+    widened_packages: set[str] = set()
     for selector in selectors:
         path, separator, node = selector.partition("::")
         parts = list(Path(path).parts)
         package_root = root
-        if len(parts) >= 3 and parts[0] == "crates":
-            package_root = root.joinpath(*parts[:2])
-            parts = parts[2:]
+        # The nearest manifest owns the source, including workspace members not
+        # stored under crates/. Never fall through an unreadable/virtual manifest
+        # and attribute a member's files to an unrelated parent package.
+        for index in range(len(parts) - 1, -1, -1):
+            package_root = root.joinpath(*parts[:index])
+            manifest = package_root / "Cargo.toml"
+            if manifest.is_symlink() or manifest.exists():
+                parts = parts[index:]
+                break
         manifest = package_root / "Cargo.toml"
         if manifest.is_symlink() or not manifest.is_file():
             refuse()
@@ -5563,57 +5673,28 @@ def _nextest_selector_arguments(root: Path, selectors: tuple[str, ...]) -> tuple
             refuse()
         if not isinstance(package, str) or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) is None:
             refuse()
-        # Only declarations affecting the selected kind can remap its target.
-        # Binary/example targets do not change library or integration tests.
-        if separator and (not node or any(
-            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", segment) is None
-            for segment in node.split("::")
-        )):
-            refuse()
-        if len(parts) < 2 or not parts[-1].endswith(".rs"):
-            refuse()
-        stem = parts[-1][:-3]
-        if parts[0] == "tests" and len(parts) == 2:
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stem) is None or config["package"].get("autotests") is False:
-                refuse()
-            targets = config.get("test", [])
-            if not isinstance(targets, list):
-                refuse()
-            for target in targets:
-                if not isinstance(target, dict):
-                    refuse()
-                target_path = target.get("path")
-                if target.get("name") == stem or (
-                    isinstance(target_path, str) and Path(target_path).as_posix() == "/".join(parts)
-                ):
-                    refuse()
-            expression = f"package(={package}) & kind(test) & binary(={stem})"
-            if separator:
-                expression += f" & test(={node})"
-        elif parts[0] == "src" and (package_root / "src/lib.rs").is_file():
-            library = config.get("lib", {})
-            if not isinstance(library, dict) or "name" in library or "path" in library:
-                refuse()
-            module = parts[1:-1] + ([] if stem in {"lib", "mod"} else [stem])
-            if stem == "main" or "bin" in module or any(
-                re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", segment) is None for segment in module
-            ) or (stem == "lib" and len(parts) != 2):
-                refuse()
-            expression = f"package(={package}) & kind(lib)"
-            if separator:
-                expression += f" & test(={'::'.join([*module, node])})"
-            elif module:
-                expression += f" & test(/^{ '::'.join(module) }::/)"
+        expression = target_expression(config, package_root, parts, node, separator, package)
+        if expression is None:
+            widened_packages.add(package)
+            if widened_files is not None and path not in widened_files:
+                widened_files.append(path)
         else:
-            refuse()
-        expressions.append(f"({expression})")
+            expressions.append((package, f"({expression})"))
         if package not in packages:
             packages.append(package)
     # Filtersets select tests only from binaries Cargo actually builds. Explicitly
     # include every selected package (including the root in mixed selections),
     # rather than relying on the workspace's default-members.
     package_arguments = tuple(argument for package in packages for argument in ("-p", package))
-    return (*package_arguments, "-E", " | ".join(expressions)) if expressions else ()
+    if not packages:
+        return ()
+    if len(widened_packages) == len(packages):
+        return package_arguments
+    # -E is global: a package-only union arm leaves widened packages entirely
+    # unrestricted while preserving precise selections in the other packages.
+    filters = [expression for package, expression in expressions if package not in widened_packages]
+    filters.extend(f"(package(={package}))" for package in packages if package in widened_packages)
+    return (*package_arguments, "-E", " | ".join(filters))
 
 
 def _remap_command(root: Path, command: tuple[str, ...]) -> tuple[str, ...]:
@@ -5821,6 +5902,7 @@ class _PreparedProjectTest:
     selected: tuple[str, ...]
     legs: tuple[_ResolvedTestLeg, ...]
     paths_by_leg: tuple[tuple[str, ...], ...]
+    widened_files_by_leg: tuple[tuple[str, ...], ...]
     nextest_legs: tuple[bool, ...]
     lease_environment: dict[str, str]
     command_source: str
@@ -5952,10 +6034,16 @@ class RepoProjectTests:
                 Path(leg.command[0]).name == "cargo" and leg.command[1:3] == ("nextest", "run")
                 for leg in legs
             )
-            paths_by_leg = tuple(
-                _nextest_selector_arguments(root, paths) if nextest and paths else paths
-                for nextest, paths in zip(nextest_legs, paths_by_leg)
-            )
+            mapped_paths = []
+            widened_files_by_leg = []
+            for nextest, paths in zip(nextest_legs, paths_by_leg):
+                widened_files: list[str] = []
+                mapped_paths.append(
+                    _nextest_selector_arguments(root, paths, widened_files=widened_files)
+                    if nextest and paths else paths
+                )
+                widened_files_by_leg.append(tuple(widened_files))
+            paths_by_leg = tuple(mapped_paths)
         except ProjectTestRefusal as exc:
             raise ProjectTestRefusal(
                 exc.code,
@@ -6047,8 +6135,8 @@ class RepoProjectTests:
 
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
-            paths_by_leg, nextest_legs, lease_environment, command_source, suite_name,
-            is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
+            paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
+            command_source, suite_name, is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
             node_inventory, scrubber,
         )
 
@@ -6170,7 +6258,9 @@ class RepoProjectTests:
         leg_summaries: list[dict[str, object]] = []
         deadline: float | None = None
         try:
-            for leg, paths, prepared_leg in zip(legs, paths_by_leg, prepared_legs):
+            for leg, paths, widened_files, prepared_leg in zip(
+                legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
+            ):
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative) = prepared_leg
                 try:
@@ -6256,6 +6346,9 @@ class RepoProjectTests:
                                 "test_path_permission_denied", _permission_refusal_message(diagnostic),
                                 execution_started=True, detail="other:PermissionError",
                             )
+                    if widened_files:
+                        notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
+                        result = replace(result, stderr=notice.encode() + result.stderr)
                     leg_summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,

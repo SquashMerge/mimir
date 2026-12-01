@@ -2664,16 +2664,54 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('src/records/mod.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/lib.rs', '(package(=fixture) & kind(lib))'),
     ('src/lib.rs::native_records::borrowed_witness_tests::checksum', '(package(=fixture) & kind(lib) & test(=native_records::borrowed_witness_tests::checksum))'),
+    ('tests/core/main.rs', '(package(=fixture) & kind(test) & binary(=core))'),
+    ('tests/core/architecture_view.rs', '(package(=fixture) & kind(test) & binary(=core))'),
+    ('tests/core/nested/deep.rs', '(package(=fixture) & kind(test) & binary(=core))'),
+    ('tests/core/main.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=works))'),
+    ('tests/core/architecture_view.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'),
+    ('tests/core/nested/mod.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::works))'),
+    ('tests/core/nested/deep.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::works))'),
+    ('src/main.rs', '(package(=fixture) & kind(bin) & binary(=fixture))'),
+    ('src/main.rs::tests::works', '(package(=fixture) & kind(bin) & binary(=fixture) & test(=tests::works))'),
+    ('src/bin/tool.rs', '(package(=fixture) & kind(bin) & binary(=tool))'),
+    ('src/bin/tool.rs::works', '(package(=fixture) & kind(bin) & binary(=tool) & test(=works))'),
+    ('src/bin/worker/main.rs', '(package(=fixture) & kind(bin) & binary(=worker))'),
+    ('src/bin/worker/main.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=works))'),
+    ('src/bin/worker/nested.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=nested::works))'),
     ('crates/dir-name/tests/native_records.rs', '(package(=actual-package) & kind(test) & binary(=native_records))'),
     ('crates/dir-name/src/records.rs::works', '(package(=actual-package) & kind(lib) & test(=records::works))'),
+    ('crates/dir-name/src/main.rs', '(package(=actual-package) & kind(bin) & binary(=actual-package))'),
 ])
 def test_nextest_selector_mapping(tmp_path, selector, expected):
     for directory, name in [(tmp_path, 'fixture'), (tmp_path / 'crates/dir-name', 'actual-package')]:
-        (directory / 'src').mkdir(parents=True)
-        (directory / 'src/lib.rs').write_text('')
-        (directory / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+        _nextest_fixture(directory, name=name)
     package = 'actual-package' if selector.startswith('crates/') else 'fixture'
     assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', package, '-E', expected)
+
+
+def _nextest_fixture(directory, *, name="fixture", declaration=""):
+    (directory / 'Cargo.toml').parent.mkdir(parents=True, exist_ok=True)
+    (directory / 'Cargo.toml').write_text(
+        f'[package]\nname = "{name}"\nversion = "0.1.0"\n' + declaration)
+    for path in (
+        'src/lib.rs', 'src/main.rs', 'src/records.rs', 'src/bin/tool.rs',
+        'src/bin/worker/main.rs', 'src/bin/worker/nested.rs',
+        'tests/native_records.rs', 'tests/core/main.rs', 'tests/core/architecture_view.rs',
+        'tests/core/nested/mod.rs', 'tests/core/nested/deep.rs',
+    ):
+        source = directory / path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('')
+
+
+@pytest.mark.parametrize('selector', ['src/main.rs', 'src/bin/tool.rs', 'src/bin/worker/main.rs'])
+def test_nextest_binary_only_package(tmp_path, selector):
+    _nextest_fixture(tmp_path)
+    (tmp_path / 'src/lib.rs').unlink()
+    name = {'src/main.rs': 'fixture', 'src/bin/tool.rs': 'tool',
+            'src/bin/worker/main.rs': 'worker'}[selector]
+    assert repository._nextest_selector_arguments(tmp_path, (selector,)) == (
+        '-p', 'fixture', '-E', f'(package(=fixture) & kind(bin) & binary(={name}))')
 
 
 @pytest.mark.parametrize('member_first', [False, True])
@@ -2725,21 +2763,232 @@ def test_nextest_target_declarations_only_affect_selected_kind(
         if allowed:
             assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', 'fixture', '-E', expression)
         else:
-            with pytest.raises(repository.ProjectTestRefusal, match='cannot be mapped'):
-                repository._nextest_selector_arguments(tmp_path, (selector,))
+            widened = []
+            assert repository._nextest_selector_arguments(
+                tmp_path, (selector,), widened_files=widened,
+            ) == ('-p', 'fixture')
+            assert widened == [selector.partition('::')[0]]
 
 
 @pytest.mark.parametrize('selector', [
-    'tests/nested/helpers.rs', 'src/main.rs', 'src/bin/tool.rs',
+    'tests/nested/helpers.rs', 'src/bin/missing/helpers.rs', 'examples/demo.rs',
     'tests/native.rs::bad-name', 'tests/native.rs::foo)|all(',
-    'src/bad-name.rs', 'src/lib.rs::',
+    'src/bad-name.rs', 'src/lib.rs::', 'src/nested/lib.rs', 'src/nested/main.rs',
+    'src/nested/bin/mod.rs', 'README.md',
+    'tests/bad-name.rs', 'tests/core/bad-name.rs::works',
+    'tests/bad-name/main.rs', 'src/bin/bad+name.rs',
 ])
-def test_nextest_unmappable_selector_refused(tmp_path, selector):
-    (tmp_path / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
-    (tmp_path / 'src').mkdir()
-    (tmp_path / 'src/lib.rs').write_text('')
+def test_nextest_unmappable_selector_widens(tmp_path, selector):
+    _nextest_fixture(tmp_path)
+    widened = []
+    assert repository._nextest_selector_arguments(
+        tmp_path, (selector,), widened_files=widened,
+    ) == ('-p', 'fixture')
+    assert widened == [selector.partition('::')[0]]
+
+
+@pytest.mark.parametrize('declaration,selector', [
+    ('autotests = false\n', 'tests/core/main.rs'),
+    ('[[test]]\nname = "core"\npath = "custom.rs"\n', 'tests/core/architecture_view.rs'),
+    ('[[test]]\nname = "renamed"\npath = "tests/core/main.rs"\n', 'tests/core/main.rs'),
+    ('[[test]]\nname = "renamed"\npath = "./tests/core/main.rs"\n', 'tests/core/nested/deep.rs::works'),
+    ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/main.rs'),
+    ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/nested/deep.rs'),
+    ('[[test]]\nname = "renamed"\npath = "tests/core/architecture_view.rs"\n', 'tests/core/architecture_view.rs'),
+    ('autobins = false\n', 'src/main.rs'),
+    ('[[bin]]\nname = "fixture"\npath = "custom.rs"\n', 'src/main.rs'),
+    ('[[bin]]\nname = "renamed"\npath = "./src/main.rs"\n', 'src/main.rs'),
+    ('[[bin]]\nname = "tool"\npath = "custom.rs"\n', 'src/bin/tool.rs'),
+    ('[[bin]]\nname = "renamed"\npath = "src/bin/tool.rs"\n', 'src/bin/tool.rs'),
+    ('[[bin]]\nname = "worker"\npath = "custom.rs"\n', 'src/bin/worker/main.rs'),
+    ('[[bin]]\nname = "renamed"\npath = "src/bin/worker/main.rs"\n', 'src/bin/worker/nested.rs'),
+    ('test = {}\n', 'tests/core/main.rs'),
+    ('test = [42]\n', 'tests/core/main.rs'),
+    ('bin = {}\n', 'src/main.rs'),
+    ('bin = [42]\n', 'src/main.rs'),
+    ('[[test]]\nname = "custom"\npath = "src/records.rs"\n', 'src/records.rs'),
+    ('[[bin]]\nname = "custom"\npath = "src/records.rs"\n', 'src/records.rs'),
+    ('[[example]]\nname = "custom"\npath = "src/records.rs"\n', 'src/records.rs'),
+    ('[[bench]]\nname = "custom"\npath = "src/records.rs"\n', 'src/records.rs'),
+    ('[lib]\npath = "src/main.rs"\n', 'src/main.rs'),
+    ('[lib]\npath = "tests/core/main.rs"\n', 'tests/core/main.rs'),
+])
+def test_nextest_custom_targets_widen(tmp_path, declaration, selector):
+    _nextest_fixture(tmp_path, declaration=declaration)
+    # Malformed target arrays need to live at TOML's top level.
+    if declaration.startswith(('test =', 'bin =')):
+        manifest = tmp_path / 'Cargo.toml'
+        manifest.write_text(declaration + '[package]\nname = "fixture"\nversion = "0.1.0"\n')
+    widened = []
+    assert repository._nextest_selector_arguments(
+        tmp_path, (selector,), widened_files=widened,
+    ) == ('-p', 'fixture')
+    assert widened == [selector.partition('::')[0]]
+
+
+@pytest.mark.parametrize('declaration,selector,target', [
+    ('[[test]]\nname = "other"\npath = "custom.rs"\n', 'tests/core/main.rs', 'kind(test) & binary(=core)'),
+    ('[[bin]]\nname = "other"\npath = "custom.rs"\n', 'src/main.rs', 'kind(bin) & binary(=fixture)'),
+    ('[[test]]\nname = "fixture"\npath = "custom.rs"\n', 'src/main.rs', 'kind(bin) & binary(=fixture)'),
+    ('[[bin]]\nname = "core"\npath = "custom.rs"\n', 'tests/core/main.rs', 'kind(test) & binary(=core)'),
+    ('default-run = "other"\n', 'src/main.rs', 'kind(bin) & binary(=fixture)'),
+])
+def test_nextest_unrelated_target_declarations(tmp_path, declaration, selector, target):
+    _nextest_fixture(tmp_path, declaration=declaration)
+    assert repository._nextest_selector_arguments(tmp_path, (selector,)) == (
+        '-p', 'fixture', '-E', f'(package(=fixture) & {target})')
+
+
+@pytest.mark.parametrize('member_first', [False, True])
+@pytest.mark.parametrize('same_package', [False, True])
+def test_nextest_mixed_unmappable_selections_widen(tmp_path, member_first, same_package):
+    _nextest_fixture(tmp_path)
+    # Members need not be under crates/, nor in workspace default-members.
+    _nextest_fixture(tmp_path / 'components/member', name='member')
+    selectors = ['tests/core/main.rs::works',
+                 'src/unknown.txt' if same_package else 'components/member/custom.rs']
+    if member_first:
+        selectors.reverse()
+    widened = []
+    arguments = repository._nextest_selector_arguments(tmp_path, tuple(selectors), widened_files=widened)
+    if same_package:
+        assert arguments == ('-p', 'fixture')
+    else:
+        packages = ('member', 'fixture') if member_first else ('fixture', 'member')
+        assert arguments == (
+            '-p', packages[0], '-p', packages[1], '-E',
+            '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))')
+    assert widened == ['src/unknown.txt' if same_package else 'components/member/custom.rs']
+
+
+def test_nextest_multiple_widened_packages_list_each_file_once(tmp_path):
+    _nextest_fixture(tmp_path)
+    _nextest_fixture(tmp_path / 'components/member', name='member')
+    widened = []
+    assert repository._nextest_selector_arguments(
+        tmp_path, ('custom.rs::first', 'components/member/custom.rs', 'other.rs',
+                   'custom.rs::second', 'tests/core/main.rs'), widened_files=widened,
+    ) == ('-p', 'fixture', '-p', 'member')
+    assert widened == ['custom.rs', 'components/member/custom.rs', 'other.rs']
+
+
+@pytest.mark.parametrize('manifest', [
+    None, 'invalid toml', '[workspace]\nmembers = []\n',
+    '[package]\nname = "bad) | all("\n', '[package]\nname = 42\n',
+])
+def test_nextest_unknown_package_refused(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / 'Cargo.toml').write_text(manifest)
     with pytest.raises(repository.ProjectTestRefusal, match='cannot be mapped'):
-        repository._nextest_selector_arguments(tmp_path, (selector,))
+        repository._nextest_selector_arguments(tmp_path, ('tests/core/main.rs',))
+
+
+def test_nextest_symlink_manifest_refused(tmp_path):
+    (tmp_path / 'actual.toml').write_text('[package]\nname = "fixture"\n')
+    (tmp_path / 'Cargo.toml').symlink_to('actual.toml')
+    with pytest.raises(repository.ProjectTestRefusal, match='cannot be mapped'):
+        repository._nextest_selector_arguments(tmp_path, ('src/main.rs',))
+
+
+@pytest.mark.parametrize('target,selector', [
+    ('tests/core/main.rs', 'tests/core/architecture_view.rs'),
+    ('src/bin/worker/main.rs', 'src/bin/worker/nested.rs'),
+    ('src/lib.rs', 'src/records.rs'),
+])
+@pytest.mark.parametrize('replacement', ['missing', 'symlink'])
+def test_nextest_target_root_must_be_conventional_file(tmp_path, target, selector, replacement):
+    _nextest_fixture(tmp_path)
+    (tmp_path / target).unlink()
+    if replacement == 'symlink':
+        (tmp_path / 'custom.rs').write_text('')
+        (tmp_path / target).symlink_to(tmp_path / 'custom.rs')
+    assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', 'fixture')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout'])
+@pytest.mark.parametrize('same_package', [False, True])
+async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, outcome, same_package):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from mimir_cultivate.setup import rust_focused_test_suites
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    root = state.checkout_lease.path
+    _nextest_fixture(root)
+    _nextest_fixture(root / 'components/member', name='member')
+    custom = 'src/custom.rs' if same_package else 'components/member/custom.rs'
+    (root / custom).write_text('')
+    manifest = root / 'Cargo.toml' if same_package else root / 'components/member/Cargo.toml'
+    with manifest.open('a') as stream:
+        stream.write('[[test]]\nname = "custom"\npath = "' + ('src/custom.rs' if same_package else 'custom.rs') + '"\n')
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    cargo = binaries / 'cargo'
+    cargo.write_text('#!/bin/sh\nexit 0\n')
+    cargo.chmod(0o755)
+    monkeypatch.setattr(repository, '_PATH', str(binaries) + ':' + repository._PATH)
+    _configure_test_suites(tmp_path / 'home', state, test_suites=rust_focused_test_suites())
+    calls = []
+
+    async def runner(argv, *args, **kwargs):
+        calls.append(argv)
+        return CollectedExecutionResult(
+            None if outcome == 'timeout' else int(outcome == 'fail'),
+            b'worker output', b'worker error', outcome == 'timeout', False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(('tests/core/main.rs::works', custom))
+    assert len(calls) == 1
+    assert calls[0][:4] == (str(cargo), 'nextest', 'run', '--locked')
+    if same_package:
+        assert calls[0][4:] == ('-p', 'fixture')
+    else:
+        assert calls[0][4:] == (
+            '-p', 'fixture', '-p', 'member', '-E',
+            '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))')
+    assert result.ok is (outcome == 'pass')
+    assert f'Rust selectors widened to whole-package scope: {custom}\n' in result.stderr
+    assert custom in result.legs[0]['stderr']
+    assert 'worker error' in result.stderr
+    assert not result.full_suite_evidence and state.full_tested_head is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['outside', 'symlink', 'symlink_directory'])
+async def test_nextest_selector_boundaries_refused_before_execution(tmp_path, monkeypatch, case):
+    from mimir_cultivate.setup import rust_focused_test_suites
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    root = state.checkout_lease.path
+    _nextest_fixture(root)
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    cargo = binaries / 'cargo'
+    cargo.write_text('#!/bin/sh\nexit 0\n')
+    cargo.chmod(0o755)
+    monkeypatch.setattr(repository, '_PATH', str(binaries) + ':' + repository._PATH)
+    _configure_test_suites(tmp_path / 'home', state, test_suites=rust_focused_test_suites())
+    if case == 'outside':
+        selector, code = '../src/main.rs', 'test_selector_outside_checkout'
+    elif case == 'symlink':
+        (root / 'src/link.rs').symlink_to('main.rs')
+        selector, code = 'src/link.rs', 'test_selector_symlink'
+    else:
+        (root / 'tests/linked').symlink_to('core', target_is_directory=True)
+        selector, code = 'tests/linked/main.rs', 'test_selector_symlink'
+    calls = []
+
+    async def runner(*args, **kwargs):
+        calls.append(args)
+        pytest.fail('invalid selectors must not launch a worker')
+
+    with pytest.raises(repository.ProjectTestRefusal) as error:
+        await repository.RepoProjectTests(
+            state, runner=runner, checkout_factory=_test_checkout_factory,
+        ).execute(('tests/core/main.rs', selector))
+    assert error.value.code == code
+    assert not calls
 
 
 @pytest.mark.asyncio
@@ -2814,6 +3063,11 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         '[[example]]\nname = "demo"\npath = "examples/demo.rs"\n')
     (root / 'src/bin').mkdir(parents=True)
     (root / 'src/bin/tool.rs').write_text('fn main() {}\n')
+    (root / 'src/main.rs').write_text('fn main() {}\n#[test] fn selected() {}\n')
+    (root / 'src/bin/plain.rs').write_text('fn main() {}\n#[test] fn selected() {}\n')
+    (root / 'src/bin/worker').mkdir()
+    (root / 'src/bin/worker/main.rs').write_text('fn main() {}\nmod nested;\n#[test] fn selected() {}\n')
+    (root / 'src/bin/worker/nested.rs').write_text('#[test] fn selected() {}\n')
     (root / 'examples').mkdir()
     (root / 'examples/demo.rs').write_text('fn main() {}\n')
     (root / 'src/lib.rs').write_text(
@@ -2823,6 +3077,12 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     (root / 'src/records.rs').write_text('#[test] fn selected() {}\n')
     (root / 'tests/native_records.rs').write_text('#[test] fn selected() {}\n')
     (root / 'tests/other.rs').write_text('#[test] fn unselected() { panic!("must not run"); }\n')
+    (root / 'tests/core/nested').mkdir(parents=True)
+    (root / 'tests/core/main.rs').write_text(
+        'mod architecture_view;\nmod nested;\n#[test] fn selected() {}\n')
+    (root / 'tests/core/architecture_view.rs').write_text('#[test] fn selected() {}\n')
+    (root / 'tests/core/nested/mod.rs').write_text('mod deep;\n')
+    (root / 'tests/core/nested/deep.rs').write_text('#[test] fn selected() {}\n')
     member = root / 'crates/member'
     (member / 'src').mkdir(parents=True)
     (member / 'Cargo.toml').write_text('[package]\nname = "actual-member"\nversion = "0.1.0"\n')
@@ -2853,11 +3113,19 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         'src/records.rs', 'src/records.rs::selected',
         'src/lib.rs::native_records::borrowed_witness_tests::checksum',
         'crates/member/tests/native_records.rs', 'crates/member/src/records.rs::selected',
+        'tests/core/main.rs::selected', 'tests/core/architecture_view.rs::selected',
+        'tests/core/nested/deep.rs::selected', 'src/main.rs', 'src/bin/plain.rs',
+        'src/bin/worker/main.rs::selected', 'src/bin/worker/nested.rs::selected',
     ):
         result = await executor.execute((selector,), suite='focused')
         output = result.stdout + result.stderr
         assert result.ok, output
         assert '1 test run: 1 passed' in output, output
+        assert 'unselected' not in output, output
+    for selector in ('tests/core/main.rs', 'tests/core/architecture_view.rs', 'tests/core/nested/deep.rs'):
+        result = await executor.execute((selector,), suite='focused')
+        output = result.stdout + result.stderr
+        assert result.ok and '3 tests run: 3 passed' in output, output
         assert 'unselected' not in output, output
     # Building only member packages must not drop the root in a mixed union;
     # selecting one package twice must still build it only once.
@@ -2879,6 +3147,13 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     assert not result.ok and result.returncode == 4
     assert 'derived module path matched no tests' in result.stderr
     assert 'src/lib.rs::<module::path::test_name>' in result.stderr
+    # The explicit tool target cannot be guessed. Its whole package must run,
+    # including the deliberately failing test outside the mappable selection.
+    result = await executor.execute(
+        ('crates/member/tests/native_records.rs::selected', 'src/bin/tool.rs'), suite='focused')
+    assert not result.ok and result.code == 'tests_failed'
+    assert 'unselected' in result.stdout + result.stderr
+    assert 'Rust selectors widened to whole-package scope: src/bin/tool.rs' in result.stderr
 
 
 @pytest.mark.parametrize("key,value", [
