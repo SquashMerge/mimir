@@ -82,7 +82,7 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
         }
         suites = {
             "pytest": (35, "Run mimir test suite"),
-            "pytest-macos": (25, "Run mimir test suite"),
+            "pytest-macos": (35, "Run mimir test suite"),
             "pytest-worker-uid": (20, "Run mimir test suite as the non-owning worker uid"),
             "pytest-core": (15, "Run mimir test suite"),
             "pytest-enforced-core": (15, "Run mimir test suite (enforcement on)"),
