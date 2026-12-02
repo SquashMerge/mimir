@@ -90,17 +90,20 @@ class _FakeEnqueue:
 
 
 @pytest.mark.parametrize(
-    ("live_head", "live_author", "stashed_integrity", "expected"),
+    ("live_head", "live_author", "live_base", "stashed_integrity", "expected"),
     [
-        ("a" * 40, "mimir-bot", "untrusted", "trusted"),
-        ("c" * 40, "mimir-bot", "trusted", "untrusted"),
-        ("a" * 40, "other-user", "trusted", "untrusted"),
-        (None, "mimir-bot", "trusted", "untrusted"),
+        ("a" * 40, "mimir-bot", "b" * 40, "untrusted", "trusted"),
+        ("c" * 40, "mimir-bot", "b" * 40, "trusted", "untrusted"),
+        ("a" * 40, "other-user", "b" * 40, "trusted", "untrusted"),
+        (None, "mimir-bot", "b" * 40, "trusted", "untrusted"),
+        ("a" * 40, "mimir-bot", "c" * 40, "trusted", "untrusted"),
+        ("a" * 40, "mimir-bot", None, "trusted", "untrusted"),
     ],
 )
 async def test_unclean_replay_reattests_live_pr_and_ignores_stashed_integrity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    live_head: str | None, live_author: str, stashed_integrity: str, expected: str,
+    live_head: str | None, live_author: str, live_base: str | None,
+    stashed_integrity: str, expected: str,
     selected_repository_policy,
 ) -> None:
     authority = build_trigger_service_principal(
@@ -120,15 +123,20 @@ async def test_unclean_replay_reattests_live_pr_and_ignores_stashed_integrity(
         "user": {"login": live_author},
         "head": {"ref": item["head_ref"], "sha": live_head,
                  "repo": {"full_name": item["repo"]}},
-        "base": {"ref": item["base_ref"], "sha": item["base_sha"]},
+        # GitHub's PR-recorded base is stale; only the branch ref attests the tip.
+        "base": {"ref": item["base_ref"], "sha": "d" * 40},
     }
     calls: list[str] = []
 
     def attest(endpoint: str, token: str):
         calls.append(endpoint)
         assert token == "server-token"
-        assert endpoint == "repos/acme/widget/pulls/11"
-        return (200, live) if live_head is not None else None
+        if endpoint == "repos/acme/widget/pulls/11":
+            return (200, live) if live_head is not None else None
+        assert endpoint == "repos/acme/widget/git/ref/heads/main"
+        return (200, {
+            "ref": "refs/heads/main", "object": {"type": "commit", "sha": live_base},
+        }) if live_base is not None else None
 
     monkeypatch.setattr(pollers, "_github_api_attestation", attest)
     event = _make_event("sid-pr", channel_id="poller:github-activity", items=[item])
@@ -155,7 +163,10 @@ async def test_unclean_replay_reattests_live_pr_and_ignores_stashed_integrity(
     )
 
     assert summary["unclean_reenqueued"] == 1
-    assert calls == ["repos/acme/widget/pulls/11"]
+    expected_calls = ["repos/acme/widget/pulls/11"]
+    if live_head == item["head_sha"] and live_author == item["author"]:
+        expected_calls.append("repos/acme/widget/git/ref/heads/main")
+    assert calls == expected_calls
     [replayed] = enqueue.calls
     [source] = replayed.ifc_labels.sources
     assert source.integrity == expected
