@@ -3784,7 +3784,7 @@ def test_trusted_lease_repository_sources_flow_across_forge_scopes(
     )
     assert mixed_decision.allowed is False
     assert mixed_decision.reason == "write_blocked_by_untrusted_ingest"
-    assert mixed_decision.refusal_detail == access_control_module._TAINTED_WRITE_REFUSAL
+    assert mixed_decision.refusal_detail == access_control_module._tainted_write_refusal()
 
     other = _auth(labels, repository="other/repo")
     other_decision = SinkGate.check_sink_flow(

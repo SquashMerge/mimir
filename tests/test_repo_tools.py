@@ -1251,7 +1251,7 @@ def test_clean_attested_lease_cannot_relax_tainted_commit_or_push(
             enforce=False, repo_pr_action_scope=scope,
         )
         assert not decision.allowed and decision.reason == "write_blocked_by_untrusted_ingest"
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
     # Checkout-content attestation cannot
     # share the commit/push tool set: the model's decision itself is tainted.
     assert "_REPO_PUBLISH_TOOLS" not in inspect.getsource(access_control._attested_pr_checkout_lease)

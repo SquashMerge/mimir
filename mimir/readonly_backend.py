@@ -765,7 +765,7 @@ def _log_truncation(op: str, reason: str) -> None:
     log.warning("%s truncated: %s; narrow the path or pattern", op, reason)
 
 
-def _read_denied_message(reason: str) -> str:
+def _read_denied_message(reason: str, target: Path | None = None) -> str:
     guidance = {
         "core_memory_block": "Use an allowed memory or state path instead.",
         "protected_name_match": "Use a non-secret source or an authorized secret interface.",
@@ -777,6 +777,12 @@ def _read_denied_message(reason: str) -> str:
         ),
         "protected_read_result": "For published PR content, use pr_files or pr_diff.",
     }.get(reason, "Choose an allowed read target.")
+    if reason in {"service_scoped_read_boundary", "mimir_home_read_boundary"}:
+        from .access_control import scratch_path_refusal_hint
+
+        hint = scratch_path_refusal_hint(str(target)) if target is not None else None
+        if hint is not None:
+            guidance += f" {hint}"
     return f"Read denied: {reason}. {guidance}"
 
 
@@ -1456,7 +1462,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                     from .read_policy import emit_hard_read_denial, record_read_policy_refusal
 
                     emit_hard_read_denial("glob", str(search_path), reason)
-                    message = _read_denied_message(reason)
+                    message = _read_denied_message(reason, search_path)
                     record_read_policy_refusal(message)
                     _publish_content_free_error(message)
                     return GlobResult(error=message, matches=[])
@@ -1617,7 +1623,7 @@ class _BoundedFilesystemBackend(FilesystemBackend):
                 emit_hard_read_denial(
                     "ls", path, reason, remapped_candidate=str(requested),
                 )
-                message = _read_denied_message(reason)
+                message = _read_denied_message(reason, requested)
                 record_read_policy_refusal(message)
                 _publish_content_free_error(message)
                 return LsResult(error=message)
@@ -1738,8 +1744,8 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
         return self._guard_outside_root and _real_path_outside_root(key, self.cwd) is not None
 
     @staticmethod
-    def _read_denied_message(reason: str) -> str:
-        return _read_denied_message(reason)
+    def _read_denied_message(reason: str, target: Path | None = None) -> str:
+        return _read_denied_message(reason, target)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         if self._is_outside_root(file_path):
@@ -1758,7 +1764,7 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
                     emit_hard_read_denial(
                         "read_file", file_path, reason, remapped_candidate=str(resolved),
                     )
-                    message = self._read_denied_message(reason)
+                    message = self._read_denied_message(reason, resolved)
                     record_read_policy_refusal(message)
                     _publish_content_free_error(message)
                     return ReadResult(error=message)
@@ -1796,7 +1802,7 @@ class _RootAwareFilesystemBackend(_BoundedFilesystemBackend):
                     emit_hard_read_denial(
                         "read_file", file_path, reason, remapped_candidate=str(resolved),
                     )
-                    message = self._read_denied_message(reason)
+                    message = self._read_denied_message(reason, resolved)
                     record_read_policy_refusal(message)
                     _publish_content_free_error(message)
                     return ReadResult(error=message)

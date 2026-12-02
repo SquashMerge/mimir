@@ -795,9 +795,9 @@ async def test_selected_spawn_gate_enforces_admin_and_write_integrity(
     else:
         assert response.status == "error"
         if tainted:
-            from mimir.access_control import _TAINTED_WRITE_REFUSAL
+            from mimir.access_control import _tainted_write_refusal
 
-            assert str(response.content).startswith(_TAINTED_WRITE_REFUSAL)
+            assert str(response.content).startswith(_tainted_write_refusal())
         else:
             assert "admin identity" in str(response.content)
 

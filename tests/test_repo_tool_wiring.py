@@ -208,7 +208,7 @@ def test_repo_test_registry_vetoes_untrusted_checkout_even_in_shadow(
     assert decision.allowed is False
     assert decision.is_shadow_decision is False
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == access_control._tainted_write_refusal()
 
 
 @pytest.mark.asyncio

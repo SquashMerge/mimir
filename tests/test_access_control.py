@@ -728,8 +728,9 @@ def test_non_admin_virtual_state_protected_and_symlink_targets_remain_denied(
         assert result.reason == "read_scope"
 
 
+@pytest.mark.parametrize("tainted", [False, True])
 def test_turn_can_write_and_read_its_own_scratch_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tainted: bool,
 ) -> None:
     from mimir.readonly_backend import WriteGuardBackend
 
@@ -737,7 +738,13 @@ def test_turn_can_write_and_read_its_own_scratch_workspace(
     (home / "state").mkdir(parents=True)
     monkeypatch.setenv("MIMIR_HOME", str(home))
     service = access_control.builtin_trigger_service_principal("heartbeat", home)
-    auth = _service_auth(service, InformationFlowLabels())
+    labels = InformationFlowLabels().with_source(SourceLabel(
+        principal="web", domain="channel", resource_id="poller:test",
+        bridge_instance="poller", sensitivity="public",
+        integrity="untrusted", integrity_effect="active_ingest",
+    )) if tainted else InformationFlowLabels()
+    assert labels.has_untrusted_active_ingest is tainted
+    auth = _service_auth(service, labels)
     target = home / "scratch" / "turns" / "heartbeat-turn" / "result.json"
     assert access_control.ensure_turn_scratch(home, "heartbeat-turn") == target.parent
     token = set_current_turn(SimpleNamespace(
@@ -760,6 +767,219 @@ def test_turn_can_write_and_read_its_own_scratch_workspace(
         )
         assert read.allowed is True, read.reason
         assert backend.read(str(target)).file_data["content"] == '{"ok": true}\n'
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+def test_tainted_write_refusal_names_live_turn_scratch_root(tmp_path, monkeypatch, enforce):
+    from mimir.tools.budget_gate import _admin_denial_message
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    auth = _tainted_admin_operator_write_auth()
+    registry = ToolRegistry()
+    # Reuse the registry to prove guidance is not cached across turns.
+    for turn_id in ("first-turn", "second-turn"):
+        root = access_control.ensure_turn_scratch(tmp_path, turn_id)
+        token = set_current_turn(SimpleNamespace(
+            turn_id=turn_id, turn_scratch_path=root, auth_context=auth,
+        ))
+        try:
+            decision = registry.authorize_tool(
+                "write_file", auth, enforce=enforce, target_channel="state/live.md",
+            )
+            assert not decision.allowed
+            assert decision.reason == "write_blocked_by_untrusted_ingest"
+            for text in (
+                decision.refusal_detail,
+                _admin_denial_message("write_file", decision.reason),
+                _admin_denial_message("write_file", decision.reason, decision.refusal_detail),
+            ):
+                assert f"`{root}`" in text
+                assert f"home-relative: `scratch/turns/{turn_id}`" in text
+                assert "Top-level `scratch/` itself is not writable" in text
+                assert "Use scratch/" not in text
+        finally:
+            reset_current_turn(token)
+
+
+@pytest.mark.parametrize("workspace", ["missing", "refused", "no_home"])
+def test_tainted_write_refusal_without_scratch_names_proposal_path(
+    tmp_path, monkeypatch, workspace,
+):
+    from mimir.tools.budget_gate import _admin_denial_message
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    if workspace == "refused":
+        assert access_control.ensure_turn_scratch(tmp_path, "one") is not None
+    if workspace == "no_home":
+        monkeypatch.delenv("MIMIR_HOME")
+    auth = _tainted_admin_operator_write_auth()
+    token = set_current_turn(SimpleNamespace(
+        turn_id="one", turn_scratch_path=None, auth_context=auth,
+    ))
+    try:
+        assert access_control.current_turn_scratch_root() is None
+        decision = ToolRegistry().authorize_tool(
+            "write_file", auth, enforce=True, target_channel="state/live.md",
+        )
+        assert not decision.allowed
+        assert decision.reason == "write_blocked_by_untrusted_ingest"
+        for text in (
+            decision.refusal_detail,
+            _admin_denial_message("write_file", decision.reason),
+        ):
+            assert "Scratch is not available in this turn" in text
+            assert "proposal path returned by open_proposal" in text
+            assert "Use scratch/" not in text
+        if workspace != "refused":
+            assert not (tmp_path / "scratch").exists()
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "replace_file"])
+@pytest.mark.parametrize("spelling", ["absolute", "relative", "virtual"])
+@pytest.mark.parametrize("relative", ["x.md", "turns/other-turn/x.md"])
+def test_tainted_flat_or_other_turn_scratch_write_refusal_has_hint(
+    tmp_path, monkeypatch, tool, spelling, relative,
+):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    service = access_control.builtin_trigger_service_principal("heartbeat", tmp_path)
+    auth = _service_auth(service, _egress_shadow_auth().ifc_labels)
+    root = access_control.ensure_turn_scratch(tmp_path, "own-turn")
+    target = f"scratch/{relative}"
+    if spelling == "absolute":
+        target = str(tmp_path / target)
+    elif spelling == "virtual":
+        target = "/" + target
+    token = set_current_turn(SimpleNamespace(
+        turn_id="own-turn", turn_scratch_path=root, auth_context=auth,
+    ))
+    try:
+        decision = ToolRegistry().authorize_tool(
+            tool, auth, enforce=True, target_channel=target,
+        )
+        assert not decision.allowed
+        assert decision.reason == "service_sink_destination_denied"
+        assert f"`{root}`" in decision.refusal_detail
+        assert "home-relative: `scratch/turns/own-turn`" in decision.refusal_detail
+        assert "Top-level `scratch/` itself is not writable" in decision.refusal_detail
+        assert "Use scratch/" not in decision.refusal_detail
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("tool", ["read_file", "ls", "glob"])
+@pytest.mark.parametrize("spelling", ["absolute", "relative", "virtual"])
+@pytest.mark.asyncio
+async def test_scratch_read_boundary_refusal_names_own_root(
+    tmp_path, monkeypatch, tool, spelling,
+):
+    from mimir.readonly_backend import WriteGuardBackend
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    service = access_control.builtin_trigger_service_principal("heartbeat", tmp_path)
+    auth = _service_auth(service, InformationFlowLabels())
+    root = access_control.ensure_turn_scratch(tmp_path, "own-turn")
+    flat = tmp_path / "scratch" / "flat"
+    flat.mkdir()
+    (flat / "notes.md").write_text("withheld")
+    relative = "scratch/flat/notes.md" if tool == "read_file" else "scratch/flat"
+    target = str(tmp_path / relative) if spelling == "absolute" else relative
+    if spelling == "virtual":
+        target = "/" + target
+    token = set_current_turn(SimpleNamespace(
+        turn_id="own-turn", turn_scratch_path=root, auth_context=auth,
+    ))
+    try:
+        args = {"file_path" if tool == "read_file" else "path": target}
+        if tool == "glob":
+            args["pattern"] = "**/*"
+        decision = ToolRegistry().authorize_tool(tool, auth, enforce=True, arguments=args)
+        assert not decision.allowed
+        assert decision.reason == "read_scope"
+        backend = WriteGuardBackend(tmp_path, ["scratch"])
+        if tool == "read_file":
+            results = (backend.read(target), await backend.aread(target))
+        elif tool == "ls":
+            results = (backend.ls(target), await backend.als(target))
+        else:
+            results = (backend.glob("**/*", target), await backend.aglob("**/*", target))
+        for text in (decision.refusal_detail, *(result.error for result in results)):
+            assert text is not None
+            assert f"`{root}`" in text
+            assert "home-relative: `scratch/turns/own-turn`" in text
+            assert "Use scratch/" not in text
+            assert "withheld" not in text
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.parametrize("tainted_admin", [False, True])
+def test_interactive_flat_scratch_refusal_has_hint(tmp_path, monkeypatch, tainted_admin):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    auth = _tainted_admin_operator_write_auth() if tainted_admin else _write_auth()
+    root = access_control.ensure_turn_scratch(tmp_path, "interactive-turn")
+    token = set_current_turn(SimpleNamespace(
+        turn_id="interactive-turn", turn_scratch_path=root, auth_context=auth,
+    ))
+    try:
+        decision = ToolRegistry().authorize_tool(
+            "write_file", auth, enforce=True, target_channel="scratch/x.md",
+        )
+        assert not decision.allowed
+        assert decision.reason == ("ifc_label_blocked:file" if tainted_admin else "write_scope")
+        assert f"`{root}`" in decision.refusal_detail
+        assert "Use scratch/" not in decision.refusal_detail
+    finally:
+        reset_current_turn(token)
+
+
+def test_tainted_scratch_symlink_cannot_cross_turn_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    root = access_control.ensure_turn_scratch(tmp_path, "own-turn")
+    other = access_control.ensure_turn_scratch(tmp_path, "other-turn")
+    (root / "alias").symlink_to(other, target_is_directory=True)
+    service = access_control.builtin_trigger_service_principal("heartbeat", tmp_path)
+    labels = InformationFlowLabels().with_source(SourceLabel(
+        principal="web", domain="channel", resource_id="poller:test",
+        bridge_instance="poller", sensitivity="public",
+        integrity="untrusted", integrity_effect="active_ingest",
+    ))
+    auth = _service_auth(service, labels)
+    token = set_current_turn(SimpleNamespace(
+        turn_id="own-turn", turn_scratch_path=root, auth_context=auth,
+    ))
+    try:
+        registry = ToolRegistry()
+        # Control: the same tainted carrier can write its own scratch.
+        assert registry.authorize_tool(
+            "write_file", auth, enforce=True, target_channel=str(root / "x.md"),
+        ).allowed
+        denied = registry.authorize_tool(
+            "write_file", auth, enforce=True, target_channel=str(root / "alias/x.md"),
+        )
+        assert not denied.allowed
+        assert denied.reason == "service_sink_destination_denied"
+        assert f"`{root}`" in denied.refusal_detail
+    finally:
+        reset_current_turn(token)
+
+
+def test_scratch_hint_does_not_replace_unrelated_read_refusals(tmp_path, monkeypatch):
+    from mimir.readonly_backend import _read_denied_message
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    root = access_control.ensure_turn_scratch(tmp_path, "own-turn")
+    token = set_current_turn(SimpleNamespace(turn_id="own-turn", turn_scratch_path=root))
+    try:
+        assert str(root) not in _read_denied_message(
+            "protected_name_match", tmp_path / "scratch" / "secret.key",
+        )
+        assert str(root) not in _read_denied_message(
+            "service_scoped_read_boundary", tmp_path / "outside.md",
+        )
     finally:
         reset_current_turn(token)
 
@@ -6321,7 +6541,7 @@ def test_non_home_or_non_remediation_refusal_has_no_pr_hint(
     assert not decision.allowed
     assert decision.would_block and decision.enforcement_enabled
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == access_control._tainted_write_refusal()
     refusal = _deny_admin_tool(
         tool_name, decision.reason, ctx=auth,
         enforcement_enabled=enforce, detail=decision.refusal_detail,
@@ -6358,7 +6578,7 @@ def test_generic_shell_post_ingest_veto_in_shadow_on_every_turn(tool_name, trigg
     assert decision.is_shadow_decision is False
     if tool_name in {"hands_shell", "hands_python"}:
         assert decision.reason == "write_blocked_by_untrusted_ingest"
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
     else:
         assert decision.reason == "ifc_label_blocked:shell_process"
         for guidance in ("untrusted active ingest", "declared or bounded", "read_file/glob/grep",
@@ -6388,7 +6608,7 @@ def test_post_ingest_enforced_shell_decision_is_unchanged(tool_name):
     decision = SinkGate.check_sink_flow(
         tool_name, "printf hello", auth.ifc_labels, auth, enforce=True,
     )
-    expected = ("write_blocked_by_untrusted_ingest", access_control._TAINTED_WRITE_REFUSAL) if tool_name in {"hands_shell", "hands_python"} else ("ifc_label_blocked:shell_process", None)
+    expected = ("write_blocked_by_untrusted_ingest", access_control._tainted_write_refusal()) if tool_name in {"hands_shell", "hands_python"} else ("ifc_label_blocked:shell_process", None)
     assert (decision.allowed, decision.is_shadow_decision, decision.reason,
             decision.refusal_detail) == (False, False, *expected)
 
@@ -6458,7 +6678,7 @@ def test_repo_test_post_ingest_veto_refuses_every_trigger(trigger: str) -> None:
     assert decision.enforcement_enabled is True
     assert decision.would_block is True
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == access_control._tainted_write_refusal()
 
 
 @pytest.mark.usefixtures("selected_repository_policy")
@@ -6471,7 +6691,7 @@ def test_repo_test_refusal_preserves_author_attestation_context() -> None:
         "repo_test", "owner/repo#pull/7", auth.ifc_labels, auth, enforce=False,
     )
     assert not decision.allowed
-    assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == access_control._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("enforce", [False, True])
@@ -6496,7 +6716,7 @@ def test_repo_test_veto_does_not_spend_exact_one_time_grant(enforce: bool) -> No
         assert not decision.allowed and decision.enforcement_enabled
         assert not decision.is_shadow_decision
         assert decision.reason == "write_blocked_by_untrusted_ingest"
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
     assert state.current(auth.ifc_labels) is auth.ifc_labels
     assert state.has_untrusted_active_ingest(auth.ifc_labels)
     arguments = dict(
@@ -6628,7 +6848,7 @@ def test_repo_publish_outsider_veto_and_original_enforced_denial(tool_name: str)
     assert shadow.decision == OperationDecision.ADMIN_REQUIRED
     assert shadow.required_tier == access_control.AccessTier.ADMIN and shadow.would_block
     assert shadow.reason == "write_blocked_by_untrusted_ingest"
-    assert shadow.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert shadow.refusal_detail == access_control._tainted_write_refusal()
     assert not enforced.allowed
     assert enforced.reason == "write_blocked_by_untrusted_ingest"
 
@@ -6786,7 +7006,7 @@ def test_repo_publish_veto_preserves_one_time_egress_grant(
         assert not decision.allowed and decision.enforcement_enabled
         assert not decision.is_shadow_decision
         assert decision.reason == "write_blocked_by_untrusted_ingest"
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
     assert auth.ifc_state.current(auth.ifc_labels) is auth.ifc_labels
     assert auth.ifc_state.has_untrusted_active_ingest(auth.ifc_labels)
     # A refused code publication leaves the exact forge text egress available.
@@ -6814,7 +7034,7 @@ def test_repo_publish_refusal_and_event_contain_only_safe_metadata(monkeypatch: 
             tool_name, "owner/repo#pull/7/private-path-marker", auth.ifc_labels, auth,
             enforce=False, repo_pr_action_scope=scope,
         )
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
         assert not hasattr(decision, "ifc_labels")
         assert decision.protected_source_resources is None
         assert events[-1] == ("write_blocked_by_untrusted_ingest", {
@@ -7015,7 +7235,7 @@ def test_skill_writes_require_an_untainted_admin_operator_turn(
     assert decision.reason == expected_reason, case
     assert decision.refusal_detail == (
         None if allowed else
-        access_control._TAINTED_WRITE_REFUSAL if case == "tainted_admin_operator" else
+        access_control._tainted_write_refusal() if case == "tainted_admin_operator" else
         "writes under skills/ require an untainted admin operator turn"
     )
     compatibility_decision = ToolRegistry().authorize_tool(
@@ -8152,6 +8372,39 @@ def test_research_proposal_write_refusal_names_actual_roots(
     assert "scratch/proposals/" not in denied_without_proposal.refusal_detail
 
 
+@pytest.mark.parametrize("ordinary_root_exists", [False, True])
+def test_tainted_research_proposal_refusal_never_offers_ordinary_scratch(
+    research_proposal_auth, tmp_path, ordinary_root_exists,
+):
+    auth, _, worktree = research_proposal_auth
+    auth.ifc_labels = _egress_shadow_auth().ifc_labels
+    ordinary_root = (
+        access_control.ensure_turn_scratch(tmp_path, "turn-one")
+        if ordinary_root_exists else None
+    )
+    token = set_current_turn(SimpleNamespace(
+        turn_id="turn-one", turn_scratch_path=ordinary_root, auth_context=auth,
+    ))
+    try:
+        decision = ToolRegistry().authorize_tool(
+            "write_file", auth, enforce=True, target_channel="state/live.md",
+        )
+        assert not decision.allowed
+        assert decision.reason == "write_blocked_by_untrusted_ingest"
+        assert "Scratch is not available in this turn" in decision.refusal_detail
+        assert f"`{worktree}`" in decision.refusal_detail
+        assert f"home-relative: `{worktree.relative_to(tmp_path)}`" in decision.refusal_detail
+        assert "Use scratch/" not in decision.refusal_detail
+        assert "scratch/turns/turn-one" not in decision.refusal_detail
+        assert not access_control._target_within_trigger_service_write_roots(
+            str(tmp_path / "scratch/turns/turn-one/x.md"),
+            auth.service_authority.sink_policy_for("write_file").destination,
+            auth_context=auth,
+        )
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.mark.parametrize("invalid", ["missing", "inactive", "owner", "path", "ingress", "context_only"])
 def test_research_proposal_requires_trusted_active_runtime_state(
     research_proposal_auth, invalid: str, tmp_path: Path,
@@ -9047,9 +9300,15 @@ async def test_read_scope_shadow_event_records_requested_and_resolved_target_via
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_site", ["resolved_read_target_from_arguments", "scratch_path_refusal_hint"],
+)
+@pytest.mark.parametrize("file_path", ["/memory/private.txt", "/scratch/private.txt"])
 async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure_site: str,
+    file_path: str,
 ) -> None:
     from langchain_core.messages import ToolMessage
 
@@ -9060,7 +9319,7 @@ async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setattr(
         access_control,
-        "resolved_read_target_from_arguments",
+        failure_site,
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("audit failed")),
     )
     monkeypatch.setattr("mimir.event_logger.log_event", lambda *_args, **_kwargs: asyncio.sleep(0))
@@ -9075,7 +9334,7 @@ async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
         return ToolMessage(content="ran", tool_call_id=request.tool_call["id"])
 
     middleware = BudgetGateMiddleware()
-    arguments = {"file_path": "/memory/private.txt"}
+    arguments = {"file_path": file_path}
     shadow = await middleware.awrap_tool_call(
         _tool_request(
             replace(_read_auth(), enforcement_enabled=False),
@@ -9190,7 +9449,7 @@ async def test_ifc_shadow_denial_records_one_bounded_redacted_causing_source(
         # not a shadow census or a destination identifier.
         assert not shadow.allowed and not shadow.is_shadow_decision
         assert shadow.reason == reason
-        assert shadow.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert shadow.refusal_detail == access_control._tainted_write_refusal()
         assert hard_events == [(reason, {
             "tool": tool_name, "sources": [{
                 "domain": "recent_activity",
@@ -9207,7 +9466,7 @@ async def test_ifc_shadow_denial_records_one_bounded_redacted_causing_source(
             denied = SinkGate.check_sink_flow(tool_name, target, labels, auth, enforce=enforce)
             assert not denied.allowed and not denied.is_shadow_decision
             assert denied.reason == reason
-            assert denied.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+            assert denied.refusal_detail == access_control._tainted_write_refusal()
         return
 
     events = [event for event in captured if event["reason"] == reason]
@@ -9238,7 +9497,7 @@ async def test_ifc_shadow_denial_records_one_bounded_redacted_causing_source(
     assert shadow_sink.reason == enforced_sink.reason == reason
     if tool_name == "write_file":
         assert not shadow_sink.is_shadow_decision
-        assert shadow_sink.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert shadow_sink.refusal_detail == access_control._tainted_write_refusal()
 
 
 @pytest.mark.asyncio
@@ -11037,7 +11296,7 @@ def test_repo_test_admits_self_trigger_only_and_refuses_monotonic_taint(
     clean_decision = decision(clean)
     assert clean_decision.allowed is False
     assert clean_decision.reason == "write_blocked_by_untrusted_ingest"
-    assert clean_decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert clean_decision.refusal_detail == access_control._tainted_write_refusal()
     trusted = replace(clean, sources=tuple(
         replace(source, integrity="trusted") if source.domain == "repository" else source
         for source in clean.sources
@@ -11053,7 +11312,7 @@ def test_repo_test_admits_self_trigger_only_and_refuses_monotonic_taint(
         blocked = decision(labels)
         assert blocked.allowed is False
         assert blocked.reason == "write_blocked_by_untrusted_ingest"
-        assert blocked.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert blocked.refusal_detail == access_control._tainted_write_refusal()
 
     for source in (
         untrusted_page,
@@ -11850,7 +12109,7 @@ def test_authorized_tainted_edit_and_shell_results_reply_only_to_originating_acp
         assert denied.allowed is False, (sink_name, denied.reason)
         if sink_name in {"write_file", "hands_edit", "hands_shell"}:
             assert denied.reason == "write_blocked_by_untrusted_ingest"
-            assert denied.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+            assert denied.refusal_detail == access_control._tainted_write_refusal()
         else:
             assert denied.reason == f"ifc_label_blocked:{category.value}"
 
@@ -14955,7 +15214,7 @@ def test_operator_binding_genuine_match_and_sink_is_shell_only(
     assert shell.reason == "ifc_allowed"
     assert file.allowed is False
     assert file.reason == "write_blocked_by_untrusted_ingest"
-    assert file.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert file.refusal_detail == access_control._tainted_write_refusal()
 
 
 @pytest.mark.parametrize(
@@ -19951,7 +20210,7 @@ async def test_tainted_turn_refuses_native_and_hands_shell_before_permission() -
         "shell_exec was refused before execution (ifc_label_blocked:shell_process)"
     )
     assert hands_result.status == "error"
-    assert str(hands_result.content).startswith(access_control._TAINTED_WRITE_REFUSAL)
+    assert str(hands_result.content).startswith(access_control._tainted_write_refusal())
     assert "Untrusted sources:" in str(hands_result.content)
     assert broker.calls == []
 
@@ -20055,7 +20314,7 @@ def test_stale_or_forged_hands_authorization_keeps_untrusted_ingest_veto(
 
     assert decision.allowed is False
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == access_control._tainted_write_refusal()
 
 
 def test_client_authorized_hands_shell_cannot_bypass_shadow_veto() -> None:
@@ -20092,7 +20351,7 @@ def test_client_authorized_hands_shell_cannot_bypass_shadow_veto() -> None:
     for decision in (allowed, refused):
         assert not decision.allowed and not decision.is_shadow_decision
         assert decision.reason == "write_blocked_by_untrusted_ingest"
-        assert decision.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == access_control._tainted_write_refusal()
 
 
 def test_non_hands_native_sink_inventory_keeps_untrusted_ingest_veto(
