@@ -11421,6 +11421,16 @@ class ToolRegistry:
                 is_shadow = True
                 would_block = True
 
+        refusal_detail = None
+        if reason == "read_scope":
+            try:
+                refusal_detail = scratch_path_refusal_hint(
+                    resolved_read_target_from_arguments(tool_name, arguments), auth_context,
+                )
+            except Exception as exc:
+                # Recovery guidance must never change the completed read decision.
+                log.warning("read scope refusal hint failed: %s", exc)
+
         auth = ToolAuthorization(
             tool_name=tool_name,
             decision=decision,
@@ -11439,11 +11449,7 @@ class ToolRegistry:
             ),
             flow_direction=flow_direction,
             repo_pr_action_scope=repo_pr_action_scope,
-            refusal_detail=(
-                scratch_path_refusal_hint(
-                    resolved_read_target_from_arguments(tool_name, arguments), auth_context,
-                ) if reason == "read_scope" else None
-            ),
+            refusal_detail=refusal_detail,
         )
 
         return finish(auth)

@@ -9045,9 +9045,15 @@ async def test_read_scope_shadow_event_records_requested_and_resolved_target_via
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_site", ["resolved_read_target_from_arguments", "scratch_path_refusal_hint"],
+)
+@pytest.mark.parametrize("file_path", ["/memory/private.txt", "/scratch/private.txt"])
 async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure_site: str,
+    file_path: str,
 ) -> None:
     from langchain_core.messages import ToolMessage
 
@@ -9058,7 +9064,7 @@ async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setattr(
         access_control,
-        "resolved_read_target_from_arguments",
+        failure_site,
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("audit failed")),
     )
     monkeypatch.setattr("mimir.event_logger.log_event", lambda *_args, **_kwargs: asyncio.sleep(0))
@@ -9073,7 +9079,7 @@ async def test_read_scope_audit_resolution_failure_cannot_change_live_decision(
         return ToolMessage(content="ran", tool_call_id=request.tool_call["id"])
 
     middleware = BudgetGateMiddleware()
-    arguments = {"file_path": "/memory/private.txt"}
+    arguments = {"file_path": file_path}
     shadow = await middleware.awrap_tool_call(
         _tool_request(
             replace(_read_auth(), enforcement_enabled=False),
