@@ -76,6 +76,20 @@ if [[ "${SUBCOMMAND[0]}" == gmail && "$POSITIONALS" -ne 1 ]]; then
   exit 2
 fi
 
+# Message reads use --format=full in the pinned gog; only thread reads take
+# --full verbatim. Translate after validation without widening accepted options.
+if [[ "${SUBCOMMAND[1]}" == get ]]; then
+  GOG_ARGS=()
+  for ARG in "$@"; do
+    if [[ "$ARG" == --full ]]; then
+      GOG_ARGS+=(--format=full)
+    else
+      GOG_ARGS+=("$ARG")
+    fi
+  done
+  set -- "${GOG_ARGS[@]}"
+fi
+
 if [[ "${SUBCOMMAND[0]}" == gmail ]]; then
   if [[ -n "${GOG_ACCOUNT:-}" ]]; then
     if [[ "$ACCOUNT_PROVIDED" -eq 0 ]]; then

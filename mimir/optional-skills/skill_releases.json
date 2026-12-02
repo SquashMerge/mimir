@@ -1,0 +1,16 @@
+{
+  "f5af5f1059aec4502ab3975e46adb971f445db01": {
+    "gmail-poller": {
+      "SKILL.md": "ef7f66fd7ce57ae02a6386f013c04c9434a4e6b29d23f7944b28e57a1f07825a",
+      "credentials.yaml": "4a08113a7ebece514b79dacd9d33260166c4002f93fc9c84850d7a79ab9c5b01",
+      "dockerfile.fragment": "d65beb93dfdf1b95fd4f03ce84af1bd419d92e14daf923dea4c69fc56886b890",
+      "pollers.json": "796833c4fba07200cf4cd4f2dec618c126e9291687fdd4556cec572dbc8160e3",
+      "scripts/poller.py": "79288e34f4780c59a7a8ef82fa6eeef4407cab34e635ac9b302647321b09a875",
+      "scripts/run-gog.sh": "f4221ecb19b0858fa2b28d295319527f9e56789d12e10b30658cc3f84e028f30",
+      "tests/conftest.py": "5df4b16fedf0d178373d2c2196d579d9571ecc0d7c5f1c394360b5b45a937c1a",
+      "tests/test_gmail_poller.py": "552e73d31f0477f31ce8e56e74c3c03ac79a0a237f0896d658d9e9982834325a",
+      "tests/test_run_gog.py": "5429a7e6817de871a50372d4fb1049f43258525e74ef34a741429f6aaf20c210",
+      "tests/test_triage.py": "1a17485747feddab2d16af8b8e30fb78e11ed317d10fc23a73c11fb077a654d1"
+    }
+  }
+}
