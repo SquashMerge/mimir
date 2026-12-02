@@ -700,6 +700,26 @@ def factory_record_archive_dir(home: Path) -> Path:
     return factory_records_dir(home) / "archive"
 
 
+def retained_factory_record_for_attempt(
+    child: Path, records: Sequence[FactoryRunRecord],
+) -> FactoryRunRecord | None:
+    """Find non-archived control-plane evidence that holds an attempt.
+
+    Callers must supply active records, never the archive listing. Retention is
+    independent of incidents, controller retirement, status, and elapsed time.
+    Match the issue as well as containment: a damaged/stale path must not release
+    the issue's recovery state, nor may a mismatched identity release its sandbox.
+    """
+    issue, separator, attempt = child.name.partition("-")
+    issue_id = int(issue) if separator and issue.isdecimal() and attempt.isdecimal() else None
+    resolved = child.resolve()
+    for record in records:
+        sandbox = Path(record.sandbox).resolve()
+        if record.issue_id == issue_id or sandbox == resolved or resolved in sandbox.parents:
+            return record
+    return None
+
+
 def _require_safe_directory(path: Path, *, create: bool) -> bool:
     absolute = path.absolute()
     chain = tuple(reversed((absolute, *absolute.parents)))

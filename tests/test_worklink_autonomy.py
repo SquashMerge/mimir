@@ -50,6 +50,7 @@ from mimir_cultivate.worklink.factory_state import (
 )
 from mimir_cultivate.worklink.dispatch_failures import (
     autonomous_dispatch_block_reason,
+    clear_operator_incident,
     dispatch_failure_state_dir,
     failure_state_transaction,
     load_failure_state,
@@ -83,8 +84,9 @@ def test_claude_factory_pruning_requires_descendant_proof_without_daemon_store(t
         status=None, observed_at=None, controller_phase="failed")
     monkeypatch.setattr(factory_store, "clear_prunable_runtime",
                         lambda *args: pytest.fail("Claude without a daemon store must not request store cleanup"))
-    assert not autonomy._prepare_factory_runtime_prune(attempt, [record])
-    assert autonomy._prepare_factory_runtime_prune(attempt, [replace(record, children_reaped=True)])
+    assert not autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
+    assert autonomy._prepare_factory_runtime_prune(
+        attempt, [], archived_factory_records=[replace(record, children_reaped=True)])
     assert not (attempt / ".factory-runtime").exists()
 
 
@@ -1365,7 +1367,7 @@ def test_prune_keeps_old_attempt_with_live_nested_factory(
 @pytest.mark.parametrize("phase", ["terminal", "failed", "stopped", "running"])
 @pytest.mark.parametrize("status", [None, "running", "completed"])
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_removes_old_attempt_with_verified_dead_unresumed_factory(
+def test_prune_holds_old_attempt_with_nonarchived_factory(
     tmp_path: Path, inner: bool, phase: str, status: str | None,
 ) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=3600)
@@ -1386,13 +1388,13 @@ def test_prune_removes_old_attempt_with_verified_dead_unresumed_factory(
     )
     save_factory_record(tmp_path, record)
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == [child]
-    assert not child.exists()
-    assert not manifest.exists()
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert child.exists()
+    assert manifest.read_text() == "{}"
 
 
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_retains_recently_stopped_factory_and_reports_deadline(
+def test_prune_retained_factory_reports_hold_once_per_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=10800)
@@ -1414,22 +1416,27 @@ def test_prune_retains_recently_stopped_factory_and_reports_deadline(
         autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)),
     )
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    for _ in range(3):
+        assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
     assert child.exists()
-    assert events == [("worklink_attempt_checkout_retained", {
+    assert events == [("worklink_factory_attempt_prune_held", {
+        "attempt_path": str(child),
         "issue_id": 841,
         "run_id": "chainlink-841",
         "attempt": 1,
-        "phase": "failed",
-        "status": "running",
-        "prunable_after": (observed + timedelta(seconds=86400)).isoformat(),
+        "reason": "factory record is not archived; archive-factory-run is required",
     })]
+    other = child.with_name("841-2")
+    other.mkdir()
+    os.utime(other, (0, 0))
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert [fields["attempt_path"] for _, fields in events] == [str(child), str(other)]
 
 
 @pytest.mark.parametrize("phase", ["failed", "stopped", "running"])
 @pytest.mark.parametrize("inside_window", [True, False])
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_dead_nonparked_factory_uses_observation_window(
+def test_prune_dead_nonparked_factory_retained_beyond_observation_window(
     tmp_path: Path, phase: str, inside_window: bool,
 ) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=3600, factory_resumable_retention_s=7200)
@@ -1446,15 +1453,13 @@ def test_prune_dead_nonparked_factory_uses_observation_window(
         observed_at=(datetime.now(UTC) - age).isoformat(),
     ))
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == (
-        [] if inside_window else [child]
-    )
-    assert child.exists() is inside_window
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert child.exists()
 
 
 @pytest.mark.parametrize("observed_at", [None, "not-a-time", "2026-10-11T23:00:00"])
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_bad_observation_falls_back_to_checkout_mtime(
+def test_prune_retained_factory_bad_observation_does_not_release_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observed_at: str | None,
 ) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=3600)
@@ -1472,18 +1477,9 @@ def test_prune_bad_observation_falls_back_to_checkout_mtime(
         autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)),
     )
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == [child]
-    assert events[:1] == [("worklink_attempt_retention_clock_fallback", {
-        "issue_id": 841, "run_id": "chainlink-841",
-    })]
-    # This fixture has no Git checkout. Missing checkouts now have a durable
-    # terminal preservation outcome rather than being silently skipped (#2214).
-    assert [name for name, _ in events] == [
-        "worklink_attempt_retention_clock_fallback", "worklink_attempt_preserved",
-    ]
-    assert events[1][1]["status"] == "unpreservable"
-    assert events[1][1]["failures"] == 1
-    assert events[1][1]["error"]
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert [name for name, _ in events] == ["worklink_factory_attempt_prune_held"]
+    assert child.exists()
     before = list(events)
     assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
     assert events == before
@@ -1526,6 +1522,126 @@ def runtime_prune_attempt(
         children_reaped=True,
     )
     return repo, child, record
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_prune_retained_failed_factory_survives_cleared_incident(
+    tmp_path, runtime_prune_attempt, monkeypatch, retired,
+):
+    from dataclasses import asdict
+    import hashlib
+    from mimir_cultivate.worklink import daemon_config, factory_store
+    from mimir_cultivate.worklink.daemon_sessions import ControllerRecord
+
+    repo, child, record = runtime_prune_attempt
+    record = replace(
+        record, controller_phase="failed",
+        observed_at=(datetime.now(UTC) - timedelta(days=30)).isoformat(),
+        session="ses_retained", opencode_session_id="ses_retained",
+        handle=LaunchHandle("opencode_daemon", "ses_retained", None,
+                           opencode_session_id="ses_retained", launch_generation="old-daemon"),
+    )
+    save_factory_record(tmp_path, record)
+    # Use real-shape live/retired controller evidence, in a fixture-owned daemon
+    # directory. Retirement proves quiescence, not release of the factory run.
+    root = tmp_path / "daemon"
+    monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
+    checkout = child / "checkout"
+    info = checkout.stat()
+    controller = ControllerRecord(
+        1, "00000000-0000-4000-8000-000000000001", record.issue_id, record.attempt,
+        "epic", "ses_retained", "old-daemon", str(checkout), info.st_dev, info.st_ino,
+        0, 0, [], "msg_input", "admitted", "failed", retired,
+        "verified" if retired else "none", 1, factory_run_id=record.run_id,
+    )
+    controller.validate()
+    key = hashlib.sha256(f"{checkout}:{record.issue_id}:{record.attempt}".encode()).hexdigest()
+    path = root / "sessions" / (f"{key}.ses_retained.retired.json" if retired else f"{key}.json")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(asdict(controller)))
+    manifest = Path(record.sandbox) / ".factory" / record.run_id / "run.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"story": "irreplaceable run state"}')
+    os.utime(child, (0, 0))
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    incident = record_failure(
+        state_dir, issue_id=record.issue_id, attempt=record.attempt,
+        exit_status=1, error="factory controller failed", log_path=None,
+        failure_kind="operator_required",
+    )
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    cleared = clear_operator_incident(
+        state_dir, record.issue_id, reason="resume retained factory",
+        signature=incident["signature"], occurrence_id=incident["occurrence_id"],
+    )
+    assert cleared["active"] is False
+    assert autonomous_dispatch_block_reason(state_dir, record.issue_id) is None
+    # Neither preservation nor worker-owned runtime cleanup may run while held.
+    preserve = autonomy._preserve_before_prune
+    clear_runtime = factory_store.clear_prunable_runtime
+    monkeypatch.setattr(autonomy, "_preserve_before_prune",
+                        lambda *a, **kw: pytest.fail("retained factory reached preservation"))
+    monkeypatch.setattr(factory_store, "clear_prunable_runtime",
+                        lambda *a: pytest.fail("retained runtime was touched"))
+    for _ in range(3):
+        assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert json.loads(manifest.read_text())["story"] == "irreplaceable run state"
+    assert (child / ".factory-runtime/data/store").read_text() == "retained runtime"
+    assert path.exists()
+    monkeypatch.setattr(autonomy, "_preserve_before_prune", preserve)
+    monkeypatch.setattr(factory_store, "clear_prunable_runtime", clear_runtime)
+    assert len(archive_worklink_factory_records(tmp_path, record.issue_id)) == 1
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == [child]
+    assert not manifest.exists()
+    assert path.exists()  # Controller evidence alone does not undo explicit release.
+
+
+def test_prune_incident_only_retention_mutation_is_killed(
+    tmp_path, runtime_prune_attempt, monkeypatch,
+):
+    def incident_only(child, records):
+        issue_id = int(child.name.split("-")[0])
+        return autonomous_dispatch_block_reason(dispatch_failure_state_dir(tmp_path), issue_id) is not None
+
+    monkeypatch.setattr(autonomy, "_hold_retained_factory_attempt", incident_only)
+    with pytest.raises(pytest.fail.Exception, match="retained factory reached preservation"):
+        test_prune_retained_failed_factory_survives_cleared_incident(
+            tmp_path, runtime_prune_attempt, monkeypatch, retired=True)
+
+
+def test_prune_runtime_direct_call_holds_nonarchived_factory(runtime_prune_attempt, monkeypatch):
+    from mimir_cultivate.worklink import factory_store
+
+    _, child, record = runtime_prune_attempt
+    monkeypatch.setattr(factory_store, "clear_prunable_runtime",
+                        lambda *a: pytest.fail("retained runtime was touched"))
+    assert not autonomy._prepare_factory_runtime_prune(child, [record])
+    assert child.exists()
+
+
+def test_prune_runtime_retained_guard_mutation_is_killed(runtime_prune_attempt, monkeypatch):
+    original = autonomy._prepare_factory_runtime_prune
+    source = textwrap.dedent(inspect.getsource(original))
+    guard = "if _hold_retained_factory_attempt(child, factory_records):\n        return False"
+    assert source.count(guard) == 1
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(guard, guard.replace("return False", "return True")),
+                 "<retained-prune-mutant>", "exec"), namespace)
+    monkeypatch.setattr(autonomy, original.__name__, namespace[original.__name__])
+    with pytest.raises(AssertionError):
+        test_prune_runtime_direct_call_holds_nonarchived_factory(runtime_prune_attempt, monkeypatch)
+
+
+def test_prune_retained_hold_decision_mutation_is_killed(runtime_prune_attempt, monkeypatch):
+    original = autonomy._hold_retained_factory_attempt
+    source = textwrap.dedent(inspect.getsource(original))
+    assert source.count("return True") == 1
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace("return True", "return False"),
+                 "<retained-hold-mutant>", "exec"), namespace)
+    monkeypatch.setattr(autonomy, original.__name__, namespace[original.__name__])
+    with pytest.raises(pytest.fail.Exception, match="retained runtime was touched"):
+        test_prune_runtime_direct_call_holds_nonarchived_factory(runtime_prune_attempt, monkeypatch)
 
 
 def test_prune_archived_verified_dead_reaped_runtime(
@@ -1682,7 +1798,7 @@ def test_reclaimed_prune_direct_call_holds_until_operator_repair(
     monkeypatch.setattr(factory_store, "clear_prunable_runtime", lambda path: calls.append(path))
     events = []
     monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
-    assert not autonomy._prepare_factory_runtime_prune(child, [record])
+    assert not autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[record])
     assert not autonomy._prepare_factory_runtime_prune(child, [])
     assert calls == []
     assert [name for name, _ in events] == ["reclaimed_attempt_needs_operator"]
@@ -1690,12 +1806,12 @@ def test_reclaimed_prune_direct_call_holds_until_operator_repair(
     # are rechecked each sweep; report suppression is not a permanent prune ban.
     monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
         mimir_uid=os.geteuid(), worklink_uid=os.geteuid() + 100, worklink_gid=os.getegid()))
-    assert autonomy._prepare_factory_runtime_prune(child, [record])
+    assert autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[record])
     assert calls == [child]
     # Even a later re-reclamation at this path cannot emit twice in this daemon.
     monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(
         mimir_uid=os.geteuid(), worklink_uid=os.geteuid() + 100, worklink_gid=os.getegid() + 100))
-    assert not autonomy._prepare_factory_runtime_prune(child, [record])
+    assert not autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[record])
     assert [name for name, _ in events] == ["reclaimed_attempt_needs_operator"]
 
 
@@ -1754,20 +1870,16 @@ def test_prune_runtime_refusal_logs_reason_changes_and_recovery(
     tmp_path: Path, runtime_prune_attempt: tuple[Path, Path, FactoryRunRecord],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, child, record = runtime_prune_attempt
+    _, child, record = runtime_prune_attempt
     events = []
     monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **fields: events.append((name, fields)))
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
-    save_factory_record(tmp_path, replace(record, children_reaped=False))
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
-    save_factory_record(tmp_path, record)
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == [child]
-    # Recreating the same path must not inherit the old refusal suppression.
-    (child / ".factory-runtime").mkdir(parents=True)
-    os.utime(child, (0, 0))
-    save_factory_record(tmp_path, replace(record, children_reaped=False))
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert not autonomy._prepare_factory_runtime_prune(child, [])
+    unreaped = replace(record, children_reaped=False)
+    assert not autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[unreaped])
+    assert not autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[unreaped])
+    assert autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[record])
+    # A later refusal at the same path must not inherit old edge suppression.
+    assert not autonomy._prepare_factory_runtime_prune(child, [], archived_factory_records=[unreaped])
 
     runtime_events = [(name, fields) for name, fields in events
                       if name.startswith("worklink_factory_runtime_prune_")]
@@ -1890,7 +2002,7 @@ def test_prune_refuses_unreadable_archived_record(
 
 
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_does_not_extend_checkout_for_another_attempt(tmp_path: Path) -> None:
+def test_prune_retained_factory_holds_issue_even_with_mismatched_attempt(tmp_path: Path) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=3600)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1906,14 +2018,15 @@ def test_prune_does_not_extend_checkout_for_another_attempt(tmp_path: Path) -> N
     )
     save_factory_record(tmp_path, record)
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == [child]
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert child.exists()
 
 
 @pytest.mark.parametrize("status", [None, "completed", "blocked", "partial"])
-@pytest.mark.parametrize("minutes,retained", [(5, True), (15, False)])
+@pytest.mark.parametrize("minutes", [5, 15])
 @pytest.mark.usefixtures("factory_process_ticks")
-def test_prune_stopped_factory_waits_for_grace_floor(
-    tmp_path: Path, status: str | None, minutes: int, retained: bool,
+def test_prune_stopped_factory_retained_beyond_grace_floor(
+    tmp_path: Path, status: str | None, minutes: int,
 ) -> None:
     _write_worklink_yaml(tmp_path, reaper_ttl_s=3600)
     repo = tmp_path / "repo"
@@ -1927,8 +2040,8 @@ def test_prune_stopped_factory_waits_for_grace_floor(
         observed_at=(datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(),
     ))
 
-    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == ([] if retained else [child])
-    assert child.exists() is retained
+    assert autonomy.prune_stale_attempt_checkouts_for_home(tmp_path, repo=repo) == []
+    assert child.exists()
 
 
 @pytest.mark.usefixtures("factory_process_ticks")
