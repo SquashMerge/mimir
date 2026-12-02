@@ -126,6 +126,14 @@ def test_history_file_defaults_are_released_for_both_pollers(name):
         assert {"repo_restore_file", "repo_file_at_revision"} <= set(capabilities)
 
 
+def test_github_poller_delete_guidance_and_capability():
+    text = (SKILLS / "github-poller/SKILL.md").read_text()
+    assert "`repo_delete_paths(repository, pull_request, paths)`" in text
+    assert "Do not\nescalate supported file removals" in text
+    manifest = json.loads((SKILLS / "github-poller/pollers.json").read_text())
+    assert "repo_delete_paths" in manifest["pollers"][0]["authority"]["capabilities"]
+
+
 def test_ci_remediation_guidance_reports_unrelated_failures():
     from mimir_cultivate.repository import repo_checkout, repo_diff
 

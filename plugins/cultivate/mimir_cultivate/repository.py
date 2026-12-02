@@ -43,6 +43,7 @@ class RepositoryTestSuite:
     selector_suffixes: tuple[str, ...] = ()
     legs: tuple[RepositoryTestLeg, ...] = ()
     setup: tuple[RepositoryTestLeg, ...] = ()
+    tier: str = "medium"
 
 
 @dataclass(frozen=True)
@@ -224,7 +225,7 @@ def _parse_test_suites(
             raise ValueError(f"{suite_label} must be a mapping")
         if "name" not in item:
             raise ValueError(f"{suite_label} missing required field(s): name")
-        if set(item) - {"name", "command", "legs", "setup", "default", "selector_prefixes", "selector_suffixes"}:
+        if set(item) - {"name", "command", "legs", "setup", "default", "selector_prefixes", "selector_suffixes", "tier"}:
             raise ValueError(f"{suite_label} contains unknown fields")
         if "command" not in item and "legs" not in item:
             raise ValueError(f"{suite_label} missing required field(s): command or legs")
@@ -304,7 +305,10 @@ def _parse_test_suites(
             selectors[field] = tuple(entries)
         names.add(name)
         has_default = has_default or default
-        suites.append(RepositoryTestSuite(name, command, default, **selectors, **steps))
+        tier = item.get("tier", "medium")
+        if not isinstance(tier, str) or tier not in {"medium", "large"}:
+            raise ValueError(f"{suite_label}.tier must be medium or large")
+        suites.append(RepositoryTestSuite(name, command, default, **selectors, **steps, tier=tier))
     return tuple(suites)
 
 
@@ -434,13 +438,14 @@ _HEAD_SHA = re.compile(r"[0-9a-f]{40}")
 _WRITE_OPERATIONS = frozenset({
     "pr_submit_review", "pr_comment", "pr_rerequest_review",
     "pr_edit_body",
-    "repo_restore_file", "repo_stage", "repo_commit", "repo_push", "unsupported_operation",
+    "repo_restore_file", "repo_delete_paths", "repo_stage", "repo_commit", "repo_push", "unsupported_operation",
 })
 _OPERATION_ACTION = {
     "pr_metadata": RepoPRAction.INSPECT.value,
     "repo_status": RepoPRAction.INSPECT.value,
     "repo_file_at_revision": RepoPRAction.INSPECT.value,
     "repo_restore_file": RepoPRAction.WRITE.value,
+    "repo_delete_paths": RepoPRAction.COMMIT.value,
     "repo_test": RepoPRAction.TEST.value,
     "pr_submit_review": RepoPRAction.PR_REVIEW.value,
     "pr_comment": RepoPRAction.PR_COMMENT.value,
@@ -532,6 +537,7 @@ def _effect_result(operation: str) -> str:
         "pr_rerequest_review": "review_rerequested",
         "repo_stage": "staged",
         "repo_restore_file": "restored",
+        "repo_delete_paths": "deleted",
         "repo_commit": "committed",
         "repo_push": "pushed",
     }.get(operation, "ok")
@@ -3709,6 +3715,7 @@ _DEFAULT_GIT = Path("/usr/bin/git")
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _DEFAULT_OUTPUT_BYTES = 1_048_576
 _MAX_PATHS = 256
+_MAX_DELETE_PATHS = 50
 _MAX_MESSAGE_BYTES = 64 * 1024
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _REF_RE = re.compile(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -3863,6 +3870,12 @@ class GitOperationResult:
     stderr: str = ""
 
 
+@dataclass(frozen=True)
+class GitDeleteResult(GitOperationResult):
+    deleted_paths: tuple[str, ...] = ()
+    status: str = ""
+
+
 def _git_failure_detail(result: GitProcessResult) -> str:
     """Return all scrubbed Git diagnostics, or an explicit silent-failure reason."""
     detail = "\n".join(
@@ -3901,6 +3914,11 @@ class GitUnmerged:
 
 @dataclass(frozen=True)
 class GitStage:
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GitDeletePaths:
     paths: tuple[str, ...]
 
 
@@ -3964,7 +3982,7 @@ class GitPush:
 
 
 GitOperation: TypeAlias = (
-    GitFetch | GitStatus | GitDiff | GitUnmerged | GitStage | GitCommit
+    GitFetch | GitStatus | GitDiff | GitUnmerged | GitStage | GitDeletePaths | GitCommit
     | GitMerge | GitMergeAbort | GitRebase | GitRebaseAbort
     | GitRevert | GitRevertAbort | GitPush
 )
@@ -4838,6 +4856,61 @@ class RepoGitTools:
         if pending:
             self._command(("add", "--", *pending))
 
+    def _delete_path_refusal(self, path: str) -> str | None:
+        """Preflight one literal index leaf without following a symlink target."""
+        try:
+            _validate_path(path)
+        except GitRefusal:
+            return "must be a literal checkout-relative path without traversal"
+        parts = path.split("/")
+        if any(part in {"", ".", ".."} for part in parts) or any(
+            token in path for token in "*?[]"
+        ):
+            return "globs and noncanonical paths are forbidden"
+        if any(part.lower() == ".git" for part in parts):
+            return ".git paths are forbidden"
+        # Never follow parent links, even when they point back into the lease.
+        parent = self._root
+        for part in parts[:-1]:
+            parent = parent / part
+            if parent.is_symlink() or not parent.is_dir():
+                return "parent must be a checkout directory, not a symlink"
+        entry = self._command((
+            "ls-files", "--stage", "-z", "--", _validate_path(path),
+        )).stdout
+        if not entry:
+            return "not a tracked file (untracked and ignored files are forbidden)"
+        match = re.fullmatch(r"(100644|100755|120000) [0-9a-f]{40} 0\t([^\x00]+)\x00", entry)
+        if match is None or match.group(2) != path:
+            return "must be a tracked regular file or symlink, not a directory, submodule or conflict"
+        try:
+            mode = (self._root / path).lstat().st_mode
+        except OSError:
+            return "working-tree file is unavailable"
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            return "working-tree path must be a regular file or symlink"
+        return None
+
+    def _delete_paths(self, paths: tuple[str, ...]) -> GitDeleteResult:
+        if not isinstance(paths, tuple) or not paths or len(paths) > _MAX_DELETE_PATHS:
+            raise GitRefusal("invalid_paths", "delete requires between 1 and 50 explicit paths")
+        if any(not isinstance(path, str) for path in paths) or len(set(paths)) != len(paths):
+            raise GitRefusal("invalid_paths", "delete paths must be unique strings")
+        refusals = []
+        for path in paths:
+            reason = self._delete_path_refusal(path)
+            if reason is not None:
+                refusals.append(f"{path!r}: {reason}")
+        # No mutation before every requested path passes. One Git rm also holds
+        # the index lock for the complete batch; never remove paths in a loop.
+        if refusals:
+            raise GitRefusal("invalid_delete_paths", "; ".join(refusals))
+        pathspecs = tuple(_validate_path(path) for path in paths)
+        self._command(("rm", "--dry-run", "-f", "--", *pathspecs))
+        result = self._command(("rm", "-f", "--", *pathspecs))
+        status = self._command(("status", "--porcelain=v2", "-z", "--untracked-files=all"))
+        return GitDeleteResult(True, "ok", result.stdout, result.stderr, paths, status.stdout)
+
     def _ci_remediation_authorizations(self) -> dict[str, dict[str, Any]]:
         """Read authority only from forge comments and existing author attestation."""
         from .forge import _author_verdict, _client, _live_pr_head
@@ -5029,6 +5102,9 @@ class RepoGitTools:
             paths = _validated_paths(operation.paths, required=True)
             self._stage(paths)
             result = GitProcessResult(0)
+        elif isinstance(operation, GitDeletePaths):
+            self._require("repo_delete_paths", RepoPRAction.COMMIT)
+            return self._delete_paths(operation.paths)
         elif isinstance(operation, GitCommit):
             self._require("repo_commit", RepoPRAction.WRITE, RepoPRAction.COMMIT)
             paths = _validated_paths(operation.paths, required=True)
@@ -5045,6 +5121,7 @@ class RepoGitTools:
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                "--no-renames",
             )).stdout.split("\x00")))
             if not staged_before.issubset(paths):
                 raise GitRefusal(
@@ -5056,6 +5133,7 @@ class RepoGitTools:
             self._stage(paths)
             staged_after = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                "--no-renames",
             )).stdout.split("\x00")))
             if (not staged_after and not conflict_resolution) or not staged_after.issubset(paths):
                 raise GitRefusal(
@@ -5691,6 +5769,8 @@ class ProjectTestResult:
     full_suite_evidence: bool = False
     setup: tuple[dict[str, object], ...] = ()
     failed_setup: str | None = None
+    signal: str | None = None
+    hint: str = ""
 
 
 @dataclass(frozen=True)
@@ -5700,6 +5780,33 @@ class _ResolvedTestLeg:
     env: tuple[tuple[str, str], ...] = ()
     default_paths: tuple[str, ...] = ()
     is_setup: bool = False
+    tier: str = "medium"
+
+
+def _focused_rust(selected: tuple[str, ...], legs: tuple[_ResolvedTestLeg, ...]) -> bool:
+    # Setup steps (#2287) are never test legs; classify only the test legs.
+    test_legs = [leg for leg in legs if not leg.is_setup]
+    return bool(selected) and bool(test_legs) and all(
+        Path(leg.command[0]).name == "cargo" and leg.command[1:3] == ("nextest", "run")
+        for leg in test_legs
+    )
+
+
+def _test_killed_signal(result: CollectedExecutionResult) -> str | None:
+    # Explicit timeout telemetry wins over signals from our own termination.
+    if result.timed_out or result.exit_code in {None, 0}:
+        return None
+    number = -result.exit_code if result.exit_code < 0 else result.exit_code - 128
+    if result.exit_code == 101 or not 1 <= number <= 64:
+        # Cargo exits 101 when rustc was killed, rather than propagating -signal.
+        match = re.search(rb"\bsignal:\s*(\d+)\b", result.stderr + b"\n" + result.stdout)
+        if match is None:
+            return None
+        number = int(match[1])
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
 
 
 ContainedRunner = Callable[..., Awaitable[CollectedExecutionResult]]
@@ -5839,14 +5946,14 @@ def _configured_command(
     }
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
     resolved_legs = tuple(
-        _resolve_test_leg(leg, root, env, selectors, legacy, source)
+        replace(_resolve_test_leg(leg, root, env, selectors, legacy, source), tier=chosen.tier)
         for leg in configured_legs
     )
     setup = tuple(
-        replace(_resolve_test_leg(step, root, env, (), legacy, source), is_setup=True)
+        replace(_resolve_test_leg(step, root, env, (), legacy, source), is_setup=True, tier=chosen.tier)
         for step in chosen.setup
     )
-    if chosen.legs or setup:
+    if chosen.legs or setup or chosen.tier != "medium":
         return (*setup, *resolved_legs), env, source, chosen.name, chosen == default
     return resolved_legs[0].command, dict(resolved_legs[0].env), source, chosen.name, chosen == default
 
@@ -6261,7 +6368,7 @@ def _lease_test_result(
         raise RuntimeError("project test lease start telemetry is invalid")
     return replace(
         result, stderr=before + output,
-        timed_out=result.timed_out or result.exit_code in {124, 137},
+        timed_out=result.timed_out or result.exit_code == 124,
     ), started - launched
 
 
@@ -6426,6 +6533,7 @@ class _PreparedProjectTest:
     conflict_resolution: bool
     node_inventory: frozenset[str]
     scrubber: SensitiveMaterialScrubber
+    local_slot: Any = None
 
 
 def _repo_test_failure_detail(exc: BaseException) -> str:
@@ -6648,11 +6756,23 @@ class RepoProjectTests:
                 detail=_repo_test_failure_detail(exc),
             ) from exc
 
+        local_slot = None
+        if _focused_rust(selected, legs):
+            from .worklink.jobs import LocalJobSlot, local_job_key
+
+            try:
+                local_slot = LocalJobSlot(local_job_key(), legs[0].tier)
+            except (OSError, ValueError):
+                await _checkout_io(checkout.close)
+                raise ProjectTestRefusal(
+                    "test_scheduler_unavailable", "local compile scheduler unavailable",
+                    execution_started=False, fixed_message=True,
+                ) from None
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
             paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
             command_source, suite_name, is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
-            node_inventory, scrubber,
+            node_inventory, scrubber, local_slot,
         )
 
     async def execute_prepared(
@@ -6702,6 +6822,9 @@ class RepoProjectTests:
                 "test_snapshot_cleanup_failed", "project test snapshot cleanup failed",
                 execution_started=execution_started, fixed_message=True, detail=detail,
             ) from exc
+        else:
+            if prepared.local_slot is not None:
+                prepared.local_slot.close()
 
     async def _execute_prepared(
         self, prepared: _PreparedProjectTest, *, record_evidence: bool,
@@ -6720,13 +6843,9 @@ class RepoProjectTests:
         node_inventory, scrubber = prepared.node_inventory, prepared.scrubber
         retained = isinstance(scope, RetainedFactoryScope)
         scrubber.add_path(checkout.path)
-        # Focused Rust tests follow the builder policy: no host heavy lease.
+        # Focused Rust uses the same local slots as builders, not a host lease.
         # Other toolchains and selector-free/full runs retain their lease.
-        focused_rust = bool(selected) and all(
-            Path(leg.command[0]).name == "cargo"
-            and leg.command[1:3] == ("nextest", "run")
-            for leg in legs if not leg.is_setup
-        )
+        focused_rust = _focused_rust(selected, legs)
         leased = bool(lease_environment) and not focused_rust
         if leased and not (checkout.path / "scripts/heavy_run.sh").is_file():
             await safe_log_event(
@@ -6774,6 +6893,10 @@ class RepoProjectTests:
         setup_summaries: list[dict[str, object]] = []
         deadline: float | None = None
         try:
+            if focused_rust:
+                # Admission precedes the first leg and its timeout budget. Hold
+                # the slot across all legs, until contained cleanup completes.
+                await prepared.local_slot.acquire(job_checkpoint)
             for leg, paths, widened_files, prepared_leg in zip(
                 legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
             ):
@@ -6865,6 +6988,7 @@ class RepoProjectTests:
                     if widened_files:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
+                    killed_signal = _test_killed_signal(result)
                     summaries = setup_summaries if leg.is_setup else leg_summaries
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -6872,10 +6996,11 @@ class RepoProjectTests:
                         "pytest_summary": None if leg.is_setup else _pytest_terminal_summary(result.stdout),
                         "failing_node_ids": (
                             (pytest_failure_summary(result.stdout, node_inventory) or {})
-                            if not leg.is_setup else {}
+                            if not leg.is_setup and killed_signal is None else {}
                         ).get("failing", [])[:_RETURN_FAILING_NODES],
                         "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
                         "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
+                        "signal": killed_signal,
                     })
                     if result.exit_code != 0 or result.timed_out or result.output_overflow:
                         break
@@ -6926,6 +7051,16 @@ class RepoProjectTests:
             leg.name
             if result.exit_code != 0 or result.timed_out or result.output_overflow else None
         ), **setup_report}
+        killed_signal = _test_killed_signal(result)
+        if killed_signal is not None:
+            return ProjectTestResult(
+                False, "test_killed", result.exit_code, stdout, stderr,
+                command, command_source, **truncation, **leg_report,
+                signal=killed_signal,
+                hint="Likely memory pressure, not a test failure. Check the shared per-home "
+                     "compile concurrency bound (medium: one of two slots; large: both slots).",
+                git_context=_git_execution_context(),
+            )
         if result.timed_out:
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
@@ -7942,7 +8077,7 @@ async def _queue_repo_test_locked(
     if pending is not None:
         if (pending.record["suite"] == suite_name and pending.record["selectors"] == list(selected)
                 and pending.record["head_sha"] == head):
-            return registry.queued(pending)
+            return _queued_test_status(registry, pending)
         raise RepoTestPendingRefusal(pending.job_id)
     auth = runtime.context
     ctx = get_current_turn()
@@ -8051,7 +8186,7 @@ async def _queue_repo_test_locked(
             raise RepoTestPendingRefusal(pending.job_id)
         for existing in tuple(registry.jobs.values()):
             if existing.record["key"] == key and existing.record["status"] == "queued":
-                return registry.queued(existing)
+                return _queued_test_status(registry, existing)
         starting_turn_id = getattr(ctx, "turn_id", None)
         binding = (None if retained else
                    bind_repo_test_grant(auth, scope, state, starting_turn_id, tested_head=head))
@@ -8069,6 +8204,13 @@ async def _queue_repo_test_locked(
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
         )
         handed_off = True
+        if prepared.local_slot is not None:
+            prepared.local_slot.poll()
+            registry.save(
+                registry.jobs[queued["job_id"]],
+                queue_position=prepared.local_slot.position, tier=prepared.local_slot.tier,
+            )
+            queued = _queued_test_status(registry, registry.jobs[queued["job_id"]])
         return queued
     except (OSError, RuntimeError, ValueError) as exc:
         if isinstance(exc, ProjectTestRefusal):
@@ -8085,6 +8227,14 @@ async def _queue_repo_test_locked(
     finally:
         if not handed_off:
             await executor.close_prepared(prepared, execution_started=False)
+
+
+def _queued_test_status(registry: Any, job: Any) -> dict[str, Any]:
+    result = registry.queued(job)
+    for name in ("queue_position", "tier"):
+        if name in job.record:
+            result[name] = job.record[name]
+    return result
 
 
 @tool
@@ -8480,6 +8630,25 @@ def repo_stage(
 
 
 @tool
+def repo_delete_paths(
+    repository: str,
+    pull_request: int,
+    paths: tuple[str, ...],
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Delete 1..50 tracked regular files or symlinks from the active PR checkout and index.
+
+    Requires repo.commit for this PR; unavailable to review-only or retained
+    factory scopes. Use for review-requested removals, then repo_commit listing
+    every staged path, including deletions. Paths must be literal checkout-relative
+    file names: no absolute paths, traversal, globs, directories, untracked/ignored
+    files, submodules or .git paths. Invalid batches change nothing and report a
+    reason for each refused path. Returns deleted_paths and porcelain-v2 Git status.
+    """
+    return _execute(runtime, repository, pull_request, GitDeletePaths(paths))
+
+
+@tool
 def repo_commit(
     repository: str,
     pull_request: int,
@@ -8490,6 +8659,9 @@ def repo_commit(
 ) -> dict[str, Any]:
     """Stage explicit paths and commit them with server-owned Git identity.
 
+    Include every staged path, including paths deleted by repo_delete_paths.
+    Already-staged deletions are committed without trying to re-add missing files;
+    Git commit evidence names the deleted paths.
     On a retained Worklink remediation turn, ``repository`` is the retained
     run's repository and ``pull_request`` is the incident's Chainlink issue id.
     For pr_mergeability_conflicting, supply one conflict_evidence entry per
@@ -8660,6 +8832,7 @@ REPO_TOOLS = tuple(_bind_injected_runtime(repo_tool) for repo_tool in (
     repo_diff,
     repo_file_at_revision,
     repo_restore_file,
+    repo_delete_paths,
     repo_unmerged,
     repo_stage,
     repo_commit,
@@ -8680,7 +8853,7 @@ __all__ = [
     "list_pr_lease_recovery", "restore_pr_lease_recovery",
     "RepoGitTools", "RepoProjectTests", "GitRefusal", "ProjectTestRefusal",
     "GitFetch", "GitStatus", "GitDiff", "GitUnmerged", "GitStage",
-    "GitCommit", "GitMerge", "GitMergeAbort", "GitRebase",
+    "GitDeletePaths", "GitDeleteResult", "GitCommit", "GitMerge", "GitMergeAbort", "GitRebase",
     "GitRebaseAbort", "GitRevert", "GitRevertAbort", "GitPush",
     "GitOperationResult", "ProjectTestResult", "REPO_TOOLS",
     "hardened_git_command", "retained_factory_git_runner",
