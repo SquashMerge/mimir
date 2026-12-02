@@ -2337,10 +2337,38 @@ def _conflict_commit_evidence():
     ),)
 
 
-def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(tmp_path: Path) -> None:
+def _resume_with_stale_fetched_base(scope, state):
+    from mimir_cultivate.repository import _METADATA, _metadata, recover_pr_checkout_lease
+
+    lease = state.checkout_lease
+    old_base = _git(lease.path, "rev-parse", f"{scope.observed_base_sha}^")
+    assert old_base != scope.observed_base_sha
+    assert _git(lease.path, "merge-base", old_base, scope.observed_base_sha) == old_base
+    # Persist an older fetched base, while retaining the current scope binding.
+    # Actually recover it so neither a fresh checkout nor equal fixture values
+    # can mask a merge/rebase that accidentally uses checkout_lease.base_sha.
+    stale = replace(lease, base_sha=old_base, verified_base_sha=None)
+    (lease.path / _METADATA).write_text(json.dumps(_metadata(stale)))
+    resumed_state = RepoReviewState(scope)
+    resumed = recover_pr_checkout_lease(
+        lease.path, scope, owner=scope.principal,
+        lease_root=lease.lease_root, review_state=resumed_state,
+    )
+    assert resumed.recovered
+    assert resumed.path == lease.path
+    assert resumed.base_sha == old_base != scope.observed_base_sha
+    return resumed_state
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(
+    tmp_path: Path, resumed: bool,
+) -> None:
     from mimir_cultivate.repository import repo_file_at_revision, repo_restore_file
 
     _, scope, state, _ = _two_sided_conflict_tools(tmp_path)
+    if resumed:
+        state = _resume_with_stale_fetched_base(scope, state)
     lease = state.checkout_lease
     calls = []
 
@@ -2354,8 +2382,18 @@ def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(tmp_path: 
     with pytest.raises(GitRefusal) as conflict:
         tools.execute(GitMerge())
     assert conflict.value.code == "merge_conflict"
-    assert _git(lease.path, "rev-parse", "MERGE_HEAD") == scope.observed_base_sha == lease.base_sha
+    assert _git(lease.path, "rev-parse", "MERGE_HEAD") == scope.observed_base_sha
     assert next(argv for argv in calls if "merge" in argv)[-1] == scope.observed_base_sha
+    assert any(
+        argv[-3:] == ("merge-base", scope.observed_head_sha, scope.observed_base_sha)
+        for argv in calls
+    )
+    assert state.conflict_merge.base == scope.observed_base_sha
+    assert state.conflict_merge.original_head == scope.observed_head_sha
+    assert state.conflict_merge.pr_paths == frozenset({"tracked.txt"})
+    assert state.conflict_merge.conflicted_paths == frozenset({"tracked.txt"})
+    if resumed:
+        assert lease.base_sha != state.conflict_merge.base
     assert any(
         "fetch" in argv and argv[-1] == scope.observed_base_sha for argv in calls
     )
@@ -2384,6 +2422,37 @@ def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(tmp_path: 
         repo_file_at_revision.func(
             scope.canonical_repo, scope.pr_number, unrelated, "tracked.txt", runtime=runtime,
         )
+
+
+def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    state = _resume_with_stale_fetched_base(scope, state)
+    lease = state.checkout_lease
+    stale_base = lease.base_sha
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    assert RepoGitTools(state, runner=runner).execute(GitRebase()).ok
+    assert next(argv for argv in calls if "rebase" in argv)[-3:] == (
+        "rebase", "--", scope.observed_base_sha,
+    )
+    assert _git(lease.path, "rev-parse", "HEAD^") == scope.observed_base_sha != stale_base
+    assert _git(lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
+    assert lease.base_sha == lease.verified_base_sha == scope.observed_base_sha
+    assert (lease.path / "main.txt").read_text() == "new main work\n"
+    assert (lease.path / "tracked.txt").read_text() == "pull request\n"
+    page = repo_file_at_revision.func(
+        scope.canonical_repo, scope.pr_number, scope.observed_base_sha,
+        "main.txt", runtime=_history_runtime(scope, state),
+    )
+    assert page["content"] == "new main work\n"
 
 
 @pytest.mark.parametrize("event,operation", [
