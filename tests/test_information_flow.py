@@ -203,7 +203,7 @@ def test_authorization_vetoes_tainted_live_file_paths(
     )
     assert not decision.allowed and decision.enforcement_enabled
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("relative", [
@@ -234,7 +234,7 @@ def test_tainted_proposal_writes_are_allowed_but_checkout_writes_are_denied(
             assert not decision.allowed and decision.enforcement_enabled
             assert not decision.is_shadow_decision
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
         else:
             # Scratch is exempt from the ingest write veto, not this fixture's
             # independent private-source confidentiality rule.
@@ -266,7 +266,7 @@ def test_scratch_write_exception_requires_resolved_home_containment(
         assert not denied.allowed and denied.enforcement_enabled
         assert not denied.is_shadow_decision
         assert denied.reason == "write_blocked_by_untrusted_ingest"
-        assert denied.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+        assert denied.refusal_detail == ac._tainted_write_refusal()
 
         clean = _labels(integrity=Integrity.TRUSTED)
         clean_auth = replace(_auth(roles=("admin",)), ifc_labels=clean,
@@ -336,7 +336,7 @@ def test_tainted_looping_symlink_authorization_fails_closed(
     )
     assert not decision.allowed and decision.enforcement_enabled
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == ac._tainted_write_refusal()
     assert loop.is_symlink()
 
 
@@ -1467,7 +1467,7 @@ def test_operator_runtime_ingress_admits_scoped_forge(
             assert not denied.allowed and denied.enforcement_enabled
             assert not denied.is_shadow_decision
             assert denied.reason == "write_blocked_by_untrusted_ingest"
-            assert denied.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert denied.refusal_detail == ac._tainted_write_refusal()
 
 
 def test_clean_operator_runtime_ingress_can_use_required_sinks_under_enforcement(
@@ -1660,7 +1660,7 @@ def test_untrusted_ingest_recloses_operator_action_sinks_but_not_reply(
             assert decision.refusal_detail is None
         else:
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
 
     reply = ToolRegistry().authorize_tool(
         "send_message", auth, enforce=True, target_channel=event.channel_id,
@@ -1754,7 +1754,7 @@ def test_untrusted_ingest_can_reach_only_server_configured_operator_channel(
                 assert external_content_sink.refusal_detail is None
             else:
                 assert external_content_sink.reason == "write_blocked_by_untrusted_ingest"
-                assert external_content_sink.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+                assert external_content_sink.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("trigger", ["poller", "scheduled_tick", "saga_session_end"])
@@ -3271,7 +3271,7 @@ def test_poller_payload_cannot_bypass_active_sink_ifc(
         else f"ifc_label_blocked:{sink_category}"
     )
     if tool_name == "write_file":
-        assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == ac._tainted_write_refusal()
     elif tool_name == "shell_exec":
         assert decision.refusal_detail is None
     assert decision.reason == expected_reason
@@ -4846,7 +4846,7 @@ def test_mapped_shell_result_informational_only_without_failure_or_provenance(
             assert decision.refusal_detail is None
         else:
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 def test_operator_bounded_shell_result_remains_untrusted_informational() -> None:
@@ -5994,7 +5994,7 @@ def test_persistent_writes_are_ifc_gated_not_merely_admin_gated(
         else f"ifc_label_blocked:{sink_category.value}"
     )
     if sink_category is SinkCategory.SAGA:
-        assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize(
@@ -6145,7 +6145,7 @@ def test_tainted_saga_mutation_refusal_names_taint() -> None:
 
     assert decision.allowed is False
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 def test_saga_forget_uses_active_ingest_only_taint_boundary() -> None:
@@ -6184,7 +6184,7 @@ def test_saga_forget_uses_active_ingest_only_taint_boundary() -> None:
         assert decision.allowed is False
         assert decision.reason == reason
         if source is active:
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize(
@@ -6215,7 +6215,7 @@ def test_file_and_shell_sinks_still_refuse_untrusted_active_ingest(
     if tool_name in {"shell_exec", "bash_async"}:
         assert decision.refusal_detail is None
     else:
-        assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+        assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("tool_name", [
@@ -6242,7 +6242,7 @@ def test_tainted_code_and_live_mutations_have_uniform_refusal(
     assert decision.allowed is False
     assert decision.enforcement_enabled and not decision.is_shadow_decision
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("tool_name", ["shell_exec", "bash_async"])
@@ -7153,7 +7153,7 @@ def test_shell_gate_after_real_source_labelling(
             assert not hands.allowed and hands.enforcement_enabled
             assert not hands.is_shadow_decision
             assert hands.reason == "write_blocked_by_untrusted_ingest"
-            assert hands.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert hands.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("separator", ["\n", "\r"])
@@ -7422,7 +7422,7 @@ def test_exact_file_grant_refuses_tainted_write_without_clearing_or_spending(
             assert not decision.allowed and decision.enforcement_enabled
             assert not decision.is_shadow_decision
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
     assert state.current(labels) is labels
     assert state.has_untrusted_active_ingest(labels)
     arguments = dict(
@@ -7499,7 +7499,7 @@ def test_live_declassification_cannot_bypass_tainted_write_veto(
             assert not decision.allowed and decision.enforcement_enabled
             assert not decision.is_shadow_decision
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
         assert state.current(labels) is labels
         assert state.has_untrusted_active_ingest(labels)
         arguments = dict(

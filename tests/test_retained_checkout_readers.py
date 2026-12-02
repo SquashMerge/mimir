@@ -755,5 +755,5 @@ def test_retained_commit_passes_sink_gate_and_refuses_outsider_ingest(
     )
     assert "repo_commit" in seen
     assert not refused.allowed and refused.reason == "write_blocked_by_untrusted_ingest"
-    assert refused.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert refused.refusal_detail == ac._tainted_write_refusal()
     assert "secret-commit-message" not in refused.refusal_detail

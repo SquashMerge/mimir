@@ -41,7 +41,7 @@ def test_every_tainted_write_same_pr_refused(tool, enforce):
                                           enforce=enforce, repo_pr_action_scope=scope)
     assert not decision.allowed
     assert decision.reason == "write_blocked_by_untrusted_ingest"
-    assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert decision.refusal_detail == ac._tainted_write_refusal()
 
 
 @pytest.mark.parametrize("tool", ["repo_test", "repo_push", "repo_commit"])
@@ -145,7 +145,7 @@ def test_scratch_root_symlink_to_live_is_not_a_write_exception(tmp_path):
 
 def test_write_refusals_do_not_offer_model_unlocks():
     auth, _ = tainted()
-    for text in (ac._TAINTED_WRITE_REFUSAL, ac._REPO_PUBLISH_INGEST_REFUSAL,
+    for text in (ac._tainted_write_refusal(), ac._REPO_PUBLISH_INGEST_REFUSAL,
                  ac._repo_test_ingest_refusal(auth, auth.ifc_labels)):
         for forbidden in ("approve_sink_once", "approve_declassification", "request_operator_approval"):
             assert forbidden not in text

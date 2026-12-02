@@ -365,7 +365,7 @@ def test_research_poller_memory_store_refusal_offers_proposal_on_tainted_turn(
     )
     assert not store.allowed and store.reason == "write_blocked_by_untrusted_ingest"
     assert store.enforcement_enabled and not store.is_shadow_decision
-    assert store.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+    assert store.refusal_detail == ac._tainted_write_refusal()
     assert "queued" in env.call(content="Research poller fact")
     record, = _records(env.home)
     assert record["proposed_by"] == "poller:papers"

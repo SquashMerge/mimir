@@ -4378,9 +4378,9 @@ def test_file_taint_refusal_names_way_forward(
         # Scratch bypasses the write veto, not unrelated confidentiality policy.
         assert decision.reason == "ifc_label_blocked:file"
     else:
-        from mimir.access_control import _TAINTED_WRITE_REFUSAL
+        from mimir.access_control import _tainted_write_refusal
         assert decision.reason == "write_blocked_by_untrusted_ingest"
-        assert message.startswith(_TAINTED_WRITE_REFUSAL)
+        assert message.startswith(_tainted_write_refusal())
         assert "channel: ch-1" in message
         assert "scratch/" in message and "proposal PR" in message
         assert decision.enforcement_enabled and not decision.is_shadow_decision
