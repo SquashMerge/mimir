@@ -227,7 +227,7 @@ def root_start(environ: dict[str, str]) -> None:
 
 
 async def supervise(paths: RuntimePaths = RuntimePaths(), *, stop: asyncio.Event | None = None) -> int:
-    from .daemon_health import inspect_and_publish
+    from .daemon_health import ZombieMonitor, inspect_and_publish
 
     identities = get_identities()
     assert_worklink_identity(identities)
@@ -241,11 +241,12 @@ async def supervise(paths: RuntimePaths = RuntimePaths(), *, stop: asyncio.Event
     child = None
     waiter = None
     stopped = asyncio.create_task(stop.wait())
+    zombie_monitor = ZombieMonitor()
     try:
         child = await asyncio.create_subprocess_exec(*SERVE_ARGV, env=dict(os.environ), cwd=str(paths.daemon / "home"))
         waiter = asyncio.create_task(child.wait())
         while not stop.is_set() and child.returncode is None:
-            await inspect_and_publish(paths, identities)
+            await inspect_and_publish(paths, identities, zombie_monitor=zombie_monitor)
             await asyncio.wait((stopped, waiter), timeout=5, return_when=asyncio.FIRST_COMPLETED)
         return 0 if stop.is_set() else (child.returncode or 1)
     finally:
@@ -257,7 +258,7 @@ async def supervise(paths: RuntimePaths = RuntimePaths(), *, stop: asyncio.Event
                 except TimeoutError:
                     child.kill()
             await child.wait()
-            await inspect_and_publish(paths, identities, down=True)
+            await inspect_and_publish(paths, identities, down=True, zombie_monitor=zombie_monitor)
         stopped.cancel()
         await asyncio.gather(stopped, return_exceptions=True)
         for signum in (signal.SIGTERM, signal.SIGINT):

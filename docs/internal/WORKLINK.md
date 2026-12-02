@@ -15,6 +15,28 @@ notes below describe the original architecture, not the current package boundary
 
 ## OpenCode 2 daemon operation
 
+The image pins OpenCode **2.4.3** (latest stable checked 2026-12-02; published
+2026-11-29). Keep operator-maintained Dockerfiles that copy the pins from
+`plugins/cultivate/mimir_cultivate/docker/base.sh` in step with that script,
+including the mimirbot Dockerfile mirror. Rebuild and recreate the container;
+an in-container npm update is not a persistent deployment upgrade. Preserve the
+daemon volume. The managed factory pair remains **0.14.3**: published peer/engine
+constraints and a credential-free 2.4.3 registration probe are compatible.
+See `tests/fixtures/worklink/opencode_2_4_3/PROVENANCE.md` for the API/source and
+2.3.1–2.4.3 changelog review.
+
+Every five seconds the supervisor samples Linux `/proc` for defunct direct
+children of worklink-owned `opencode` and `opencode-pty` binaries. Health exposes
+`zombie_count` (total, or null if inspection is unavailable) and `zombie_parents`
+(count, parent PID and binary basename); `mimir worklink status` displays both,
+even without an active run. The supervisor emits structured
+`worklink_daemon_zombies` JSON to the s6 service/container log when a parent's
+count reaches 100, once per upward crossing. Dropping below 100 re-arms it;
+an unavailable sample does not. PID reuse is distinguished by process start time.
+This advisory signal never changes readiness, sends signals or reaps processes.
+After redeploy, operators should verify that the pty count stays near zero over
+a day of activity on trellisbot and mimirbot; builders do not validate deployment.
+
 OpenCode 2.3.0 combines agent permissions then session permissions and uses the
 last matching rule, with final deny before persisted project grants. An agent's
 own `permissions` replace the host default list, rather than inheriting its broad
@@ -30,7 +52,7 @@ describe daemon-session lifecycle. Each invocation creates one exclusive session
 sets a closed shell environment and submits one input. Reconnection observes the
 same durable history/inbox without replaying admission. State comes from the
 message history: the admitted input's `user` message starts the run and the
-`idle` message after it gives the outcome. OpenCode 2.3.0's queued-input log probe
+`idle` message after it gives the outcome. OpenCode 2.4.3's queued-input log probe
 serves only a sequence watermark, consistent with the historical 2.2.7 live-provider
 capture, so log events never decide state. A connected stream,
 an idle before the input, an HTTP acknowledgment or a model turn alone is not
@@ -1675,7 +1697,7 @@ even if another signal is absent.
 tool_pins:
   - name: opencode               # required: stable local tool name
     category: coding-cli         # required: coding-cli | renderer | tracker | helper
-    pin: "2.3.0"               # required: version, tag, or SHA currently expected
+    pin: "2.4.3"               # required: version, tag, or SHA currently expected
     smoke: "opencode --version"   # required: command used as bump evidence
     source: npm                  # optional lookup strategy for drift checks
     package: "@opencode/cli"     # optional upstream package/repo identifier

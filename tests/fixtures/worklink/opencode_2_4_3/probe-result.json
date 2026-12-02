@@ -1,0 +1,86 @@
+{
+  "binary_version": "2.4.3",
+  "scratch": "/var/lib/mimir-worklink/daemon/tmp/opencode/opencode-probe-059hwkd0",
+  "responses": {
+    "/api/info": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"version\":\"2.4.3\",\"pid\":1058298,\"hostname\":\"8379bb8afb1a\",\"urls\":[\"http://127.0.0.1:56263\"],\"paths\":{\"tmp\":\"/tmp/opencode\"},\"capabilities\":{\"persistentPty\":true}}"
+    },
+    "/api/health": {
+      "status": 404,
+      "body": ""
+    },
+    "/api/session": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    "/api/event": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": "data: {\"id\":\"evt_2379a05de001eL1FM5eMVknXB7\",\"type\":\"server.connected\",\"data\":{\"stream\":\"7adaaf5e-c6bd-48e8-8d02-a624cf27c7cf\"}}\n\n"
+    },
+    "/api/shell": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"location\":{\"directory\":\"/var/lib/mimir-worklink/daemon/tmp/opencode/opencode-probe-059hwkd0/checkout\"},\"data\":[]}"
+    },
+    "unauthenticated /api/session": {
+      "status": 401,
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    "unauthenticated /api/event": {
+      "status": 401,
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    "POST /api/session empty": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"ses_dc865f9faffeWFV1TE7cZrWVyB\",\"projectID\":\"2e0ad3a7c71286ef8eea5d889f8d0a6ab18ca921\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1796229170703,\"updated\":1796229170703},\"location\":{\"directory\":\"/var/lib/mimir-worklink/daemon/tmp/opencode/opencode-probe-059hwkd0/checkout\"}}}"
+    },
+    "POST /api/session location": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"ses_dc865f9edffes15Oblzy50sh0E\",\"projectID\":\"2e0ad3a7c71286ef8eea5d889f8d0a6ab18ca921\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1796229170737,\"updated\":1796229170737},\"permissions\":[{\"action\":\"external_directory\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"shell\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"shell\",\"resource\":\"uv run pytest*\",\"effect\":\"allow\"}],\"location\":{\"directory\":\"/var/lib/mimir-worklink/daemon/tmp/opencode/opencode-probe-059hwkd0/checkout\"}}}"
+    },
+    "PUT environment": {
+      "status": 204,
+      "content_type": "",
+      "body": ""
+    },
+    "POST prompt queued": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"msg_2379a063500132PTMsGpwi4i48\",\"sessionID\":\"ses_dc865f9edffes15Oblzy50sh0E\",\"time\":{\"created\":1796229170742},\"type\":\"user\",\"payload\":{\"text\":\"synthetic queued input; never execute\"},\"delivery\":\"steer\"}}"
+    },
+    "GET inbox": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[{\"id\":\"msg_2379a063500132PTMsGpwi4i48\",\"sessionID\":\"ses_dc865f9edffes15Oblzy50sh0E\",\"time\":{\"created\":1796229170742},\"type\":\"user\",\"payload\":{\"text\":\"synthetic queued input; never execute\"},\"delivery\":\"steer\"}]}"
+    },
+    "GET message": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    "POST interrupt": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"interrupted\":false}"
+    },
+    "GET log": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": "data: {\"type\":\"log.synced\",\"aggregateID\":\"ses_dc865f9edffes15Oblzy50sh0E\",\"seq\":1}\n\n"
+    },
+    "DELETE inbox": {
+      "status": 204,
+      "content_type": "",
+      "body": ""
+    }
+  },
+  "server_pid": 1058298,
+  "server_exit": 143,
+  "server_awaited": true
+}

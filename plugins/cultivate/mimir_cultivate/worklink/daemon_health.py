@@ -16,6 +16,7 @@ from .daemon_client import DaemonClientError, OpenCodeDaemonClient
 from .daemon_config import DAEMON_URL, parse_launch_snapshot, snapshot_matches
 from .daemon_service import RuntimePaths, atomic_json, directory_fd, read_json
 from .identities import WorklinkIdentities, get_identities
+from .tool_pins import OPENCODE_VERSION
 
 LOGIN_STATES = frozenset({"missing", "inactive", "malformed", "zero_expiry", "locally_unexpired",
                           "refreshable_unverified", "expired_no_refresh", "unavailable"})
@@ -23,6 +24,86 @@ ALLOWED_LOGIN = frozenset({"locally_unexpired", "refreshable_unverified"})
 TELEMETRY_STATES = frozenset({"off", "metrics_only", "content_on", "disabled_sensitive_otlp"})
 STATUS_FIELDS = frozenset({"version", "launch_generation", "checked_at_ms", "daemon_state", "daemon_version",
                            "login_state", "login_expires_at_ms", "telemetry_state"})
+ZOMBIE_FIELDS = frozenset({"zombie_count", "zombie_parents"})
+DEFAULT_ZOMBIE_THRESHOLD = 100
+DAEMON_BINARIES = frozenset({"opencode", "opencode-pty"})
+
+
+@dataclass(frozen=True)
+class ZombieParent:
+    parent_pid: int
+    binary: str
+    start_ticks: int
+    count: int
+
+    def public(self) -> dict[str, object]:
+        return {"parent_pid": self.parent_pid, "binary": self.binary, "count": self.count}
+
+
+def count_daemon_zombies(*, uid: int, proc: Path = Path("/proc")) -> list[ZombieParent] | None:
+    """Count direct defunct children of this service UID's native daemons.
+
+    Read stat/exe only, never command lines or environments. Linux comm may
+    contain spaces and parentheses, so split after its LAST closing parenthesis.
+    Processes can vanish mid-scan; inaccessible procfs is unknown, not zero.
+    """
+    parents: dict[int, tuple[str, int]] = {}
+    children: dict[int, int] = {}
+    try:
+        with os.scandir(proc) as entries:
+            for entry in entries:
+                if not entry.name.isascii() or not entry.name.isdecimal():
+                    continue
+                path = proc / entry.name
+                try:
+                    owner = path.stat().st_uid
+                    with (path / "stat").open() as handle:
+                        fields = handle.read(4096).rsplit(")", 1)[1].split()
+                    state, ppid, start = fields[0], int(fields[1]), int(fields[19])
+                    if state == "Z":
+                        children[ppid] = children.get(ppid, 0) + 1
+                    elif owner == uid:
+                        binary = Path(os.readlink(path / "exe")).name
+                        if binary in DAEMON_BINARIES:
+                            parents[int(entry.name)] = (binary, start)
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    return None
+                except (OSError, ValueError, IndexError):
+                    continue
+    except OSError:
+        return None
+    return [ZombieParent(pid, binary, start, children.get(pid, 0))
+            for pid, (binary, start) in sorted(parents.items())]
+
+
+class ZombieMonitor:
+    """Supervisor-owned crossing state; a reused PID is a new process."""
+
+    def __init__(self, threshold: int = DEFAULT_ZOMBIE_THRESHOLD) -> None:
+        if type(threshold) is not int or threshold < 1:
+            raise ValueError("invalid zombie threshold")
+        self.threshold = threshold
+        self._above: set[tuple[int, int, str]] = set()
+
+    def observe(self, parents: list[ZombieParent] | None) -> None:
+        if parents is None:
+            return  # Unknown samples must not re-arm an already emitted alert.
+        above = set()
+        for parent in parents:
+            key = (parent.parent_pid, parent.start_ticks, parent.binary)
+            if parent.count >= self.threshold:
+                above.add(key)
+                if key not in self._above:
+                    # This clean-exec service has no controller EventLogger and
+                    # cannot write agent-owned events.jsonl. Emit structured s6
+                    # service telemetry instead, without process args or paths.
+                    try:
+                        print(json.dumps({"type": "worklink_daemon_zombies", **parent.public()}), flush=True)
+                    except OSError:
+                        pass  # Telemetry failure must not stop the shared daemon.
+        self._above = above
 
 
 @dataclass(frozen=True)
@@ -42,7 +123,7 @@ def classify_native(value: object, method: object, *, now: int) -> NativeLogin:
     """Classify one active ``openai`` credential row.
 
     ``method`` is the row's ``method_id`` column. A native ``auth login`` sets
-    it; OpenCode 2.3.0's ``POST /api/credential`` (the supported import the
+    it; OpenCode 2.4.3's ``POST /api/credential`` (the supported import the
     controller reconcile uses) leaves it NULL and records the method only as
     the value's ``methodID``. A NULL column therefore defers to the value; a
     present column must still be supported and agree with it.
@@ -136,7 +217,7 @@ def validate_generation(value: object) -> str:
 
 
 def parse_status(payload: object, *, now: int | None = None) -> dict[str, object]:
-    if (not isinstance(payload, dict) or set(payload) != STATUS_FIELDS
+    if (not isinstance(payload, dict) or set(payload) not in (STATUS_FIELDS, STATUS_FIELDS | ZOMBIE_FIELDS)
             or type(payload["version"]) is not int or payload["version"] != 1):
         raise ValueError("invalid daemon status")
     validate_generation(payload["launch_generation"])
@@ -151,8 +232,24 @@ def parse_status(payload: object, *, now: int | None = None) -> dict[str, object
             or (version is not None and (not isinstance(version, str) or len(version.encode()) > 128
                                         or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None))
             or (expiry is not None and (type(expiry) is not int or not 0 <= expiry <= 9007199254740991))
-            or (payload["daemon_state"] == "ready" and version != "2.3.0")):
+            or (payload["daemon_state"] == "ready" and version != OPENCODE_VERSION)):
         raise ValueError("invalid daemon status")
+    if ZOMBIE_FIELDS <= payload.keys():
+        count, parents = payload["zombie_count"], payload["zombie_parents"]
+        if (count is not None and (type(count) is not int or count < 0)
+                or not isinstance(parents, list) or len(parents) > 128):
+            raise ValueError("invalid zombie status")
+        pids = set()
+        for parent in parents:
+            if (not isinstance(parent, dict) or set(parent) != {"parent_pid", "binary", "count"}
+                    or type(parent["parent_pid"]) is not int or parent["parent_pid"] < 1
+                    or parent["parent_pid"] in pids
+                    or parent["binary"] not in DAEMON_BINARIES
+                    or type(parent["count"]) is not int or parent["count"] < 0):
+                raise ValueError("invalid zombie status")
+            pids.add(parent["parent_pid"])
+        if (count is None and parents) or (count is not None and count != sum(p["count"] for p in parents)):
+            raise ValueError("invalid zombie status")
     return dict(payload)
 
 
@@ -167,7 +264,8 @@ def load_api(paths: RuntimePaths, *, uid: int, controller: bool = False) -> dict
     return payload
 
 
-async def inspect_and_publish(paths: RuntimePaths, identities: WorklinkIdentities, *, down: bool = False) -> None:
+async def inspect_and_publish(paths: RuntimePaths, identities: WorklinkIdentities, *, down: bool = False,
+                              zombie_monitor: ZombieMonitor | None = None) -> None:
     launch = read_json(paths.daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
     if (not isinstance(launch, dict) or set(launch) != {"version", "launch_generation", "telemetry_state"}
             or type(launch["version"]) is not int or launch["version"] != 1
@@ -184,13 +282,20 @@ async def inspect_and_publish(paths: RuntimePaths, identities: WorklinkIdentitie
             version = info["version"]
             if len(version.encode()) > 128 or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
                 version = None
-            state = "ready" if version == "2.3.0" else "version_mismatch"
+            state = "ready" if version == OPENCODE_VERSION else "version_mismatch"
         except (OSError, ValueError, DaemonClientError):
             pass
     login = inspect_native_login(paths.daemon / "data/opencode/opencode.db", uid=identities.worklink_uid)
+    parents = count_daemon_zombies(uid=identities.worklink_uid)
+    if parents is not None and len(parents) > 128:
+        parents = None  # Keep the existing bounded public status-file contract.
+    if zombie_monitor is not None:
+        zombie_monitor.observe(parents)
     payload = {"version": 1, "launch_generation": generation, "checked_at_ms": now_ms(),
                "daemon_state": state, "daemon_version": version, "login_state": login.state,
-               "login_expires_at_ms": login.expires_at_ms, "telemetry_state": launch["telemetry_state"]}
+               "login_expires_at_ms": login.expires_at_ms, "telemetry_state": launch["telemetry_state"],
+               "zombie_count": None if parents is None else sum(p.count for p in parents),
+               "zombie_parents": [] if parents is None else [p.public() for p in parents]}
     atomic_json(paths.status, payload, uid=identities.worklink_uid, gid=identities.worklink_gid, mode=0o644)
 
 

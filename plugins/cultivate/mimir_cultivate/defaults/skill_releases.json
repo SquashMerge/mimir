@@ -1,4 +1,13 @@
 {
+  "2297-opencode-2.4.3": {
+    "worklink-tool-pins": {
+      "SKILL.md": "430acbe9f3c2602f9abf11896f808a0ecb8e84c33def396681b8679c57c559af",
+      "pollers.json": "0f1a6281e89ce354681add39dac58a9e95c12c5d4dfa6d3408c0fdf7bd897c4a",
+      "scripts/poller.py": "de83dba8293ac100a723de5398fcae560f083297fb862fd7e0c3438ff7dc972a",
+      "tests/conftest.py": "5df4b16fedf0d178373d2c2196d579d9571ecc0d7c5f1c394360b5b45a937c1a",
+      "tests/test_worklink_tool_pins_poller.py": "1ce74f66db36488f50afcb40ced0b7c45ff44c85a8ca7d5ad720145cd19a3603"
+    }
+  },
   "e52e30daced64c5c5ad0ea266c27a5be07ef299e": {
     "github-poller": {
       "SKILL.md": "fbdf96e35f4c4a14ed2ae00fc6f1c7e5e74271eec6a05a37a3371bbd16034de1",

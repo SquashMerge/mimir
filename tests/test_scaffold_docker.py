@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 FACTORY_VERSION = "0.14.3"
-OPENCODE_VERSION = "2.3.0"
+OPENCODE_VERSION = "2.4.3"
 from mimir.scaffold_docker import (
     DEFAULT_BASE_IMAGE,
     Fragment,
