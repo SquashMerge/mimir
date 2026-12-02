@@ -314,6 +314,16 @@ not `created_at`-windowed.
 
 ## PR Mutation Boundaries
 
+When a review asks to remove files, use
+`repo_delete_paths(repository, pull_request, paths)` in the active PR checkout
+lease, then `repo_commit` listing every staged path, including deletions. Do not
+escalate supported file removals or try shell deletion: `repo_review` shell stays
+read-only. The tool requires this PR's `repo.commit` grant and accepts at most 50
+literal checkout-relative tracked regular files or symlinks per call. It refuses
+directories, untracked/ignored files, submodules, `.git`, globs and traversal;
+an invalid batch changes nothing and gives a reason for each refused path.
+Review-only scopes cannot delete files.
+
 Own-PR changes-requested reviews, stale remediation reminders, and CI-failure
 events include failing Actions log evidence when available. The poller requires
 declared `fetch_url` and matching `approved_urls` authority, validates the

@@ -449,6 +449,49 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
     return origin, scope, state, auth, invoke
 
 
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("invalid", [None, "grant", "lease", "taint", "review", "other_pr"])
+def test_delete_paths_dispatch_preserves_grants_attestation_and_ifc(
+    tmp_path, monkeypatch, invalid, enforce,
+):
+    from tests.lease_attestation_helper import assert_lease_attested
+
+    _, scope, state, auth, invoke = _remediation_turn(tmp_path, monkeypatch, enforce=enforce)
+    root = state.checkout_lease.path
+    extra = {}
+    if invalid == "grant":
+        auth.scoped_pr_grants._follow[(scope.owner, scope.scope_id)].pop(RepoPRAction.COMMIT.value)
+    elif invalid == "lease":
+        object.__setattr__(state.checkout_lease, "recovery_id", "different-lease")
+    elif invalid == "taint":
+        auth.ifc_state.labels = auth.ifc_state.labels.with_source(SourceLabel(
+            principal="outside", domain="web", resource_id="untrusted",
+            bridge_instance="web", sensitivity="public",
+            integrity="untrusted", integrity_effect="active_ingest",
+        ))
+    elif invalid == "review":
+        object.__setattr__(scope, "allowed_operations", frozenset({
+            RepoPRAction.INSPECT.value, RepoPRAction.CHECKOUT.value, RepoPRAction.TEST.value,
+        }))
+    elif invalid == "other_pr":
+        extra["pull_request"] = scope.pr_number + 1
+    result = invoke("repo_delete_paths", paths=("tracked.txt",), **extra)
+    if invalid is not None:
+        assert result.status == "error", result.content
+        assert (root / "tracked.txt").is_file()
+        assert not _git(root, "diff", "--cached", "--name-only")
+    else:
+        assert result.status == "success", result.content
+        assert json.loads(result.content)["deleted_paths"] == ["tracked.txt"]
+        assert not auth.ifc_state.has_untrusted_active_ingest()
+        from mimir.plugins.core import policy_scope
+        with policy_scope(auth._plugin_slot_policy):
+            assert_lease_attested(auth, scope, state.checkout_lease)
+        committed = invoke("repo_commit", paths=("tracked.txt",), message="remove orphan")
+        assert committed.status == "success", committed.content
+        assert "tracked.txt" in json.loads(committed.content)["stdout"]
+
+
 @pytest.mark.parametrize("kind", ["rebase", "merge"])
 def test_conflicted_operation_inspect_abort_same_trusted_turn(tmp_path, monkeypatch, kind):
     _, scope, state, auth, invoke = _remediation_turn(tmp_path, monkeypatch, conflicting=True)

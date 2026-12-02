@@ -371,7 +371,7 @@ def _repo_scope_and_state(
         target.write_bytes(data)
         target.chmod((base_modes or {}).get(name, 0o644))
     if history_entries:
-        (source / "tree").mkdir()
+        (source / "tree").mkdir(exist_ok=True)
         (source / "tree" / "child").write_text("child")
         (source / "link").symlink_to("tracked.txt")
     _git(source, "add", ".")
@@ -451,6 +451,192 @@ def _history_runtime(scope, state, *, tainted=False):
         _lineage_turn(scope, state, tainted=tainted),
         repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
     ))
+
+
+def test_delete_paths_and_repo_commit_record_deletions(tmp_path):
+    from mimir_cultivate.repository import repo_delete_paths, repo_commit
+
+    _, source, scope, state = _repo_scope_and_state(
+        tmp_path, history_entries=True,
+        base_files={"tree/other": b"other\n", "executable": b"#!/bin/true\n"},
+        base_modes={"executable": 0o755},
+    )
+    root = state.checkout_lease.path
+    runtime = _history_runtime(scope, state)
+    # Deleting a symlink must remove only the link, never its outside target.
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (root / "link").unlink()
+    (root / "link").symlink_to(outside)
+    paths = ("tracked.txt", "link", "tree/child", "executable")
+    result = repo_delete_paths.func("owner/repo", 7, paths, runtime=runtime)
+    assert result["ok"] and result["deleted_paths"] == paths
+    expected_status = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain=v2", "-z", "--untracked-files=all"],
+        capture_output=True, text=True, check=True, env=_fixture_git_env(),
+    ).stdout
+    assert result["status"] == expected_status
+    assert all(path in result["status"] for path in paths)
+    assert all(not os.path.lexists(root / path) for path in paths)
+    assert set(_git(root, "diff", "--cached", "--name-only").splitlines()) == set(paths)
+    assert outside.read_text() == "keep"
+    assert (root / "tree/other").read_text() == "other\n"
+    assert (source / "tracked.txt").is_file()
+    with pytest.raises(ToolException, match="dirty_out_of_scope.*link"):
+        repo_commit.func("owner/repo", 7, ("tracked.txt",), "incomplete", runtime=runtime)
+    committed = repo_commit.func("owner/repo", 7, paths, "remove orphaned files", runtime=runtime)
+    assert committed["ok"]
+    assert all(path in committed["stdout"] for path in paths)
+    assert set(_git(root, "show", "--format=", "--name-status", "HEAD").splitlines()) == {
+        f"D\t{path}" for path in paths
+    }
+
+
+@pytest.mark.parametrize("invalid,reason", [
+    ("/outside", "checkout-relative"),
+    ("../outside", "traversal"),
+    ("tree/../../outside", "traversal"),
+    ("tree/*", "globs"),
+    ("tree/child?", "globs"),
+    ("tree/[c]hild", "globs"),
+    ("tree", "directory"),
+    ("untracked", "not a tracked file"),
+    ("ignored", "not a tracked file"),
+    ("submodule", "submodule"),
+    (".git/config", ".git paths"),
+    (".git", ".git paths"),
+    ("redirect/child", "parent"),
+    ("tree/child", "working-tree path"),
+    ("missing", "working-tree file"),
+    ("./tracked.txt", "noncanonical"),
+    ("tree//child", "noncanonical"),
+    ("", "checkout-relative"),
+    (":(glob)*", "checkout-relative"),
+    ("tree\\child", "checkout-relative"),
+    ("nul\x00path", "checkout-relative"),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_delete_paths_invalid_batch_changes_nothing(tmp_path, invalid, reason, mixed):
+    from mimir_cultivate.repository import repo_delete_paths
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, history_entries=True, base_files={"missing": b"original"},
+    )
+    root = state.checkout_lease.path
+    (root / "untracked").write_text("keep")
+    (root / ".gitignore").write_text("ignored\n")
+    (root / "ignored").write_text("keep ignored")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "child").write_text("outside")
+    (root / "redirect").symlink_to(outside, target_is_directory=True)
+    # A tracked entry replaced by a directory is not a file deletion.
+    (root / "tree/child").unlink()
+    (root / "tree/child").mkdir()
+    (root / "missing").unlink()
+    before = _git(root, "status", "--porcelain=v2")
+    index = (root / ".git/index").read_bytes()
+    paths = ("tracked.txt", invalid) if mixed else (invalid,)
+    with pytest.raises(ToolException, match="invalid_delete_paths") as refused:
+        repo_delete_paths.func("owner/repo", 7, paths, runtime=_history_runtime(scope, state))
+    assert repr(invalid) in str(refused.value)
+    assert reason in str(refused.value)
+    assert (root / "tracked.txt").read_text() == "pull request\n"
+    assert (root / "untracked").read_text() == "keep"
+    assert (root / "ignored").read_text() == "keep ignored"
+    assert (outside / "child").read_text() == "outside"
+    assert (root / ".git/index").read_bytes() == index
+    assert _git(root, "status", "--porcelain=v2") == before
+
+
+def test_delete_paths_reports_each_invalid_path(tmp_path):
+    from mimir_cultivate.repository import repo_delete_paths
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    with pytest.raises(ToolException) as refused:
+        repo_delete_paths.func("owner/repo", 7, ("../a", ".git/config", "untracked"),
+                               runtime=_history_runtime(scope, state))
+    assert all(repr(path) in str(refused.value) for path in ("../a", ".git/config", "untracked"))
+    assert (state.checkout_lease.path / "tracked.txt").is_file()
+
+
+@pytest.mark.parametrize("paths", [(), ("tracked.txt",) * 2, tuple(f"file-{i}" for i in range(51))])
+def test_delete_paths_bounds_and_duplicates(tmp_path, paths):
+    from mimir_cultivate.repository import repo_delete_paths
+
+    files = {f"file-{i}": b"keep" for i in range(51)}
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files=files)
+    with pytest.raises(ToolException, match="invalid_paths"):
+        repo_delete_paths.func("owner/repo", 7, paths, runtime=_history_runtime(scope, state))
+    assert (state.checkout_lease.path / "tracked.txt").is_file()
+    assert not _git(state.checkout_lease.path, "diff", "--cached", "--name-only")
+    assert all((state.checkout_lease.path / path).read_bytes() == data for path, data in files.items())
+
+
+def test_delete_paths_fifty_tracked_files(tmp_path):
+    from mimir_cultivate.repository import repo_delete_paths
+
+    files = {f"file-{i}": b"delete" for i in range(50)}
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files=files)
+    result = repo_delete_paths.func("owner/repo", 7, tuple(files),
+                                    runtime=_history_runtime(scope, state))
+    assert result["deleted_paths"] == tuple(files)
+    assert (state.checkout_lease.path / "tracked.txt").is_file()
+
+
+@pytest.mark.parametrize("allowed", [
+    frozenset({RepoPRAction.INSPECT.value, RepoPRAction.CHECKOUT.value, RepoPRAction.TEST.value}),
+    frozenset({RepoPRAction.INSPECT.value, RepoPRAction.CHECKOUT.value, RepoPRAction.WRITE.value}),
+])
+def test_delete_paths_requires_commit_not_review_or_write(tmp_path, allowed):
+    from mimir_cultivate.repository import repo_delete_paths
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path, allowed_operations=allowed)
+    with pytest.raises(ToolException, match="scope_action_denied") as refused:
+        repo_delete_paths.func("owner/repo", 7, ("tracked.txt",), runtime=_history_runtime(scope, state))
+    assert "repo.commit" in str(refused.value)
+    assert (state.checkout_lease.path / "tracked.txt").is_file()
+
+
+@pytest.mark.parametrize("binding", ["expired", "owner", "scope", "origin", "root", "pr"])
+def test_delete_paths_requires_matching_active_lease(tmp_path, binding):
+    from datetime import UTC, datetime, timedelta
+    from mimir_cultivate.repository import repo_delete_paths
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    lease = state.checkout_lease
+    root = lease.path
+    runtime = _history_runtime(scope, state)
+    if binding == "expired":
+        object.__setattr__(lease, "expires_at", datetime.now(UTC) - timedelta(days=1))
+    elif binding == "owner":
+        object.__setattr__(lease, "owner", "other")
+    elif binding == "scope":
+        object.__setattr__(lease, "scope_id", "0" * 64)
+    elif binding == "origin":
+        _git(root, "remote", "set-url", "origin", "/wrong")
+    elif binding == "root":
+        object.__setattr__(lease, "lease_root", root)
+    with pytest.raises(ToolException):
+        repo_delete_paths.func("owner/repo", 8 if binding == "pr" else 7,
+                               ("tracked.txt",), runtime=runtime)
+    assert (root / "tracked.txt").is_file()
+
+
+def test_repo_commit_deleted_rename_source_must_be_listed(tmp_path):
+    from mimir_cultivate.repository import repo_commit, repo_delete_paths
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    root = state.checkout_lease.path
+    runtime = _history_runtime(scope, state)
+    content = (root / "tracked.txt").read_bytes()
+    repo_delete_paths.func("owner/repo", 7, ("tracked.txt",), runtime=runtime)
+    (root / "renamed.txt").write_bytes(content)
+    _git(root, "add", "renamed.txt")
+    with pytest.raises(ToolException, match="dirty_out_of_scope.*tracked.txt"):
+        repo_commit.func("owner/repo", 7, ("renamed.txt",), "rename", runtime=runtime)
+    assert repo_commit.func("owner/repo", 7, ("tracked.txt", "renamed.txt"),
+                            "rename", runtime=runtime)["ok"]
 
 
 def test_file_at_revision_description_names_page_cap() -> None:

@@ -434,13 +434,14 @@ _HEAD_SHA = re.compile(r"[0-9a-f]{40}")
 _WRITE_OPERATIONS = frozenset({
     "pr_submit_review", "pr_comment", "pr_rerequest_review",
     "pr_edit_body",
-    "repo_restore_file", "repo_stage", "repo_commit", "repo_push", "unsupported_operation",
+    "repo_restore_file", "repo_delete_paths", "repo_stage", "repo_commit", "repo_push", "unsupported_operation",
 })
 _OPERATION_ACTION = {
     "pr_metadata": RepoPRAction.INSPECT.value,
     "repo_status": RepoPRAction.INSPECT.value,
     "repo_file_at_revision": RepoPRAction.INSPECT.value,
     "repo_restore_file": RepoPRAction.WRITE.value,
+    "repo_delete_paths": RepoPRAction.COMMIT.value,
     "repo_test": RepoPRAction.TEST.value,
     "pr_submit_review": RepoPRAction.PR_REVIEW.value,
     "pr_comment": RepoPRAction.PR_COMMENT.value,
@@ -532,6 +533,7 @@ def _effect_result(operation: str) -> str:
         "pr_rerequest_review": "review_rerequested",
         "repo_stage": "staged",
         "repo_restore_file": "restored",
+        "repo_delete_paths": "deleted",
         "repo_commit": "committed",
         "repo_push": "pushed",
     }.get(operation, "ok")
@@ -3658,6 +3660,7 @@ _DEFAULT_GIT = Path("/usr/bin/git")
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _DEFAULT_OUTPUT_BYTES = 1_048_576
 _MAX_PATHS = 256
+_MAX_DELETE_PATHS = 50
 _MAX_MESSAGE_BYTES = 64 * 1024
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _REF_RE = re.compile(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -3812,6 +3815,12 @@ class GitOperationResult:
     stderr: str = ""
 
 
+@dataclass(frozen=True)
+class GitDeleteResult(GitOperationResult):
+    deleted_paths: tuple[str, ...] = ()
+    status: str = ""
+
+
 def _git_failure_detail(result: GitProcessResult) -> str:
     """Return all scrubbed Git diagnostics, or an explicit silent-failure reason."""
     detail = "\n".join(
@@ -3850,6 +3859,11 @@ class GitUnmerged:
 
 @dataclass(frozen=True)
 class GitStage:
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GitDeletePaths:
     paths: tuple[str, ...]
 
 
@@ -3913,7 +3927,7 @@ class GitPush:
 
 
 GitOperation: TypeAlias = (
-    GitFetch | GitStatus | GitDiff | GitUnmerged | GitStage | GitCommit
+    GitFetch | GitStatus | GitDiff | GitUnmerged | GitStage | GitDeletePaths | GitCommit
     | GitMerge | GitMergeAbort | GitRebase | GitRebaseAbort
     | GitRevert | GitRevertAbort | GitPush
 )
@@ -4781,6 +4795,61 @@ class RepoGitTools:
         if pending:
             self._command(("add", "--", *pending))
 
+    def _delete_path_refusal(self, path: str) -> str | None:
+        """Preflight one literal index leaf without following a symlink target."""
+        try:
+            _validate_path(path)
+        except GitRefusal:
+            return "must be a literal checkout-relative path without traversal"
+        parts = path.split("/")
+        if any(part in {"", ".", ".."} for part in parts) or any(
+            token in path for token in "*?[]"
+        ):
+            return "globs and noncanonical paths are forbidden"
+        if any(part.lower() == ".git" for part in parts):
+            return ".git paths are forbidden"
+        # Never follow parent links, even when they point back into the lease.
+        parent = self._root
+        for part in parts[:-1]:
+            parent = parent / part
+            if parent.is_symlink() or not parent.is_dir():
+                return "parent must be a checkout directory, not a symlink"
+        entry = self._command((
+            "ls-files", "--stage", "-z", "--", _validate_path(path),
+        )).stdout
+        if not entry:
+            return "not a tracked file (untracked and ignored files are forbidden)"
+        match = re.fullmatch(r"(100644|100755|120000) [0-9a-f]{40} 0\t([^\x00]+)\x00", entry)
+        if match is None or match.group(2) != path:
+            return "must be a tracked regular file or symlink, not a directory, submodule or conflict"
+        try:
+            mode = (self._root / path).lstat().st_mode
+        except OSError:
+            return "working-tree file is unavailable"
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            return "working-tree path must be a regular file or symlink"
+        return None
+
+    def _delete_paths(self, paths: tuple[str, ...]) -> GitDeleteResult:
+        if not isinstance(paths, tuple) or not paths or len(paths) > _MAX_DELETE_PATHS:
+            raise GitRefusal("invalid_paths", "delete requires between 1 and 50 explicit paths")
+        if any(not isinstance(path, str) for path in paths) or len(set(paths)) != len(paths):
+            raise GitRefusal("invalid_paths", "delete paths must be unique strings")
+        refusals = []
+        for path in paths:
+            reason = self._delete_path_refusal(path)
+            if reason is not None:
+                refusals.append(f"{path!r}: {reason}")
+        # No mutation before every requested path passes. One Git rm also holds
+        # the index lock for the complete batch; never remove paths in a loop.
+        if refusals:
+            raise GitRefusal("invalid_delete_paths", "; ".join(refusals))
+        pathspecs = tuple(_validate_path(path) for path in paths)
+        self._command(("rm", "--dry-run", "-f", "--", *pathspecs))
+        result = self._command(("rm", "-f", "--", *pathspecs))
+        status = self._command(("status", "--porcelain=v2", "-z", "--untracked-files=all"))
+        return GitDeleteResult(True, "ok", result.stdout, result.stderr, paths, status.stdout)
+
     def _ci_remediation_authorizations(self) -> dict[str, dict[str, Any]]:
         """Read authority only from forge comments and existing author attestation."""
         from .forge import _author_verdict, _client, _live_pr_head
@@ -4972,6 +5041,9 @@ class RepoGitTools:
             paths = _validated_paths(operation.paths, required=True)
             self._stage(paths)
             result = GitProcessResult(0)
+        elif isinstance(operation, GitDeletePaths):
+            self._require("repo_delete_paths", RepoPRAction.COMMIT)
+            return self._delete_paths(operation.paths)
         elif isinstance(operation, GitCommit):
             self._require("repo_commit", RepoPRAction.WRITE, RepoPRAction.COMMIT)
             paths = _validated_paths(operation.paths, required=True)
@@ -4988,6 +5060,7 @@ class RepoGitTools:
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                "--no-renames",
             )).stdout.split("\x00")))
             if not staged_before.issubset(paths):
                 raise GitRefusal(
@@ -4999,6 +5072,7 @@ class RepoGitTools:
             self._stage(paths)
             staged_after = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+                "--no-renames",
             )).stdout.split("\x00")))
             if (not staged_after and not conflict_resolution) or not staged_after.issubset(paths):
                 raise GitRefusal(
@@ -8423,6 +8497,25 @@ def repo_stage(
 
 
 @tool
+def repo_delete_paths(
+    repository: str,
+    pull_request: int,
+    paths: tuple[str, ...],
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Delete 1..50 tracked regular files or symlinks from the active PR checkout and index.
+
+    Requires repo.commit for this PR; unavailable to review-only or retained
+    factory scopes. Use for review-requested removals, then repo_commit listing
+    every staged path, including deletions. Paths must be literal checkout-relative
+    file names: no absolute paths, traversal, globs, directories, untracked/ignored
+    files, submodules or .git paths. Invalid batches change nothing and report a
+    reason for each refused path. Returns deleted_paths and porcelain-v2 Git status.
+    """
+    return _execute(runtime, repository, pull_request, GitDeletePaths(paths))
+
+
+@tool
 def repo_commit(
     repository: str,
     pull_request: int,
@@ -8433,6 +8526,9 @@ def repo_commit(
 ) -> dict[str, Any]:
     """Stage explicit paths and commit them with server-owned Git identity.
 
+    Include every staged path, including paths deleted by repo_delete_paths.
+    Already-staged deletions are committed without trying to re-add missing files;
+    Git commit evidence names the deleted paths.
     On a retained Worklink remediation turn, ``repository`` is the retained
     run's repository and ``pull_request`` is the incident's Chainlink issue id.
     For pr_mergeability_conflicting, supply one conflict_evidence entry per
@@ -8603,6 +8699,7 @@ REPO_TOOLS = tuple(_bind_injected_runtime(repo_tool) for repo_tool in (
     repo_diff,
     repo_file_at_revision,
     repo_restore_file,
+    repo_delete_paths,
     repo_unmerged,
     repo_stage,
     repo_commit,
@@ -8623,7 +8720,7 @@ __all__ = [
     "list_pr_lease_recovery", "restore_pr_lease_recovery",
     "RepoGitTools", "RepoProjectTests", "GitRefusal", "ProjectTestRefusal",
     "GitFetch", "GitStatus", "GitDiff", "GitUnmerged", "GitStage",
-    "GitCommit", "GitMerge", "GitMergeAbort", "GitRebase",
+    "GitDeletePaths", "GitDeleteResult", "GitCommit", "GitMerge", "GitMergeAbort", "GitRebase",
     "GitRebaseAbort", "GitRevert", "GitRevertAbort", "GitPush",
     "GitOperationResult", "ProjectTestResult", "REPO_TOOLS",
     "hardened_git_command", "retained_factory_git_runner",

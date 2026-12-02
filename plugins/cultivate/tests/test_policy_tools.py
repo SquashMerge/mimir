@@ -25,8 +25,8 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     oracle = json.loads((Path(__file__).parents[3] / "tests/fixtures/plugin_core_policy_baseline.json").read_text())
     tables = oracle["tables"]
     selected = load_plugins(enable="cultivate").policy
-    assert len(CODING_TOOLS) == 43
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "package_compare"}:
+    assert len(CODING_TOOLS) == 44
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare"}:
         after = selected.tools[name]
         before = oracle["descriptors"][name]
         assert after.owner == "cultivate"
@@ -91,7 +91,7 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     _prepare_inputs(home, monkeypatch)
     with policy_scope(selected):
         extracted = _extractor_results(home)
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "package_compare"}:
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare"}:
         assert json.loads(_canonical(extracted[name], home)) == oracle["extractor_results"][name], name
 
 
@@ -129,6 +129,27 @@ def test_history_tools_have_exact_provider_policy() -> None:
     assert write.descriptor.sink_target_extractor is _repo_pr_target
     assert write.descriptor.result_origin == ResultOriginKind.NON_INGESTING
     assert write.writes_code_or_state
+
+
+def test_delete_paths_has_commit_scoped_provider_policy():
+    from mimir.plugins.core import CapabilityTier
+    from mimir.access_control import ToolFlowDirection
+    from mimir.tool_descriptors import ResultOriginKind
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    selected = load_plugins(enable="cultivate").policy
+    delete = selected.tools["repo_delete_paths"]
+    assert delete.typed_action == RepoPRAction.COMMIT
+    assert delete.flow == ToolFlowDirection.SINK
+    assert delete.tier == CapabilityTier.SCOPED_WITH_PROVENANCE
+    assert delete.profiles == selected.tools["repo_commit"].profiles
+    assert {"repo_actions", "tainted_writes"} <= delete.memberships
+    assert not {"retained_repo_tools", "standing_review"} & delete.memberships
+    assert delete.writes_code_or_state
+    assert delete.descriptor.git_operation_result
+    assert delete.descriptor.result_origin == ResultOriginKind.REPOSITORY
+    schema = convert_to_openai_tool(delete.factory())["function"]["parameters"]
+    assert set(schema["properties"]) == {"repository", "pull_request", "paths"}
 
 
 def test_selected_registration_uses_immutable_provider_metadata_not_core_inventory(monkeypatch):
