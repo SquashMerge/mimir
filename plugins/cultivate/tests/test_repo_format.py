@@ -133,6 +133,44 @@ async def test_repo_format_outside_paths_rolls_back_every_edit_and_preserves_dra
     assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFO support")
+@pytest.mark.asyncio
+async def test_repo_format_fifo_inside_pr_paths_raises_and_restores_all_drafts(
+    tmp_path, monkeypatch,
+):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={"unrelated.txt": b"old\n", ".gitignore": b"ignored.txt\n"},
+    )
+    root = Path(state.root)
+    (root / "tracked.txt").write_bytes(b"staged\0draft")
+    _git(root, "add", "tracked.txt")
+    (root / "tracked.txt").write_bytes(b"unstaged\0draft")
+    (root / "tracked.txt").chmod(0o755)
+    (root / "ignored.txt").write_text("ignored draft\n")
+    (root / "untracked.txt").write_bytes(b"untracked\0draft")
+    (root / "link").symlink_to("unrelated.txt")
+    before_index = _git(root, "write-tree")
+    before_status = _git(root, "status", "--porcelain")
+    before = repository._format_tree(root)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; import os; "
+        "Path('tracked.txt').unlink(); os.mkfifo('tracked.txt')"))
+    restore = Mock(wraps=repository._restore_format_tree)
+    monkeypatch.setattr(repository, "_restore_format_tree", restore)
+
+    # Only the PR-changed path is touched, so outside-path rollback cannot
+    # mask the special-entry guard. Its exception must reach the outer restore.
+    with pytest.raises(repository.GitRefusal) as refused:
+        await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+
+    assert refused.value.code == "format_tree_unsafe"
+    restore.assert_called_once()
+    assert repository._format_tree(root) == before
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "status", "--porcelain") == before_status
+    assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
 @pytest.mark.parametrize("kind", ["failure", "timeout", "overflow", "cancel"])
 @pytest.mark.asyncio
 async def test_repo_format_unsuccessful_execution_restores_draft(tmp_path, monkeypatch, kind):
