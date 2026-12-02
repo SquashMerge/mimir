@@ -444,3 +444,43 @@ def test_repository_test_suites_reject_invalid_selectors(tmp_path: Path, field, 
         _load_test_suite_inventory(
             tmp_path, test_suites=[{"name": "unit", "command": "pytest", field: value}],
         )
+
+
+def test_repository_test_suite_setup_parse(tmp_path: Path) -> None:
+    repo = _load_test_suite_inventory(tmp_path, test_suites=[{
+        "name": "focused", "command": "cargo nextest run --locked",
+        "setup": [{"name": "node", "command": "npm ci --prefix tests/mcp --ignore-scripts",
+                   "env": {"MIMIR_PLUGINS": "cultivate"}}],
+    }])
+    [step] = repo.test_suites[0].setup
+    assert step.name == "node"
+    assert step.command == "npm ci --prefix tests/mcp --ignore-scripts"
+    assert step.env == (("MIMIR_PLUGINS", "cultivate"),)
+    assert step.default_paths == ()
+    assert _load_test_suite_inventory(tmp_path, test_suites=[{
+        "name": "unit", "command": "pytest", "setup": [],
+    }]).test_suites[0].setup == ()
+    assert RepositoryTestSuite("unit", "pytest").setup == ()
+
+
+@pytest.mark.parametrize("setup", [
+    None, "npm ci", {}, False,
+    [None], ["npm ci"], [{}],
+    [{"name": "node"}], [{"command": "npm ci"}],
+    [{"name": "../node", "command": "npm ci"}],
+    [{"name": "node", "command": command} for command in ("npm ci", "npm ci")],
+    [{"name": "node", "command": ""}],
+    [{"name": "node", "command": 1}],
+    [{"name": "node", "command": 'npm "unterminated'}],
+    [{"name": "node", "command": "npm ci", "default_paths": ["tests"]}],
+    [{"name": "node", "command": "npm ci", "typo": True}],
+    [{"name": "node", "command": "npm ci", "env": []}],
+    [{"name": "node", "command": "npm ci", "env": {"NODE_OPTIONS": "--require=evil"}}],
+    [{"name": "node", "command": "npm ci", "env": {"MIMIR_PLUGINS": "$(evil)"}}],
+    [{"name": "node", "command": "npm ci", "env": {"CARGO_HOME": "../escape"}}],
+])
+def test_repository_test_suite_setup_rejects_invalid_entries(tmp_path: Path, setup) -> None:
+    with pytest.raises(ValueError):
+        _load_test_suite_inventory(tmp_path, test_suites=[{
+            "name": "focused", "command": "cargo nextest run --locked", "setup": setup,
+        }])

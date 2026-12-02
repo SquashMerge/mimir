@@ -164,6 +164,71 @@ For a whole feature/epic, use the external **opencode feature-factory** rather
 than filing a `worklink:epic` in mimir (the in-mimir epic runner was removed,
 #830). Everything below this section is the design/internals.
 
+### Repair validation: declare builder-equivalent suites
+
+GitHub poller PR review/CI repair turns get **exactly the declared `repo_test`
+suites** in `$MIMIR_HOME/repositories.yaml` (plus the legacy `test_command`
+default). They do not inherit a builder's `worklink.yaml` `bash_allowlist` or
+get a general shell. To give repairs the verify lanes and CI dependency setup
+that builders can run, the operator must declare those suites explicitly.
+The `repo_test` tool description and remediation context list their names.
+A review asking for `./tools/verify --lane checks` maps to `suite="checks"`;
+lint maps to `suite="lint"`. An undeclared lane produces
+`test_suite_selection_refused`, naming the missing suite and the operator
+configuration change needed, rather than a generic unsupported operation.
+PR CI remains the validation surface for anything not declared.
+
+For example, a Rust repository whose schema tests invoke Node/ajv needs its
+CI install in both the focused suite and the checks lane:
+
+```yaml
+repositories:
+  - slug: squashmerge/trellis
+    root: /workspace/trellis
+    mode: rw
+    origin: https://github.com/squashmerge/trellis.git
+    base_branch: main
+    test_command: ./tools/verify
+    test_suites:
+      - name: focused
+        selector_suffixes: [".rs"]
+        setup:
+          - name: node-dependencies
+            command: npm ci --prefix tests/mcp --ignore-scripts
+        legs:
+          - name: nextest
+            command: cargo nextest run --locked
+      - name: checks
+        setup:
+          - name: node-dependencies
+            command: npm ci --prefix tests/mcp --ignore-scripts
+        command: ./tools/verify --lane checks
+      - name: lint
+        command: ./tools/verify --lane lint
+```
+
+This is the trellis two-leg stopgap (npm install, then checks) expressed with
+selector-free setup, also fixing the selector-driven focused case. After release,
+the operator moves `npm ci` out of the checks legs into `checks.setup` and adds
+it to `focused.setup`; this is deployment configuration, not a trellis code change.
+Repairs can then run `repo_test(..., suite="focused",
+selectors=("src/lib.rs::mcp::catalog::test_name",))`, with the full Rust test
+path from CI, and `repo_test(..., suite="checks")` / `suite="lint"` without
+selectors. The default stays reserved for `test_command`; focused selectors
+still map to package-qualified nextest filters.
+
+`setup` is optional (omitting it preserves existing behavior), with zero to four
+entries using the leg `name`, `command`, and optional `env` format. Names are
+unique within setup. Commands are shell-free argv, resolved like test legs;
+environment overrides use the same allowlist and value validation as legs.
+Setup cannot declare `default_paths` and never receives selectors or any leg's
+fallback paths. Each step runs once, in order before all test legs, in the same
+disposable snapshot, under the same lease policy and shared timeout budget.
+Focused Rust selector runs retain their lease exemption, including setup.
+A nonzero exit, timeout or output overflow stops setup and all remaining work:
+`test_setup_failed` carries the failed command, exit code and bounded output,
+never a test pass or full-suite evidence. No network permissions are added.
+
 ### 0. Epics: use the opencode feature-factory (chainlink #833)
 
 The in-mimir integrated-epic runner — brief → `work-decomposer` → `decompose-reviewer`

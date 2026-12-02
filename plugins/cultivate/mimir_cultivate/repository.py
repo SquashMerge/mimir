@@ -41,6 +41,7 @@ class RepositoryTestSuite:
     selector_prefixes: tuple[str, ...] = ()
     selector_suffixes: tuple[str, ...] = ()
     legs: tuple[RepositoryTestLeg, ...] = ()
+    setup: tuple[RepositoryTestLeg, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -222,7 +223,7 @@ def _parse_test_suites(
             raise ValueError(f"{suite_label} must be a mapping")
         if "name" not in item:
             raise ValueError(f"{suite_label} missing required field(s): name")
-        if set(item) - {"name", "command", "legs", "default", "selector_prefixes", "selector_suffixes"}:
+        if set(item) - {"name", "command", "legs", "setup", "default", "selector_prefixes", "selector_suffixes"}:
             raise ValueError(f"{suite_label} contains unknown fields")
         if "command" not in item and "legs" not in item:
             raise ValueError(f"{suite_label} missing required field(s): command or legs")
@@ -238,15 +239,22 @@ def _parse_test_suites(
         command = item.get("command", "")
         if "command" in item and (not isinstance(command, str) or not command.strip()):
             raise ValueError(f"{suite_label}.command must be a non-empty string")
-        legs: list[RepositoryTestLeg] = []
-        if "legs" in item:
-            entries = item["legs"]
-            if not isinstance(entries, list) or not 1 <= len(entries) <= 4:
-                raise ValueError(f"{suite_label}.legs must contain between 1 and 4 legs")
+        steps: dict[str, tuple[RepositoryTestLeg, ...]] = {}
+        for field in ("legs", "setup"):
+            if field not in item:
+                continue
+            entries = item[field]
+            minimum = 1 if field == "legs" else 0
+            if not isinstance(entries, list) or not minimum <= len(entries) <= 4:
+                raise ValueError(f"{suite_label}.{field} must contain between {minimum} and 4 commands")
+            legs: list[RepositoryTestLeg] = []
             leg_names: set[str] = set()
             for leg_index, entry in enumerate(entries):
-                leg_label = f"{suite_label}.legs[{leg_index}]"
-                if not isinstance(entry, dict) or set(entry) - {"name", "command", "env", "default_paths"}:
+                leg_label = f"{suite_label}.{field}[{leg_index}]"
+                allowed = {"name", "command", "env"}
+                if field == "legs":
+                    allowed.add("default_paths")
+                if not isinstance(entry, dict) or set(entry) - allowed:
                     raise ValueError(f"{leg_label} must be a mapping with known fields")
                 leg_name = entry.get("name")
                 if (not isinstance(leg_name, str) or _TEST_SUITE_NAME.fullmatch(leg_name) is None
@@ -255,6 +263,12 @@ def _parse_test_suites(
                 leg_command = entry.get("command")
                 if not isinstance(leg_command, str) or not leg_command.strip():
                     raise ValueError(f"{leg_label}.command must be a non-empty string")
+                if field == "setup":
+                    # Check quoting at parse time; execution is argv-only, never a shell.
+                    try:
+                        shlex.split(leg_command, posix=True)
+                    except ValueError as exc:
+                        raise ValueError(f"{leg_label}.command must be a shell-free command") from exc
                 leg_env = entry.get("env", {})
                 if not isinstance(leg_env, dict) or any(
                     not isinstance(key, str)
@@ -273,6 +287,7 @@ def _parse_test_suites(
                     raise ValueError(f"{leg_label}.default_paths must be a list of paths")
                 leg_names.add(leg_name)
                 legs.append(RepositoryTestLeg(leg_name, leg_command, tuple(leg_env.items()), tuple(paths)))
+            steps[field] = tuple(legs)
         default = item.get("default", False)
         if not isinstance(default, bool):
             raise ValueError(f"{suite_label}.default must be a boolean")
@@ -288,7 +303,7 @@ def _parse_test_suites(
             selectors[field] = tuple(entries)
         names.add(name)
         has_default = has_default or default
-        suites.append(RepositoryTestSuite(name, command, default, **selectors, legs=tuple(legs)))
+        suites.append(RepositoryTestSuite(name, command, default, **selectors, **steps))
     return tuple(suites)
 
 
@@ -5192,6 +5207,8 @@ class ProjectTestResult:
     failed_leg: str | None = None
     legs: tuple[dict[str, object], ...] = ()
     full_suite_evidence: bool = False
+    setup: tuple[dict[str, object], ...] = ()
+    failed_setup: str | None = None
 
 
 @dataclass(frozen=True)
@@ -5200,6 +5217,7 @@ class _ResolvedTestLeg:
     command: tuple[str, ...]
     env: tuple[tuple[str, str], ...] = ()
     default_paths: tuple[str, ...] = ()
+    is_setup: bool = False
 
 
 ContainedRunner = Callable[..., Awaitable[CollectedExecutionResult]]
@@ -5286,6 +5304,14 @@ def _configured_command(
             matches = [default] if default is not None else []
         if len(matches) != 1:
             message = "select exactly one declared test suite: " + ", ".join(s.name for s in suites)
+            if suite is not None and not matches:
+                message += (
+                    f"; missing suite for requested lane {suite!r}: operator must declare "
+                    "a matching test_suites entry in $MIMIR_HOME/repositories.yaml "
+                    "(including any CI setup). PR CI remains the validation surface "
+                    "for anything not declared; this is an operator configuration gap, "
+                    "not an unsupported operation"
+                )
             if not matches and selectors and not legacy and suite is None:
                 unmatched = [
                     path for path in selectors
@@ -5334,8 +5360,12 @@ def _configured_command(
         _resolve_test_leg(leg, root, env, selectors, legacy, source)
         for leg in configured_legs
     )
-    if chosen.legs:
-        return resolved_legs, env, source, chosen.name, chosen == default
+    setup = tuple(
+        replace(_resolve_test_leg(step, root, env, (), legacy, source), is_setup=True)
+        for step in chosen.setup
+    )
+    if chosen.legs or setup:
+        return (*setup, *resolved_legs), env, source, chosen.name, chosen == default
     return resolved_legs[0].command, dict(resolved_legs[0].env), source, chosen.name, chosen == default
 
 
@@ -6027,11 +6057,14 @@ class RepoProjectTests:
             )
             # Validate every fallback before the first leg can start.
             paths_by_leg = tuple(
-                selected if selectors else _validated_selectors(root, leg.default_paths, suite=suite_name)
+                () if leg.is_setup else (
+                    selected if selectors else _validated_selectors(root, leg.default_paths, suite=suite_name)
+                )
                 for leg in legs
             )
             nextest_legs = tuple(
-                Path(leg.command[0]).name == "cargo" and leg.command[1:3] == ("nextest", "run")
+                not leg.is_setup
+                and Path(leg.command[0]).name == "cargo" and leg.command[1:3] == ("nextest", "run")
                 for leg in legs
             )
             mapped_paths = []
@@ -6210,7 +6243,7 @@ class RepoProjectTests:
         focused_rust = bool(selected) and all(
             Path(leg.command[0]).name == "cargo"
             and leg.command[1:3] == ("nextest", "run")
-            for leg in legs
+            for leg in legs if not leg.is_setup
         )
         leased = bool(lease_environment) and not focused_rust
         if leased and not (checkout.path / "scripts/heavy_run.sh").is_file():
@@ -6256,6 +6289,7 @@ class RepoProjectTests:
                                   stdout_relative, stderr_relative))
         result: CollectedExecutionResult | None = None
         leg_summaries: list[dict[str, object]] = []
+        setup_summaries: list[dict[str, object]] = []
         deadline: float | None = None
         try:
             for leg, paths, widened_files, prepared_leg in zip(
@@ -6265,7 +6299,7 @@ class RepoProjectTests:
                  stdout_relative, stderr_relative) = prepared_leg
                 try:
                     try:
-                        # All legs share one run budget. Each acquired lease's
+                        # Setup and legs share one run budget. Each acquired lease's
                         # queue interval extends this deadline, not the run budget.
                         if deadline is None:
                             remaining = self._timeout
@@ -6334,7 +6368,7 @@ class RepoProjectTests:
                             execution_started=True, fixed_message=True,
                             detail=_repo_test_failure_detail(exc),
                         ) from exc
-                    if result.exit_code not in {None, 0}:
+                    if not leg.is_setup and result.exit_code not in {None, 0}:
                         diagnostic = _permission_diagnostic_from_error(result.stderr)
                         if diagnostic is not None:
                             await safe_log_event(
@@ -6349,12 +6383,14 @@ class RepoProjectTests:
                     if widened_files:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
-                    leg_summaries.append({
+                    summaries = setup_summaries if leg.is_setup else leg_summaries
+                    summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,
-                        "pytest_summary": _pytest_terminal_summary(result.stdout),
+                        "pytest_summary": None if leg.is_setup else _pytest_terminal_summary(result.stdout),
                         "failing_node_ids": (
-                            pytest_failure_summary(result.stdout, node_inventory) or {}
+                            (pytest_failure_summary(result.stdout, node_inventory) or {})
+                            if not leg.is_setup else {}
                         ).get("failing", [])[:_RETURN_FAILING_NODES],
                         "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
                         "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
@@ -6391,10 +6427,23 @@ class RepoProjectTests:
             "failing_node_ids": (failure_summary["failing"][:_RETURN_FAILING_NODES]
                                   if failure_summary is not None else []),
         }
+        setup_report = {
+            "setup": tuple(setup_summaries),
+            "failed_setup": leg.name if leg.is_setup else None,
+        }
+        if leg.is_setup:
+            # Setup is never test evidence, even if its output resembles a test footer.
+            return ProjectTestResult(
+                False, "test_setup_failed", result.exit_code, stdout, stderr,
+                command, command_source, **truncation, **setup_report,
+                legs=tuple(leg_summaries), git_context=_git_execution_context(),
+                stdout_path=stdout_relative if result.timed_out else "",
+                stderr_path=stderr_relative if result.timed_out else "",
+            )
         leg_report = {"legs": tuple(leg_summaries), "failed_leg": (
-            legs[len(leg_summaries) - 1].name
+            leg.name
             if result.exit_code != 0 or result.timed_out or result.output_overflow else None
-        )}
+        ), **setup_report}
         if result.timed_out:
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
@@ -6404,7 +6453,7 @@ class RepoProjectTests:
                 stderr_path=stderr_relative,
             )
         if result.exit_code != 0 or result.output_overflow:
-            if nextest_legs[len(leg_summaries) - 1] and result.exit_code == 4:
+            if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
                 diagnostic = "No tests matched the selectors (cargo nextest exit 4).\n"
                 if any(
                     (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
@@ -6433,13 +6482,13 @@ class RepoProjectTests:
         # asynchronous publication. Plugin names are not part of the contract:
         # every configured default-suite leg must actually complete successfully.
         all_legs_passed = (
-            len(leg_summaries) == len(legs)
+            len(leg_summaries) + len(setup_summaries) == len(legs)
             and all(
                 summary["name"] == leg.name
                 and summary["returncode"] == 0
                 and not summary["timed_out"]
                 and not summary["output_limited"]
-                for leg, summary in zip(legs, leg_summaries)
+                for leg, summary in zip(legs, (*setup_summaries, *leg_summaries))
             )
         )
         try:
@@ -7576,6 +7625,11 @@ async def repo_test(
     ``suite`` explicitly. Declared names come from that repository's
     ``test_suites`` in ``$MIMIR_HOME/repositories.yaml``. A single/default suite
     needs no ``suite``; legacy selector-based inference remains supported.
+    For a review requesting a named lane/command, run its matching declared
+    suite (e.g. ``suite="checks"`` or ``suite="lint"``). An undeclared name
+    returns ``test_suite_selection_refused`` with the missing lane and the
+    operator configuration gap; PR CI validates anything not declared.
+    Suite setup runs once before the legs, without selectors or default paths.
     With a heavy-run lease and an agent channel, tests run in the background.
     A ``repo_test_complete`` turn delivers the bounded result (or folds it into
     this turn if still running). Comment that tests are queued, if appropriate,
@@ -7627,7 +7681,18 @@ async def repo_test(
 def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
     """Publication advice, not authorization or a replacement for CI checks."""
     if code == "test_suite_selection_refused":
-        return "No tests ran. Retry with exactly one declared suite using suite=<name>."
+        return (
+            "No tests ran. Retry with exactly one declared suite using suite=<name>. "
+            "If the requested lane has no matching suite, report the missing suite "
+            "to the operator for repositories.yaml configuration; rely on PR CI "
+            "for undeclared validation, not unsupported_operation."
+        )
+    if code == "test_setup_failed":
+        return (
+            "No test leg ran: suite setup failed, not tests passed. Report the setup "
+            "command, exit code and bounded output; fix the dependency/setup problem "
+            "and retry the declared suite."
+        )
     if code == "repo_test_lease_wait_timeout":
         return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
     publish = (
@@ -8050,6 +8115,38 @@ def _bind_injected_runtime(repo_tool: StructuredTool) -> StructuredTool:
     return repo_tool
 
 
+def _declared_test_suite_names(record: RepositoryConfig) -> tuple[str, ...]:
+    names = tuple(suite.name for suite in record.test_suites)
+    if not names or (record.test_command is not None and not any(
+        suite.default for suite in record.test_suites
+    )):
+        names = ("default", *names)
+    return names
+
+
+def repository_test_suite_guidance(repository: str) -> str:
+    """Current operator-owned declarations for remediation context, never authority."""
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if not home:
+        return ""
+    try:
+        inventory = RepositoryInventory.load(Path(home) / "repositories.yaml")
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    record = inventory.repository(repository)
+    if record is None:
+        return ""
+    return (
+        f"Declared repo_test suites for {record.slug}: "
+        + ", ".join(_declared_test_suite_names(record))
+        + ". Map a review's named lane or command to its matching declared suite "
+        "and run repo_test(suite=<name>). If none matches, request that lane's "
+        "suite name to obtain test_suite_selection_refused naming the missing "
+        "suite: report this operator configuration gap in repositories.yaml, "
+        "not unsupported_operation. PR CI validates anything not declared."
+    )
+
+
 def build_repo_test_tool() -> StructuredTool:
     """List current deployment declarations without mutating the shared tool."""
     home = os.environ.get("MIMIR_HOME", "").strip()
@@ -8062,11 +8159,7 @@ def build_repo_test_tool() -> StructuredTool:
         return repo_test
     declarations = []
     for record in inventory.repositories:
-        names = [suite.name for suite in record.test_suites]
-        if not names or (record.test_command is not None and not any(
-            suite.default for suite in record.test_suites
-        )):
-            names.insert(0, "default")
+        names = _declared_test_suite_names(record)
         declarations.append(f"{record.slug}: {', '.join(names)}")
     if not declarations:
         return repo_test

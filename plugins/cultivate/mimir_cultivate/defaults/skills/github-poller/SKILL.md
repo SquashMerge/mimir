@@ -41,6 +41,19 @@ merge queue until the run releases the PR. Comments do not grant git-write autho
    (`turns.jsonl`, `events.jsonl`), or call `mimir_get_turn`. These reads can
    mark the turn untrusted and block checkout, commit, comment, and push.
    Use the supplied event or completion result and the typed tools instead.
+4. Read the declared suite names in the remediation context or `repo_test` tool
+   description. Map a review's named lane or command to the declared suite of
+   that name and run it: e.g. `./tools/verify --lane checks` means
+   `repo_test(repository, pull_request, suite="checks")`; lint means `suite="lint"`.
+   Suite `setup` commands run automatically before test legs, without selectors.
+   Do not append flags or selectors to a selector-free verify lane.
+   If no declared suite provides the requested lane/command, call `repo_test`
+   with that lane's suite name to get `test_suite_selection_refused`, then report
+   the precise operator configuration gap: **missing suite `<requested lane>`**
+   in `$MIMIR_HOME/repositories.yaml`, including needed CI setup. Do not escalate
+   this as a generic `unsupported_operation` or silently park the repair.
+   PR CI remains the validation surface for anything not declared; this does
+   not waive passing scoped tests or reviewer publication instructions.
 
 Use the repository named in the PR URL or triggering event; for configured
 watches, use the matching entry in `GITHUB_REPOS`. Replace `<owner>/<repo>`
