@@ -2045,7 +2045,16 @@ def _verify(deploy: Path, port: int, slug: str, owner_key: str, kind: str, versi
 
 def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
     parser = sub.add_parser("cultivate", help="Set up a Cultivate agent.")
-    setup = parser.add_subparsers(dest="cultivate_action").add_parser("setup", help="Guide and verify a pinned Docker deployment.")
+    actions = parser.add_subparsers(dest="cultivate_action")
+    setup = actions.add_parser("setup", help="Guide and verify a pinned Docker deployment.")
+    recovery = actions.add_parser("pr-lease", help="Manage this home's PR checkout leases.").add_subparsers(
+        dest="pr_lease_action", required=True,
+    ).add_parser("recovery", help="Inspect or restore reclaimed work.")
+    recovery_actions = recovery.add_subparsers(dest="recovery_action", required=True)
+    recovery_actions.add_parser("list", help="List retained recovery bundles as JSON.")
+    recovery_actions.add_parser("restore", help="Fast-forward a bundle into its current idle lease.").add_argument(
+        "bundle_id",
+    )
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
         ("branch", "Base branch on the target repository (default: saved branch or GitHub default)."),
@@ -2126,6 +2135,21 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    if getattr(args, "cultivate_action", None) == "pr-lease":
+        from .repository import (
+            LeaseAttestationRefusal, list_pr_lease_recovery, restore_pr_lease_recovery,
+        )
+
+        try:
+            result = (list_pr_lease_recovery() if args.recovery_action == "list"
+                      else restore_pr_lease_recovery(args.bundle_id))
+            print(json.dumps(result, sort_keys=True))
+            return 0 if isinstance(result, list) or result["status"] in {"restored", "consumed"} else 1
+        except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
+            from mimir.redaction import redact_text
+
+            print(f"pr-lease recovery: {redact_text(str(exc))}", file=sys.stderr)
+            return 1
     if getattr(args, "cultivate_action", None) != "setup":
         print("Use `mimir cultivate setup --help` for guided setup.")
         return 2
