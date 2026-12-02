@@ -1407,9 +1407,13 @@ def _orchestrator_runner(
     release_returncode: int = 0,
     issue_json: str = ISSUE_JSON,
     fetch_failure_base: str | None = None,
+    track_claims: bool = False,
 ):
     calls: list[Sequence[str] | str] = []
     commit_seen = False
+    # CI repair admission re-reads issue exclusivity and claim ownership.
+    locks: dict[str, dict[str, int]] = {}
+    claim_comments: list[str] = []
 
     def runner(
         args: Sequence[str] | str,
@@ -1424,18 +1428,30 @@ def _orchestrator_runner(
         if checkout_result is not None:
             return checkout_result
         if isinstance(args, list) and args[:4] == ["chainlink", "issue", "show", "441"]:
+            if track_claims:
+                data = json.loads(issue_json)
+                data["comments"] = [*data.get("comments", []), *claim_comments]
+                return cp(args, stdout=json.dumps(data))
             return cp(args, stdout=issue_json)
         if args == ["chainlink", "locks", "list", "--json"]:
-            return cp(args, stdout='{"locks":{}}')
+            return cp(args, stdout=json.dumps({"locks": locks}))
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "claim"]:
+            if track_claims:
+                if args[3] in locks:
+                    return cp(args, stdout="already hold")
+                locks[args[3]] = {"issue_id": int(args[3])}
             return cp(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "release"]:
+            if track_claims and release_returncode == 0:
+                locks.pop(args[3], None)
             return cp(
                 args,
                 returncode=release_returncode,
                 stderr="release denied\n" if release_returncode else "",
             )
         if isinstance(args, list) and args[:3] == ["chainlink", "issue", "comment"]:
+            if track_claims:
+                claim_comments.append(args[-1])
             return cp(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "issue", "close"]:
             return cp(args)
@@ -15905,7 +15921,7 @@ async def test_contained_leaf_and_ci_repair_retirement_boundaries(tmp_path, monk
 
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir()
-    calls, runner = _orchestrator_runner(repo, checkout)
+    calls, runner = _orchestrator_runner(repo, checkout, track_claims=True)
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     launches, cancellations = [], []
     target = 1 if phase == "initial" else 2

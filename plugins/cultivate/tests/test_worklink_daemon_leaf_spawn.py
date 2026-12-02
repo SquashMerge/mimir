@@ -373,7 +373,7 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
 
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
-    calls, runner = _orchestrator_runner(repo, checkout)
+    calls, runner = _orchestrator_runner(repo, checkout, track_claims=True)
     stopped = False
     observations = 0
     monkeypatch.setattr(orch, "operator_stop_requested", lambda *args: stopped)

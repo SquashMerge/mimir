@@ -2354,6 +2354,16 @@ class WorklinkRunner:
                     if operator_stop_requested(self.home, issue.issue_id, attempt):
                         ci_reason = "stopped by operator"
                         break
+                    # Hosted CI owns no local slot. Re-enter the ordinary cap,
+                    # in issue-id order with other pending repairs, before even
+                    # constructing a builder repair or running checkout gates.
+                    while not claims.try_acquire_ci_slot(claim_record, cap=config.defaults.max_concurrent):
+                        if operator_stop_requested(self.home, issue.issue_id, attempt):
+                            break
+                        await asyncio.sleep(1)
+                    if operator_stop_requested(self.home, issue.issue_id, attempt):
+                        ci_reason = "stopped by operator"
+                        break
                     # A red CI head is the only case that spends a repair round.
                     ci_rounds += 1
                     repair_prompt = (
@@ -2808,7 +2818,7 @@ class WorklinkRunner:
             except OSError as write_exc:
                 incident_owner.bind(write_exc)
                 raise
-        if state.phase == "ci_wait" and session_handle is not None:
+        if state.phase in {"ci_wait", "ci_slot_wait", "ci_repair"} and session_handle is not None:
             if process_is_alive(state):
                 from .control import _mark_operator_stop
 

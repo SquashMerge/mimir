@@ -21,6 +21,7 @@ from mimir_cultivate.worklink.checkout import CheckoutLease
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult
 from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence, validate_evidence
+from mimir_cultivate.worklink.run_state import load_run_state
 
 
 A, B, PR = "a" * 40, "b" * 40, "https://github.com/acme/widget/pull/1"
@@ -40,10 +41,27 @@ class Forge:
         self.ready_at = ready_at
         self.state = "OPEN"
         self.actor = "reviewer"
+        self.locks = {"2050": {"issue_id": 2050}}
+        self.comments: list[str] = []
 
     def __call__(self, args, **kw):
         result: object = ""
-        if args[:3] == ["gh", "pr", "view"]:
+        if args[1:3] == ["locks", "list"]:
+            result = {"locks": self.locks}
+        elif args[1:3] == ["locks", "claim"]:
+            if args[3] in self.locks:
+                result = "already hold"
+            else:
+                self.locks[args[3]] = {"issue_id": int(args[3])}
+        elif args[1:3] == ["locks", "release"]:
+            self.locks.pop(args[3], None)
+        elif args[1:3] == ["issue", "show"]:
+            result = {"labels": ["worklink:in-progress"], "comments": self.comments}
+        elif args[1:3] == ["issue", "list"]:
+            result = []
+        elif args[1:3] == ["issue", "comment"]:
+            self.comments.append(args[-1])
+        elif args[:3] == ["gh", "pr", "view"]:
             if "headRefOid" in args[-1]:
                 self.reads += 1
                 if self.ready_at is not None and self.reads >= self.ready_at:
@@ -113,7 +131,7 @@ def fake_job_logs(monkeypatch):
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"test failed in job log", ""))
 
 
-@pytest.mark.parametrize("scenario", ["green", "repair", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged"])
+@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
     started = datetime.now(UTC)
@@ -122,9 +140,9 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     elif scenario == "registry":
         heads = {A: [check("failure"), check("failure")]}
         monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"toomanyrequests", ""))
-    elif scenario in ("green", "trusted_handoff", "untrusted_handoff", "closed", "merged"):
+    elif scenario in ("green", "green_full", "trusted_handoff", "untrusted_handoff", "closed", "merged"):
         heads = {A: [check("success")]}
-    elif scenario in ("repair", "exhausted", "trusted_repair"):
+    elif scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
         heads = {A: [check("failure", output="test failed"), check("failure")], B: [check("success" if scenario != "exhausted" else "failure")]}
     elif scenario == "timeout":
         heads = {A: [{**check("failure"), "status": "in_progress", "conclusion": None}]}
@@ -136,6 +154,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff"):
         monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, actor, token: scenario != "untrusted_handoff")
     claim = ClaimRecord(2050, 1, "agent", started)
+    forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=forge)
     worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path)
     issue = orchestrator.IssueContext(2050, "Fix", "body", set())
@@ -143,6 +162,42 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     opened: list[bool] = []
     pushed: list[str] = []
     repair_prompts: list[str] = []
+    slot_admissions: list[bool] = []
+
+    if scenario in {"repair_slot", "green_full"}:
+        (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
+        wait_for_ci = orchestrator.wait_for_ci
+
+        async def remote_wait(*args, **kwargs):
+            from mimir_cultivate.worklink.autonomy import check_concurrency
+            state = load_run_state(tmp_path, 2050)
+            assert state.phase == "ci_wait"
+            check = check_concurrency(tmp_path, claims=claims)
+            assert check.active == 0 and check.allowed
+            if len(pushed) == 1:
+                # Dispatch a second real reservation while the first owns its
+                # issue but waits only on hosted CI.
+                other = claims.claim_issue(
+                    2051, max_active_locks=1, exclude_active_label="worklink:epic",
+                )
+                assert other.claimed
+                assert check_concurrency(tmp_path, claims=claims).active == 1
+            return await wait_for_ci(*args, **kwargs)
+
+        acquire = claims.try_acquire_ci_slot
+
+        def acquire_slot(record, *, cap):
+            assert scenario != "green_full", "green evidence must not need a local slot"
+            admitted = acquire(record, cap=cap)
+            slot_admissions.append(admitted)
+            if not admitted:
+                assert not repair_prompts, "builder setup ran before local admission"
+                assert load_run_state(tmp_path, 2050).phase == "ci_slot_wait"
+                claims.release_issue(2051)
+            return admitted
+
+        monkeypatch.setattr(orchestrator, "wait_for_ci", remote_wait)
+        monkeypatch.setattr(claims, "try_acquire_ci_slot", acquire_slot)
 
     async def interpret_result(order, result):
         return RawResult(0, None, "success", None)
@@ -170,6 +225,10 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         async def launch(self, spec):
             # CI repair builders receive the same queue-time credit as initial builds.
             assert spec.builder_lease_credit is True
+            if scenario == "repair_slot":
+                assert slot_admissions == [False, True]
+                assert load_run_state(tmp_path, 2050).phase == "ci_repair"
+                assert claims.active_worklink_lock_count(exclude_label="worklink:epic") == 1
             return LaunchHandle("local_subprocess", "42")
 
         async def wait(self, handle, timeout):
@@ -201,7 +260,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: replace(value, evidence=replace(value.evidence, head_sha=B if len(pushed) > 1 else A)))
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: opened.append(kw.get("draft", False)) or PR)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
-    if scenario in ("repair", "exhausted", "trusted_repair"):
+    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
         def push(*a, **kw):
             pushed.append(forge.head)
@@ -210,7 +269,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(orchestrator, "_git_push", push)
     if scenario == "stopped":
         monkeypatch.setattr(orchestrator, "operator_stop_requested", lambda *a: len(pushed) > 0)
-    config = WorklinkConfig(defaults=WorklinkDefaults(max_ci_repair_rounds=1, ci_wait_timeout_s=1))
+    config = WorklinkConfig(defaults=WorklinkDefaults(max_concurrent=1, max_ci_repair_rounds=1, ci_wait_timeout_s=1))
     result = await worker._finalize(
         issue=issue, claims=claims, claim_record=claim, attempt=1, config=config,
         backend=Backend(), compute=Compute(), compute_result=ComputeResult(0, "", ""),
@@ -221,7 +280,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="local" if scenario == "local" else "ci",
     )
-    expected = {"green": "completed", "repair": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed",
+    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed",
                 "stopped": "stopped"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
@@ -230,7 +289,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     evidence = json.loads(result.evidence_path.read_text())
     if scenario not in ("local", "quick_failure"):
         assert evidence["gate_mode"] == "ci"
-    if scenario in ("repair", "exhausted", "trusted_repair"):
+    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
         assert evidence["ci_repair_rounds"] == 1
         assert len(repair_prompts) == 1
         assert "candidate (linux)" in repair_prompts[0]
@@ -345,6 +404,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
 
     started = datetime.now(UTC)
     claim = ClaimRecord(2050, 1, "agent", started)
+    forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
     lease = CheckoutLease(2050, 1, checkout, checkout, "issue/2050-a1", base)
 

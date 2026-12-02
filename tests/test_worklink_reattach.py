@@ -778,7 +778,7 @@ def test_process_gate_state_rejects_invalid_session_correlation(sid, generation)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_stop", [False, True], ids=["startup", "stop-startup"])
-@pytest.mark.parametrize("kind", ["gate", "ci_wait"])
+@pytest.mark.parametrize("kind", ["gate", "ci_wait", "ci_slot_wait", "ci_repair"])
 @pytest.mark.parametrize("repair", [False, True], ids=["initial", "repair"])
 @pytest.mark.parametrize("live", [False, True], ids=["dead", "live"])
 async def test_stop_and_startup_dispatch_correlated_terminal_recovery(tmp_path, monkeypatch, daemon_recovery,
@@ -804,7 +804,7 @@ async def test_stop_and_startup_dispatch_correlated_terminal_recovery(tmp_path, 
                     handle_substrate="local_subprocess" if kind == "gate" else "controller",
                     handle_identifier=str(uuid.uuid4()) if kind == "gate" else "12345",
                     shim_pid=12345 if kind == "gate" else None, process_start_ticks=42,
-                    phase="spawned" if kind == "gate" else "ci_wait")
+                    phase="spawned" if kind == "gate" else kind)
     save_run_state(tmp_path, state)
     fixture.labels[:] = ["worklink:in-progress"]
     process_live = live
@@ -858,7 +858,7 @@ async def test_stop_and_startup_dispatch_correlated_terminal_recovery(tmp_path, 
     assert dispatched == [561], events
     outcome = await children[-1]
     assert json.loads(outcome.evidence_path.read_text())["opencode_session_id"] == sid
-    if live and kind == "ci_wait":
+    if live and kind != "gate":
         assert "still live" in outcome.reason
         assert load_run_state(tmp_path, 561) == state
         assert ["chainlink", "locks", "release", "561"] not in fixture.calls
@@ -883,7 +883,7 @@ async def test_stop_and_startup_dispatch_correlated_terminal_recovery(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["gate", "ci_wait"])
+@pytest.mark.parametrize("kind", ["gate", "ci_wait", "ci_slot_wait", "ci_repair"])
 async def test_startup_terminal_recovery_keeps_pointer_until_evidence_is_written(tmp_path, monkeypatch, daemon_recovery, kind):
     import uuid
     from types import SimpleNamespace
@@ -898,7 +898,7 @@ async def test_startup_terminal_recovery_keeps_pointer_until_evidence_is_written
                     handle_substrate="local_subprocess" if kind == "gate" else "controller",
                     handle_identifier=str(uuid.uuid4()) if kind == "gate" else "12345",
                     shim_pid=12345 if kind == "gate" else None, process_start_ticks=42,
-                    phase="spawned" if kind == "gate" else "ci_wait")
+                    phase="spawned" if kind == "gate" else kind)
     save_run_state(tmp_path, state)
     monkeypatch.setattr(control, "process_is_alive", lambda state: False)
     monkeypatch.setattr(orchestrator, "process_is_alive", lambda state: False)
