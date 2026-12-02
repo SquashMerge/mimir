@@ -31,7 +31,7 @@ from mimir._atomic import atomic_write_json
 from mimir.github_identity import same_github_pr_url, same_github_repo
 from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate.forge import GitHubForgeClient, GitHubIdentityVerificationError
-from .ci_gate import ready_pr, rerun_infrastructure, wait_for_ci
+from .ci_gate import StarvedReruns, ready_pr, rerun_infrastructure, wait_for_ci
 from .backends import (
     CheckoutShape,
     ToolBackend,
@@ -50,7 +50,7 @@ from .compute import (
 )
 from .claims import (
     ChainlinkClaims, ClaimRecord, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
-    SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX,
+    SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
     WORKLINK_EPIC_LABEL, record_clean_park,
     claim_records_from_comments,
 )
@@ -2308,6 +2308,7 @@ class WorklinkRunner:
             else:
                 ci_reason = ""
                 rerun_heads: set[str] = set()
+                starved_reruns: dict[str, StarvedReruns] = {}
                 previous_sha: str | None = None
                 while True:
                     save_run_state(self.home, WorklinkRunState(
@@ -2325,6 +2326,10 @@ class WorklinkRunner:
                         timeout_s=config.defaults.ci_wait_timeout_s,
                         stopped=lambda: operator_stop_requested(self.home, issue.issue_id, attempt),
                         previous_sha=previous_sha,
+                        ci_starved_reruns=config.defaults.ci_starved_reruns,
+                        starved_reruns=starved_reruns.setdefault(sha, StarvedReruns()),
+                        event_logger=lambda event, **fields: _log_event(
+                            event, issue_id=issue.issue_id, attempt=attempt, head_sha=sha, **fields),
                     )
                     # A rerun on this head must not restart the propagation window.
                     previous_sha = None
@@ -2347,6 +2352,9 @@ class WorklinkRunner:
                         break
                     if ci_result.outcome == "stopped":
                         ci_reason = "stopped by operator"
+                        break
+                    if ci_result.outcome == "runner_starved":
+                        ci_reason = "ci_runner_starved: " + ci_result.reason
                         break
                     if ci_result.outcome != "red" or ci_rounds >= config.defaults.max_ci_repair_rounds:
                         ci_reason = ci_result.reason
@@ -2480,8 +2488,16 @@ class WorklinkRunner:
             if ci_reason:
                 status = (
                     "stopped" if ci_reason == "stopped by operator" else
+                    "ci_runner_starved" if ci_result is not None and ci_result.outcome == "runner_starved" else
                     "failed" if validation.status == "failed" else "blocked"
                 )
+                if status == "ci_runner_starved":
+                    credit = ShutdownAbortRecord(
+                        issue_id=issue.issue_id, attempt=attempt, agent_id=claim_record.agent_id,
+                        claimed_at=claim_record.claimed_at, aborted_at=datetime.now(UTC),
+                    )
+                    claims._run("issue", "comment", str(issue.issue_id),
+                        CI_RUNNER_STARVED_PREFIX + credit.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX))
                 if status == "stopped":
                     stop = ShutdownAbortRecord(
                         issue_id=issue.issue_id, attempt=attempt, agent_id=claim_record.agent_id,
@@ -2713,7 +2729,7 @@ class WorklinkRunner:
                 if post_publication_errors
                 else f"post-transition cleanup failed: {cleanup_error}"
                 if cleanup_error
-                else validation.evidence.failure_reason if raw.exit_code != 0 or validation.status == "failed"
+                else validation.evidence.failure_reason if raw.exit_code != 0 or validation.status in {"failed", "ci_runner_starved"}
                 else validation.evidence.blocked_reason if validation.status == "blocked"
                 else None
             ),
