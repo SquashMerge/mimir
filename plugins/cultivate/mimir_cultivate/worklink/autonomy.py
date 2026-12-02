@@ -52,11 +52,13 @@ from .factory_state import (
     LIVE_CONTROLLER_PHASES,
     RETAINED_CONTROLLER_PHASES,
     FACTORY_STOP_GRACE_S,
+    FactoryRunRecord,
     factory_checkout_interlock,
     factory_process_is_verified_dead,
     factory_run_still_going,
     factory_run_stopped_since,
     list_factory_records,
+    retained_factory_record_for_attempt,
 )
 from .run_state import (
     OrphanBlockRecord,
@@ -81,6 +83,9 @@ _factory_runtime_prune_refusals: dict[Path, str] = {}
 # A reclaimed attempt is held until operator repair, even if records/reasons
 # change between sweeps. Unlike ordinary refusal edges this lasts until exit.
 _reclaimed_attempt_reports: set[Path] = set()
+# Retention decisions are rechecked, but the diagnostic is once per attempt for
+# this process, even if its incident, phase, or retained record changes.
+_factory_attempt_prune_holds: set[Path] = set()
 
 
 def chainlink_bin() -> str:
@@ -359,10 +364,10 @@ def prune_stale_attempt_checkouts_for_home(
 
     The claim reaper recovers Chainlink labels/locks, but failed or blocked
     local attempts intentionally leave their checkout on disk for autopsy.  Run
-    the filesystem prune on the same TTL; verified-dead resumable factories also
-    receive a retention window from their last observation. If no Worklink repo is
-    configured, return silently; homes can
-    opt into claim reaping before they opt into autonomous dispatch.
+    the filesystem prune on the same TTL. Non-archived factory control planes
+    are held until explicit operator archival, regardless of age or incidents.
+    If no Worklink repo is configured, return silently; homes can opt into claim
+    reaping before they opt into autonomous dispatch.
 
     Factory controllers exclude reclamation through a cross-process interlock;
     abandoned records are evaluated only after acquiring it and rereading state.
@@ -396,7 +401,6 @@ def prune_stale_attempt_checkouts_for_home(
             else:
                 unreadable_archive_attempts.add(f"{int(match[1])}-{int(match[2])}")
         factory_records = listing.records
-        runtime_records = factory_records + archived_listing.records
         retained_run_paths = {
             Path(state.checkout).resolve() for state in list_run_states(home) if state.checkout
         }
@@ -408,6 +412,7 @@ def prune_stale_attempt_checkouts_for_home(
             now=now,
             is_active=lambda child: (
                 _report_reclaimed_attempt(child)
+                or _hold_retained_factory_attempt(child, factory_records)
                 or child.resolve() in retained_run_paths
                 or _attempt_is_active(child, factory_records, now=now)
                 or _attempt_held_by_factory_observation(
@@ -425,7 +430,8 @@ def prune_stale_attempt_checkouts_for_home(
                 _preserve_before_prune(home, Path(repo_raw), child, factory_records,
                                        run=run, defaults=defaults)
                 or _prepare_factory_runtime_prune(
-                    child, runtime_records,
+                    child, factory_records,
+                    archived_factory_records=archived_listing.records,
                     archived_record_unreadable=child.name in unreadable_archive_attempts,
                     unidentified_archive_failure=unidentified_archive_failure,
                 )
@@ -437,6 +443,25 @@ def prune_stale_attempt_checkouts_for_home(
                 _clear_pruned_orphan_block(home, record, run=run)
         _prune_preserved_for_closed_issues(home, Path(repo_raw), run=run)
         return pruned
+
+
+def _hold_retained_factory_attempt(child: Path, records: Sequence[FactoryRunRecord]) -> bool:
+    record = retained_factory_record_for_attempt(child, records)
+    if record is None:
+        return False
+    attempt_path = child.absolute()
+    if attempt_path not in _factory_attempt_prune_holds:
+        _factory_attempt_prune_holds.add(attempt_path)
+        attempt = child.name.rsplit("-", 1)[-1]
+        _log_best_effort(
+            "worklink_factory_attempt_prune_held",
+            attempt_path=str(attempt_path),
+            issue_id=record.issue_id,
+            run_id=record.run_id,
+            attempt=int(attempt) if attempt.isdecimal() else record.attempt,
+            reason="factory record is not archived; archive-factory-run is required",
+        )
+    return True
 
 
 def _log_best_effort(event: str, **fields: Any) -> None:
@@ -528,18 +553,21 @@ def _prune_preserved_for_closed_issues(
 
 
 def _prepare_factory_runtime_prune(
-    child: Path, factory_records: Sequence[object], *,
+    child: Path, factory_records: Sequence[FactoryRunRecord], *,
+    archived_factory_records: Sequence[FactoryRunRecord] = (),
     archived_record_unreadable: bool = False, unidentified_archive_failure: bool = False,
 ) -> bool:
-    """Empty worker-owned subdirectories before the controller removes the attempt."""
+    """Hold active records; only archived evidence can authorize runtime cleanup."""
     if _report_reclaimed_attempt(child):
+        return False
+    if _hold_retained_factory_attempt(child, factory_records):
         return False
     runtime = child / ".factory-runtime"
     attempt_path = child.resolve()
     # The same interlock protects the record read and this operation. An unknown
     # or unverified process is not authority to clear another run's store.
     matching = [
-        record for record in factory_records
+        record for record in (*factory_records, *archived_factory_records)
         if Path(record.sandbox).parent.parent.parent.resolve() == child.resolve()
     ]
     def refuse(reason: str) -> bool:

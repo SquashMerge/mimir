@@ -217,7 +217,7 @@ def test_ttl_partial_worker_layout_without_checkout(tmp_path, monkeypatch, reape
     assert worker_client.factory_checkout_for_path(checkout) is not None
     monkeypatch.setattr(worker_client, "run_factory_control",
                         lambda *a, **kw: pytest.fail("missing checkout cannot be a worker cwd"))
-    assert autonomy._prepare_factory_runtime_prune(attempt, [record]) is reaped
+    assert autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record]) is reaped
     if reaped:
         assert list((attempt / ".factory-runtime").iterdir()) == []
     else:
@@ -235,7 +235,7 @@ def test_ttl_partial_layout_permission_failure_is_retained(tmp_path, monkeypatch
     def denied(path):
         raise PermissionError("worker-owned runtime")
     monkeypatch.setattr(factory_store, "_clear_runtime", denied)
-    assert not autonomy._prepare_factory_runtime_prune(attempt, [record])
+    assert not autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
     assert db.read_bytes() == b"worker-owned"
 
 
@@ -265,7 +265,7 @@ def test_runtime_prune_refuses_unverified_matching_record(tmp_path, monkeypatch,
                         lambda path: pytest.fail("unverified driver dispatched cleanup"))
     events = []
     monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **kw: events.append((name, kw)))
-    assert not autonomy._prepare_factory_runtime_prune(attempt, [record])
+    assert not autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
     assert events[-1][1]["reason"] == "driver death is not verified"
     if has_runtime:
         assert db.read_bytes() == b"retained"
@@ -288,9 +288,10 @@ def test_factory_runtime_removed_with_prunable_checkout(tmp_path: Path, monkeypa
     record, _ = _record(tmp_path / "record", _dead_handle())
     sandbox = checkout / ".factory-sandboxes" / record.run_id
     record = replace(record, sandbox=str(sandbox), status=None)
-    autonomy_prepare = autonomy._prepare_factory_runtime_prune
-    monkeypatch.setattr(autonomy, "_prepare_factory_runtime_prune",
-                        lambda child, records, **kwargs: autonomy_prepare(child, [record], **kwargs))
+    from mimir_cultivate.worklink.factory_state import save_factory_record
+    from mimir_cultivate.worklink.control import archive_worklink_factory_records
+    save_factory_record(home, record)
+    archive_worklink_factory_records(home, record.issue_id)
     # Inspect immediately before the enclosing rmtree, not after it.
     from mimir_cultivate.worklink import checkout as checkout_module
     real_rmtree = checkout_module.shutil.rmtree
@@ -340,7 +341,7 @@ def test_unacknowledged_specialists_refuse_prune_and_ttl(tmp_path):
     with pytest.raises(RuntimeError, match="not supported"):
         prune_factory_store(record)
     attempt = Path(record.sandbox).parents[2]
-    assert not autonomy._prepare_factory_runtime_prune(attempt, [record])
+    assert not autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
     assert not autonomy._prepare_factory_runtime_prune(attempt, [])
     assert db.read_bytes() == b"untouched"
 
@@ -352,7 +353,7 @@ def test_ttl_matches_exact_attempt_path_not_name(tmp_path):
     attempt = Path(record.sandbox).parents[2]
     other, _ = _record(tmp_path / "other", _dead_handle())
     other = replace(other, children_reaped=False)
-    assert autonomy._prepare_factory_runtime_prune(attempt, [other, record])
+    assert autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[other, record])
     assert list((attempt / ".factory-runtime").iterdir()) == []
     # Old records load conservatively and invalid acknowledgement types refuse.
     payload = record.to_json()
@@ -401,8 +402,9 @@ def test_ttl_unacknowledged_record_without_runtime_is_prunable(tmp_path):
     runtime = db.parents[2]
     shutil.rmtree(runtime)
     attempt = Path(record.sandbox).parents[2]
-    assert autonomy._prepare_factory_runtime_prune(attempt, [record])
-    assert autonomy._prepare_factory_runtime_prune(attempt, [replace(record, children_reaped=True)])
+    assert autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
+    assert autonomy._prepare_factory_runtime_prune(
+        attempt, [], archived_factory_records=[replace(record, children_reaped=True)])
 
 
 @pytest.mark.parametrize("case", ["ack", "unknown", "unverified", "cleanup"])
@@ -422,7 +424,8 @@ def test_runtime_ttl_refusal_emits_reason_and_keeps_store(tmp_path, monkeypatch,
     monkeypatch.setattr(factory_store, "clear_prunable_runtime", clear)
     events = []
     monkeypatch.setattr(autonomy, "log_event_sync", lambda name, **kw: events.append((name, kw)))
-    assert not autonomy._prepare_factory_runtime_prune(attempt, [] if case == "unknown" else [record])
+    assert not autonomy._prepare_factory_runtime_prune(
+        attempt, [], archived_factory_records=[] if case == "unknown" else [record])
     assert calls == ([attempt] if case == "cleanup" else [])
     assert db.read_bytes() == b"retained"
     assert len(events) == 1
@@ -457,7 +460,7 @@ def test_operator_runtime_recovery_requires_confirmation_and_verified_record(tmp
     if case == "success":
         autonomy.recover_factory_runtime(home, attempt, operator_confirmed_quiescent=True)
         assert not (attempt / ".factory-runtime").exists()
-        assert autonomy._prepare_factory_runtime_prune(attempt, [record])
+        assert not autonomy._prepare_factory_runtime_prune(attempt, [record])
         assert load_factory_record(home, record.run_id) == record  # No invented reap acknowledgement.
         assert events[0][0] == "worklink_factory_runtime_operator_cleared"
     else:
@@ -505,7 +508,8 @@ def test_ttl_cleanup_timeout_is_fail_closed(tmp_path, monkeypatch):
     def timeout(attempt):
         raise subprocess.TimeoutExpired("worker", 1)
     monkeypatch.setattr(factory_store, "clear_prunable_runtime", timeout)
-    assert not autonomy._prepare_factory_runtime_prune(Path(record.sandbox).parents[2], [record])
+    assert not autonomy._prepare_factory_runtime_prune(
+        Path(record.sandbox).parents[2], [], archived_factory_records=[record])
     assert db.read_bytes() == b"retained"
 
 
@@ -533,7 +537,7 @@ def test_executor_runtime_cleanup_uses_worker_interpreter_and_precedes_rmtree(tm
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, b"", b"")
     monkeypatch.setattr(worker_client, "run_factory_control", control)
-    assert autonomy._prepare_factory_runtime_prune(attempt, [record])
+    assert autonomy._prepare_factory_runtime_prune(attempt, [], archived_factory_records=[record])
     assert len(calls) == 1  # A no-op clear_prunable_runtime mutation must fail.
 
 

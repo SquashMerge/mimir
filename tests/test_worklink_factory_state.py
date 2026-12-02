@@ -27,6 +27,7 @@ from mimir_cultivate.worklink.factory_state import (
     list_factory_records,
     load_factory_record,
     report_retained_factory_records,
+    retained_factory_record_for_attempt,
     save_factory_record,
 )
 
@@ -75,6 +76,18 @@ def record(tmp_path: Path) -> FactoryRunRecord:
         observed_at="2026-08-18T12:00:00+00:00",
         controller_phase="running",
     )
+
+
+@pytest.mark.parametrize("layout", ["issue-only", "nested", "flat", "unrelated"])
+def test_retained_factory_record_for_attempt_matches_issue_or_containment(tmp_path, layout):
+    candidate = record(tmp_path)
+    child = tmp_path / ("1551-2" if layout == "issue-only" else "77-1")
+    if layout in {"nested", "flat"}:
+        checkout = child / "checkout" if layout == "nested" else child
+        candidate = replace(candidate, sandbox=str(checkout / ".factory-sandboxes/1551"), status=None)
+    expected = None if layout == "unrelated" else candidate
+    assert retained_factory_record_for_attempt(child, [candidate]) == expected
+    assert retained_factory_record_for_attempt(child, []) is None
 
 
 @pytest.mark.parametrize("minutes,going", [(5, True), (15, False)])

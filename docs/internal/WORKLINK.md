@@ -1601,15 +1601,25 @@ compute_backends:           # ComputeBackend launchers — WHERE it runs (#454).
   local-subprocess: {}      # the built-in default; accept-the-risk fallback
 ```
 
-`defaults.factory_resumable_retention_s` is a positive integer. When omitted,
-it defaults to `max(86400, reaper_ttl_s)` using the effective, timeout-clamped
-TTL; an explicit value must be at least that TTL. A checkout with a verified-dead
-factory record and a non-terminal, non-parked status is pruned only after both the checkout TTL and
-this window since `FactoryRunRecord.observed_at` have elapsed. While held, each
-prune pass emits `worklink_attempt_checkout_retained` with its `prunable_after`
-timestamp. A missing or invalid observation falls back to checkout mtime and
-emits `worklink_attempt_retention_clock_fallback`. Archiving the factory record
-releases the hold; live and parked runs remain protected independently.
+`defaults.factory_resumable_retention_s` remains a positive integer for config
+compatibility. When omitted, it defaults to `max(86400, reaper_ttl_s)` using the
+effective, timeout-clamped TTL; an explicit value must be at least that TTL.
+It is **not** a release deadline for a retained factory run.
+
+Any non-archived record in `state/worklink/factory-runs/` holds its issue's
+attempts and the attempt containing its sandbox, regardless of phase, observation
+age, process death, or live/retired controller state. The factory record is
+persisted before controller launch, and remains the durable hold after daemon
+retirement or replacement. Clearing an incident with `clear-incident` only
+releases the dispatch-failure hold: it never releases factory checkout retention.
+This protects the sandbox and its `.factory/<run>/run.json` until the operator
+explicitly runs `mimir worklink archive-factory-run <issue-id>`.
+
+The reaper emits `worklink_factory_attempt_prune_held`, including the reason,
+once per held attempt per process; suppression never bypasses subsequent checks.
+After archival, the normal checkout TTL and runtime safeguards (verified driver
+death and specialist reaping) still apply. Leaf TTL pruning and the reclaimed
+boundary operator-repair hold are unchanged.
 
 Invalid or unknown tool-backend and compute-backend fields fail closed during
 registry construction instead of falling back to another backend. Remove any
