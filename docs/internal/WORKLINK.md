@@ -25,6 +25,12 @@ constraints and a credential-free 2.4.3 registration probe are compatible.
 See `tests/fixtures/worklink/opencode_2_4_3/PROVENANCE.md` for the API/source and
 2.3.1–2.4.3 changelog review.
 
+The headless image installs the factory pair separately with
+`--legacy-peer-deps`, excluding its optional TUI's unbounded peer graph.
+CLI and telemetry installation retain normal npm dependency resolution.
+Operator-maintained Dockerfiles should mirror this install split as well as
+the version pins. This does not configure or validate an interactive factory TUI.
+
 Every five seconds the supervisor samples Linux `/proc` for defunct direct
 children of worklink-owned `opencode` and `opencode-pty` binaries. Health exposes
 `zombie_count` (total, or null if inspection is unavailable) and `zombie_parents`

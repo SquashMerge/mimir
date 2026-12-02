@@ -20,6 +20,28 @@ No provider turn, factory workflow, live deployment or Docker was run.
 npm warned that separately resolved `@opentui/core@0.9.12` wants newer Node/Bun;
 this did not prevent native headless server registration. TUI was not tested.
 
+### CI image-install repair
+
+The first image CI build failed before starting OpenCode: npm returned `ETARGET`
+for `@babel/helper-validator-identifier@^7.29.17`, through the factory's
+auto-installed TUI peer graph. The image now installs the CLI, Codex and telemetry
+normally, then the unchanged factory pair with `--legacy-peer-deps`. This omits
+TUI peers rather than changing factory versions or overriding Babel dependencies.
+The server entrypoint imports Node built-ins and its own modules, not TUI peers.
+
+On 2026-12-02, both commands succeeded in a fresh global scratch prefix:
+
+```sh
+npm install --global --prefix "$SCRATCH/runtime" @opencode/cli@2.4.3 @openai/codex@0.139.0 @devtheops/opencode-plugin-otel@2.1.0 --no-audit --no-fund
+npm install --global --prefix "$SCRATCH/runtime" --legacy-peer-deps feature-factory@0.14.3 opencode2-feature-factory@0.14.3 --no-audit --no-fund
+uv run python tests/fixtures/worklink/opencode_2_3_0/probe.py --version 2.4.3 --output "$SCRATCH/ci-probe" --scratch-root "$SCRATCH" --binary "$SCRATCH/runtime/bin/opencode" --factory-package "$SCRATCH/runtime/lib/node_modules/opencode2-feature-factory"
+```
+
+The repeated credential/API and factory-registration probe exited 0, with both
+server children awaited (exit 143), all expected agents/skill/command present,
+and the replacement-permission check passing. The original retained captures
+below are unchanged; the repair probe did not use a provider or Docker.
+
 ## Reproduction and retained evidence
 
 Use an isolated scratch prefix (below, `SCRATCH` is an absolute writable directory):
@@ -27,11 +49,14 @@ Use an isolated scratch prefix (below, `SCRATCH` is an absolute writable directo
 ```sh
 npm view @opencode/cli dist-tags time --json
 npm view opencode2-feature-factory@0.14.3 peerDependencies engines dependencies --json
-npm install --prefix "$SCRATCH/install" @opencode/cli@2.4.3 opencode2-feature-factory@0.14.3 feature-factory@0.14.3 --no-audit --no-fund
+npm install --prefix "$SCRATCH/install" @opencode/cli@2.4.3 --no-audit --no-fund
+npm install --prefix "$SCRATCH/install" --legacy-peer-deps opencode2-feature-factory@0.14.3 feature-factory@0.14.3 --no-audit --no-fund
 uv run python tests/fixtures/worklink/opencode_2_3_0/probe.py --version 2.4.3 --output "$SCRATCH/contract" --scratch-root "$SCRATCH" --binary "$SCRATCH/install/node_modules/@opencode/cli-linux-arm64/bin/opencode" --factory-package "$SCRATCH/install/node_modules/opencode2-feature-factory"
 uv run python tests/fixtures/worklink/opencode_2_4_3/summarize.py "$SCRATCH/contract" "$SCRATCH/install/node_modules/@opencode/cli-linux-arm64/bin/opencode"
 ```
 
+The recipe now omits TUI peers as in the repaired image; the original capture
+included them and produced the warning above.
 The historical probe now accepts explicit version/output/scratch arguments; its
 defaults still reproduce 2.3.0. It constructs environments from scratch, uses
 only synthetic credentials, isolated HOME/XDG directories and a random Basic
