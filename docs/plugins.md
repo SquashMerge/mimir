@@ -719,6 +719,54 @@ images are also immutable. A refused startup update consumes the flag and boots
 the current version, the same as a failed install. Rebuild the image from a new
 verified release pair, or re-sync a source-mode checkout at the new commit.
 
+### Reclaimed PR checkout recovery
+
+Expired PR leases still expire and are reclaimed normally, including while idle.
+Reclaim preserves unpublished history in `<pr-leases>/.recovery/*.bundle`.
+New reclaims also write a private manifest binding the bundle digest, original
+lease scope, branch, publication ref and producing-turn lineage to this home
+(including a persistent `.pr-lease-recovery-home-id` in `MIMIR_HOME`).
+Do not copy manifests between homes or delete that home identity.
+
+On acquisition, an unconsumed bundle for the exact repository/PR lease scope is
+automatically offered as `candidate_commits` only when its publication ref is an
+ancestor of (or equal to) the current published head and its PR branch strictly
+descends from that head. Restoration is fast-forward only and still passes the
+lease's ordinary author/lineage attestation. It does not publish commits or
+restore dirty drafts. Dirty-lease refusals and test-completion lease extensions
+are unchanged.
+
+For operator inspection, run in the agent's environment with its `MIMIR_HOME`
+and `MIMIR_PR_CHECKOUT_LEASE_ROOT`:
+
+```bash
+mimir cultivate pr-lease recovery list
+mimir cultivate pr-lease recovery restore <bundle-id>
+```
+
+`list` prints JSON containing each bundle's id, repository, PR, scope id, branch,
+head, publication head and availability/consumption status. `restore` targets
+exactly one current, idle, live lease of the same scope. It refuses active turns,
+pending test reservations, dirty checkouts and failed attestation; it does not
+create new authority or bypass admission. Successful restoration persists HEAD
+and lineage together, allowing normal admission on the next turn.
+
+Rewritten publication history or a non-descendant work branch produces
+`recovery_bundle_stranded`, including the bundle id, both heads and a precise
+detail, in checkout recovery notices (`preserved_prior_work`) and events.
+Multiple distinct candidates are also stranded rather than implicitly selected;
+the operator may select one with `restore`. A changed immutable scope never
+grants cross-scope restore authority. Successful restoration emits
+`pr_checkout_lease_recovery_restored` with the bundle id and commit range, and
+marks the manifest consumed so it cannot be reapplied even after an operator
+discards the restored branch.
+
+Bundles and associated archives are not deleted or given a shorter retention.
+Older bundles without a reclaim manifest are listed as `unverified` and kept,
+but cannot be admitted automatically or through `restore`: their filename alone
+cannot prove the original home and full scope. Restore also never imports a
+symlinked, modified, foreign-home or foreign-repository bundle.
+
 ### Defaults and configuration
 
 At setup and startup, selected plugins seed missing package defaults into

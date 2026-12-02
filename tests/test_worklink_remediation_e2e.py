@@ -1259,7 +1259,7 @@ async def test_external_read_taints_the_same_retained_turn_and_blocks_every_effe
             assert decision.reason.startswith("ifc_label_blocked:"), (name, decision.reason)
         else:
             assert decision.reason == "write_blocked_by_untrusted_ingest"
-            assert decision.refusal_detail == ac._TAINTED_WRITE_REFUSAL
+            assert decision.refusal_detail == ac._tainted_write_refusal()
     assert not (case.sandbox / "blocked.txt").exists()
 
 

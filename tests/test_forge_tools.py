@@ -2988,7 +2988,7 @@ def test_pr_edit_body_and_comment_untrusted_active_ingest_ifc_denial(forge_tool)
     )
 
     assert result.status == "error"
-    assert access_control._TAINTED_WRITE_REFUSAL in str(result.content)
+    assert access_control._tainted_write_refusal() in str(result.content)
     assert client.calls == []
 
 

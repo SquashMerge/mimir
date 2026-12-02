@@ -17,6 +17,28 @@
             "path": "/usr/bin/bash",
             "script": "/mimir-home/skills/gmail-poller/scripts/run-gog.sh",
             "options": ["--account", "--max", "--json", "--no-input", "--full"],
+            "source_reads": [
+              {
+                "arguments": ["gmail", "messages", "search", ".+"],
+                "options": {"--account": "[^-].*", "--max": "[0-9]+", "--json": null, "--no-input": null}
+              },
+              {
+                "arguments": ["gmail", "get", "[A-Za-z0-9_-]+"],
+                "options": {"--account": "[^-].*", "--json": null, "--no-input": null, "--full": null}
+              },
+              {
+                "arguments": ["gmail", "messages", "get", "[A-Za-z0-9_-]+"],
+                "options": {"--account": "[^-].*", "--json": null, "--no-input": null, "--full": null}
+              },
+              {
+                "arguments": ["gmail", "thread", "get", "[A-Za-z0-9_-]+"],
+                "options": {"--account": "[^-].*", "--json": null, "--no-input": null, "--full": null}
+              },
+              {
+                "arguments": ["auth", "list"],
+                "options": {}
+              }
+            ],
             "pass_env": ["GOG_ACCOUNT", "GOG_KEYRING_PASSWORD", "MIMIR_HOME", "STATE_DIR"]
           }
         ]

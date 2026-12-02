@@ -255,7 +255,9 @@ variables in these commands: the service gate executes a literal argv, not a
 shell. In multi-account mode, use the address in the event's source account line
 as the literal `--account` value; the wrapper accepts only exact emails listed in
 `STATE_DIR/config.json` (default `<MIMIR_HOME>/state/pollers/gmail-inbox/config.json`).
-Refusals list account names only. `gmail messages get` maps to `gmail get`.
+Refusals list account names only. `gmail messages get` maps to `gmail get`
+(also accepted directly). For message reads, the wrapper translates `--full`
+to gog's `--format=full`; for `gmail thread get`, it keeps `--full` unchanged.
 In legacy mode, the wrapper adds `--account` from `GOG_ACCOUNT` when omitted
 and rejects any explicit account that does not match. It invokes
 the pinned `/usr/local/bin/gog`, restricts options and accounts, and always

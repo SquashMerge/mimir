@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO
 import json
 import os
@@ -43,12 +44,39 @@ class _TransientForgeReadError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class StarvedCheck:
+    name: str
+    run_id: int
+    job_id: int
+    queued_duration_s: float | None
+
+
+@dataclass
+class StarvedReruns:
+    """Per-head accounting, retained across other infrastructure rerun waits."""
+
+    counts: dict[str, int] = field(default_factory=dict)
+    observed_jobs: set[int] = field(default_factory=set)
+    rerun_jobs: set[int] = field(default_factory=set)
+    history: dict[str, StarvedCheck] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class CIResult:
-    outcome: str  # green, red, infrastructure, timeout, moved, stopped, error
+    outcome: str  # green, red, infrastructure, runner_starved, timeout, moved, stopped, error
     reason: str
     checks: tuple[tuple[str, str], ...] = ()
     excerpt: str = ""
     rerun_ids: tuple[int, ...] = ()
+    starved: tuple[StarvedCheck, ...] = ()
+
+
+def _starved_reason(items: tuple[StarvedCheck, ...]) -> str:
+    return "; ".join(
+        f"{item.name} (run {item.run_id}, queued "
+        + (f"{item.queued_duration_s:g}s" if item.queued_duration_s is not None else "duration unavailable")
+        + ")" for item in items
+    )
 
 
 def _json(run: Runner, args: list[str]) -> object:
@@ -115,7 +143,7 @@ def _head(run: Runner, pr_url: str) -> str:
     return _pr_state(run, pr_url)[0]
 
 
-def _actions_job(run: Runner, repo: str, sha: str, check: Mapping) -> int:
+def _actions_job_evidence(run: Runner, repo: str, sha: str, check: Mapping) -> tuple[Mapping, Mapping]:
     """Treat details_url only as a hint; attest job/run/head before use."""
     url = check.get("details_url")
     match = re.fullmatch(
@@ -140,7 +168,51 @@ def _actions_job(run: Runner, repo: str, sha: str, check: Mapping) -> int:
         or str(workflow["head_repository"].get("full_name", "")).lower() != repo.lower()
     ):
         raise RuntimeError("Actions job/run repository or immutable head binding unavailable")
-    return job_id
+    return job, workflow
+
+
+def _actions_job(run: Runner, repo: str, sha: str, check: Mapping) -> int:
+    return _actions_job_evidence(run, repo, sha, check)[0]["id"]
+
+
+def _runner_starved(run: Runner, repo: str, check: Mapping, job: Mapping) -> bool:
+    """Execution evidence wins over absent runner metadata or annotations."""
+    steps = job.get("steps")
+    if isinstance(steps, list) and any(
+        isinstance(step, Mapping) and step.get("conclusion") != "skipped" and (
+            step.get("started_at") or step.get("status") in {"in_progress", "completed"}
+        ) for step in steps
+    ):
+        return False
+    if not job.get("runner_name") or (
+        isinstance(steps, list) and all(isinstance(step, Mapping) for step in steps)
+    ):
+        return True
+    # Do not trust check summaries. GitHub supplies acquisition diagnostics as
+    # annotations on the already job/head-bound check.
+    check_id = check.get("id")
+    if type(check_id) is not int or check_id <= 0:
+        return False
+    pages = _json(run, ["gh", "api", "--paginate", "--slurp",
+        f"repos/{repo}/check-runs/{check_id}/annotations?per_page=100"])
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise RuntimeError("CI annotations could not be read completely")
+    return any(
+        isinstance(annotation, Mapping) and re.search(
+            r"not acquired by (?:a )?runner", str(annotation.get("message", "")), re.I,
+        ) for page in pages for annotation in page
+    )
+
+
+def _queued_duration(check: Mapping, job: Mapping, workflow: Mapping) -> float | None:
+    """Use job/check queue timestamps, falling back to workflow creation."""
+    try:
+        queued = job.get("created_at") or check.get("started_at") or workflow.get("created_at")
+        ended = job.get("completed_at") or check.get("completed_at")
+        return max(0.0, (datetime.fromisoformat(ended.replace("Z", "+00:00"))
+            - datetime.fromisoformat(queued.replace("Z", "+00:00"))).total_seconds())
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _snapshot(
@@ -206,11 +278,44 @@ def _snapshot(
         if isinstance(row, Mapping) and row.get("status") == "completed"
         and row.get("conclusion") not in ("success", "neutral", "skipped")
     ]
+    starved: list[StarvedCheck] = []
+    starved_rows: list[Mapping] = []
+    repairable: list[Mapping] = []
+    for row in failed:
+        if row.get("conclusion") == "cancelled":
+            # Unlike log collection, classification cannot silently downgrade
+            # an unavailable job API to a code failure and start a repair.
+            job, workflow = _actions_job_evidence(run, repo, sha, row)
+            if _runner_starved(run, repo, row, job):
+                starved_rows.append(row)
+                starved.append(StarvedCheck(
+                    redact_text(str(row["name"]))[:150], job["run_id"], job["id"],
+                    _queued_duration(row, job, workflow),
+                ))
+                continue
+        repairable.append(row)
+    failed = repairable
+    if starved:
+        starved_names = {item.name for item in starved}
+        names = tuple((name, "runner_starved" if redact_text(name)[:150] in starved_names else state)
+            for name, state in names)
+        # Repair prompts must name only real failures, not ask a builder to
+        # "repair" missing hosted runners. Keep the full check list in evidence.
+        blocker = approval_blocker(
+            {"check_runs": [row for row in checks if row not in starved_rows],
+             "total_count": len(checks) - len(starved)},
+            {"statuses": statuses},
+        )
+        status_failure = any(row.get("state") not in ("success", "neutral", "skipped", "pending") for row in statuses)
+        if not failed and not status_failure:
+            if changed := head_change():
+                return changed
+            return CIResult("runner_starved", _starved_reason(tuple(starved)), names, starved=tuple(starved))
     # Definite completed failures can be repaired (or rerun) without waiting for
-    # queued jobs. Other conclusions, including cancellation, still wait as before.
+    # queued jobs. Cancellations with execution evidence still wait as before.
     early_failure = any(row.get("conclusion") in ("failure", "timed_out", "startup_failure") for row in failed)
     if not names or (pending and not early_failure):
-        return CIResult("pending", blocker or "CI checks pending", names)
+        return CIResult("pending", blocker or "CI checks pending", names, starved=tuple(starved))
     if blocker is None:
         return CIResult("green", "CI green", names)
     excerpts: list[str] = []
@@ -236,18 +341,21 @@ def _snapshot(
         return changed
     # Keep these explicitly delimited as data when inserted into a repair prompt.
     excerpt = json.dumps("\n".join(excerpts)[:3800], ensure_ascii=False)[:4000]
-    return CIResult("infrastructure" if infrastructure else "red", blocker, names, excerpt, tuple(dict.fromkeys(ids)))
+    return CIResult("infrastructure" if infrastructure else "red", blocker, names, excerpt, tuple(dict.fromkeys(ids)), tuple(starved))
 
 
 async def wait_for_ci(
     run: Runner, repo: str, pr_url: str, sha: str, *, timeout_s: int,
     stopped: Callable[[], bool], poll_s: float = 10, previous_sha: str | None = None,
+    ci_starved_reruns: int = 2, event_logger: Callable[..., None] | None = None,
+    starved_reruns: StarvedReruns | None = None,
 ) -> CIResult:
     started = time.monotonic()
     deadline = started + timeout_s
     settle_deadline = started + 120 if previous_sha is not None else 0
     latest = CIResult("pending", "CI checks have not appeared")
     transient_failures = 0
+    retries = starved_reruns if starved_reruns is not None else StarvedReruns()
     unobserved = f"CI was not observed for {pr_url} at head {sha}: "
     while True:
         if stopped():
@@ -270,10 +378,45 @@ async def wait_for_ci(
             return CIResult("error", unobserved + redact_text(str(exc))[:500], latest.checks)
         else:
             transient_failures = 0
+        for item in latest.starved:
+            retries.history[item.name] = item
+            if item.job_id not in retries.observed_jobs:
+                retries.observed_jobs.add(item.job_id)
+                if event_logger:
+                    event_logger("worklink_ci_runner_starved", check_name=item.name,
+                        run_id=item.run_id, queued_duration_s=item.queued_duration_s)
+        if latest.outcome == "runner_starved":
+            for item in latest.starved:
+                if item.job_id in retries.rerun_jobs:
+                    continue  # GitHub may still show the cancelled previous attempt.
+                if retries.counts.get(item.name, 0) >= ci_starved_reruns:
+                    return CIResult("runner_starved",
+                        f"CI runner starvation exhausted {ci_starved_reruns} reruns: " + latest.reason,
+                        latest.checks, starved=latest.starved)
+                if stopped():
+                    return CIResult("stopped", "stopped by operator", latest.checks)
+                if time.monotonic() >= deadline:
+                    return CIResult("runner_starved", "CI wait timed out: " + latest.reason,
+                        latest.checks, starved=latest.starved)
+                if not await rerun_infrastructure(run, repo, pr_url, sha, (item.job_id,)):
+                    return CIResult("runner_starved", "CI starved rerun unavailable: " + latest.reason,
+                        latest.checks, starved=latest.starved)
+                retries.counts[item.name] = retries.counts.get(item.name, 0) + 1
+                retries.rerun_jobs.add(item.job_id)
+                if event_logger:
+                    event_logger("worklink_ci_starved_rerun", check_name=item.name,
+                        run_id=item.run_id, queued_duration_s=item.queued_duration_s,
+                        rerun=retries.counts[item.name])
+            # Starvation reruns share this wait's original absolute deadline.
+            latest = CIResult("pending", latest.reason, latest.checks, starved=latest.starved)
         if latest.outcome != "pending":
             return latest
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if retries.history:
+                items = tuple(retries.history.values())
+                return CIResult("runner_starved", "CI wait timed out: " + _starved_reason(items),
+                    latest.checks, starved=items)
             return CIResult("timeout", "CI wait timed out: " + latest.reason, latest.checks)
         await asyncio.sleep(min(poll_s, remaining))
 

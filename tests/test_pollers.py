@@ -2322,7 +2322,7 @@ def test_instance_root_and_operator_alert_are_exact(
             assert not denied.allowed and denied.enforcement_enabled
             assert not denied.is_shadow_decision
             assert denied.reason == "write_blocked_by_untrusted_ingest"
-            assert denied.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+            assert denied.refusal_detail == access_control._tainted_write_refusal()
 
     # Root authority is tested independently of taint with a fresh carrier.
     clean_labels = InformationFlowLabels().with_channel(channel).with_source(

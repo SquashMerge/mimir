@@ -201,7 +201,7 @@ def test_shadow_declassification_parity(live_turn, tool, target, case, monkeypat
         if tool == "write_file":
             assert not observed.allowed and not actual.allowed
             assert observed.reason == actual.reason == "write_blocked_by_untrusted_ingest"
-            assert observed.refusal_detail == actual.refusal_detail == access_control._TAINTED_WRITE_REFUSAL
+            assert observed.refusal_detail == actual.refusal_detail == access_control._tainted_write_refusal()
             continue
         approved = case == "matching" and index == 0
         assert observed.allowed

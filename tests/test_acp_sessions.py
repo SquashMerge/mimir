@@ -3190,7 +3190,9 @@ async def test_permission_outcome_after_execute_result(
             if _live_untrusted_active_ingest(auth, labels):
                 assert not authorization.allowed
                 assert authorization.reason == "write_blocked_by_untrusted_ingest"
-                assert "scratch/" in authorization.refusal_detail
+                assert "Scratch is not available in this turn" in authorization.refusal_detail
+                assert "proposal path returned by open_proposal" in authorization.refusal_detail
+                assert "Use scratch/" not in authorization.refusal_detail
                 # Match production ordering: no permission request or execution
                 # is reached after the model-boundary veto.
                 continue
@@ -4728,7 +4730,9 @@ async def test_daemon_emits_permission_for_every_call_and_stores_no_grant(
         assert terminal_2_update["sessionUpdate"] == "tool_call_update"
         assert terminal_2_update["toolCallId"] == "edit-2"
         assert terminal_2_update["status"] == "failed"
-        assert "scratch/" in terminal_2_update["rawOutput"]
+        assert "Scratch is not available in this turn" in terminal_2_update["rawOutput"]
+        assert "proposal path returned by open_proposal" in terminal_2_update["rawOutput"]
+        assert "Use scratch/" not in terminal_2_update["rawOutput"]
         assert "proposal PR" in terminal_2_update["rawOutput"]
         assert (await asyncio.wait_for(prompting_2, HANG_GUARD_SECONDS)).stop_reason == "end_turn"
         assert transport.outgoing.empty()

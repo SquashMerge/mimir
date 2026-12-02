@@ -56,6 +56,9 @@ def test_gmail_poller_grants_file_reads_and_only_gog_shell_command() -> None:
     authority = manifest["pollers"][0]["authority"]
     assert {"read_file", "ls", "glob", "grep"} <= set(authority["capabilities"])
     assert authority["scoped_roots"] == ["state"]
+    declaration, = authority["shell_commands"]
+    source_reads = declaration.pop("source_reads")
+    assert len(source_reads) == 5
     assert authority["shell_commands"] == [
         {
             "exec": "bash",
@@ -148,3 +151,21 @@ def test_shell_wrappers_refuse_code_passthrough_options(
     )
     assert proc.returncode == 2
     assert "unsupported option" in proc.stderr
+
+
+@pytest.mark.parametrize("arguments", [
+    ["gmail", "get", "msg_123", "--account", "other@example.test"],
+    ["gmail", "get", "bad/id"],
+    ["gmail", "thread", "get", "bad.id"],
+    ["gmail", "send", "msg_123"],
+])
+def test_gmail_source_read_wrapper_validation_stays_authoritative(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wrapper = _OPTIONAL_SKILLS / "gmail-poller" / "scripts" / "run-gog.sh"
+    monkeypatch.setenv("GOG_ACCOUNT", "agent@example.test")
+    proc = subprocess.run(
+        ["bash", str(wrapper), *arguments], capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 2
+    assert "run-gog.sh:" in proc.stderr

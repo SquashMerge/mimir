@@ -63,6 +63,7 @@ MAX_CLAIM_RESETS = 2
 SHUTDOWN_ABORT_PREFIX = "WORKLINK_SHUTDOWN_ABORT "
 OPERATOR_STOP_PREFIX = "WORKLINK_STOPPED "
 QUOTA_HOLD_PREFIX = "WORKLINK_QUOTA_HOLD "
+CI_RUNNER_STARVED_PREFIX = "WORKLINK_CI_RUNNER_STARVED "
 # Credit only the matching pre-checkout claim; ordinals still advance.
 BASE_FETCH_DEFERRED_PREFIX = "WORKLINK_BASE_FETCH_DEFERRED "
 LEASE_WAIT_PREFIX = "WORKLINK_LEASE_WAIT_TIMEOUT "
@@ -295,6 +296,7 @@ def _scan_claim_history(
             if not line.startswith(CLAIM_PREFIX):
                 prefix = next((p for p in (
                     SHUTDOWN_ABORT_PREFIX, OPERATOR_STOP_PREFIX, QUOTA_HOLD_PREFIX,
+                    CI_RUNNER_STARVED_PREFIX,
                     BASE_FETCH_DEFERRED_PREFIX,
                     LEASE_WAIT_PREFIX,
                 ) if line.startswith(p)), None)
@@ -1178,7 +1180,15 @@ class ChainlinkClaims:
         self._run("issue", "unlabel", str(issue_id), "worklink:review", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:blocked", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:failed", check=False)
+        self._run("issue", "unlabel", str(issue_id), "worklink:ci-runner-starved", check=False)
         if stopped:
+            return
+        if status == "ci_runner_starved":
+            # No automatic redispatch, generic block, or PR mutation. The
+            # operator decides when runner capacity makes another wait useful.
+            self._run("issue", "label", str(issue_id), "worklink:ci-runner-starved")
+            if reason:
+                self._run("issue", "comment", str(issue_id), f"CI runner starvation: {reason}")
             return
         if review_ready:
             self._run("issue", "label", str(issue_id), "worklink:review")

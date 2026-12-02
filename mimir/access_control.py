@@ -1936,6 +1936,38 @@ _CODE_FROM_ARGV_OPTIONS = frozenset({"-c", "-e", "-m", "--command", "--eval", "-
 
 
 @dataclass(frozen=True)
+class DeclaredShellSourceRead:
+    """Operator-attested read shape; regexes full-match individual argv values."""
+
+    arguments: tuple[str, ...]
+    options: tuple[tuple[str, str | None], ...] = ()
+
+    def matches(self, argv: list[str]) -> bool:
+        options = dict(self.options)
+        positional: list[str] = []
+        index = 0
+        while index < len(argv):
+            argument = argv[index]
+            if argument.startswith("-"):
+                # No end-of-options escape, combined flags, or implicit values.
+                if argument not in options:
+                    return False
+                pattern = options[argument]
+                if pattern is not None:
+                    index += 1
+                    if (index >= len(argv) or argv[index].startswith("-")
+                            or re.fullmatch(pattern, argv[index]) is None):
+                        return False
+            else:
+                positional.append(argument)
+            index += 1
+        return len(positional) == len(self.arguments) and all(
+            re.fullmatch(pattern, value) is not None
+            for pattern, value in zip(self.arguments, positional)
+        )
+
+
+@dataclass(frozen=True)
 class DeclaredShellCommand:
     """One operator-declared command a scheduled job or poller may run.
 
@@ -1958,6 +1990,8 @@ class DeclaredShellCommand:
     # Parsed declarations keep both: exec must use path (not the realpath), while
     # classification and immutability checks use the resolved executable.
     resolved_path: Path | None = None
+    # Absent by default: a shell grant is NOT an attestation of read-only use.
+    source_reads: tuple[DeclaredShellSourceRead, ...] = ()
 
 
 class DeclaredShellCommandError(ValueError):
@@ -2129,6 +2163,12 @@ def parse_declared_shell_commands(
     installed. Executables retain their declared spelling for exec (including
     virtualenv links); every traversed directory, link location, and final
     target must be outside the agent-writable surface.
+
+    Optional ``source_reads`` attest read-only operations, never all uses of a
+    binary/script. Each variant declares positional ``arguments`` (full-match
+    regexes) and ``options`` (admitted option names mapped to a value regex, or
+    null for a flag). They also constrain execution, including before ingestion.
+    Script-side validation remains authoritative (for example, account pinning).
     """
     if raw is None:
         return ()
@@ -2144,7 +2184,7 @@ def parse_declared_shell_commands(
             raise ValueError(f"shell_commands exec must be a bare command name, got {name!r}")
         unknown = set(entry) - {
             "exec", "path", "subcommands", "options", "script", "pass_env",
-            "external_send", "payload_args",
+            "external_send", "payload_args", "source_reads",
         }
         if unknown:
             raise _declaration_error(name, f"unknown keys {sorted(unknown)}")
@@ -2232,6 +2272,35 @@ def parse_declared_shell_commands(
                 raise _declaration_error(name, "each subcommand must be a non-empty list of strings")
             subcommands.append(tuple(item))
 
+        source_reads: list[DeclaredShellSourceRead] = []
+        if "source_reads" in entry:
+            raw_reads = entry["source_reads"]
+            if not isinstance(raw_reads, list) or not raw_reads:
+                raise _declaration_error(name, "source_reads must be a non-empty list")
+            if external_send or payload_args:
+                raise _declaration_error(name, "source_reads cannot declare external sends or payloads")
+            for read in raw_reads:
+                if not isinstance(read, dict) or set(read) != {"arguments", "options"}:
+                    raise _declaration_error(name, "source_reads require arguments and options")
+                patterns, read_options = read["arguments"], read["options"]
+                if (not isinstance(patterns, list) or not patterns
+                        or not all(isinstance(pattern, str) and pattern for pattern in patterns)):
+                    raise _declaration_error(name, "source_reads arguments must be non-empty regex strings")
+                if (not isinstance(read_options, dict)
+                        or any(option not in options_raw for option in read_options)
+                        or any(pattern is not None and not isinstance(pattern, str)
+                               for pattern in read_options.values())):
+                    raise _declaration_error(name, "source_reads options must map admitted options to regexes or null")
+                try:
+                    for pattern in [*patterns, *read_options.values()]:
+                        if pattern is not None:
+                            re.compile(pattern)
+                except re.error as exc:
+                    raise _declaration_error(name, "source_reads contains an invalid regex") from exc
+                source_reads.append(DeclaredShellSourceRead(
+                    tuple(patterns), tuple(read_options.items()),
+                ))
+
         raw_script = entry.get("script")
         script: Path | None = None
         # Check the label, declared argv[0] basename (multi-call dispatch),
@@ -2278,6 +2347,7 @@ def parse_declared_shell_commands(
             external_send=external_send,
             payload_args=tuple(dict.fromkeys(payload_args)),
             resolved_path=resolved_path,
+            source_reads=tuple(source_reads),
         ))
     return tuple(out)
 
@@ -2348,11 +2418,40 @@ def _declared_command_execution_argv(
             option_prefixes=tuple(f"{o}=" for o in command.options if o.startswith("--")),
         ):
             continue
+        if command.source_reads and not any(read.matches(arguments) for read in command.source_reads):
+            continue
         rest = argv[1:]
         if command.script is not None:
             rest = [str(command.script), *rest[1:]]
         return [str(command.path), *rest]
     return None
+
+
+def _service_shell_is_declared_source_read(
+    tool_name: str, target: object, service: "ServicePrincipal | None",
+) -> bool:
+    """Recognize only declared reads that the exact-argv execution binder admits."""
+    if (tool_name not in {"shell_exec", "bash_async"} or service is None
+            or not service.has_capability(tool_name) or not isinstance(target, str)):
+        return False
+    policy = service.sink_policy_for(tool_name)
+    if policy is None or policy.adapter != "shell_profile":
+        return False
+    reads = tuple(command for command in service.declared_shell_commands if command.source_reads)
+    if not reads:
+        return False
+    try:
+        argv = shlex.split(target)
+    except ValueError:
+        return False
+    expected = _declared_command_execution_argv(argv, reads)
+    if expected is None:
+        return False
+    # In particular, repo_review stays closed to additive declarations. Do not
+    # infer authority from an executable name or bypass another profile's binder.
+    return parse_service_shell_argv(
+        target, policy.destination, declared=service.declared_shell_commands,
+    ) == expected
 
 
 def _unquoted_shell_control_characters(target: str) -> list[str]:
@@ -6428,12 +6527,56 @@ _REPO_PUBLISH_INGEST_REFUSAL = (
 
 _TAINTED_TURN_WRITE_TOOLS = policy_membership("tainted_writes")
 _TAINTED_FILE_WRITE_TOOLS = policy_membership("tainted_file_writes")
-_TAINTED_WRITE_REFUSAL = (
-    "This turn read untrusted outside content, so it cannot directly write code "
-    "or live state. Use scratch/ and a proposal PR via open_proposal/submit_proposal "
-    "or memory_propose; the operator merges it. Describe the change with "
-    "pr_comment/send_message, or ask for a fresh clean turn."
-)
+
+
+def turn_scratch_refusal_hint(auth_context: Any = None) -> str:
+    """Describe only the live turn's policy-owned workspace, without granting it."""
+    from ._context import get_current_turn
+
+    if auth_context is None:
+        auth_context = getattr(get_current_turn(), "auth_context", None)
+    service = get_trusted_service_from_auth_context(auth_context)
+    root = None if _is_research_proposal_poller(service) else current_turn_scratch_root()
+    if root is not None:
+        home = Path(os.environ["MIMIR_HOME"]).resolve()
+        return (
+            f"Use this turn's scratch root `{root}` "
+            f"(home-relative: `{root.relative_to(home)}`) for your own scratch writes and reads. "
+            "Top-level `scratch/` itself is not writable; other turns' scratch is not accessible."
+        )
+    proposal = _active_poller_proposal_root(auth_context)
+    proposal_hint = (
+        f"Use the open proposal path `{proposal}` "
+        f"(home-relative: `{proposal.relative_to(Path(os.environ['MIMIR_HOME']).resolve())}`)"
+        if proposal is not None else "Use the proposal path returned by open_proposal"
+    )
+    return (
+        "Scratch is not available in this turn. Top-level `scratch/` itself is not writable. "
+        f"{proposal_hint} instead."
+    )
+
+
+def scratch_path_refusal_hint(target: Any, auth_context: Any = None) -> str | None:
+    """Add workspace recovery advice only for a denied home scratch target."""
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if home and isinstance(target, str):
+        root = Path(home).resolve() / "scratch"
+        candidate = _resolve_file_tool_target(target, home=Path(home))
+        if candidate is not None and candidate.is_relative_to(root):
+            return turn_scratch_refusal_hint(auth_context)
+    return None
+
+
+def _tainted_write_refusal(auth_context: Any = None) -> str:
+    return (
+        "This turn read untrusted outside content, so it cannot directly write code "
+        f"or live state. {turn_scratch_refusal_hint(auth_context)} "
+        "Propose changes in a proposal PR via open_proposal/submit_proposal or memory_propose; "
+        "the operator merges it. Describe the change with "
+        "pr_comment/send_message, or ask for a fresh clean turn."
+    )
+
+
 _PR_HOME_INGEST_RECOVERY_HINT = (
     "\nFor PR remediation in a fresh turn, start with repo_checkout(repository, "
     "pull_request) for the bound PR and use typed PR and repository tools for "
@@ -6509,8 +6652,9 @@ def _tainted_write_sources(auth_context: Any, ifc_labels: Any) -> dict[str, Any]
 
 def _tainted_write_refusal_detail(auth_context: Any, ifc_labels: Any) -> str:
     """Select recovery advice from live provenance, without changing admission."""
+    refusal = _tainted_write_refusal(auth_context)
     if getattr(auth_context, "trigger", None) not in {"poller", "repo_test_complete"}:
-        return _TAINTED_WRITE_REFUSAL
+        return refusal
     state = getattr(auth_context, "ifc_state", None)
     current = getattr(state, "current", None)
     try:
@@ -6528,8 +6672,8 @@ def _tainted_write_refusal_detail(auth_context: Any, ifc_labels: Any) -> str:
         # resolve the filesystem while constructing a refusal.
         path = os.path.normpath(resource)
         if path == "/mimir-home" or path.startswith("/mimir-home/"):
-            return _TAINTED_WRITE_REFUSAL + _PR_HOME_INGEST_RECOVERY_HINT
-    return _TAINTED_WRITE_REFUSAL
+            return refusal + _PR_HOME_INGEST_RECOVERY_HINT
+    return refusal
 
 
 def _tainted_write_denial(
@@ -7477,6 +7621,16 @@ class SinkGate:
                 would_block=True,
             )
 
+        if _service_shell_is_declared_source_read(tool_name, target, service):
+            # This is a source, not a flow of turn content to an executable sink.
+            # Admission and execution use the same immutable declaration and
+            # exact argv validator. Result classification still actively taints.
+            return ToolAuthorization(
+                tool_name=tool_name, decision=OperationDecision.RESOURCE_SCOPED,
+                allowed=True, reason="declared_shell_source_read",
+                service_principal=service, enforcement_enabled=enforce,
+            )
+
         if tool_name in {"memory_propose", "commitment_propose_closure"}:
             # Review queue only: no atom is written. Keep normal capability
             # checks in authorize_tool, but do not impose SAGA's trust gate.
@@ -7618,9 +7772,9 @@ class SinkGate:
                 resolved_sink_target=resolved_target,
                 refusal_detail=_CHAINLINK_TAINT_REFUSAL,
             )
-        # Shell remains an executable sink for every principal. Preserve only
-        # the existing request-bound operator/client allowances and bounded
-        # tracker queries; these still pass capability/destination checks below.
+        # Apart from declared sources admitted above, shell remains an executable
+        # sink for every principal. Preserve the request-bound operator/client
+        # allowances and bounded tracker queries; these still pass checks below.
         # Neither an admin role nor declassification bypasses this veto.
         if tool_name in {"shell_exec", "bash_async"} and has_untrusted_active_ingest:
             chainlink_argv = _chainlink_target_argv(target)
@@ -7788,7 +7942,12 @@ class SinkGate:
                     is_shadow_decision=not enforce,
                     would_block=True,
                     resolved_sink_target=resolved_target,
-                    refusal_detail=tier_refusal,
+                    refusal_detail=(
+                        tier_refusal or (
+                            scratch_path_refusal_hint(target, auth_context)
+                            if sink_category is SinkCategory.FILE else None
+                        )
+                    ),
                 )
             service_policy = service.sink_policy_for(tool_name)
             adapter = (
@@ -7926,6 +8085,10 @@ class SinkGate:
                             if sink_category is SinkCategory.FILE
                             and adapter is _target_within_trigger_service_write_roots
                             else None
+                        )
+                        or (
+                            scratch_path_refusal_hint(target, auth_context)
+                            if sink_category is SinkCategory.FILE else None
                         )
                         or _service_shell_refusal_detail(
                             target, service_policy, review_state,
@@ -8069,7 +8232,10 @@ class SinkGate:
                     operator_shell_refusal
                     if sink_category is SinkCategory.SHELL_PROCESS
                     and isinstance(operator_shell_refusal, str)
-                    else None
+                    else (
+                        scratch_path_refusal_hint(target, auth_context)
+                        if sink_category is SinkCategory.FILE else None
+                    )
                 ),
             )
 
@@ -8890,6 +9056,10 @@ class WriteResourceAdapter:
             resolved_sink_target=(
                 normalize_sink_destination(SinkCategory.FILE, target)
                 if target is not None else None
+            ),
+            refusal_detail=(
+                scratch_path_refusal_hint(target, auth_context)
+                if not in_scope else None
             ),
         )
 
@@ -11360,6 +11530,16 @@ class ToolRegistry:
                 is_shadow = True
                 would_block = True
 
+        refusal_detail = None
+        if reason == "read_scope":
+            try:
+                refusal_detail = scratch_path_refusal_hint(
+                    resolved_read_target_from_arguments(tool_name, arguments), auth_context,
+                )
+            except Exception as exc:
+                # Recovery guidance must never change the completed read decision.
+                log.warning("read scope refusal hint failed: %s", exc)
+
         auth = ToolAuthorization(
             tool_name=tool_name,
             decision=decision,
@@ -11378,6 +11558,7 @@ class ToolRegistry:
             ),
             flow_direction=flow_direction,
             repo_pr_action_scope=repo_pr_action_scope,
+            refusal_detail=refusal_detail,
         )
 
         return finish(auth)
@@ -13228,7 +13409,13 @@ def classify_protected_result(
         return acp_error_labels
 
     args = arguments or {}
-    if tool_name in {"shell_exec", "bash_async"} and authorization.allowed and _shell_reads_home_content(args, tool_name=tool_name):
+    if tool_name in {"shell_exec", "bash_async"} and authorization.allowed and (
+        _service_shell_is_declared_source_read(
+            tool_name, args.get("command"),
+            get_trusted_service_from_auth_context(auth_context),
+        )
+        or _shell_reads_home_content(args, tool_name=tool_name)
+    ):
         principal = getattr(auth_context, "canonical_principal", None)
         if getattr(auth_context, "is_service", False) and principal:
             principal = f"service:{principal}"

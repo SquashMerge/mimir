@@ -49,6 +49,54 @@ def _gog(**over):
     return entry
 
 
+@pytest.mark.parametrize("source_reads", [
+    None, False, {}, [],
+    [None], [{}], [{"arguments": ["gmail"], "options": {}, "extra": True}],
+    [{"arguments": [], "options": {}}],
+    [{"arguments": "gmail", "options": {}}],
+    [{"arguments": [None], "options": {}}],
+    [{"arguments": [""], "options": {}}],
+    [{"arguments": ["gmail"], "options": []}],
+    [{"arguments": ["gmail"], "options": {"--undeclared": None}}],
+    [{"arguments": ["gmail"], "options": {"--json": True}}],
+    [{"arguments": ["["], "options": {}}],
+    [{"arguments": ["gmail"], "options": {"--json": "["}}],
+])
+def test_source_reads_declaration_fails_closed(source_reads):
+    with pytest.raises(ValueError, match="source_reads"):
+        parse_declared_shell_commands([_gog(source_reads=source_reads)])
+
+
+@pytest.mark.parametrize("send", [
+    {"external_send": True, "payload_args": ["--json"]},
+    {"payload_args": ["--json"]},
+])
+def test_source_reads_cannot_attest_sends(send):
+    with pytest.raises(ValueError, match="source_reads"):
+        parse_declared_shell_commands([_gog(
+            source_reads=[{"arguments": ["gmail", "search", ".+"], "options": {}}],
+            **send,
+        )])
+
+
+@pytest.mark.parametrize("argv", [
+    ["gmail", "get", "bad/id"],
+    ["gmail", "get", "id", "extra"],
+    ["gmail", "get"],
+    ["gmail", "send", "id"],
+    ["gmail", "get", "id", "--extra"],
+    ["gmail", "get", "id", "--max"],
+    ["gmail", "get", "id", "--max", "-5"],
+    ["gmail", "get", "id", "--max", "nope"],
+])
+def test_source_reads_argv_matcher_fails_closed(argv):
+    read = access_control.DeclaredShellSourceRead(
+        ("gmail", "get", "[A-Za-z0-9_-]+"), (("--max", "[0-9]+"),),
+    )
+    assert not read.matches(argv)
+    assert read.matches(["gmail", "get", "id", "--max", "5"])
+
+
 @pytest.mark.parametrize("key,value", [
     ("external_send", True), ("payload_args", ["--body"]),
     ("script", "/bin/true"),
