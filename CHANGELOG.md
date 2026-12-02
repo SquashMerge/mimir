@@ -8,6 +8,26 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc17] — 2026-12-02
+
+- Add `worklink rearm-session --sync-base` to sync a retired factory driver's base before enabling a fresh driver on the same run and attempt, with generation-scoped replay protection.
+
+- Preserve worker ownership of Worklink attempt trees during Cultivate startup and upgrades; report previously reclaimed attempts once with validated operator recovery instructions instead of repeated prune refusals.
+
+- `repo_file_at_revision` clamps page limits above 8192 bytes (reporting `limit_clamped_to`) and names the valid range in refusals, instead of an unexplained "invalid page window".
+
+- Fix filesystem wrapper read signatures and forward grep match limits through the router to bounded searches, avoiding DeepAgents startup signature warnings and unbounded result collection.
+
+- The `repo_review` shell admits a single `<rev>..<rev>` range for `git diff`, so reviewers can compare two commits; two operands, `...`, `--` and non-revision endpoints stay refused.
+
+- Release Worklink leaf concurrency slots during hosted PR-CI waits while retaining issue ownership and recovery state; re-acquire local capacity before repairs and show CI/slot waiters distinctly in status.
+
+- Isolate Worklink tool-test dispatch fakes from CLI imports so interrupted-claim reaping tests pass in serial runs as well as alone.
+
+- Dependency update: cross-spawn 7.1.2 (frontend lockfile).
+
+- Fix scoped Rust tests for Cargo directory integration-test suites and binary roots; widen unmappable files to their owning package and report the widened files instead of refusing the entire run.
+
 ## [1.0.0rc16] — 2026-12-01
 
 - Allow Cultivate setup upgrades with terminal or parked retained Worklink epics, while still blocking live or unverifiable work and active PR checkout leases.
