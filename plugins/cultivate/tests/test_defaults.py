@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2259-review-request-author-verdict"
+GITHUB_POLLER_RELEASE = "2293-review-only-lease-recovery"
 CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
@@ -102,6 +102,7 @@ def test_current_github_poller_release_inventory_is_complete():
     actual = skill_inventory(skill)
     expected = releases.get(GITHUB_POLLER_RELEASE, {}).get("github-poller")
     assert actual == expected, "Current github-poller inventory:\n" + json.dumps(actual, indent=2)
+    assert next(key for key in reversed(releases) if "github-poller" in releases[key]) == GITHUB_POLLER_RELEASE
 
 
 @pytest.mark.parametrize("name", ["github-poller", "github-ci-watch"])
