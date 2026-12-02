@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -52,7 +53,8 @@ def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None
 
 
 def python_command(code):
-    return shlex.join([sys.executable, "-c", code])
+    # Resolve through the worker's fixed PATH, not the private controller venv.
+    return shlex.join(["python3", "-c", code])
 
 
 async def local_runner(argv, capability, environment, projections, **options):
@@ -71,9 +73,21 @@ async def local_runner(argv, capability, environment, projections, **options):
     return CollectedExecutionResult(completed.returncode, completed.stdout, completed.stderr, False, False, 0, 0)
 
 
+@pytest.mark.parametrize("interpreter_under_home", [False, True])
 @pytest.mark.asyncio
-async def test_repo_format_applies_in_lease_without_staging_or_committing(tmp_path, monkeypatch):
+async def test_repo_format_applies_in_lease_without_staging_or_committing(
+    tmp_path, monkeypatch, interpreter_under_home,
+):
     _, source, scope, state = _repo_scope_and_state(tmp_path)
+    if interpreter_under_home:
+        # CI installs the controller's venv under HOME. Its absolute executable
+        # is private controller material, not a valid worker formatter command.
+        home = tmp_path / "home"
+        home.mkdir()
+        interpreter = home / "controller-python"
+        shutil.copy2(Path(sys.executable).resolve(), interpreter)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(sys, "executable", str(interpreter))
     configure(tmp_path, monkeypatch, scope, command=python_command(
         "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')"))
     runtime = _history_runtime(scope, state)
