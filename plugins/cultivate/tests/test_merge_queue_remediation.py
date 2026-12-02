@@ -58,6 +58,8 @@ def _patch_reads(monkeypatch, poller, response, *, mergeable=True, author="bot")
 
     def api(endpoint, token):
         calls.append(endpoint)
+        if endpoint.endswith("/git/ref/heads/main"):
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         if "pulls?state=open" in endpoint:
             return [pr]
         if endpoint == "repos/o/r/pulls/42":

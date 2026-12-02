@@ -494,6 +494,8 @@ def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
     monkeypatch.setattr(poller, "_pr_merge_queue_status", lambda *args: False)
 
     def api(endpoint, token):
+        if endpoint.endswith("/git/ref/heads/main"):
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40}}
         if endpoint.endswith("/reviews"):
             return []
         if "/compare/" in endpoint:
@@ -521,4 +523,7 @@ def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
         assert event["pr_author_is_trusted"] is verdict
         assert event["pr_author_trust_cause"] == cause
     # The existing deployment-owned conflict authorization is unchanged.
-    assert _framework_scope_from(event, monkeypatch) is not None
+    scope = _framework_scope_from(event, monkeypatch)
+    assert scope is not None
+    assert scope.observed_base_sha == event["base_sha"] == "c" * 40
+    assert event["base_sha"] != pr["base"]["sha"]

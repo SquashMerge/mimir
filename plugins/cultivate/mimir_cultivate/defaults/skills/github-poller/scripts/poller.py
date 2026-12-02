@@ -81,7 +81,7 @@ _PROCESS_START = time.monotonic()
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from io import BytesIO
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 def _ensure_mimir_import_path() -> None:
     """Let an installed optional-skill poller import the source checkout.
@@ -3757,7 +3757,7 @@ def _check_own_mergeability(
     """Reconcile non-review merge failures on the agent's own open PRs.
 
     Only a computed boolean ``mergeable`` is actionable. Attempts are bounded
-    per (PR, head, reason), and ``attempt_budget`` limits the whole poll cycle.
+    per (PR, head, base, reason), and ``attempt_budget`` limits the whole poll cycle.
     """
     if not me:
         return 0, {}
@@ -3805,9 +3805,9 @@ def _check_own_mergeability(
         head = pr.get("head") or {}
         base = pr.get("base") or {}
         head_sha = head.get("sha") or ""
-        base_sha = base.get("sha") or ""
         mergeable = pr.get("mergeable")
-        if not head_sha or not base_sha or not isinstance(mergeable, bool):
+        base_ref = base.get("ref")
+        if not head_sha or not isinstance(base_ref, str) or not base_ref or not isinstance(mergeable, bool):
             if key in prior:
                 new[key] = prior[key]
             continue
@@ -3821,6 +3821,23 @@ def _check_own_mergeability(
         author = (pr.get("user") or {}).get("login")
         if not own_conflict_pr_author(author, me) or (mergeable and author != me):
             continue
+        # PR base.sha is a recorded snapshot, not the current branch tip. Bind
+        # both the comparison and remediation authority to an explicit ref read.
+        base_tip = _gh_api(f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}", token)
+        base_object = base_tip.get("object") if isinstance(base_tip, dict) else None
+        base_sha = base_object.get("sha") if isinstance(base_object, dict) else None
+        if (
+            not isinstance(base_tip, dict)
+            or base_tip.get("ref") != f"refs/heads/{base_ref}"
+            or not isinstance(base_object, dict)
+            or base_object.get("type") != "commit"
+            or not isinstance(base_sha, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40}", base_sha) is None
+        ):
+            if key in prior:
+                new[key] = prior[key]
+            continue
+        base_sha = base_sha.lower()
         compare = _compare_data(repo, base_sha, head_sha, token)
         if compare is None:
             if key in prior:
@@ -3859,6 +3876,7 @@ def _check_own_mergeability(
         if (
             isinstance(entry, dict)
             and entry.get("head_sha") == head_sha
+            and entry.get("base_sha") == base_sha
             and entry.get("reason") == reason
         ):
             raw_attempts = entry.get("attempts")
@@ -3890,6 +3908,7 @@ def _check_own_mergeability(
             )
             new[key] = {
                 "head_sha": head_sha,
+                "base_sha": base_sha,
                 "reason": reason,
                 "last_attempt_at": observed_iso,
                 "attempts": attempts + 1,
@@ -3973,15 +3992,16 @@ def _check_own_mergeability(
             behind_by=behind_by,
             **({"reviewers": reviewers} if not mergeable else {}),
             **(
-                {**common, **_pr_scope_fields(
+                {**_pr_scope_fields(
                     pr, repo, token=token, me=me,
                     trust_cache=trust_cache, tick_budget=tick_budget,
-                )}
+                ), **common}
                 if author != me else common
             ),
         )
         new[key] = {
             "head_sha": head_sha,
+            "base_sha": base_sha,
             "reason": reason,
             "last_attempt_at": observed_iso,
             "attempts": attempt,

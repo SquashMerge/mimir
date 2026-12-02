@@ -34,13 +34,17 @@ def _pr(*, mergeable: bool | None, number: int = 42) -> dict:
 
 
 def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
-               listed_author="mimir-bot", detail_author="mimir-bot"):
+               listed_author="mimir-bot", detail_author="mimir-bot",
+               base_tip=BASE, recorded_base=BASE, base_ref="main"):
     listed = _pr(mergeable=None)
     detail = _pr(mergeable=mergeable)
     listed["user"]["login"] = listed_author
     detail["user"]["login"] = detail_author
+    detail["base"] = {"sha": recorded_base, "ref": base_ref}
 
     def fake_api(endpoint: str, token: str):
+        if "/git/ref/heads/" in endpoint:
+            return {"ref": f"refs/heads/{base_ref}", "object": {"type": "commit", "sha": base_tip}}
         if endpoint.endswith("/pulls/42/reviews"):
             return reviews or []
         if endpoint.endswith("/pulls/42"):
@@ -77,6 +81,7 @@ def test_behind_clean_emits_scoped_rebase_and_push_work(monkeypatch, events):
     assert count == 1
     assert cursor["42"] == {
         "head_sha": HEAD,
+        "base_sha": BASE,
         "reason": "behind_base",
         "last_attempt_at": "2026-07-31T12:00:00Z",
         "attempts": 1,
@@ -206,6 +211,7 @@ def test_conflict_attempts_share_backoff_and_named_exhaustion(monkeypatch, event
     cap = poller.REVIEW_REQUEST_MAX_ATTEMPTS
     prior = {"42": {
         "head_sha": HEAD,
+        "base_sha": BASE,
         "reason": "conflicting",
         "last_attempt_at": "2026-07-31T10:00:00Z",
         "attempts": cap,
@@ -309,6 +315,7 @@ def test_attempt_budget_backs_off_then_reports_named_exhaustion(monkeypatch, eve
     cap = poller.REVIEW_REQUEST_MAX_ATTEMPTS
     prior = {"42": {
         "head_sha": HEAD,
+        "base_sha": BASE,
         "reason": "behind_base",
         "last_attempt_at": "2026-07-31T11:30:00Z",
         "attempts": cap,
@@ -338,6 +345,8 @@ def _patch_many(monkeypatch, numbers, *, mergeable=False, behind=2):
     details = {n: _pr(mergeable=mergeable, number=n) for n in numbers}
 
     def fake_api(endpoint: str, token: str):
+        if endpoint.endswith("/git/ref/heads/main"):
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         if endpoint.endswith("/reviews"):
             return []
         if "/compare/" in endpoint:
@@ -426,3 +435,65 @@ def test_spent_attempt_budget_still_costs_api_calls_without_the_tick_bound(
     )
     bounded = [c for c in calls if c.endswith(tuple(f"/pulls/{n}" for n in numbers))]
     assert len(bounded) == poller.PR_RECONCILE_MIN_PER_PASS
+
+
+@pytest.mark.parametrize("mergeable", [False, True])
+def test_sibling_merge_binds_live_base_and_retries_immediately(monkeypatch, events, mergeable):
+    tip = "c" * 40
+    _patch_api(monkeypatch, mergeable=mergeable, behind=1, base_tip=tip)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    assert count == 1
+    assert events[-1]["base_sha"] == tip
+    assert BASE not in events[-1]["prompt"]
+    # Even an exhausted old base gets a fresh attempt, without waiting for backoff.
+    cursor["42"]["attempts"] = poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1
+    newer = "d" * 40
+    _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip=newer)
+    count, fresh = poller._check_own_mergeability("o/r", "tok", "mimir-bot", cursor, now=NOW)
+    assert count == 1
+    assert fresh["42"]["attempts"] == 1
+    assert events[-1]["base_sha"] == newer
+    assert fresh["42"]["base_sha"] == newer
+
+
+@pytest.mark.parametrize("recorded", [None, "", "stale", "e" * 40])
+def test_recorded_base_is_never_needed_for_mergeability(monkeypatch, events, recorded):
+    _patch_api(monkeypatch, mergeable=False, behind=1, recorded_base=recorded)
+    calls = []
+    api = poller._gh_api
+    monkeypatch.setattr(poller, "_gh_api", lambda ep, tok: (calls.append(ep), api(ep, tok))[1])
+    assert poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)[0] == 1
+    assert events[-1]["base_sha"] == BASE
+    assert f"repos/o/r/compare/{BASE}...{HEAD}" in calls
+
+
+@pytest.mark.parametrize("response", [
+    None, [], {}, {"ref": "refs/heads/main"}, {"ref": "refs/heads/main", "object": []},
+    {"ref": "refs/heads/other", "object": {"type": "commit", "sha": BASE}},
+    {"ref": "refs/heads/main", "object": {"type": "tag", "sha": BASE}},
+    {"ref": "refs/heads/main", "object": {"type": "commit", "sha": None}},
+    {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 39}},
+])
+def test_unavailable_or_invalid_base_tip_defers_without_payload_fallback(monkeypatch, events, response):
+    _patch_api(monkeypatch, mergeable=False, behind=1)
+    api = poller._gh_api
+    monkeypatch.setattr(
+        poller, "_gh_api",
+        lambda ep, tok: response if "/git/ref/heads/" in ep else api(ep, tok),
+    )
+    prior = {"42": {"head_sha": HEAD, "base_sha": BASE, "attempts": 1}}
+    budget = [1]
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", prior, now=NOW, attempt_budget=budget,
+    ) == (0, prior)
+    assert events == []
+    assert budget == [1]
+
+
+def test_base_branch_ref_is_encoded(monkeypatch, events):
+    _patch_api(monkeypatch, mergeable=False, behind=1, base_ref="release/next")
+    calls = []
+    api = poller._gh_api
+    monkeypatch.setattr(poller, "_gh_api", lambda ep, tok: (calls.append(ep), api(ep, tok))[1])
+    assert poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)[0] == 1
+    assert "repos/o/r/git/ref/heads/release%2Fnext" in calls
