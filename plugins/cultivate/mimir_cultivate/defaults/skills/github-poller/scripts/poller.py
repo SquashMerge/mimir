@@ -1065,6 +1065,11 @@ def _emit(prompt: str, **extras: object) -> None:
     if (extras.get("repo") and extras.get("number")
             and event_type not in REVIEW_NEEDED_EVENT_TYPES):
         prompt = _PR_STATE_GUIDANCE + "\n\n" + prompt
+        from mimir_cultivate.repository import repository_test_suite_guidance
+
+        suite_guidance = repository_test_suite_guidance(str(extras["repo"]))
+        if suite_guidance:
+            prompt += "\n\n" + suite_guidance
     if isinstance(event_type, str) and event_type.startswith("pr_"):
         extras.setdefault("subject_type", "pull_request")
         prompt += (

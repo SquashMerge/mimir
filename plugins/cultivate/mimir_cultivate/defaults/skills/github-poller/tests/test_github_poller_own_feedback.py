@@ -132,6 +132,30 @@ def test_emitted_remediation_prompt_has_clean_turn_guidance(
     _assert_clean_turn_guidance(event["prompt"])
 
 
+@pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
+def test_emitted_remediation_names_declared_lane_suites(monkeypatch, tmp_path, capsys, kind):
+    from mimir_cultivate import repository
+    from tests.test_repo_tools import _configure_test_suites, _repo_scope_and_state
+
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_command="./tools/verify", test_suites=[
+        {"name": "focused", "command": "cargo nextest run --locked",
+         "setup": [{"name": "node", "command": "npm ci --prefix tests/mcp --ignore-scripts"}]},
+        {"name": "checks", "command": "./tools/verify --lane checks"},
+        {"name": "lint", "command": "./tools/verify --lane lint"},
+    ])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    [event] = [item for item in _drive(
+        monkeypatch, tmp_path, capsys, [_feedback(kind)],
+    ) if "prompt" in item]
+    assert f"Declared repo_test suites for {REPO}: default, focused, checks, lint" in event["prompt"]
+    assert "Map a review's named lane or command" in event["prompt"]
+    assert "operator configuration gap" in event["prompt"]
+    assert "PR CI validates anything not declared" in event["prompt"]
+    assert f"{REPO}: default, focused, checks, lint" in repository.build_repo_test_tool().description
+
+
 @pytest.mark.parametrize("trigger", ["poller", "repo_test_complete"])
 def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     monkeypatch, tmp_path, capsys, trigger,
@@ -160,6 +184,9 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     prompt = build_turn_prompt(event, auto_skill_block=skill)
     _assert_clean_turn_guidance(prompt)
     assert "repo_test_complete" in prompt
+    assert 'suite="checks"' in prompt and 'suite="lint"' in prompt
+    assert "missing suite" in prompt and "operator configuration gap" in prompt
+    assert "PR CI remains the validation surface for anything not declared" in prompt
 
 
 def test_two_comments_share_one_turn_and_cursor_survives_restart(monkeypatch, tmp_path, capsys):
