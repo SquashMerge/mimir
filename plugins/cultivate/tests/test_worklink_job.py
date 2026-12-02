@@ -29,6 +29,77 @@ from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Worklink executor jobs")
 
 
+def test_local_scheduler_tiers_capacity_and_fifo():
+    scheduler = jobs.LocalScheduler()
+    for owner, weight in (("builder", 1), ("repair", 1)):
+        scheduler.entries[owner] = {"weight": weight, "running": False}
+        assert scheduler.status(owner) == {"state": "running", "queue_position": 0}
+    scheduler.entries["large"] = {"weight": 2, "running": False}
+    scheduler.entries["later"] = {"weight": 1, "running": False}
+    assert scheduler.status("large") == {"state": "queued", "queue_position": 1}
+    assert scheduler.status("later") == {"state": "queued", "queue_position": 2}
+    del scheduler.entries["builder"]
+    assert scheduler.status("large")["state"] == "queued"
+    # A medium cannot jump the waiting large even though one slot is free.
+    assert scheduler.status("later")["state"] == "queued"
+    del scheduler.entries["repair"]
+    assert scheduler.status("large")["state"] == "running"
+    assert scheduler.status("later")["state"] == "queued"
+    del scheduler.entries["large"]
+    assert scheduler.status("later")["state"] == "running"
+
+
+def test_command_cleanup_excludes_only_exact_installed_broker(monkeypatch):
+    broker = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [(broker, [111, 12])])
+    monkeypatch.setattr(jobs, "snapshot_descendants", lambda pid: [[111, 12], [111, 13], [222, 12]])
+    assert jobs.command_descendants() == [[111, 13], [222, 12]]
+
+
+async def test_local_scheduler_disconnect_releases_capacity():
+    import secrets
+    key = secrets.token_hex(16)
+    first = jobs.LocalJobSlot(key, "large")
+    second = jobs.LocalJobSlot(key)
+    try:
+        assert first.poll()
+        assert not second.poll() and second.position == 1
+        first.close()
+        await asyncio.wait_for(second.acquire(), 5)
+        assert second.position == 0
+    finally:
+        first.close()
+        second.close()
+
+
+async def check_local_scheduler_tier_guard():
+    scheduler = jobs.LocalScheduler()
+    for tier in (b"invalid\n", b"medium\n"):
+        reader = asyncio.StreamReader()
+        reader.feed_data(tier + b"poll\n")
+        reader.feed_eof()
+        output = bytearray()
+        writer = SimpleNamespace(
+            write=output.extend, drain=AsyncMock(), close=lambda: None, wait_closed=AsyncMock(),
+        )
+        # Use an identity-hashable stream carrier like a real StreamWriter.
+        class Writer:
+            write = staticmethod(writer.write)
+            drain = staticmethod(writer.drain)
+            close = staticmethod(writer.close)
+            wait_closed = staticmethod(writer.wait_closed)
+        await scheduler.accept(reader, Writer())
+        if tier == b"invalid\n":
+            assert not output
+        else:
+            assert b'"state": "running"' in output
+        assert not scheduler.entries
+
+
+async def test_local_scheduler_tier_guard():
+    await check_local_scheduler_tier_guard()
+
+
 async def until(predicate):
     async with asyncio.timeout(8):
         while not predicate():
@@ -373,6 +444,32 @@ def mutant(function, before, after):
     return namespace[function.__name__]
 
 
+@pytest.mark.parametrize("before,after", [
+    (' and occupied + entry["weight"] <= 2', ""),
+    ('position == 1 and ', ""),
+])
+def test_local_scheduler_bound_mutations_killed(monkeypatch, before, after):
+    monkeypatch.setattr(jobs.LocalScheduler, "status", mutant(jobs.LocalScheduler.status, before, after))
+    with pytest.raises(AssertionError):
+        test_local_scheduler_tiers_capacity_and_fifo()
+
+
+def test_command_cleanup_exclusion_mutation_killed(monkeypatch):
+    monkeypatch.setattr(jobs, "command_descendants", mutant(
+        jobs.command_descendants, "if witness not in brokers", "if False",
+    ))
+    with pytest.raises(AssertionError):
+        test_command_cleanup_excludes_only_exact_installed_broker(monkeypatch)
+
+
+async def test_local_scheduler_tier_guard_mutation_killed(monkeypatch):
+    monkeypatch.setattr(jobs.LocalScheduler, "accept", mutant(
+        jobs.LocalScheduler.accept, 'if tier not in {b"medium\\n", b"large\\n"}:', "if False:",
+    ))
+    with pytest.raises(AssertionError):
+        await check_local_scheduler_tier_guard()
+
+
 @pytest.mark.parametrize("guard,target,before,after", [
     ("allowlist", "start", "if not command_allowed(self.policy, argv):", "if False:"),
     ("recursive", "command_allowed", 'if rule.startswith("worklink-job"):', "if False:"),
@@ -502,7 +599,7 @@ async def test_worklink_job_subreaper_failure_and_mutation_killed(tmp_path, monk
     monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(prctl=lambda *a: -1))
     config = dict(policy=[], checkout=str(tmp_path), logs=str(tmp_path), environment={},
                   reference={"auth": "own", "socket": "@unit", "finished": str(tmp_path / "closed.json")},
-                  deadline_ms=0)
+                  deadline_ms=0, local_key="unit")
     async def check():
         with pytest.raises(RuntimeError, match="subreaper"):
             await jobs.serve(config)
