@@ -1936,6 +1936,38 @@ _CODE_FROM_ARGV_OPTIONS = frozenset({"-c", "-e", "-m", "--command", "--eval", "-
 
 
 @dataclass(frozen=True)
+class DeclaredShellSourceRead:
+    """Operator-attested read shape; regexes full-match individual argv values."""
+
+    arguments: tuple[str, ...]
+    options: tuple[tuple[str, str | None], ...] = ()
+
+    def matches(self, argv: list[str]) -> bool:
+        options = dict(self.options)
+        positional: list[str] = []
+        index = 0
+        while index < len(argv):
+            argument = argv[index]
+            if argument.startswith("-"):
+                # No end-of-options escape, combined flags, or implicit values.
+                if argument not in options:
+                    return False
+                pattern = options[argument]
+                if pattern is not None:
+                    index += 1
+                    if (index >= len(argv) or argv[index].startswith("-")
+                            or re.fullmatch(pattern, argv[index]) is None):
+                        return False
+            else:
+                positional.append(argument)
+            index += 1
+        return len(positional) == len(self.arguments) and all(
+            re.fullmatch(pattern, value) is not None
+            for pattern, value in zip(self.arguments, positional)
+        )
+
+
+@dataclass(frozen=True)
 class DeclaredShellCommand:
     """One operator-declared command a scheduled job or poller may run.
 
@@ -1958,6 +1990,8 @@ class DeclaredShellCommand:
     # Parsed declarations keep both: exec must use path (not the realpath), while
     # classification and immutability checks use the resolved executable.
     resolved_path: Path | None = None
+    # Absent by default: a shell grant is NOT an attestation of read-only use.
+    source_reads: tuple[DeclaredShellSourceRead, ...] = ()
 
 
 class DeclaredShellCommandError(ValueError):
@@ -2129,6 +2163,12 @@ def parse_declared_shell_commands(
     installed. Executables retain their declared spelling for exec (including
     virtualenv links); every traversed directory, link location, and final
     target must be outside the agent-writable surface.
+
+    Optional ``source_reads`` attest read-only operations, never all uses of a
+    binary/script. Each variant declares positional ``arguments`` (full-match
+    regexes) and ``options`` (admitted option names mapped to a value regex, or
+    null for a flag). They also constrain execution, including before ingestion.
+    Script-side validation remains authoritative (for example, account pinning).
     """
     if raw is None:
         return ()
@@ -2144,7 +2184,7 @@ def parse_declared_shell_commands(
             raise ValueError(f"shell_commands exec must be a bare command name, got {name!r}")
         unknown = set(entry) - {
             "exec", "path", "subcommands", "options", "script", "pass_env",
-            "external_send", "payload_args",
+            "external_send", "payload_args", "source_reads",
         }
         if unknown:
             raise _declaration_error(name, f"unknown keys {sorted(unknown)}")
@@ -2232,6 +2272,35 @@ def parse_declared_shell_commands(
                 raise _declaration_error(name, "each subcommand must be a non-empty list of strings")
             subcommands.append(tuple(item))
 
+        source_reads: list[DeclaredShellSourceRead] = []
+        if "source_reads" in entry:
+            raw_reads = entry["source_reads"]
+            if not isinstance(raw_reads, list) or not raw_reads:
+                raise _declaration_error(name, "source_reads must be a non-empty list")
+            if external_send or payload_args:
+                raise _declaration_error(name, "source_reads cannot declare external sends or payloads")
+            for read in raw_reads:
+                if not isinstance(read, dict) or set(read) != {"arguments", "options"}:
+                    raise _declaration_error(name, "source_reads require arguments and options")
+                patterns, read_options = read["arguments"], read["options"]
+                if (not isinstance(patterns, list) or not patterns
+                        or not all(isinstance(pattern, str) and pattern for pattern in patterns)):
+                    raise _declaration_error(name, "source_reads arguments must be non-empty regex strings")
+                if (not isinstance(read_options, dict)
+                        or any(option not in options_raw for option in read_options)
+                        or any(pattern is not None and not isinstance(pattern, str)
+                               for pattern in read_options.values())):
+                    raise _declaration_error(name, "source_reads options must map admitted options to regexes or null")
+                try:
+                    for pattern in [*patterns, *read_options.values()]:
+                        if pattern is not None:
+                            re.compile(pattern)
+                except re.error as exc:
+                    raise _declaration_error(name, "source_reads contains an invalid regex") from exc
+                source_reads.append(DeclaredShellSourceRead(
+                    tuple(patterns), tuple(read_options.items()),
+                ))
+
         raw_script = entry.get("script")
         script: Path | None = None
         # Check the label, declared argv[0] basename (multi-call dispatch),
@@ -2278,6 +2347,7 @@ def parse_declared_shell_commands(
             external_send=external_send,
             payload_args=tuple(dict.fromkeys(payload_args)),
             resolved_path=resolved_path,
+            source_reads=tuple(source_reads),
         ))
     return tuple(out)
 
@@ -2348,11 +2418,40 @@ def _declared_command_execution_argv(
             option_prefixes=tuple(f"{o}=" for o in command.options if o.startswith("--")),
         ):
             continue
+        if command.source_reads and not any(read.matches(arguments) for read in command.source_reads):
+            continue
         rest = argv[1:]
         if command.script is not None:
             rest = [str(command.script), *rest[1:]]
         return [str(command.path), *rest]
     return None
+
+
+def _service_shell_is_declared_source_read(
+    tool_name: str, target: object, service: "ServicePrincipal | None",
+) -> bool:
+    """Recognize only declared reads that the exact-argv execution binder admits."""
+    if (tool_name not in {"shell_exec", "bash_async"} or service is None
+            or not service.has_capability(tool_name) or not isinstance(target, str)):
+        return False
+    policy = service.sink_policy_for(tool_name)
+    if policy is None or policy.adapter != "shell_profile":
+        return False
+    reads = tuple(command for command in service.declared_shell_commands if command.source_reads)
+    if not reads:
+        return False
+    try:
+        argv = shlex.split(target)
+    except ValueError:
+        return False
+    expected = _declared_command_execution_argv(argv, reads)
+    if expected is None:
+        return False
+    # In particular, repo_review stays closed to additive declarations. Do not
+    # infer authority from an executable name or bypass another profile's binder.
+    return parse_service_shell_argv(
+        target, policy.destination, declared=service.declared_shell_commands,
+    ) == expected
 
 
 def _unquoted_shell_control_characters(target: str) -> list[str]:
@@ -7477,6 +7576,16 @@ class SinkGate:
                 would_block=True,
             )
 
+        if _service_shell_is_declared_source_read(tool_name, target, service):
+            # This is a source, not a flow of turn content to an executable sink.
+            # Admission and execution use the same immutable declaration and
+            # exact argv validator. Result classification still actively taints.
+            return ToolAuthorization(
+                tool_name=tool_name, decision=OperationDecision.RESOURCE_SCOPED,
+                allowed=True, reason="declared_shell_source_read",
+                service_principal=service, enforcement_enabled=enforce,
+            )
+
         if tool_name in {"memory_propose", "commitment_propose_closure"}:
             # Review queue only: no atom is written. Keep normal capability
             # checks in authorize_tool, but do not impose SAGA's trust gate.
@@ -7618,9 +7727,9 @@ class SinkGate:
                 resolved_sink_target=resolved_target,
                 refusal_detail=_CHAINLINK_TAINT_REFUSAL,
             )
-        # Shell remains an executable sink for every principal. Preserve only
-        # the existing request-bound operator/client allowances and bounded
-        # tracker queries; these still pass capability/destination checks below.
+        # Apart from declared sources admitted above, shell remains an executable
+        # sink for every principal. Preserve the request-bound operator/client
+        # allowances and bounded tracker queries; these still pass checks below.
         # Neither an admin role nor declassification bypasses this veto.
         if tool_name in {"shell_exec", "bash_async"} and has_untrusted_active_ingest:
             chainlink_argv = _chainlink_target_argv(target)
@@ -13228,7 +13337,13 @@ def classify_protected_result(
         return acp_error_labels
 
     args = arguments or {}
-    if tool_name in {"shell_exec", "bash_async"} and authorization.allowed and _shell_reads_home_content(args, tool_name=tool_name):
+    if tool_name in {"shell_exec", "bash_async"} and authorization.allowed and (
+        _service_shell_is_declared_source_read(
+            tool_name, args.get("command"),
+            get_trusted_service_from_auth_context(auth_context),
+        )
+        or _shell_reads_home_content(args, tool_name=tool_name)
+    ):
         principal = getattr(auth_context, "canonical_principal", None)
         if getattr(auth_context, "is_service", False) and principal:
             principal = f"service:{principal}"

@@ -4559,6 +4559,255 @@ def test_undeclared_shell_principal_keeps_shared_profile_behavior() -> None:
     assert bound.tool_call["args"]["mimir_direct_argv"] == authorization_argv
 
 
+@pytest.fixture
+def gmail_source_read_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Use the shipped declaration through the real poller authority parser."""
+    from mimir.pollers import _parse_poller_authority
+
+    home = tmp_path / "home"
+    skill = home / "skills" / "gmail-poller"
+    shipped = Path(__file__).parents[1] / "mimir" / "optional-skills" / "gmail-poller"
+    shutil.copytree(shipped, skill)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    state_root = home / "state" / "pollers"
+    persist_dir = state_root / "gmail-inbox"
+    persist_dir.mkdir(parents=True)
+    authority = json.loads((skill / "pollers.json").read_text())["pollers"][0]["authority"]
+    declaration, = authority["shell_commands"]
+    declaration["script"] = str(skill / "scripts" / "run-gog.sh")
+    # bash_async exercises the same classification; the shipped poller only
+    # needs shell_exec, so do not widen its installed capability surface.
+    service = _parse_poller_authority(
+        authority, name="gmail-inbox", persist_dir=persist_dir,
+        state_root=state_root, manifest_path=skill / "pollers.json",
+    )
+    policy = service.sink_policy_for("shell_exec")
+    assert policy is not None
+    return replace(
+        service, capabilities=(*service.capabilities, "bash_async"),
+        sink_policies=(*service.sink_policies, replace(policy, operation="bash_async")),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["shell_exec", "bash_async"])
+async def test_declared_source_reads_continue_after_untrusted_ingest(
+    gmail_source_read_service, tool_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langchain_core.messages import ToolMessage
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+
+    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "true")
+    monkeypatch.setattr("mimir.tools.budget_gate._emit_event_sync", lambda *_a, **_kw: None)
+    service = gmail_source_read_service
+    auth = _service_auth(service, InformationFlowLabels().with_channel("poller:test"))
+    ctx = _turn("gmail-source-reads", "gmail-source-reads", auth)
+    script = service.declared_shell_commands[0].script
+    calls: list[list[str]] = []
+
+    async def handler(request):
+        argv = request.tool_call["args"]["mimir_direct_argv"]
+        calls.append(argv)
+        assert argv[:2] == [str(service.declared_shell_commands[0].path), str(script)]
+        # External IDs are extracted from this untrusted result on later calls.
+        return ToolMessage(
+            content='{"message_id":"msg_123-Ab", "thread_id":"thread_456-Cd"}',
+            tool_call_id=request.tool_call["id"],
+        )
+
+    token = set_current_turn(ctx)
+    try:
+        identifiers = {}
+        for index, operation in enumerate([
+            "gmail messages search newer_than:24h --max 5 --json --no-input",
+            "gmail messages search inbox --json",
+            "gmail get {message_id} --full --json --no-input",
+            "gmail messages get {message_id} --json",
+            "gmail thread get {thread_id} --full --json --no-input",
+            "auth list",
+        ]):
+            operation = operation.format(**identifiers)
+            suffix = "" if operation == "auth list" else " --account agent@example.test"
+            command = f"bash {script} {operation}{suffix}"
+            if index:
+                assert auth.ifc_state.has_untrusted_active_ingest(auth.ifc_labels)
+            before = len(calls)
+            result = await BudgetGateMiddleware().awrap_tool_call(
+                _tool_request(auth, tool_name=tool_name, args={"command": command}), handler,
+            )
+            assert result.status != "error", result.content
+            assert len(calls) == before + 1
+            identifiers = json.loads(result.content)
+            labels = classify_protected_result(
+                tool_name, {"command": command}, auth,
+                access_control.ToolAuthorization(
+                    tool_name=tool_name, decision=OperationDecision.RESOURCE_SCOPED,
+                    allowed=True, service_principal=service,
+                ), result=result,
+            )
+            assert labels is not None and labels.has_untrusted_active_ingest
+            assert {source.integrity for source in labels.sources} == {"untrusted"}
+            assert {source.integrity_effect for source in labels.sources} == {"active_ingest"}
+            # The middleware must merge these labels, not just classify them.
+            assert auth.ifc_state.has_untrusted_active_ingest(auth.ifc_labels)
+            for enforce in (False, True):
+                decision = SinkGate.check_sink_flow(
+                    tool_name, command, auth.ifc_labels, auth, enforce=enforce,
+                )
+                assert decision.allowed and not decision.would_block
+                assert decision.reason == "declared_shell_source_read"
+        for command in [
+            "echo undeclared",
+            f"bash {script} gmail get {identifiers['message_id']} --extra",
+            f"bash {script} gmail get bad/id",
+            f"bash {script} gmail send msg_123",
+        ]:
+            before = len(calls)
+            result = await BudgetGateMiddleware().awrap_tool_call(
+                _tool_request(auth, tool_name=tool_name, args={"command": command}), handler,
+            )
+            assert result.status == "error"
+            assert len(calls) == before
+    finally:
+        reset_current_turn(token)
+
+
+@pytest.mark.asyncio
+async def test_declared_source_reads_shadow_telemetry(
+    gmail_source_read_service, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+    logged = asyncio.Event()
+
+    async def log_event(name, **fields):
+        events.append((name, fields))
+        logged.set()
+
+    monkeypatch.setattr("mimir.event_logger.log_event", log_event)
+    service = gmail_source_read_service
+    labels = InformationFlowLabels().with_source(SourceLabel(
+        principal="outside", domain="shell", resource_id="mail",
+        bridge_instance="poller", sensitivity="internal",
+        authorized_principals=frozenset({"outside"}), source_kind="protected_tool",
+        integrity="untrusted", integrity_effect="active_ingest",
+    ))
+    auth = _service_auth(service, labels)
+    registry = ToolRegistry()
+    registry.enable_shadow_logging()
+    commands = [
+        f"bash {service.declared_shell_commands[0].script} gmail get msg_123 --json",
+        "pwd",
+    ]
+    for index, command in enumerate(commands):
+        decision = registry.authorize_tool(
+            "shell_exec", auth, enforce=False, target_channel=command,
+            arguments={"command": command},
+        )
+        assert decision.allowed  # shadow mode still executes admitted argv
+        if index == 0:
+            assert not decision.would_block
+    await asyncio.wait_for(logged.wait(), timeout=5)
+    assert len(events) == 1
+    name, fields = events[0]
+    assert name == "shadow_tool_decision"
+    assert fields["reason"] == "ifc_label_blocked:shell_process"
+    assert json.loads(fields["target"])[0].endswith("pwd")
+
+
+@pytest.mark.parametrize("tool_name", ["shell_exec", "bash_async"])
+@pytest.mark.parametrize("operation", [
+    "gmail send msg_123 --json",
+    "gmail get msg_123 --extra",
+    "gmail get 'bad/id'",
+    "gmail thread get 'bad.id'",
+    "gmail get msg_123 extra",
+    "gmail get msg_123 -- --extra",
+    "gmail get msg_123 --max 5",
+    "gmail get msg_123 --account",
+    "gmail get msg_123 --account=agent@example.test",
+    "gmail messages search inbox --max nope",
+    "gmail messages search inbox --full",
+    "auth list --json",
+    "auth list extra",
+    "-c 'gmail get msg_123'",
+    "gmail get msg_123; true",
+])
+def test_declared_source_reads_refuse_invalid_argv(
+    gmail_source_read_service, tool_name: str, operation: str,
+) -> None:
+    from mimir.tools import budget_gate
+
+    service = gmail_source_read_service
+    auth = _service_auth(service, InformationFlowLabels().with_source(SourceLabel(
+        principal="outside", domain="shell", resource_id="mail",
+        bridge_instance="poller", sensitivity="internal",
+        authorized_principals=frozenset({"outside"}), source_kind="protected_tool",
+        integrity="untrusted", integrity_effect="active_ingest",
+    )))
+    command = f"bash {service.declared_shell_commands[0].script} {operation}"
+    for enforce in (False, True):
+        decision = SinkGate.check_sink_flow(
+            tool_name, command, auth.ifc_labels, auth, enforce=enforce,
+        )
+        assert decision.would_block
+        assert decision.reason == "ifc_label_blocked:shell_process"
+        assert decision.allowed is not enforce
+    # An invalid ID/option is rejected at the execution boundary as well.
+    bound = budget_gate._request_for_authorized_execution(
+        _tool_request(auth, tool_name=tool_name, args={"command": command}), tool_name, auth,
+    )
+    assert "mimir_shell_refusal" in bound.tool_call["args"]
+    assert Path(bound.tool_call["args"]["mimir_direct_argv"][0]).name == "false"
+
+
+@pytest.mark.parametrize("variant", [
+    "undeclared", "no_attestation", "other_script", "other_exec",
+    "no_capability", "no_policy", "wrong_adapter", "closed_profile", "non_service",
+    "unbalanced", "shell_control",
+])
+def test_declared_source_reads_do_not_widen_shell(gmail_source_read_service, variant: str) -> None:
+    service = gmail_source_read_service
+    declaration, = service.declared_shell_commands
+    command = f"bash {declaration.script} gmail get msg_123 --json"
+    if variant == "undeclared":
+        command = "echo not-a-declared-read"
+    elif variant == "no_attestation":
+        service = replace(service, declared_shell_commands=(replace(declaration, source_reads=()),))
+    elif variant == "other_script":
+        command = "bash /other/run-gog.sh gmail get msg_123 --json"
+    elif variant == "other_exec":
+        command = f"sh {declaration.script} gmail get msg_123 --json"
+    elif variant == "unbalanced":
+        command += " '"
+    elif variant == "shell_control":
+        command = f"bash {declaration.script} gmail messages search inbox;"
+    elif variant == "no_capability":
+        service = replace(service, capabilities=tuple(c for c in service.capabilities if c != "shell_exec"))
+    elif variant in {"no_policy", "wrong_adapter", "closed_profile"}:
+        service = replace(service, sink_policies=tuple(
+            (replace(policy, adapter="unknown") if variant == "wrong_adapter"
+             else replace(policy, destination="repo_review"))
+            if policy.operation == "shell_exec" else policy
+            for policy in service.sink_policies
+            if variant != "no_policy" or policy.operation != "shell_exec"
+        ))
+    labels = InformationFlowLabels().with_source(SourceLabel(
+        principal="outside", domain="shell", resource_id="mail",
+        bridge_instance="poller", sensitivity="internal",
+        authorized_principals=frozenset({"outside"}),
+        source_kind="protected_tool", integrity="untrusted", integrity_effect="active_ingest",
+    ))
+    auth = _service_auth(service, labels)
+    if variant == "non_service":
+        auth = replace(auth, service_authority=None, is_service=False)
+    assert not access_control._service_shell_is_declared_source_read("shell_exec", command, (
+        None if variant == "non_service" else service
+    ))
+    decision = SinkGate.check_sink_flow("shell_exec", command, labels, auth, enforce=True)
+    assert not decision.allowed
+    assert decision.reason == "ifc_label_blocked:shell_process"
+
+
 @pytest.mark.parametrize(
     ("command", "declarations", "expected_rule", "secret_value"),
     [
