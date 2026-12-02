@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
+import hashlib
 import hmac
 import json
 import math
@@ -18,10 +19,12 @@ import re
 import secrets
 import shlex
 import signal
+import socket
+import subprocess
 import sys
 import time
 
-from .daemon_processes import _alive, snapshot_descendants, terminate_descendants
+from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
 
 SOCKET_ENV = "WORKLINK_JOB_SOCKET"
 AUTH_ENV = "WORKLINK_JOB_AUTH"
@@ -29,6 +32,164 @@ MAX_WAIT_S = 60.0  # Well below even the shortest supported backend shell cap.
 LOG_BYTES = 256 * 1024
 TAIL_BYTES = 16 * 1024
 MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
+_LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
+
+
+def command_descendants() -> list[list[int]]:
+    # A scheduler started by this service is infrastructure, not a command
+    # descendant. Exclude only its exact host-observed process witness.
+    _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
+                         if process.poll() is None]
+    brokers = [witness for _, witness in _LOCAL_BROKERS]
+    return [witness for witness in snapshot_descendants(os.getpid()) if witness not in brokers]
+
+
+def local_job_key(environment: dict[str, str] | None = None) -> str:
+    """Deployment-local namespace, identical across controller/worker UIDs.
+
+    Abstract sockets are container-network-local. Include the configured lease
+    identity for separate deployments sharing a network namespace, but never
+    acquire that lease here. Without one, the container-wide cap is conservative.
+    """
+    environment = os.environ if environment is None else environment
+    return hashlib.sha256((socket.gethostname() + ":" +
+                           environment.get("MIMIR_HEAVY_LOCK_FILE", "")).encode()).hexdigest()[:32]
+
+
+class LocalJobSlot:
+    """Connection-owned admission to the shared local two-slot scheduler.
+
+    medium holds one slot; large holds both. The broker executes no commands,
+    accepts no capacity overrides and releases admission on disconnect. Its
+    abstract socket works across the private mimir/worklink home boundary.
+    """
+
+    def __init__(self, key: str, tier: str = "medium") -> None:
+        if tier not in {"medium", "large"}:
+            raise ValueError("invalid local job tier")
+        self.tier = tier
+        self.position = 0
+        self.closed = False
+        self.connection = socket.socket(socket.AF_UNIX)
+        self.connection.settimeout(3)
+        endpoint = "\0wl-local-jobs-" + key
+        try:
+            try:
+                self.connection.connect(endpoint)
+            except ConnectionRefusedError:
+                # Installed code only; no checkout imports, builder credentials
+                # or authority-bearing environment reach the admission broker.
+                broker = subprocess.Popen(
+                    [sys.executable, "-I", "-c",
+                     "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
+                     "local_scheduler_main()", key],
+                    env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
+                                     if process.poll() is None]
+                identity = _process(broker.pid)
+                if identity is not None:
+                    _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        self.connection.connect(endpoint)
+                        break
+                    except ConnectionRefusedError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
+            self.stream = self.connection.makefile("rwb", buffering=0)
+            self.stream.write((tier + "\n").encode())
+            if self.stream.readline(128) != b"ready\n":
+                raise ValueError("local scheduler refused admission")
+        except BaseException:
+            if hasattr(self, "stream"):
+                self.stream.close()
+            self.connection.close()
+            raise
+
+    def poll(self) -> bool:
+        if self.closed:
+            raise RuntimeError("local job slot closed")
+        self.stream.write(b"poll\n")
+        response = json.loads(self.stream.readline(128))
+        self.position = response["queue_position"]
+        return response["state"] == "running"
+
+    async def acquire(self, checkpoint=None) -> None:
+        previous_position = None
+        while not self.poll():
+            if checkpoint is not None and self.position != previous_position:
+                checkpoint(state="queued", queue_position=self.position, tier=self.tier)
+            previous_position = self.position
+            await asyncio.sleep(0.05)
+        if checkpoint is not None:
+            checkpoint(state="running", queue_position=0, tier=self.tier)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.stream.close()
+            self.connection.close()
+
+
+class LocalScheduler:
+    def __init__(self) -> None:
+        self.entries: dict[object, dict] = {}
+        self.activity = asyncio.Event()
+
+    def status(self, owner: object) -> dict:
+        entry = self.entries[owner]
+        waiting = [key for key, item in self.entries.items() if not item["running"]]
+        occupied = sum(item["weight"] for item in self.entries.values() if item["running"])
+        position = waiting.index(owner) + 1 if not entry["running"] else 0
+        if position == 1 and occupied + entry["weight"] <= 2:
+            entry["running"] = True
+            position = 0
+        return {"state": "running" if entry["running"] else "queued", "queue_position": position}
+
+    async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.activity.set()
+        try:
+            tier = await asyncio.wait_for(reader.readline(), 3)
+            if tier not in {b"medium\n", b"large\n"}:
+                return
+            self.entries[writer] = {"weight": 2 if tier == b"large\n" else 1, "running": False}
+            writer.write(b"ready\n")
+            await writer.drain()
+            while await reader.readline() == b"poll\n":
+                writer.write(json.dumps(self.status(writer)).encode() + b"\n")
+                await writer.drain()
+        except (OSError, ValueError, TimeoutError):
+            pass
+        finally:
+            self.entries.pop(writer, None)
+            self.activity.set()
+            writer.close()
+            await writer.wait_closed()
+
+
+async def _serve_local_scheduler(key: str) -> None:
+    scheduler = LocalScheduler()
+    try:
+        server = await asyncio.start_unix_server(scheduler.accept, "\0wl-local-jobs-" + key, limit=1024)
+    except OSError:
+        # Concurrent first clients can both spawn; only the socket owner serves.
+        return
+    async with server:
+        while True:
+            scheduler.activity.clear()
+            try:
+                await asyncio.wait_for(scheduler.activity.wait(), 5)
+            except TimeoutError:
+                if not scheduler.entries:
+                    return
+
+
+def local_scheduler_main() -> None:
+    asyncio.run(_serve_local_scheduler(sys.argv[1]))
 
 
 def command_allowed(policy: list[str], argv: list[str]) -> bool:
@@ -68,16 +229,18 @@ class Job:
     log: bytearray = field(default_factory=bytearray)
     task: asyncio.Task | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    queue_position: int = 0
 
 
 class JobService:
     def __init__(self, *, policy: list[str], checkout: Path, logs: Path,
-                 environment: dict[str, str], token: str) -> None:
+                 environment: dict[str, str], token: str, local_key: str | None = None) -> None:
         self.policy = policy
         self.checkout = checkout.resolve()
         self.logs = logs
         self.environment = environment
         self.token = token
+        self.local_key = local_key if local_key is not None else local_job_key(environment)
         self.jobs: dict[str, Job] = {}
         # Only one command tree runs at once. This also lets the subreaper
         # attribute double-forked descendants without trusting process groups.
@@ -87,6 +250,7 @@ class JobService:
         self.handlers: set[asyncio.Task] = set()
         self.cleanup_error = False
         self.holders: list[asyncio.StreamWriter] = []
+        self.local_holders: list[LocalJobSlot] = []
 
     def append(self, job: Job, data: bytes) -> None:
         job.log.extend(data)
@@ -120,6 +284,7 @@ class JobService:
         connection = None
         process = None
         pump = None
+        slot = None
         try:
             async with self.execution:
                 # Previously admitted jobs may have been waiting when another
@@ -139,6 +304,10 @@ class JobService:
                             raise ValueError("controller refused heavy lease")
                     elif environment.get("MIMIR_HEAVY_LOCK_FILE"):
                         raise ValueError("heavy jobs require the controller lease relay")
+                    slot = LocalJobSlot(self.local_key, job.tier)
+                    def checkpoint(**updates):
+                        job.queue_position = updates["queue_position"]
+                    await slot.acquire(checkpoint)
                     # Nested helpers MUST honor this signal before trying either
                     # the shared lock or the relay. Cultivate's installed .sh does.
                     environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
@@ -172,11 +341,13 @@ class JobService:
                             if connection is not None:
                                 connection.close()
                                 await connection.wait_closed()
+                            if slot is not None:
+                                slot.close()
                             return
                         # Include escaped process groups and reparented children.
                         # The installed service is a Linux subreaper.
                         try:
-                            survivors = await terminate_descendants(snapshot_descendants(os.getpid()))
+                            survivors = await terminate_descendants(command_descendants())
                             if survivors:
                                 raise RuntimeError("job process cleanup unverified")
                             await process.wait()
@@ -194,10 +365,14 @@ class JobService:
                             self.cleanup_error = True
                             if connection is not None:
                                 self.holders.append(connection)
+                            if slot is not None:
+                                self.local_holders.append(slot)
                             raise
                         if connection is not None:
                             connection.close()
                             await connection.wait_closed()
+                        if slot is not None:
+                            slot.close()
 
                     retirement = asyncio.create_task(retire())
                     while True:
@@ -221,7 +396,8 @@ class JobService:
     def result(self, job: Job, tail: int = 80) -> dict:
         text = bytes(job.log[-TAIL_BYTES:]).decode("utf-8", "replace")
         return {"id": job.identifier, "state": job.state, "exit_code": job.exit_code,
-                "log": "\n".join(text.splitlines()[-tail:]) if tail else ""}
+                "log": "\n".join(text.splitlines()[-tail:]) if tail else "",
+                "queue_position": job.queue_position}
 
     async def dispatch(self, request: dict) -> dict:
         if (not isinstance(request, dict) or not isinstance(request.get("auth"), str)
@@ -294,7 +470,7 @@ class JobService:
                 job.state, job.exit_code = "done", 130
                 job.done.set()
         if self.cleanup_error:
-            survivors = await terminate_descendants(snapshot_descendants(os.getpid()))
+            survivors = await terminate_descendants(command_descendants())
             if survivors:
                 raise RuntimeError("job process cleanup unverified")
             self.cleanup_error = False
@@ -302,6 +478,9 @@ class JobService:
                 connection.close()
                 await connection.wait_closed()
             self.holders.clear()
+            for slot in self.local_holders:
+                slot.close()
+            self.local_holders.clear()
 
 
 async def rpc(reference: dict, op: str, **arguments: object) -> dict:
@@ -331,7 +510,8 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
     reference = {"socket": "@wl-job-" + secrets.token_hex(16), "auth": secrets.token_hex(32),
                  "finished": str(logs / "closed.json")}
     config = {"policy": policy, "checkout": str(checkout), "logs": str(logs),
-              "environment": environment, "reference": reference, "deadline_ms": deadline_ms}
+              "environment": environment, "reference": reference, "deadline_ms": deadline_ms,
+              "local_key": local_job_key(environment)}
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-c",
         "from mimir_cultivate.worklink.jobs import service_main; service_main()",
@@ -399,7 +579,7 @@ async def serve(config: dict) -> None:
         raise RuntimeError("job service requires Linux child subreaper")
     service = JobService(policy=config["policy"], checkout=Path(config["checkout"]),
                          logs=Path(config["logs"]), environment=config["environment"],
-                         token=config["reference"]["auth"])
+                         token=config["reference"]["auth"], local_key=config["local_key"])
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, service.stop.set)

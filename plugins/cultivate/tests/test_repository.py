@@ -2861,6 +2861,268 @@ def _lease_start(identifier, started, stderr=b""):
     return f"\x1erepo-test-{identifier}:{started}\n".encode() + stderr
 
 
+def _focused_compile_fixture(tmp_path, monkeypatch, *, tier="medium"):
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    root = state.checkout_lease.path
+    _nextest_fixture(root)
+    (root / "tests/core.rs").write_text("#[test] fn works() {}\n")
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    cargo = binaries / "cargo"
+    cargo.write_text("#!/bin/sh\nexit 0\n")
+    cargo.chmod(0o755)
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "focused", "default": True, "tier": tier, "selector_suffixes": [".rs"],
+        "legs": [{"name": name, "command": f"{cargo} nextest run --locked"}
+                 for name in ("first", "second")],
+    }])
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier, occupied", [("medium", False), ("large", False), ("medium", True)])
+async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occupied):
+    """Prove overlap/admission, not timing; one slot spans both suite legs."""
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch, tier=tier)
+    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
+    occupying = LocalJobSlot(local_job_key()) if occupied else None
+    if occupying is not None:
+        assert occupying.poll()
+    release = asyncio.Event()
+    entered = [asyncio.Event(), asyncio.Event()]
+    observed = asyncio.Event()
+    calls = [0, 0]
+    checkpoints = []
+
+    def runner(index):
+        async def run(*args, **kwargs):
+            calls[index] += 1
+            entered[index].set()
+            if index == 1:
+                observed.set()
+            await release.wait()
+            assert kwargs["timeout_s"] > 0
+            return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        return run
+
+    def checkpoint(**updates):
+        checkpoints.append(updates)
+        if updates.get("state") == "queued":
+            observed.set()
+
+    executors = [repository.RepoProjectTests(
+        state, runner=runner(i), checkout_factory=_test_checkout_factory,
+    ) for i in range(2)]
+    prepared = [await executor.prepare(("tests/core.rs",)) for executor in executors]
+    assert all(item.local_slot.tier == tier for item in prepared)
+    tasks = []
+    try:
+        tasks.append(asyncio.create_task(executors[0].execute_prepared(prepared[0])))
+        await asyncio.wait_for(entered[0].wait(), 5)
+        tasks.append(asyncio.create_task(executors[1].execute_prepared(
+            prepared[1], job_checkpoint=checkpoint,
+        )))
+        await asyncio.wait_for(observed.wait(), 5)
+        if tier == "large" or occupied:
+            assert not entered[1].is_set()
+            assert checkpoints[-1] == {"state": "queued", "queue_position": 1, "tier": tier}
+        else:
+            assert entered[1].is_set()
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        assert all(result.ok for result in results)
+        assert calls == [2, 2]
+        assert all(item.local_slot.closed for item in prepared)
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for executor, item in zip(executors, prepared):
+            await executor.close_prepared(item)
+        if occupying is not None:
+            occupying.close()
+
+
+@pytest.mark.asyncio
+async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypatch):
+    import sys
+    import time
+    from mimir_cultivate.worklink import jobs
+    from mimir_cultivate.worklink.lease_wait import LeaseRelay
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch, tier="large")
+    private_home = tmp_path / "builder-home"
+    private_home.mkdir()
+    controller = tmp_path / "controller.json"
+    lease_env = {"MIMIR_HEAVY_LOCK_FILE": os.environ["MIMIR_HEAVY_LOCK_FILE"],
+                 "MIMIR_HEAVY_LOCK_TIMEOUT": "10"}
+    relay = LeaseRelay(lease_env)
+    await relay.start()
+    values = await jobs.start_service(
+        controller, "ses_compile", policy=[f"{sys.executable} *"], checkout=tmp_path,
+        environment={"HOME": str(private_home), "PATH": os.environ["PATH"], **lease_env, **relay.env},
+        deadline_ms=int((time.time() + 60) * 1000),
+    )
+    reference = {"socket": values[jobs.SOCKET_ENV], "auth": values[jobs.AUTH_ENV]}
+    task = None
+    queued = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def run(*args, **kwargs):
+        entered.set()
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    def checkpoint(**updates):
+        if updates.get("state") == "queued":
+            assert updates["queue_position"] == 1
+            queued.set()
+
+    try:
+        builder = await jobs.rpc(reference, "start", argv=[
+            sys.executable, "-c", "import time; print('compiling', flush=True); time.sleep(60)",
+        ], cwd=str(tmp_path), tier="medium")
+        async with asyncio.timeout(5):
+            while True:
+                status = await jobs.rpc(reference, "wait", id=builder["id"], timeout=0.01)
+                if status["state"] == "running":
+                    break
+        executor = repository.RepoProjectTests(
+            state, runner=run, checkout_factory=_test_checkout_factory,
+        )
+        task = asyncio.create_task(executor.execute(("tests/core.rs",), job_checkpoint=checkpoint))
+        await asyncio.wait_for(queued.wait(), 5)
+        assert not entered.is_set()
+        await jobs.rpc(reference, "cancel", id=builder["id"])
+        assert (await asyncio.wait_for(task, 5)).ok
+        assert entered.is_set()
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await jobs.session_jobs(controller, "ses_compile", close=True)
+        await relay.close()
+
+
+@pytest.mark.asyncio
+async def test_repo_test_local_queue_excluded_from_suite_timeout(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    occupying = LocalJobSlot(local_job_key(), "large")
+    assert occupying.poll()
+    now = [100.0]
+    timeouts = []
+
+    async def runner(*args, timeout_s, **kwargs):
+        timeouts.append(timeout_s)
+        now[0] += 1
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    executor = repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory, timeout=7,
+    )
+    prepared = await executor.prepare(("tests/core.rs",))
+    monkeypatch.setattr(repository, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def checkpoint(**updates):
+        if updates.get("state") == "queued":
+            now[0] += 10000
+            occupying.close()
+
+    try:
+        assert (await asyncio.wait_for(executor.execute_prepared(
+            prepared, job_checkpoint=checkpoint,
+        ), 5)).ok
+        assert timeouts == [7, 6]
+    finally:
+        occupying.close()
+        await executor.close_prepared(prepared)
+
+
+@pytest.mark.parametrize("tier", ["unknown", "", True, ["medium"]])
+def test_repo_test_suite_tier_fails_closed(tier):
+    with pytest.raises(ValueError, match="tier"):
+        repository._parse_test_suites(
+            [{"name": "focused", "command": "cargo nextest run", "tier": tier}], "suites", None,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode, stderr, timed_out, expected, signame", [
+    (-9, b"", False, "test_killed", "SIGKILL"),
+    (137, b"Killed", False, "test_killed", "SIGKILL"),
+    (-15, b"", False, "test_killed", "SIGTERM"),
+    (101, b"process didn't exit successfully (signal: 9, SIGKILL: kill)", False, "test_killed", "SIGKILL"),
+    (101, b"could not compile: type error", False, "tests_failed", None),
+    (1, b"assertion failed", False, "tests_failed", None),
+    (137, b"", True, "test_timeout", None),
+])
+async def test_repo_test_killed_leg(tmp_path, monkeypatch, returncode, stderr, timed_out, expected, signame):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+
+    async def run(argv, *args, **kwargs):
+        output = (_lease_start(kwargs["identifier"], repository.time.monotonic(), stderr)
+                  if argv[0] == "sh" else stderr)
+        return CollectedExecutionResult(returncode, b"", output, timed_out, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=run, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert not result.ok and result.code == expected
+    assert result.signal == signame
+    assert state.full_tested_head is None
+    if signame:
+        assert "memory pressure" in result.hint
+        assert "concurrency bound" in result.hint
+        assert result.failure_summary is None and result.failing_node_ids == []
+        assert result.legs[0]["signal"] == signame
+
+
+def _compile_repo_test_mutant(function, before, after):
+    import inspect
+    import textwrap
+
+    source = textwrap.dedent(inspect.getsource(function))
+    assert source.count(before) == 1
+    namespace = dict(function.__globals__)
+    exec(compile(source.replace(before, after), "<repo-test-mutant>", "exec"), namespace)
+    return namespace[function.__name__]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["bypass_bound", "ordinary_failure"])
+async def test_repo_test_compile_and_kill_mutations_killed(tmp_path, monkeypatch, mutation):
+    method = repository.RepoProjectTests._execute_prepared
+    before, after = (
+        ("await prepared.local_slot.acquire(job_checkpoint)", "pass")
+        if mutation == "bypass_bound" else
+        ("if killed_signal is not None:", "if False:")
+    )
+    monkeypatch.setattr(repository.RepoProjectTests, "_execute_prepared",
+                        _compile_repo_test_mutant(method, before, after))
+    with pytest.raises(AssertionError):
+        if mutation == "bypass_bound":
+            await test_repo_test_focused_compile_bound(tmp_path, monkeypatch, "large", False)
+        else:
+            await test_repo_test_killed_leg(tmp_path, monkeypatch, -9, b"", False, "test_killed", "SIGKILL")
+
+
+def test_repo_test_suite_tier_mutation_killed(monkeypatch):
+    monkeypatch.setattr(repository, "_parse_test_suites", _compile_repo_test_mutant(
+        repository._parse_test_suites,
+        'if not isinstance(tier, str) or tier not in {"medium", "large"}:', "if False:",
+    ))
+    with pytest.raises(pytest.fail.Exception):
+        test_repo_test_suite_tier_fails_closed("unknown")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selection", ["paths", "node", "explicit", "default", "full_focused"])
 @pytest.mark.parametrize("sccache", [True, False])
@@ -4051,6 +4313,66 @@ async def test_repo_test_background_failure_detail_reaches_event_and_record(tmp_
     assert events.call_args.kwargs["detail"] == "other:RuntimeError"
     assert "/private" not in str(events.call_args)
     assert "/private" not in registry.on_complete.call_args.args[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_repo_test_focused_background_queue_position_and_retirement(tmp_path, monkeypatch, cancel):
+    import sys
+    from unittest.mock import AsyncMock
+    from mimir import repo_test_jobs
+    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    occupying = LocalJobSlot(local_job_key(), "large")
+    assert occupying.poll()
+    entered = []
+
+    async def runner(*args, **kwargs):
+        entered.append(True)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        return CollectedExecutionResult(process.returncode, stdout, stderr, False, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    try:
+        queued = await repository._queue_repo_test(
+            registry, SimpleNamespace(context=_untainted_ifc_auth()), state, ("tests/core.rs",), None,
+        )
+        assert queued["status"] == "queued"
+        assert queued["queue_position"] == 1 and queued["tier"] == "medium"
+        job = registry.jobs[queued["job_id"]]
+        assert not entered
+        assert job.record["queue_position"] == 1
+        if cancel:
+            await registry.cancel(job.job_id)
+            assert not entered
+            assert job.record["status"] == "cancelled"
+        else:
+            occupying.close()
+            await asyncio.wait_for(job.task, 5)
+            assert entered == [True]
+            assert job.record["result"]["code"] == "test_killed"
+            assert job.record["result"]["signal"] == "SIGKILL"
+            assert not job.record["result"]["evidence"]
+            assert "memory pressure" in registry.on_complete.call_args.args[0].content
+        occupying.close()
+        probe = LocalJobSlot(local_job_key(), "large")
+        try:
+            await asyncio.wait_for(probe.acquire(), 5)
+        finally:
+            probe.close()
+    finally:
+        occupying.close()
+        await registry.close()
 
 
 @pytest.mark.asyncio
@@ -5722,7 +6044,8 @@ async def test_repo_test_lease_wait_timeout_is_not_test_failure(tmp_path, monkey
 
     executor = repository.RepoProjectTests(state, runner=runner, checkout_factory=checkout)
     if started:
-        assert (await executor.execute()).code == "test_timeout"
+        expected = "test_killed" if outcome == "exit137" else "test_timeout"
+        assert (await executor.execute()).code == expected
     else:
         with pytest.raises(repository.ProjectTestRefusal) as error:
             await executor.execute()
