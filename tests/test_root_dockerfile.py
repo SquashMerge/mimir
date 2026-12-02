@@ -168,6 +168,9 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
             old = "xz-utils poppler-utils"
             new = "xz-utils lsof file unzip less make netcat-openbsd iproute2 psmisc poppler-utils"
             expected_steps = [step.replace(old, new) for step in expected_steps]
+            # The formatter's fail-closed network sandbox requires libseccomp.
+            expected_steps = [step.replace("libjemalloc2", "libjemalloc2 libseccomp2")
+                              for step in expected_steps]
             # The container-owned Codex login uses a pinned CLI in the image.
             expected_steps = [normal(step) for step in expected_steps]
         if name == "executor.sh":
