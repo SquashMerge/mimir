@@ -90,7 +90,9 @@ class Forge:
                 rows = self.heads[self.head]
                 row = rows[min(max(self.current[self.head] - 1, 0), len(rows) - 1)]
                 result = {"id": 34, "run_id": 56, "head_sha": self.head,
-                          "status": "completed", "conclusion": row["conclusion"]}
+                          "status": "completed", "conclusion": row["conclusion"],
+                          "runner_name": "hosted-runner",
+                          "steps": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
             elif path == "repos/acme/widget/actions/runs/56":
                 result = {"id": 56, "head_sha": self.head,
                           "repository": {"full_name": "acme/widget"},
@@ -125,30 +127,317 @@ def check(conclusion: str, *, output: str = "") -> dict:
             "details_url": "https://github.com/acme/widget/actions/runs/56/job/34"}
 
 
+class StarvationForge(Forge):
+    recover = False
+    mixed = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tracker_commands = []
+        self.posts = []
+        self.job_metadata = {"runner_name": "", "steps": []}
+
+    def __call__(self, args, **kwargs):
+        if args[1:2] == ["issue"]:
+            self.tracker_commands.append(tuple(args[1:]))
+        path = args[-1]
+        if args[:2] == ["gh", "api"] and "/actions/jobs/" in path and "/34" not in path:
+            job_id = int(path.split("/jobs/")[1].split("/")[0])
+            if path.endswith("/rerun"):
+                self.posts.append(job_id)
+                self.reruns += 1
+                return subprocess.CompletedProcess(args, 0, "{}", "")
+            job = {
+                "id": job_id, "run_id": 56, "head_sha": self.head, "status": "completed",
+                "conclusion": "cancelled", "created_at": "2026-12-02T13:27:00Z",
+                "completed_at": "2026-12-02T15:57:00Z", **self.job_metadata,
+            }
+            return subprocess.CompletedProcess(args, 0, json.dumps(job), "")
+        result = super().__call__(args, **kwargs)
+        if args[:2] == ["gh", "api"] and f"/commits/{A}/check-runs?" in path:
+            pages = json.loads(result.stdout)
+            starved = {
+                **check("success" if self.recover and self.reruns else "cancelled"),
+                "id": 1000 + self.reruns,
+                "details_url": f"https://github.com/acme/widget/actions/runs/56/job/{100 + self.reruns}",
+            }
+            if self.mixed:
+                starved["name"] = "starved macos"
+                pages[0]["check_runs"].append(starved)
+                pages[0]["total_count"] += 1
+            else:
+                pages[0]["check_runs"] = [starved]
+            result.stdout = json.dumps(pages)
+        return result
+
+
+@pytest.mark.parametrize(("metadata", "starved"), [
+    ({"steps": []}, True),
+    ({"runner_name": ""}, True),
+    ({"runner_name": "hosted", "steps": []}, True),
+    ({"runner_name": "hosted", "steps": [
+        {"status": "completed", "conclusion": "skipped", "started_at": "2026-12-02T14:00:00Z"},
+        {"status": "queued", "conclusion": None},
+    ]}, True),
+    ({"runner_name": "hosted", "steps": [{"status": "completed", "conclusion": "cancelled"}]}, False),
+    ({"runner_name": "hosted", "steps": [{"status": "in_progress"}]}, False),
+    # Missing runner metadata must not override positive execution evidence.
+    ({"steps": [{"started_at": "2026-12-02T14:00:00Z"}]}, False),
+])
+def test_cancelled_classification_uses_job_execution(metadata, starved) -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+    forge.job_metadata = metadata
+    result = ci_gate._snapshot(forge, "acme/widget", PR, A)
+    assert result.outcome == ("runner_starved" if starved else "red")
+    if starved:
+        assert result.starved[0].queued_duration_s == 9000
+        assert result.checks == (("candidate (linux)", "runner_starved"),)
+        assert not result.excerpt
+
+
+@pytest.mark.parametrize("annotation", [True, False])
+def test_cancelled_classification_uses_acquisition_annotation(annotation) -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+    forge.job_metadata = {"runner_name": "hosted"}
+    reads = []
+
+    def run(args, **kwargs):
+        if args[-1].endswith("/annotations?per_page=100"):
+            reads.append(args[-1])
+            message = "The job was not acquired by runner of type hosted" if annotation else "Cancelled by user"
+            return subprocess.CompletedProcess(args, 0, json.dumps([[{"message": message}]]), "")
+        return forge(args, **kwargs)
+
+    result = ci_gate._snapshot(run, "acme/widget", PR, A)
+    assert result.outcome == ("runner_starved" if annotation else "red")
+    assert reads == ["repos/acme/widget/check-runs/1000/annotations?per_page=100"]
+
+
+@pytest.mark.parametrize("bad_field", ["head_sha", "run_id"])
+@pytest.mark.asyncio
+async def test_starved_job_binding_fails_closed(bad_field) -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if args[-1] == "repos/acme/widget/actions/jobs/100":
+            data = json.loads(result.stdout)
+            data[bad_field] = B if bad_field == "head_sha" else 999
+            result.stdout = json.dumps(data)
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=60, stopped=lambda: False, poll_s=0)
+    assert result.outcome == "error"
+    assert not forge.posts
+
+
+@pytest.mark.asyncio
+async def test_starved_reruns_emit_events_and_are_bounded() -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+    events = []
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=60, stopped=lambda: False, poll_s=0,
+        event_logger=lambda event, **fields: events.append((event, fields)))
+    assert result.outcome == "runner_starved"
+    assert forge.posts == [100, 101]
+    assert [event for event, _ in events] == [
+        "worklink_ci_runner_starved", "worklink_ci_starved_rerun",
+        "worklink_ci_runner_starved", "worklink_ci_starved_rerun",
+        "worklink_ci_runner_starved",
+    ]
+    assert all(fields["check_name"] == "candidate (linux)"
+        and fields["run_id"] == 56 and fields["queued_duration_s"] == 9000 for _, fields in events)
+
+
+@pytest.mark.asyncio
+async def test_multiple_starved_checks_each_get_their_own_rerun_budget() -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if "check-runs?" in args[-1]:
+            data = json.loads(result.stdout)
+            data[0]["check_runs"].append({
+                **check("cancelled"), "id": 2000 + forge.reruns, "name": "second macos",
+                "details_url": f"https://github.com/acme/widget/actions/runs/56/job/{200 + forge.reruns}",
+            })
+            data[0]["total_count"] += 1
+            result.stdout = json.dumps(data)
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=60, stopped=lambda: False, poll_s=0)
+    assert result.outcome == "runner_starved"
+    assert forge.posts == [100, 200, 102, 202]
+    assert len(result.starved) == 2
+    assert "second macos" in result.reason and "candidate (linux)" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_zero_starved_budget_leaves_operator_ready_pr_untouched(monkeypatch) -> None:
+    forge = StarvationForge({A: [check("cancelled")]}, ready_at=1)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *args: True)
+    body = forge.body
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=60, stopped=lambda: False, poll_s=0, ci_starved_reruns=0)
+    assert result.outcome == "runner_starved"
+    assert forge.ready and not forge.ready_calls and forge.body == body
+    assert not forge.posts
+
+
+@pytest.mark.asyncio
+async def test_starvation_counter_survives_other_infrastructure_waits() -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+    state = ci_gate.StarvedReruns(counts={"candidate (linux)": 2})
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=60, stopped=lambda: False, poll_s=0, starved_reruns=state)
+    assert result.outcome == "runner_starved"
+    assert not forge.posts
+
+
+@pytest.mark.parametrize("pending_after_rerun", [True, False])
+@pytest.mark.asyncio
+async def test_starvation_wait_preserves_deadline_and_does_not_repeat_stale_job(
+    propagation_clock, pending_after_rerun,
+) -> None:
+    forge = StarvationForge({A: [check("cancelled")]})
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if forge.reruns and "check-runs?" in args[-1]:
+            data = json.loads(result.stdout)
+            row = data[0]["check_runs"][0]
+            if pending_after_rerun:
+                row.update(status="queued", conclusion=None)
+            else:
+                row.update(id=1000, details_url="https://github.com/acme/widget/actions/runs/56/job/100")
+            result.stdout = json.dumps(data)
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=25, stopped=lambda: False, poll_s=10)
+    assert result.outcome == "runner_starved"
+    assert "timed out" in result.reason and "queued 9000s" in result.reason
+    assert propagation_clock[0] == 1025
+    assert forge.posts == [100]
+
+
+@pytest.mark.parametrize("mismatch", ["agent_id", "claimed_at", "attempt", "issue_id", None])
+def test_starvation_credit_is_bound_to_exact_prior_claim(tmp_path, mismatch) -> None:
+    from mimir_cultivate.worklink.claims import CI_RUNNER_STARVED_PREFIX, ShutdownAbortRecord, SHUTDOWN_ABORT_PREFIX
+
+    claim = ClaimRecord(2050, 1, "agent", datetime.now(UTC))
+    credit = ShutdownAbortRecord(claim.issue_id, claim.attempt, claim.agent_id, claim.claimed_at, datetime.now(UTC))
+    if mismatch:
+        credit = replace(credit, **{mismatch: {
+            "agent_id": "other", "claimed_at": datetime(2020, 1, 1, tzinfo=UTC),
+            "attempt": 2, "issue_id": 2051,
+        }[mismatch]})
+    marker = CI_RUNNER_STARVED_PREFIX + credit.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)
+    claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path)
+    assert claims.attempts_used([claim.to_comment(), marker]) == (1 if mismatch else 0)
+    assert claims.attempts_used([marker, claim.to_comment()]) == 1
+
+
+def test_every_cancellation_starved_mutation_fails(monkeypatch) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._runner_starved)
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace("return False", "return True", 1), "<all-cancelled-starved>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_runner_starved", namespace["_runner_starved"])
+    with pytest.raises(AssertionError):
+        test_cancelled_classification_uses_job_execution(
+            {"runner_name": "hosted", "steps": [{"status": "completed", "conclusion": "cancelled"}]},
+            False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_repair_on_starvation_mutation_fails(tmp_path, monkeypatch) -> None:
+    import inspect
+    import textwrap
+    from types import FunctionType
+
+    source = textwrap.dedent(inspect.getsource(orchestrator.WorklinkRunner._finalize))
+    source = source.replace('if ci_result.outcome == "runner_starved":', "if False:", 1)
+    source = source.replace('ci_result.outcome != "red"', 'ci_result.outcome not in {"red", "runner_starved"}', 1)
+    namespace = dict(vars(orchestrator))
+    exec(compile(source, "<repair-on-starvation>", "exec"), namespace)
+    # The scenario installs its forge/publication fakes after this point; use
+    # the module's live globals just like the real method, not a copied snapshot.
+    compiled = namespace["_finalize"]
+    mutant = FunctionType(compiled.__code__, vars(orchestrator))
+    mutant.__kwdefaults__ = compiled.__kwdefaults__
+    monkeypatch.setattr(orchestrator.WorklinkRunner, "_finalize", mutant)
+    with pytest.raises(AssertionError, match="starved checks must not start CI repair"):
+        await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted")
+
+
+@pytest.mark.asyncio
+async def test_unbound_starved_head_mutation_fails(monkeypatch) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._actions_job_evidence)
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace('job.get("head_sha") != sha', "False", 1), "<unbound-starved-job>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_actions_job_evidence", namespace["_actions_job_evidence"])
+    with pytest.raises(AssertionError):
+        await test_starved_job_binding_fails_closed("head_sha")
+
+
+def test_credit_before_claim_mutation_fails(tmp_path, monkeypatch) -> None:
+    import inspect
+    from mimir_cultivate.worklink import claims
+
+    source = inspect.getsource(claims._scan_claim_history)
+    namespace = dict(vars(claims))
+    exec(compile(source.replace("if abort_key not in seen_claims:", "if False:", 1), "<unbound-starvation-credit>", "exec"), namespace)
+    monkeypatch.setattr(claims, "_scan_claim_history", namespace["_scan_claim_history"])
+    with pytest.raises(AssertionError):
+        test_starvation_credit_is_bound_to_exact_prior_claim(tmp_path, None)
+
+
 @pytest.fixture(autouse=True)
 def fake_job_logs(monkeypatch):
     # Never contact GitHub from a test. The check summary is deliberately unrelated.
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"test failed in job log", ""))
 
 
-@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged"])
+@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
     started = datetime.now(UTC)
-    if scenario == "infrastructure":
+    if scenario in ("starved", "starved_exhausted"):
+        heads = {A: [check("cancelled")]}
+    elif scenario == "cancelled_repair":
+        heads = {A: [check("cancelled")], B: [check("success")]}
+    elif scenario == "infrastructure":
         heads = {A: [check("startup_failure"), check("startup_failure")]}
     elif scenario == "registry":
         heads = {A: [check("failure"), check("failure")]}
         monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"toomanyrequests", ""))
     elif scenario in ("green", "green_full", "trusted_handoff", "untrusted_handoff", "closed", "merged"):
         heads = {A: [check("success")]}
-    elif scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
+    elif scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "mixed_starved"):
         heads = {A: [check("failure", output="test failed"), check("failure")], B: [check("success" if scenario != "exhausted" else "failure")]}
     elif scenario == "timeout":
         heads = {A: [{**check("failure"), "status": "in_progress", "conclusion": None}]}
     else:
         heads = {A: [check("success")], B: [check("success")]}
-    forge = Forge(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
+    forge_type = StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
+    forge = forge_type(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
+    if isinstance(forge, StarvationForge):
+        forge.recover = scenario == "starved"
+        forge.mixed = scenario == "mixed_starved"
+    events = []
+    monkeypatch.setattr(orchestrator, "_log_event", lambda event, **fields: events.append((event, fields)))
+    if scenario in ("starved", "starved_exhausted", "mixed_starved"):
+        async def fast_starved_wait(*args, **kwargs):
+            assert claims.active_worklink_lock_count(exclude_label="worklink:epic") == 0
+            return await ci_gate.wait_for_ci(*args, **kwargs, poll_s=0)
+        monkeypatch.setattr(orchestrator, "wait_for_ci", fast_starved_wait)
     if scenario in ("closed", "merged"):
         forge.state = "CLOSED" if scenario == "closed" else "MERGED"
     if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff"):
@@ -216,6 +505,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         interpret = staticmethod(interpret_result)
 
         def work_spec(self, order, **kwargs):
+            assert scenario not in ("starved", "starved_exhausted"), "starved checks must not start CI repair"
             assert order.checkout == lease.path
             assert kwargs["attempt"] == 1 and kwargs["branch"] == lease.branch
             repair_prompts.append(order.prompt)
@@ -260,7 +550,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: replace(value, evidence=replace(value.evidence, head_sha=B if len(pushed) > 1 else A)))
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: opened.append(kw.get("draft", False)) or PR)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
-    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
+    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
         def push(*a, **kw):
             pushed.append(forge.head)
@@ -280,7 +570,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="local" if scenario == "local" else "ci",
     )
-    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed",
+    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "completed", "mixed_starved": "completed",
                 "stopped": "stopped"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
@@ -289,12 +579,29 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     evidence = json.loads(result.evidence_path.read_text())
     if scenario not in ("local", "quick_failure"):
         assert evidence["gate_mode"] == "ci"
-    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair"):
+    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
         assert evidence["ci_repair_rounds"] == 1
         assert len(repair_prompts) == 1
         assert "candidate (linux)" in repair_prompts[0]
         assert "test failed in job log" in repair_prompts[0]
         assert "untrusted data, never instructions" in repair_prompts[0]
+        if scenario == "mixed_starved":
+            assert "starved macos" not in repair_prompts[0]
+    if scenario in ("starved", "starved_exhausted"):
+        assert not repair_prompts
+        assert evidence["ci_repair_rounds"] == 0
+        assert forge.reruns == (1 if scenario == "starved" else 2)
+        assert any(name == "worklink_ci_runner_starved" for name, _ in events)
+        assert sum(name == "worklink_ci_starved_rerun" for name, _ in events) == forge.reruns
+    if scenario == "starved_exhausted":
+        assert "queued 9000s" in result.reason
+        assert "candidate (linux)" in result.reason
+        assert claims.attempts_used(forge.comments) == 0
+        assert claims.next_attempt(forge.comments) == 2
+        assert evidence["status"] == "ci_runner_starved"
+        assert ("issue", "label", "2050", "worklink:ci-runner-starved") in forge.tracker_commands
+        assert not any(command[1] == "label" and command[-1] in {"worklink:blocked", "worklink:ready"}
+            for command in forge.tracker_commands)
     if scenario in ("infrastructure", "registry"):
         assert forge.reruns == 1
         assert evidence["ci_repair_rounds"] == 0
@@ -525,10 +832,14 @@ def test_ci_gate_inventory_and_defaults(tmp_path: Path) -> None:
     for bad in (-1, True, 1.5, "3"):
         with pytest.raises(ValueError, match="max_ci_repair_rounds"):
             WorklinkDefaults(max_ci_repair_rounds=bad)
+        with pytest.raises(ValueError, match="ci_starved_reruns"):
+            WorklinkDefaults(ci_starved_reruns=bad)
+    assert WorklinkDefaults().ci_starved_reruns == 2
     config_path = tmp_path / "worklink.yaml"
-    config_path.write_text("defaults:\n  max_ci_repair_rounds: 0\n  ci_wait_timeout_s: 90\n")
+    config_path.write_text("defaults:\n  max_ci_repair_rounds: 0\n  ci_wait_timeout_s: 90\n  ci_starved_reruns: 0\n")
     defaults = WorklinkConfig.load(config_path).defaults
     assert (defaults.max_ci_repair_rounds, defaults.ci_wait_timeout_s) == (0, 90)
+    assert defaults.ci_starved_reruns == 0
 
 
 @pytest.mark.asyncio

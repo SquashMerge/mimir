@@ -1568,6 +1568,31 @@ Current slice-1 recovery is manual:
 5. Any manual intervention or rail gap found during the run is captured either
    in the slice postmortem or as a follow-up Chainlink issue.
 
+### Runner-starved hosted CI
+
+In `ci` gate mode, a cancelled Actions check is classified as `runner_starved`
+using the head/repository-bound job API, not its conclusion alone. An unassigned
+runner, no executed steps, or GitHub's “not acquired by runner” annotation is
+infrastructure evidence; positive step-execution evidence keeps ordinary
+cancellation/repair handling. Real failures alongside starvation are repaired
+without including starved checks in the repair prompt.
+
+`defaults.ci_starved_reruns` defaults to **2** (nonnegative integer; **0** disables
+reruns). Worklink reruns the affected jobs, then keeps waiting within the original
+`ci_wait_timeout_s` deadline. Seeing the same cancelled job again while GitHub
+publishes the rerun does not issue another rerun. Waiting holds no local builder
+slot. Events `worklink_ci_runner_starved` and `worklink_ci_starved_rerun` include
+`check_name`, `run_id`, and `queued_duration_s` (null when timestamps are absent).
+
+Exhaustion, unavailable reruns, or expiry while waiting after starvation ends as
+**`ci_runner_starved`**, with the check names and queued durations in evidence and
+the tracker comment. The issue receives `worklink:ci-runner-starved`, not
+`worklink:blocked` or an automatic ready retry. An exact-claim
+`WORKLINK_CI_RUNNER_STARVED` marker credits the attempt budget; attempt ordinals
+still advance. The PR's draft/ready state, body, and branch are left unchanged.
+After capacity recovers, the operator can rerun CI on the existing PR and decide
+how to resume review or rearm the leaf.
+
 ## 8. Configuration (`<home>/worklink.yaml`)
 
 ### Deploying the 0.7 migration to an existing home
@@ -1609,6 +1634,7 @@ defaults:
                             # is true. The operator CLI is never gated. See §6.5.
   test_command: "uv run pytest -q"
   max_review_retries: 3             # reviewer-requested rebuild attempts before blocking a leaf
+  ci_starved_reruns: 2              # per check per pushed head; 0 disables reruns
   # Retained-but-INERT since #830 (integrated-epic runner removed). These parse
   # for back-compat but no code consumes them; safe to omit:
   epic_branch_prefix: "epic/"       # (inert) was the integrated-epic branch prefix
