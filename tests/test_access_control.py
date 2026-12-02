@@ -4575,6 +4575,12 @@ def gmail_source_read_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     authority = json.loads((skill / "pollers.json").read_text())["pollers"][0]["authority"]
     declaration, = authority["shell_commands"]
     declaration["script"] = str(skill / "scripts" / "run-gog.sh")
+    # The deployment's /usr/bin/bash need not exist on macOS. Execution is
+    # intercepted by these tests; own the pinned executable, not the host layout.
+    executable = tmp_path / "bash"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    declaration["path"] = str(executable)
     # bash_async exercises the same classification; the shipped poller only
     # needs shell_exec, so do not widen its installed capability surface.
     service = _parse_poller_authority(
