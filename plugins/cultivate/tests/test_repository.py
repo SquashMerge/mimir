@@ -2436,6 +2436,283 @@ def _two_leg_suites(command: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selectors", [(), ("tests/native_records.rs::native_records",)])
+async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, monkeypatch, selectors):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from tests.test_repo_tools import _snapshot_checkout_factory
+
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    root = state.checkout_lease.path
+    _nextest_fixture(root)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    npm = binaries / "npm"
+    npm.write_text(
+        '#!/bin/sh\n'
+        'test "$*" = "ci --prefix tests/mcp --ignore-scripts" || exit 42\n'
+        'mkdir -p tests/mcp/node_modules\n'
+        'echo installed > tests/mcp/node_modules/ajv\n'
+        'echo "${MIMIR_PLUGINS-unset}"\n'
+    )
+    cargo = binaries / "cargo"
+    cargo.write_text('#!/bin/sh\ntest -f tests/mcp/node_modules/ajv || exit 43\necho tests-ok\n')
+    for executable in (npm, cargo):
+        executable.chmod(0o755)
+    monkeypatch.setattr(repository, "_PATH", f"{binaries}:{repository._PATH}")
+    monkeypatch.setenv("MIMIR_PLUGINS", "ambient")
+    monkeypatch.setenv("NODE_OPTIONS", "--require=/controller/evil")
+    monkeypatch.setenv("NPM_TOKEN", "controller-secret")
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "focused", "default": True, "selector_suffixes": [".rs"],
+        "setup": [
+            {"name": "node", "command": "npm ci --prefix tests/mcp --ignore-scripts",
+             "env": {"MIMIR_PLUGINS": "cultivate"}},
+            {"name": "ready", "command": "/usr/bin/true"},
+        ],
+        "legs": [
+            {"name": "core", "command": "cargo nextest run --locked",
+             "default_paths": ["tests/native_records.rs"]},
+            {"name": "second", "command": "cargo nextest run --locked",
+             "default_paths": ["tests/native_records.rs"]},
+        ],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    if selectors:
+        monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+        (root / "scripts").mkdir()
+        (root / "scripts/heavy_run.sh").write_text("#!/bin/sh\nexit 99\n")
+    calls, issued = [], []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        calls.append(argv)
+        assert capability.path == issued[0] != root
+        assert not {"HOME", "MIMIR_HOME", "NODE_OPTIONS", "NPM_TOKEN"} & environment.keys()
+        assert not any(key.startswith("MIMIR_HEAVY_") for key in environment)
+        assert projections == ()
+        assert environment.get("MIMIR_PLUGINS") == ("cultivate" if len(calls) == 1 else None)
+        process = subprocess.run(argv, cwd=capability.path, env=environment, capture_output=True)
+        return CollectedExecutionResult(
+            process.returncode, process.stdout, process.stderr, False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_snapshot_checkout_factory(tmp_path, issued),
+    ).execute(selectors)
+    expression = "(package(=fixture) & kind(test) & binary(=native_records)"
+    expression += " & test(=native_records))" if selectors else ")"
+    expected_leg = (str(cargo), "nextest", "run", "--locked", "-p", "fixture", "-E", expression)
+    assert calls == [
+        (str(npm), "ci", "--prefix", "tests/mcp", "--ignore-scripts"),
+        ("/usr/bin/true",), expected_leg, expected_leg,
+    ]
+    assert result.ok and result.code == "tests_passed" and result.suite == "focused"
+    assert [step["name"] for step in result.setup] == ["node", "ready"]
+    assert [leg["name"] for leg in result.legs] == ["core", "second"]
+    assert result.setup[0]["stdout"] == "cultivate\n"
+    assert not (root / "tests/mcp/node_modules").exists()
+    assert not issued[0].exists()
+    assert state.full_tested_head == (None if selectors else state.git_expected_head)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
+@pytest.mark.parametrize("exit_code,timed_out,overflow", [
+    (1, False, False), (None, True, False), (0, False, True),
+])
+async def test_repo_test_setup_failure_never_runs_legs(
+    tmp_path, monkeypatch, selectors, exit_code, timed_out, overflow,
+):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from tests.test_repo_tools import _snapshot_checkout_factory
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    root = state.checkout_lease.path
+    (root / "tests").mkdir()
+    (root / "tests/test_changed.py").write_text("def test_changed(): pass\n")
+    suites = _two_leg_suites("/usr/bin/true")
+    suites[0]["setup"] = [
+        {"name": "node", "command": "/usr/bin/false ci --prefix tests/mcp --ignore-scripts"},
+        {"name": "second", "command": "/usr/bin/true"},
+    ]
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=suites)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    # All fallback paths are validated before setup, too.
+    (root / "plugins/cultivate/tests").mkdir(parents=True)
+    calls, issued = [], []
+
+    async def runner(argv, *args, **kwargs):
+        calls.append(argv)
+        return CollectedExecutionResult(
+            exit_code, b"1 passed in 0.01s\n" + b"x" * 9000, b"error " * 1000,
+            timed_out, overflow, 0, 0,
+        )
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_snapshot_checkout_factory(tmp_path, issued),
+    ))
+    result = await repository.repo_test.coroutine(scope.canonical_repo, scope.pr_number, selectors)
+    assert result["code"] == "test_setup_failed" and result["ok"] is False
+    assert result["returncode"] == exit_code
+    assert result["command"] == ("/usr/bin/false", "ci", "--prefix", "tests/mcp", "--ignore-scripts")
+    assert result["failed_setup"] == "node" and result["failed_leg"] is None
+    assert result["legs"] == () and len(result["setup"]) == 1
+    assert "pytest_summary" not in result and result["failing_node_ids"] == []
+    assert result["setup"][0]["pytest_summary"] is None
+    assert len(result["stdout"]) == 8000 and len(result["stderr"]) == 4000
+    assert result["output_limited"] and not result["full_suite_evidence"]
+    assert "suite setup failed" in result["remediation_guidance"]
+    assert len(calls) == 1 and state.full_tested_head is None
+    assert not issued[0].exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", [3.0, 10.0])
+async def test_repo_test_setup_shares_lease_and_timeout_budget(tmp_path, monkeypatch, elapsed):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    suites = _two_leg_suites("/usr/bin/true")
+    suites[0]["setup"] = [{"name": "node", "command": "/usr/bin/true ci"}]
+    _configure_test_suites(tmp_path / "home", state, test_suites=suites)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    now = [100.0]
+    monkeypatch.setattr(repository, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    commands, budgets, workers = [], [], []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        commands.append(argv)
+        workers.append(kwargs["identifier"])
+        assert argv[:2] == ("sh", "./scripts/heavy_run.sh")
+        assert environment["MIMIR_HEAVY_LOCK_FILE"] == str(tmp_path / "heavy.lock")
+        budgets.append(float(argv[5].removesuffix("s")))
+        queued = 20.0
+        now[0] += queued
+        started = now[0]
+        now[0] += elapsed if len(commands) == 1 else 1.0
+        return CollectedExecutionResult(
+            0, b"", _lease_start(kwargs["identifier"], started), False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory, timeout=10.0,
+    ).execute(job_checkpoint=lambda *, worker: None)
+    assert commands[0][10:] == ("/usr/bin/true", "ci")
+    if elapsed == 3.0:
+        assert result.ok and budgets == [10.0, 7.0, 6.0]
+        assert len(set(workers)) == 3
+        assert [step["name"] for step in result.setup] == ["node"]
+        assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
+    else:
+        assert not result.ok and result.code == "test_timeout"
+        assert budgets == [10.0] and result.failed_leg == "core"
+        assert state.full_tested_head is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup_exit", [0, 1])
+async def test_repo_test_setup_command_suite_background_completion(tmp_path, monkeypatch, setup_exit):
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    scope = state.action_scope
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "checks", "default": True, "command": "/usr/bin/true --lane checks",
+        "setup": [{"name": "node", "command": "/usr/bin/true ci --ignore-scripts"}],
+    }])
+    events = []
+
+    async def complete(event):
+        events.append(event)
+        return True
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
+    calls = []
+
+    async def runner(argv, *args, **kwargs):
+        calls.append(argv[10:])
+        return CollectedExecutionResult(
+            setup_exit if len(calls) == 1 else 0, b"output", _lease_start(
+                kwargs["identifier"], repository.time.monotonic(),
+            ), False, False, 0, 0,
+        )
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    runtime = SimpleNamespace(context=replace(
+        _untainted_ifc_auth(), principal=scope.principal, channel_id="repo-test-setup",
+        repo_review_state=state,
+    ))
+    queued = await repository.repo_test.coroutine(scope.canonical_repo, scope.pr_number, runtime=runtime)
+    assert queued["status"] == "queued"
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    [event] = events
+    result = json.loads(event.content)["result"]
+    assert result["code"] == ("test_setup_failed" if setup_exit else "tests_passed")
+    assert result["ok"] is (setup_exit == 0)
+    assert result["setup"][0]["returncode"] == setup_exit
+    assert result["full_suite_evidence"] is (setup_exit == 0)
+    assert calls == (
+        [("/usr/bin/true", "ci", "--ignore-scripts")] if setup_exit else
+        [("/usr/bin/true", "ci", "--ignore-scripts"), ("/usr/bin/true", "--lane", "checks")]
+    )
+    assert state.full_tested_head == (None if setup_exit else state.git_expected_head)
+    assert len(job.record["workers"]) == (1 if setup_exit else 2)
+    assert len(result["legs"]) == (0 if setup_exit else 1)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_missing_setup_cannot_supply_full_suite_evidence(tmp_path, monkeypatch):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "checks", "default": True, "command": "/usr/bin/true",
+        # Setup/leg names are separate namespaces: equal names ensure the
+        # coverage guard, not merely the name-equality guard, catches omission.
+        "setup": [{"name": "checks", "command": "/usr/bin/true"}],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    real_zip = zip
+
+    def skip_setup(*items):
+        rows = real_zip(*items)
+        # Fault-inject a worker path skipping setup. Successful test legs alone
+        # must not authorize the default-suite push gate.
+        return iter(list(rows)[1:]) if len(items) == 4 else rows
+
+    monkeypatch.setattr(repository, "zip", skip_setup, raising=False)
+
+    async def runner(*args, **kwargs):
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert result.setup == () and len(result.legs) == 1
+    assert not result.full_suite_evidence and state.full_tested_head is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
 async def test_repo_test_legs_process_env_and_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selectors: tuple[str, ...],
@@ -3452,7 +3729,15 @@ async def test_repo_test_async_admission_refusal_continues_turn(
         + repository._remediation_test_guidance(code, scoped=bool(selectors))
     )
     assert message.status == "error"
-    assert message.content == expected
+    if refusal == "invalid_suite":
+        assert message.content.startswith(f"project test rejected ({code}): {detail};")
+        assert "missing suite for requested lane 'missing'" in message.content
+        assert "operator configuration gap" in message.content
+        assert "PR CI remains the validation surface" in message.content
+        assert "repositories.yaml" in message.content
+        assert "python, unit" in message.content
+    else:
+        assert message.content == expected
     assert len(refusals) == 1
     assert type(refusals[0]) is repository.ToolPolicyRefusal
     assert isinstance(refusals[0].__cause__, repository.ProjectTestRefusal)
