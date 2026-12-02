@@ -5443,6 +5443,40 @@ def test_every_typed_operation_pins_its_scope_authority_check(
     assert refusal.value.code == "scope_action_denied"
 
 
+@pytest.mark.parametrize("tool_name", ["repo_commit", "repo_push"])
+def test_review_only_refusal_names_recovery(tmp_path, tool_name) -> None:
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import _REVIEW_ACTIONS
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, allowed_operations=_REVIEW_ACTIONS, pull_request_author="owner",
+    )
+    (state.checkout_lease.path / "tracked.txt").write_text("mistaken review fix\n")
+    runtime = _history_runtime(scope, state)
+    kwargs = {"paths": ("tracked.txt",), "message": "fix"} if tool_name == "repo_commit" else {}
+    with pytest.raises(ToolException) as caught:
+        getattr(repository, tool_name).func("owner/repo", 7, runtime=runtime, **kwargs)
+    message = str(caught.value)
+    assert "[scope_action_denied]" in message
+    assert ("scope does not grant repo.write, repo.commit" if tool_name == "repo_commit"
+            else "scope does not grant repo.push") in message
+    assert "review-only scope" in message
+    assert "Discard local edits in the review lease" in message
+    assert "put the requested changes in review comments for the author" in message
+    assert (state.checkout_lease.path / "tracked.txt").read_text() == "mistaken review fix\n"
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+def test_commit_capable_refusal_does_not_request_discard(repo_tools) -> None:
+    _, _, scope, old_state, _ = repo_tools
+    scope = replace(scope, allowed_operations=scope.allowed_operations - {RepoPRAction.PUSH.value})
+    state = RepoReviewState(scope)
+    state.attach_checkout_lease(replace(old_state.checkout_lease, scope_id=scope.scope_id))
+    with pytest.raises(GitRefusal) as caught:
+        RepoGitTools(state).execute(GitPush())
+    assert str(caught.value) == "scope does not grant repo.push"
+
+
 def test_scope_action_check_is_shadowed_when_enforcement_is_disabled(repo_tools) -> None:
     _origin, _source, scope, old_state, _tools = repo_tools
     altered = replace(

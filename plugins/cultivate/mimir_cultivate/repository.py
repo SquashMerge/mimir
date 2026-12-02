@@ -942,6 +942,45 @@ def _archive_prior_turn_draft(lease: PRCheckoutLease, runner: Runner) -> Path:
     return artifact
 
 
+def _review_only_scope(scope: RepoPRActionScope) -> bool:
+    """Recognize review authority from grants, never from the triggering event."""
+    return (
+        RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+        and not {
+            RepoPRAction.WRITE.value, RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value,
+        }.intersection(scope.allowed_operations)
+    )
+
+
+def _discard_review_edits(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
+) -> None:
+    # NUL-delimited status preserves whitespace/control characters in path names.
+    # Disable rename detection so both sides of a rename are reported as paths.
+    result = runner([
+        "git", "-C", str(lease.path), "-c", "status.renames=false", "status",
+        "--porcelain=v1", "-z", "--untracked-files=all",
+    ])
+    if result.returncode:
+        raise RuntimeError("review checkout status inspection failed")
+    paths = sorted({entry[3:] for entry in result.stdout.split("\0") if entry})
+    # Discard uncommitted edits only, never unpublished commits.
+    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", "HEAD"],
+         "review checkout reset failed")
+    _run(runner, ["git", "-C", str(lease.path), "clean", "-fd"], "review checkout clean failed")
+    if _run(runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1", "--untracked-files=all"],
+            "review checkout status inspection failed"):
+        raise RuntimeError("review checkout lease is not clean")
+    from mimir.event_logger import log_event_sync
+
+    log_event_sync(
+        "pr_checkout_review_edits_discarded",
+        repository=scope.canonical_repo, pull_request=scope.pr_number,
+        scope_id=scope.scope_id, path=str(lease.path),
+        prior_turn_id=lease.last_turn_id, paths=paths,
+    )
+
+
 def _dispose_prior_turn_draft(
     lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
     notices: list[dict[str, str]] | None = None,
@@ -977,6 +1016,11 @@ def _dispose_prior_turn_draft(
                        "prior-turn draft PR head unavailable")
     if remote_head.lower() != scope.observed_head_sha.lower():
         raise RuntimeError("prior-turn draft scoped head is stale")
+    # A new review scope must not discard a prior commit-capable repair draft.
+    # Exact identity also proves review-only disposition for pre-marker leases.
+    if _review_only_scope(scope) and (lease.scope_id == scope.scope_id or lease.review_only):
+        _discard_review_edits(lease, scope, runner)
+        return
     try:
         artifact = _archive_prior_turn_draft(lease, runner)
         required = {"staged.patch", "worktree.patch", "untracked.tar", "history.bundle", "metadata.json"}
@@ -1045,6 +1089,8 @@ class PRCheckoutLease:
     # Turn-local recovery authority, never reconstructed from lease metadata.
     interrupted_operation: InterruptedGitOperation | None = None
     last_turn_id: str | None = None
+    # Disposition only, never authority. Unknown prior scopes preserve drafts.
+    review_only: bool = False
 
     def recovery_checkout_state(self, scope: RepoPRActionScope) -> tuple[str, str] | None:
         return recovery_checkout_state(self, scope)
@@ -1269,6 +1315,7 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "lineage": lease.lineage,
         "verified_base_sha": lease.verified_base_sha,
         "last_turn_id": lease.last_turn_id,
+        "review_only": lease.review_only,
     }
 
 
@@ -1472,6 +1519,7 @@ def create_pr_checkout_lease(
         lease = PRCheckoutLease(
             canonical_repo=scope.canonical_repo,
             last_turn_id=_lease_turn_id(),
+            review_only=_review_only_scope(scope),
             canonical_origin=scope.canonical_origin,
             source_root=source,
             scope_base_sha=scoped_base,
@@ -1615,6 +1663,7 @@ def _recover_pr_checkout_lease_unlocked(
             lineage=_recorded_lineage(raw),
             verified_base_sha=_recorded_verified_base(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
+            review_only=_review_only_scope(scope),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease recovery metadata is invalid") from exc
@@ -1728,6 +1777,7 @@ def _lease_from_recorded_metadata(path: Path, root: Path) -> PRCheckoutLease:
             lineage=_recorded_lineage(raw),
             verified_base_sha=_recorded_verified_base(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
+            review_only=raw.get("review_only") is True,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease reclamation metadata is invalid") from exc
@@ -2519,6 +2569,7 @@ def _rebind_foreign_candidate(
         verified_base_sha=actual_base,
         interrupted_operation=interrupted,
         last_turn_id=_lease_turn_id(),
+        review_only=_review_only_scope(scope),
     )
     _attest_resume_candidate(rebound, scope, head, review_state, attest_resume, prior=lease)
     metadata_path = lease.path / _METADATA
@@ -3867,9 +3918,15 @@ class RepoGitTools:
             required_actions=tuple(action.value for action in actions),
         )
         if not decision.allowed:
+            detail = decision.refusal_detail or "scope does not grant the required action"
+            if tool_name in {"repo_commit", "repo_push"} and _review_only_scope(self._scope):
+                detail += (
+                    "; this is a review-only scope. Discard local edits in the review lease "
+                    "and put the requested changes in review comments for the author."
+                )
             raise GitRefusal(
                 "scope_action_denied",
-                decision.refusal_detail or "scope does not grant the required action",
+                detail,
             )
 
     def _raw(

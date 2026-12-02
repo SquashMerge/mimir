@@ -21,7 +21,7 @@ from langchain_core.messages import ToolMessage
 from mimir_cultivate import repository
 from mimir.contained_snapshot import SnapshotSourceChanged
 from mimir._context import reset_current_turn, set_current_turn
-from mimir_cultivate.policy import RepoPRScopeRegistry, RepoReviewState
+from mimir_cultivate.policy import RepoPRAction, RepoPRScopeRegistry, RepoReviewState, _REVIEW_ACTIONS
 from mimir.plugins.manager import load_plugins
 from mimir.tools.budget_gate import BudgetGateMiddleware
 from tests.test_budget_gate_and_alias import (
@@ -84,6 +84,184 @@ def test_ci_failure_scope_reports_unrelated_and_remediates_related(
         assert "pr_comment or operator escalation" in decision["guidance"]
         assert "leave the PR unchanged" in decision["guidance"]
     assert _git(lease.path, "status", "--porcelain=v1") == before
+
+
+@pytest.mark.parametrize("entry", ["acquire", "recover"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_review_only_lease_edits_discarded_at_next_acquisition(tmp_path, monkeypatch, entry, legacy):
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "review-turn")
+    # Grants, not an event-name heuristic, decide whether this is review-only.
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, allowed_operations=_REVIEW_ACTIONS, pull_request_author="owner",
+        base_files={"deleted.txt": b"keep\n", "renamed.txt": b"rename\n"},
+    )
+    lease = state.checkout_lease
+    if legacy:
+        metadata = lease.path / repository._METADATA
+        raw = json.loads(metadata.read_text())
+        raw.pop("last_turn_id")
+        raw.pop("review_only")
+        metadata.write_text(json.dumps(raw))
+    (lease.path / "tracked.txt").write_text("staged review edit\n")
+    _git(lease.path, "add", "tracked.txt")
+    (lease.path / "tracked.txt").write_text("unstaged review edit\n")
+    (lease.path / "deleted.txt").unlink()
+    _git(lease.path, "mv", "renamed.txt", "new name.txt")
+    (lease.path / " review\nnotes.txt").write_text("untracked review edit\n")
+    (lease.path / "link").symlink_to("tracked.txt")
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda kind, **kw: events.append((kind, kw)))
+    def unavailable(*_):
+        pytest.fail("review edits must not depend on draft archival")
+    monkeypatch.setattr(repository, "_archive_prior_turn_draft", unavailable)
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next-review-turn")
+    run = lambda args: subprocess.run(args, capture_output=True, text=True, env=_fixture_git_env())
+    if entry == "acquire":
+        resumed, candidates = repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=lease.lease_root,
+            review_state=state, runner=run,
+        )
+        assert candidates == ()
+    else:
+        resumed = repository.recover_pr_checkout_lease(
+            lease.path, scope, owner=scope.principal, lease_root=lease.lease_root,
+            review_state=state, runner=run,
+        )
+    assert resumed.path == lease.path
+    assert resumed.last_turn_id == "next-review-turn"
+    assert resumed.recovery_id != lease.recovery_id
+    assert _git(resumed.path, "status", "--porcelain=v1") == ""
+    assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert (resumed.path / "tracked.txt").read_text() == "pull request\n"
+    assert (resumed.path / "deleted.txt").read_text() == "keep\n"
+    assert (resumed.path / "renamed.txt").read_text() == "rename\n"
+    discarded, = [fields for kind, fields in events if kind == "pr_checkout_review_edits_discarded"]
+    assert discarded == {
+        "repository": scope.canonical_repo, "pull_request": scope.pr_number,
+        "scope_id": scope.scope_id, "path": str(lease.path),
+        "prior_turn_id": None if legacy else "review-turn",
+        "paths": [" review\nnotes.txt", "deleted.txt", "link", "new name.txt", "renamed.txt", "tracked.txt"],
+    }
+    assert state.checkout_recovery_notices == []
+
+
+@pytest.mark.parametrize("advance_head", [False, True])
+def test_review_only_edits_discarded_across_scopes(tmp_path, monkeypatch, advance_head):
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior-review")
+    _, source, scope, state = _repo_scope_and_state(tmp_path, allowed_operations=_REVIEW_ACTIONS)
+    lease = state.checkout_lease
+    (lease.path / "tracked.txt").write_text("abandoned review edit\n")
+    if advance_head:
+        (source / "tracked.txt").write_text("author's next revision\n")
+        _git(source, "commit", "-am", "author revision")
+        _git(source, "push", "origin", "HEAD:worklink/7")
+        scope = replace(scope, observed_head_sha=_git(source, "rev-parse", "HEAD"))
+    else:
+        scope = replace(scope, event_type="pr_review_requested")
+    assert scope.scope_id != lease.scope_id
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next-review")
+    def unavailable(*_):
+        pytest.fail("review-only scope changes must not require archival")
+    monkeypatch.setattr(repository, "_archive_prior_turn_draft", unavailable)
+    next_state = RepoReviewState(scope)
+    run = lambda args: subprocess.run(args, capture_output=True, text=True, env=_fixture_git_env())
+    resumed, _ = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=lease.lease_root, review_state=next_state, runner=run,
+    )
+    assert resumed.scope_id == scope.scope_id
+    assert resumed.review_only is True
+    assert _git(resumed.path, "status", "--porcelain=v1") == ""
+    assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    discarded, = [fields for kind, fields in events if kind == "pr_checkout_review_edits_discarded"]
+    assert discarded["paths"] == ["tracked.txt"]
+    assert discarded["prior_turn_id"] == "prior-review"
+
+
+@pytest.mark.parametrize("grant", [
+    RepoPRAction.COMMIT.value, RepoPRAction.WRITE.value, RepoPRAction.PUSH.value, "no_review",
+])
+def test_non_review_only_lease_keeps_dirty_refusal(tmp_path, monkeypatch, grant):
+    operations = (_REVIEW_ACTIONS - {RepoPRAction.PR_REVIEW.value}
+                  if grant == "no_review" else _REVIEW_ACTIONS | {grant})
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, _, scope, state = _repo_scope_and_state(tmp_path, allowed_operations=operations)
+    lease = state.checkout_lease
+    (lease.path / "tracked.txt").write_text("repair draft\n")
+    metadata = (lease.path / repository._METADATA).read_bytes()
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda kind, **kw: events.append(kind))
+    def unavailable(*_):
+        raise OSError("archive store unavailable")
+    monkeypatch.setattr(repository, "_archive_prior_turn_draft", unavailable)
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    run = lambda args: subprocess.run(args, capture_output=True, text=True, env=_fixture_git_env())
+    with pytest.raises(repository.DirtyPRCheckoutLeaseRefusal) as caught:
+        repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=lease.lease_root, runner=run,
+        )
+    assert caught.value.signal["reason"] == "dirty_lease_from_prior_turn"
+    assert caught.value.signal["disposition"] == "operator_required"
+    assert (lease.path / "tracked.txt").read_text() == "repair draft\n"
+    assert (lease.path / repository._METADATA).read_bytes() == metadata
+    assert "pr_checkout_review_edits_discarded" not in events
+
+
+@pytest.mark.parametrize("failure", ["status", "cleanup"])
+def test_review_only_discard_fails_closed(draft_disposal, failure):
+    case = draft_disposal
+    before = case.snapshot()
+    def runner(args):
+        if failure == "status" and "-z" in args:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="status unavailable")
+        if failure == "cleanup" and args[3] in {"reset", "clean"}:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return case.runner(args)
+    with pytest.raises(RuntimeError, match=(
+        "review checkout status inspection failed" if failure == "status"
+        else "review checkout lease is not clean"
+    )):
+        repository._discard_review_edits(case.lease, case.scope, runner)
+    assert case.snapshot() == before
+    assert case.events == []
+    if failure == "status":
+        assert not any(command[0] in {"reset", "clean"} for command in case.commands)
+
+
+def test_review_only_discard_never_resets_local_commits(draft_disposal):
+    case = draft_disposal
+    _git(case.lease.path, "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "-c", "commit.gpgSign=false", "commit", "-m", "stranded local commit")
+    head = _git(case.lease.path, "rev-parse", "HEAD")
+    assert head != case.scope.observed_head_sha
+    repository._discard_review_edits(case.lease, case.scope, case.runner)
+    assert _git(case.lease.path, "rev-parse", "HEAD") == head
+    assert _git(case.lease.path, "status", "--porcelain=v1") == ""
+
+
+@pytest.mark.parametrize("marker", [None, False, 1, "true"])
+def test_review_scope_cannot_discard_another_scopes_repair_draft(draft_disposal, monkeypatch, marker):
+    case = draft_disposal
+    scope = replace(case.scope, allowed_operations=_REVIEW_ACTIONS)
+    metadata = case.lease.path / repository._METADATA
+    raw = json.loads(metadata.read_text())
+    if marker is None:
+        raw.pop("review_only")
+    else:
+        raw["review_only"] = marker
+    metadata.write_text(json.dumps(raw))
+    lease = repository._lease_from_recorded_metadata(case.lease.path, case.lease.lease_root)
+    before = case.snapshot()
+    def unavailable(*_):
+        raise OSError("archive store unavailable")
+    monkeypatch.setattr(repository, "_archive_prior_turn_draft", unavailable)
+    with pytest.raises(repository.DirtyPRCheckoutLeaseRefusal):
+        repository._dispose_prior_turn_draft(lease, scope, case.runner)
+    assert case.snapshot() == before
+    assert not any(command[0] in {"reset", "clean"} for command in case.commands)
+    assert case.events == []
 
 
 @pytest.mark.parametrize("dirty_kind", ["tracked", "staged", "untracked", "legacy", "no_context"])
