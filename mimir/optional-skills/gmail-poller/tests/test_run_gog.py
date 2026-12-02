@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -73,6 +74,10 @@ def gog_stub(tmp_path: Path, request):
     binary.write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
+        "# Match the pinned gog's message-read flag contract.\n"
+        "if sys.argv[1:5] == ['--readonly', '--gmail-no-send', 'gmail', 'get'] and '--full' in sys.argv[5:]:\n"
+        "    print('unknown flag --full', file=sys.stderr)\n"
+        "    sys.exit(2)\n"
         "with open(os.environ['GOG_STUB_OUTPUT'], 'w') as out:\n"
         "    json.dump({'args': sys.argv[1:], 'account': os.environ.get('GOG_ACCOUNT'), "
         "'home': os.environ.get('GOG_HOME')}, out)\n",
@@ -153,11 +158,47 @@ def test_read_commands_force_runtime_guards(
     normalized = ("gmail", "get", *arguments[3:]) if arguments[:3] == (
         "gmail", "messages", "get",
     ) else arguments
-    assert invocation["args"] == ["--readonly", "--gmail-no-send", *normalized, *(
+    expected = [
+        "--format=full" if arg == "--full" and normalized[:2] == ("gmail", "get") else arg
+        for arg in normalized
+    ]
+    assert invocation["args"] == ["--readonly", "--gmail-no-send", *expected, *(
         ["--account", "agent@example.test"] if arguments[0] == "gmail" else []
     )]
     assert invocation["account"] == "agent@example.test"
     assert invocation["home"] is None
+
+
+@pytest.mark.parametrize(("subcommand", "expected"), [
+    (("gmail", "messages", "get"), ["gmail", "get", "msg1", "--format=full"]),
+    (("gmail", "get"), ["gmail", "get", "msg1", "--format=full"]),
+    (("gmail", "thread", "get"), ["gmail", "thread", "get", "msg1", "--full"]),
+])
+def test_full_body_flag_is_subcommand_specific(gog_stub, subcommand, expected) -> None:
+    result, invocation = gog_stub(*subcommand, "msg1", "--full", "--json", "--no-input")
+    assert result.returncode == 0, result.stderr
+    assert invocation["args"] == [
+        "--readonly", "--gmail-no-send", *expected,
+        "--json", "--no-input", "--account", "agent@example.test",
+    ]
+
+
+def test_documented_commands_execute_with_pinned_gog_flags(gog_stub) -> None:
+    documentation = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    examples = documentation.split("```sh\n", 1)[1].split("```", 1)[0].splitlines()
+    expected_commands = [
+        ["gmail", "messages", "search", "in:inbox is:unread",
+         "--account", "you@gmail.com", "--max", "5", "--json", "--no-input"],
+        ["gmail", "get", "19483abc",
+         "--account", "you@gmail.com", "--format=full", "--json", "--no-input"],
+        ["gmail", "thread", "get", "19483abc",
+         "--account", "you@gmail.com", "--full", "--json", "--no-input"],
+    ]
+    assert len(examples) == len(expected_commands)
+    for example, expected in zip(examples, expected_commands):
+        result, invocation = gog_stub(*shlex.split(example)[2:], account="you@gmail.com")
+        assert result.returncode == 0, result.stderr
+        assert invocation["args"] == ["--readonly", "--gmail-no-send", *expected]
 
 
 @pytest.mark.parametrize("arguments", [
@@ -175,6 +216,11 @@ def test_read_commands_force_runtime_guards(
     ("gmail", "get", "msg1", "--account", "other@x"),
     ("gmail", "get", "msg1", "--account", "agent@example.test", "--account", "other@x"),
     ("gmail", "get", "msg1", "--max", "5"),
+    ("gmail", "messages", "get", "msg1", "--max", "5"),
+    ("gmail", "thread", "get", "thread1", "--max", "5"),
+    ("gmail", "get", "msg1", "--format=full"),
+    ("gmail", "messages", "get", "msg1", "--format", "full"),
+    ("gmail", "thread", "get", "thread1", "--format=full"),
     ("gmail", "messages", "search", "in:inbox", "--full"),
     ("gmail", "get", "msg1", "--access-token", "token"),
     ("gmail", "get", "msg1", "--home", "/tmp"),
@@ -231,7 +277,7 @@ def test_multi_account_get_uses_configured_email(gog_stub, tmp_path: Path, email
     assert result.returncode == 0, result.stderr
     assert invocation["args"] == [
         "--readonly", "--gmail-no-send", "gmail", "get", "msg1",
-        "--account", email, "--full", "--json",
+        "--account", email, "--format=full", "--json",
     ]
     assert invocation["account"] is None
 
