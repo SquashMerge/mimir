@@ -191,6 +191,16 @@ For each repo in `GITHUB_REPOS`:
   reports. This works for any file layout, including `#[path]`-mounted modules,
   whose module path cannot be derived from the source filename.
   Do not fall back to shell `cargo test`.
+  If lint reports formatting failures (for example `cargo fmt -- --check`),
+  call `repo_format(repository, pull_request)` to run the repository's declared
+  `repositories.yaml` `format_command` in this PR's live lease. Review the
+  resulting `repo_diff`, commit with `repo_commit`, then rerun
+  `repo_test(suite="lint")` (or the repository's declared lint suite).
+  `repo_format` never commits and is unavailable to review-only scopes.
+  `format_not_configured` means the operator must declare `format_command`;
+  `format_outside_pr_paths` means every formatter edit was reverted because it
+  changed files outside the published PR diff. Report the offending paths; do
+  not widen the PR or fall back to shell formatting.
   Without selectors, omit the suite to run the configured default (`./tools/verify`
   when configured); do not pass selectors to that full-verification script.
   Run focused tests for the changed code with `repo_test` selectors.

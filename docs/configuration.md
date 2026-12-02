@@ -723,6 +723,48 @@ that is absent from the neutral inventory is also fatal. Run
 runs before application construction or socket binding and names the repository,
 expected origin, and observed origin on failure.
 
+#### Repository Formatting
+
+Declare a formatter explicitly in the repository's `repositories.yaml` entry:
+
+```yaml
+format_command: cargo fmt --all
+# Optional: same allowed names and values as a test leg's env.
+format_env: {CARGO_HOME: /opt/mimir-rust/cargo, RUSTUP_HOME: /opt/mimir-rust/rustup}
+```
+
+`format_command` is a non-empty command string split into shell-free argv with
+the same executable resolution and `env -u NAME` rules as test legs. No shell
+expansion or ambient credentials/environment are inherited. `format_env` uses
+the test-leg allowlist (including the validated image Rust paths); it cannot
+set `HOME`, `PATH`, credentials, or arbitrary process hooks.
+
+`repo_format(repository, pull_request)` requires `repo.commit` for that exact PR
+and an active, author-attested checkout lease. It runs **in the lease**, not in
+the disposable `repo_test` snapshot, with the same worker identity, heavy lease
+and run timeout as repository tests. Network access is denied, Git metadata is
+not writable, and descendant processes are retired before returning the lease.
+This formatter-only executor operation requires a rebuilt matching executor
+image, Linux Landlock ABI 3+ and `libseccomp.so.2`; missing containment fails
+closed. It does not enable general shell writes, review-only formatting, or
+additional scope grants.
+
+The result reports `changed_paths` and a bounded `diff_stat`. Only the published
+PR's changed files relative to its observed base are eligible; local drafts
+cannot expand this set. An edit anywhere else (including ignored or newly created
+files) returns `format_outside_pr_paths` and `offending_paths`, after reverting
+**all** formatter edits. Pre-existing staged/unstaged/untracked drafts are
+preserved. Failed, timed-out, output-limited or cancelled formatting also rolls
+back. The private rollback copy is bounded to 50,000 entries / 256 MiB, with
+`format_tree_limit` refusing larger worktrees before execution.
+
+Without a declaration the tool refuses with `format_not_configured`, naming
+`repositories[].format_command` in `repositories.yaml`. It never stages or
+commits: after lint reports formatting, run `repo_format`, review `repo_diff`,
+commit with `repo_commit`, then rerun `repo_test(suite="lint")` (or the declared
+lint suite). `repo_review` shell access remains read-only and `repo_test`
+continues to use disposable snapshots.
+
 #### Repository Test Suites
 
 Each repository can declare `test_suites` (default `[]`) in

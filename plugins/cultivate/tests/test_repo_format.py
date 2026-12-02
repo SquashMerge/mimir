@@ -1,0 +1,479 @@
+"""Formatter edits stay in the attested lease and inside published PR paths."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import yaml
+
+from mimir import access_control
+from mimir.plugins.core import policy_scope
+from mimir.plugins.manager import load_plugins
+from mimir.tools.refusals import ToolPolicyRefusal
+from mimir_cultivate import repository
+from mimir_cultivate.contained_execution import CollectedExecutionResult
+from mimir_cultivate.policy import RepoPRAction
+from mimir_cultivate.worklink import format_worker, worker_client, worker_exec
+from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
+
+
+@pytest.fixture(autouse=True)
+def selected_policy(monkeypatch):
+    monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    with policy_scope(load_plugins(enable="cultivate").policy):
+        yield
+
+
+def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None):
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    declaration = {
+        "slug": scope.canonical_repo, "root": scope.canonical_root, "mode": "rw",
+        "origin": "https://github.com/owner/repo.git", "base_branch": "main",
+        "format_command": command,
+    }
+    if env is not None:
+        declaration["format_env"] = env
+    (home / "repositories.yaml").write_text(yaml.safe_dump({"repositories": [declaration]}))
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    return home
+
+
+def python_command(code):
+    return shlex.join([sys.executable, "-c", code])
+
+
+async def local_runner(argv, capability, environment, projections, **options):
+    """Only replace the uid/socket transport; execute the actual declared argv."""
+    capability.verify(capability.path)
+    assert capability._pr_formatter
+    assert worker_client.WorkerClient(capability)._launch_op == "launch_format"
+    assert projections == ()
+    assert options["retirement"] == "contained_process_tree"
+    assert options["timeout_s"] == repository._TIMEOUT_SECONDS
+    assert environment["CARGO_NET_OFFLINE"] == "true"
+    assert "HOME" not in environment and "GH_TOKEN" not in environment
+    completed = await asyncio.to_thread(
+        subprocess.run, argv, cwd=capability.path, env=environment, capture_output=True,
+    )
+    return CollectedExecutionResult(completed.returncode, completed.stdout, completed.stderr, False, False, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_repo_format_applies_in_lease_without_staging_or_committing(tmp_path, monkeypatch):
+    _, source, scope, state = _repo_scope_and_state(tmp_path)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')"))
+    runtime = _history_runtime(scope, state)
+    monkeypatch.setattr(repository, "execute_contained", local_runner)
+    before_index = _git(state.root, "write-tree")
+    result = await repository.repo_format.coroutine("owner/repo", 7, runtime=runtime)
+    assert result["ok"] and result["code"] == "formatted"
+    assert result["changed_paths"] == ["tracked.txt"]
+    assert "tracked.txt" in result["diff_stat"] and len(result["diff_stat"]) <= 4096
+    assert (Path(state.root) / "tracked.txt").read_text() == "formatted\n"
+    assert (source / "tracked.txt").read_text() == "pull request\n"
+    assert _git(state.root, "write-tree") == before_index
+    assert _git(state.root, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(state.root, "status", "--porcelain") == "M tracked.txt"
+
+
+@pytest.mark.parametrize("outside", ["unrelated.txt", "new.txt", "ignored.txt", "link", "fifo"])
+@pytest.mark.asyncio
+async def test_repo_format_outside_paths_rolls_back_every_edit_and_preserves_drafts(
+    tmp_path, monkeypatch, outside,
+):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={"unrelated.txt": b"old\n", ".gitignore": b"ignored.txt\n"},
+    )
+    root = Path(state.root)
+    (root / "tracked.txt").write_bytes(b"staged\0draft")
+    _git(root, "add", "tracked.txt")
+    (root / "tracked.txt").write_bytes(b"unstaged\0draft")
+    (root / "ignored.txt").write_text("ignored draft\n")
+    (root / "link").symlink_to("unrelated.txt")
+    before_index = _git(root, "write-tree")
+    before = repository._format_tree(root)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; import os; Path('tracked.txt').write_text('formatted\\n'); "
+        + ("Path('link').unlink(); Path('link').symlink_to('tracked.txt')" if outside == "link" else
+           "os.mkfifo('fifo')" if outside == "fifo" else f"Path({outside!r}).write_text('outside\\n')")))
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+    assert result["code"] == "format_outside_pr_paths" and not result["ok"]
+    assert result["offending_paths"] == [outside]
+    assert result["reverted"] and result["changed_paths"] == []
+    assert repository._format_tree(root) == before
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.parametrize("kind", ["failure", "timeout", "overflow", "cancel"])
+@pytest.mark.asyncio
+async def test_repo_format_unsuccessful_execution_restores_draft(tmp_path, monkeypatch, kind):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    configure(tmp_path, monkeypatch, scope)
+    root = Path(state.root)
+    before = repository._format_tree(root)
+
+    async def failed(*args, **kwargs):
+        (root / "tracked.txt").write_text("partial formatting\n")
+        if kind == "cancel":
+            raise asyncio.CancelledError
+        return CollectedExecutionResult(1 if kind == "failure" else 0, b"", b"failed", kind == "timeout",
+                                        kind == "overflow", 0, 0)
+
+    if kind == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await repository._format_in_lease(state, auth_context=None, runner=failed)
+    else:
+        result = await repository._format_in_lease(state, auth_context=None, runner=failed)
+        assert result["code"] == "format_failed" and result["reverted"]
+    assert repository._format_tree(root) == before
+
+
+@pytest.mark.parametrize("guard", ["review", "untrusted", "undeclared", "attestation"])
+@pytest.mark.asyncio
+async def test_repo_format_refuses_before_execution(tmp_path, monkeypatch, guard):
+    actions = frozenset(action.value for action in RepoPRAction if action != RepoPRAction.COMMIT)
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, allowed_operations=actions if guard == "review" else None,
+    )
+    home = configure(tmp_path, monkeypatch, scope)
+    if guard == "undeclared":
+        data = yaml.safe_load((home / "repositories.yaml").read_text())
+        del data["repositories"][0]["format_command"]
+        (home / "repositories.yaml").write_text(yaml.safe_dump(data))
+    runtime = _history_runtime(scope, state, tainted=guard == "untrusted")
+    if guard == "attestation":
+        runtime.context.ifc_state.pr_checkout_author_trust.clear()
+    invoked = []
+
+    async def unexpected(*args, **kwargs):
+        invoked.append(True)
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    monkeypatch.setattr(repository, "execute_contained", unexpected)
+    expected = {
+        "review": "scope_action_denied", "untrusted": "untrusted active ingest",
+        "undeclared": "format_not_configured.*repositories.yaml", "attestation": "no_author_trust",
+    }[guard]
+    # Enforcement disabled must not make this write-capable tool review-safe.
+    runtime.context = replace(runtime.context, enforcement_enabled=False)
+    with pytest.raises(ToolPolicyRefusal, match=expected):
+        await repository.repo_format.coroutine("owner/repo", 7, runtime=runtime)
+    assert invoked == []
+
+
+def test_repo_format_policy_does_not_expand_grants_or_read_only_shell():
+    policy = load_plugins(enable="cultivate").policy
+    tool = policy.tools["repo_format"]
+    assert tool.typed_action == RepoPRAction.COMMIT
+    assert {"repo_actions", "tainted_writes"} <= tool.memberships
+    assert "standing_review" not in tool.memberships
+    assert "retained_repo_tools" not in tool.memberships
+    assert tool.writes_code_or_state
+    assert tool.flow == policy.tools["repo_test"].flow
+    assert tool.tier == policy.tools["repo_test"].tier
+    assert tool.profiles == policy.tools["repo_commit"].profiles
+    assert "repo_format" not in load_plugins(enable="").policy.tools
+    for skill in ("github-poller", "github-ci-watch"):
+        manifest = json.loads((Path(repository.__file__).parent / "defaults/skills" / skill / "pollers.json").read_text())
+        assert "repo_format" in manifest["pollers"][0]["authority"]["capabilities"]
+    assert "repo_format" in {item.name for item in repository.REPO_TOOLS}
+    argv, reason, _ = access_control.parse_service_shell_argv_with_diagnostics("cargo fmt --all", "repo_review")
+    assert argv is None and reason
+
+
+@pytest.mark.parametrize("field,value", [
+    ("format_command", ""), ("format_command", 123), ("format_command", ["cargo", "fmt"]),
+    ("format_command", "'unterminated"), ("format_command", "cargo\0fmt"),
+    ("format_env", {"HOME": "/tmp"}), ("format_env", {"MIMIR_PLUGINS": "cultivate;evil"}),
+    ("format_env", {"RUSTC_WRAPPER": "/tmp/evil"}),
+])
+def test_repo_format_configuration_validates_like_test_legs(tmp_path, monkeypatch, field, value):
+    scope = SimpleNamespace(canonical_repo="owner/repo", canonical_root=str(tmp_path))
+    home = configure(tmp_path, monkeypatch, scope)
+    data = yaml.safe_load((home / "repositories.yaml").read_text())
+    data["repositories"][0][field] = value
+    (home / "repositories.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError):
+        repository.RepositoryInventory.load(home / "repositories.yaml")
+
+
+def test_repo_format_configuration_accepts_cargo_and_leg_environment(tmp_path, monkeypatch):
+    scope = SimpleNamespace(canonical_repo="owner/repo", canonical_root=str(tmp_path))
+    home = configure(tmp_path, monkeypatch, scope, command="cargo fmt --all",
+                     env={"MIMIR_PLUGINS": "cultivate", "CARGO_HOME": "/opt/mimir-rust/cargo"})
+    record = repository.RepositoryInventory.load(home / "repositories.yaml").repository("owner/repo")
+    assert record.format_command == "cargo fmt --all"
+    assert dict(record.format_env)["MIMIR_PLUGINS"] == "cultivate"
+
+
+@pytest.mark.parametrize("bad", ["parent", "inode", "issue", "git_directory", "metadata", "expiry"])
+def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    lease = state.checkout_lease
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    capability = repository._PRFormatterCheckout(state)
+    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1)
+    (lease.path / ".git").chmod(0o700)
+    (lease.path / repository._METADATA).chmod(0o600)
+    if bad == "parent":
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(tmp_path))
+    elif bad == "inode":
+        request["inode"] += 1
+    elif bad == "issue":
+        request["issue"] += 1
+    elif bad == "metadata":
+        (lease.path / repository._METADATA).chmod(0o666)
+    elif bad == "git_directory":
+        (lease.path / ".git").chmod(0o777)
+    elif bad == "expiry":
+        path = lease.path / repository._METADATA
+        record = json.loads(path.read_text())
+        record["expires_at"] = "2000-01-01T00:00:00+00:00"
+        path.write_text(json.dumps(record))
+    try:
+        with pytest.raises(RuntimeError):
+            format_worker.validate_format_checkout(capability._fd, request)
+    finally:
+        capability.close()
+
+
+@pytest.mark.parametrize("denied", ["outside", "metadata", "git_directory", "ipv4", "ipv6", "unix"])
+def test_repo_format_worker_sandbox_blocks_network_metadata_and_external_writes(tmp_path, denied):
+    if denied == "metadata" and os.getuid() == 0:
+        pytest.skip("metadata DAC assertion requires the non-root formatter identity")
+    root = tmp_path / "lease"
+    root.mkdir()
+    home = tmp_path / "worker-home"
+    home.mkdir()
+    (root / ".git").mkdir(mode=0o000)
+    outside = tmp_path / "outside"
+    outside.write_text("unchanged")
+    code = """
+import ctypes, os, socket, sys
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_formatter
+root, home, outside = map(Path, sys.argv[1:4])
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+restrict_formatter(fd, home, {})
+(root / 'formatted').write_text('formatted')
+(home / 'cache').write_text('cache')
+actions = {
+    'outside': lambda: outside.write_text('escaped'),
+    'metadata': lambda: (root / '.git' / 'HEAD').write_text('commit'),
+    'git_directory': lambda: (root / '.git').rename(root / 'git-moved'),
+    'ipv4': lambda: socket.socket(socket.AF_INET),
+    'ipv6': lambda: socket.socket(socket.AF_INET6),
+    'unix': lambda: socket.socket(socket.AF_UNIX),
+}
+try:
+    actions[sys.argv[4]]()
+except PermissionError:
+    pass
+else:
+    raise AssertionError('formatter sandbox allowed forbidden operation')
+"""
+    try:
+        completed = subprocess.run([sys.executable, "-c", code, str(root), str(home), str(outside), denied],
+                                   capture_output=True, text=True)
+        assert completed.returncode == 0, completed.stderr
+        assert (root / "formatted").read_text() == "formatted"
+        assert outside.read_text() == "unchanged"
+    finally:
+        git_dir = root / ".git" if (root / ".git").exists() else root / "git-moved"
+        git_dir.chmod(0o700)
+
+
+def test_repo_format_executor_applies_sandbox_after_identity_drop(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(worker_exec, "_drop_worker", lambda fd: calls.append(("drop", fd)))
+    monkeypatch.setattr(format_worker, "restrict_formatter", lambda *args: calls.append(("sandbox", *args)))
+    worker_exec._drop_launch_worker(42, tmp_path, "launch_format", {})
+    assert calls == [("drop", 42), ("sandbox", 42, tmp_path, {})]
+
+
+def test_repo_format_worker_validates_and_reclaims_live_tree(tmp_path, monkeypatch):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    root = Path(state.root)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    capability = repository._PRFormatterCheckout(state)
+    mode = root.stat().st_mode
+    (root / ".git").chmod(0o755)
+    (root / repository._METADATA).chmod(0o600)
+    try:
+        request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1)
+        assert format_worker.validate_format_checkout(capability._fd, request) == root.parent
+        assert (root / ".git").stat().st_mode & 0o777 == 0o700
+        assert (root / repository._METADATA).stat().st_mode & 0o022 == 0
+        (root / "worker-created").mkdir(mode=0o700)
+        os.mkfifo(root / "worker-created/fifo")
+        format_worker.reclaim_format_checkout(capability._fd, mode)
+        assert root.stat().st_mode == mode
+        assert (root / "worker-created").stat().st_mode & 0o070 == 0o070
+        with pytest.raises(repository.GitRefusal, match="special file"):
+            repository._format_tree(root)
+    finally:
+        capability.close()
+
+
+@pytest.mark.parametrize("profile,retirement", [("claude_leaf", "contained_process_tree"), ("none", "process")])
+def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, monkeypatch, profile, retirement):
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    request = {name: None for name in worker_exec._LAUNCH_FIELDS}
+    request.update(op="launch_format", id="00000000-0000-4000-8000-000000000001",
+                   executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+                   home_projection_profile=profile, projections=[], retirement=retirement,
+                   issue=7, attempt=1, device=os.fstat(fd).st_dev, inode=os.fstat(fd).st_ino)
+    monkeypatch.setattr(worker_exec, "_validate_executor_identity", lambda _: None)
+    admitted = []
+
+    def unsafe_boundary(*args):
+        admitted.append(True)
+        raise AssertionError("unsafe formatter launch reached checkout admission")
+
+    monkeypatch.setattr(format_worker, "validate_format_checkout", unsafe_boundary)
+    try:
+        with pytest.raises(RuntimeError, match="credential-free process-tree containment"):
+            worker_exec._handle_launch(Mock(), request, [fd, -1, -1])
+    finally:
+        os.close(fd)
+    assert admitted == []
+
+
+def test_repo_format_image_declares_network_filter_dependency():
+    script = Path(repository.__file__).parent / "docker/base.sh"
+    assert "libseccomp2" in script.read_text()
+
+
+def test_repo_format_diff_stat_includes_untracked_recreated_paths(tmp_path):
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    backup = tmp_path / "before"
+    backup.mkdir()
+    root = Path(state.root)
+    (root / "recreated").write_text("new content\n")
+    stat = repository._format_diff_stat(repository.RepoGitTools(state), root, backup, ["recreated"])
+    assert "recreated" in stat and "1 insertion" in stat
+
+
+def test_repo_format_new_replacements_do_not_retain_worker_write_permissions(tmp_path):
+    root, backup = tmp_path / "lease", tmp_path / "before"
+    root.mkdir()
+    backup.mkdir()
+    (root / "new").write_text("recreated PR file")
+    (root / "new").chmod(0o660)
+    repository._restore_format_modes(root, backup, repository._format_tree(root))
+    assert (root / "new").stat().st_mode & 0o777 == 0o644
+
+
+def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, monkeypatch):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    homes = tmp_path / "homes"
+    homes.mkdir()
+    calls = []
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", homes)
+    monkeypatch.setattr(worker_exec, "_validate_executor_identity", lambda _: None)
+    monkeypatch.setattr(format_worker, "validate_format_checkout",
+                        lambda fd, request: calls.append("validate") or root.parent)
+    monkeypatch.setattr(format_worker, "reclaim_format_checkout", lambda *args: calls.append("reclaim"))
+    monkeypatch.setattr(worker_exec, "_execution_checkout_fd", Mock(side_effect=AssertionError("snapshot")))
+    monkeypatch.setattr(worker_exec, "_project_home", lambda *args: None)
+    monkeypatch.setattr(worker_exec.os, "chown", lambda *args: None)
+    monkeypatch.setattr(worker_exec.subprocess, "Popen", lambda *args, **kwargs: SimpleNamespace(pid=1234))
+    class Supervisor:
+        def __init__(self, *args, **kwargs):
+            self.pid = 1234
+            self.done = threading.Event()
+
+    monkeypatch.setattr(worker_exec, "_FactoryProcess", Supervisor)
+    monkeypatch.setattr(worker_exec, "_wait_with_output_limits", lambda *args: (0, False, False, 0, 0))
+    monkeypatch.setattr(worker_exec, "process_start_ticks", lambda _: "123")
+    monkeypatch.setattr(worker_exec, "_executor_process_epoch", lambda: "fixture")
+    monkeypatch.setattr(worker_exec, "_send", lambda *args, **kwargs: None)
+    identifier = "00000000-0000-4000-8000-000000000002"
+    request = dict(version=1, op="launch_format", id=identifier, issue=7, attempt=1,
+                   device=root.stat().st_dev, inode=root.stat().st_ino,
+                   argv=["uv", "run", "formatter"], env={}, projections=[], timeout_s=30,
+                   stdout_limit=1024, stderr_limit=1024,
+                   executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+                   home_projection_profile="none", retirement="contained_process_tree")
+    fds = [os.open(root, os.O_RDONLY | os.O_DIRECTORY),
+           os.open(tmp_path / "stdout", os.O_RDWR | os.O_CREAT, 0o600),
+           os.open(tmp_path / "stderr", os.O_RDWR | os.O_CREAT, 0o600)]
+    try:
+        worker_exec._handle_launch(Mock(), request, fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    assert calls == ["validate", "reclaim"]
+    assert not (homes / identifier).exists()
+
+
+@pytest.mark.asyncio
+async def test_repo_format_does_not_follow_formatter_parent_symlink_during_rollback(tmp_path, monkeypatch):
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files={"dir/file": b"untouched"})
+    root = Path(state.root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_text("outside")
+    (outside / "file").chmod(0o600)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('dir/file').unlink(); Path('dir').rmdir(); "
+        f"Path('dir').symlink_to({os.path.relpath(outside, root)!r}, target_is_directory=True)"))
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+    assert result["code"] == "format_outside_pr_paths"
+    assert (root / "dir/file").read_text() == "untouched"
+    assert (outside / "file").stat().st_mode & 0o777 == 0o600
+    assert (outside / "file").read_text() == "outside"
+
+
+@pytest.mark.parametrize("guard", ["entries", "bytes", "special", "controller_path", "git_operation"])
+@pytest.mark.asyncio
+async def test_repo_format_pre_execution_safety_guards(tmp_path, monkeypatch, guard):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    home = configure(tmp_path, monkeypatch, scope)
+    expected = "format_tree_limit"
+    if guard == "entries":
+        monkeypatch.setattr(repository, "_FORMAT_MAX_ENTRIES", 0)
+    elif guard == "bytes":
+        monkeypatch.setattr(repository, "_FORMAT_MAX_BYTES", 0)
+    elif guard == "special":
+        os.mkfifo(Path(state.root) / "fifo")
+        expected = "format_tree_unsafe"
+    elif guard == "controller_path":
+        configure(tmp_path, monkeypatch, scope, command=python_command(f"print({str(home)!r})"))
+        expected = "format_config_invalid"
+    else:
+        monkeypatch.setattr(repository.RepoGitTools, "_has_in_progress_merge_or_rebase", lambda _: True)
+        expected = "format_git_operation_pending"
+    invoked = []
+
+    async def unexpected(*args, **kwargs):
+        invoked.append(True)
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    with pytest.raises(repository.GitRefusal) as raised:
+        await repository._format_in_lease(state, auth_context=None, runner=unexpected)
+    assert raised.value.code == expected
+    assert invoked == []

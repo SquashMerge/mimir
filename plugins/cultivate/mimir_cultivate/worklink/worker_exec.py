@@ -44,7 +44,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v23-leaf-retirement"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v24-repo-format"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -249,6 +249,10 @@ def _drop_launch_worker(checkout_fd: int, home: Path, operation: str, environmen
         _drop_factory(checkout_fd, home)
     else:
         _drop_worker(checkout_fd)
+    if operation == "launch_format":
+        from .format_worker import restrict_formatter
+
+        restrict_formatter(checkout_fd, home, environment)
     # Never write inside a worker-owned scratch parent while privileged. This
     # marker is supplied only for gates with explicitly configured scratch.
     scratch = environment.get("WORKLINK_GATE_SCRATCH")
@@ -1504,9 +1508,23 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     retirement = request["retirement"]
     if not isinstance(retirement, str) or retirement not in {"process", "contained_process_tree"}:
         raise RuntimeError("unknown worker retirement policy")
+    formatting = request.get("op") == "launch_format"
+    if formatting and (request["home_projection_profile"] != "none" or request["projections"]
+                       or retirement != "contained_process_tree"):
+        raise RuntimeError("formatter requires credential-free process-tree containment")
     supervised = factory or request["home_projection_profile"] != "none" or retirement == "contained_process_tree"
     held = request.get("op") == "launch_factory" and request["home_projection_profile"] == "claude_factory"
-    checkout_root = None if path_addressed else _validate_checkout(fds[0], request)
+    if formatting:
+        from .format_worker import validate_format_checkout
+
+        for field in ("issue", "attempt"):
+            _positive_integer(request, field)
+        for field in ("device", "inode"):
+            _identity_integer(request, field)
+        format_mode = os.fstat(fds[0]).st_mode
+        checkout_root = validate_format_checkout(fds[0], request)
+    else:
+        checkout_root = None if path_addressed else _validate_checkout(fds[0], request)
     for fd in fds[0 if path_addressed else 1:]:
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode):
@@ -1562,7 +1580,7 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
         environment["HOME"] = str(home)
         if request["home_projection_profile"] != "none":
             environment["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
-        execution_fd = os.dup(anchored_fd) if factory else _execution_checkout_fd(
+        execution_fd = os.dup(anchored_fd) if factory or formatting else _execution_checkout_fd(
             command,
             anchored_fd,
             home,
@@ -1630,6 +1648,10 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             fds[2],
             stderr_limit,
         )
+        if formatting:
+            from .format_worker import reclaim_format_checkout
+
+            reclaim_format_checkout(fds[0], format_mode)
         with _jobs_lock:
             # Publish the tombstone atomically with removal, before home cleanup
             # or terminal delivery can delay controller-side collection.
@@ -1842,7 +1864,7 @@ def handle_connection(connection: socket.socket) -> None:
         if request.get("op") in {"session_create", "session_observe", "session_cancel", "session_release", "session_tree_activity",
                                  "session_rearm", "session_release_quiescent", "session_resume"}:
             _handle_session(connection, request, fds)
-        elif request.get("op") in {"launch", "launch_path"}:
+        elif request.get("op") in {"launch", "launch_path", "launch_format"}:
             _handle_launch(connection, request, fds)
         elif request.get("op") in {"launch_factory", "launch_factory_control"}:
             _handle_launch_factory(connection, request, fds)
