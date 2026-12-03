@@ -195,6 +195,18 @@ def _assert_previous_release_inventory(root: Path) -> dict[str, bytes]:
     return actual
 
 
+def test_github_poller_skill_states_review_only_rule():
+    text = (_PRE_OPTIONAL_ROOT / "github-poller/SKILL.md").read_text()
+    rule = " ".join(text.split("## Review-only turns on others' PRs", 1)[1]
+                    .split("## Start PR remediation", 1)[0].split())
+    assert "PR you do not own" in rule
+    assert "review-only scope has no `repo.commit` grant" in rule
+    assert "read, test and comment" in rule
+    assert "never edit, write or commit files in the checkout lease" in rule
+    assert "`edit_file`, `write_file`" in rule
+    assert "Put requested fixes in review comments for the author instead" in rule
+
+
 def test_packaged_pre_optional_skill_inventory_is_unchanged(monkeypatch):
     import hashlib
     import json

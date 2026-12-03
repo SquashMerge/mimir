@@ -24,6 +24,20 @@ env:
 
 # Cultivate GitHub Poller — watch GitHub repos for activity
 
+## Review-only turns on others' PRs
+
+On a PR you do not own, a review-only scope has no `repo.commit` grant.
+The turn reviews: read, test and comment; never edit, write or commit files
+in the checkout lease, and never push. Do not call `edit_file`, `write_file`
+or shell commands to make fixes. Put requested fixes in review comments for
+the author instead, even when enforcement is off and edits would only be
+shadow would-blocks.
+
+If `repo_commit` or `repo_push` refuses a review-only turn, discard local edits
+in the review lease and put the requested changes in the review. Do not retry
+the commit/push or seek a write-grant workaround. The next review-only lease
+acquisition discards uncommitted review edits; they are not a repair to resume.
+
 ## Start PR remediation and test continuations
 
 For remediation events and their `repo_test_complete` continuations:
