@@ -935,7 +935,7 @@ def _github_framework_trigger_is_trusted(
     head = pull_request.get("head")
     base = pull_request.get("base")
     head_repo = head.get("repo") if isinstance(head, dict) else None
-    return bool(
+    identity_matches = bool(
         pull_request.get("state") == "open"
         and type(pull_request.get("number")) is int
         and pull_request["number"] == number
@@ -951,8 +951,34 @@ def _github_framework_trigger_is_trusted(
         and extras.get("head_sha") == head.get("sha")
         and isinstance(base, dict)
         and extras.get("base_ref") == base.get("ref")
-        and extras.get("base_sha") == base.get("sha")
         and same_github_pr_url(extras.get("url"), pull_request.get("html_url"))
+    )
+    if not identity_matches:
+        return False
+    if extras["event_type"] not in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}:
+        return extras.get("base_sha") == base.get("sha")
+    # Remediation binds a live branch tip, not the PR's recorded base.sha.
+    # Independently attest that binding; never trust a poller's claimed SHA.
+    base_ref = base.get("ref")
+    if not isinstance(base_ref, str) or not base_ref:
+        return False
+    base_attestation = _github_api_attestation(
+        f"repos/{escaped_repo}/git/ref/heads/{urllib.parse.quote(base_ref, safe='')}", token,
+    )
+    if (
+        base_attestation is None or base_attestation[0] != 200
+        or not isinstance(base_attestation[1], dict)
+    ):
+        return False
+    base_tip = base_attestation[1]
+    base_object = base_tip.get("object")
+    return bool(
+        base_tip.get("ref") == f"refs/heads/{base_ref}"
+        and isinstance(base_object, dict)
+        and base_object.get("type") == "commit"
+        and isinstance(base_object.get("sha"), str)
+        and re.fullmatch(r"[0-9a-fA-F]{40}", base_object["sha"])
+        and extras.get("base_sha") == base_object["sha"]
     )
 
 

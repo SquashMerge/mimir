@@ -408,11 +408,14 @@ def test_outsider_blocking_review_cannot_enter_own_pr_reminder(
 
 def test_mergeability_does_not_render_outsider_review_text(monkeypatch, capsys, trust):
     pr = dict(_pr(author="mimir"), title="Own trusted title", mergeable=False)
+    pr["base"]["ref"] = "main"
     review = dict(_comment(), state="COMMENTED", submitted_at=STAMP,
                   user={"login": OUTSIDER_MARKER})
     monkeypatch.setattr(poller, "_github_author_is_trusted", lambda *args: False)
 
     def api(endpoint, token):
+        if endpoint.endswith("/git/ref/heads/main"):
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}}
         if "/compare/" in endpoint:
             return {"behind_by": 0}
         if endpoint.endswith("/reviews"):

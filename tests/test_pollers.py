@@ -4181,11 +4181,15 @@ def test_github_content_author_uses_api_and_ignores_payload_claim(
     assert calls == ["repos/acme/widget/issues/comments/123"]
 
 
+@pytest.mark.parametrize("event_type", [
+    "pr_changes_requested_stale", "pr_mergeability_conflicting", "pr_mergeability_rebase",
+])
 def test_github_framework_trigger_trust_requires_matching_live_self_pr(
     monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
 ) -> None:
     item = {
-        "event_type": "pr_changes_requested_stale",
+        "event_type": event_type,
         "repo": "acme/widget",
         "number": 11,
         "url": "https://github.com/acme/widget/pull/11",
@@ -4206,13 +4210,15 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
             "ref": "worklink/11", "sha": "a" * 40,
             "repo": {"full_name": "acme/widget"},
         },
-        "base": {"ref": "main", "sha": "b" * 40},
+        "base": {"ref": "main", "sha": "c" * 40 if "mergeability" in event_type else "b" * 40},
     }
     monkeypatch.setattr(
         "mimir.pollers._github_api_attestation",
         lambda endpoint, token: (
             (200, live)
             if endpoint == "repos/acme/widget/pulls/11" and token == "server-token"
+            else (200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}})
+            if endpoint == "repos/acme/widget/git/ref/heads/main" and token == "server-token"
             else None
         ),
     )
@@ -4228,6 +4234,70 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
         "acme/widget", {**item, "event_type": "pr_opened"},
         "server-token", "mimir-bot",
     ) is False
+    assert _github_framework_trigger_is_trusted(
+        "acme/widget", {**item, "base_sha": "c" * 40}, "server-token", "mimir-bot",
+    ) is False
+
+
+@pytest.mark.parametrize("base_attestation", [
+    None, (403, {}), (200, []), (200, {}), (200, {"ref": "refs/heads/release/next"}),
+    (403, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": "b" * 40}}),
+    (200, {"ref": "refs/heads/other", "object": {"type": "commit", "sha": "b" * 40}}),
+    (200, {"ref": "refs/heads/release/next", "object": {"type": "tag", "sha": "b" * 40}}),
+    (200, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": "b" * 39}}),
+    (200, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": None}}),
+])
+def test_mergeability_framework_attestation_refuses_unverified_base(monkeypatch, base_attestation):
+    from mimir import pollers
+
+    item = {
+        "event_type": "pr_mergeability_conflicting", "number": 11,
+        "url": "https://github.com/acme/widget/pull/11", "author": "mimir-bot",
+        "head_repo": "acme/widget", "head_remote": "origin", "head_ref": "worklink/11",
+        "head_sha": "a" * 40, "base_ref": "release/next",
+        "base_sha": base_attestation[1]["object"]["sha"] if (
+            base_attestation and isinstance(base_attestation[1], dict)
+            and isinstance(base_attestation[1].get("object"), dict)
+            and base_attestation[1]["object"].get("sha") is not None
+        ) else "b" * 40,
+    }
+    live = {
+        "state": "open", "number": 11, "html_url": item["url"],
+        "user": {"login": "mimir-bot"},
+        "head": {"ref": item["head_ref"], "sha": item["head_sha"],
+                 "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": item["base_ref"], "sha": item["base_sha"]},
+    }
+    calls = []
+
+    def api(endpoint, token):
+        calls.append(endpoint)
+        return (200, live) if endpoint.endswith("/pulls/11") else base_attestation
+
+    monkeypatch.setattr(pollers, "_github_api_attestation", api)
+    assert not pollers._github_framework_trigger_is_trusted("acme/widget", item, "token", "mimir-bot")
+    assert calls[-1] == "repos/acme/widget/git/ref/heads/release%2Fnext"
+
+
+@pytest.mark.parametrize("base_ref", [None, "", False])
+def test_mergeability_framework_attestation_requires_declared_base_ref(monkeypatch, base_ref):
+    from mimir import pollers
+
+    item = {
+        "event_type": "pr_mergeability_rebase", "number": 11,
+        "url": "https://github.com/acme/widget/pull/11", "author": "mimir-bot",
+        "head_repo": "acme/widget", "head_remote": "origin", "head_ref": "worklink/11",
+        "head_sha": "a" * 40, "base_ref": base_ref, "base_sha": "b" * 40,
+    }
+    live = {
+        "state": "open", "number": 11, "html_url": item["url"],
+        "user": {"login": "mimir-bot"},
+        "head": {"ref": item["head_ref"], "sha": item["head_sha"],
+                 "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": base_ref, "sha": item["base_sha"]},
+    }
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: (200, live))
+    assert not pollers._github_framework_trigger_is_trusted("acme/widget", item, "token", "mimir-bot")
 
 
 @pytest.mark.parametrize(("event_repo", "forge_repo"), [

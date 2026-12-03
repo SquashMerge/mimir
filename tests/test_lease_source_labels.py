@@ -2305,6 +2305,8 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _self_login, extra_commit: bool,
     selected_repository_policy,
 ) -> None:
+    from functools import partial
+
     from mimir.git_bootstrap import DEFAULT_USER_NAME
     from mimir.plugins.core import selected_policy_registry
     from mimir_cultivate import repository as repo
@@ -2320,14 +2322,14 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     verified_base = _git_commit(lease.path, base_file, "verified", "outsider", "outsider")
     subprocess.run(["git", "-C", str(lease.path), "checkout", "-q", "worklink/7"], check=True)
     scope = replace(
-        original, observed_head_sha=attested, observed_base_sha=observed_base,
+        original, observed_head_sha=attested, observed_base_sha=verified_base,
         base_ref="feature/plugins", destination_ref="refs/heads/worklink/7",
         allowed_operations=frozenset({"repo.inspect", "repo.write", "repo.commit"}),
     )
     now = datetime.now(UTC)
     lease = PRCheckoutLease(
         canonical_repo=scope.canonical_repo, canonical_origin=scope.canonical_origin,
-        source_root=Path(scope.canonical_root), scope_base_sha=observed_base,
+        source_root=Path(scope.canonical_root), scope_base_sha=verified_base,
         base_sha=verified_base, verified_base_sha=verified_base, head_sha=attested,
         destination_ref=scope.destination_ref, owner=scope.principal,
         scope_id=scope.scope_id, path=lease.path, lease_root=tmp_path,
@@ -2341,6 +2343,27 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
         ["git", "-C", str(lease.path), "remote", "add", "origin", scope.canonical_origin],
         check=True,
     )
+    # Keep canonical GitHub identity checks real, but route fetches to a
+    # test-owned origin. repo_merge now verifies and fetches the bound base.
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(lease.path), str(origin)], check=True)
+    subprocess.run(
+        ["git", "-C", str(origin), "update-ref", f"refs/heads/{scope.base_ref}", verified_base],
+        check=True,
+    )
+    fetches = []
+
+    def runner(argv, **kwargs):
+        if "fetch" in argv:
+            assert argv[-2] == scope.canonical_origin
+            fetches.append(argv[-1])
+            argv = (
+                *argv[:1], "-c", "protocol.file.allow=always",
+                *(str(origin) if arg == scope.canonical_origin else arg for arg in argv[1:]),
+            )
+        return repo._bounded_subprocess_runner(argv, **kwargs)
+
+    monkeypatch.setattr(repo, "RepoGitTools", partial(repo.RepoGitTools, runner=runner))
     auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
     state = RepoReviewState(scope)
     state.attach_checkout_lease(lease)
@@ -2354,6 +2377,7 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     finally:
         provenance = end_protected_result_capture(token)
     assert result["ok"]
+    assert fetches == [verified_base, f"refs/heads/{scope.base_ref}"]
     merge_head = subprocess.run(
         ["git", "-C", str(lease.path), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True,
@@ -2383,15 +2407,23 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     auth.ifc_state.merge(merge_labels)
     assert not auth.ifc_state.has_untrusted_active_ingest()
 
-    # Discriminating pair for the second verified-base disjunct: both the
-    # recorded fetched base and its ancestry still match, only scope_base differs.
+    # Older leases can still be attested after a verified base advance. Exercise
+    # that read-only compatibility separately: new merges require an exact bound
+    # base. Keep the second verified-base disjunct discriminating.
     assert _self_login(lease.path, scope.head_ref, attested, merge_head,
                        scope=scope, lease=lease, ifc_state=auth.ifc_state)
-    wrong_scope_base = replace(lease, scope_base_sha=common)
-    assert scope.observed_base_sha != wrong_scope_base.scope_base_sha
+    older_scope = replace(scope, observed_base_sha=observed_base)
+    older_lease = replace(lease, scope_base_sha=observed_base)
+    assert older_scope.observed_base_sha != older_lease.base_sha
+    assert _self_login(
+        lease.path, scope.head_ref, attested, merge_head,
+        scope=older_scope, lease=older_lease, ifc_state=auth.ifc_state,
+    )
+    wrong_scope_base = replace(older_lease, scope_base_sha=common)
+    assert older_scope.observed_base_sha != wrong_scope_base.scope_base_sha
     assert not _self_login(
         lease.path, scope.head_ref, attested, merge_head,
-        scope=scope, lease=wrong_scope_base, ifc_state=auth.ifc_state,
+        scope=older_scope, lease=wrong_scope_base, ifc_state=auth.ifc_state,
     ), "scope-base mismatch must refuse"
 
     if extra_commit:

@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2293-review-only-lease-recovery"
+GITHUB_POLLER_RELEASE = "2298-bound-remediation-base"
 CI_WATCH_RELEASE = "2247-rust-selected-target-guidance"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"

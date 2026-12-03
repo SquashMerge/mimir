@@ -1530,7 +1530,10 @@ def create_pr_checkout_lease(
             )
         _run(
             runner,
-            ["git", "-C", str(staging), "fetch", "--no-tags", "origin", scope.base_ref],
+            ["git", "-C", str(staging), "fetch", "--no-tags", "origin",
+             (scope.observed_base_sha if scope.event_type in {
+                 "pr_mergeability_conflicting", "pr_mergeability_rebase",
+             } else scope.base_ref)],
             "PR base fetch failed",
         )
         actual_base = _run(
@@ -2962,7 +2965,10 @@ def _rebind_foreign_candidate(
         )
     _run(
         runner,
-        ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin", scope.base_ref],
+        ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
+         (scope.observed_base_sha if scope.event_type in {
+             "pr_mergeability_conflicting", "pr_mergeability_rebase",
+         } else scope.base_ref)],
         "PR base fetch failed during lease recovery",
     )
     actual_base = _run(
@@ -4958,6 +4964,34 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
+    def _fetch_bound_base(self) -> str:
+        """Fetch immutable authority, refusing a branch that moved since the event."""
+        bound = self._scope.observed_base_sha.lower()
+        self._command((
+            "fetch", "--no-tags", "--no-recurse-submodules",
+            self._scope.canonical_origin, bound,
+        ), network=True)
+        fetched = self._command((
+            "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+        )).stdout.strip().lower()
+        if fetched != bound:
+            raise GitRefusal("unverified_base", f"expected bound base {bound}; fetched {fetched}")
+        self._command((
+            "fetch", "--no-tags", "--no-recurse-submodules",
+            self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
+        ), network=True)
+        current = self._command((
+            "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+        )).stdout.strip().lower()
+        if current != bound:
+            raise GitRefusal(
+                "base_advanced_since_event",
+                f"declared base changed since event: bound base {bound}; current base {current}; "
+                "wait for a fresh event bound to the current base",
+            )
+        # Never return FETCH_HEAD or a mutable remote-tracking ref.
+        return bound
+
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
         recovery = self._state.checkout_lease.interrupted_operation if self._state is not None else None
@@ -5152,18 +5186,19 @@ class RepoGitTools:
                 object.__setattr__(self._state, "interrupted_operation", None)
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+            bound_base = self._fetch_bound_base()
             previous = self._expected_head
             conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
             if conflict_resolution:
                 object.__setattr__(self._state, "conflict_merge", None)
                 merge_base = self._command((
-                    "merge-base", self._scope.observed_head_sha, self._state.checkout_lease.base_sha,
+                    "merge-base", self._scope.observed_head_sha, bound_base,
                 )).stdout.strip()
                 pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
-            receipt = self._interruption_receipt("merge", self._state.checkout_lease.base_sha)
+            receipt = self._interruption_receipt("merge", bound_base)
             try:
                 result = self._command(
-                    ("merge", "--no-edit", "--", self._state.checkout_lease.base_sha),
+                    ("merge", "--no-edit", "--", bound_base),
                     identity=True,
                 )
                 # A recovered candidate may already contain base but not the
@@ -5193,9 +5228,9 @@ class RepoGitTools:
                     raise
                 if conflict_resolution and self._command((
                     "rev-parse", "--verify", "MERGE_HEAD",
-                )).stdout.strip() == self._state.checkout_lease.base_sha:
+                )).stdout.strip() == bound_base:
                     object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                        previous, self._state.checkout_lease.base_sha, pr_paths, frozenset(unmerged),
+                        previous, bound_base, pr_paths, frozenset(unmerged),
                     ))
                 paths = ", ".join(repr(path) for path in sorted(unmerged))
                 raise GitRefusal(
@@ -5207,11 +5242,10 @@ class RepoGitTools:
             self._refresh_expected_head()
             self._record_local_head(previous)
             if conflict_resolution:
-                # The base may have advanced since GitHub reported conflicts.
                 # No per-path entries are needed for a clean merge, but retain
                 # the typed path boundary and the exact-head full-suite gate.
                 object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                    self._scope.observed_head_sha, self._state.checkout_lease.base_sha,
+                    self._scope.observed_head_sha, bound_base,
                     pr_paths, frozenset(),
                 ))
                 self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
@@ -5234,17 +5268,20 @@ class RepoGitTools:
                 )
             if self._has_in_progress_merge_or_rebase():
                 raise GitRefusal("rebase_continue_refused", "abort the interrupted rebase; continuation is not supported")
-            # A scope's base can move while the turn runs. Only the freshly
-            # fetched protected destination tip may become the rebase base.
+            # Automatic mergeability remediation must use the event's exact
+            # base. Other history-rewrite scopes retain their existing policy.
             if f"refs/heads/{self._scope.base_ref}" not in _PROTECTED_BRANCH_REFS:
                 raise GitRefusal("unverified_base", "rebase requires a protected base")
-            self._command((
-                "fetch", "--no-tags", "--no-recurse-submodules",
-                self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
-            ), network=True)
-            verified_base = self._command((
-                "rev-parse", "--verify", "FETCH_HEAD^{commit}",
-            )).stdout.strip().lower()
+            if self._scope.event_type == "pr_mergeability_rebase":
+                verified_base = self._fetch_bound_base()
+            else:
+                self._command((
+                    "fetch", "--no-tags", "--no-recurse-submodules",
+                    self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
+                ), network=True)
+                verified_base = self._command((
+                    "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+                )).stdout.strip().lower()
             ancestry = self._raw((
                 "merge-base", "--is-ancestor", self._scope.observed_base_sha,
                 verified_base,
@@ -8689,6 +8726,8 @@ def repo_merge(
     leg of the default suite must pass at the merge commit before pushing.
     After push, comment on each resolution
     and re-request review. Never rebase a conflicting scope.
+    If the base moved since the event, base_advanced_since_event names both
+    SHAs; wait for a fresh scope rather than merging an unbound revision.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 
@@ -8715,6 +8754,8 @@ def repo_rebase(
     `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`,
     `pr_mergeability_rebase`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
+    Automatic pr_mergeability_rebase uses the event's exact base; if it moves,
+    base_advanced_since_event requires a fresh event.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
