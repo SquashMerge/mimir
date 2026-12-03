@@ -180,7 +180,7 @@ def test_forge_surface_has_all_scoped_tools() -> None:
         "pr_file_content", "pr_checks", "pr_job_log", "ci_run_jobs", "ci_run",
         "ci_recent_runs", "pr_reviews", "pr_comments", "pr_review_requests",
         "pr_submit_review", "pr_inline_review_comment", "pr_comment",
-        "pr_edit_body", "issue_comment", "pr_rerequest_review",
+        "pr_edit_body", "pr_mark_ready", "issue_comment", "pr_rerequest_review",
         "unsupported_operation",
     ]
     assert all(callable(item.func) and callable(item.coroutine) for item in forge.FORGE_TOOLS)
@@ -205,16 +205,18 @@ def test_registered_forge_writes_all_publish_provenance() -> None:
             if (len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
                     and call.args[1].value == "/graphql"):
                 # GraphQL queries use POST without mutating GitHub. Exempt only
-                # a literal query operation, never a dynamic query or mutation.
+                # a literal query operation; mutations remain inventoried writes.
                 assert call.args[0].value == "POST", node.name
                 body = next(kw.value for kw in call.keywords if kw.arg == "body")
                 assert isinstance(body, ast.Dict), node.name
                 query = next(value for key, value in zip(body.keys, body.values)
                              if isinstance(key, ast.Constant) and key.value == "query")
                 assert isinstance(query, ast.Constant) and isinstance(query.value, str), node.name
-                assert query.value.lstrip().startswith("query("), node.name
-                assert "mutation" not in query.value, node.name
-                continue
+                operation = query.value.lstrip()
+                if operation.startswith("query("):
+                    assert "mutation" not in query.value, node.name
+                    continue
+                assert operation.startswith("mutation("), node.name
             if call.args[0].value != "GET":
                 mutations.add(node.name)
     assert mutations
