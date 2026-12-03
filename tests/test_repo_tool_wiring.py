@@ -1516,7 +1516,9 @@ def test_remediation_head_advancing_twice_does_not_remint_again(
     assert str(raised.value) == (
         f"repository checkout rejected: PR head advanced: scoped head {second_head} "
         f"is stale; fetched head is {third_head}; fatal: unable to access "
-        "'https://[REDACTED]@github.com/o/r/': rate limited"
+        "'https://[REDACTED]@github.com/o/r/': rate limited; "
+        "operator action required: inspect `mimir cultivate pr-lease recovery list` "
+        "and the retained lease, repair the reported condition or rebuild"
     )
     assert client.snapshot_calls == 2
     assert reminted_heads == [second_head]
@@ -1554,7 +1556,9 @@ def test_failed_remint_preserves_existing_stale_head_refusal(
     assert str(raised.value) == (
         f"repository checkout rejected: PR head advanced: scoped head "
         f"{old_scope.observed_head_sha} is stale; fetched head is {fresh_head}; "
-        "fatal: unable to access 'https://[REDACTED]@github.com/o/r/': rate limited"
+        "fatal: unable to access 'https://[REDACTED]@github.com/o/r/': rate limited; "
+        "operator action required: inspect `mimir cultivate pr-lease recovery list` "
+        "and the retained lease, repair the reported condition or rebuild"
     )
 
 

@@ -1235,6 +1235,56 @@ def test_unverified_recovery_list_derives_pr_from_evidence_not_leaf_number(
     assert entry["head"] == head and entry["status"] == "unverified"
 
 
+@pytest.mark.parametrize("conflicting_hint", ["sidecar", "pull_ref", "evidence", "lease"])
+def test_unverified_recovery_conflicting_pr_hints_do_not_attribute_or_notify(
+    tmp_path: Path, conflicting_hint: str,
+) -> None:
+    from mimir_cultivate.repository import _recovery_home, list_pr_lease_recovery
+
+    repo, scope, root, bundle, head = _reclaimed_repair(tmp_path)
+    other = replace(scope, pr_number=8)
+    create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    manifest = bundle.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    # Keep an explicit PR 7 sidecar hint, but make provenance unverified.
+    record["home"] = "unverified-home"
+    if conflicting_hint == "sidecar":
+        record["lease"]["pr_number"] = other.pr_number
+    elif conflicting_hint == "pull_ref":
+        _git(repo, "fetch", str(bundle), scope.destination_ref)
+        _git(repo, "update-ref", scope.destination_ref, head)
+        _git(repo, "update-ref", "refs/pull/8/head", head)
+        _git(repo, "bundle", "create", str(bundle), scope.destination_ref, "refs/pull/8/head")
+    elif conflicting_hint == "evidence":
+        evidence = Path(_recovery_home(root)) / "state/worklink/evidence"
+        evidence.mkdir(parents=True)
+        (evidence / "publication.json").write_text(json.dumps({
+            "branch": scope.head_ref, "pr_url": "https://github.com/owner/repo/pull/8",
+        }))
+    else:
+        create_pr_checkout_lease(other, owner=other.principal, lease_root=root)
+    manifest.write_text(json.dumps(record))
+    before = {p: p.read_bytes() for p in bundle.parent.iterdir() if p.is_file()}
+
+    entry, = list_pr_lease_recovery(root)
+    assert entry["status"] == "unverified"
+    assert entry["pull_request"] is None
+    assert entry["identity_hints_conflict"] is True
+    assert entry["head"] == head
+    assert before == {p: p.read_bytes() for p in bundle.parent.iterdir() if p.is_file()}
+
+    for target in (scope, other):
+        state = RepoReviewState(target)
+        lease, candidates = acquire_pr_checkout_lease(
+            target, owner=target.principal, lease_root=root, review_state=state,
+        )
+        assert candidates == ()
+        assert _git(lease.path, "rev-parse", "HEAD") == target.observed_head_sha
+        assert not any(item.get("reason") == "recovery_bundle_unverified"
+                       for item in state.checkout_recovery_notices)
+    assert before == {p: p.read_bytes() for p in bundle.parent.iterdir() if p.is_file()}
+
+
 def test_unverified_recovery_operator_journal_is_durable_without_server_logger(tmp_path: Path) -> None:
     from mimir_cultivate.repository import _log_operator_recovery_event
 

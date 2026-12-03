@@ -2132,9 +2132,17 @@ def test_preserved_notice_reaches_real_checkout_result(tmp_path: Path, monkeypat
             ToolRuntime(state={}, context=auth, config={}, stream_writer=lambda _: None,
                         tool_call_id="checkout", store=None),
         )
-    notice, = result["preserved_prior_work"]
+    notices = result["preserved_prior_work"]
+    assert len(notices) == 2
+    notice, = [item for item in notices if "ref" in item]
+    unverified, = [item for item in notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
     assert notice["ref"] == f"refs/worklink-lease/{scope.pr_number}/{lease.recovery_id}"
     assert Path(notice["bundle"]).is_file() and Path(notice["archive"]).is_file()
+    assert unverified["bundle_id"] == Path(notice["bundle"]).stem
+    assert "operator action required:" in unverified["message"]
+    assert f"restore --unverified {unverified['bundle_id']}" in unverified["message"]
+    assert result["candidate_commits"] == ()
     assert result["path"] != str(lease.path)
 
 
