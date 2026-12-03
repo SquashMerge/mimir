@@ -45,6 +45,8 @@ class RepositoryTestSuite:
     legs: tuple[RepositoryTestLeg, ...] = ()
     setup: tuple[RepositoryTestLeg, ...] = ()
     tier: str = "medium"
+    timeout_s: int = 1800
+    ci_gated: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,7 +246,7 @@ def _parse_test_suites(
             raise ValueError(f"{suite_label} must be a mapping")
         if "name" not in item:
             raise ValueError(f"{suite_label} missing required field(s): name")
-        if set(item) - {"name", "command", "legs", "setup", "default", "selector_prefixes", "selector_suffixes", "tier"}:
+        if set(item) - {"name", "command", "legs", "setup", "default", "selector_prefixes", "selector_suffixes", "tier", "timeout_s", "ci_gated"}:
             raise ValueError(f"{suite_label} contains unknown fields")
         if "command" not in item and "legs" not in item:
             raise ValueError(f"{suite_label} missing required field(s): command or legs")
@@ -315,7 +317,16 @@ def _parse_test_suites(
         tier = item.get("tier", "medium")
         if not isinstance(tier, str) or tier not in {"medium", "large"}:
             raise ValueError(f"{suite_label}.tier must be medium or large")
-        suites.append(RepositoryTestSuite(name, command, default, **selectors, **steps, tier=tier))
+        timeout_s = item.get("timeout_s", 1800)
+        if type(timeout_s) is not int or not 60 <= timeout_s <= 10800:
+            raise ValueError(f"{suite_label}.timeout_s must be an integer between 60 and 10800")
+        ci_gated = item.get("ci_gated", False)
+        if type(ci_gated) is not bool:
+            raise ValueError(f"{suite_label}.ci_gated must be a boolean")
+        suites.append(RepositoryTestSuite(
+            name, command, default, **selectors, **steps, tier=tier,
+            timeout_s=timeout_s, ci_gated=ci_gated,
+        ))
     return tuple(suites)
 
 
@@ -5555,6 +5566,7 @@ from .worklink.worker_client import StaleWorkerExecutorError
 #: high merely delays a report that something is wrong, while too low silently
 #: denies the agent any full-suite evidence of its own, which is what happened
 #: through nine review rounds on #1594.
+# Operator-declared suites may override this default with validated timeout_s.
 _TIMEOUT_SECONDS = 1800.0
 _LEASE_TIMEOUT_SECONDS = 14400
 _LEASE_KILL_GRACE_SECONDS = 10
@@ -5829,6 +5841,9 @@ class ProjectTestResult:
     failed_setup: str | None = None
     signal: str | None = None
     hint: str = ""
+    timeout_phase: str | None = None
+    timeout_s: float = _TIMEOUT_SECONDS
+    ci_gated: bool = False
 
 
 @dataclass(frozen=True)
@@ -5839,6 +5854,8 @@ class _ResolvedTestLeg:
     default_paths: tuple[str, ...] = ()
     is_setup: bool = False
     tier: str = "medium"
+    timeout_s: int = 1800
+    ci_gated: bool = False
 
 
 def _focused_rust(selected: tuple[str, ...], legs: tuple[_ResolvedTestLeg, ...]) -> bool:
@@ -6004,14 +6021,20 @@ def _configured_command(
     }
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
     resolved_legs = tuple(
-        replace(_resolve_test_leg(leg, root, env, selectors, legacy, source), tier=chosen.tier)
+        replace(
+            _resolve_test_leg(leg, root, env, selectors, legacy, source),
+            tier=chosen.tier, timeout_s=chosen.timeout_s, ci_gated=chosen.ci_gated,
+        )
         for leg in configured_legs
     )
     setup = tuple(
-        replace(_resolve_test_leg(step, root, env, (), legacy, source), is_setup=True, tier=chosen.tier)
+        replace(
+            _resolve_test_leg(step, root, env, (), legacy, source),
+            is_setup=True, tier=chosen.tier, ci_gated=chosen.ci_gated,
+        )
         for step in chosen.setup
     )
-    if chosen.legs or setup or chosen.tier != "medium":
+    if chosen.legs or setup or chosen.tier != "medium" or chosen.timeout_s != 1800 or chosen.ci_gated:
         return (*setup, *resolved_legs), env, source, chosen.name, chosen == default
     return resolved_legs[0].command, dict(resolved_legs[0].env), source, chosen.name, chosen == default
 
@@ -6615,12 +6638,12 @@ class RepoProjectTests:
         retained_scope: RetainedFactoryScope | None = None,
         runner: ContainedRunner = execute_contained,
         checkout_factory: CheckoutFactory = create_repo_test_checkout,
-        timeout: float = _TIMEOUT_SECONDS,
+        timeout: float | None = None,
         output_limit: int = _CAPTURE_BYTES,
     ) -> None:
         if (review_state is None) == (retained_scope is None):
             raise ValueError("exactly one repository scope is required")
-        if timeout <= 0 or output_limit <= 0:
+        if (timeout is not None and timeout <= 0) or output_limit <= 0:
             raise ValueError("project test timeout and output limit must be positive")
         self._state = review_state
         self._retained_scope = retained_scope
@@ -6962,10 +6985,13 @@ class RepoProjectTests:
                  stdout_relative, stderr_relative) = prepared_leg
                 try:
                     try:
-                        # Setup and legs share one run budget. Each acquired lease's
-                        # queue interval extends this deadline, not the run budget.
-                        if deadline is None:
-                            remaining = self._timeout
+                        # Each setup step has its own bound. Test legs share the
+                        # suite budget; lease queueing extends only that deadline.
+                        limit = self._timeout if self._timeout is not None else leg.timeout_s
+                        if leg.is_setup:
+                            remaining = limit
+                        elif deadline is None:
+                            remaining = limit
                             deadline = time.monotonic() + remaining
                         else:
                             remaining = deadline - time.monotonic()
@@ -6996,7 +7022,8 @@ class RepoProjectTests:
                                 result, queued = _lease_test_result(
                                     result, identifier, launched, time.monotonic(),
                                 )
-                                deadline += queued
+                                if not leg.is_setup:
+                                    deadline += queued
                     except ProjectTestRefusal:
                         raise
                     except StaleWorkerExecutorError as exc:
@@ -7051,6 +7078,7 @@ class RepoProjectTests:
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,
+                        "timeout_s": limit,
                         "pytest_summary": None if leg.is_setup else _pytest_terminal_summary(result.stdout),
                         "failing_node_ids": (
                             (pytest_failure_summary(result.stdout, node_inventory) or {})
@@ -7081,6 +7109,8 @@ class RepoProjectTests:
         )
         truncation = {
             "suite": suite_name,
+            "timeout_s": limit,
+            "ci_gated": leg.ci_gated,
             "output_limited": result.output_overflow or bool(stdout_return_dropped or stderr_return_dropped),
             "stdout_dropped_bytes": result.stdout_dropped_bytes,
             "stderr_dropped_bytes": result.stderr_dropped_bytes,
@@ -7126,6 +7156,16 @@ class RepoProjectTests:
                 git_context=_git_execution_context(),
                 stdout_path=stdout_relative,
                 stderr_path=stderr_relative,
+                timeout_phase=(
+                    "compile" if Path(command[0]).name == "cargo"
+                    and command[1:2] in {("build",), ("check",), ("clippy",)}
+                    else "unknown"
+                ),
+                hint=(
+                    f"this lane could not complete within {limit:g}s; it is not a failed check. "
+                    "Raise the suite's `timeout_s`, or rely on hosted CI for this lane, "
+                    "if operator guidance allows."
+                ),
             )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
@@ -7968,9 +8008,7 @@ async def _repo_test_unlocked(
                 if result["pytest_summary"] is None:
                     result.pop("pytest_summary")
                 result = _retained_result(runtime, retained, result)
-                result["remediation_guidance"] = _remediation_test_guidance(
-                    result["code"], scoped=bool(selectors),
-                )
+                result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
                 return result
         state = _state(runtime, repository, pull_request)
         result = asdict(
@@ -7993,13 +8031,14 @@ async def _repo_test_unlocked(
             return {
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
+                "ci_gated": result["ci_gated"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
                     "The summary lists failing node ids. Prefer reading the lease's test source "
                     "and rerunning selected ids. include_output=true reveals bounded raw output."
-                ),
+                ) + _advisory_test_guidance(result),
             }
-        result["remediation_guidance"] = _remediation_test_guidance(result["code"], scoped=bool(selectors))
+        result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
         return result
     except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
         if state is not None and (
@@ -8191,6 +8230,7 @@ async def _queue_repo_test_locked(
                 except (OSError, RuntimeError, ValueError):
                     registry.release_binding(binding)
         result.pop("failure_summary", None)
+        result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selected))
         if retained:
             result["evidence"] = False
             return result
@@ -8320,6 +8360,9 @@ async def repo_test(
     returns ``test_suite_selection_refused`` with the missing lane and the
     operator configuration gap; PR CI validates anything not declared.
     Suite setup runs once before the legs, without selectors or default paths.
+    Each setup step has its own 1800s bound; legs share the suite's timeout_s
+    (default 1800s). Operator-set ci_gated suites are locally advisory: hosted
+    CI covers the same lane. This is guidance, not permission to bypass policy.
     With a heavy-run lease and an agent channel, tests run in the background.
     A ``repo_test_complete`` turn delivers the bounded result (or folds it into
     this turn if still running). Comment that tests are queued, if appropriate,
@@ -8366,6 +8409,26 @@ async def repo_test(
         return await _repo_test_unlocked(
             repository, pull_request, selectors, runtime, suite, include_output,
         )
+
+
+def _advisory_test_guidance(result: dict[str, Any]) -> str:
+    if not result.get("ci_gated"):
+        return ""
+    return (
+        " Operator declares hosted CI covers this same lane (ci_gated: true); "
+        "the local run is advisory. Use hosted CI as the gate only if operator "
+        "guidance allows; this flag does not authorize publication or bypass policy."
+    )
+
+
+def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> str:
+    if result["code"] == "test_timeout" and result.get("timeout_phase"):
+        guidance = result["hint"]
+        if scoped:
+            guidance += " Hold publication: scoped tests must pass before pushing."
+    else:
+        guidance = _remediation_test_guidance(result["code"], scoped=scoped)
+    return guidance + _advisory_test_guidance(result)
 
 
 def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
@@ -9152,12 +9215,27 @@ def repository_test_suite_guidance(repository: str) -> str:
     return (
         f"Declared repo_test suites for {record.slug}: "
         + ", ".join(_declared_test_suite_names(record))
+        + ". " + _test_suite_ci_coverage(record)
         + ". Map a review's named lane or command to its matching declared suite "
         "and run repo_test(suite=<name>). If none matches, request that lane's "
         "suite name to obtain test_suite_selection_refused naming the missing "
         "suite: report this operator configuration gap in repositories.yaml, "
         "not unsupported_operation. PR CI validates anything not declared."
     )
+
+
+def _test_suite_ci_coverage(record: RepositoryConfig) -> str:
+    """Only explicit operator declarations assert hosted-CI parity."""
+    suites = {suite.name: suite for suite in record.test_suites}
+    coverage = []
+    for name in _declared_test_suite_names(record):
+        suite = suites.get(name)
+        coverage.append(
+            f"{name}: hosted CI covers the same lane; local run advisory (ci_gated: true)"
+            if suite is not None and suite.ci_gated else
+            f"{name}: hosted CI coverage not declared; local run not advisory"
+        )
+    return "Hosted CI lane coverage (operator-declared): " + "; ".join(coverage)
 
 
 def build_repo_test_tool() -> StructuredTool:
@@ -9173,7 +9251,9 @@ def build_repo_test_tool() -> StructuredTool:
     declarations = []
     for record in inventory.repositories:
         names = _declared_test_suite_names(record)
-        declarations.append(f"{record.slug}: {', '.join(names)}")
+        declarations.append(
+            f"{record.slug}: {', '.join(names)}. " + _test_suite_ci_coverage(record)
+        )
     if not declarations:
         return repo_test
     return repo_test.model_copy(update={

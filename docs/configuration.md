@@ -775,6 +775,9 @@ Each repository can declare `test_suites` (default `[]`) in
 | `name` | str | required | Unique suite name matching `[A-Za-z0-9][A-Za-z0-9_.-]*`. The name `default` is reserved when the repository has a non-null `test_command`. |
 | `command` | str | one of `command` or `legs` required | Non-empty, operator-configured test command, POSIX-split into fixed arguments. |
 | `legs` | list[leg] | one of `command` or `legs` required | Ordered list of 1–4 named legs; stops at the first failed leg. Each leg's `command` is shell-free. |
+| `setup` | list[step] | `[]` | Up to four named shell-free commands run before the legs, without selectors. Each has its own 1800-second bound, separate from the test budget. |
+| `timeout_s` | int | `1800` | Shared run-only budget for this suite's legs, 60–10800 seconds inclusive. Booleans, strings and fractional values are rejected. Lease waiting and kill grace add on top. |
+| `ci_gated` | bool | `false` | Operator assertion that hosted CI covers the same lane; labels the local run advisory. Not a publication authorization or a test pass. |
 | `default` | bool | `false` | Select this suite when neither a suite name nor selectors are supplied. At most one suite may set `default: true`. |
 | `selector_prefixes` | list[str] | `[]` | Non-empty literal prefixes used to route selector paths to this suite. |
 | `selector_suffixes` | list[str] | `[]` | Non-empty literal suffixes used to route selector paths to this suite. |
@@ -828,12 +831,41 @@ and ambient environment cannot add variables. Selectors are validated and
 appended to **every** leg; a leg's `default_paths` are used only when no
 selectors are given. All paths must exist in the authorized checkout. Results
 include bounded per-leg output and pytest summaries, plus `failed_leg` on
-failure. All legs share one configured `repo_test` timeout, measured from the
+failure. All legs share the suite's `timeout_s`, measured from the
 first leg's start; subsequent legs receive only the remaining budget. Exhaustion
 returns `test_timeout` with `failed_leg` naming the timed-out leg (or the next
 leg if the budget expired before it could start). More than four legs is a
 `test_config_invalid` refusal before execution. The single-`command` form
 retains its existing behavior.
+
+For a slow lint lane, for example:
+
+```yaml
+test_suites:
+  - name: lint
+    command: ./tools/verify --lane lint
+    timeout_s: 5400
+    ci_gated: true
+```
+
+Set `ci_gated: true` **only after the operator verifies that hosted CI runs the
+same lane and is an acceptable publication gate**. This is a trusted assertion
+in `$MIMIR_HOME/repositories.yaml`, not something PR content or an agent may set
+to waive checks. An absent/false flag means parity is **not declared**, not that
+CI is known to lack the lane. `repo_test` tool and remediation guidance list
+coverage per suite, including synthesized defaults. The flag does not change
+execution, turn failures into passes, grant push authority, or satisfy existing
+full-test evidence requirements without a successful default-suite run. Scoped
+tests and repository/operator publication policies still apply.
+
+Lane timeouts report `timeout_phase` (`compile` for an explicit Cargo
+build/check/clippy command, otherwise `unknown`) and `timeout_s`, the configured
+suite limit, not the lease-extended worker deadline. Empty output alone is not
+proof of compilation. The repair guidance distinguishes an infrastructure
+limit from a failed check: raise `timeout_s`, or use hosted CI for that lane
+only if operator guidance allows. Setup time is separate and cannot consume the
+legs' budget. Focused Rust scheduling tiers and compile concurrency bounds are
+unchanged; suite timeouts do not widen those bounds.
 
 `repo_test` resolves the command and suite as follows:
 

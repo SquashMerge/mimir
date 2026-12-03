@@ -1,0 +1,1 @@
+- Add per-suite `repo_test` timeouts, independent setup bounds, timeout diagnosis, and operator-declared hosted-CI advisory lane guidance.
