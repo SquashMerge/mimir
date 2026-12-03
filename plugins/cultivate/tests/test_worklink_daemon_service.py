@@ -590,8 +590,10 @@ async def test_supervisor_awaits_only_its_serve_child(tmp_path, monkeypatch):
     monkeypatch.setattr(service.os, "umask", lambda mode: masks.append(mode))
     stop = asyncio.Event()
     states = []
-    async def publish(paths, ids, *, down=False):
+    monitors = []
+    async def publish(paths, ids, *, down=False, zombie_monitor=None):
         states.append(down)
+        monitors.append(zombie_monitor)
         stop.set()
     monkeypatch.setattr(daemon_health, "inspect_and_publish", publish)
     create = asyncio.create_subprocess_exec
@@ -606,6 +608,8 @@ async def test_supervisor_awaits_only_its_serve_child(tmp_path, monkeypatch):
     assert len(owned) == 1 and owned[0].returncode is not None
     assert masks == [0o002]
     assert states == [False, True]
+    assert isinstance(monitors[0], daemon_health.ZombieMonitor)
+    assert monitors[0] is monitors[1]
 
 
 def test_login_exec_exact_native_command_private_password(tmp_path, monkeypatch, capsys):

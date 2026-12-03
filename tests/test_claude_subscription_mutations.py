@@ -76,7 +76,7 @@ MUTATIONS = (
         "unconditional-claude-install", CULTIVATE + "docker/base.sh",
         (('if [ "${MIMIR_WORKLINK_HOST:-opencode}" = claude_code ]; then', "if true; then"),),
         "tests/test_root_dockerfile.py::test_legacy_routes_do_not_install_claude[1]",
-        "assert len(installs) == int(enabled)",
+        "assert len(installs) == 2 * int(enabled)",
     ),
 )
 

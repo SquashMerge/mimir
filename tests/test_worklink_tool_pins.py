@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version
 import json
+import hashlib
 import re
 
 import pytest
@@ -20,6 +21,54 @@ from mimir.scaffold_docker import merge_opencode_config
 from mimir.plugins.discovery import PluginDiscoveryError
 
 
+OPENCODE_PIN_SITES = {
+    "plugins/cultivate/mimir_cultivate/worklink/tool_pins.py": r'OPENCODE_VERSION = "([^"]+)"',
+    "plugins/cultivate/mimir_cultivate/docker/base.sh": r"@opencode/cli@([0-9.]+)",
+    "plugins/cultivate/mimir_cultivate/defaults/skills/worklink-tool-pins/SKILL.md": r'(?s)name: opencode\b.*?pin: "([0-9.]+)"',
+    "docs/internal/WORKLINK.md": r'(?s)name: opencode\b.*?pin: "([0-9.]+)"',
+    "docs/configuration.md": r'pin: "([0-9.]+)"',
+}
+
+
+def _assert_opencode_sites(sources):
+    for path, pattern in OPENCODE_PIN_SITES.items():
+        versions = re.findall(pattern, sources[path])
+        assert versions and all(v == "2.4.3" for v in versions), path
+
+
+def test_every_opencode_pin_site_and_packaged_skill_bytes():
+    root = Path(__file__).resolve().parents[1]
+    _assert_opencode_sites({p: (root / p).read_text() for p in OPENCODE_PIN_SITES})
+    defaults = root / "plugins/cultivate/mimir_cultivate/defaults"
+    releases = json.loads((defaults / "skill_releases.json").read_text())
+    recorded = releases["2297-opencode-2.4.3"]["worklink-tool-pins"]
+    for path, digest in recorded.items():
+        assert hashlib.sha256((defaults / "skills/worklink-tool-pins" / path).read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("path", OPENCODE_PIN_SITES)
+def test_single_stale_opencode_pin_site_mutation_is_detected(path):
+    root = Path(__file__).resolve().parents[1]
+    sources = {p: (root / p).read_text() for p in OPENCODE_PIN_SITES}
+    _assert_opencode_sites(sources)
+    # Exercise the same assertion used above with each occurrence independently
+    # stale (configuration.md has two), not just an all-sites version change.
+    for match in re.finditer(OPENCODE_PIN_SITES[path], sources[path]):
+        if match.group(1) != "2.4.3":
+            continue
+        stale = sources[path][:match.start(1)] + "2.3.0" + sources[path][match.end(1):]
+        with pytest.raises(AssertionError, match=re.escape(path)):
+            _assert_opencode_sites({**sources, path: stale})
+
+
+def test_daemon_health_uses_canonical_pin_not_another_literal():
+    from mimir_cultivate.worklink import daemon_health
+    assert daemon_health.OPENCODE_VERSION == OPENCODE_VERSION == "2.4.3"
+    source = Path(daemon_health.__file__).read_text()
+    assert 'version != OPENCODE_VERSION' in source
+    assert 'version == OPENCODE_VERSION' in source
+
+
 def test_shipped_skill_example_matches_canonical_opencode_inventory() -> None:
     import yaml
 
@@ -28,7 +77,7 @@ def test_shipped_skill_example_matches_canonical_opencode_inventory() -> None:
     example = yaml.safe_load(skill.split("```yaml\n", 1)[1].split("```", 1)[0])
     entry = next(row for row in example["tool_pins"] if row["name"] == "opencode")
     pin = next(pin for pin in default_tool_pins() if pin.name == "opencode")
-    assert entry["pin"] == pin.pin == "2.3.0"
+    assert entry["pin"] == pin.pin == "2.4.3"
     assert entry["package"] == pin.package == "@opencode/cli"
     assert entry["smoke"] == pin.smoke == "opencode --version"
     assert "opencode-ai" not in skill
@@ -37,7 +86,7 @@ def test_shipped_skill_example_matches_canonical_opencode_inventory() -> None:
 
 def test_default_tool_pin_inventory_covers_distinct_executable_risk_surfaces() -> None:
     pins = {pin.name: pin for pin in default_tool_pins()}
-    assert pins["opencode"].pin == "2.3.0"
+    assert pins["opencode"].pin == "2.4.3"
 
     expected = {
         "chainlink", "mermaid-cli", "osv-scanner", "gogcli",

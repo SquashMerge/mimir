@@ -1480,6 +1480,8 @@ def test_status_factory_cli_shows_source_run_and_existing_columns(
     capsys: pytest.CaptureFixture[str], use_checkout: bool,
 ) -> None:
     import mimir_cultivate.worklink.control as control
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_health.daemon_health",
+                        lambda env: {"daemon_enabled": False})
 
     if not use_checkout:
         _write_status_factory_record(tmp_path, replace(status_factory_record, session_checkout=None))
@@ -1503,6 +1505,8 @@ def test_status_leaf_cli_output_is_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     import mimir_cultivate.worklink.control as control
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_health.daemon_health",
+                        lambda env: {"daemon_enabled": False})
 
     _state(tmp_path, 7, os.getpid(), ticks=process_start_ticks(os.getpid()),
            started_at=datetime.now(UTC) - timedelta(minutes=2))

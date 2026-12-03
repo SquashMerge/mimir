@@ -382,6 +382,13 @@ class WorkerClient:
 
     async def session_create(self, request: SessionRequest, *, timeout_s: int, pass_env: Mapping[str, str] | None = None,
                              git_settings: Sequence[tuple[str, str]] = ()) -> LaunchHandle:
+        """Admit via the executor, not the CLI's shell timeout contract.
+
+        Rechecked on OpenCode 2.4.3: IDs, environment replacement and queued
+        admission are unchanged (opencode_2_4_3/PROVENANCE.md). Since 2.3.1 a
+        shell tool timeout may background work; it is NOT session completion.
+        Observation/cancellation must still prove history/inbox quiescence.
+        """
         from dataclasses import asdict
         from .daemon_gate import prepare_daemon_health
         from .backends.base import SessionAdmissionError

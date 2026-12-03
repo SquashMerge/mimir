@@ -20,7 +20,7 @@ from unittest.mock import Mock, call
 import pytest
 
 FACTORY_VERSION = "0.14.3"
-OPENCODE_VERSION = "2.3.0"
+OPENCODE_VERSION = "2.4.3"
 from mimir.plugin_dockerfile import main as assemble_main, verify_pins
 
 DOCKERFILE = Path(__file__).resolve().parents[1] / "Dockerfile"
@@ -57,7 +57,7 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
 
     def normal(text: str) -> str:
         text = " ".join(text.replace("\\\n", " ").replace('"', "").replace("'", "").split())
-        return (text.replace("opencode-ai@1.18.21", "@opencode/cli@2.3.0 @openai/codex@0.139.0")
+        return (text.replace("opencode-ai@1.18.21", f"@opencode/cli@{OPENCODE_VERSION} @openai/codex@0.139.0")
                 .replace("opencode-feature-factory@", "opencode2-feature-factory@")
                 .replace("opencode-project-memory@0.1.0 opencode-openai-codex-auth@4.4.0 opencode-anthropic-auth@0.0.13",
                          "@devtheops/opencode-plugin-otel@2.1.0"))
@@ -74,9 +74,9 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
          "poppler-utils tesseract-ocr tesseract-ocr-eng libjemalloc2",
          "curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash -",
          "apt-get install -y --no-install-recommends nodejs",
-          "npm install --global --prefix /opt/mimir-opencode", "@opencode/cli@2.3.0", "@openai/codex@0.139.0",
+           "npm install --global --prefix /opt/mimir-opencode", f"@opencode/cli@{OPENCODE_VERSION}", "@openai/codex@0.139.0",
           "feature-factory@${FACTORY_VERSION}", "opencode2-feature-factory@${FACTORY_VERSION}",
-          "@devtheops/opencode-plugin-otel@2.1.0", "apt-get clean", "rm -rf /var/lib/apt/lists/*"),
+           "apt-get clean", "rm -rf /var/lib/apt/lists/*"),
         ("groupadd --gid 1001 mimir", "groupadd --gid 1002 worklink",
          "useradd --create-home --uid 1001 --gid mimir --groups worklink --shell /bin/bash mimir",
          "useradd --no-create-home --uid 1002 --gid worklink --home-dir /nonexistent --shell /usr/sbin/nologin worklink",
@@ -173,6 +173,15 @@ def test_trusted_fragment_preserves_pre_extraction_instruction_contract() -> Non
                               for step in expected_steps]
             # The container-owned Codex login uses a pinned CLI in the image.
             expected_steps = [normal(step) for step in expected_steps]
+            # The headless factory now installs separately without its optional
+            # TUI peers. Runtime/telemetry still use normal peer resolution.
+            npm_index = next(i for i, step in enumerate(expected_steps) if step.startswith("npm install "))
+            expected_steps[npm_index:npm_index + 1] = [
+                f"npm install --global --prefix /opt/mimir-opencode @opencode/cli@{OPENCODE_VERSION} "
+                "@openai/codex@0.139.0 @devtheops/opencode-plugin-otel@2.1.0",
+                "npm install --global --prefix /opt/mimir-opencode --legacy-peer-deps "
+                "feature-factory@${FACTORY_VERSION} opencode2-feature-factory@${FACTORY_VERSION}",
+            ]
         if name == "executor.sh":
             # Intentional post-extraction changes, each pinned exactly:
             # 0. The executor never embeds; filter the controller-only extra.
@@ -1335,12 +1344,17 @@ def test_legacy_routes_do_not_install_claude(tmp_path, enabled):
     result, commands = _run_toolchain_script(tmp_path, "opencode", enabled, "0")
     assert result.returncode == 0, result.stderr
     installs = [argv for argv in commands if argv[0] == "npm"]
-    assert len(installs) == int(enabled)
+    assert len(installs) == 2 * int(enabled)
     assert not any("claude" in " ".join(argv) for argv in commands)
     if enabled == "1":
-        assert installs[0][4:] == [str(tmp_path / "opt/mimir-opencode"), f"@opencode/cli@{OPENCODE_VERSION}",
-                                  "@openai/codex@0.139.0", f"feature-factory@{FACTORY_VERSION}",
-                                  f"opencode2-feature-factory@{FACTORY_VERSION}", "@devtheops/opencode-plugin-otel@2.1.0"]
+        assert installs == [
+            ["npm", "install", "--global", "--prefix", str(tmp_path / "opt/mimir-opencode"),
+             f"@opencode/cli@{OPENCODE_VERSION}", "@openai/codex@0.139.0",
+             "@devtheops/opencode-plugin-otel@2.1.0"],
+            ["npm", "install", "--global", "--prefix", str(tmp_path / "opt/mimir-opencode"),
+             "--legacy-peer-deps", f"feature-factory@{FACTORY_VERSION}",
+             f"opencode2-feature-factory@{FACTORY_VERSION}"],
+        ]
 
 
 @pytest.mark.parametrize("host,opencode,claude", [
@@ -1376,6 +1390,8 @@ def test_opencode_build_arg_installs_pinned_runtime() -> None:
 
 def test_root_factory_install_resolves_both_packages_to_pinned_version(tmp_path: Path) -> None:
     """Execute the root RUN and its real fragment, recording npm without Docker."""
+    import json
+
     root = DOCKERFILE.read_text()
     match = re.search(r"(?m)^ARG FACTORY_VERSION=(\S+)$", root)
     assert match is not None
@@ -1387,7 +1403,9 @@ def test_root_factory_install_resolves_both_packages_to_pinned_version(tmp_path:
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
     npm = bin_dir / "npm"
-    npm.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$NPM_LOG"\n')
+    npm.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                   "with open(os.environ['NPM_LOG'], 'a') as out:\n"
+                   " out.write(json.dumps(sys.argv[1:]) + '\\n')\n")
     npm.chmod(0o755)
     source = ROOT / "plugins/cultivate/mimir_cultivate/docker/base.sh"
     local = tmp_path / "base.sh"
@@ -1402,11 +1420,12 @@ def test_root_factory_install_resolves_both_packages_to_pinned_version(tmp_path:
         capture_output=True, text=True, timeout=5,
     )
     assert result.returncode == 0, result.stderr
-    assert log.read_text().splitlines() == [
-        "install", "--global", "--prefix", "/opt/mimir-opencode",
-        f"@opencode/cli@{OPENCODE_VERSION}", "@openai/codex@0.139.0",
-        "feature-factory@0.14.3", "opencode2-feature-factory@0.14.3",
-        "@devtheops/opencode-plugin-otel@2.1.0",
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        ["install", "--global", "--prefix", "/opt/mimir-opencode",
+         f"@opencode/cli@{OPENCODE_VERSION}", "@openai/codex@0.139.0",
+         "@devtheops/opencode-plugin-otel@2.1.0"],
+        ["install", "--global", "--prefix", "/opt/mimir-opencode", "--legacy-peer-deps",
+         f"feature-factory@{FACTORY_VERSION}", f"opencode2-feature-factory@{FACTORY_VERSION}"],
     ]
 
 
