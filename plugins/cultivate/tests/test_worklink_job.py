@@ -1084,6 +1084,143 @@ async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path, monkeypa
             await jobs.session_jobs(controller.path, sid, close=True)
 
 
+@pytest.fixture
+async def watchdog_controller(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions
+
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    # Whole seconds make the millisecond-boundary assertions deterministic.
+    clock = [int(time.time())]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, tmp_path / "controller.json",
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build",
+                                   (f"{sys.executable} *",)),
+            issue_id=2310, attempt=1, generation="unit", checkout=tmp_path,
+            environment={"PATH": os.environ["PATH"], "HOME": str(home)}, timeout_s=3600,
+        )
+        try:
+            yield controller, daemon, clock
+        finally:
+            await jobs.session_jobs(controller.path, controller.record.opencode_session_id, close=True)
+
+
+async def test_worklink_job_watchdog_does_not_arm_on_healthy_service(watchdog_controller):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    sid = controller.record.opencode_session_id
+    messages = list(daemon.sessions[sid].messages)
+    for _ in range(3):
+        outcome = await controller.observe()
+        assert outcome.execution_state == "started" and outcome.error is None
+        assert controller.record.job_down_since_ms == 0
+        assert controller.record.job_progress_at_ms == 0
+        assert controller.record.job_service_failure is None
+        assert daemon.sessions[sid].active
+        clock[0] += IDLE_WINDOW_MS // 1000 + 1
+    assert daemon.sessions[sid].messages == messages
+    assert not any(path.endswith("/interrupt") for _, path, _, _ in daemon.requests)
+
+
+async def test_worklink_job_watchdog_tool_only_progress_then_expiry(watchdog_controller, monkeypatch):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    sid = controller.record.opencode_session_id
+    session_jobs = jobs.session_jobs
+
+    async def unavailable(*args, close=False, **kwargs):
+        if close:
+            return await session_jobs(*args, close=True, **kwargs)
+        raise jobs.JobServiceUnavailable("fixture transport unavailable")
+
+    monkeypatch.setattr(jobs, "session_jobs", unavailable)
+    assert (await controller.observe()).error is None
+    edits = controller.record.job_edit_signature
+    logs = controller.record.job_log_signature
+    down_since = controller.record.job_down_since_ms
+    assert down_since == clock[0] * 1000
+    assert edits and logs
+    for index in range(3):
+        previous = controller.record.job_progress_signature
+        clock[0] += IDLE_WINDOW_MS // 1000 - 1
+        daemon.activity(sid, clock[0] * 1000)
+        daemon.sessions[sid].messages[-1]["content"].append({
+            "type": "tool", "id": f"owned-read-{index}", "name": "read",
+            "state": {"status": "running", "input": {}, "metadata": {}},
+            "time": {"created": clock[0] * 1000},
+        })
+        outcome = await controller.observe()
+        assert outcome.execution_state == "started" and outcome.error is None
+        assert controller.record.job_progress_at_ms == clock[0] * 1000
+        assert controller.record.job_progress_signature != previous
+        assert controller.record.job_down_since_ms == down_since
+        # Neither checkout edits nor owned job logs can mask ignored tools.
+        assert controller.record.job_edit_signature == edits
+        assert controller.record.job_log_signature == logs
+    latest = controller.record.job_progress_at_ms
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == latest
+    clock[0] += 2
+    outcome = await controller.observe()
+    assert outcome.error.type == "job_service_idle"
+    assert outcome.execution_state == "incomplete"
+    assert not daemon.sessions[sid].active
+
+
+async def test_worklink_job_watchdog_recovery_restarts_outage_window(watchdog_controller, monkeypatch):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    session_jobs = jobs.session_jobs
+    down = True
+
+    async def service_health(*args, close=False, **kwargs):
+        if down and not close:
+            raise jobs.JobServiceUnavailable("fixture transport unavailable")
+        return await session_jobs(*args, close=close, **kwargs)
+
+    monkeypatch.setattr(jobs, "session_jobs", service_health)
+    assert (await controller.observe()).error is None
+    first_outage = controller.record.job_progress_at_ms
+    assert first_outage == clock[0] * 1000
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == first_outage
+    down = False
+    assert (await controller.observe()).error is None
+    assert controller.record.job_down_since_ms == 0
+    assert controller.record.job_progress_at_ms == 0
+    assert controller.record.job_progress_signature == ""
+    assert controller.record.job_edit_signature == ""
+    assert controller.record.job_log_signature == ""
+    controller = SessionController.recover(
+        controller.client, controller.path, generation="unit", checkout=Path(controller.record.checkout_path))
+    assert controller.record.job_down_since_ms == 0
+    assert controller.record.job_progress_at_ms == 0
+    # The second outage begins beyond the ORIGINAL expiry, without any new
+    # tool, log or checkout progress. Recovery alone must grant a fresh window.
+    clock[0] += 2
+    down = True
+    outcome = await controller.observe()
+    assert outcome.execution_state == "started" and outcome.error is None
+    second_outage = clock[0] * 1000
+    assert second_outage - first_outage > IDLE_WINDOW_MS
+    assert controller.record.job_down_since_ms == second_outage
+    assert controller.record.job_progress_at_ms == second_outage
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == second_outage
+    clock[0] += 2
+    outcome = await controller.observe()
+    assert outcome.error.type == "job_service_idle"
+    assert not daemon.sessions[controller.record.opencode_session_id].active
+
+
 @pytest.mark.parametrize("clean", [True, False, "downstream"])
 async def test_worklink_job_dead_service_watchdog_progress_and_recovery(tmp_path, monkeypatch, clean):
     from mimir_cultivate.worklink import daemon_sessions, job_watchdog
