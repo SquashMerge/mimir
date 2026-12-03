@@ -26,6 +26,7 @@ from mimir.tool_descriptors import (
 from mimir.plugins.registry import TrustedScopeConstructors
 
 if TYPE_CHECKING:
+    from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
 
 
@@ -526,7 +527,9 @@ def _live_base_sha(repo: str, base_ref: str) -> str | None:
     return None
 
 
-def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope | None:
+def issue_repo_scope(
+    *, is_remediation: bool, **fields: object,
+) -> RepoPRActionScope | RepoPRScopeResolution:
     """Preserve remediation grants, including body edits on others' PRs.
 
     CI-only repairs exclude edit/re-request grants unless an own PR has an
@@ -540,7 +543,23 @@ def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionS
     ):
         base = _live_base_sha(fields["canonical_repo"], fields["base_ref"])
         if base is None:
-            return None
+            from mimir.access_control import RepoPRScopeResolution
+            from mimir.event_logger import log_event_sync
+
+            try:
+                log_event_sync(
+                    "github_base_tip_unavailable",
+                    repo=fields["canonical_repo"], number=fields["pr_number"],
+                    base_ref=fields["base_ref"], trigger_event_type=fields["event_type"],
+                )
+            except RuntimeError:
+                # Standalone callers may not initialize the process logger.
+                pass
+            return RepoPRScopeResolution(refusal_reason=(
+                "pull-request operation deferred: live base tip for "
+                f"{fields['base_ref']} unavailable; the next event for this PR "
+                "re-resolves it (no action needed)"
+            ))
         fields["observed_base_sha"] = base
     own_remediation = (
         is_remediation

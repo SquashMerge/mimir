@@ -240,7 +240,72 @@ def test_server_discovered_remediation_resolves_tip_at_issuance(
     issued = policy.issue_repo_scope(is_remediation=True, **fields)
     assert issued.observed_base_sha == "c" * 40 != scope.observed_base_sha
     monkeypatch.setattr("mimir.pollers._github_api_attestation", lambda *args: None)
-    assert policy.issue_repo_scope(is_remediation=True, **fields) is None
+    refused = policy.issue_repo_scope(is_remediation=True, **fields)
+    assert isinstance(refused, access_control.RepoPRScopeResolution)
+    assert refused.scope is None
+    assert refused.refusal_reason == (
+        "pull-request operation deferred: live base tip for main unavailable; "
+        "the next event for this PR re-resolves it (no action needed)"
+    )
+
+
+@pytest.mark.parametrize("event_type", [
+    "heartbeat_pr_maintenance", "pr_changes_requested_stale", "pr_ci_failure", "pr_review",
+])
+@pytest.mark.parametrize("unavailable", [None, (503, {}), (200, _tip("c" * 40, "other"))])
+def test_scope_resolution_defers_with_recovery_reason_then_reissues_live_tip(
+    tmp_path, monkeypatch, provider_test_identities, event_type, unavailable,
+):
+    _, _, scope, _ = _repo_scope_and_state(tmp_path)
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", scope.principal)
+    monkeypatch.setattr(
+        access_control, "_canonical_repo_binding_resolution",
+        lambda repo: access_control.RepoBindingResolution(
+            (scope.canonical_root, scope.canonical_origin), (scope.canonical_root,), 1,
+        ),
+    )
+    attestation = unavailable
+    reads, events = [], []
+
+    def attest(endpoint, token):
+        reads.append(endpoint)
+        return attestation
+
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", attest)
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda kind, **payload: events.append((kind, payload)),
+    )
+    snapshot = dict(
+        provenance="server_discovered", repo=scope.canonical_repo,
+        principal=scope.principal, event_type=event_type, number=scope.pr_number,
+        head_repo=scope.head_repo, head_remote=scope.head_remote,
+        head_ref=scope.head_ref, head_sha=scope.observed_head_sha,
+        base_ref=scope.base_ref, base_sha=scope.observed_base_sha,
+        review_state="CHANGES_REQUESTED",
+    )
+    refused = access_control._repo_pr_scope_resolution(**snapshot)
+    assert isinstance(refused, access_control.RepoPRScopeResolution)
+    assert refused.scope is None  # A valid but stale payload base cannot authorize a scope.
+    assert refused.refusal_reason == (
+        "pull-request operation deferred: live base tip for main unavailable; "
+        "the next event for this PR re-resolves it (no action needed)"
+    )
+    assert events == [("github_base_tip_unavailable", dict(
+        repo=scope.canonical_repo, number=scope.pr_number,
+        base_ref=scope.base_ref, trigger_event_type=event_type,
+    ))]
+
+    # Reuse the identical PR snapshot: recovery must not require a new PR head/base.sha.
+    attestation = (200, _tip("c" * 40))
+    recovered = access_control._repo_pr_scope_resolution(**snapshot)
+    assert recovered.refusal_reason is None
+    assert isinstance(recovered.scope, policy.RepoPRActionScope)
+    assert recovered.scope.observed_base_sha == "c" * 40 != snapshot["base_sha"]
+    assert recovered.scope.observed_head_sha == snapshot["head_sha"]
+    assert recovered.scope.pr_number == scope.pr_number
+    assert reads == [f"repos/{scope.canonical_repo}/git/ref/heads/main"] * 2
+    assert len(events) == 1
 
 
 @pytest.mark.parametrize("event_type", ["pr_mergeability_conflicting", "pr_mergeability_rebase"])
