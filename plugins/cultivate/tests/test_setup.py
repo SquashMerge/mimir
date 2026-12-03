@@ -1101,6 +1101,8 @@ def test_setup_is_idempotent_and_keeps_secrets_out_of_output(tmp_path, monkeypat
             return json.dumps({'ok': True, 'daemon_enabled': True})
         if argv[-3:] == ["ps", "-q", "agent"]:
             return "b" * 64
+        if argv[-4:] == ["mimir", "worklink", "status", "--json"]:
+            raise installer._CommandFailed("old agent", "mimir: error: unrecognized arguments: --json")
         if argv[-3:] == ["mimir", "worklink", "status"]:
             return "No Worklink leaf runs or labeled issues."
         if argv[-1] == installer._PR_LEASE_PROBE:
@@ -1212,7 +1214,7 @@ def test_setup_is_idempotent_and_keeps_secrets_out_of_output(tmp_path, monkeypat
     assert "worklink-daemon:/var/lib/mimir-worklink/daemon" in compose["services"]["agent"]["volumes"]
     assert any('MIMIR_VERSION=' + VERSION in part for argv in calls for part in argv)
     assert sum("docker" == argv[0] and "exec" in argv and argv[-1] != installer._OPENCODE_DAEMON_PROBE
-               for argv in calls) == 2  # idle probes on the rerun
+               for argv in calls) == 3  # JSON attempt, legacy status and lease probes on the rerun
     assert sum("-f" in argv and "compose.provision.yml" in argv for argv in calls) == 2
     assert all(argv[argv.index('--user') + 1] == '1001:1001' for argv in calls
                if 'compose.provision.yml' in argv)
@@ -1333,6 +1335,10 @@ def setup_environment(tmp_path, monkeypatch):
             return 'ok' if installer._codex_auth_valid(deploy / 'codex' / 'auth.json') else 'missing'
         if argv[-3:] == ['ps', '-q', 'agent']:
             return 'b' * 64 if state['running'] else ''
+        if argv[-4:] == ['mimir', 'worklink', 'status', '--json']:
+            if 'status_json' in state:
+                return state['status_json']
+            raise installer._CommandFailed("old agent", "mimir: error: unrecognized arguments: --json")
         if argv[-3:] == ['mimir', 'worklink', 'status']:
             return state['status']
         if argv[-1] == installer._PR_LEASE_PROBE:
@@ -2266,10 +2272,14 @@ def test_changed_verified_wheel_refused_before_build(upgrade_setup):
     pytest.param('  disagreement: tracker labels differ', id='disagreement'),
     pytest.param('  future annotation: additional issue details', id='generic-annotation'),
 ])
-def test_upgrade_allows_clean_worklink_status_annotations(upgrade_setup, annotation):
+@pytest.mark.parametrize('preamble', [
+    '',
+    'OpenCode daemon: ready zombies=0\n  opencode-pty parent_pid=321 zombies=0\n',
+])
+def test_upgrade_allows_clean_worklink_status_annotations(upgrade_setup, annotation, preamble):
     deploy, args, state, calls, invoke = upgrade_setup
     args.mimir_version = '1.0.1'
-    state['status'] = ('ISSUE  STATE       ATTEMPT\n'
+    state['status'] = (preamble + 'ISSUE  STATE       ATTEMPT\n'
                        '42     clean       1\n' + annotation)
 
     invoke()
@@ -2279,6 +2289,122 @@ def test_upgrade_allows_clean_worklink_status_annotations(upgrade_setup, annotat
     assert any(argv[-1] == installer._PR_LEASE_PROBE for argv in calls)
     assert any(argv == ['docker', 'compose', 'up', '-d', 'agent'] for argv in calls)
     assert json.loads((deploy / 'manifest.json').read_text())['mimir_version'] == '1.0.1'
+
+
+@pytest.mark.parametrize('preamble', [
+    '',
+    'OpenCode daemon: ready zombies=0\n  opencode-pty parent_pid=321 zombies=0\n',
+])
+@pytest.mark.parametrize('status', [
+    'No Worklink leaf runs or labeled issues.',
+    'ISSUE  STATE       ATTEMPT\n7 failed 1\n  active incident: retained',
+    'ISSUE  STATE       ATTEMPT\n7 clean 1',
+])
+def test_in_flight_legacy_idle_status(tmp_path, capsys, preamble, status):
+    calls = []
+
+    def run(argv, *, cwd):
+        assert cwd == tmp_path
+        calls.append(argv)
+        if argv[-1] == '--json':
+            raise installer._CommandFailed("old agent", "mimir: error: unrecognized arguments: --json\n")
+        if argv[-1] == 'status':
+            return preamble + status
+        assert argv[-1] == installer._PR_LEASE_PROBE
+        return '[]'
+
+    installer._check_in_flight(tmp_path, run)
+
+    assert len(calls) == 3
+    assert calls[0] == calls[1] + ['--json']
+    output = capsys.readouterr().out
+    assert ('Retained Worklink work (not in flight): #7 (failed)' in output) == ('7 failed' in status)
+    assert 'opencode-pty' not in output
+
+
+@pytest.mark.parametrize('preamble', [
+    '',
+    'OpenCode daemon: ready zombies=0\n  opencode-pty parent_pid=321 zombies=0\n',
+])
+def test_in_flight_legacy_busy_status(tmp_path, preamble):
+    def run(argv, *, cwd):
+        if argv[-1] == '--json':
+            raise installer._CommandFailed("old agent", "mimir: error: unrecognized arguments: --json")
+        if argv[-1] == 'status':
+            return preamble + 'ISSUE  STATE       ATTEMPT\n7 clean 1\n42 running 1'
+        return '[]'
+
+    with pytest.raises(installer.SetupError, match=r'Agent is busy: Worklink #42 \(running\)'):
+        installer._check_in_flight(tmp_path, run)
+
+
+@pytest.mark.parametrize('payload', [
+    [],
+    [{'issue_id': 7, 'classification': 'clean'}],
+    [{'issue_id': 7, 'classification': 'failed'}],
+])
+def test_upgrade_prefers_json_worklink_status(upgrade_setup, payload):
+    deploy, args, state, calls, invoke = upgrade_setup
+    state['status_json'] = json.dumps(payload)
+    state['status'] = 'must not read legacy status'
+    invoke()
+    assert any(argv[-4:] == ['mimir', 'worklink', 'status', '--json'] for argv in calls)
+    assert not any(argv[-3:] == ['mimir', 'worklink', 'status'] for argv in calls)
+    assert any(argv[-1] == installer._PR_LEASE_PROBE for argv in calls)
+    assert any(argv == ['docker', 'compose', 'up', '-d', 'agent'] for argv in calls)
+
+
+@pytest.mark.parametrize('classification', ['running', 'unknown', 'future-state'])
+def test_in_flight_json_busy_status(tmp_path, classification):
+    def run(argv, *, cwd):
+        if argv[-1] == '--json':
+            return json.dumps([{'issue_id': 42, 'classification': classification}])
+        assert argv[-1] == installer._PR_LEASE_PROBE
+        return '[]'
+
+    with pytest.raises(installer.SetupError, match=rf'Agent is busy: Worklink #42 \({classification}\)'):
+        installer._check_in_flight(tmp_path, run)
+
+
+@pytest.mark.parametrize('output', [
+    '', 'garbage', '{}', 'null', '[null]', '[[]]', '[{}]',
+    '[{"issue_id": true, "classification": "clean"}]',
+    '[{"issue_id": -1, "classification": "clean"}]',
+    '[{"issue_id": "7", "classification": "clean"}]',
+    '[{"issue_id": null, "classification": "unknown"}]',
+    '[{"issue_id": 7}]',
+    '[{"issue_id": 7, "classification": null}]',
+    '[{"issue_id": 7, "classification": ""}]',
+    '[{"issue_id": 7, "classification": "clean"}, {}]',
+])
+def test_in_flight_json_malformed_status_never_falls_back(tmp_path, output):
+    calls = []
+
+    def run(argv, *, cwd):
+        calls.append(argv)
+        assert argv[-1] == '--json'
+        return output
+
+    with pytest.raises(installer.SetupError, match='Cannot read Worklink status'):
+        installer._check_in_flight(tmp_path, run)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('output', [
+    'connection refused',
+    'error: Worklink status unavailable',
+    'mimir: error: unrecognized arguments: --other',
+])
+def test_in_flight_status_failure_never_falls_back(tmp_path, output):
+    calls = []
+
+    def run(argv, *, cwd):
+        calls.append(argv)
+        raise installer._CommandFailed("status failed", output)
+
+    with pytest.raises(installer.SetupError, match='status failed'):
+        installer._check_in_flight(tmp_path, run)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize('classification', [
@@ -2364,6 +2490,14 @@ def test_upgrade_refuses_in_flight_before_stop(upgrade_setup, activity, detail, 
     pytest.param('status', 'ISSUE  STATE       ATTEMPT\nunknown clean 1', id='nonnumeric-status-row'),
     pytest.param('status', 'Error: Worklink status unavailable', id='unexpected-status-output'),
     pytest.param('status', '', id='empty-status-output'),
+    pytest.param('status', 'OpenCode daemon: ready zombies=0\n  opencode-pty parent_pid=321 zombies=0',
+                 id='preamble-without-table'),
+    pytest.param('status', 'OpenCode daemon: ready zombies=0\n'
+                 'ISSUE  STATE       ATTEMPT\n7 clean 1\n42', id='preamble-short-status-row'),
+    pytest.param('status', 'OpenCode daemon: ready zombies=0\n'
+                 'ISSUE  STATE       ATTEMPT\nunknown clean 1', id='preamble-nonnumeric-status-row'),
+    pytest.param('status', 'No Worklink leaf runs or labeled issues.\n42 running 1',
+                 id='empty-state-with-unexpected-row'),
     pytest.param('leases', 'Error: lease registry unavailable', id='non-json-leases'),
     pytest.param('leases', '', id='empty-lease-output'),
     pytest.param('leases', '{}', id='non-list-leases'),
@@ -2384,6 +2518,7 @@ def test_upgrade_refuses_unreadable_activity_before_mutation_until_forced(upgrad
     # Only read-only probes may run: no stop, up, restart, build or provision.
     expected_calls = [
         ['docker', 'compose', 'ps', '-q', 'agent'],
+        ['docker', 'compose', 'exec', '-T', '-u', 'mimir', 'agent', 'mimir', 'worklink', 'status', '--json'],
         ['docker', 'compose', 'exec', '-T', '-u', 'mimir', 'agent', 'mimir', 'worklink', 'status'],
     ]
     if probe == 'leases':
