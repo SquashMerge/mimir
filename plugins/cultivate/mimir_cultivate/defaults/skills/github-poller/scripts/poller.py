@@ -2864,8 +2864,8 @@ def _check_own_changes_requested(
     this preserves a bounded series without making queue loss permanently
     silence an unresolved PR. A head or consumed base change starts a fresh
     attempt budget, excluding outcomes/refusals for the old base. Refused turns
-    never charge attempts; self-clearing refusals retain the ordinary cadence,
-    not a failure cap that can hide a now-successful retry.
+    never charge attempts; self-clearing refusals retry at the ordinary cadence
+    up to the refusal cap for unchanged head/base, then re-arm after 24 hours.
     Legacy entries migrate quietly as one prior attempt with
     ``last_reminded_at=now`` so deployment does not produce a reminder storm.
     Cleanup remains rebuild-on-every-poll: closed, merged, fixed, and
@@ -3098,12 +3098,19 @@ def _check_own_changes_requested(
         if latest_refusal_at:
             refused_at = _parse_utc_datetime(latest_refusal_at)
             refusal_classification = _classify_refusal_reasons(refusal_reasons)
-            suppress_until_backstop = refusal_classification == _REFUSAL_OPERATOR_GATED
+            refusal_series_gave_up = (
+                refusal_classification == _REFUSAL_SELF_CLEARING
+                and self_clearing_refusals >= REVIEW_REQUEST_MAX_ATTEMPTS
+            )
+            suppress_until_backstop = (
+                refusal_classification == _REFUSAL_OPERATOR_GATED
+                or refusal_series_gave_up
+            )
             if refused_at is not None and suppress_until_backstop and (
                 observed_at - refused_at < CHANGES_REQUESTED_GAVE_UP_BACKSTOP
             ):
-                # Operator faults stay quiet. A self-clearing refusal must
-                # never park the retry that can observe its recovery.
+                # Bound repeated refusals for unchanged facts. Fresh head/base
+                # observations already exclude the old series above.
                 new[key] = {
                     "head_sha": head_sha,
                     "base_sha": base_sha,
@@ -3112,6 +3119,11 @@ def _check_own_changes_requested(
                     **({"rearmed_at": recovery_after} if recovery_after else {}),
                 }
                 continue
+            if refused_at is not None and refusal_series_gave_up:
+                # Daily re-arm starts a fresh refusal series without charging
+                # refused outcomes against the delivered-attempt budget.
+                recovery_after = observed_at_iso
+
         eligible_after = max(
             timedelta(0),
             reminder_interval - CHANGES_REQUESTED_REMINDER_SLACK,
