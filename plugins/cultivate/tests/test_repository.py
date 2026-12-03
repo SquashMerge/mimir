@@ -1678,20 +1678,19 @@ def test_divergent_unique_work_is_preserved_and_fresh_lease_acquired(
 def test_repo_rebase_records_unpublished_replay_and_next_turn_discards_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    # Consume the live base before issuance/checkout. Moving it afterwards is a
+    # base_advanced_since_event refusal, not a successful replay to record.
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, advance_base=True)
     lease = state.checkout_lease
-    _git(source, "checkout", "-q", "main")
-    (source / "base-update.txt").write_text("advanced base\n")
-    _git(source, "add", "base-update.txt")
-    _git(source, "commit", "-qm", "advance base")
-    advanced = _git(source, "rev-parse", "HEAD")
-    _git(source, "push", "-q", "origin", "HEAD:main")
+    advanced = scope.observed_base_sha
     from mimir.plugins.core import policy_scope
     with policy_scope(load_plugins(enable="cultivate").policy):
         repository.RepoGitTools(
             state, auth_context=_lineage_turn(scope, state),
         ).execute(repository.GitRebase())
     rebased = _git(lease.path, "rev-parse", "HEAD")
+    assert rebased != scope.observed_head_sha
+    assert _git(lease.path, "merge-base", "HEAD", advanced) == advanced
     assert json.loads((lease.path / repository._METADATA).read_text())["lineage"][rebased] is True
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     next_scope = replace(scope, observed_base_sha=advanced, event_type="pr_review_requested")
