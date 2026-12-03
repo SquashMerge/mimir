@@ -1,0 +1,261 @@
+"""Exact continuation ownership and ordinary-event admission liveness."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+import json
+import os
+
+import pytest
+
+from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
+from mimir_cultivate.worklink.claims import ClaimRecord
+from mimir_cultivate.worklink.evidence import WorklinkEvidence
+from mimir_cultivate.worklink.run_state import WorklinkRunState
+from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
+from test_worklink_ci_gate import A, PR, Forge, check
+from test_ci_live_guards import mutate
+
+
+@pytest.fixture
+def recovery_rig(tmp_path, monkeypatch):
+    home = tmp_path.resolve()
+    now = datetime.now(UTC)
+    claim = ClaimRecord(2050, 1, "agent", now)
+    state = WorklinkRunState(
+        issue_id=2050, attempt=1, backend="opencode", compute_name="local_subprocess",
+        handle_substrate="controller", handle_identifier="0", branch="issue/2050-a1",
+        base_ref="main", local_base="main", repo=str(home), repo_url="https://github.com/acme/widget.git",
+        test_command=None, started_at=now.isoformat(), checkout=str(home), phase="ci_wait",
+    )
+    evidence = WorklinkEvidence(
+        issue=2050, attempt=1, backend="opencode", branch=state.branch, checkout=state.checkout,
+        started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
+        diff_stat="1 file", commands=[], tests=None, status="ci_runner_starved",
+        gate_mode="ci", pr_url=PR, head_sha=A,
+    )
+    ci_recovery.save_checkpoint(home, state, claim, evidence)
+    forge = Forge({A: [check("success")]})
+    forge.comments = [claim.to_comment()]
+    forge.labels = {"worklink:ci-runner-starved"}
+    forge.locks = {}
+    worker = orchestrator.WorklinkRunner(home=home, repo=home, runner=forge)
+    monkeypatch.setattr(ci_gate, "_snapshot", lambda *a, **kw: ci_gate.CIResult("pending", "checks queued"))
+    return home, claim, state, evidence, forge, worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["attempt", "agent_id", "claimed_at", "repo", "labels"])
+async def test_resume_exact_authority_refusal(recovery_rig, field):
+    home, claim, state, evidence, forge, worker = recovery_rig
+    if field in {"attempt", "agent_id", "claimed_at"}:
+        changed = {"attempt": 2, "agent_id": "another", "claimed_at": claim.claimed_at + timedelta(seconds=1)}[field]
+        forge.comments = [replace(claim, **{field: changed}).to_comment()]
+    elif field == "repo":
+        worker = replace(worker, repo=home / "other")
+    else:
+        forge.labels = set()
+    result = await worker.resume_starved_ci(claim.issue_id)
+    assert result.status == "refused" and "operator action required" in result.reason
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,expression", [
+    ("attempt", "latest.attempt != claim.attempt"),
+    ("agent_id", "latest.agent_id != claim.agent_id"),
+    ("claimed_at", "latest.claimed_at != claim.claimed_at"),
+    ("repo", "Path(state.repo).resolve() != self.repo.resolve()"),
+    ("labels", 'not labels.intersection({"worklink:ci-runner-starved", "worklink:ci-waiting"})'),
+])
+async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, expression):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci", expression, "False")
+    with pytest.raises(AssertionError):
+        await test_resume_exact_authority_refusal(recovery_rig, field)
+
+
+@pytest.mark.asyncio
+async def test_resource_lock_busy_then_next_tick_succeeds(recovery_rig):
+    home, claim, _, _, _, worker = recovery_rig
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired
+        result = await worker.resume_starved_ci(claim.issue_id)
+        assert result.status == "refused" and "next reaper tick" in result.reason
+    result = await worker.resume_starved_ci(claim.issue_id)
+    assert result.status == "ci_runner_starved" and "next reaper tick" in result.reason
+
+
+def test_legacy_starvation_adopted_without_new_head(recovery_rig):
+    home, claim, _, evidence, forge, _ = recovery_rig
+    from mimir._atomic import atomic_write_json
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    path.unlink()
+    evidence_path = home / "state/worklink/evidence" / f"{claim.issue_id}-{claim.attempt}.json"
+    evidence_path.parent.mkdir()
+    atomic_write_json(evidence_path, orchestrator._evidence_json(evidence))
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
+    claims._list_issue_ids = lambda label: [claim.issue_id]
+    ci_recovery.adopt_legacy_starved(home, repo=home, claims=claims)
+    state, restored_claim, restored = ci_recovery.load_checkpoint(path)
+    assert restored.head_sha == A and restored_claim == claim
+    assert ci_recovery.retained_checkouts(home) == {home}
+
+
+def test_parked_ci_keeps_pr_ownership_without_run_pointer(recovery_rig, monkeypatch):
+    from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+    home, _, _, _, _, _ = recovery_rig
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    refusal = remediation_ownership_refusal("acme/widget", 1)
+    assert "parked CI continuation" in refusal
+    assert remediation_ownership_refusal("acme/widget", 2) is None
+
+
+def test_parked_ci_ownership_mutant(recovery_rig, monkeypatch):
+    from mimir_cultivate.worklink import pr_ownership
+    mutate(monkeypatch, pr_ownership, "remediation_ownership_refusal",
+        'for path in (home / "state" / "worklink" / "ci-starved").glob("*.json"):',
+        "for path in []:")
+    with pytest.raises((AssertionError, TypeError)):
+        test_parked_ci_keeps_pr_ownership_without_run_pointer(recovery_rig, monkeypatch)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("issue", 2051), ("attempt", 2), ("branch", "other"), ("checkout", "/other"),
+    ("backend", "other"), ("ci_repair_rounds", -1), ("head_sha", "not-a-head"),
+    ("status", "completed"), ("gate_mode", "local"), ("diff_observed", False),
+])
+def test_checkpoint_integrity_refuses(recovery_rig, field, value):
+    home, claim, _, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    data = json.loads(path.read_text())
+    if field == "gate_mode":
+        # A CI publication may also have a passing quick gate. Removing the
+        # CI-family boundary must not turn that into local-gate authority.
+        from dataclasses import asdict
+        from mimir_cultivate.worklink.evidence import TestResult
+        data["evidence"]["tests"] = asdict(TestResult("true", exit_code=0))
+    data["evidence"][field] = value
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        ci_recovery.load_checkpoint(path)
+
+
+@pytest.mark.parametrize("guard,field,value", [
+    ("identity", "issue", 2051), ("identity", "attempt", 2),
+    ("identity", "branch", "other"), ("identity", "checkout", "/other"),
+    ("identity", "backend", "other"), ("identity", "ci_repair_rounds", -1),
+    ("identity", "head_sha", "not-a-head"), ("identity", "status", "completed"),
+    ("identity", "gate_mode", "local"), ("publication", "diff_observed", False),
+])
+def test_checkpoint_fail_closed_mutants(recovery_rig, monkeypatch, guard, field, value):
+    import ast
+    import inspect
+    tree = ast.parse(inspect.getsource(ci_recovery.load_checkpoint))
+    diagnostic = "CI checkpoint identity mismatch" if guard == "identity" else "CI checkpoint lost its validated publication evidence"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and any(
+            isinstance(child, ast.Constant) and child.value == diagnostic
+            for statement in node.body for child in ast.walk(statement)
+        ):
+            node.test = ast.Constant(False)
+            break
+    else:
+        pytest.fail("checkpoint guard not found")
+    namespace = dict(vars(ci_recovery))
+    exec(compile(ast.fix_missing_locations(tree), "<checkpoint-guard-mutant>", "exec"), namespace)
+    monkeypatch.setattr(ci_recovery, "load_checkpoint", namespace["load_checkpoint"])
+    with pytest.raises(pytest.fail.Exception):
+        test_checkpoint_integrity_refuses(recovery_rig, field, value)
+
+
+@pytest.mark.parametrize("kind", ["mode", "hardlink", "owner", "symlink"])
+def test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind):
+    from types import SimpleNamespace
+    from mimir_cultivate.worklink import factory_state
+    home, claim, _, _, _, _ = recovery_rig
+    lock = home / "state/worklink" / f"factory-issue-{claim.issue_id}.lock"
+    lock.write_text("")
+    lock.chmod(0o600)
+    if kind == "mode":
+        lock.chmod(0o644)
+    elif kind == "hardlink":
+        os.link(lock, lock.with_suffix(".link"))
+    elif kind == "symlink":
+        target = lock.with_suffix(".target")
+        lock.rename(target)
+        lock.symlink_to(target)
+    else:
+        real = factory_state.os.fstat
+        lock_inode = lock.stat().st_ino
+        def fstat(fd):
+            value = real(fd)
+            if value.st_ino != lock_inode:
+                return value
+            return SimpleNamespace(**{
+                **{key: getattr(value, key) for key in dir(value) if key.startswith("st_")},
+                "st_uid": value.st_uid + 1,
+            })
+        monkeypatch.setattr(factory_state.os, "fstat", fstat)
+    with factory_state.factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert not acquired
+
+
+@pytest.mark.parametrize("kind", ["mode", "hardlink", "owner"])
+def test_ci_resource_lock_integrity_mutants(recovery_rig, monkeypatch, kind):
+    import inspect
+    from mimir_cultivate.worklink import factory_state
+    source = inspect.getsource(factory_state.factory_issue_resource_lock)
+    start = source.index("            if (\n")
+    end = source.index("            ):", start) + len("            ):")
+    source = source[:start] + "            if True:" + source[end:]
+    namespace = dict(vars(factory_state))
+    exec(compile(source, "<unsafe-ci-resource-lock>", "exec"), namespace)
+    monkeypatch.setattr(factory_state, "factory_issue_resource_lock", namespace["factory_issue_resource_lock"])
+    with pytest.raises(AssertionError):
+        test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_pruner_retains_parked_checkout(recovery_rig, monkeypatch, corrupt):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from mimir_cultivate.worklink import autonomy
+    home, claim, _, _, _, _ = recovery_rig
+    if corrupt:
+        ci_recovery.checkpoint_path(home, claim.issue_id).write_text("{")
+    @contextmanager
+    def interlock(*args, **kwargs):
+        yield True
+    # This test owns the pruning interlock; its subject is the CI retention
+    # decision, not factory checkout recovery or deployment directory access.
+    monkeypatch.setattr(autonomy, "factory_checkout_interlock", interlock)
+    monkeypatch.setattr(autonomy, "list_factory_records", lambda *a, **kw: SimpleNamespace(records=[], failures=[]))
+    monkeypatch.setattr(autonomy, "_report_reclaimed_attempt", lambda *a: False)
+    probes = []
+    def prune(repo, **kwargs):
+        probes.append(True)
+        return [] if kwargs["is_active"](home) else [home]
+    monkeypatch.setattr(autonomy, "prune_attempt_checkouts", prune)
+    assert autonomy.prune_stale_attempt_checkouts_for_home(home, repo=home) == []
+    assert len(probes) == (0 if corrupt else 1)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_pruner_ci_retention_mutants(recovery_rig, monkeypatch, corrupt):
+    from mimir_cultivate.worklink import autonomy
+    if corrupt:
+        old, new = "return []  # Unreadable ownership cannot authorize pruning.", "pass"
+    else:
+        old = "retained_run_paths.update(retained_checkouts(home))"
+        new = "retained_checkouts(home)  # Ignore parked ownership."
+    mutate(monkeypatch, autonomy, "prune_stale_attempt_checkouts_for_home", old, new)
+    # The mutant must share the test-owned pruner/interlock globals.
+    from types import FunctionType
+    compiled = autonomy.prune_stale_attempt_checkouts_for_home
+    mutant = FunctionType(compiled.__code__, vars(autonomy))
+    mutant.__kwdefaults__ = compiled.__kwdefaults__
+    monkeypatch.setattr(autonomy, "prune_stale_attempt_checkouts_for_home", mutant)
+    with pytest.raises(AssertionError):
+        test_pruner_retains_parked_checkout(recovery_rig, monkeypatch, corrupt)

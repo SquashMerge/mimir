@@ -644,20 +644,28 @@ def factory_issue_resource_lock(home: Path, issue_id: int) -> Iterator[bool]:
     directory_fd: int | None = None
     lock_fd: int | None = None
     acquired = False
+    # Search-only ancestors need not be readable by the controller. O_PATH
+    # retains the same no-follow/directory binding without listing authority.
+    directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         try:
-            directory_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            directory_fd = os.open("/", directory_flags)
             directory = home.absolute() / "state" / "worklink"
             for component in directory.parts[1:]:
                 try:
-                    os.mkdir(component, mode=0o700, dir_fd=directory_fd)
-                except FileExistsError:
-                    pass
-                child_fd = os.open(
-                    component,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=directory_fd,
-                )
+                    child_fd = os.open(
+                        component, directory_flags,
+                        dir_fd=directory_fd,
+                    )
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(component, mode=0o700, dir_fd=directory_fd)
+                    except FileExistsError:
+                        pass
+                    child_fd = os.open(
+                        component, directory_flags,
+                        dir_fd=directory_fd,
+                    )
                 os.close(directory_fd)
                 directory_fd = child_fd
             lock_fd = os.open(

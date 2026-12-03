@@ -129,6 +129,36 @@ def test_mark_ready_refuses_ci_not_green_at_head(ready_rig, kind):
     assert not _posts(calls)
 
 
+def test_ready_rechecks_ci_after_reviews_and_next_event_succeeds(ready_rig, monkeypatch):
+    scope, client, evidence, calls = ready_rig
+    original = client.list_reviews
+    def reviews(bound):
+        result = original(bound)
+        evidence["checks"]["check_runs"][0]["conclusion"] = "failure"
+        return result
+    monkeypatch.setattr(client, "list_reviews", reviews)
+    with pytest.raises(forge.ForgeError, match="next ordinary PR event"):
+        client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+    monkeypatch.setattr(client, "list_reviews", original)
+    evidence["checks"]["check_runs"][0]["conclusion"] = "success"
+    client.mark_pull_request_ready(scope)
+    assert _posts(calls)
+
+
+def test_ready_live_ci_mutant(ready_rig, monkeypatch):
+    import inspect
+    import textwrap
+    source = textwrap.dedent(inspect.getsource(forge.GitHubForgeClient.mark_pull_request_ready))
+    assert "live_ci()\n    live = live_pr()" in source
+    namespace = dict(vars(forge))
+    exec(compile(source.replace("live_ci()\n    live = live_pr()", "live = live_pr()", 1),
+        "<ready-snapshot-mutant>", "exec"), namespace)
+    monkeypatch.setattr(forge.GitHubForgeClient, "mark_pull_request_ready", namespace["mark_pull_request_ready"])
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        test_ready_rechecks_ci_after_reviews_and_next_event_succeeds(ready_rig, monkeypatch)
+
+
 @pytest.mark.parametrize("phase", ["initial", "after_evidence"])
 def test_mark_ready_refuses_head_moved(ready_rig, monkeypatch, phase):
     scope, client, evidence, calls = ready_rig

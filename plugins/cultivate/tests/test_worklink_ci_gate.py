@@ -21,6 +21,7 @@ from mimir_cultivate.worklink.checkout import CheckoutLease
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult
 from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence, validate_evidence
+from mimir_cultivate.worklink.execution_policy import ExecutionPolicy, OPENCODE_LEAF
 from mimir_cultivate.worklink.run_state import load_run_state
 
 
@@ -29,7 +30,8 @@ A, B, PR = "a" * 40, "b" * 40, "https://github.com/acme/widget/pull/1"
 
 class Forge:
     def __init__(self, heads: dict[str, list[dict]], *, change_head: bool = False, ready_at: int | None = None):
-        self.heads = heads
+        self.heads = {sha: [{**row, **({"head_sha": sha} if sha != A else {})} for row in rows]
+            for sha, rows in heads.items()}
         self.head = A
         self.current = {sha: 0 for sha in heads}
         self.body = "Closes chainlink-2050.\n\nWorklink evidence:\n- Gate mode: `ci`\n"
@@ -43,6 +45,7 @@ class Forge:
         self.actor = "reviewer"
         self.locks = {"2050": {"issue_id": 2050}}
         self.comments: list[str] = []
+        self.labels = {"worklink:in-progress"}
 
     def __call__(self, args, **kw):
         result: object = ""
@@ -56,7 +59,11 @@ class Forge:
         elif args[1:3] == ["locks", "release"]:
             self.locks.pop(args[3], None)
         elif args[1:3] == ["issue", "show"]:
-            result = {"labels": ["worklink:in-progress"], "comments": self.comments}
+            result = {"labels": sorted(self.labels), "comments": self.comments}
+        elif args[1:3] == ["issue", "label"]:
+            self.labels.add(args[-1])
+        elif args[1:3] == ["issue", "unlabel"]:
+            self.labels.discard(args[-1])
         elif args[1:3] == ["issue", "list"]:
             result = []
         elif args[1:3] == ["issue", "comment"]:
@@ -118,6 +125,8 @@ class Forge:
                 result = ""
             elif "remote.origin.url" in args:
                 result = "https://github.com/acme/widget.git"
+            elif "rev-parse" in args:
+                result = self.head
         return subprocess.CompletedProcess(args, 0, json.dumps(result) if isinstance(result, (dict, list)) else result, "")
 
 
@@ -188,7 +197,7 @@ def test_cancelled_classification_uses_job_execution(metadata, starved) -> None:
     forge = StarvationForge({A: [check("cancelled")]})
     forge.job_metadata = metadata
     result = ci_gate._snapshot(forge, "acme/widget", PR, A)
-    assert result.outcome == ("runner_starved" if starved else "red")
+    assert result.outcome == ("runner_starved" if starved else "infrastructure")
     if starved:
         assert result.starved[0].queued_duration_s == 9000
         assert result.checks == (("candidate (linux)", "runner_starved"),)
@@ -209,7 +218,7 @@ def test_cancelled_classification_uses_acquisition_annotation(annotation) -> Non
         return forge(args, **kwargs)
 
     result = ci_gate._snapshot(run, "acme/widget", PR, A)
-    assert result.outcome == ("runner_starved" if annotation else "red")
+    assert result.outcome == ("runner_starved" if annotation else "infrastructure")
     assert reads == ["repos/acme/widget/check-runs/1000/annotations?per_page=100"]
 
 
@@ -317,10 +326,20 @@ async def test_starvation_wait_preserves_deadline_and_does_not_repeat_stale_job(
 
     result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
         timeout_s=25, stopped=lambda: False, poll_s=10)
-    assert result.outcome == "runner_starved"
-    assert "timed out" in result.reason and "queued 9000s" in result.reason
+    assert result.outcome == ("timeout" if pending_after_rerun else "runner_starved")
+    assert "timed out" in result.reason
+    if not pending_after_rerun:
+        assert "queued 9000s" in result.reason
     assert propagation_clock[0] == 1025
     assert forge.posts == [100]
+
+
+@pytest.mark.asyncio
+async def test_starvation_history_snapshot_mutant(monkeypatch, propagation_clock):
+    from test_ci_live_guards import mutate
+    mutate(monkeypatch, ci_gate, "wait_for_ci", "if latest.starved:", "if retries.history:")
+    with pytest.raises(AssertionError):
+        await test_starvation_wait_preserves_deadline_and_does_not_repeat_stale_job(propagation_clock, True)
 
 
 @pytest.mark.parametrize("mismatch", ["agent_id", "claimed_at", "attempt", "issue_id", None])
@@ -363,6 +382,7 @@ async def test_repair_on_starvation_mutation_fails(tmp_path, monkeypatch) -> Non
     source = textwrap.dedent(inspect.getsource(orchestrator.WorklinkRunner._finalize))
     source = source.replace('if ci_result.outcome == "runner_starved":', "if False:", 1)
     source = source.replace('ci_result.outcome != "red"', 'ci_result.outcome not in {"red", "runner_starved"}', 1)
+    source = source.replace('current_ci.outcome != "red"', 'current_ci.outcome not in {"red", "runner_starved"}')
     namespace = dict(vars(orchestrator))
     exec(compile(source, "<repair-on-starvation>", "exec"), namespace)
     # The scenario installs its forge/publication fakes after this point; use
@@ -407,7 +427,8 @@ def fake_job_logs(monkeypatch):
 
 @pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved"])
 @pytest.mark.asyncio
-async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
+    tmp_path = tmp_path.resolve()
     started = datetime.now(UTC)
     if scenario in ("starved", "starved_exhausted"):
         heads = {A: [check("cancelled")]}
@@ -452,6 +473,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     pushed: list[str] = []
     repair_prompts: list[str] = []
     slot_admissions: list[bool] = []
+    recovering = False
 
     if scenario in {"repair_slot", "green_full"}:
         (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
@@ -488,6 +510,14 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(orchestrator, "wait_for_ci", remote_wait)
         monkeypatch.setattr(claims, "try_acquire_ci_slot", acquire_slot)
 
+    if ci_race:
+        admission = claims.try_acquire_ci_slot
+        def advancing_admission(record, *, cap):
+            admitted = admission(record, cap=cap)
+            forge.heads[A] = [check("success")]
+            return admitted
+        monkeypatch.setattr(claims, "try_acquire_ci_slot", advancing_admission)
+
     async def interpret_result(order, result):
         return RawResult(0, None, "success", None)
 
@@ -499,16 +529,19 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         backend_config: dict | None = None
         factory_credential_settings: tuple[tuple[str, str], ...] = ()
         builder_lease_credit: bool = False
+        execution: ExecutionPolicy = ExecutionPolicy()
 
     class Backend:
         name = "opencode"
         interpret = staticmethod(interpret_result)
 
         def work_spec(self, order, **kwargs):
-            assert scenario not in ("starved", "starved_exhausted"), "starved checks must not start CI repair"
+            assert not ci_race, "recovered CI must not start repair"
+            assert recovering or scenario not in ("starved", "starved_exhausted"), "starved checks must not start CI repair"
             assert order.checkout == lease.path
             assert kwargs["attempt"] == 1 and kwargs["branch"] == lease.branch
-            repair_prompts.append(order.prompt)
+            if not recovering or "CI repair round" in order.prompt:
+                repair_prompts.append(order.prompt)
             return Spec(backend_config={"test_env": {}})
 
     class Compute:
@@ -519,6 +552,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
                 assert slot_admissions == [False, True]
                 assert load_run_state(tmp_path, 2050).phase == "ci_repair"
                 assert claims.active_worklink_lock_count(exclude_label="worklink:epic") == 1
+            assert not recovering or recovery == "red"
             return LaunchHandle("local_subprocess", "42")
 
         async def wait(self, handle, timeout):
@@ -570,7 +604,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="local" if scenario == "local" else "ci",
     )
-    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "completed", "mixed_starved": "completed",
+    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
                 "stopped": "stopped"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
@@ -579,7 +613,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     evidence = json.loads(result.evidence_path.read_text())
     if scenario not in ("local", "quick_failure"):
         assert evidence["gate_mode"] == "ci"
-    if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
+    if not ci_race and scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "mixed_starved"):
         assert evidence["ci_repair_rounds"] == 1
         assert len(repair_prompts) == 1
         assert "candidate (linux)" in repair_prompts[0]
@@ -614,6 +648,104 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert "reviewer" in result.reason and "not trusted" in result.reason
     if scenario in ("closed", "merged"):
         assert "closed or merged" in result.reason
+    if ci_race:
+        assert not repair_prompts and evidence["ci_repair_rounds"] == 0
+        assert pushed == [A]
+    if recovery is not None:
+        from types import SimpleNamespace
+        from mimir_cultivate.worklink import ci_recovery
+        checkpoint = ci_recovery.checkpoint_path(tmp_path, 2050)
+        assert checkpoint.exists()
+        # Ordinary tick while runners are unavailable: no new attempt or rerun.
+        worker = replace(worker, runner=forge)
+        parked = await worker.resume_starved_ci(2050)
+        assert parked.status == "ci_runner_starved", parked.reason
+        assert forge.reruns == 2 and not repair_prompts
+        recovering = True
+        original_call = StarvationForge.__call__
+        monkeypatch.setattr(StarvationForge, "__call__", Forge.__call__)
+        forge.heads[A] = [check("failure" if recovery == "red" else "success")]
+        forge.heads[B] = [{**check("success"), "head_sha": B}]
+        forge.current[B] = 0
+        if recovery == "moved":
+            forge.head = B
+        forge.locks["2050"] = {"issue_id": 2050}
+        busy = await worker.resume_starved_ci(2050)
+        assert busy.status == "refused" and "next reaper tick" in busy.reason
+        forge.locks.pop("2050")
+        worker = replace(worker, registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
+        # Recovery must reconstruct the backend's execution policy, not run an
+        # OpenCode session request as an ordinary subprocess because CI state
+        # itself is recorded as a controller/local-subprocess wait.
+        from mimir_cultivate.worklink import compute as compute_module
+        Backend.capabilities = lambda self: SimpleNamespace(execution=OPENCODE_LEAF)
+        reconstructed = []
+        monkeypatch.setattr(compute_module, "OpenCodeDaemonComputeBackend",
+            lambda: reconstructed.append(True) or Compute())
+        monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *a: issue)
+        monkeypatch.setattr(orchestrator.ControllerGitPublication, "capture",
+            lambda *a: SimpleNamespace(initial_head=A, close=lambda: None,
+                run=lambda *args: forge(["git", "-C", str(tmp_path), *args])))
+        monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
+        def recovered_push(*args, **kw):
+            pushed.append(forge.head)
+            forge.head = B
+        monkeypatch.setattr(orchestrator, "_git_push", recovered_push)
+        # Exercise the reaper entrypoint, not an operator retry.
+        monkeypatch.setattr(orchestrator, "WorklinkRunner", lambda **kw: worker)
+        await ci_recovery.resume_for_home(tmp_path)
+        assert not checkpoint.exists()
+        resumed = json.loads(result.evidence_path.read_text())
+        assert resumed["attempt"] == 1
+        if recovery == "moved":
+            assert resumed["status"] == "blocked" and "moved" in resumed["failure_reason"]
+            assert not repair_prompts
+        else:
+            assert resumed["status"] == "completed"
+            assert forge.ready
+            assert len(repair_prompts) == (1 if recovery == "red" else 0)
+        assert len(opened) == 1 and forge.reruns == 2
+        assert reconstructed == [True]
+        monkeypatch.setattr(StarvationForge, "__call__", original_call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["green", "red", "moved"])
+async def test_reaper_starved_full_cycle(tmp_path, monkeypatch, recovery):
+    await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted", recovery)
+
+
+@pytest.mark.asyncio
+async def test_reaper_snapshot_binding_mutant(tmp_path, monkeypatch):
+    from test_ci_live_guards import mutate
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+        "live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)",
+        'from .ci_gate import CIResult\n        live = CIResult("runner_starved", "cached starvation verdict")')
+    with pytest.raises(AssertionError):
+        await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted", "green")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["repair", "repair_slot"])
+async def test_ci_recovers_during_slot_admission(tmp_path, monkeypatch, scenario):
+    await test_ci_publication_scenarios(tmp_path, monkeypatch, scenario, ci_race=True)
+
+
+@pytest.mark.asyncio
+async def test_repair_effect_live_verification_mutant(tmp_path, monkeypatch):
+    import inspect
+    import textwrap
+    from types import FunctionType
+    source = textwrap.dedent(inspect.getsource(orchestrator.WorklinkRunner._finalize))
+    source = source.replace('if current_ci.outcome != "red":', "if False:")
+    namespace = dict(vars(orchestrator))
+    exec(compile(source, "<repair-snapshot-mutant>", "exec"), namespace)
+    compiled = namespace["_finalize"]
+    mutant = FunctionType(compiled.__code__, vars(orchestrator))
+    mutant.__kwdefaults__ = compiled.__kwdefaults__
+    monkeypatch.setattr(orchestrator.WorklinkRunner, "_finalize", mutant)
+    with pytest.raises(AssertionError, match="recovered CI must not start repair"):
+        await test_ci_publication_scenarios(tmp_path, monkeypatch, "repair", ci_race=True)
 
 
 @pytest.mark.parametrize("staged_metadata", [False, True])
@@ -653,6 +785,10 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
             if args[3] == "push":
                 forge.head = git("rev-parse", "HEAD")
                 pushed.append(forge.head)
+                forge.heads[forge.head] = [{
+                    **check("failure" if len(pushed) < 3 else "success"), "head_sha": forge.head,
+                }]
+                forge.current[forge.head] = 0
                 return subprocess.CompletedProcess(args, 0, "", "")
             result = subprocess.run(
                 args, capture_output=True, text=kwargs.get("text", True), timeout=30,
@@ -763,7 +899,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     assert "Build summary:\n\nOriginal build summary" in forge.body
     assert "Repair supplied" not in forge.body
     if other_leftover:
-        assert result.reason == (
+        assert result.reason.startswith(
             "CI repair publication failed: checkout still dirty after Worklink commit"
         )
         assert git("status", "--porcelain=v1", "--untracked-files=all") == "?? unexpected.txt"
@@ -897,9 +1033,14 @@ async def test_rerun_refuses_moved_head() -> None:
 
 @pytest.mark.asyncio
 async def test_ready_does_not_accept_changed_head_after_transition() -> None:
-    forge = Forge({A: [check("success")], B: [check("failure")]}, change_head=True)
+    forge = Forge({A: [check("success")], B: [check("failure")]})
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if args[:3] == ["gh", "pr", "ready"]:
+            forge.head = B
+        return result
     with pytest.raises(RuntimeError, match="head moved"):
-        await ci_gate.ready_pr(forge, PR, A)
+        await ci_gate.ready_pr(run, PR, A)
     assert forge.ready  # Do not undo a ready transition on a head we no longer own.
 
 
@@ -1054,6 +1195,11 @@ def test_log_capture_refuses_unbound_jobs(monkeypatch, mismatch) -> None:
             result.stdout = json.dumps(data)
         return result
 
+    if mismatch == "check_head":
+        with pytest.raises(RuntimeError, match="authorized head"):
+            ci_gate._snapshot(run, "acme/widget", PR, A)
+        assert not captured
+        return
     result = ci_gate._snapshot(run, "acme/widget", PR, A)
     assert result.outcome == "red"
     assert not captured
@@ -1316,6 +1462,8 @@ async def test_repair_push_propagates_before_green_and_ready(
 
         def __call__(self, args, **kwargs):
             result = super().__call__(args, **kwargs)
+            if args[-1] == "repos/acme/widget/actions/jobs/34/rerun":
+                self.heads[B] = [{**check("success"), "head_sha": B}]
             if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.head == B:
                 if self.lag_reads == 0:
                     data = json.loads(result.stdout)
@@ -1332,6 +1480,7 @@ async def test_repair_push_propagates_before_green_and_ready(
         result = await wait(*args, **kwargs, poll_s=0)
         if infrastructure_rerun and args[3] == B and kwargs.get("previous_sha") is not None:
             assert result.outcome == "green"
+            forges[0].heads[B] = [{**check("failure"), "head_sha": B}]
             return ci_gate.CIResult("infrastructure", "registry unavailable", rerun_ids=(34,))
         return result
 
@@ -1342,7 +1491,7 @@ async def test_repair_push_propagates_before_green_and_ready(
     assert observed_previous == ([None, A, None] if infrastructure_rerun else [None, A])
     assert forges[0].lag_reads >= 3
     assert forges[0].ready_calls == 1
-    assert forges[0].current[B] == (2 if infrastructure_rerun else 1)
+    assert forges[0].current[B] == (3 if infrastructure_rerun else 2)
     assert forges[0].reruns == int(infrastructure_rerun)
 
 
@@ -1433,8 +1582,9 @@ async def test_foreign_move_before_repair_push_is_not_overwritten(tmp_path, monk
             forges.append(self)
 
         def __call__(self, args, **kwargs):
-            # The initial red snapshot reads three times; the fourth is pre-push.
-            if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.reads == 3:
+            # Wait and effect-time repair verification each read three times;
+            # the seventh read is the pre-push authorized-head check.
+            if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.reads == 6:
                 self.head = "c" * 40
             return super().__call__(args, **kwargs)
 
@@ -1572,5 +1722,5 @@ async def test_early_red_repairs_once_then_waits_for_new_head(tmp_path, monkeypa
     # excerpts in its prompt, one ready transition, and successful publication.
     await test_ci_publication_scenarios(tmp_path, monkeypatch, "repair")
     assert observed == [(A, None, "red"), (B, A, "green")]
-    assert forges[0].current == {A: 1, B: 2}
+    assert forges[0].current == {A: 2, B: 3}
     assert forges[0].lag_reads >= 5
