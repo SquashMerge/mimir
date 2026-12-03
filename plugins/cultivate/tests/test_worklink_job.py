@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mimir.heavy_run import helper_path
-from mimir_cultivate.worklink import jobs
+from mimir_cultivate.worklink import jobs, lease_wait
 from mimir_cultivate.worklink.backends.base import SessionRequest
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
@@ -300,10 +300,27 @@ async def test_worklink_job_tier_directory_and_argument_guards(service, tmp_path
     assert not (await jobs.rpc(reference, "active"))["active"]
 
 
+@pytest.fixture
+def builder_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0, observed=asyncio.Event())
+
+    def monotonic():
+        clock.observed.set()
+        return clock.now
+
+    # Replace only this module's clock, not asyncio's or the helper processes'.
+    # Freeze it after advancing the queued phase: startup/execution then have
+    # only the loose outer hang guards, not an uncredited wall-clock remainder.
+    monkeypatch.setattr(lease_wait, "time", SimpleNamespace(monotonic=monotonic))
+    return clock
+
+
 async def test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(
-    service, tmp_path, lease_env, monkeypatch,
+    service, tmp_path, lease_env, monkeypatch, builder_clock,
 ):
-    """The actual BuilderLeaseCompute result is the evidence source, not a fake timer."""
+    """Real job/lease evidence, with deadline time independent of runner speed."""
+    queued_time = 3.1
+    cancelled = asyncio.Event()
     monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment", lambda: lease_env)
     occupying = await holder(lease_env)
 
@@ -318,6 +335,7 @@ async def test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(
             return ComputeResult(result["exit_code"], result["log"], "")
 
         async def cancel(self, handle):
+            cancelled.set()
             await jobs.session_jobs(tmp_path / "controller.json", self.sid, close=True)
 
         async def _cleanup(self, handle):
@@ -333,22 +351,39 @@ async def test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(
         await until(lambda: relay.queued_since is not None)
         result = await jobs.rpc(builder.reference, "wait", id=builder.job["id"], timeout=0.03)
         assert result["state"] == "queued" and result["exit_code"] is None
-        # Stay queued past the uncredited builder deadline.
-        await asyncio.sleep(3.1)
+        # Cross the uncredited deadline while still holding the real lease.
+        # Only relay.wait samples this clock here; observe its deadline check
+        # before asserting that the queued job survived.
+        builder_clock.observed.clear()
+        builder_clock.now = queued_time
+        await asyncio.wait_for(builder_clock.observed.wait(), 8)
+        assert not cancelled.is_set(), "queued time exhausted the builder deadline"
         assert not waiting.done()
         occupying.stdin.close()
         await occupying.wait()
         evidence = await asyncio.wait_for(waiting, 8)
         assert evidence.exit_code == 0 and not evidence.timed_out
         assert "complete" in evidence.stdout
-        assert evidence.lease_wait_s >= 3.1
+        assert evidence.lease_wait_s >= queued_time
         assert evidence.lease_extension_s == evidence.lease_wait_s
     finally:
         if occupying.returncode is None:
             occupying.terminate()
             await occupying.wait()
-        await builder.cleanup(handle)
         await asyncio.gather(waiting, return_exceptions=True)
+        await builder.cleanup(handle)
+
+
+async def test_worklink_job_queued_credit_mutation_killed(
+    service, tmp_path, lease_env, monkeypatch, builder_clock,
+):
+    monkeypatch.setattr(LeaseRelay, "wait", mutant(
+        LeaseRelay.wait, " + self.credit_s", "",
+    ))
+    with pytest.raises(AssertionError, match="queued time exhausted the builder deadline"):
+        await test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(
+            service, tmp_path, lease_env, monkeypatch, builder_clock,
+        )
 
 
 async def test_worklink_job_cancel_queued_never_executes(service, tmp_path, lease_env):
