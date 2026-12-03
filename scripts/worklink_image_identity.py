@@ -226,7 +226,8 @@ async def main():
     assert os.geteuid() == 1001
     api = load_api(RuntimePaths(), uid=1001, controller=True)
     async with OpenCodeDaemonClient(base_url=api['url'], username=api['username'], password=api['password']) as client:
-        assert (await client.info())['version'] == '2.3.0'
+        from mimir_cultivate.worklink.tool_pins import OPENCODE_VERSION
+        assert (await client.info())['version'] == OPENCODE_VERSION
         for _ in range(150):
             plugins = (await client._request('GET', '/api/plugin'))['data']
             factory = next((p for p in plugins if p['id'] == 'feature-factory'), None)
@@ -242,7 +243,7 @@ async def main():
                 'implementation-validator'} <= agents
         assert 'feature' in {s['id'] for s in (await client._request('GET', '/api/skill'))['data']}
         assert 'feature' in {c['name'] for c in (await client._request('GET', '/api/command'))['data']}
-    print('real-image OpenCode 2.3.0 factory registration passed (no provider login)')
+    print(f'real-image OpenCode {OPENCODE_VERSION} factory registration passed (no provider login)')
 
 if __name__ == '__main__':
     asyncio.run(main())
@@ -284,7 +285,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?')[0]
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
         if path == '/api/info':
-            return self.send({'version': '2.3.0'})
+            from mimir_cultivate.worklink.tool_pins import OPENCODE_VERSION
+            return self.send({'version': OPENCODE_VERSION})
         if path == '/api/session' and self.command == 'GET':
             from urllib.parse import parse_qs, urlsplit
             parent = parse_qs(urlsplit(self.path).query).get('parentID', [None])[0]
@@ -306,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             sessions[sid] = {'info': info, 'kind': kind, 'messages': [], 'events': []}
             return self.send({'data': info})
         if path == '/api/shell' and self.command == 'GET':
-            # Use the 2.3.0 shell-list contract; the fixed proof
+            # Use the 2.4.3 shell-list contract; the fixed proof
             # payloads run in the foreground, so none is ever still running.
             return self.send({'location': {'directory': '/'}, 'data': []})
         parts = path.split('/')

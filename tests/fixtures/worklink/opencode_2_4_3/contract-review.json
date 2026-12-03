@@ -1,0 +1,675 @@
+{
+  "binary_version": "2.4.3",
+  "binary_sha256": "fc5b7d0be9244aa524cc462a9680206199ee1495f86f697c755168af7b9f48c9",
+  "openapi_sha256": "68101d9bbf4e4d8156a5bd9f931642c2c25b4c7d7df388696ba979b137d194fc",
+  "operations_checked": [
+    "DELETE /api/credential/{credentialID}",
+    "DELETE /api/session/{sessionID}/inbox/{inboxID}",
+    "DELETE /api/shell/{id}",
+    "GET /api/credential",
+    "GET /api/event",
+    "GET /api/experimental/session/{sessionID}/log",
+    "GET /api/info",
+    "GET /api/session",
+    "GET /api/session/{sessionID}",
+    "GET /api/session/{sessionID}/inbox",
+    "GET /api/session/{sessionID}/message",
+    "GET /api/shell",
+    "POST /api/credential",
+    "POST /api/session",
+    "POST /api/session/{sessionID}/command",
+    "POST /api/session/{sessionID}/interrupt",
+    "POST /api/session/{sessionID}/prompt",
+    "PUT /api/session/{sessionID}/environment"
+  ],
+  "schemas_checked": 270,
+  "changed_paths": [
+    "/operations/DELETE /api/shell/{id}/parameters",
+    "/operations/GET /api/event/parameters",
+    "/operations/GET /api/experimental/session/{sessionID}/log/parameters",
+    "/operations/GET /api/session/parameters",
+    "/operations/GET /api/session/{sessionID}/inbox/description",
+    "/operations/GET /api/session/{sessionID}/message/description",
+    "/operations/GET /api/shell/parameters",
+    "/operations/POST /api/session/requestBody/content/application/json/schema/properties/id/description",
+    "/operations/POST /api/session/requestBody/content/application/json/schema/properties/location/description",
+    "/operations/POST /api/session/requestBody/content/application/json/schema/properties/metadata/description",
+    "/operations/POST /api/session/requestBody/content/application/json/schema/properties/parentID/description",
+    "/operations/POST /api/session/requestBody/content/application/json/schema/properties/permissions/description",
+    "/operations/POST /api/session/{sessionID}/command/description",
+    "/operations/POST /api/session/{sessionID}/command/requestBody/content/application/json/schema/properties/text/description",
+    "/operations/POST /api/session/{sessionID}/interrupt/description",
+    "/operations/POST /api/session/{sessionID}/interrupt/parameters",
+    "/operations/POST /api/session/{sessionID}/prompt/description",
+    "/operations/POST /api/session/{sessionID}/prompt/requestBody/content/application/json/schema/properties/id/description",
+    "/operations/POST /api/session/{sessionID}/prompt/requestBody/content/application/json/schema/properties/metadata/description",
+    "/operations/POST /api/session/{sessionID}/prompt/requestBody/content/application/json/schema/properties/resume/description",
+    "/operations/POST /api/session/{sessionID}/prompt/responses/502",
+    "/schemas/Job.CodeMode",
+    "/schemas/Job.Image",
+    "/schemas/Job.Info",
+    "/schemas/Job.Shell",
+    "/schemas/Job.Status",
+    "/schemas/Job.Subagent",
+    "/schemas/Job.Time",
+    "/schemas/Job.Video",
+    "/schemas/Prompt.AgentAttachment/description",
+    "/schemas/PromptInput.FileAttachment/properties/uri/description",
+    "/schemas/Session.Inbox.Delivery/description",
+    "/schemas/SkillLoadErrorEncoded",
+    "/schemas/Space.Key",
+    "/schemas/Space.Name",
+    "/schemas/Space.Revision",
+    "/schemas/Space.Value",
+    "/schemas/V2Event/anyOf",
+    "/schemas/V2Event.server.connected/properties/data/additionalProperties",
+    "/schemas/V2Event.server.connected/properties/data/not",
+    "/schemas/V2Event.server.connected/properties/data/properties",
+    "/schemas/V2Event.server.connected/properties/data/type",
+    "/schemas/experimental.job.updated",
+    "/schemas/experimental.push.updated",
+    "/schemas/experimental.space.deleted",
+    "/schemas/experimental.space.resync",
+    "/schemas/experimental.space.updated"
+  ],
+  "schemas": {
+    "Credential.CreateInput": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Credential.ID"
+        },
+        "integrationID": {
+          "$ref": "#/components/schemas/Integration.ID"
+        },
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/components/schemas/Credential.Value"
+        },
+        "activate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "integrationID",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "Credential.Entry": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Credential.ID"
+        },
+        "integrationID": {
+          "$ref": "#/components/schemas/Integration.ID"
+        },
+        "label": {
+          "type": "string"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "value": {
+          "$ref": "#/components/schemas/Credential.Value"
+        }
+      },
+      "required": [
+        "id",
+        "integrationID",
+        "label",
+        "active",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "Credential.External": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "external"
+          ]
+        },
+        "methodID": {
+          "$ref": "#/components/schemas/Integration.MethodID"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "methodID"
+      ],
+      "additionalProperties": false
+    },
+    "Credential.ID": {
+      "type": "string"
+    },
+    "Credential.Key": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "key"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "Credential.OAuth": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "oauth"
+          ]
+        },
+        "methodID": {
+          "$ref": "#/components/schemas/Integration.MethodID"
+        },
+        "refresh": {
+          "type": "string"
+        },
+        "access": {
+          "type": "string"
+        },
+        "expires": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "methodID",
+        "refresh",
+        "access",
+        "expires"
+      ],
+      "additionalProperties": false
+    },
+    "Credential.Value": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/Credential.OAuth"
+        },
+        {
+          "$ref": "#/components/schemas/Credential.Key"
+        },
+        {
+          "$ref": "#/components/schemas/Credential.External"
+        }
+      ]
+    },
+    "Session.Inbox.Compaction": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Session.Message.ID"
+        },
+        "sessionID": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "created": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "created"
+          ],
+          "additionalProperties": false
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "compaction"
+          ]
+        },
+        "payload": {
+          "$ref": "#/components/schemas/Session.Inbox.CompactionPayload"
+        },
+        "delivery": {
+          "$ref": "#/components/schemas/Session.Inbox.Delivery"
+        }
+      },
+      "required": [
+        "id",
+        "sessionID",
+        "time",
+        "type",
+        "payload",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.CompactionPayload": {
+      "not": {
+        "type": "null"
+      }
+    },
+    "Session.Inbox.Delivery": {
+      "type": "string",
+      "enum": [
+        "steer",
+        "queue"
+      ],
+      "description": "steer delivers before the agent's next model call, even mid-work. queue waits until the agent finishes its current work, then delivers one queued item at a time. Sending defaults to steer."
+    },
+    "Session.Inbox.Info": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/Session.Inbox.User"
+        },
+        {
+          "$ref": "#/components/schemas/Session.Inbox.Synthetic"
+        },
+        {
+          "$ref": "#/components/schemas/Session.Inbox.Compaction"
+        },
+        {
+          "$ref": "#/components/schemas/Session.Inbox.Move"
+        }
+      ]
+    },
+    "Session.Inbox.Item": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "user"
+              ]
+            },
+            "payload": {
+              "$ref": "#/components/schemas/Session.Inbox.UserPayload_1"
+            },
+            "delivery": {
+              "$ref": "#/components/schemas/Session.Inbox.Delivery"
+            }
+          },
+          "required": [
+            "type",
+            "payload",
+            "delivery"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "synthetic"
+              ]
+            },
+            "payload": {
+              "$ref": "#/components/schemas/Session.Inbox.SyntheticPayload_1"
+            },
+            "delivery": {
+              "$ref": "#/components/schemas/Session.Inbox.Delivery"
+            }
+          },
+          "required": [
+            "type",
+            "payload",
+            "delivery"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "compaction"
+              ]
+            },
+            "payload": {
+              "$ref": "#/components/schemas/Session.Inbox.CompactionPayload"
+            },
+            "delivery": {
+              "$ref": "#/components/schemas/Session.Inbox.Delivery"
+            }
+          },
+          "required": [
+            "type",
+            "payload",
+            "delivery"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "move"
+              ]
+            },
+            "payload": {
+              "$ref": "#/components/schemas/Session.Inbox.MovePayload_1"
+            },
+            "delivery": {
+              "$ref": "#/components/schemas/Session.Inbox.Delivery"
+            }
+          },
+          "required": [
+            "type",
+            "payload",
+            "delivery"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Session.Inbox.Move": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Session.Message.ID"
+        },
+        "sessionID": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "created": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "created"
+          ],
+          "additionalProperties": false
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "move"
+          ]
+        },
+        "delivery": {
+          "$ref": "#/components/schemas/Session.Inbox.Delivery"
+        },
+        "payload": {
+          "$ref": "#/components/schemas/Session.Inbox.MovePayload"
+        }
+      },
+      "required": [
+        "id",
+        "sessionID",
+        "time",
+        "type",
+        "delivery",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.MovePayload": {
+      "type": "object",
+      "properties": {
+        "projectID": {
+          "$ref": "#/components/schemas/Project.ID"
+        },
+        "subpath": {
+          "$ref": "#/components/schemas/RelativePath"
+        },
+        "location": {
+          "$ref": "#/components/schemas/Location.PublicRef"
+        }
+      },
+      "required": [
+        "projectID",
+        "location"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.MovePayload_1": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "$ref": "#/components/schemas/Location.Ref"
+        },
+        "projectID": {
+          "$ref": "#/components/schemas/Project.ID"
+        },
+        "subpath": {
+          "$ref": "#/components/schemas/RelativePath"
+        }
+      },
+      "required": [
+        "location",
+        "projectID"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.Synthetic": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Session.Message.ID"
+        },
+        "sessionID": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "created": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "created"
+          ],
+          "additionalProperties": false
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "synthetic"
+          ]
+        },
+        "payload": {
+          "$ref": "#/components/schemas/Session.Inbox.SyntheticPayload"
+        },
+        "delivery": {
+          "$ref": "#/components/schemas/Session.Inbox.Delivery"
+        }
+      },
+      "required": [
+        "id",
+        "sessionID",
+        "time",
+        "type",
+        "payload",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.SyntheticPayload": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.SyntheticPayload_1": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.User": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/components/schemas/Session.Message.ID"
+        },
+        "sessionID": {
+          "$ref": "#/components/schemas/Session.ID"
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "created": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "created"
+          ],
+          "additionalProperties": false
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "user"
+          ]
+        },
+        "payload": {
+          "$ref": "#/components/schemas/Session.Inbox.UserPayload"
+        },
+        "delivery": {
+          "$ref": "#/components/schemas/Session.Inbox.Delivery"
+        }
+      },
+      "required": [
+        "id",
+        "sessionID",
+        "time",
+        "type",
+        "payload",
+        "delivery"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.UserPayload": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.FileAttachment"
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.AgentAttachment"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.SkillAttachment"
+          }
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "Session.Inbox.UserPayload_1": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.FileAttachment"
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.AgentAttachment"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.SkillAttachment"
+          }
+        },
+        "metadata": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oauth_stale": {
+    "offset": 179284494,
+    "source": "WY=(c,s,m=xc(5))=>c.expires!==0&&c.expires<=s+Fe(m)"
+  },
+  "oauth_resolve": {
+    "offset": 179395580,
+    "source": "if(!Be||!WY(M.value,yield*Je))return M.value;return yield*z(e.refresh(M.id,{stale:WY,refresh:Be"
+  }
+}

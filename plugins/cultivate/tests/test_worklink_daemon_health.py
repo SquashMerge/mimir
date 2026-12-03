@@ -62,8 +62,8 @@ def test_native_health_accepts_only_supported_codex_methods(method):
 
 
 @pytest.mark.parametrize(("value_method", "column", "expected"), [
-    # OpenCode 2.3.0 POST /api/credential (the controller's import) leaves
-    # method_id NULL; see opencode_2_3_0/auth-import-result.json.
+    # OpenCode 2.4.3 POST /api/credential (the controller's import) leaves
+    # method_id NULL; see opencode_2_4_3/auth-import-result.json.
     ("chatgpt-browser", None, "locally_unexpired"),
     ("chatgpt-headless", None, "locally_unexpired"),
     ("unknown", None, "malformed"), (None, None, "malformed"),
@@ -120,7 +120,7 @@ def test_native_missing_table_unavailable_and_no_follow(tmp_path):
 
 def status(**updates):
     return {"version": 1, "launch_generation": str(uuid4()), "checked_at_ms": NOW,
-            "daemon_state": "ready", "daemon_version": "2.3.0", "login_state": "locally_unexpired",
+            "daemon_state": "ready", "daemon_version": "2.4.3", "login_state": "locally_unexpired",
             "login_expires_at_ms": NOW + 60000, "telemetry_state": "off", **updates}
 
 
@@ -141,9 +141,10 @@ def test_status_freshness_edges(age):
     assert health.parse_status(payload, now=NOW) == payload
 
 
-def test_status_rejects_ready_opencode_2_2_7():
+@pytest.mark.parametrize("version", ["2.2.7", "2.3.0"])
+def test_status_rejects_ready_old_opencode(version):
     with pytest.raises(ValueError, match="invalid daemon status"):
-        health.parse_status(status(daemon_version="2.2.7"), now=NOW)
+        health.parse_status(status(daemon_version=version), now=NOW)
 
 
 def fixture_status(tmp_path, monkeypatch, *, login="locally_unexpired"):
@@ -235,7 +236,7 @@ async def test_workloads_refuse_with_real_daemon_health(tmp_path, monkeypatch, s
     paths, ids, env = fixture_status(tmp_path, monkeypatch, login=login)
     bind_gate_fixture(paths, ids, env, monkeypatch)
     payload = json.loads(paths.status.read_text())
-    payload.update(daemon_state=state, daemon_version="2.3.0" if state == "ready" else None)
+    payload.update(daemon_state=state, daemon_version="2.4.3" if state == "ready" else None)
     paths.status.write_text(json.dumps(payload))
     monkeypatch.setattr(health, "daemon_health", partial(health.daemon_health, paths=paths, identities=ids))
     observed = health.daemon_health(dict(os.environ))
@@ -372,7 +373,8 @@ async def test_health_hook_preserves_executor_and_sanitizes_errors(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("version", "expected"), [("2.3.0", "ready"),
+@pytest.mark.parametrize(("version", "expected"), [("2.4.3", "ready"),
+                                                     ("2.3.0", "version_mismatch"),
                                                     pytest.param("2.2.7", "version_mismatch", id="reject_opencode_2_2_7"),
                                                     ("2.2.6", "version_mismatch"), ("2.3.1", "version_mismatch"),
                                                     ("not-a-version-private", "version_mismatch"),
@@ -390,6 +392,9 @@ async def test_authenticated_info_status_publication(tmp_path, monkeypatch, caps
     launch.write_text(json.dumps({"version": 1, "launch_generation": generation, "telemetry_state": "off"}))
     launch.chmod(0o600)
     ids = WorklinkIdentities(os.getuid(), os.getuid(), os.getgid())
+    sample = [health.ZombieParent(42, "opencode-pty", 1000, 101)]
+    monkeypatch.setattr(health, "count_daemon_zombies", lambda **kwargs: sample)
+    monitor = health.ZombieMonitor()
     # No privileged filesystem operations: fixture ownership remains unchanged.
     monkeypatch.setattr(os, "fchown", lambda *args: None)
     async with FakeOpenCodeDaemon() as fake:
@@ -409,22 +414,154 @@ async def test_authenticated_info_status_publication(tmp_path, monkeypatch, caps
             assert kwargs["base_url"] == "http://127.0.0.1:4096"
             return OpenCodeDaemonClient(**{**kwargs, "base_url": fake.base_url})
         monkeypatch.setattr(health, "OpenCodeDaemonClient", fixture_client)
-        await health.inspect_and_publish(paths, ids)
-        result = health.parse_status(json.loads(paths.status.read_text()))
+        await health.inspect_and_publish(paths, ids, zombie_monitor=monitor)
+        published = json.loads(paths.status.read_text())
+        assert published["daemon_state"] == expected
+        result = health.parse_status(published)
+        assert result["zombie_count"] == 101
+        assert result["zombie_parents"] == [sample[0].public()]
         assert result["daemon_state"] == expected
-        assert result["daemon_version"] == (version if version in {"2.3.0", "2.2.7", "2.2.6", "2.3.1"} else None)
+        assert result["daemon_version"] == (version if version in {"2.4.3", "2.3.0", "2.2.7", "2.2.6", "2.3.1"} else None)
         assert result["login_state"] == "missing"
         assert fake.password not in paths.status.read_text()
         assert "not-a-version-private" not in paths.status.read_text()
         expected_requests = 0 if version == "unauthorized" else (2 if version == "transport" else 1)
         assert [request[1] for request in fake.requests] == ["/api/info"] * expected_requests
         request_count = len(fake.requests)
-        await health.inspect_and_publish(paths, ids, down=True)
+        await health.inspect_and_publish(paths, ids, down=True, zombie_monitor=monitor)
         assert json.loads(paths.status.read_text())["daemon_state"] == "down"
         assert len(fake.requests) == request_count
         output = capsys.readouterr()
+        assert output.out.count("worklink_daemon_zombies") == 1
         for secret in (fake.password, password, private):
             assert secret not in paths.status.read_text() + output.out + output.err
+
+
+def proc_process(root, pid, *, ppid=1, state="S", binary="opencode", start=123):
+    path = root / str(pid)
+    path.mkdir(exist_ok=True)
+    # Field 22 is starttime, field 3 is state. comm is intentionally awkward.
+    (path / "stat").write_text(
+        f"{pid} (name with ) parentheses) {state} {ppid} " + "0 " * 17 + str(start))
+    exe = path / "exe"
+    if exe.is_symlink():
+        exe.unlink()
+    if state != "Z":
+        exe.symlink_to("/synthetic/bin/" + binary)
+
+
+def test_zombie_counter_fake_proc_counts_only_owned_native_parents(tmp_path):
+    proc_process(tmp_path, 10)
+    proc_process(tmp_path, 20, binary="opencode-pty")
+    proc_process(tmp_path, 30, binary="unrelated")
+    proc_process(tmp_path, 11, ppid=10, state="Z")
+    proc_process(tmp_path, 21, ppid=20, state="Z")
+    proc_process(tmp_path, 22, ppid=20, state="Z")
+    proc_process(tmp_path, 23, ppid=20, binary="bash")  # live is not defunct
+    proc_process(tmp_path, 31, ppid=30, state="Z")
+    proc_process(tmp_path, 41, ppid=999, state="Z")  # parent vanished
+    (tmp_path / "self").mkdir()
+    (tmp_path / "99").mkdir()  # process vanished mid-scan
+    (tmp_path / "98").mkdir()
+    (tmp_path / "98/stat").write_text("malformed")
+    assert health.count_daemon_zombies(uid=os.getuid(), proc=tmp_path) == [
+        health.ZombieParent(10, "opencode", 123, 1),
+        health.ZombieParent(20, "opencode-pty", 123, 2),
+    ]
+    assert health.count_daemon_zombies(uid=os.getuid() + 1, proc=tmp_path) == []
+    assert health.count_daemon_zombies(uid=os.getuid(), proc=tmp_path / "absent") is None
+
+
+def test_zombie_counter_unreadable_proc_is_unknown(tmp_path, monkeypatch):
+    proc_process(tmp_path, 10)
+    monkeypatch.setattr(health.os, "readlink", lambda *a: (_ for _ in ()).throw(PermissionError()))
+    assert health.count_daemon_zombies(uid=os.getuid(), proc=tmp_path) is None
+
+
+def test_zombie_counter_counts_children_even_after_uid_change(tmp_path, monkeypatch):
+    proc_process(tmp_path, 10)
+    proc_process(tmp_path, 11, ppid=10, state="Z")
+    original = Path.stat
+    def changed_owner(path, *args, **kwargs):
+        if path == tmp_path / "11":
+            return SimpleNamespace(st_uid=os.getuid() + 1)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "stat", changed_owner)
+    assert health.count_daemon_zombies(uid=os.getuid(), proc=tmp_path) == [
+        health.ZombieParent(10, "opencode", 123, 1)]
+
+
+def test_zombie_monitor_threshold_crossing_recovery_restart_and_pid_reuse(capsys):
+    monitor = health.ZombieMonitor()
+    def observe(count, start=123):
+        monitor.observe([health.ZombieParent(20, "opencode-pty", start, count)])
+    observe(99)
+    assert capsys.readouterr().out == ""
+    observe(100)
+    assert json.loads(capsys.readouterr().out) == {
+        "type": "worklink_daemon_zombies", "parent_pid": 20, "binary": "opencode-pty", "count": 100}
+    observe(559)
+    monitor.observe(None)  # no sample is NOT recovery
+    observe(559)
+    assert capsys.readouterr().out == ""
+    observe(0)
+    observe(101)
+    assert json.loads(capsys.readouterr().out)["count"] == 101
+    observe(101, start=124)  # a new daemon, even if Linux reused its PID
+    assert json.loads(capsys.readouterr().out)["parent_pid"] == 20
+    monitor.observe([])
+    observe(101, start=124)
+    assert json.loads(capsys.readouterr().out)["count"] == 101
+
+
+def test_zombie_monitor_configurable_threshold_and_independent_parents(capsys):
+    monitor = health.ZombieMonitor(threshold=2)
+    monitor.observe([health.ZombieParent(10, "opencode", 1, 2), health.ZombieParent(20, "opencode-pty", 1, 1)])
+    assert json.loads(capsys.readouterr().out)["parent_pid"] == 10
+    monitor.observe([health.ZombieParent(10, "opencode", 1, 3), health.ZombieParent(20, "opencode-pty", 1, 2)])
+    assert json.loads(capsys.readouterr().out)["parent_pid"] == 20
+    for bad in (0, -1, True, "100"):
+        with pytest.raises(ValueError):
+            health.ZombieMonitor(threshold=bad)
+
+
+def test_zombie_telemetry_sink_failure_is_nonfatal(monkeypatch):
+    def broken(*args, **kwargs):
+        raise BrokenPipeError()
+    monkeypatch.setattr("builtins.print", broken)
+    monitor = health.ZombieMonitor()
+    monitor.observe([health.ZombieParent(10, "opencode", 123, 559)])
+    assert monitor._above == {(10, 123, "opencode")}
+
+
+@pytest.mark.parametrize("fields", [
+    {"zombie_count": -1, "zombie_parents": []},
+    {"zombie_count": True, "zombie_parents": []},
+    {"zombie_count": None, "zombie_parents": [{"parent_pid": 1, "binary": "opencode", "count": 0}]},
+    {"zombie_count": 1, "zombie_parents": []},
+    {"zombie_count": 0},
+    {"zombie_count": 0, "zombie_parents": [{"parent_pid": True, "binary": "opencode", "count": 0}]},
+    {"zombie_count": 0, "zombie_parents": [{"parent_pid": 1, "binary": "private-command-line", "count": 0}]},
+])
+def test_status_rejects_invalid_zombie_projection(fields):
+    with pytest.raises(ValueError):
+        health.parse_status(status(**fields), now=NOW)
+
+
+def test_zombies_visible_in_health_and_status_without_changing_readiness(tmp_path, monkeypatch, capsys):
+    from mimir_cultivate import commands
+    paths, ids, env = fixture_status(tmp_path, monkeypatch)
+    payload = json.loads(paths.status.read_text())
+    payload.update(zombie_count=559, zombie_parents=[{"parent_pid": 20, "binary": "opencode-pty", "count": 559}])
+    paths.status.write_text(json.dumps(payload))
+    result = health.daemon_health(env, paths=paths, identities=ids)
+    assert result["ok"] is True  # defence in depth, not admission or kill policy
+    assert result["zombie_count"] == 559
+    monkeypatch.setattr(health, "daemon_health", lambda env: result)
+    monkeypatch.setattr(commands, "worklink_status", lambda *a, **kw: [])
+    assert commands._status(SimpleNamespace(home=tmp_path, issue_ids=[])) == 0
+    output = capsys.readouterr().out
+    assert "zombies=559" in output and "opencode-pty parent_pid=20" in output
 
 
 @pytest.mark.parametrize(("login", "expected"), [

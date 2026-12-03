@@ -131,6 +131,8 @@ class ForgeClient(Protocol):
 
     def get_pull_request(self, scope: RepoPRActionScope) -> PullRequestProjection: ...
 
+    def author_is_trusted(self, repository: str, author: str) -> bool | None: ...
+
     def is_pull_request_queued(
         self, repository: str, number: int, *, expected_head: str | None = None,
     ) -> bool: ...
@@ -188,6 +190,10 @@ class ForgeClient(Protocol):
     ) -> CommentProjection: ...
 
     def edit_pull_request_body(self, scope: RepoPRActionScope, body: str) -> None: ...
+
+    def mark_pull_request_ready(
+        self, scope: RepoPRActionScope, *, rerequested_reviews: frozenset[str],
+    ) -> None: ...
 
     def get_open_issue_target(self, repository: str, issue: int) -> IssueTarget: ...
 
@@ -1254,6 +1260,78 @@ class GitHubForgeClient:
             "PATCH", f"/repos/{repository}/pulls/{number}", body={"body": body},
         )
 
+    def mark_pull_request_ready(
+        self, scope: RepoPRActionScope, *, rerequested_reviews: frozenset[str] = frozenset(),
+    ) -> None:
+        """Promote only an attested own PR with complete green hosted evidence."""
+        _require_own_pr_edit(scope)
+        repository, number = self._target(scope)
+        self._confirm_effect_identity(scope)
+        endpoint = f"/repos/{repository}/pulls/{number}"
+
+        def live_pr() -> Mapping[str, Any]:
+            live = self._request("GET", endpoint)
+            if not isinstance(live, Mapping) or self._user(live) != scope.principal:
+                raise ForgeError("pr_mark_ready refused: other_pr_author")
+            if live.get("state") != "open":
+                raise ForgeError("pr_mark_ready refused: pr_not_open")
+            head = live.get("head")
+            if not isinstance(head, Mapping) or head.get("sha") != scope.observed_head_sha:
+                raise ForgeError("pr_mark_ready refused: head_moved")
+            return live
+
+        live_pr()
+        checks = self._request(
+            "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
+        )
+        statuses = self._request(
+            "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status?per_page=100",
+        )
+        blocker = approval_blocker(checks, statuses)
+        if (blocker or not isinstance(statuses, Mapping)
+                or type(statuses.get("total_count")) is not int
+                or statuses["total_count"] != len(statuses["statuses"])):
+            raise ForgeError("pr_mark_ready refused: ci_not_green_at_head")
+
+        blocking = _changes_requests(self.list_reviews(scope))
+        if blocking:
+            commit = self._request("GET", f"/repos/{repository}/commits/{scope.observed_head_sha}")
+            try:
+                if commit["sha"] != scope.observed_head_sha:
+                    raise ValueError("commit mismatch")
+                committed_at = _forge_timestamp(commit["commit"]["committer"]["date"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ForgeError("pr_mark_ready refused: review_head_unverified") from exc
+            for review in blocking:
+                try:
+                    newer = (review.commit_sha == scope.observed_head_sha
+                             or _forge_timestamp(review.submitted_at) >= committed_at)
+                except ValueError as exc:
+                    raise ForgeError("pr_mark_ready refused: review_head_unverified") from exc
+                if newer and review.id not in rerequested_reviews:
+                    raise ForgeError("pr_mark_ready refused: changes_requested_after_head")
+
+        # Re-read after CI/reviews, immediately before the mutation. GitHub's
+        # ready mutation has no expectedHeadOid argument.
+        live = live_pr()
+        node_id = live.get("node_id")
+        if not isinstance(node_id, str) or not node_id:
+            raise ForgeError("pr_mark_ready refused: pr_identity_unavailable")
+        result = self._request("POST", "/graphql", body={
+            "query": (
+                "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id})"
+                " { pullRequest { id isDraft } } }"
+            ),
+            "variables": {"id": node_id},
+        })
+        try:
+            pr = result["data"]["markPullRequestReadyForReview"]["pullRequest"]
+            valid = not result.get("errors") and pr["id"] == node_id and pr["isDraft"] is False
+        except (KeyError, TypeError):
+            valid = False
+        if not valid:
+            raise ForgeError("pr_mark_ready refused: ready_not_confirmed")
+
     def get_open_issue_target(self, repository: str, issue: int) -> IssueTarget:
         """Resolve an exact open issue from server-returned identity fields."""
         if (
@@ -1981,6 +2059,59 @@ def _seed_verified_remint(
 
 def _client(scope: RepoPRActionScope) -> ForgeClient:
     return _client_for_repository(scope.canonical_repo)
+
+
+def _require_own_pr_edit(scope: RepoPRActionScope) -> None:
+    from .policy import RepoPRAction
+
+    if RepoPRAction.PR_EDIT.value not in scope.allowed_operations:
+        raise ForgeError("pr_mark_ready refused: scope_missing_pr_edit")
+    if not scope.pull_request_author or scope.pull_request_author != scope.principal:
+        raise ForgeError("pr_mark_ready refused: other_pr_author")
+
+
+def _forge_timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("timestamp missing")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp lacks timezone")
+    return parsed
+
+
+def _changes_requests(reviews: tuple[ReviewProjection, ...]) -> tuple[ReviewProjection, ...]:
+    latest: dict[str, ReviewProjection] = {}
+    for review in reviews:
+        if review.state.upper() in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest[review.author.casefold()] = review
+    return tuple(review for review in latest.values() if review.state.upper() == "CHANGES_REQUESTED")
+
+
+def has_trusted_changes_request(scope: RepoPRActionScope) -> bool:
+    """Server-only review evidence for a CI continuation's metadata grants."""
+    try:
+        client = _client(scope)
+        snapshot = client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number)
+        if (snapshot.author != scope.principal or snapshot.state != "open"
+                or snapshot.repo.lower() != scope.canonical_repo
+                or snapshot.number != scope.pr_number
+                or snapshot.head_sha != scope.observed_head_sha):
+            return False
+        from mimir.config import trusted_github_bot_logins
+
+        for review in _changes_requests(client.list_reviews(scope)):
+            if review.author.casefold() == scope.principal.casefold():
+                continue
+            trusted = (
+                review.author.casefold() in trusted_github_bot_logins()
+                if review.author.endswith("[bot]")
+                else client.author_is_trusted(scope.canonical_repo, review.author)
+            )
+            if trusted is True:
+                return True
+    except (ForgeError, requests.RequestException, AttributeError):
+        pass
+    return False
 
 
 def _client_for_repository(repository: str) -> ForgeClient:
@@ -3122,6 +3253,25 @@ def pr_edit_body(
 
 
 @tool
+def pr_mark_ready(
+    repository: str,
+    pull_request: int,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Mark the bound own PR ready only with pr.edit and green hosted CI at its head."""
+    state = resolve_review_state(runtime, repository, pull_request)
+    scope = state.action_scope
+    _call(lambda: _require_own_pr_edit(scope))
+    rerequested = frozenset(
+        review_id for head, review_id in state.rerequested_reviews.values()
+        if head == scope.observed_head_sha
+    )
+    _call(lambda: _client(scope).mark_pull_request_ready(scope, rerequested_reviews=rerequested))
+    _publish_write_projection(runtime, scope)
+    return {"status": "ready"}
+
+
+@tool
 def issue_comment(
     repository: str,
     issue: int,
@@ -3152,7 +3302,18 @@ def pr_rerequest_review(
             "reviewer must be a 1-39 character GitHub login containing letters, digits, "
             "or hyphens; for example, reviewer='octocat'"
         )
-    _call(lambda: _client(scope).rerequest_review(scope, reviewer))
+    client = _client(scope)
+    # Capture exact review IDs, not a model-supplied promise to request review.
+    # A later changes request cannot reuse this same-publication exception.
+    reviews = ()
+    if scope.pull_request_author == scope.principal and "pr.edit" in scope.allowed_operations:
+        reviews = _call(lambda: client.list_reviews(scope))
+        revalidate_review_head_for_context(getattr(runtime, "context", None), repository, pull_request)
+    _call(lambda: client.rerequest_review(scope, reviewer))
+    state = resolve_review_state(runtime, repository, pull_request)
+    for review in _changes_requests(reviews):
+        if review.author.casefold() == reviewer.casefold():
+            state.rerequested_reviews[reviewer.casefold()] = (scope.observed_head_sha, review.id)
     _publish_write_projection(runtime, scope)
     return {"status": "review_rerequested", "reviewer": reviewer}
 
@@ -3358,6 +3519,7 @@ FORGE_TOOLS = tuple(_bind_injected_runtime(forge_tool) for forge_tool in (
     pr_inline_review_comment,
     pr_comment,
     pr_edit_body,
+    pr_mark_ready,
     issue_comment,
     pr_rerequest_review,
     unsupported_operation,

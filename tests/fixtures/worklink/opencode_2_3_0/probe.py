@@ -21,6 +21,8 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
+VERSION = "2.3.0"
+SCRATCH_ROOT = ROOT.parents[3] / ".factory"
 
 
 def write(name, value):
@@ -29,7 +31,7 @@ def write(name, value):
 
 @contextmanager
 def server(binary, *, factory=None):
-    with tempfile.TemporaryDirectory(prefix="opencode-230-", dir=ROOT.parents[3] / ".factory") as directory:
+    with tempfile.TemporaryDirectory(prefix="opencode-probe-", dir=SCRATCH_ROOT) as directory:
         scratch = Path(directory)
         for name in ("home", "data", "config", "state", "cache", "checkout"):
             (scratch / name).mkdir()
@@ -85,7 +87,7 @@ def server(binary, *, factory=None):
             assert completed.returncode == 0, completed.stderr.decode()
             return completed.stdout.decode()
 
-        result = {"binary_version": "2.3.0", "scratch": str(scratch), "responses": {}}
+        result = {"binary_version": VERSION, "scratch": str(scratch), "responses": {}}
         with (scratch / "server.log").open("wb") as log:
             child = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
                 cwd=scratch / "checkout", env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -95,7 +97,7 @@ def server(binary, *, factory=None):
                     try:
                         response = request("/api/info")
                         if response["status"] == 200:
-                            assert json.loads(response["body"])["version"] == "2.3.0"
+                            assert json.loads(response["body"])["version"] == VERSION
                             break
                     except OSError:
                         pass
@@ -161,7 +163,7 @@ def capture(binary, factory):
             "integrationID": "openai", "value": {**value, "methodID": "chatgpt-headless"},
             "label": "agent Codex", "activate": True})
         removed = request("/api/credential/" + credential_id, method="DELETE")
-        write("auth-import-result.json", {"version": "2.3.0", "unauthenticated": request("/api/credential", authenticated=False)["status"],
+        write("auth-import-result.json", {"version": VERSION, "unauthenticated": request("/api/credential", authenticated=False)["status"],
             "import_stdout": imported, "create_status": created["status"], "replacement_method": "chatgpt-headless",
             "replacement_status": replacement["status"], "remove_status": removed["status"], "active_method_id": method_id})
         for index, entry in enumerate(exported):
@@ -199,5 +201,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--factory-package", type=Path, required=True)
+    parser.add_argument("--version", default=VERSION)
+    parser.add_argument("--output", type=Path, default=ROOT)
+    parser.add_argument("--scratch-root", type=Path, default=SCRATCH_ROOT)
     args = parser.parse_args()
+    VERSION, ROOT, SCRATCH_ROOT = args.version, args.output.resolve(), args.scratch_root.resolve()
+    ROOT.mkdir(parents=True, exist_ok=True)
     capture(args.binary.resolve(), args.factory_package.resolve())

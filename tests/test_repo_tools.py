@@ -1983,14 +1983,14 @@ def test_merge_conflict_names_unmerged_path_and_recovery_operations(tmp_path: Pa
 def test_merge_non_conflict_failure_preserves_git_stderr(repo_tools) -> None:
     _origin, _source, _scope, state, _tools = repo_tools
     unknown_sha = "f" * 40
-    object.__setattr__(
-        state,
-        "checkout_lease",
-        replace(state.checkout_lease, base_sha=unknown_sha),
-    )
+
+    def failed_merge(argv, **kwargs):
+        if "merge" in argv:
+            return GitProcessResult(1, stderr=f"cannot merge {unknown_sha}")
+        return _bounded_subprocess_runner(argv, **kwargs)
 
     with pytest.raises(GitRefusal) as refusal:
-        RepoGitTools(state).execute(GitMerge())
+        RepoGitTools(state, runner=failed_merge).execute(GitMerge())
 
     assert refusal.value.code == "git_failed"
     assert str(refusal.value) != "Git operation failed"
@@ -2521,6 +2521,184 @@ def _conflict_commit_evidence():
         "tracked.txt", "base property", "base-test checks the merged file",
         "head property", "head-test checks the merged file",
     ),)
+
+
+def _resume_with_stale_fetched_base(scope, state):
+    from mimir_cultivate.repository import _METADATA, _metadata, recover_pr_checkout_lease
+
+    lease = state.checkout_lease
+    old_base = _git(lease.path, "rev-parse", f"{scope.observed_base_sha}^")
+    assert old_base != scope.observed_base_sha
+    assert _git(lease.path, "merge-base", old_base, scope.observed_base_sha) == old_base
+    # Persist an older fetched base, while retaining the current scope binding.
+    # Actually recover it so neither a fresh checkout nor equal fixture values
+    # can mask a merge/rebase that accidentally uses checkout_lease.base_sha.
+    stale = replace(lease, base_sha=old_base, verified_base_sha=None)
+    (lease.path / _METADATA).write_text(json.dumps(_metadata(stale)))
+    resumed_state = RepoReviewState(scope)
+    resumed = recover_pr_checkout_lease(
+        lease.path, scope, owner=scope.principal,
+        lease_root=lease.lease_root, review_state=resumed_state,
+    )
+    assert resumed.recovered
+    assert resumed.path == lease.path
+    assert resumed.base_sha == old_base != scope.observed_base_sha
+    return resumed_state
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(
+    tmp_path: Path, resumed: bool,
+) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision, repo_restore_file
+
+    _, scope, state, _ = _two_sided_conflict_tools(tmp_path)
+    if resumed:
+        state = _resume_with_stale_fetched_base(scope, state)
+    lease = state.checkout_lease
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    tools = RepoGitTools(state, runner=runner)
+    # A poisoned/stale tracking ref must not affect the incoming merge revision.
+    _git(lease.path, "update-ref", "refs/remotes/origin/main", scope.observed_head_sha)
+    with pytest.raises(GitRefusal) as conflict:
+        tools.execute(GitMerge())
+    assert conflict.value.code == "merge_conflict"
+    assert _git(lease.path, "rev-parse", "MERGE_HEAD") == scope.observed_base_sha
+    assert next(argv for argv in calls if "merge" in argv)[-1] == scope.observed_base_sha
+    assert any(
+        argv[-3:] == ("merge-base", scope.observed_head_sha, scope.observed_base_sha)
+        for argv in calls
+    )
+    assert state.conflict_merge.base == scope.observed_base_sha
+    assert state.conflict_merge.original_head == scope.observed_head_sha
+    assert state.conflict_merge.pr_paths == frozenset({"tracked.txt"})
+    assert state.conflict_merge.conflicted_paths == frozenset({"tracked.txt"})
+    if resumed:
+        assert lease.base_sha != state.conflict_merge.base
+    assert any(
+        "fetch" in argv and argv[-1] == scope.observed_base_sha for argv in calls
+    )
+    runtime = _history_runtime(scope, state)
+    ancestor = _git(lease.path, "merge-base", scope.observed_base_sha, scope.observed_head_sha)
+    for revision, expected in (
+        (scope.observed_base_sha, "base property\n"),
+        (scope.observed_head_sha, "pull request\n"),
+        (ancestor, "base\n"),
+    ):
+        page = repo_file_at_revision.func(
+            scope.canonical_repo, scope.pr_number, revision, "tracked.txt", runtime=runtime,
+        )
+        assert page["content"] == expected
+    repo_restore_file.func(
+        scope.canonical_repo, scope.pr_number, scope.observed_base_sha,
+        "tracked.txt", "incoming.txt", runtime=runtime,
+    )
+    assert (lease.path / "incoming.txt").read_text() == "base property\n"
+    # Even a fetched descendant is outside the immutable base/head ancestry.
+    _git(lease.path, "fetch", scope.canonical_origin, scope.observed_base_sha)
+    unrelated = _git(lease.path, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                     "commit-tree", f"{scope.observed_base_sha}^{{tree}}",
+                     "-p", scope.observed_base_sha, "-m", "unbound descendant")
+    with pytest.raises(ToolPolicyRefusal, match="outside base and head history"):
+        repo_file_at_revision.func(
+            scope.canonical_repo, scope.pr_number, unrelated, "tracked.txt", runtime=runtime,
+        )
+
+
+def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> None:
+    from mimir_cultivate.repository import repo_file_at_revision
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    state = _resume_with_stale_fetched_base(scope, state)
+    lease = state.checkout_lease
+    stale_base = lease.base_sha
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    assert RepoGitTools(state, runner=runner).execute(GitRebase()).ok
+    assert next(argv for argv in calls if "rebase" in argv)[-3:] == (
+        "rebase", "--", scope.observed_base_sha,
+    )
+    assert _git(lease.path, "rev-parse", "HEAD^") == scope.observed_base_sha != stale_base
+    assert _git(lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
+    assert lease.base_sha == lease.verified_base_sha == scope.observed_base_sha
+    assert (lease.path / "main.txt").read_text() == "new main work\n"
+    assert (lease.path / "tracked.txt").read_text() == "pull request\n"
+    page = repo_file_at_revision.func(
+        scope.canonical_repo, scope.pr_number, scope.observed_base_sha,
+        "main.txt", runtime=_history_runtime(scope, state),
+    )
+    assert page["content"] == "new main work\n"
+
+
+@pytest.mark.parametrize("event,operation", [
+    ("pr_mergeability_conflicting", GitMerge()),
+    ("pr_mergeability_rebase", GitRebase()),
+])
+@pytest.mark.parametrize("before_checkout", [False, True])
+def test_base_advanced_since_event_refuses_without_mutation(
+    tmp_path: Path, event, operation, before_checkout,
+) -> None:
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type=event)
+    _git(source, "checkout", "-q", "main")
+    (source / "advanced.txt").write_text("sibling landed after event\n")
+    _git(source, "add", "advanced.txt")
+    _git(source, "commit", "-qm", "advance again")
+    advanced = _git(source, "rev-parse", "HEAD")
+    _git(source, "push", "-q", "origin", "HEAD:main")
+    if before_checkout:
+        old_lease = state.checkout_lease
+        state = RepoReviewState(scope)
+        create_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=old_lease.lease_root, review_state=state,
+        )
+    lease = state.checkout_lease
+    assert lease.base_sha == scope.observed_base_sha
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    with pytest.raises(GitRefusal) as refusal:
+        RepoGitTools(state, runner=runner).execute(operation)
+    assert refusal.value.code == "base_advanced_since_event"
+    assert scope.observed_base_sha in str(refusal.value)
+    assert advanced in str(refusal.value)
+    assert not any("merge" in argv or "rebase" in argv for argv in calls)
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+    assert _git(lease.path, "status", "--porcelain") == ""
+
+
+def test_bound_base_fetch_mismatch_refuses_before_merge(tmp_path: Path) -> None:
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    fetch_reads = 0
+
+    def runner(argv, **kwargs):
+        nonlocal fetch_reads
+        result = _bounded_subprocess_runner(argv, **kwargs)
+        if argv[-3:] == ("rev-parse", "--verify", "FETCH_HEAD^{commit}"):
+            fetch_reads += 1
+            if fetch_reads == 1:
+                return replace(result, stdout=scope.observed_head_sha + "\n")
+        return result
+
+    with pytest.raises(GitRefusal) as refusal:
+        RepoGitTools(state, runner=runner).execute(GitMerge())
+    assert refusal.value.code == "unverified_base"
+    assert scope.observed_base_sha in str(refusal.value)
+    assert scope.observed_head_sha in str(refusal.value)
 
 
 def _configure_conflict_suites(home, state):
@@ -5627,6 +5805,40 @@ def test_every_typed_operation_pins_its_scope_authority_check(
         tools.execute(operation)
 
     assert refusal.value.code == "scope_action_denied"
+
+
+@pytest.mark.parametrize("tool_name", ["repo_commit", "repo_push"])
+def test_review_only_refusal_names_recovery(tmp_path, tool_name) -> None:
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import _REVIEW_ACTIONS
+
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, allowed_operations=_REVIEW_ACTIONS, pull_request_author="owner",
+    )
+    (state.checkout_lease.path / "tracked.txt").write_text("mistaken review fix\n")
+    runtime = _history_runtime(scope, state)
+    kwargs = {"paths": ("tracked.txt",), "message": "fix"} if tool_name == "repo_commit" else {}
+    with pytest.raises(ToolException) as caught:
+        getattr(repository, tool_name).func("owner/repo", 7, runtime=runtime, **kwargs)
+    message = str(caught.value)
+    assert "[scope_action_denied]" in message
+    assert ("scope does not grant repo.write, repo.commit" if tool_name == "repo_commit"
+            else "scope does not grant repo.push") in message
+    assert "review-only scope" in message
+    assert "Discard local edits in the review lease" in message
+    assert "put the requested changes in review comments for the author" in message
+    assert (state.checkout_lease.path / "tracked.txt").read_text() == "mistaken review fix\n"
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+def test_commit_capable_refusal_does_not_request_discard(repo_tools) -> None:
+    _, _, scope, old_state, _ = repo_tools
+    scope = replace(scope, allowed_operations=scope.allowed_operations - {RepoPRAction.PUSH.value})
+    state = RepoReviewState(scope)
+    state.attach_checkout_lease(replace(old_state.checkout_lease, scope_id=scope.scope_id))
+    with pytest.raises(GitRefusal) as caught:
+        RepoGitTools(state).execute(GitPush())
+    assert str(caught.value) == "scope does not grant repo.push"
 
 
 def test_scope_action_check_is_shadowed_when_enforcement_is_disabled(repo_tools) -> None:

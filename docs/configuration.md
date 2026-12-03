@@ -595,7 +595,7 @@ above configures the Mimir process. Omitted keys use the defaults below.
 | `routes` | list[mapping] | `[]` | Selects tool/compute backends using first-match-wins rules. | `routes: [{label: worklink:epic, backend: feature_factory}]` |
 | `backends` | mapping | `{}` | Configures the shipping tool-backend adapters. | `backends: {opencode: {bin: opencode}}` |
 | `compute_backends` | mapping | `{}` | Configures compute substrates; the sole shipping substrate accepts an empty block only. | `compute_backends: {local_subprocess: {}}` |
-| `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.3.0", smoke: "opencode --version"}]` |
+| `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.4.3", smoke: "opencode --version"}]` |
 
 ### Cultivate operator overrides
 
@@ -722,6 +722,48 @@ that is absent from the neutral inventory is also fatal. Run
 `MIMIR_HOME=/path/to/home mimir run` after editing either file; the preflight
 runs before application construction or socket binding and names the repository,
 expected origin, and observed origin on failure.
+
+#### Repository Formatting
+
+Declare a formatter explicitly in the repository's `repositories.yaml` entry:
+
+```yaml
+format_command: cargo fmt --all
+# Optional: same allowed names and values as a test leg's env.
+format_env: {CARGO_HOME: /opt/mimir-rust/cargo, RUSTUP_HOME: /opt/mimir-rust/rustup}
+```
+
+`format_command` is a non-empty command string split into shell-free argv with
+the same executable resolution and `env -u NAME` rules as test legs. No shell
+expansion or ambient credentials/environment are inherited. `format_env` uses
+the test-leg allowlist (including the validated image Rust paths); it cannot
+set `HOME`, `PATH`, credentials, or arbitrary process hooks.
+
+`repo_format(repository, pull_request)` requires `repo.commit` for that exact PR
+and an active, author-attested checkout lease. It runs **in the lease**, not in
+the disposable `repo_test` snapshot, with the same worker identity, heavy lease
+and run timeout as repository tests. Network access is denied, Git metadata is
+not writable, and descendant processes are retired before returning the lease.
+This formatter-only executor operation requires a rebuilt matching executor
+image, Linux Landlock ABI 3+ and `libseccomp.so.2`; missing containment fails
+closed. It does not enable general shell writes, review-only formatting, or
+additional scope grants.
+
+The result reports `changed_paths` and a bounded `diff_stat`. Only the published
+PR's changed files relative to its observed base are eligible; local drafts
+cannot expand this set. An edit anywhere else (including ignored or newly created
+files) returns `format_outside_pr_paths` and `offending_paths`, after reverting
+**all** formatter edits. Pre-existing staged/unstaged/untracked drafts are
+preserved. Failed, timed-out, output-limited or cancelled formatting also rolls
+back. The private rollback copy is bounded to 50,000 entries / 256 MiB, with
+`format_tree_limit` refusing larger worktrees before execution.
+
+Without a declaration the tool refuses with `format_not_configured`, naming
+`repositories[].format_command` in `repositories.yaml`. It never stages or
+commits: after lint reports formatting, run `repo_format`, review `repo_diff`,
+commit with `repo_commit`, then rerun `repo_test(suite="lint")` (or the declared
+lint suite). `repo_review` shell access remains read-only and `repo_test`
+continues to use disposable snapshots.
 
 #### Repository Test Suites
 
@@ -954,7 +996,7 @@ remaining fields are optional and default to unset.
 |---|---|---|---|---|
 | `tool_pins[].name` | str | required | Stable local tool name. | `name: opencode` |
 | `tool_pins[].category` | str | required | Tool class used in maintenance output. | `category: coding-cli` |
-| `tool_pins[].pin` | str | required | Expected version, tag, or SHA. | `pin: "2.3.0"` |
+| `tool_pins[].pin` | str | required | Expected version, tag, or SHA. | `pin: "2.4.3"` |
 | `tool_pins[].smoke` | str | required | Command recorded as bump evidence; issue rendering does not execute it. | `smoke: "opencode --version"` |
 | `tool_pins[].source` | str | unset | Upstream lookup strategy. | `source: npm` |
 | `tool_pins[].package` | str | unset | Upstream package identifier. | `package: "@opencode/cli"` |

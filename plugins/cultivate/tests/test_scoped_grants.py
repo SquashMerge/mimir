@@ -1165,6 +1165,20 @@ def test_conflicting_scope_merge_resolve_test_push_comment_and_rerequest(tmp_pat
     from mimir_cultivate.forge import CommentProjection
 
     class Client:
+        def list_reviews(self, scope):
+            assert scope.observed_head_sha == state.git_expected_head
+            return ()
+
+        def get_pull_request_snapshot(self, repository, number):
+            bound = state.action_scope
+            return NormalizedPullRequestSnapshot(
+                repo=repository, state="open", number=number,
+                author=bound.pull_request_author, head_repo=bound.head_repo,
+                head_remote=bound.head_remote, head_ref=bound.head_ref,
+                head_sha=state.git_expected_head, base_ref=bound.base_ref,
+                base_sha=bound.observed_base_sha,
+            )
+
         def add_pull_request_comment(self, scope, body):
             reports.append(("comment", scope.observed_head_sha, body))
             return CommentProjection("1", "mimir-bot", body, "", "")
@@ -1172,7 +1186,9 @@ def test_conflicting_scope_merge_resolve_test_push_comment_and_rerequest(tmp_pat
         def rerequest_review(self, scope, reviewer):
             reports.append(("review", scope.observed_head_sha, reviewer))
 
-    monkeypatch.setattr(forge, "_client", lambda _: Client())
+    client = Client()
+    monkeypatch.setattr(forge, "_client", lambda _: client)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
     comment = invoke("pr_comment", body=(
         "Resolved tracked.txt: preserved base property and head property; "
         "verified with base-test, head-test and both full suites."

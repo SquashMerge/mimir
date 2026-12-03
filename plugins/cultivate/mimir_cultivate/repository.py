@@ -6,6 +6,7 @@ from __future__ import annotations
 # Repository inventory
 import re
 import os
+import errno
 import logging
 import hashlib
 import subprocess
@@ -60,6 +61,8 @@ class RepositoryConfig:
     auto_review: str = "all"
     worklink_gate: str = "local"
     quick_gate_command: str | None = None
+    format_command: str | None = None
+    format_env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -211,6 +214,22 @@ def _parse_absolute_root(value: Any, label: str) -> Path:
     return root.resolve()
 
 
+def _parse_command_env(value: Any, label: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, dict) or any(
+        not isinstance(key, str)
+        or key not in _TEST_LEG_ENV_NAMES | _RUST_TEST_LEG_ENV_NAMES
+        or (key in _TEST_LEG_ENV_NAMES and (
+            not isinstance(item, str) or _TEST_LEG_ENV_VALUE.fullmatch(item) is None))
+        for key, item in value.items()
+    ):
+        raise ValueError(f"{label} contains a disallowed name or value")
+    from .worklink.backends.opencode import validate_test_env
+
+    validate_test_env({key: item for key, item in value.items()
+                       if key in _RUST_TEST_LEG_ENV_NAMES})
+    return tuple(value.items())
+
+
 def _parse_test_suites(
     value: Any, label: str, test_command: str | None,
 ) -> tuple[RepositoryTestSuite, ...]:
@@ -271,24 +290,12 @@ def _parse_test_suites(
                         shlex.split(leg_command, posix=True)
                     except ValueError as exc:
                         raise ValueError(f"{leg_label}.command must be a shell-free command") from exc
-                leg_env = entry.get("env", {})
-                if not isinstance(leg_env, dict) or any(
-                    not isinstance(key, str)
-                    or key not in _TEST_LEG_ENV_NAMES | _RUST_TEST_LEG_ENV_NAMES
-                    or (key in _TEST_LEG_ENV_NAMES and (
-                        not isinstance(value, str) or _TEST_LEG_ENV_VALUE.fullmatch(value) is None))
-                    for key, value in leg_env.items()
-                ):
-                    raise ValueError(f"{leg_label}.env contains a disallowed name or value")
-                from .worklink.backends.opencode import validate_test_env
-
-                validate_test_env({key: value for key, value in leg_env.items()
-                                   if key in _RUST_TEST_LEG_ENV_NAMES})
+                leg_env = _parse_command_env(entry.get("env", {}), f"{leg_label}.env")
                 paths = entry.get("default_paths", [])
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError(f"{leg_label}.default_paths must be a list of paths")
                 leg_names.add(leg_name)
-                legs.append(RepositoryTestLeg(leg_name, leg_command, tuple(leg_env.items()), tuple(paths)))
+                legs.append(RepositoryTestLeg(leg_name, leg_command, leg_env, tuple(paths)))
             steps[field] = tuple(legs)
         default = item.get("default", False)
         if not isinstance(default, bool):
@@ -349,6 +356,18 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         test_command = item.get("test_command")
         if test_command is not None and not isinstance(test_command, str):
             raise ValueError(f"{label}.test_command must be a string or null")
+        format_command = item.get("format_command")
+        if format_command is not None:
+            import shlex
+
+            if not isinstance(format_command, str) or not format_command.strip() or "\x00" in format_command:
+                raise ValueError(f"{label}.format_command must be a non-empty shell-free command or null")
+            try:
+                if not shlex.split(format_command, posix=True):
+                    raise ValueError("empty argv")
+            except ValueError as exc:
+                raise ValueError(f"{label}.format_command must be shell-free argv") from exc
+        format_env = _parse_command_env(item.get("format_env", {}), f"{label}.format_env")
         worklink_gate = item.get("worklink_gate", "local")
         if type(worklink_gate) is not str or worklink_gate not in ("local", "ci"):
             raise ValueError(f"{label}.worklink_gate must be 'local' or 'ci'")
@@ -371,7 +390,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
             _parse_absolute_root(item["worklink_base"], f"{label}.worklink_base")
             if "worklink_base" in item else None
         )
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command"}:
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -393,6 +412,8 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 auto_review=auto_review,
                 worklink_gate=worklink_gate,
                 quick_gate_command=quick_gate_command,
+                format_command=format_command,
+                format_env=format_env,
             )
         )
     return tuple(repositories)
@@ -964,6 +985,45 @@ def _archive_prior_turn_draft(lease: PRCheckoutLease, runner: Runner) -> Path:
     return artifact
 
 
+def _review_only_scope(scope: RepoPRActionScope) -> bool:
+    """Recognize review authority from grants, never from the triggering event."""
+    return (
+        RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+        and not {
+            RepoPRAction.WRITE.value, RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value,
+        }.intersection(scope.allowed_operations)
+    )
+
+
+def _discard_review_edits(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
+) -> None:
+    # NUL-delimited status preserves whitespace/control characters in path names.
+    # Disable rename detection so both sides of a rename are reported as paths.
+    result = runner([
+        "git", "-C", str(lease.path), "-c", "status.renames=false", "status",
+        "--porcelain=v1", "-z", "--untracked-files=all",
+    ])
+    if result.returncode:
+        raise RuntimeError("review checkout status inspection failed")
+    paths = sorted({entry[3:] for entry in result.stdout.split("\0") if entry})
+    # Discard uncommitted edits only, never unpublished commits.
+    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", "HEAD"],
+         "review checkout reset failed")
+    _run(runner, ["git", "-C", str(lease.path), "clean", "-fd"], "review checkout clean failed")
+    if _run(runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1", "--untracked-files=all"],
+            "review checkout status inspection failed"):
+        raise RuntimeError("review checkout lease is not clean")
+    from mimir.event_logger import log_event_sync
+
+    log_event_sync(
+        "pr_checkout_review_edits_discarded",
+        repository=scope.canonical_repo, pull_request=scope.pr_number,
+        scope_id=scope.scope_id, path=str(lease.path),
+        prior_turn_id=lease.last_turn_id, paths=paths,
+    )
+
+
 def _dispose_prior_turn_draft(
     lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
     notices: list[dict[str, str]] | None = None,
@@ -999,6 +1059,11 @@ def _dispose_prior_turn_draft(
                        "prior-turn draft PR head unavailable")
     if remote_head.lower() != scope.observed_head_sha.lower():
         raise RuntimeError("prior-turn draft scoped head is stale")
+    # A new review scope must not discard a prior commit-capable repair draft.
+    # Exact identity also proves review-only disposition for pre-marker leases.
+    if _review_only_scope(scope) and (lease.scope_id == scope.scope_id or lease.review_only):
+        _discard_review_edits(lease, scope, runner)
+        return
     try:
         artifact = _archive_prior_turn_draft(lease, runner)
         required = {"staged.patch", "worktree.patch", "untracked.tar", "history.bundle", "metadata.json"}
@@ -1067,6 +1132,8 @@ class PRCheckoutLease:
     # Turn-local recovery authority, never reconstructed from lease metadata.
     interrupted_operation: InterruptedGitOperation | None = None
     last_turn_id: str | None = None
+    # Disposition only, never authority. Unknown prior scopes preserve drafts.
+    review_only: bool = False
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
 
@@ -1293,6 +1360,7 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "lineage": lease.lineage,
         "verified_base_sha": lease.verified_base_sha,
         "last_turn_id": lease.last_turn_id,
+        "review_only": lease.review_only,
         "action_scope": _scope_metadata(lease.action_scope),
     }
 
@@ -1483,7 +1551,10 @@ def create_pr_checkout_lease(
             )
         _run(
             runner,
-            ["git", "-C", str(staging), "fetch", "--no-tags", "origin", scope.base_ref],
+            ["git", "-C", str(staging), "fetch", "--no-tags", "origin",
+             (scope.observed_base_sha if scope.event_type in {
+                 "pr_mergeability_conflicting", "pr_mergeability_rebase",
+             } else scope.base_ref)],
             "PR base fetch failed",
         )
         actual_base = _run(
@@ -1520,6 +1591,7 @@ def create_pr_checkout_lease(
         lease = PRCheckoutLease(
             canonical_repo=scope.canonical_repo,
             last_turn_id=_lease_turn_id(),
+            review_only=_review_only_scope(scope),
             canonical_origin=scope.canonical_origin,
             source_root=source,
             scope_base_sha=scoped_base,
@@ -1665,6 +1737,7 @@ def _recover_pr_checkout_lease_unlocked(
             verified_base_sha=_recorded_verified_base(raw),
             action_scope=replace(scope),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
+            review_only=_review_only_scope(scope),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease recovery metadata is invalid") from exc
@@ -1779,6 +1852,7 @@ def _lease_from_recorded_metadata(path: Path, root: Path) -> PRCheckoutLease:
             verified_base_sha=_recorded_verified_base(raw),
             action_scope=_recorded_action_scope(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
+            review_only=raw.get("review_only") is True,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease reclamation metadata is invalid") from exc
@@ -2912,7 +2986,10 @@ def _rebind_foreign_candidate(
         )
     _run(
         runner,
-        ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin", scope.base_ref],
+        ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
+         (scope.observed_base_sha if scope.event_type in {
+             "pr_mergeability_conflicting", "pr_mergeability_rebase",
+         } else scope.base_ref)],
         "PR base fetch failed during lease recovery",
     )
     actual_base = _run(
@@ -2958,6 +3035,7 @@ def _rebind_foreign_candidate(
         verified_base_sha=actual_base,
         interrupted_operation=interrupted,
         last_turn_id=_lease_turn_id(),
+        review_only=_review_only_scope(scope),
         action_scope=replace(scope),
     )
     _attest_resume_candidate(rebound, scope, head, review_state, attest_resume, prior=lease)
@@ -4325,9 +4403,15 @@ class RepoGitTools:
             required_actions=tuple(action.value for action in actions),
         )
         if not decision.allowed:
+            detail = decision.refusal_detail or "scope does not grant the required action"
+            if tool_name in {"repo_commit", "repo_push"} and _review_only_scope(self._scope):
+                detail += (
+                    "; this is a review-only scope. Discard local edits in the review lease "
+                    "and put the requested changes in review comments for the author."
+                )
             raise GitRefusal(
                 "scope_action_denied",
-                decision.refusal_detail or "scope does not grant the required action",
+                detail,
             )
 
     def _raw(
@@ -4901,6 +4985,34 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
+    def _fetch_bound_base(self) -> str:
+        """Fetch immutable authority, refusing a branch that moved since the event."""
+        bound = self._scope.observed_base_sha.lower()
+        self._command((
+            "fetch", "--no-tags", "--no-recurse-submodules",
+            self._scope.canonical_origin, bound,
+        ), network=True)
+        fetched = self._command((
+            "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+        )).stdout.strip().lower()
+        if fetched != bound:
+            raise GitRefusal("unverified_base", f"expected bound base {bound}; fetched {fetched}")
+        self._command((
+            "fetch", "--no-tags", "--no-recurse-submodules",
+            self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
+        ), network=True)
+        current = self._command((
+            "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+        )).stdout.strip().lower()
+        if current != bound:
+            raise GitRefusal(
+                "base_advanced_since_event",
+                f"declared base changed since event: bound base {bound}; current base {current}; "
+                "wait for a fresh event bound to the current base",
+            )
+        # Never return FETCH_HEAD or a mutable remote-tracking ref.
+        return bound
+
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
         recovery = self._state.checkout_lease.interrupted_operation if self._state is not None else None
@@ -5095,18 +5207,19 @@ class RepoGitTools:
                 object.__setattr__(self._state, "interrupted_operation", None)
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+            bound_base = self._fetch_bound_base()
             previous = self._expected_head
             conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
             if conflict_resolution:
                 object.__setattr__(self._state, "conflict_merge", None)
                 merge_base = self._command((
-                    "merge-base", self._scope.observed_head_sha, self._state.checkout_lease.base_sha,
+                    "merge-base", self._scope.observed_head_sha, bound_base,
                 )).stdout.strip()
                 pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
-            receipt = self._interruption_receipt("merge", self._state.checkout_lease.base_sha)
+            receipt = self._interruption_receipt("merge", bound_base)
             try:
                 result = self._command(
-                    ("merge", "--no-edit", "--", self._state.checkout_lease.base_sha),
+                    ("merge", "--no-edit", "--", bound_base),
                     identity=True,
                 )
                 # A recovered candidate may already contain base but not the
@@ -5136,9 +5249,9 @@ class RepoGitTools:
                     raise
                 if conflict_resolution and self._command((
                     "rev-parse", "--verify", "MERGE_HEAD",
-                )).stdout.strip() == self._state.checkout_lease.base_sha:
+                )).stdout.strip() == bound_base:
                     object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                        previous, self._state.checkout_lease.base_sha, pr_paths, frozenset(unmerged),
+                        previous, bound_base, pr_paths, frozenset(unmerged),
                     ))
                 paths = ", ".join(repr(path) for path in sorted(unmerged))
                 raise GitRefusal(
@@ -5150,11 +5263,10 @@ class RepoGitTools:
             self._refresh_expected_head()
             self._record_local_head(previous)
             if conflict_resolution:
-                # The base may have advanced since GitHub reported conflicts.
                 # No per-path entries are needed for a clean merge, but retain
                 # the typed path boundary and the exact-head full-suite gate.
                 object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                    self._scope.observed_head_sha, self._state.checkout_lease.base_sha,
+                    self._scope.observed_head_sha, bound_base,
                     pr_paths, frozenset(),
                 ))
                 self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
@@ -5177,17 +5289,20 @@ class RepoGitTools:
                 )
             if self._has_in_progress_merge_or_rebase():
                 raise GitRefusal("rebase_continue_refused", "abort the interrupted rebase; continuation is not supported")
-            # A scope's base can move while the turn runs. Only the freshly
-            # fetched protected destination tip may become the rebase base.
+            # Automatic mergeability remediation must use the event's exact
+            # base. Other history-rewrite scopes retain their existing policy.
             if f"refs/heads/{self._scope.base_ref}" not in _PROTECTED_BRANCH_REFS:
                 raise GitRefusal("unverified_base", "rebase requires a protected base")
-            self._command((
-                "fetch", "--no-tags", "--no-recurse-submodules",
-                self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
-            ), network=True)
-            verified_base = self._command((
-                "rev-parse", "--verify", "FETCH_HEAD^{commit}",
-            )).stdout.strip().lower()
+            if self._scope.event_type == "pr_mergeability_rebase":
+                verified_base = self._fetch_bound_base()
+            else:
+                self._command((
+                    "fetch", "--no-tags", "--no-recurse-submodules",
+                    self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
+                ), network=True)
+                verified_base = self._command((
+                    "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+                )).stdout.strip().lower()
             ancestry = self._raw((
                 "merge-base", "--is-ancestor", self._scope.observed_base_sha,
                 verified_base,
@@ -8303,6 +8418,303 @@ def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
     return "Resolve this refusal; it does not authorize publication or bypass repository policy."
 
 
+_FORMAT_MAX_ENTRIES = 50_000
+_FORMAT_MAX_BYTES = 256 * 1024 * 1024
+
+
+def _format_tree(
+    root: Path, backup: Path | None = None, *, inventory_special: bool = False,
+) -> dict[str, tuple[str, int, str]]:
+    """Inventory every worktree entry, including ignored files, without following links.
+
+    A bounded private byte copy preserves pre-existing staged/unstaged drafts.
+    Git metadata is never handed to the formatter and is not part of rollback.
+    """
+    entries: dict[str, tuple[str, int, str]] = {}
+    total = 0
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        if Path(directory) == root:
+            dirs[:] = [name for name in dirs if name != ".git"]
+            files = [name for name in files if name != ".git"]
+        for name in [*dirs, *files]:
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            observed = path.lstat()
+            if len(entries) >= _FORMAT_MAX_ENTRIES:
+                raise GitRefusal("format_tree_limit", "formatter worktree exceeds 50000 entries")
+            destination = backup / relative if backup is not None else None
+            if stat.S_ISLNK(observed.st_mode):
+                target = os.readlink(path)
+                entries[relative] = ("symlink", 0, target)
+                if destination is not None:
+                    destination.symlink_to(target)
+            elif stat.S_ISDIR(observed.st_mode):
+                entries[relative] = ("directory", 0, "")
+                if destination is not None:
+                    destination.mkdir(mode=stat.S_IMODE(observed.st_mode))
+                    destination.chmod(stat.S_IMODE(observed.st_mode))
+            elif stat.S_ISREG(observed.st_mode):
+                total += observed.st_size
+                if total > _FORMAT_MAX_BYTES:
+                    raise GitRefusal("format_tree_limit", "formatter worktree exceeds 256 MiB")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    current = os.fstat(stream.fileno())
+                    if (current.st_dev, current.st_ino, current.st_size) != (
+                        observed.st_dev, observed.st_ino, observed.st_size,
+                    ):
+                        raise GitRefusal("format_tree_changed", "formatter worktree changed during inventory")
+                    digest = hashlib.sha256()
+                    copied = 0
+                    with ExitStack() as stack:
+                        output = stack.enter_context(destination.open("xb")) if destination is not None else None
+                        while chunk := stream.read(1024 * 1024):
+                            copied += len(chunk)
+                            if copied > observed.st_size:
+                                raise GitRefusal("format_tree_changed", "formatter worktree changed during inventory")
+                            digest.update(chunk)
+                            if output is not None:
+                                output.write(chunk)
+                    if copied != observed.st_size:
+                        raise GitRefusal("format_tree_changed", "formatter worktree changed during inventory")
+                entries[relative] = ("file", int(bool(observed.st_mode & 0o111)), digest.hexdigest())
+                if destination is not None:
+                    destination.chmod(stat.S_IMODE(observed.st_mode))
+            else:
+                if backup is not None or not inventory_special:
+                    raise GitRefusal("format_tree_unsafe", "formatter worktree contains a special file")
+                entries[relative] = ("special", 0, str(stat.S_IFMT(observed.st_mode)))
+    return entries
+
+
+def _restore_format_tree(root: Path, backup: Path) -> None:
+    mode = stat.S_IMODE(root.stat().st_mode)
+    for path in root.iterdir():
+        if path.name == ".git":
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    shutil.copytree(backup, root, symlinks=True, dirs_exist_ok=True)
+    root.chmod(mode)
+
+
+def _restore_format_modes(root: Path, backup: Path, entries: dict[str, tuple[str, int, str]]) -> None:
+    for relative, (kind, executable, _) in entries.items():
+        if kind not in {"file", "directory"}:
+            continue
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        # Walk every parent without following formatter-created aliases.
+        try:
+            parts = PurePosixPath(relative).parts
+            for part in parts[:-1]:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            target_fd = os.open(
+                parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd,
+            )
+            try:
+                mode = os.fstat(target_fd).st_mode
+                if ((kind == "file" and stat.S_ISREG(mode))
+                        or (kind == "directory" and stat.S_ISDIR(mode))):
+                    try:
+                        saved = (backup / relative).lstat().st_mode
+                    except FileNotFoundError:
+                        saved = 0
+                    original_kind = stat.S_ISREG(saved) if kind == "file" else stat.S_ISDIR(saved)
+                    # New replacements must not retain the worker's temporary
+                    # group-write access after being reclaimed by the controller.
+                    restored = (stat.S_IMODE(saved) if original_kind else
+                                0o755 if kind == "directory" or executable else 0o644)
+                    os.fchmod(target_fd, restored)
+            finally:
+                os.close(target_fd)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                raise
+        finally:
+            os.close(fd)
+
+
+def _format_diff_stat(git: RepoGitTools, root: Path, backup: Path, changed: list[str]) -> str:
+    """Compare just this invocation, including untracked recreations of PR deletions."""
+    if not changed:
+        return ""
+    left, right = backup.parent / "stat-before", backup.parent / "stat-after"
+    left.mkdir(mode=0o700)
+    right.mkdir(mode=0o700)
+    for relative in changed[:40]:
+        for source, destination in ((backup / relative, left / relative), (root / relative, right / relative)):
+            if not os.path.lexists(source):
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir() and not source.is_symlink():
+                destination.mkdir(exist_ok=True)
+            else:
+                shutil.copy2(source, destination, follow_symlinks=False)
+    result = git._raw((
+        "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--stat",
+        "--stat-width=100", "--stat-count=40", "--", str(left), str(right),
+    ))
+    if result.returncode not in {0, 1} or result.timed_out or result.output_limited:
+        raise GitRefusal("format_diff_failed", "formatter diff stat is unavailable")
+    omitted = f"\n{len(changed) - 40} additional changed paths; see changed_paths\n" if len(changed) > 40 else ""
+    return result.stdout + omitted
+
+
+class _PRFormatterCheckout:
+    """FD-pinned live lease; only the dedicated executor operation accepts it."""
+
+    _pr_formatter = True
+    attempt = 1
+
+    def __init__(self, state: RepoReviewState) -> None:
+        self.path = Path(state.checkout_lease.path)
+        self.issue_id = state.pr_number
+        self._fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        observed = os.fstat(self._fd)
+        self.device, self.inode = observed.st_dev, observed.st_ino
+
+    def verify(self, local_checkout: Path | None) -> None:
+        observed = self.path.lstat()
+        if (local_checkout != self.path or not stat.S_ISDIR(observed.st_mode)
+                or (observed.st_dev, observed.st_ino) != (self.device, self.inode)):
+            raise ValueError("formatter checkout identity changed")
+
+    def duplicate_fd(self) -> int:
+        return os.dup(self._fd)
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+async def _format_in_lease(
+    state: RepoReviewState, *, auth_context: Any, runner: ContainedRunner | None = None,
+) -> dict[str, Any]:
+    git = RepoGitTools(state, auth_context=auth_context, enforce=True)
+    git._require("repo_format", RepoPRAction.COMMIT)
+    if getattr(getattr(auth_context, "ifc_state", None), "has_untrusted_active_ingest", lambda: False)():
+        raise GitRefusal("scope_action_denied", "formatter execution blocked by untrusted active ingest")
+    root = git.validated_checkout_root()
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    record = RepositoryInventory.load(Path(home) / "repositories.yaml").repository(state.repo) if home else None
+    if record is None or record.format_command is None:
+        raise GitRefusal(
+            "format_not_configured",
+            "declare repositories[].format_command in repositories.yaml to enable repo_format",
+        )
+    leg = _resolve_test_leg(
+        RepositoryTestLeg("format", record.format_command, record.format_env), root,
+        {"PATH": _PATH, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "CI": "1",
+         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"},
+        (), False, "repository format_command",
+    )
+    scope = state.action_scope
+    pr_paths = set(filter(None, git._command((
+        "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        f"{scope.observed_base_sha}...{scope.observed_head_sha}", "--",
+    )).stdout.split("\x00")))
+    if git._has_in_progress_merge_or_rebase() or git._unmerged_paths():
+        raise GitRefusal("format_git_operation_pending", "finish or abort the Git operation before formatting")
+    import tempfile
+
+    # Controller-private storage, outside the worker's writable lease.
+    with tempfile.TemporaryDirectory(prefix="repo-format-", dir=home) as temporary:
+        backup = Path(temporary) / "before"
+        backup.mkdir(mode=0o700)
+        before = await _checkout_io(lambda: _format_tree(root, backup))
+        identifier = str(uuid.uuid4())
+        environment = base_worker_environment(identifier)
+        environment.update(leg.env)
+        environment["CARGO_NET_OFFLINE"] = "true"
+        environment["UV_OFFLINE"] = "1"
+        scrubber = SensitiveMaterialScrubber(checkout=root, source_paths=(home, temporary))
+        command = _remap_command(root, leg.command)
+        leased = bool(heavy_lock_environment()) and (root / "scripts/heavy_run.sh").is_file()
+        timeout = _TIMEOUT_SECONDS
+        if leased:
+            environment.setdefault("MIMIR_HEAVY_TIER", "medium")
+            environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))
+            command = _lease_test_command(command, environment, identifier, timeout)
+            timeout += int(environment["MIMIR_HEAVY_LOCK_TIMEOUT"]) + 2 * _LEASE_KILL_GRACE_SECONDS
+        if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
+            raise GitRefusal("format_config_invalid", "formatter command or environment contains a controller path")
+        capability = _PRFormatterCheckout(state)
+        try:
+            launched = time.monotonic()
+            result = await (runner or execute_contained)(
+                command, capability, environment, (), identifier=identifier,
+                timeout_s=timeout, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
+                scrubber=scrubber, retirement="contained_process_tree",
+            )
+            if leased:
+                result, _queued = _lease_test_result(result, identifier, launched, time.monotonic())
+            observed = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
+            await _checkout_io(lambda: _restore_format_modes(root, backup, {**before, **observed}))
+            after = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
+            changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+            outside = sorted(set(changed) - pr_paths)
+            if outside:
+                await _checkout_io(lambda: _restore_format_tree(root, backup))
+                return {"ok": False, "code": "format_outside_pr_paths", "offending_paths": outside,
+                        "changed_paths": [], "diff_stat": "", "reverted": True}
+            if any(entry[0] == "special" for entry in after.values()):
+                raise GitRefusal("format_tree_unsafe", "formatter worktree contains a special file")
+            if result.exit_code != 0 or result.timed_out or result.output_overflow:
+                await _checkout_io(lambda: _restore_format_tree(root, backup))
+                return {"ok": False, "code": "format_failed", "changed_paths": [], "diff_stat": "",
+                        "reverted": True, "returncode": result.exit_code,
+                        "timed_out": result.timed_out,
+                        "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0]}
+            git.validated_checkout_root()
+            diff_stat = await _checkout_io(lambda: _format_diff_stat(git, root, backup, changed))
+            return {"ok": True, "code": "formatted", "changed_paths": changed,
+                    "diff_stat": _safe_output(diff_stat.encode(), scrubber, 4096)[0],
+                    "returncode": result.exit_code}
+        except BaseException:
+            # Includes cancellation: execute_contained retires the entire worker
+            # tree before returning, and rollback settles before releasing the lease.
+            await _checkout_io(lambda: _restore_format_tree(root, backup))
+            raise
+        finally:
+            capability.close()
+
+
+@tool
+async def repo_format(
+    repository: str, pull_request: int,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Run repositories.yaml format_command in the active PR lease, without network.
+
+    Requires repo.commit for this PR; review-only scopes cannot format. Only
+    published PR changed paths may change; otherwise every formatter edit is
+    reverted with format_outside_pr_paths. Never stages or commits. After lint
+    reports formatting, run this tool, review repo_diff, repo_commit, then rerun
+    the lint suite with repo_test. Missing declaration: format_not_configured.
+    """
+    if _retained_scope(runtime, repository, pull_request) is not None:
+        raise _retained_refusal("repo_format")
+    state = _state(runtime, repository, pull_request)
+    context = getattr(runtime, "context", None)
+    from mimir.access_control import pr_checkout_lease_attestation
+
+    attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
+    if not attestation.ok:
+        raise LeaseAttestationRefusal(attestation.reason)
+    try:
+        with hold_pr_checkout_lease(state.checkout_lease):
+            result = await _format_in_lease(state, auth_context=context)
+            _publish_attested_lease_result(runtime, state)
+            return result
+    except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
+        _publish_attested_lease_result(runtime, state)
+        code = getattr(exc, "code", "format_unavailable")
+        raise ToolPolicyRefusal(f"repository format rejected ({code}): {_redact_git_output(str(exc))}") from None
+
+
 @tool
 def repo_diff(
     repository: str,
@@ -8632,6 +9044,8 @@ def repo_merge(
     leg of the default suite must pass at the merge commit before pushing.
     After push, comment on each resolution
     and re-request review. Never rebase a conflicting scope.
+    If the base moved since the event, base_advanced_since_event names both
+    SHAs; wait for a fresh scope rather than merging an unbound revision.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 
@@ -8658,6 +9072,8 @@ def repo_rebase(
     `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`,
     `pr_mergeability_rebase`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
+    Automatic pr_mergeability_rebase uses the event's exact base; if it moves,
+    base_advanced_since_event requires a fresh event.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
@@ -8772,6 +9188,7 @@ REPO_TOOLS = tuple(_bind_injected_runtime(repo_tool) for repo_tool in (
     repo_fetch,
     repo_status,
     repo_test,
+    repo_format,
     repo_diff,
     repo_file_at_revision,
     repo_restore_file,

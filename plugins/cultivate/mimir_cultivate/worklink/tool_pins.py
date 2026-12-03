@@ -18,7 +18,7 @@ class ToolPin:
     risk: str | None = None
 
 
-OPENCODE_VERSION = "2.3.0"
+OPENCODE_VERSION = "2.4.3"
 
 
 DEFAULT_TOOL_PINS: tuple[ToolPin, ...] = (

@@ -436,9 +436,14 @@ def _copy_unlinked_file(directory_fd: int, name: str, value: os.stat_result) -> 
             pass
 
 
-def _normalize_directory_fd(directory_fd: int, owner_uid: int, group_gid: int) -> None:
+def _normalize_directory_fd(
+    directory_fd: int, owner_uid: int, group_gid: int, *, excluded: tuple[str, ...] = (),
+    reclaim_special: bool = False,
+) -> None:
     entries = os.listdir(directory_fd)
     for name in entries:
+        if name in excluded:
+            continue
         value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if stat.S_ISDIR(value.st_mode):
             child_fd = os.open(
@@ -450,7 +455,7 @@ def _normalize_directory_fd(directory_fd: int, owner_uid: int, group_gid: int) -
                 observed = os.fstat(child_fd)
                 if (observed.st_dev, observed.st_ino) != (value.st_dev, value.st_ino):
                     raise RuntimeError("checkout entry changed during normalization")
-                _normalize_directory_fd(child_fd, owner_uid, group_gid)
+                _normalize_directory_fd(child_fd, owner_uid, group_gid, reclaim_special=reclaim_special)
                 os.fchown(child_fd, owner_uid, group_gid)
                 os.fchmod(child_fd, 0o2770)
             finally:
@@ -479,7 +484,12 @@ def _normalize_directory_fd(directory_fd: int, owner_uid: int, group_gid: int) -
                 raise RuntimeError("checkout entry changed during normalization")
             os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
         else:
-            raise RuntimeError(f"special checkout entry refused: {name}")
+            if not reclaim_special:
+                raise RuntimeError(f"special checkout entry refused: {name}")
+            # Only used after a contained formatter's descendants have retired:
+            # reclaim metadata without opening devices/FIFOs, so the controller
+            # can refuse and roll back the unsafe worktree.
+            os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
 
 
 def _normalize_checkout_fd(

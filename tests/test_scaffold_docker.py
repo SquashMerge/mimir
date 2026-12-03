@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 FACTORY_VERSION = "0.14.3"
-OPENCODE_VERSION = "2.3.0"
+OPENCODE_VERSION = "2.4.3"
 from mimir.scaffold_docker import (
     DEFAULT_BASE_IMAGE,
     Fragment,
@@ -838,7 +838,9 @@ def test_selected_cultivate_scaffold_executes_gated_pinned_install(tmp_path, mon
         script.write_text("#!/bin/sh\nexit 0\n")
         script.chmod(0o755)
     npm = bin_dir / "npm"
-    npm.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$NPM_LOG"\n')
+    # Preserve invocation boundaries as well as each argument: only the
+    # factory install may bypass optional TUI peer dependency resolution.
+    npm.write_text('#!/bin/sh\n{ printf "%s\\n" "$@"; printf "\\n"; } >> "$NPM_LOG"\n')
     npm.chmod(0o755)
     log = tmp_path / "npm.log"
     local_fragment = tmp_path / "base.sh"
@@ -856,13 +858,20 @@ def test_selected_cultivate_scaffold_executes_gated_pinned_install(tmp_path, mon
         if enabled == "0":
             assert not log.exists()
         else:
-            assert log.read_text().splitlines() == [
-                "install", "--global", "--prefix", "/opt/mimir-opencode",
-                f"@opencode/cli@{OPENCODE_VERSION}",
-                "@openai/codex@0.139.0",
-                f"feature-factory@{FACTORY_VERSION}",
-                f"opencode2-feature-factory@{FACTORY_VERSION}",
-                "@devtheops/opencode-plugin-otel@2.1.0",
+            installs = [call.splitlines() for call in log.read_text().strip().split("\n\n")]
+            assert installs == [
+                [
+                    "install", "--global", "--prefix", "/opt/mimir-opencode",
+                    f"@opencode/cli@{OPENCODE_VERSION}",
+                    "@openai/codex@0.139.0",
+                    "@devtheops/opencode-plugin-otel@2.1.0",
+                ],
+                [
+                    "install", "--global", "--prefix", "/opt/mimir-opencode",
+                    "--legacy-peer-deps",
+                    f"feature-factory@{FACTORY_VERSION}",
+                    f"opencode2-feature-factory@{FACTORY_VERSION}",
+                ],
             ]
 
 

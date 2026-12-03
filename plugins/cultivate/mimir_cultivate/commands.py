@@ -462,8 +462,16 @@ def _grant_attempt(args: argparse.Namespace) -> int:
 
 def _status(args: argparse.Namespace) -> int:
     from .worklink.dispatch_failures import current_failure_record, dispatch_failure_state_dir
+    from .worklink.daemon_health import daemon_health
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
+    health = daemon_health(dict(os.environ))
+    if health.get("daemon_enabled"):
+        count = health.get("zombie_count")
+        print(f"OpenCode daemon: {health.get('daemon_state', 'unavailable')} "
+              f"zombies={count if count is not None else 'unknown'}")
+        for parent in health.get("zombie_parents", []):
+            print(f"  {parent['binary']} parent_pid={parent['parent_pid']} zombies={parent['count']}")
     try:
         rows = worklink_status(home, issue_ids=args.issue_ids)
     except RuntimeError as exc:
