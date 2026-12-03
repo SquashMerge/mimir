@@ -122,6 +122,83 @@ def test_remediation_emitters_bind_live_tip_or_defer(
         assert events[0]["base_sha"] == "c" * 40 != pr["base"]["sha"]
 
 
+@pytest.mark.parametrize("has_prior", [False, True])
+def test_reminder_defers_unchanged_without_tip_then_recovers(
+    tmp_path, monkeypatch, has_prior,
+):
+    from copy import deepcopy
+
+    pr = {
+        "number": 42, "state": "open", "title": "Idle PR",
+        "html_url": "https://github.com/o/r/pull/42",
+        "user": {"login": "mimir-bot"},
+        "head": {"sha": "a" * 40, "ref": "worklink/42",
+                 "repo": {"full_name": "o/r"}},
+        "base": {"sha": "b" * 40, "ref": "main"},
+    }
+    prior = {"42": {
+        "head_sha": pr["head"]["sha"],
+        "last_reminded_at": "2026-12-03T10:00:00Z",
+        "attempts": 1,
+        "rearmed_at": "2026-12-02T10:00:00Z",
+    }} if has_prior else {}
+    original = deepcopy(prior)
+    tip_available = False
+    reads, events = [], []
+
+    def api(endpoint, token):
+        if endpoint == "repos/o/r/git/ref/heads/main":
+            reads.append((endpoint, token))
+            return _tip("c" * 40) if tip_available else None
+        if endpoint == "repos/o/r/pulls/42/reviews":
+            return [{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+                     "submitted_at": "2026-12-02T12:00:00Z",
+                     "commit_id": pr["head"]["sha"]}]
+        if endpoint == "repos/o/r/commits/" + pr["head"]["sha"]:
+            return {"commit": {"committer": {"date": "2026-12-01T12:00:00Z"}}}
+        assert endpoint == "repos/o/r/pulls?state=open&sort=created&direction=desc&per_page=100"
+        return [pr]
+
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(poller, "_gh_api", api)
+    monkeypatch.setattr(poller, "_github_author_is_trusted", lambda *args, **kwargs: True)
+    monkeypatch.setattr(poller, "_review_recovery_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(poller, "_remediation_logs", lambda *args: "")
+    monkeypatch.setattr(poller, "_emit", lambda prompt, **extras: events.append(extras))
+    monkeypatch.setattr(poller, "_emit_signal", lambda *args, **kwargs: pytest.fail("unexpected signal"))
+
+    count, deferred = poller._check_own_changes_requested(
+        "o/r", "token", "mimir-bot", prior, now=NOW,
+    )
+    assert count == 0
+    assert events == []
+    assert deferred == original  # Includes attempts, cadence and re-arm timestamps.
+    assert prior == original  # No in-place mutation of the persisted cursor either.
+    assert reads == [("repos/o/r/git/ref/heads/main", "token")]
+
+    # Feed the deferred cursor into the very next tick with the identical PR.
+    # It must remain eligible; failed resolution must not renew the debounce.
+    tip_available = True
+    next_tick = NOW + timedelta(minutes=1)
+    count, recovered = poller._check_own_changes_requested(
+        "o/r", "token", "mimir-bot", deferred, now=next_tick,
+    )
+    assert count == 1
+    [event] = events
+    assert event["base_sha"] == "c" * 40 != pr["base"]["sha"]
+    assert event["head_sha"] == pr["head"]["sha"]
+    expected_attempt = 2 if has_prior else 1
+    assert event["attempt"] == expected_attempt
+    assert recovered == {"42": {
+        "head_sha": pr["head"]["sha"],
+        "last_reminded_at": next_tick.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "attempts": expected_attempt,
+        **({"rearmed_at": original["42"]["rearmed_at"]} if has_prior else {}),
+    }}
+    assert deferred == original
+    assert reads == [("repos/o/r/git/ref/heads/main", "token")] * 2
+
+
 def test_reminder_refreshes_scope_after_base_advanced_refusal(
     tmp_path, monkeypatch, provider_test_identities,
 ):
@@ -315,7 +392,7 @@ def test_mergeability_scope_retains_exact_event_binding(
     from dataclasses import asdict
 
     _, _, scope, _ = _repo_scope_and_state(tmp_path, event_type=event_type)
-    fields = asdict(scope)
+    fields = asdict(replace(scope, provenance="server_discovered"))
     for key in ("scope_id", "allowed_operations"):
         fields.pop(key)
     monkeypatch.setattr(policy, "_live_base_sha", lambda *args: pytest.fail("must not rebind"))
