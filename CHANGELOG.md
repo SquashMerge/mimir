@@ -8,6 +8,34 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc18] — 2026-12-03
+
+- Keep retained Worklink factory checkouts, sandboxes, and run state until explicit archival, even after incidents are cleared; report reaper retention holds once per attempt.
+
+- Add selector-free per-suite `repo_test` setup commands and show repair turns the declared lane suites, with actionable missing-suite configuration guidance.
+
+- Restore eligible reclaimed PR checkout bundles as fast-forward candidates, with home/scope-bound provenance, attestation, consumed markers, stranding diagnostics and `mimir cultivate pr-lease recovery list|restore` operator commands.
+
+- Keep declared, argv-validated Gmail shell reads available after untrusted ingestion while preserving untrusted result labels and blocking other shell use.
+
+- Name the current turn's exact scratch directory in write and read refusals, and direct turns without scratch to their proposal path instead of the shared scratch root.
+
+- Cultivate review-only PR turns now explain how to recover from commit/push refusals and discard abandoned review edits on lease reacquisition, without changing commit-capable draft recovery.
+
+- Cultivate PR repair turns can delete tracked files with the commit-scoped `repo_delete_paths` tool and commit the staged removals without widening review shell access.
+
+- Bound focused Rust `repo_test` compiles and Worklink builder jobs with shared deployment-local tiered slots, expose repair queue positions, and diagnose signal-killed test legs as `test_killed` rather than test failures. Repository test suites accept `tier: medium` (default, one of two slots) or `tier: large` (exclusive); focused runs still skip the host heavy lease.
+
+- Worklink now reruns cancelled CI jobs that never acquired a runner instead of launching code repairs. Bounded reruns share the CI wait deadline; persistent starvation reports `ci_runner_starved`, preserves the PR, and does not charge the attempt budget.
+
+- Upgrade the Worklink OpenCode pin to 2.4.3, including upstream opencode-pty zombie cleanup, while retaining the compatible factory 0.14.3 pair. Report daemon zombie counts in health and `worklink status`, with a read-only threshold-crossing alert in service logs.
+
+- Fix Cultivate conflict and automatic rebase remediation to authorize the live base branch tip, merge only that immutable base, and retry with a fresh event if the base moves. Incoming conflict history remains readable within the bound base/head ancestry.
+
+- Cultivate review repairs can finish their own green draft PRs with a scoped ready tool and retain PR-body edit authority across trusted review continuations.
+
+- Cultivate adds `repo_format` for explicitly declared repository formatters in attested PR repair leases, with network denial, PR-path limits and complete rollback of out-of-scope edits.
+
 ## [1.0.0rc17] — 2026-12-02
 
 - Add `worklink rearm-session --sync-base` to sync a retired factory driver's base before enabling a fresh driver on the same run and attempt, with generation-scoped replay protection.
