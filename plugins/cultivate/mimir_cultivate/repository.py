@@ -33,6 +33,7 @@ _TEST_LEG_ENV_VALUE = re.compile(r"[A-Za-z0-9_,.-]{0,64}", re.ASCII)
 _RUST_TEST_LEG_ENV_NAMES = frozenset({
     "RUSTUP_HOME", "CARGO_HOME", "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
 })
+_SCCACHE_WRAPPER = "/usr/local/bin/sccache"
 
 
 @dataclass(frozen=True)
@@ -5829,6 +5830,7 @@ class ProjectTestResult:
     failed_setup: str | None = None
     signal: str | None = None
     hint: str = ""
+    timeout_phase: str = ""
 
 
 @dataclass(frozen=True)
@@ -5839,6 +5841,65 @@ class _ResolvedTestLeg:
     default_paths: tuple[str, ...] = ()
     is_setup: bool = False
     tier: str = "medium"
+
+
+def _rust_test_leg(command: tuple[str, ...], env: dict[str, str]) -> bool:
+    """Rust means cargo argv[0], or an explicitly configured Rust toolchain home."""
+    return Path(command[0]).name == "cargo" or bool({"CARGO_HOME", "RUSTUP_HOME"} & env.keys())
+
+
+def _report_sccache_ignored(reason: str) -> None:
+    from mimir.event_logger import log_event_sync
+
+    try:
+        log_event_sync("repo_test_sccache_ignored", reason_code=reason, level="warning")
+    except Exception:  # noqa: BLE001 — telemetry must not prevent ignoring an unsafe default
+        log.warning("repo_test_sccache_ignored: %s", reason)
+
+
+def _deployment_sccache_env() -> dict[str, str]:
+    """Inherit only deployment defaults, never discover wrappers in a checkout/PATH."""
+    wrapper = os.environ.get("RUSTC_WRAPPER")
+    if not wrapper:
+        return {}
+    path = Path(wrapper)
+    try:
+        valid = (
+            wrapper == _SCCACHE_WRAPPER
+            and path.is_absolute()
+            and path.resolve(strict=True) == path
+            and path.is_file()
+            and os.access(path, os.X_OK)
+        )
+    except (OSError, RuntimeError, ValueError):
+        valid = False
+    if not valid:
+        # Do not copy an untrusted path into telemetry.
+        _report_sccache_ignored("invalid_wrapper")
+        return {}
+    directory = os.environ.get("SCCACHE_DIR")
+    if directory is None:
+        return {}
+    from .worklink.backends.opencode import validate_test_env
+
+    try:
+        validate_test_env({"SCCACHE_DIR": directory})
+    except ValueError:
+        _report_sccache_ignored("invalid_cache_dir")
+        return {}
+    return {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+
+
+def _rust_compile_timeout(
+    selected: tuple[str, ...], leg: _ResolvedTestLeg, result: CollectedExecutionResult,
+) -> bool:
+    if not selected or not _rust_test_leg(leg.command, dict(leg.env)):
+        return False
+    output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", result.stdout + b"\n" + result.stderr)
+    return bool(re.search(rb"(?m)^\s*Compiling\s+\S+", output)) and not re.search(
+        rb"(?m)^\s*(?:Finished\s+|Running\s+|Starting\s+\d+\s+tests|running\s+\d+\s+tests"
+        rb"|test result:|(?:PASS|FAIL|TIMEOUT)\s+)", output,
+    )
 
 
 def _focused_rust(selected: tuple[str, ...], legs: tuple[_ResolvedTestLeg, ...]) -> bool:
@@ -6097,6 +6158,8 @@ def _resolve_test_leg(
             "configured test runner is unavailable",
             execution_started=False,
         )
+    if _rust_test_leg(tuple(words), dict(leg.env)):
+        leg_env.update(_deployment_sccache_env())
     leg_env.update(leg.env)
     # rustup dispatches by argv[0]. Validate the resolved target above, but keep
     # the cargo proxy name for fixed-PATH/absolute invocations (never relax the
@@ -7120,12 +7183,27 @@ class RepoProjectTests:
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
+            compile_timeout = _rust_compile_timeout(selected, leg, result)
+            cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
+            hint = ""
+            if compile_timeout:
+                cache_status = "active (wrapper enabled)" if cache_active else "inactive"
+                if b"worklink_sccache_fallback" in result.stderr:
+                    cache_status = "inactive (wrapper reported compiler fallback)"
+                hint = (
+                    f"Rust compile phase timed out before any test output; sccache {cache_status}. "
+                    "This is incomplete validation, not a test failure. Re-run the same focused "
+                    "repo_test; with sccache active, completed compilations warm the persistent "
+                    "cache on this run. Scoped tests must pass before publication."
+                )
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
                 command, command_source, **truncation, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 stdout_path=stdout_relative,
                 stderr_path=stderr_relative,
+                timeout_phase="compile" if compile_timeout else "",
+                hint=hint,
             )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
@@ -7970,6 +8048,7 @@ async def _repo_test_unlocked(
                 result = _retained_result(runtime, retained, result)
                 result["remediation_guidance"] = _remediation_test_guidance(
                     result["code"], scoped=bool(selectors),
+                    compile_timeout=result["timeout_phase"] == "compile",
                 )
                 return result
         state = _state(runtime, repository, pull_request)
@@ -7999,7 +8078,9 @@ async def _repo_test_unlocked(
                     "and rerunning selected ids. include_output=true reveals bounded raw output."
                 ),
             }
-        result["remediation_guidance"] = _remediation_test_guidance(result["code"], scoped=bool(selectors))
+        result["remediation_guidance"] = _remediation_test_guidance(
+            result["code"], scoped=bool(selectors), compile_timeout=result["timeout_phase"] == "compile",
+        )
         return result
     except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
         if state is not None and (
@@ -8191,6 +8272,10 @@ async def _queue_repo_test_locked(
                 except (OSError, RuntimeError, ValueError):
                     registry.release_binding(binding)
         result.pop("failure_summary", None)
+        if result["timeout_phase"] == "compile":
+            result["remediation_guidance"] = _remediation_test_guidance(
+                result["code"], scoped=bool(selectors), compile_timeout=True,
+            )
         if retained:
             result["evidence"] = False
             return result
@@ -8368,7 +8453,7 @@ async def repo_test(
         )
 
 
-def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
+def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool = False) -> str:
     """Publication advice, not authorization or a replacement for CI checks."""
     if code == "test_suite_selection_refused":
         return (
@@ -8385,6 +8470,13 @@ def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
         )
     if code == "repo_test_lease_wait_timeout":
         return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
+    if code == "test_timeout" and compile_timeout:
+        return (
+            "The Rust compile phase timed out before tests ran, not a test failure. "
+            "Re-run the same focused repo_test: completed compilations warm the persistent "
+            "cache when sccache is active (see hint). If inactive, ask the operator to check "
+            "the deployment sccache configuration. Hold publication until scoped tests pass."
+        )
     publish = (
         "After scoped tests pass, commit, push the fix to the PR branch, and "
         "re-request review. In the PR comment state that the in-runner full suite "

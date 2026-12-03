@@ -1,0 +1,1 @@
+- Rust `repo_test` legs and setup steps now inherit deployment sccache defaults while preserving explicit env overrides; focused compile-phase timeouts report cache status and advise rerunning rather than treating incomplete compilation as a test failure.
