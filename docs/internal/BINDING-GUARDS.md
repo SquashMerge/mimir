@@ -1,0 +1,55 @@
+# Binding guards
+
+## Checkout recovery and PR leases
+
+`authorized` facts remain exact: possession of a bundle is not authority to admit
+its bytes, switch PR identity, review another head, or push. `consumed` facts are
+observations re-derived for the current operation. Re-derivation is not permission
+to skip effect-time verification.
+
+| Guard | Bound fact | Capture | Refusal code/detail | Recovery | Class |
+| --- | --- | --- | --- | --- | --- |
+| `_read_recovery_record` path checks | Real bundle, sidecar and configured recovery root, no redirects | Reclaim path; rechecked when reading | `recovery_bundle_unverified` / path redirected | Operator repairs the path; list, inspect, explicit `restore --unverified <id>` or rebuild | **authorized**, kept exact |
+| Reclaim manifest provenance | Producer/version, bundle id, home path and home UUID, lease root | `_record_reclaimed_bundle` before deleting source | `recovery_bundle_unverified` / provenance mismatch | Operator inspects heads and uses isolated unverified restore, or rebuilds | **authorized**, kept exact |
+| Bundle digest and advertised refs | Attested bundle bytes, work tip and publication tip | SHA256 and refs at reclaim; digest on read and exact imported tips | `recovery_bundle_unverified` or advertised head mismatch | Operator inspects artifact; no automatic trust fallback | **authorized**, kept exact |
+| Consumption marker | Bundle was already applied | Atomic manifest write after attested restore | `consumed` | Do not reapply; explicit operator inspection/rebuild | **authorized**, kept exact |
+| Same-PR identity | Repository, canonical origin, principal, source root, PR number, destination branch | Lease metadata and server-issued current scope | Identity mismatch / `branch_mismatch` | Operator selects correct PR/branch or rebuilds | **authorized**, kept exact |
+| Scope authority | Provenance, event type, operations, head repository/remote, base and all other non-head scope fields | Recorded action scope, validated against its scope id | `scope_authority_mismatch` / `scope_mismatch` | Operator inspects bundle or rebuilds under current authority | **authorized**, kept exact |
+| Remediation resume scope head | Current publication observation embedded in composite scope id | Old scope at lease creation; new server-issued scope at resume | Incompatible scope refuses; compatible head movement is re-derived | Next ordinary remediation event admits an ancestral candidate without operator action | **consumed**, re-derived and verified; only `pr_ci_failure` and `pr_changes_requested_stale` |
+| Current publication anchor | Current published head, not reclaim-time scope head | Current scope at resume; fetched again immediately before lease mutation | `scoped_head_stale` | Re-scope on next ordinary PR event; rewritten/non-descendant work then requires operator rebuild | **consumed**, re-derived and live-verified |
+| Publication-history continuity | Original published tip must remain ancestor of current publication | Publication ref in bundle; current scope/fetch | `published_history_rewritten` | Operator rebuilds on current published history | **authorized**, ancestor constraint retained |
+| Descendant admission | Recovered tip descends from current publication and current lease tip | Imported private refs and live checkout | `work_not_descendant` / `lease_head_not_ancestor` | Operator rebuilds/reconciles; never overwrite divergence | **authorized**, retained and verified |
+| Target eligibility | Live identity/expiry, correct branch/origin, clean self-contained checkout, no pending tests | Current on-disk lease, Git state and test reservation at effect | Target identity mismatch, dirty/inactive/alternate refusal, `repo_test_pending` | Repair lease/checkout; obtain fresh lease; pending tests use `repo_test_result` | **consumed**, re-derived and verified |
+| Candidate selection | No ambiguous distinct work tips | All current eligible artifacts | `multiple_candidates` | Operator selects `recovery restore <id>` explicitly | **consumed**, re-derived |
+| Unverified discovery | Display hints are not provenance | Read-only `git bundle list-heads`, safe sidecar hints, surviving lease identity | `recovery_bundle_unverified` | Agent sees branch/head and `operator action required: mimir cultivate pr-lease recovery restore --unverified <id> or rebuild` | **consumed** inventory, never admission |
+| Unverified operator boundary | Real/effective root uid, outside any agent turn | OS identity and current turn at command entry and export | Unavailable to agents | Host/container root operator runs explicit command outside agent turn | **authorized**, kept exact; no TTY/env/flag proof |
+| Unverified export integrity | Displayed heads and SHA256 equal imported commit and artifact | Preview before import, compared after import | Bundle changed after inspection | Operator inspects retained objects and rebuilds/restores explicitly | **authorized**, kept exact |
+| Unverified export live publication | Work descends from freshly fetched published head; second fetch is unchanged | Canonical current PR lease origin/ref; two operation-time fetches | `work_not_descendant` / published head moved | Operator rebuilds on current head; no automatic retry claim | **consumed**, re-derived and effect-time verified |
+| Unverified audit and isolation | PR comment plus event before checkout; no invented clean lineage | Explicit operator command | Comment/event failure prevents checkout | Operator repairs audit transport; inspects retained private objects | **authorized**, retained; root-only checkout is not a lease |
+| Normal lease attestation | Producing-turn lineage, author trust, actual content/head | Existing ordinary admission after verified restore | `lineage_commit_mismatch`, `no_author_trust`, existing attestation codes | Operator rebuilds/reconciles; unverified export never grants agent attestation | **authorized**, unchanged |
+
+Reviewed head, approval head and `expectedHeadOid` are **authorized** facts.
+This family does not change their capture, equality checks or effect-time guards.
+Base-binding policy belongs to its separate audit family and is unchanged here.
+
+Unverified creation time is the bundle filesystem mtime (UTC), the available
+legacy timestamp, not proven provenance. New reclaim manifests record their
+creation time explicitly. PR/branch hints can be missing or conflicting; neither
+case permits guessing a restore target.
+
+### Mutation evidence
+
+`tests/test_pr_lease_recovery_mutations.py` compiles permissive function variants
+in memory, requires the corresponding ordinary regression test to fail, and
+restores every function through `monkeypatch`. It covers snapshot regressions,
+provenance/integrity, scope authority, imported tips, publication continuity,
+selection, live fetches, root/turn identity, reservation, path and audit guards,
+and author/lineage attestation.
+
+Some checks overlap intentionally. Removing the local-tip ancestry diagnostic
+alone still refuses via `git merge --ff-only`; removing the missing-publication
+diagnostic still fails importing the absent publication ref. These are not
+permissive mutations. PR identity is checked both by individual fields and by
+reconstructed scope equality: the matrix removes both copies of the relevant
+boundary for a discriminating permissive alternative. The two operator entry
+checks call the same identity guard; that guard is mutated, not just one call.

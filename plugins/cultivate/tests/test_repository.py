@@ -1826,8 +1826,11 @@ def test_inherited_ref_without_source_reachability_is_preserved(
     fresh, candidates = repository.acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=lease.lease_root, review_state=state,
     )
-    notice, = state.checkout_recovery_notices
-    assert events == ["pr_checkout_lease_preserved_divergent"]
+    notice, = [item for item in state.checkout_recovery_notices if "ref" in item]
+    unverified, = [item for item in state.checkout_recovery_notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
+    assert "operator action required:" in unverified["message"]
+    assert events == ["pr_checkout_lease_preserved_divergent", "recovery_bundle_unverified"]
     assert fresh.path != lease.path and not lease.path.exists() and candidates == ()
     assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
     import shutil
@@ -1883,7 +1886,10 @@ def test_behind_head_with_untracked_file_recovers_empty_incremental_bundle(
     fresh, candidates = repository.acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=lease.lease_root, review_state=state,
     )
-    notice, = state.checkout_recovery_notices
+    notice, = [item for item in state.checkout_recovery_notices if "ref" in item]
+    unverified, = [item for item in state.checkout_recovery_notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
+    assert "operator action required:" in unverified["message"]
     assert fresh.path != lease.path and not lease.path.exists() and candidates == ()
     assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert _git(source, "rev-parse", notice["ref"]) == original.observed_base_sha

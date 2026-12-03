@@ -728,7 +728,7 @@ lease scope, branch, publication ref and producing-turn lineage to this home
 (including a persistent `.pr-lease-recovery-home-id` in `MIMIR_HOME`).
 Do not copy manifests between homes or delete that home identity.
 
-On acquisition, an unconsumed bundle for the exact repository/PR lease scope is
+On acquisition, an unconsumed bundle for the same repository/PR authority is
 automatically offered as `candidate_commits` only when its publication ref is an
 ancestor of (or equal to) the current published head and its PR branch strictly
 descends from that head. Restoration is fast-forward only and still passes the
@@ -742,11 +742,18 @@ and `MIMIR_PR_CHECKOUT_LEASE_ROOT`:
 ```bash
 mimir cultivate pr-lease recovery list
 mimir cultivate pr-lease recovery restore <bundle-id>
+# Root host/container operator, outside an agent turn:
+mimir cultivate pr-lease recovery restore --unverified <bundle-id>
 ```
 
 `list` prints JSON containing each bundle's id, repository, PR, scope id, branch,
-head, publication head and availability/consumption status. `restore` targets
-exactly one current, idle, live lease of the same scope. It refuses active turns,
+head, all advertised heads, creation time and availability/consumption status.
+For unverified artifacts it includes the verification failure and any derivable
+PR/branch hints, read-only. Legacy creation times use filesystem mtime.
+`restore` targets exactly one current, idle, live lease of compatible authority.
+Remediation head observations are re-derived at resume; the old publication
+anchor must remain ancestral and the work must descend from the live publication.
+All other scope authority remains exact. It refuses active turns,
 pending test reservations, dirty checkouts and failed attestation; it does not
 create new authority or bypass admission. Successful restoration persists HEAD
 and lineage together, allowing normal admission on the next turn.
@@ -755,17 +762,34 @@ Rewritten publication history or a non-descendant work branch produces
 `recovery_bundle_stranded`, including the bundle id, both heads and a precise
 detail, in checkout recovery notices (`preserved_prior_work`) and events.
 Multiple distinct candidates are also stranded rather than implicitly selected;
-the operator may select one with `restore`. A changed immutable scope never
-grants cross-scope restore authority. Successful restoration emits
+the operator may select one with `restore`. Changed event/PR/operation authority
+never grants cross-scope restore authority. Successful restoration emits
 `pr_checkout_lease_recovery_restored` with the bundle id and commit range, and
 marks the manifest consumed so it cannot be reapplied even after an operator
 discards the restored branch.
 
 Bundles and associated archives are not deleted or given a shorter retention.
-Older bundles without a reclaim manifest are listed as `unverified` and kept,
-but cannot be admitted automatically or through `restore`: their filename alone
-cannot prove the original home and full scope. Restore also never imports a
-symlinked, modified, foreign-home or foreign-repository bundle.
+Older bundles without a reclaim manifest (or with failing provenance/integrity)
+are listed as `unverified`, kept, and surfaced on lease resume with their
+branch/head and an operator command. They are never automatically applied.
+Ordinary restore still requires verified provenance.
+
+`restore --unverified` requires real and effective root uid outside an agent
+turn; a TTY, environment variable or the flag alone is not operator identity.
+It displays heads and SHA256 before importing, requires one current idle lease
+identifying the PR/branch, and checks that the imported commit descends from a
+freshly fetched published head. A second fetch must still match before checkout.
+It posts an audit comment on the PR and durably logs authorization/restoration
+events to `.recovery/operator-events.jsonl` (no running server logger required).
+Audit failure prevents checkout. Redirected paths and ambiguous identity refuse.
+
+The result is a root-only `operator-<bundle-id>` checkout under `.recovery`, not
+an agent lease. No missing lineage is invented, no attested bytes or authorized
+head checks are weakened, and the original bundle/manifest remain untouched.
+The operator must review and publish this untrusted work or rebuild it; normal
+agent admission cannot discover or auto-apply the exported checkout. Failed
+exports retain imported private objects for operator diagnosis; an existing
+destination is never overwritten.
 
 ### Defaults and configuration
 

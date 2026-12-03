@@ -919,7 +919,7 @@ def test_reaper_preserves_expired_lease_without_publication_proof(tmp_path: Path
 
 def _reclaimed_repair(
     tmp_path: Path, *, published: str | None = None, event_type: str | None = None,
-    partial_repair: bool = False,
+    partial_repair: bool = False, push_partial: bool = False,
 ):
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
     from mimir_cultivate.repository import PUBLISHED_HEAD_REF, _metadata
@@ -937,6 +937,9 @@ def _reclaimed_repair(
         _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
              "-c", f"user.email={DEFAULT_USER_EMAIL}", "commit", "-qm", "partial repair")
         lineage[_git(lease.path, "rev-parse", "HEAD")] = True
+        if push_partial:
+            _git(lease.path, "push", "origin", f"HEAD:{scope.destination_ref}")
+            _git(lease.path, "update-ref", PUBLISHED_HEAD_REF, _git(lease.path, "rev-parse", "HEAD"))
     (lease.path / "repair.txt").write_text("finished repair\n")
     _git(lease.path, "add", "repair.txt")
     _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
@@ -953,6 +956,293 @@ def _reclaimed_repair(
     )
     assert result.reclaimed and not lease.path.exists()
     return repo, scope, root, result.recovery_bundle, head
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+def test_lease_resume_own_push_then_reclaim_finds_recovery_candidate(tmp_path: Path) -> None:
+    from mimir.access_control import pr_checkout_lease_attestation
+
+    _repo, prior, root, bundle, head = _reclaimed_repair(
+        tmp_path, partial_repair=True, push_partial=True,
+    )
+    record = json.loads(bundle.with_suffix(".json").read_text())
+    published = record["published_head"]
+    assert published != prior.observed_head_sha
+    assert record["lease"]["scope_id"] == prior.scope_id
+    scope = replace(prior, observed_head_sha=published)
+    state = RepoReviewState(scope)
+    auth = _recovery_auth(scope, state)
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
+
+    def attest(candidate):
+        result = pr_checkout_lease_attestation(auth, scope, candidate)
+        assert result.ok, result.reason
+
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state, attest_resume=attest,
+    )
+    assert candidates == (head,)
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+    assert lease.action_scope == scope
+
+
+def test_recovery_stale_head_refuses_then_next_ordinary_event_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir_cultivate.repository import _default_runner, _restore_reclaimed_bundles
+
+    repo, prior, root, bundle, head = _reclaimed_repair(tmp_path, partial_repair=True)
+    lease = create_pr_checkout_lease(prior, owner=prior.principal, lease_root=root)
+    _git(repo, "fetch", str(bundle), prior.destination_ref)
+    published = _git(repo, "rev-parse", f"{head}^")
+    _git(repo, "push", "origin", f"{published}:{prior.destination_ref}")
+    state = RepoReviewState(prior)
+    unchanged, candidates = _restore_reclaimed_bundles(
+        lease, prior, review_state=state, runner=_default_runner, attest_resume=None,
+    )
+    assert candidates == ()
+    assert _git(unchanged.path, "rev-parse", "HEAD") == prior.observed_head_sha
+    notice, = state.checkout_recovery_notices
+    assert notice["detail"] == "scoped_head_stale"
+    assert "next ordinary PR event" in notice["recovery"]
+    scope = replace(prior, observed_head_sha=published)
+    monkeypatch.setattr("mimir_cultivate.repository._observe_current_pr_head",
+                        lambda _scope: published)
+    # No operator repair: normal current-scope acquisition is the next event.
+    resumed, candidates = acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    assert candidates == (head,)
+    assert _git(resumed.path, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("field,value", [
+    ("event_type", "pr_review_requested"),
+    ("allowed_operations", frozenset({RepoPRAction.CHECKOUT.value})),
+    ("head_repo", "other/repo"), ("head_remote", "other"),
+    ("provenance", "server_discovered"), ("pull_request_author", "other"),
+])
+def test_recovery_rederived_scope_keeps_authorized_facts_exact(
+    tmp_path: Path, field: str, value,
+) -> None:
+    from mimir_cultivate.repository import _recovery_scope_matches
+
+    _repo, prior, _root, bundle, head = _reclaimed_repair(tmp_path, partial_repair=True)
+    raw = json.loads(bundle.with_suffix(".json").read_text())["lease"]
+    scope = replace(prior, observed_head_sha=head)
+    assert _recovery_scope_matches(raw, scope)
+    # An independently authorized event is not evidence that the old bundle
+    # was produced under the new authority.
+    changed = replace(scope, **{field: value})
+    assert not _recovery_scope_matches(raw, changed)
+
+
+@pytest.mark.parametrize("failure", ["missing_manifest", "sha256", "foreign_home", "broken"])
+def test_unverified_recovery_inventory_and_resume_notice(
+    tmp_path: Path, failure: str,
+) -> None:
+    from mimir_cultivate.repository import list_pr_lease_recovery
+
+    _repo, scope, root, bundle, head = _reclaimed_repair(tmp_path)
+    create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    manifest = bundle.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    if failure == "missing_manifest":
+        manifest.unlink()
+    elif failure == "broken":
+        bundle.write_bytes(b"broken bundle")
+    else:
+        record["sha256" if failure == "sha256" else "home"] = "invalid"
+        manifest.write_text(json.dumps(record))
+    before = {p: p.read_bytes() for p in bundle.parent.iterdir() if p.is_file()}
+    entry, = list_pr_lease_recovery(root)
+    assert entry["status"] == "unverified"
+    assert entry["reason"]
+    assert entry["created_at"]
+    if failure != "broken":
+        assert entry["pull_request"] == 7
+        assert entry["branch"] == scope.head_ref
+        assert entry["heads"][scope.destination_ref] == head
+    else:
+        assert entry["inspection_error"]
+    assert before == {p: p.read_bytes() for p in bundle.parent.iterdir() if p.is_file()}
+    state = RepoReviewState(scope)
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+    )
+    assert candidates == ()
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    notice, = state.checkout_recovery_notices
+    assert notice["message"] == (
+        f"unverified recovery bundle {bundle.stem} holds "
+        f"{scope.head_ref if failure != 'broken' else '<unknown>'}@"
+        f"{head if failure != 'broken' else '<unknown>'}; "
+        "operator action required: "
+        f"`mimir cultivate pr-lease recovery restore --unverified {bundle.stem}` or rebuild"
+    )
+
+
+def _unverified_operator_fixture(tmp_path, monkeypatch):
+    from mimir_cultivate import repository
+
+    repo, scope, root, bundle, head = _reclaimed_repair(tmp_path)
+    bundle.with_suffix(".json").unlink()
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    monkeypatch.setattr(repository.os, "getuid", lambda: 0)
+    monkeypatch.setattr(repository.os, "geteuid", lambda: 0)
+    monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths", lambda: set())
+    comments, events = [], []
+    monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: SimpleNamespace(
+        add_pull_request_comment=lambda *args: comments.append(args),
+    ))
+    monkeypatch.setattr("mimir.event_logger.log_event_sync",
+                        lambda kind, **fields: events.append((kind, fields)))
+    monkeypatch.setattr(repository, "_log_operator_recovery_event",
+                        lambda _root, kind, **fields: events.append((kind, fields)))
+    return repo, scope, root, bundle, head, lease, comments, events
+
+
+def test_unverified_recovery_cli_restores_only_operator_checkout_and_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    import argparse
+    from mimir_cultivate.setup import add_argparse, dispatch
+
+    _repo, scope, root, bundle, head, lease, comments, events = _unverified_operator_fixture(
+        tmp_path, monkeypatch,
+    )
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    before = bundle.read_bytes()
+    parser = argparse.ArgumentParser()
+    add_argparse(parser.add_subparsers())
+    assert dispatch(parser.parse_args([
+        "cultivate", "pr-lease", "recovery", "restore", "--unverified", bundle.stem,
+    ])) == 0
+    output = capsys.readouterr()
+    preview = json.loads(output.err)
+    assert preview["heads"][scope.destination_ref] == head
+    result = json.loads(output.out)
+    target = Path(result["path"])
+    assert result["status"] == "restored" and result["unverified"] is True
+    assert target.stat().st_mode & 0o777 == 0o700
+    assert _git(target, "rev-parse", "HEAD") == head
+    assert (target / "repair.txt").read_text() == "finished repair\n"
+    assert not (target / ".git/mimir-pr-checkout-lease.json").exists()
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert bundle.read_bytes() == before and not bundle.with_suffix(".json").exists()
+    assert len(comments) == 1 and head in comments[0][1]
+    assert events[-1][0] == "pr_checkout_lease_unverified_recovery_restored"
+    assert events[-1][1]["sha256"] == preview["sha256"]
+    _resumed, candidates = acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    assert candidates == ()
+
+
+@pytest.mark.parametrize("boundary", [
+    "uid", "euid", "turn", "divergent", "live_turn", "reserved", "ambiguous", "redirect", "recovery_dir",
+    "digest_race", "advertised_head", "head_race", "ancestry_error", "comment_failure", "log_failure",
+])
+def test_unverified_recovery_operator_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    from mimir_cultivate import repository
+
+    repo, scope, root, bundle, head, lease, comments, events = _unverified_operator_fixture(
+        tmp_path, monkeypatch,
+    )
+    if boundary in {"uid", "euid"}:
+        monkeypatch.setattr(repository.os, "getuid" if boundary == "uid" else "geteuid", lambda: 1002)
+    elif boundary == "turn":
+        monkeypatch.setattr("mimir._context.get_current_turn", lambda: SimpleNamespace(turn_id="agent"))
+    elif boundary == "divergent":
+        _git(repo, "checkout", "-B", "replacement", scope.observed_base_sha)
+        (repo / "rewrite.txt").write_text("other history")
+        _git(repo, "add", "rewrite.txt")
+        _git(repo, "commit", "-qm", "rewrite")
+        _git(repo, "push", "--force", "origin", f"HEAD:{scope.destination_ref}")
+    elif boundary == "live_turn":
+        monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths", lambda: {lease.path})
+    elif boundary == "reserved":
+        def reserved(*_):
+            raise RuntimeError("test pending; wait for repo_test_result")
+        monkeypatch.setattr(repository, "_assert_pr_checkout_unreserved", reserved)
+    elif boundary == "ambiguous":
+        create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    elif boundary == "redirect":
+        saved = bundle.with_suffix(".saved")
+        bundle.rename(saved)
+        bundle.symlink_to(saved)
+    elif boundary == "recovery_dir":
+        saved = root / ".saved-recovery"
+        bundle.parent.rename(saved)
+        bundle.parent.symlink_to(saved, target_is_directory=True)
+    elif boundary == "digest_race":
+        digest = repository._bundle_digest
+        calls = []
+        def changed(path):
+            calls.append(path)
+            return digest(path) if len(calls) == 1 else "0" * 64
+        monkeypatch.setattr(repository, "_bundle_digest", changed)
+    elif boundary in {"head_race", "ancestry_error", "advertised_head"}:
+        runner = repository._default_runner
+        reads = []
+        def race(args):
+            if boundary == "advertised_head" and "refs/mimir/operator-recovery^{commit}" in args:
+                return subprocess.CompletedProcess(args, 0, scope.observed_head_sha, "")
+            if boundary == "ancestry_error" and "merge-base" in args:
+                return subprocess.CompletedProcess(args, 128, "", "inspection failed")
+            if boundary == "head_race" and "FETCH_HEAD^{commit}" in args:
+                reads.append(args)
+                if len(reads) == 2:
+                    return subprocess.CompletedProcess(args, 0, "0" * 40, "")
+            return runner(args)
+        monkeypatch.setattr(repository, "_default_runner", race)
+    elif boundary == "comment_failure":
+        def fail(*_):
+            raise RuntimeError("comment failed")
+        monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: SimpleNamespace(
+            add_pull_request_comment=fail,
+        ))
+    elif boundary == "log_failure":
+        def fail(*_, **__):
+            raise RuntimeError("audit failed")
+        monkeypatch.setattr(repository, "_log_operator_recovery_event", fail)
+    with pytest.raises(RuntimeError):
+        repository.restore_pr_lease_recovery(bundle.stem, root, unverified=True)
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    target = bundle.parent / f"operator-{bundle.stem}"
+    if target.is_dir():
+        assert subprocess.run(["git", "-C", str(target), "rev-parse", "--verify", "HEAD"],
+                              capture_output=True).returncode != 0
+    assert not any(kind == "pr_checkout_lease_unverified_recovery_restored" for kind, _ in events)
+
+
+def test_unverified_recovery_list_derives_pr_from_evidence_not_leaf_number(
+    tmp_path: Path,
+) -> None:
+    from mimir_cultivate.repository import _recovery_home, list_pr_lease_recovery
+
+    _repo, scope, root, bundle, head = _reclaimed_repair(tmp_path)
+    bundle.with_suffix(".json").unlink()
+    # worklink/7 names a leaf, which need not equal the PR number.
+    entry, = list_pr_lease_recovery(root)
+    assert entry["pull_request"] is None
+    evidence = Path(_recovery_home(root)) / "state/worklink/evidence"
+    evidence.mkdir(parents=True)
+    (evidence / "7-1.json").write_text(json.dumps({
+        "branch": scope.head_ref, "pr_url": "https://github.com/owner/repo/pull/1476",
+    }))
+    entry, = list_pr_lease_recovery(root)
+    assert entry["pull_request"] == 1476
+    assert entry["repository"] == "owner/repo"
+    assert entry["head"] == head and entry["status"] == "unverified"
+
+
+def test_unverified_recovery_operator_journal_is_durable_without_server_logger(tmp_path: Path) -> None:
+    from mimir_cultivate.repository import _log_operator_recovery_event
+
+    _log_operator_recovery_event(tmp_path, "pr_checkout_lease_unverified_recovery_authorized",
+                                 bundle_id="legacy")
+    event, = (tmp_path / ".recovery/operator-events.jsonl").read_text().splitlines()
+    assert json.loads(event)["type"] == "pr_checkout_lease_unverified_recovery_authorized"
+    assert json.loads(event)["bundle_id"] == "legacy"
 
 
 def _recovery_auth(scope, state):
@@ -1027,7 +1317,7 @@ def test_recovery_bundle_consumed_is_not_reapplied(tmp_path: Path) -> None:
     assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
 
 
-def test_recovery_bundle_from_another_valid_scope_is_ignored(tmp_path: Path) -> None:
+def test_recovery_bundle_from_another_valid_scope_names_operator_recovery(tmp_path: Path) -> None:
     _repo, prior, root, bundle, head = _reclaimed_repair(tmp_path, event_type="pr_ci_failure")
     scope = replace(prior, event_type="pr_changes_requested_stale")
     assert prior.scope_id != scope.scope_id
@@ -1035,14 +1325,16 @@ def test_recovery_bundle_from_another_valid_scope_is_ignored(tmp_path: Path) -> 
     lease, candidates = acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=root, review_state=state,
     )
-    assert candidates == () and state.checkout_recovery_notices == []
+    assert candidates == ()
+    assert state.checkout_recovery_notices[0]["detail"] == "scope_authority_mismatch"
+    assert "operator action required:" in state.checkout_recovery_notices[0]["recovery"]
     assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
 @pytest.mark.parametrize("entrypoint", ["acquire", "cli"])
-def test_recovery_bundle_advanced_publication_strands_different_scope(
+def test_recovery_bundle_advanced_publication_rederives_consumed_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
     entrypoint: str,
 ) -> None:
@@ -1052,8 +1344,8 @@ def test_recovery_bundle_advanced_publication_strands_different_scope(
     from mimir_cultivate.setup import add_argparse, dispatch
 
     # Reclaim real history P0 -> P1 -> W, then publish only P1. The bundle
-    # remains internally valid, and every ancestry guard must pass: only the
-    # immutable scope change prevents importing W into the new lease.
+    # remains internally valid: the consumed publication head/scope must be
+    # re-derived, not bound to the reclaim-time snapshot.
     repo, prior, root, bundle, head = _reclaimed_repair(tmp_path, partial_repair=True)
     manifest = bundle.with_suffix(".json")
     original_manifest = manifest.read_bytes()
@@ -1086,7 +1378,7 @@ def test_recovery_bundle_advanced_publication_strands_different_scope(
             attest_resume=attest,
         )
         notices = state.checkout_recovery_notices
-        assert candidates == ()
+        assert candidates == (head,)
     else:
         lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
         monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
@@ -1097,29 +1389,23 @@ def test_recovery_bundle_advanced_publication_strands_different_scope(
         add_argparse(parser.add_subparsers())
         assert dispatch(parser.parse_args([
             "cultivate", "pr-lease", "recovery", "restore", bundle.stem,
-        ])) == 1
+        ])) == 0
         output = capsys.readouterr()
         assert output.err == ""
         result = json.loads(output.out)
-        assert result["status"] == "recovery_bundle_stranded"
-        assert result["candidate_commits"] == []
+        assert result["status"] == "restored"
+        assert result["candidate_commits"] == [head]
         notices = result["notices"]
 
-    notice, = notices
-    assert notice == {
-        "reason": "recovery_bundle_stranded", "bundle_id": bundle.stem,
-        "head": head, "published_head": published,
-        "bundle_published_head": prior.observed_head_sha, "detail": "scope_mismatch",
-    }
-    assert _git(lease.path, "rev-parse", "HEAD") == published
-    assert lease.head_sha == published
-    assert not (lease.path / "repair.txt").exists()
+    assert notices == []
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+    if entrypoint == "acquire":
+        assert lease.head_sha == head
+    assert (lease.path / "repair.txt").exists()
     assert (lease.path / "partial.txt").read_text() == "publishable part of repair\n"
-    assert json.loads((lease.path / ".git/mimir-pr-checkout-lease.json").read_text()) == _metadata(lease)
-    assert manifest.read_bytes() == original_manifest
-    assert json.loads(original_manifest)["consumed"] is False
-    assert any(kind == "recovery_bundle_stranded" for kind, _ in events)
-    assert not any(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events)
+    assert json.loads((lease.path / ".git/mimir-pr-checkout-lease.json").read_text())["head_sha"] == head
+    assert json.loads(manifest.read_text())["consumed"] is True
+    assert any(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events)
 
 
 @pytest.mark.parametrize("kind", ["rewrite", "advanced_sibling", "bundle_publication_rewrite"])
@@ -1229,6 +1515,8 @@ def test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
 
     assert command("list") == 0
     listed, = json.loads(capsys.readouterr().out)
+    assert listed.pop("heads")[scope.destination_ref] == head
+    assert datetime.fromisoformat(listed.pop("created_at")).tzinfo is not None
     assert listed == {
         "bundle_id": bundle.stem, "repository": scope.canonical_repo,
         "pull_request": scope.pr_number, "scope_id": scope.scope_id,

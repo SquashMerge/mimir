@@ -1053,7 +1053,7 @@ async def test_poller_precheckout_refused_resume_is_no_work_without_renewal(
             "mutation_allowed": False, "disposition": "operator_required",
             "message": (
                 "dirty lease from prior turn abandoned-turn-2193; edits are preserved in place. "
-                "An operator must preserve or discard the draft and clean the lease "
+                "operator action required: preserve or discard the draft and clean the lease "
                 "before checkout can be admitted. Report this refusal; leave the PR unchanged."
             ),
         }} if dirty else {}),
