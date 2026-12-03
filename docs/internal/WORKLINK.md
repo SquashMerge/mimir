@@ -217,6 +217,21 @@ path from CI, and `repo_test(..., suite="checks")` / `suite="lint"` without
 selectors. The default stays reserved for `test_command`; focused selectors
 still map to package-qualified nextest filters.
 
+With Rust setup's `--sccache`, the focused cargo leg above automatically inherits
+deployment `RUSTC_WRAPPER` and `SCCACHE_DIR`; no per-leg cache env is needed.
+The same applies to Rust setup steps. Classification is per step: either the
+command is `cargo …` (absolute cargo paths included), or its declared `env`
+contains `CARGO_HOME` or `RUSTUP_HOME`. For a Rust verify wrapper such as the
+checks/lint lanes, use a named leg with e.g.
+`env: {CARGO_HOME: /opt/rust/cargo, RUSTUP_HOME: /opt/rust/rustup}` to identify
+the toolchain. Node-only setup remains unchanged. Explicit leg values win; inherited
+defaults come only from deployment env and the wrapper must be setup's executable
+`/usr/local/bin/sccache`, never a repository-controlled path. Each snapshot keeps
+its own target directory. If a focused run reports `test_timeout` in the compile
+phase before tests start, read the sccache status in `hint` and re-run the same
+focused test: completed compilations warm the persistent cache when active.
+Do not classify this as a failed test or publish before scoped tests pass.
+
 `setup` is optional (omitting it preserves existing behavior), with zero to four
 entries using the leg `name`, `command`, and optional `env` format. Names are
 unique within setup. Commands are shell-free argv, resolved like test legs;

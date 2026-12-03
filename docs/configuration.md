@@ -819,19 +819,33 @@ test_suites:
 ```
 
 Each leg requires a unique safe `name` and a non-empty `command`; `env` and
-`default_paths` are optional. `env` accepts only `MIMIR_PLUGINS` and
+`default_paths` are optional. `env` accepts `MIMIR_PLUGINS` and
 `MIMIR_ACCESS_CONTROL_ENFORCED`, with string values matching
-`^[A-Za-z0-9_,.-]{0,64}$`. Invalid configuration refuses `repo_test` with
+`^[A-Za-z0-9_,.-]{0,64}$`, plus the Rust allowlist: `RUSTUP_HOME`, `CARGO_HOME`,
+`RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`. Rust paths must be absolute
+without traversal; the wrapper must be exactly `/usr/local/bin/sccache`, and
+cache size a positive size such as `20G`. Invalid configuration refuses `repo_test` with
 `test_config_invalid` before any leg runs. Each leg starts from the runner's
-fresh environment, plus only its own declared `env`; PR content, tool arguments
-and ambient environment cannot add variables. Selectors are validated and
+fresh environment, plus its own declared `env`. A Rust leg or setup step
+(command `cargo …`, including absolute cargo paths, or declared env containing
+`CARGO_HOME`/`RUSTUP_HOME`) also defaults `RUSTC_WRAPPER` and `SCCACHE_DIR` from the
+deployment environment when both are supplied. Explicit values win. The wrapper
+must be the executable, canonical setup path `/usr/local/bin/sccache`; invalid
+defaults are ignored with a `repo_test_sccache_ignored` event. No repository file,
+tool argument or PATH lookup supplies these defaults. Non-Rust legs are unaffected.
+Target directories remain private to each snapshot. Selectors are validated and
 appended to **every** leg; a leg's `default_paths` are used only when no
 selectors are given. All paths must exist in the authorized checkout. Results
 include bounded per-leg output and pytest summaries, plus `failed_leg` on
 failure. All legs share one configured `repo_test` timeout, measured from the
 first leg's start; subsequent legs receive only the remaining budget. Exhaustion
 returns `test_timeout` with `failed_leg` naming the timed-out leg (or the next
-leg if the budget expired before it could start). More than four legs is a
+leg if the budget expired before it could start). A focused Rust timeout with
+compile output but no test-start/compile-completion output additionally reports
+`timeout_phase: compile` and a hint naming whether sccache was active. Re-run
+that focused command: completed compilations warm the cache when enabled; this
+is incomplete validation, not a test failure or permission to publish.
+More than four legs is a
 `test_config_invalid` refusal before execution. The single-`command` form
 retains its existing behavior.
 

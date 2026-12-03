@@ -3274,6 +3274,300 @@ def _compile_repo_test_mutant(function, before, after):
     return namespace[function.__name__]
 
 
+def _deployment_sccache_fixture(tmp_path, monkeypatch):
+    """Stand in for setup's fixed image path, not a PATH-discovered executable."""
+    wrapper = tmp_path / "setup-bin" / "sccache"
+    wrapper.parent.mkdir()
+    wrapper.write_text("#!/bin/sh\nexit 0\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setattr(repository, "_SCCACHE_WRAPPER", str(wrapper))
+    if repository._deployment_sccache_env.__globals__ is not vars(repository):
+        monkeypatch.setitem(repository._deployment_sccache_env.__globals__, "_SCCACHE_WRAPPER", str(wrapper))
+    monkeypatch.setenv("RUSTC_WRAPPER", str(wrapper))
+    monkeypatch.setenv("SCCACHE_DIR", "/var/cache/mimir-sccache")
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
+    return wrapper
+
+
+def _sccache_compile_fixture(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mimir_cultivate.worklink import jobs
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    # These tests exercise env/diagnostics, not the separately tested scheduler.
+    # Avoid spawning a broker (with a host-load-dependent startup deadline).
+    monkeypatch.setattr(jobs, "LocalJobSlot", lambda _key, tier: SimpleNamespace(
+        tier=tier, position=0, poll=lambda: True, acquire=AsyncMock(), close=lambda: None,
+    ))
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rust_kind", ["cargo", "cargo_home", "rustup_home", "non_rust"])
+async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_kind):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    env = {
+        "cargo_home": {"CARGO_HOME": "/opt/rust/cargo"},
+        "rustup_home": {"RUSTUP_HOME": "/opt/rust/rustup"},
+    }.get(rust_kind, {})
+    monkeypatch.setattr(repository, "_PATH", str(tmp_path / "bin") + ":" + repository._PATH)
+    if repository._resolve_test_leg.__globals__ is not vars(repository):
+        monkeypatch.setitem(repository._resolve_test_leg.__globals__, "_PATH", repository._PATH)
+    command = ("cargo nextest run --locked"
+               if rust_kind == "cargo" else "/usr/bin/true")
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "focused", "default": True,
+        "setup": [{"name": "prepare", "command": command, "env": env}],
+        "legs": [
+            {"name": "default", "command": command, "env": env},
+            {"name": "override", "command": command,
+             "env": {**env, "SCCACHE_DIR": "/explicit-cache"}},
+        ],
+    }])
+    calls = []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        calls.append(dict(environment))
+        stderr = (_lease_start(kwargs["identifier"], repository.time.monotonic())
+                  if argv[0] == "sh" else b"")
+        return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(("tests/core.rs",), suite="focused")
+    assert result.ok and len(calls) == 3
+    for index, environment in enumerate(calls):
+        assert "CARGO_TARGET_DIR" not in environment
+        if rust_kind != "non_rust":
+            assert environment["RUSTC_WRAPPER"] == str(wrapper)
+            assert environment["SCCACHE_DIR"] == ("/explicit-cache" if index == 2 else "/var/cache/mimir-sccache")
+        else:
+            assert "RUSTC_WRAPPER" not in environment
+            assert environment.get("SCCACHE_DIR") == ("/explicit-cache" if index == 2 else None)
+
+
+@pytest.mark.parametrize("invalid", [
+    "relative", "other_executable", "missing", "directory", "not_executable", "symlink", "cache_dir",
+])
+def test_repo_test_bogus_deployment_sccache_ignored(tmp_path, monkeypatch, invalid):
+    from mimir import event_logger
+
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    if invalid == "relative":
+        monkeypatch.setenv("RUSTC_WRAPPER", "sccache")
+    elif invalid == "other_executable":
+        monkeypatch.setenv("RUSTC_WRAPPER", "/usr/bin/true")
+    elif invalid == "missing":
+        wrapper.unlink()
+    elif invalid == "directory":
+        wrapper.unlink()
+        wrapper.mkdir()
+    elif invalid == "not_executable":
+        wrapper.chmod(0o644)
+    elif invalid == "symlink":
+        wrapper.unlink()
+        wrapper.symlink_to("/usr/bin/true")
+    else:
+        monkeypatch.setenv("SCCACHE_DIR", "/cache/../checkout")
+    events = []
+    monkeypatch.setattr(event_logger, "log_event_sync", lambda name, **kw: events.append((name, kw)))
+    resolved = repository._resolve_test_leg(
+        repository.RepositoryTestLeg("rust", "/usr/bin/true", (("CARGO_HOME", "/opt/cargo"),)),
+        tmp_path, {}, (), False, "repository",
+    )
+    assert "RUSTC_WRAPPER" not in dict(resolved.env)
+    assert "SCCACHE_DIR" not in dict(resolved.env)
+    assert events == [("repo_test_sccache_ignored", {
+        "reason_code": "invalid_cache_dir" if invalid == "cache_dir" else "invalid_wrapper",
+        "level": "warning",
+    })]
+
+
+@pytest.mark.parametrize("missing", ["RUSTC_WRAPPER", "SCCACHE_DIR", "both"])
+def test_repo_test_without_deployment_sccache_unchanged(tmp_path, monkeypatch, missing):
+    _deployment_sccache_fixture(tmp_path, monkeypatch)
+    for name in (("RUSTC_WRAPPER", "SCCACHE_DIR") if missing == "both" else (missing,)):
+        monkeypatch.delenv(name)
+    resolved = repository._resolve_test_leg(
+        repository.RepositoryTestLeg("rust", "/usr/bin/true", (("RUSTUP_HOME", "/opt/rustup"),)),
+        tmp_path, {}, (), False, "repository",
+    )
+    assert dict(resolved.env) == {"RUSTUP_HOME": "/opt/rustup"}
+
+
+def test_repo_test_sccache_explicit_env_and_wrapper_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUSTC_WRAPPER", "/usr/bin/true")
+    monkeypatch.setenv("SCCACHE_DIR", "/deployment-cache")
+    explicit = repository._parse_command_env({
+        "CARGO_HOME": "/opt/cargo", "RUSTC_WRAPPER": "/usr/local/bin/sccache",
+        "SCCACHE_DIR": "/explicit-cache",
+    }, "leg.env")
+    resolved = repository._resolve_test_leg(
+        repository.RepositoryTestLeg("rust", "/usr/bin/true", explicit),
+        tmp_path, {}, (), False, "repository",
+    )
+    assert resolved.env == explicit
+    with pytest.raises(ValueError, match="RUSTC_WRAPPER"):
+        repository._parse_command_env({"RUSTC_WRAPPER": str(tmp_path / "sccache")}, "leg.env")
+    with pytest.raises(ValueError, match="disallowed"):
+        repository._parse_command_env({"CARGO_TARGET_DIR": "/shared-target"}, "leg.env")
+
+
+def test_repo_test_sccache_path_matches_setup():
+    from mimir_cultivate.setup import toolchain_test_env
+
+    assert repository._SCCACHE_WRAPPER == "/usr/local/bin/sccache"
+    assert toolchain_test_env("rust")["RUSTC_WRAPPER"] == repository._SCCACHE_WRAPPER
+
+
+@pytest.mark.parametrize("command,env,selected,output,compile_phase", [
+    (("cargo", "test"), (), ("src/lib.rs",), b"\x1b[32m   Compiling fixture v1\x1b[0m\n", True),
+    (("/usr/bin/true",), (("CARGO_HOME", "/opt/cargo"),), ("src/lib.rs",), b" Compiling fixture v1\n", True),
+    (("/usr/bin/true",), (), ("src/lib.rs",), b" Compiling fixture v1\n", False),
+    (("cargo", "test"), (), (), b" Compiling fixture v1\n", False),
+    (("cargo", "test"), (), ("src/lib.rs",), b"waiting for cargo lock\n", False),
+    (("cargo", "test"), (), ("src/lib.rs",), b" Compiling fixture v1\n Running unittests src/lib.rs\n", False),
+    (("cargo", "test"), (), ("src/lib.rs",), b" Compiling fixture v1\n PASS fixture::test\n", False),
+])
+def test_repo_test_rust_compile_timeout_phase_boundaries(command, env, selected, output, compile_phase):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    leg = repository._ResolvedTestLeg("test", command, env)
+    result = CollectedExecutionResult(None, b"", output, True, False, 0, 0)
+    assert repository._rust_compile_timeout(selected, leg, result) is compile_phase
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", ["active", "inactive", "fallback"])
+@pytest.mark.parametrize("test_output", [b"", b"running 2 tests\n", b"Starting 2 tests across 1 binary\n",
+                                       b"    Finished `test` profile\n"])
+async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, cache, test_output):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    _deployment_sccache_fixture(tmp_path, monkeypatch)
+    if cache == "inactive":
+        monkeypatch.delenv("RUSTC_WRAPPER")
+
+    async def runner(*args, **kwargs):
+        stderr = b"   Compiling candle-core v0.9.1\n"
+        if cache == "fallback":
+            stderr += b'{"event": "worklink_sccache_fallback"}\n'
+        return CollectedExecutionResult(None, test_output, stderr, True, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(("tests/core.rs",))
+    assert not result.ok and result.code == "test_timeout"
+    assert state.full_tested_head is None
+    if test_output:
+        assert result.timeout_phase == "" and result.hint == ""
+    else:
+        assert result.timeout_phase == "compile"
+        assert "compile phase" in result.hint and "before any test output" in result.hint
+        assert f"sccache {'active' if cache == 'active' else 'inactive'}" in result.hint
+        assert "Re-run" in result.hint and "not a test failure" in result.hint
+        guidance = repository._remediation_test_guidance(
+            result.code, scoped=True, compile_timeout=result.timeout_phase == "compile",
+        )
+        assert "Re-run the same focused repo_test" in guidance
+        assert "warm the persistent cache" in guidance and "Hold publication" in guidance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_repo_test_compile_timeout_repair_guidance(tmp_path, monkeypatch, background):
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    scope = state.action_scope
+    _deployment_sccache_fixture(tmp_path, monkeypatch)
+    events = []
+
+    async def complete(event):
+        events.append(event)
+        return True
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
+
+    async def runner(*args, **kwargs):
+        return CollectedExecutionResult(None, b"", b"   Compiling git2 v0.20.0\n", True, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    runtime = SimpleNamespace(context=replace(
+        _untainted_ifc_auth(), principal=scope.principal, channel_id="compile-timeout",
+        repo_review_state=state,
+    ))
+    if not background:
+        monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
+    result = await repository.repo_test.coroutine(
+        scope.canonical_repo, scope.pr_number, ("tests/core.rs",),
+        runtime=runtime,
+    )
+    if background:
+        assert result["status"] == "queued"
+        await registry.jobs[result["job_id"]].task
+        [event] = events
+        result = json.loads(event.content)["result"]
+    assert result["code"] == "test_timeout" and result["timeout_phase"] == "compile"
+    assert "sccache active" in result["hint"]
+    assert "Re-run the same focused repo_test" in result["remediation_guidance"]
+    assert "not a test failure" in result["remediation_guidance"]
+    assert not result["full_suite_evidence"] and state.full_tested_head is None
+
+
+@pytest.mark.asyncio
+async def test_repo_test_sccache_inheritance_mutation_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "_resolve_test_leg", _compile_repo_test_mutant(
+        repository._resolve_test_leg,
+        "leg_env.update(_deployment_sccache_env())", "pass",
+    ))
+    with pytest.raises(KeyError, match="RUSTC_WRAPPER"):
+        await test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, "cargo")
+
+
+@pytest.mark.parametrize("before,after,invalid", [
+    ("wrapper == _SCCACHE_WRAPPER", "True", "other_executable"),
+    ("if not valid:", "if False:", "other_executable"),
+    ("and path.resolve(strict=True) == path", "", "symlink"),
+    ("and path.is_file()", "", "directory"),
+    ("and os.access(path, os.X_OK)", "", "not_executable"),
+    ("valid = False", "valid = True", "missing"),
+    ('_report_sccache_ignored("invalid_cache_dir")\n        return {}',
+     "pass", "cache_dir"),
+])
+def test_repo_test_sccache_security_mutations_killed(tmp_path, monkeypatch, before, after, invalid):
+    monkeypatch.setattr(repository, "_deployment_sccache_env", _compile_repo_test_mutant(
+        repository._deployment_sccache_env, before, after,
+    ))
+    with pytest.raises(AssertionError):
+        test_repo_test_bogus_deployment_sccache_ignored(tmp_path, monkeypatch, invalid)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_sccache_rust_classification_mutation_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "_rust_test_leg", _compile_repo_test_mutant(
+        repository._rust_test_leg,
+        'return Path(command[0]).name == "cargo" or bool({"CARGO_HOME", "RUSTUP_HOME"} & env.keys())',
+        "return True",
+    ))
+    with pytest.raises(AssertionError):
+        await test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, "non_rust")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["bypass_bound", "ordinary_failure"])
 async def test_repo_test_compile_and_kill_mutations_killed(tmp_path, monkeypatch, mutation):
