@@ -2644,11 +2644,15 @@ def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> 
 @pytest.mark.parametrize("event,operation", [
     ("pr_mergeability_conflicting", GitMerge()),
     ("pr_mergeability_rebase", GitRebase()),
+    ("heartbeat_pr_maintenance", GitRebase()),
+    ("pr_changes_requested_stale", GitRebase()),
 ])
 @pytest.mark.parametrize("before_checkout", [False, True])
 def test_base_advanced_since_event_refuses_without_mutation(
     tmp_path: Path, event, operation, before_checkout,
 ) -> None:
+    from mimir import access_control
+
     origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type=event)
     _git(source, "checkout", "-q", "main")
     (source / "advanced.txt").write_text("sibling landed after event\n")
@@ -2663,7 +2667,8 @@ def test_base_advanced_since_event_refuses_without_mutation(
             scope, owner=scope.principal, lease_root=old_lease.lease_root, review_state=state,
         )
     lease = state.checkout_lease
-    assert lease.base_sha == scope.observed_base_sha
+    if event not in {"heartbeat_pr_maintenance", "pr_changes_requested_stale"} or not before_checkout:
+        assert lease.base_sha == scope.observed_base_sha
     calls = []
 
     def runner(argv, **kwargs):
@@ -2679,6 +2684,18 @@ def test_base_advanced_since_event_refuses_without_mutation(
     assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     assert _git(lease.path, "status", "--porcelain") == ""
+    if event in {"heartbeat_pr_maintenance", "pr_changes_requested_stale"}:
+        # Next ordinary event/heartbeat resolves the live base at issuance
+        # (#2301 contract), rather than retaining the refused event's snapshot.
+        fresh_scope = replace(scope, observed_base_sha=advanced)
+        assert access_control.heartbeat_cached_scope_refusal(scope, fresh_scope) is None
+        fresh = RepoReviewState(fresh_scope)
+        create_pr_checkout_lease(
+            fresh_scope, owner=fresh_scope.principal, lease_root=lease.lease_root,
+            review_state=fresh,
+        )
+        assert RepoGitTools(fresh).execute(operation).ok
+        assert _git(fresh.checkout_lease.path, "merge-base", "HEAD", advanced) == advanced
 
 
 def test_bound_base_fetch_mismatch_refuses_before_merge(tmp_path: Path) -> None:

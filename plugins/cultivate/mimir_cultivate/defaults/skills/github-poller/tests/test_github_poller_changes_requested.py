@@ -26,9 +26,11 @@ def _entry(
     sha: str,
     reminded_at: str = "2026-07-19T12:00:00Z",
     attempts: int = 1,
+    base_sha: str = "base-sha",
 ) -> dict:
     return {
         "head_sha": sha,
+        "base_sha": base_sha,
         "last_reminded_at": reminded_at,
         "attempts": attempts,
     }
@@ -123,6 +125,7 @@ def _recovery_entry(
             "repo": "o/r",
             "number": 638,
             "head_sha": "aaa111",
+            "base_sha": "base-sha",
         }]}},
     }
     if outcome_at:
@@ -309,7 +312,7 @@ def test_content_free_rebase_resets_attempt_budget(
     )
     assert count == 1
     assert cursor == {
-        "642": _entry("rebased-head", "2026-07-19T12:59:59Z"),
+        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha="new-base"),
     }
     assert captured_emits[0]["attempt"] == 1
 
@@ -319,7 +322,7 @@ def test_content_free_rebase_resets_attempt_budget(
     )
     assert count == 0
     assert cursor == {
-        "642": _entry("rebased-head", "2026-07-19T12:59:59Z"),
+        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha="new-base"),
     }
     [ev] = captured_emits
     assert ev["event_type"] == "pr_changes_requested_stale"
@@ -647,6 +650,53 @@ def test_hard_refusal_is_uncharged_and_retries_only_at_daily_backstop(
     assert captured_emits[0]["prior_refusal_classification"] == "operator_gated"
 
 
+@pytest.mark.parametrize("outcome", ["refused", "charged", "pending"])
+def test_consumed_base_change_starts_fresh_reminder_series(
+    monkeypatch, captured_emits, tmp_path, outcome,
+):
+    pr = _pr(638, "aaa111")
+    _patch_api(
+        monkeypatch, prs=[pr],
+        reviews_by_pr={638: [_review(
+            "reviewer", "CHANGES_REQUESTED", "2026-07-19T11:00:00Z",
+        )]},
+        commit_dates={"aaa111": "2026-07-19T10:00:00Z"},
+    )
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    entry = _recovery_entry(
+        attempts=poller.REVIEW_REQUEST_MAX_ATTEMPTS if outcome == "charged" else 0,
+        outcome_at=None if outcome == "pending" else "2026-07-19T12:01:00+00:00",
+        disposition="charge" if outcome == "charged" else "exempt_hard_refusal",
+    )
+    entry["outcome_reason"] = "service_scope_denied"
+    _write_recovery(tmp_path, {"old-base": entry})
+    cursor = {"638": _entry("aaa111", attempts=0)}
+    count, cursor = poller._check_own_changes_requested(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2),
+    )
+    # Refusal, exhausted delivered budget, or still-pending old work.
+    assert not any(e.get("event_type") for e in captured_emits)
+    pr["base"]["sha"] = "fresh-live-base"
+    count, cursor = poller._check_own_changes_requested(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2, minutes=1),
+    )
+    assert count == 1
+    event = captured_emits[-1]
+    assert event["event_type"] == "pr_changes_requested_stale"
+    assert event["base_sha"] == "fresh-live-base"
+    assert event["attempt"] == 1
+    assert event["prior_refusal_reasons"] == []
+    assert event["prior_self_clearing_refusals"] == 0
+    assert cursor["638"]["attempts"] == 0
+    assert cursor["638"]["base_sha"] == "fresh-live-base"
+    # The new series still debounces; base freshness does not mean emit storms.
+    count, later = poller._check_own_changes_requested(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2, minutes=2),
+    )
+    assert count == 0
+    assert later == cursor
+
+
 @pytest.mark.parametrize("reason", [
     "repository checkout rejected: superseded PR checkout lease has retained "
     "work; refusing release: deadbeef (/workspace/pr-leases/retained-lease)",
@@ -735,7 +785,7 @@ def test_absent_and_unknown_refusal_reasons_default_to_operator_gated(
     ]
 
 
-def test_self_clearing_refusal_series_is_bounded_and_rearms_daily(
+def test_self_clearing_refusal_series_never_parks_an_ordinary_retry(
     monkeypatch, captured_emits, tmp_path,
 ):
     _patch_api(
@@ -764,18 +814,18 @@ def test_self_clearing_refusal_series_is_bounded_and_rearms_daily(
     count, cursor = poller._check_own_changes_requested(
         "o/r", "tok", "mimir-bot", prior, now=NOW + timedelta(hours=3),
     )
-    assert count == 0
+    assert count == 1
     assert cursor["638"]["attempts"] == 0
+    assert captured_emits[-1]["attempt"] == 1
+    assert "next ordinary reminder" in captured_emits[-1]["prior_refusal_recovery"]
 
-    rearmed_at = "2026-07-20T14:01:00Z"
     count, cursor = poller._check_own_changes_requested(
         "o/r", "tok", "mimir-bot", cursor,
         now=NOW + timedelta(days=1, hours=2, minutes=1),
     )
     assert count == 1
     assert cursor["638"]["attempts"] == 0
-    assert cursor["638"]["rearmed_at"] == rearmed_at
-    [event] = captured_emits
+    event = captured_emits[-1]
     assert event["prior_refusal_classification"] == "self_clearing"
     assert event["prior_self_clearing_refusals"] == poller.REVIEW_REQUEST_MAX_ATTEMPTS
 
@@ -800,6 +850,7 @@ async def test_repeated_refused_turns_never_exhaust_remediation_budget(
         "repo": "o/r",
         "number": 638,
         "head_sha": "aaa111",
+        "base_sha": "base-sha",
     }
     for attempt in range(poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1):
         source_id = f"refused-{attempt}"

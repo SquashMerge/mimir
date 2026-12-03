@@ -3364,6 +3364,10 @@ def test_heartbeat_git_fresh_own_pr_all_typed_actions(tmp_path, monkeypatch, ena
     client.snapshot_heads = ["e" * 40]
     with pytest.raises(ToolException, match="stale_scope: heartbeat PR SHA/ref"):
         resolve_review_state_for_context(context, "owner/repo", 17)
+    fresh_turn = _production_auth_context(tmp_path, "scheduled_tick")
+    assert resolve_review_state_for_context(
+        fresh_turn, "owner/repo", 17,
+    ).action_scope.observed_head_sha == "e" * 40
 
 
 @pytest.mark.parametrize("source", ["cache", "registry"])
@@ -3406,6 +3410,10 @@ def test_heartbeat_git_refuses_incompatible_cached_scope_without_mutation(
     if enabled:
         with pytest.raises(ToolPolicyRefusal, match="^heartbeat_scope_incompatible:"):
             resolve_review_state_for_context(context, "owner/repo", 17)
+        next_turn = _production_auth_context(tmp_path, "scheduled_tick")
+        assert resolve_review_state_for_context(
+            next_turn, "owner/repo", 17,
+        ).action_scope.event_type == "heartbeat_pr_maintenance"
     else:
         from mimir.plugins.core import core_policy_registry, policy_scope
 
@@ -3495,7 +3503,7 @@ def test_heartbeat_resolution_input_boundaries(tmp_path, monkeypatch, repository
 
 @pytest.mark.parametrize("field", [
     "canonical_root", "canonical_origin", "head_repo", "head_remote",
-    "destination_ref", "observed_head_sha", "base_ref", "observed_base_sha",
+    "destination_ref", "observed_head_sha", "base_ref",
     "principal", "pull_request_author",
 ])
 def test_heartbeat_cached_scope_pin_boundaries(tmp_path, monkeypatch, field):
@@ -3514,6 +3522,147 @@ def test_heartbeat_cached_scope_pin_boundaries(tmp_path, monkeypatch, field):
     with pytest.raises(ToolException, match=reason):
         resolve_review_state_for_context(context, "owner/repo", 17)
     assert context.server_discovered_pr_states.resolve("owner/repo", 17) is previous
+
+
+@pytest.mark.parametrize("source", ["cache", "registry"])
+def test_heartbeat_consumed_base_refreshes_without_repinning_checkout(
+    tmp_path, monkeypatch, source,
+):
+    client = FakeForge()
+    client.snapshot_author = "reviewer"
+    _configure_live_review(monkeypatch, client)
+    monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
+    snapshot = client.get_pull_request_snapshot("owner/repo", 17)
+    # Contract with #2301: issuance resolves the live base, not a PR's creation
+    # snapshot. Its live-tip implementation is intentionally outside this leaf.
+    live_base = ["d" * 40]
+
+    def live_snapshot(repo, number):
+        return replace(snapshot, base_sha=live_base[0])
+
+    monkeypatch.setattr(client, "get_pull_request_snapshot", live_snapshot)
+    context = _production_auth_context(tmp_path, "scheduled_tick")
+    previous = resolve_review_state_for_context(context, "owner/repo", 17)
+    if source == "registry":
+        context = replace(
+            context, server_discovered_pr_states=ServerDiscoveredPRStates(),
+            repo_pr_scope_registry=RepoPRScopeRegistry((previous,)),
+        )
+    live_base[0] = "e" * 40
+    fresh = resolve_review_state_for_context(context, "owner/repo", 17)
+    assert fresh is not previous
+    assert fresh.action_scope.observed_base_sha == live_base[0]
+    assert fresh.action_scope.observed_head_sha == previous.action_scope.observed_head_sha
+    assert context.server_discovered_pr_states.resolve("owner/repo", 17) is fresh
+    lease = SimpleNamespace(
+        scope_id=fresh.action_scope.scope_id, owner=fresh.action_scope.principal,
+        is_active=True,
+    )
+    fresh.attach_checkout_lease(lease)
+    live_base[0] = "f" * 40
+    assert resolve_review_state_for_context(context, "owner/repo", 17) is fresh
+    assert fresh.action_scope.observed_base_sha == "e" * 40
+    assert fresh.checkout_lease is lease
+    # A new heartbeat has fresh turn-local state, not a cross-turn checkout grant.
+    next_turn = _production_auth_context(tmp_path, "scheduled_tick")
+    assert resolve_review_state_for_context(
+        next_turn, "owner/repo", 17,
+    ).action_scope.observed_base_sha == "f" * 40
+
+
+@pytest.mark.parametrize("field", [
+    "canonical_repo", "pr_number", "canonical_root", "canonical_origin",
+    "head_repo", "head_remote", "destination_ref", "observed_head_sha", "base_ref",
+    "principal", "pull_request_author", "event_type", "allowed_operations",
+    "checkout_ref", "provenance",
+])
+def test_heartbeat_base_refresh_cannot_change_authorized_pins(field):
+    scope = replace(
+        _scope(RepoPRAction.INSPECT), event_type="heartbeat_pr_maintenance",
+        provenance="server_discovered",
+    )
+    previous = RepoReviewState(scope)
+    changed = replace(scope, **{
+        field: (
+            frozenset({RepoPRAction.PUSH.value}) if field == "allowed_operations"
+            else "poller_payload" if field == "provenance"
+            else 18 if field == "pr_number" else "different"
+        ),
+        "observed_base_sha": "e" * 40,
+    })
+    cache = ServerDiscoveredPRStates()
+    cache.remember(previous)
+    with pytest.raises(ValueError, match="unchanged authority"):
+        cache.refresh_heartbeat_base(previous, changed)
+    assert cache.resolve(scope.canonical_repo, scope.pr_number) is previous
+
+
+def test_heartbeat_base_refresh_cannot_transfer_checkout_evidence():
+    scope = replace(
+        _scope(RepoPRAction.INSPECT), event_type="heartbeat_pr_maintenance",
+        provenance="server_discovered",
+    )
+    previous = RepoReviewState(scope)
+    lease = SimpleNamespace(scope_id=scope.scope_id, owner=scope.principal, is_active=True)
+    previous.attach_checkout_lease(lease)
+    cache = ServerDiscoveredPRStates()
+    cache.remember(previous)
+    with pytest.raises(ValueError, match="without a checkout"):
+        cache.refresh_heartbeat_base(previous, replace(scope, observed_base_sha="e" * 40))
+    assert cache.resolve(scope.canonical_repo, scope.pr_number) is previous
+    assert previous.checkout_lease is lease
+
+
+def test_heartbeat_base_refresh_is_not_a_generic_scope_remint():
+    scope = replace(_scope(RepoPRAction.INSPECT), provenance="server_discovered")
+    assert scope.event_type != "heartbeat_pr_maintenance"
+    previous = RepoReviewState(scope)
+    cache = ServerDiscoveredPRStates()
+    cache.remember(previous)
+    with pytest.raises(ValueError, match="unchanged authority"):
+        cache.refresh_heartbeat_base(previous, replace(scope, observed_base_sha="e" * 40))
+    assert cache.resolve(scope.canonical_repo, scope.pr_number) is previous
+
+
+def test_heartbeat_base_refresh_does_not_overwrite_competing_checkout():
+    scope = replace(
+        _scope(RepoPRAction.INSPECT), event_type="heartbeat_pr_maintenance",
+        provenance="server_discovered",
+    )
+    previous = RepoReviewState(scope)
+    current = RepoReviewState(scope)
+    lease = SimpleNamespace(scope_id=scope.scope_id, owner=scope.principal, is_active=True)
+    current.attach_checkout_lease(lease)
+    cache = ServerDiscoveredPRStates()
+    cache.remember(current)
+    assert cache.refresh_heartbeat_base(
+        previous, replace(scope, observed_base_sha="e" * 40),
+    ) is current
+    assert cache.resolve(scope.canonical_repo, scope.pr_number) is current
+    assert current.checkout_lease is lease
+
+
+def test_heartbeat_provider_refusal_recovers_on_next_heartbeat(tmp_path, monkeypatch):
+    from mimir_cultivate.forge import ForgeError
+
+    client = FakeForge()
+    client.snapshot_author = "reviewer"
+    _configure_live_review(monkeypatch, client)
+    monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
+    live_snapshot = client.get_pull_request_snapshot
+
+    def unavailable(*args):
+        raise ForgeError("provider temporarily unavailable")
+
+    monkeypatch.setattr(client, "get_pull_request_snapshot", unavailable)
+    with pytest.raises(ToolException, match="retry on the next heartbeat"):
+        resolve_review_state_for_context(
+            _production_auth_context(tmp_path, "scheduled_tick"), "owner/repo", 17,
+        )
+    monkeypatch.setattr(client, "get_pull_request_snapshot", live_snapshot)
+    assert resolve_review_state_for_context(
+        _production_auth_context(tmp_path, "scheduled_tick"), "owner/repo", 17,
+    ).action_scope.observed_base_sha == "d" * 40
 
 
 @pytest.mark.parametrize("field", ["type", "repository_type", "number_type", "closed", "fabricated"])

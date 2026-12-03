@@ -420,6 +420,27 @@ class ServerDiscoveredPRStates:
         with self._lock:
             return self._states.setdefault(target, state)
 
+    def refresh_heartbeat_base(
+        self, previous: RepoReviewState, scope: RepoPRActionScope,
+    ) -> RepoReviewState:
+        """Replace consumed inputs only before a checkout has acquired evidence."""
+        from mimir.access_control import heartbeat_cached_scope_refusal
+
+        if (
+            scope.event_type != "heartbeat_pr_maintenance"
+            or heartbeat_cached_scope_refusal(previous.action_scope, scope) is not None
+            or previous.checked_out
+        ):
+            raise ValueError("heartbeat base refresh requires unchanged authority without a checkout")
+        target = (scope.canonical_repo, scope.pr_number)
+        with self._lock:
+            current = self._states.get(target)
+            if current is not None and current is not previous:
+                return current
+            state = RepoReviewState(scope)
+            self._states[target] = state
+            return state
+
     def refusal(self, repository: str, pull_request: int) -> str | None:
         with self._lock:
             return self._refusals.get((repository.lower(), pull_request))

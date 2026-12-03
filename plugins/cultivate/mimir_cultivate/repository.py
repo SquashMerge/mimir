@@ -4996,7 +4996,11 @@ class RepoGitTools:
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
         if fetched != bound:
-            raise GitRefusal("unverified_base", f"expected bound base {bound}; fetched {fetched}")
+            raise GitRefusal(
+                "unverified_base",
+                f"expected bound base {bound}; fetched {fetched}; "
+                "operator action required: repair Git transport/repository integrity",
+            )
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
@@ -5008,7 +5012,7 @@ class RepoGitTools:
             raise GitRefusal(
                 "base_advanced_since_event",
                 f"declared base changed since event: bound base {bound}; current base {current}; "
-                "wait for a fresh event bound to the current base",
+                "retry on the next ordinary reminder/heartbeat or fresh event bound to the current base",
             )
         # Never return FETCH_HEAD or a mutable remote-tracking ref.
         return bound
@@ -5289,11 +5293,15 @@ class RepoGitTools:
                 )
             if self._has_in_progress_merge_or_rebase():
                 raise GitRefusal("rebase_continue_refused", "abort the interrupted rebase; continuation is not supported")
-            # Automatic mergeability remediation must use the event's exact
-            # base. Other history-rewrite scopes retain their existing policy.
+            # These maintenance families consume a live base at issuance/turn
+            # start. Verify it again before rewriting; a race retries with the
+            # next ordinary event, never by silently re-pinning an active lease.
             if f"refs/heads/{self._scope.base_ref}" not in _PROTECTED_BRANCH_REFS:
                 raise GitRefusal("unverified_base", "rebase requires a protected base")
-            if self._scope.event_type == "pr_mergeability_rebase":
+            if self._scope.event_type in {
+                "pr_mergeability_rebase", "heartbeat_pr_maintenance",
+                "pr_changes_requested_stale",
+            }:
                 verified_base = self._fetch_bound_base()
             else:
                 self._command((
