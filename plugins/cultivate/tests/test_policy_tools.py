@@ -25,7 +25,7 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     oracle = json.loads((Path(__file__).parents[3] / "tests/fixtures/plugin_core_policy_baseline.json").read_text())
     tables = oracle["tables"]
     selected = load_plugins(enable="cultivate").policy
-    assert len(CODING_TOOLS) == 44
+    assert len(CODING_TOOLS) == 45
     for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "repo_format"}:
         after = selected.tools[name]
         before = oracle["descriptors"][name]
