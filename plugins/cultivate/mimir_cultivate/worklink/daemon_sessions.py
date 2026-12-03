@@ -24,6 +24,10 @@ CONTROLLER_LOCK_TIMEOUT_S = 10.0
 CONTROLLER_LOCK_RETRY_S = 0.05
 
 
+class JobServiceIdle(RuntimeError):
+    pass
+
+
 def _number(value: object) -> bool:
     return type(value) in {int, float} and math.isfinite(value)
 
@@ -128,6 +132,12 @@ class ControllerRecord:
     operator_resume: str = "none"
     factory_run_id: str | None = None
     operator_base_sync: str = "none"
+    job_down_since_ms: int = 0
+    job_progress_at_ms: int = 0
+    job_progress_signature: str = ""
+    job_edit_signature: str = ""
+    job_log_signature: str = ""
+    job_service_failure: str | None = None
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -162,9 +172,17 @@ class ControllerRecord:
         for value in (self.issue_id, self.attempt, self.checkout_inode, self.deadline_at_ms):
             if type(value) is not int or value <= 0:
                 raise ValueError("invalid session controller binding")
-        for value in (self.checkout_device, self.baseline_seq, self.last_seq):
+        for value in (self.checkout_device, self.baseline_seq, self.last_seq,
+                      self.job_down_since_ms, self.job_progress_at_ms):
             if type(value) is not int or value < 0:
                 raise ValueError("invalid session controller sequence")
+        for signature in (self.job_progress_signature, self.job_edit_signature, self.job_log_signature):
+            if (not isinstance(signature, str) or
+                    (signature and re.fullmatch("[0-9a-f]{64}", signature) is None)):
+                raise ValueError("invalid job progress signature")
+        if self.job_service_failure is not None and (
+                not isinstance(self.job_service_failure, str) or len(self.job_service_failure) > 2048):
+            raise ValueError("invalid job service failure")
         if (self.last_seq < self.baseline_seq or type(self.stop_requested) is not bool
                 or not Path(self.checkout_path).is_absolute()
                 or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,128}", self.opencode_session_id)
@@ -656,19 +674,75 @@ class SessionController:
         if users and not self.record.input_id:
             self._persist(input_id=next(iter(users)), admission_state="admitted")
         from .jobs import session_jobs
-        jobs_active = await session_jobs(self.path, self.record.opencode_session_id)
+        try:
+            jobs_active = await session_jobs(self.path, self.record.opencode_session_id,
+                                            require_live=not self.record.stop_requested)
+        except (OSError, RuntimeError) as exc:
+            if not self._cancelling:
+                await self._job_service_watchdog(messages, exc)
+            # A dead service is not quiescence. During cancellation, derive the
+            # daemon state separately; cancel still requires a job-clean witness.
+            jobs_active = not self._cancelling
+        else:
+            if self.record.job_down_since_ms and not self._cancelling:
+                self._persist(job_down_since_ms=0, job_progress_at_ms=0,
+                              job_progress_signature="", job_edit_signature="", job_log_signature="")
         state = self._execution_state(messages, inbox, self._shells, stable=stable and not jobs_active)
         if state != self.record.execution_state:
             self._persist(execution_state=state)
         return messages, inbox
 
+    async def _job_service_watchdog(self, messages: list[dict], cause: Exception) -> None:
+        from .job_watchdog import IDLE_WINDOW_MS, edit_fingerprint
+        from .jobs import reference_path
+        from .daemon_service import read_json
+
+        now = int(time.time() * 1000)
+        reference_file = reference_path(self.path, self.record.opencode_session_id)
+        excluded = {self.path, self._record_path, reference_file}
+        logs = ""
+        try:
+            reference = read_json(reference_file, uid=os.geteuid(), mode=0o600)
+            excluded.add(Path(reference["finished"]).parent.parent)
+            logs = await asyncio.to_thread(edit_fingerprint, Path(reference["finished"]).parent,
+                                           {Path(reference["finished"])})
+        except FileNotFoundError:
+            pass
+        edits = await asyncio.to_thread(edit_fingerprint, Path(self.record.checkout_path), excluded)
+        tools = [part for message in messages if message.get("type") == "assistant"
+                 for part in message.get("content", []) if part.get("type") == "tool"]
+        signature = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()
+        if not self.record.job_down_since_ms:
+            self._persist(job_down_since_ms=now, job_progress_at_ms=now,
+                          job_progress_signature=signature, job_edit_signature=edits,
+                          job_log_signature=logs)
+        elif (signature != self.record.job_progress_signature or
+              (edits and edits != self.record.job_edit_signature) or
+              (logs and logs != self.record.job_log_signature)):
+            self._persist(job_progress_at_ms=now, job_progress_signature=signature,
+                          job_edit_signature=edits or self.record.job_edit_signature,
+                          job_log_signature=logs or self.record.job_log_signature)
+        elif now - self.record.job_progress_at_ms >= IDLE_WINDOW_MS:
+            reason = (
+                f"Job service down; {self._redacted(str(cause), 512)}; "
+                f"no tool, job-log or checkout progress for {IDLE_WINDOW_MS // 1000}s; "
+                "failing attempt; retain checkout and preserve unpublished work")
+            self._persist(job_service_failure=reason)
+            raise JobServiceIdle(reason)
+
     async def observe(self, *, stdout_limit: int = 64 * 1024 * 1024) -> SessionOutcome:
         try:
+            if self.record.job_service_failure is not None:
+                raise JobServiceIdle(self.record.job_service_failure)
             return await self._bounded(self._observe(stdout_limit=stdout_limit))
         except TimeoutError:
             await self.cancel()
             return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
                                    SessionError("timeout", "Worklink session deadline exceeded"))
+        except JobServiceIdle as exc:
+            await self.cancel()
+            return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
+                                  SessionError("job_service_idle", str(exc)))
 
     async def _pending_question(self) -> SessionError | None:
         """Read-only backstop for old sessions or a daemon permission regression.
@@ -731,6 +805,16 @@ class SessionController:
             return SessionOutcome(self.record.opencode_session_id, state, self.record.cancellation_state,
                                   error, "\n".join(chunks), overflow)
 
+    def _finish_cancellation(self, job_clean: bool) -> bool:
+        if not job_clean:
+            reason = "session job cleanup unverified; retain controller and checkout"
+            if self.record.job_service_failure:
+                reason = self.record.job_service_failure + "; " + reason
+            self._persist(cancellation_state="unverified", cleanup_error=reason)
+            return False
+        self._persist(cancellation_state="verified")
+        return True
+
     async def cancel(self, timeout_s: float = 25) -> bool:
         async with self._lock:
             if self._retired:
@@ -740,7 +824,11 @@ class SessionController:
                 self._persist(stop_requested=True, cancellation_state="requested")
                 async with asyncio.timeout(min(timeout_s, 25)):
                     from .jobs import session_jobs
-                    await session_jobs(self.path, self.record.opencode_session_id, close=True)
+                    job_clean = True
+                    try:
+                        await session_jobs(self.path, self.record.opencode_session_id, close=True)
+                    except (OSError, RuntimeError):
+                        job_clean = False
                     while True:
                         try:
                             tree_clean = (await self._cancel_epic_shells() if self.record.kind == "epic" else True)
@@ -759,13 +847,11 @@ class SessionController:
                                 for shell in self._shells:
                                     await self.client.delete_shell(shell["id"], self.record.checkout_path)
                             if tree_clean and not self._shells and not pending and self.record.input_id and self.record.execution_state in {"succeeded", "failed", "interrupted"}:
-                                self._persist(cancellation_state="verified")
-                                return True
+                                return self._finish_cancellation(job_clean)
                             if (tree_clean and not self._shells and self.record.admission_state == "created" and not inbox and not users
                                     and self.record.last_seq == self.record.baseline_seq
                                     and self.record.execution_state in {"pending", "incomplete"}):
-                                self._persist(cancellation_state="verified")
-                                return True
+                                return self._finish_cancellation(job_clean)
                             if self.record.kind != "epic":
                                 await self.client.interrupt(self.record.opencode_session_id)
                         except DaemonClientError as exc:
