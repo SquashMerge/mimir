@@ -1576,7 +1576,7 @@
   },
   "2299-own-pr-ready": {
     "github-poller": {
-      "SKILL.md": "a36c7bada9d4ea453a26665a444eecbdc3bd74a23993044e297dc9638cf1c176",
+      "SKILL.md": "dc2abbf083201191e75047187eb26e734d7f72928564217ea9132d40bd9778bb",
       "pollers.json": "457baee898d0290da68787f6917f8ae0ff2cd4e2b03edaff8fcbf9ab61dc2508",
       "scripts/hooks.py": "2cbfc1ddc10f0ff808bb6da032e55e9bc76526012efb4779e4d235da41399335",
       "scripts/poller.py": "7844ca2e9ed693a104e44792c1ba2f371dfa1032bdd705885e305f2348799fe7",
