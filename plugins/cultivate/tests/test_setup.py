@@ -2338,6 +2338,34 @@ def test_in_flight_legacy_busy_status(tmp_path, preamble):
         installer._check_in_flight(tmp_path, run)
 
 
+@pytest.mark.parametrize('preamble', [
+    '',
+    'OpenCode daemon: ready zombies=0\n  opencode-pty parent_pid=321 zombies=0\n',
+])
+def test_in_flight_legacy_empty_state_before_active_table_never_idle(tmp_path, preamble):
+    calls = []
+    command = ['docker', 'compose', 'exec', '-T', '-u', 'mimir', 'agent',
+               'mimir', 'worklink', 'status']
+
+    def run(argv, *, cwd):
+        assert cwd == tmp_path
+        calls.append(argv)
+        if argv == command + ['--json']:
+            raise installer._CommandFailed("old agent", "mimir: error: unrecognized arguments: --json")
+        if argv == command:
+            return (preamble + 'No Worklink leaf runs or labeled issues.\n'
+                    'ISSUE  STATE       ATTEMPT\n42 running 1')
+        assert argv[-1] == installer._PR_LEASE_PROBE
+        return '[]'
+
+    with pytest.raises(installer.SetupError, match=r'Agent is busy: Worklink #42 \(running\)'):
+        installer._check_in_flight(tmp_path, run)
+
+    assert calls[:2] == [command + ['--json'], command]
+    assert len(calls) == 3
+    assert calls[2][-1] == installer._PR_LEASE_PROBE
+
+
 @pytest.mark.parametrize('payload', [
     [],
     [{'issue_id': 7, 'classification': 'clean'}],
