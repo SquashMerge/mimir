@@ -1075,9 +1075,12 @@ def _emit(prompt: str, **extras: object) -> None:
         prompt += (
             "\n\nFor PR body corrections, use only "
             "pr_edit_body(repository, pull_request, body) and only when the bound "
-            "scope grants pr.edit. Ordinary review and CI remediation do not grant "
-            "pr.edit. Other PR metadata mutations (title, base, state, labels, "
-            "assignees, draft status) remain unsupported: use unsupported_operation, "
+            "scope grants pr.edit. Own-PR review repairs retain pr.edit across trusted "
+            "comments and CI continuations; CI-only repairs and ordinary reviews do not. "
+            "After publishing review fixes and hosted CI is green at the bound head, "
+            "apply requested body edits, use pr_mark_ready(repository, pull_request), "
+            "then pr_rerequest_review. Other PR metadata mutations (title, base, state, labels, "
+            "assignees) remain unsupported: use unsupported_operation, "
             "not shell, gh, or direct API fallbacks. The existing pr_rerequest_review "
             "path remains supported only with pr.rerequest authority."
         )

@@ -372,9 +372,25 @@ bound PR, and raw-content reads to its immutable head. Ordinary review fetching
 outside remediation retains its existing bounded behavior.
 
 For PR body corrections, use only `pr_edit_body(repository, pull_request, body)`
-and only when the bound scope grants `pr.edit`. Ordinary review and CI
-remediation do not grant `pr.edit`. Other PR metadata mutations (title, base,
-state, labels, assignees, draft status) remain unsupported: use
+and only when the bound scope grants `pr.edit`. Own-PR review repairs retain
+this grant across trusted owner comments and CI continuations. CI-failure-only
+repairs keep their existing grants without `pr.edit` or `pr.rerequest`; an
+unresolved changes request from a trusted reviewer enables both (including body
+corrections, without guessing intent from reviewer prose). Ordinary review
+scopes never get edit or ready authority. Non-CI remediation retains body-edit
+authority on others' PRs; ready remains restricted to the bot's own PRs.
+
+After publishing review fixes and confirming hosted CI is green at the bound
+head, apply requested PR-body changes with `pr_edit_body`, mark the PR ready
+with `pr_mark_ready(repository, pull_request)`, then re-request review with
+`pr_rerequest_review`. Ready refuses red, pending, absent or incomplete CI,
+a moved head, and changes requested at or after the head. For that last case,
+re-request the blocking reviewer in this same publication before retrying
+ready: only the exact review successfully re-requested at this head is exempt.
+A new review or a different head is never covered by that exception.
+If `head_moved` refuses, obtain fresh server-bound authority, not a shell bypass.
+
+Other PR metadata mutations (title, base, state, labels, assignees) remain unsupported: use
 `unsupported_operation`, not shell, `gh`, or direct API fallbacks. The existing
 `pr_rerequest_review` path remains supported only with `pr.rerequest` authority.
 

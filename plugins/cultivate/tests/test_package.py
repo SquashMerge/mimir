@@ -271,13 +271,14 @@ def test_selected_provider_registers_its_coding_resources() -> None:
     assert len(repository) == 20
     assert "repo_delete_paths" in repository
     assert "repo_format" in repository
-    assert len(forge) == 21
+    assert len(forge) == 22
+    assert "pr_mark_ready" in forge
     assert packages == {"package_compare"}
     assert repository.isdisjoint(forge)
     with pytest.raises(KeyError):
         core_runtime_names("coding")
     coding = {"spawn_open_code", "worklink_run", "worklink_resume"} | repository | forge | packages
-    assert len(coding) == 45
+    assert len(coding) == 46
     owned = coding | TRACKER_TOOL_NAMES
     assert len(TRACKER_TOOL_NAMES) == 3
     assert {name for name, tool in manager.policy.tools.items() if tool.owner == "cultivate"} == owned
