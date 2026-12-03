@@ -7,6 +7,17 @@ from github_poller_test_support import poller
 
 
 @pytest.fixture
+def real_base_tip_read():
+    """Opt base-resolution contract tests out of the selection-only stub."""
+
+
+@pytest.fixture(autouse=True)
+def _base_tip_for_legacy_selection_tests(monkeypatch, request):
+    if "real_base_tip_read" not in request.fixturenames:
+        monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: "b" * 40)
+
+
+@pytest.fixture
 def real_merge_queue_read():
     """Opt queue contract tests out of the legacy selection-only stub."""
 

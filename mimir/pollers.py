@@ -955,8 +955,6 @@ def _github_framework_trigger_is_trusted(
     )
     if not identity_matches:
         return False
-    if extras["event_type"] not in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}:
-        return extras.get("base_sha") == base.get("sha")
     # Remediation binds a live branch tip, not the PR's recorded base.sha.
     # Independently attest that binding; never trust a poller's claimed SHA.
     base_ref = base.get("ref")

@@ -13548,6 +13548,7 @@ def test_repo_binding_startup_alert_names_only_configured_probed_roots(
 def test_heartbeat_scope_is_only_issued_for_live_configured_self_authored_nonfork_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *args: "b" * 40)
     root, _authority, _item = _github_scope_test_setup(tmp_path, monkeypatch)
     pr = NormalizedPullRequestSnapshot(
         repo="o/r",
@@ -13601,6 +13602,7 @@ def test_heartbeat_scope_is_only_issued_for_live_configured_self_authored_nonfor
 def test_server_discovered_changes_requested_review_mints_remediation_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *args: "b" * 40)
     _root, _authority, _item = _github_scope_test_setup(tmp_path, monkeypatch)
     pr = NormalizedPullRequestSnapshot(
         repo="o/r",

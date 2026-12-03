@@ -2644,6 +2644,12 @@ def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> 
 @pytest.mark.parametrize("event,operation", [
     ("pr_mergeability_conflicting", GitMerge()),
     ("pr_mergeability_rebase", GitRebase()),
+    ("pr_changes_requested_stale", GitMerge()),
+    ("pr_ci_failure", GitMerge()),
+    ("pr_review", GitMerge()),
+    ("pr_review_comment", GitMerge()),
+    ("issue_comment", GitMerge()),
+    ("heartbeat_pr_maintenance", GitMerge()),
 ])
 @pytest.mark.parametrize("before_checkout", [False, True])
 def test_base_advanced_since_event_refuses_without_mutation(
@@ -2663,7 +2669,8 @@ def test_base_advanced_since_event_refuses_without_mutation(
             scope, owner=scope.principal, lease_root=old_lease.lease_root, review_state=state,
         )
     lease = state.checkout_lease
-    assert lease.base_sha == scope.observed_base_sha
+    exact_event_checkout = event in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}
+    assert lease.base_sha == (scope.observed_base_sha if exact_event_checkout or not before_checkout else advanced)
     calls = []
 
     def runner(argv, **kwargs):

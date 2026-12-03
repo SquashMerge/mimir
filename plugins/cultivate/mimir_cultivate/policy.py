@@ -9,6 +9,7 @@ from enum import StrEnum
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
@@ -17,6 +18,7 @@ import threading
 import time
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from mimir.tool_descriptors import (
     ResultOriginKind, SinkCategory, ToolDescriptor, _argument_payload, _generic_target,
@@ -504,13 +506,42 @@ _REVIEW_ACTIONS = frozenset({
 })
 
 
-def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope:
+def _live_base_sha(repo: str, base_ref: str) -> str | None:
+    """Resolve server-discovered remediation independently of PR base.sha."""
+    from mimir.pollers import _github_api_attestation
+
+    result = _github_api_attestation(
+        f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}",
+        os.environ.get("GITHUB_TOKEN", ""),
+    )
+    tip = result[1] if result is not None and result[0] == 200 else None
+    obj = tip.get("object") if isinstance(tip, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if (
+        isinstance(tip, dict) and tip.get("ref") == f"refs/heads/{base_ref}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha)
+    ):
+        return sha.lower()
+    return None
+
+
+def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope | None:
     """Preserve remediation grants, including body edits on others' PRs.
 
     CI-only repairs exclude edit/re-request grants unless an own PR has an
     unresolved trusted changes request. The live lookup fails closed without
     interpreting reviewer prose. Ready has its own exact-authorship guard.
     """
+    if (
+        is_remediation
+        and fields.get("provenance") == RepoPRScopeProvenance.SERVER_DISCOVERED
+        and fields.get("event_type") not in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}
+    ):
+        base = _live_base_sha(fields["canonical_repo"], fields["base_ref"])
+        if base is None:
+            return None
+        fields["observed_base_sha"] = base
     own_remediation = (
         is_remediation
         and fields.get("pull_request_author") == fields.get("principal")

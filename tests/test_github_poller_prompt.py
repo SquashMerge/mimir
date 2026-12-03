@@ -88,6 +88,7 @@ def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkey
 def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
     """The guidance must actually reach the emitted prompt, not just exist."""
     monkeypatch.setattr(poller, "_github_author_is_trusted", lambda *args: True)
+    monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: "b" * 40)
     emitted: list[str] = []
     monkeypatch.setattr(poller, "_emit", lambda prompt, **kw: emitted.append(prompt))
 
@@ -174,13 +175,14 @@ def test_rendered_remediation_and_completion_keep_publication_policy(trigger):
 
 def test_own_feedback_prompt_embeds_publication_policy(poller, monkeypatch):
     emitted = []
+    monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: "b" * 40)
     monkeypatch.setattr(poller, "_emit", lambda prompt, **kw: emitted.append(prompt))
     poller._emit_own_feedback("owner/repo", "self", {
         "42": {
             "pr": {"number": 42, "head": {}, "base": {}, "user": {"login": "self"}},
             "feedback": [("pr_review:1", "Fix this", "https://example.invalid/pr/42", "reviewer")],
         },
-    }, set())
+    }, set(), token="token")
     [prompt] = emitted
     _assert_remediation_publication_policy(prompt)
 
@@ -189,6 +191,7 @@ def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_pa
     from datetime import datetime, timezone
 
     emitted = []
+    monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: "b" * 40)
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
     monkeypatch.setattr(poller, "_emit", lambda prompt, **kw: emitted.append(prompt))
     monkeypatch.setattr(poller, "_remediation_logs", lambda *_: "")
