@@ -11652,12 +11652,12 @@ def test_untrusted_pr_cause_is_bounded(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("selected_repository_policy")
 @pytest.mark.parametrize("enforce", [False, True])
-def test_own_pr_review_scope_denial_preserves_authorization(enforce):
+def test_own_pr_review_scope_denial_preserves_authorization(monkeypatch, enforce):
     from mimir.access_control import authorize_repo_pr_tool, ToolFlowDirection
     from tests.test_budget_gate_and_alias import _issued_refusal_scope
 
     decision = authorize_repo_pr_tool(
-        "pr_submit_review", _issued_refusal_scope(),
+        "pr_submit_review", _issued_refusal_scope(monkeypatch),
         service_principal=None, enforce=enforce,
         required_actions=("pr.review",), flow_direction=ToolFlowDirection.SINK,
     )

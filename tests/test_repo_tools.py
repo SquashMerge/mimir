@@ -3121,8 +3121,17 @@ def test_heartbeat_live_scope_executes_git_remediation(tmp_path, monkeypatch, op
         repo="owner/repo", number=7, state="open", author="mimir-bot",
         head_repo="owner/repo", head_remote="origin", head_ref="worklink/7",
         head_sha=previous.observed_head_sha, base_ref="main",
-        base_sha=_git(source, "rev-parse", "HEAD"),
+        base_sha=previous.observed_base_sha,
     )
+
+    def base_tip(endpoint, token):
+        assert endpoint == "repos/owner/repo/git/ref/heads/main"
+        return 200, {
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": _git(origin, "rev-parse", "refs/heads/main")},
+        }
+
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", base_tip)
     pytest.importorskip("mimir_cultivate")
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
     monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "mimir-bot")
@@ -3141,6 +3150,8 @@ def test_heartbeat_live_scope_executes_git_remediation(tmp_path, monkeypatch, op
     )
     state = forge.resolve_review_state_for_context(context, "owner/repo", 7)
     assert state.action_scope.event_type == "heartbeat_pr_maintenance"
+    assert state.action_scope.observed_base_sha == _git(origin, "rev-parse", "refs/heads/main")
+    assert state.action_scope.observed_base_sha != snapshot.base_sha
     lease = create_pr_checkout_lease(
         state.action_scope, owner="mimir-bot",
         lease_root=previous_state.checkout_lease.lease_root, review_state=state,
