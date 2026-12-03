@@ -980,8 +980,9 @@ def test_repo_result_without_author_verdict_stays_blocking(
     (True, False), (True, True), (False, False), (None, False),
 ])
 @pytest.mark.parametrize("state_carrier", ["alias", "discovered", "reminted"])
+@pytest.mark.parametrize("ci_gated", [False, True])
 async def test_repo_test_red_run_remediation_sequence(
-    tmp_path, monkeypatch, _self_login, verdict, include_output, state_carrier,
+    tmp_path, monkeypatch, _self_login, verdict, include_output, state_carrier, ci_gated,
 ):
     from mimir_cultivate import repository as repo
     from mimir_cultivate.repository import ProjectTestResult, pytest_failure_summary
@@ -1000,6 +1001,7 @@ async def test_repo_test_red_run_remediation_sequence(
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(False, "tests_failed", 1, stdout=output.decode(),
                                  stderr="untrusted stderr", git_context="git context",
+                                 ci_gated=ci_gated,
                                  failure_summary=pytest_failure_summary(output, frozenset({"tests/test_work.py::test_fix"})))
 
     monkeypatch.setattr(repo.RepoProjectTests, "execute", execute)
@@ -1012,13 +1014,20 @@ async def test_repo_test_red_run_remediation_sequence(
     finally:
         provenance = end_protected_result_capture(capture)
     if not include_output:
-        assert set(result) == {"ok", "code", "exit_code", "suite", "selectors", "summary", "remediation_guidance"}
+        assert set(result) == {
+            "ok", "code", "exit_code", "suite", "selectors", "ci_gated",
+            "summary", "remediation_guidance",
+        }
         assert result["summary"]["failing"] == ["tests/test_work.py::test_fix"]
         assert result["summary"]["head"] == scope.observed_head_sha
         assert "stdout" not in result and "stderr" not in result and "git_context" not in result
     else:
         assert result["stdout"] == output.decode()
         assert result["stderr"] == "untrusted stderr"
+    assert result["ci_gated"] is ci_gated
+    assert ("local run is advisory" in result["remediation_guidance"]) is ci_gated
+    if ci_gated:
+        assert "does not authorize publication or bypass policy" in result["remediation_guidance"]
     if state_carrier != "alias":
         from mimir_cultivate.policy import ServerDiscoveredPRStates, RepoPRScopeRegistry
         cache = ServerDiscoveredPRStates()
