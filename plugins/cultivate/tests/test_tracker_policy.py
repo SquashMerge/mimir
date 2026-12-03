@@ -26,6 +26,7 @@ def test_name_sets_are_pinned() -> None:
     assert policy.CULTIVATE_TOOL_NAMES == policy.CODING_TOOLS | policy.TRACKER_TOOL_NAMES
     assert len(policy.CODING_TOOLS) == 44
     assert "repo_delete_paths" in policy.CODING_TOOLS
+    assert "repo_format" in policy.CODING_TOOLS
     assert "package_compare" in policy.CODING_TOOLS
     assert not policy.CODING_TOOLS & policy.TRACKER_TOOL_NAMES
 

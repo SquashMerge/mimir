@@ -1,0 +1,1 @@
+- Cultivate adds `repo_format` for explicitly declared repository formatters in attested PR repair leases, with network denial, PR-path limits and complete rollback of out-of-scope edits.

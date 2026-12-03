@@ -34,7 +34,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v23-leaf-retirement"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v24-repo-format"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -564,6 +564,8 @@ class WorkerClient:
         self.run_uid = run_uid
         self._socket_timeout_s: float | None = None
         self._launch_op = "launch_path" if path_checkout is not None else "launch"
+        if getattr(checkout, "_pr_formatter", False):
+            self._launch_op = "launch_format"
 
     @classmethod
     def for_path_checkout(

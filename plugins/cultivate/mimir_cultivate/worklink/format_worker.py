@@ -1,0 +1,165 @@
+"""Fail-closed Linux boundary for formatter execution in a controller PR lease."""
+
+from __future__ import annotations
+
+import ctypes
+from datetime import UTC, datetime
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Any
+
+from .checkout import _normalize_directory_fd, _preflight_directory_fd
+from .identities import get_identities
+
+
+def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
+    """Only the controller's configured PR root, never arbitrary received FDs."""
+    raw_root = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "")
+    if not raw_root or not Path(raw_root).is_absolute():
+        raise RuntimeError("formatter PR lease root is not configured")
+    root = Path(raw_root).resolve(strict=True)
+    path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    observed = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(observed.st_mode)
+        or (observed.st_dev, observed.st_ino) != (request["device"], request["inode"])
+        or observed.st_uid != get_identities().mimir_uid
+        or path.parent != root
+        or re.fullmatch(r"[0-9a-f]{16}-[0-9a-f]{32}", path.name) is None
+        or request["attempt"] != 1
+        or type(request["issue"]) is not int or request["issue"] < 1
+    ):
+        raise RuntimeError("formatter checkout is not the exact PR lease")
+    git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        git_stat = os.fstat(git_fd)
+        if git_stat.st_uid != get_identities().mimir_uid or git_stat.st_mode & 0o022:
+            raise RuntimeError("formatter Git directory is not controller-owned")
+        metadata_fd = os.open("mimir-pr-checkout-lease.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=git_fd)
+        with os.fdopen(metadata_fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 65536
+                    or metadata.st_uid != get_identities().mimir_uid or metadata.st_mode & 0o022):
+                raise RuntimeError("formatter lease metadata is not controller-owned")
+            record = json.load(stream)
+        if (
+            record["path"] != str(path) or record["lease_root"] != str(root)
+            or record["pr_number"] != request["issue"]
+            or path.name != f'{record["scope_id"][:16]}-{record["recovery_id"]}'
+            or datetime.fromisoformat(record["expires_at"]) <= datetime.now(UTC)
+        ):
+            raise RuntimeError("formatter lease identity is stale or mismatched")
+        # Git state stays controller-only: the formatter must never stage, commit,
+        # or change lease evidence. Landlock separately forbids replacing .git.
+        os.fchmod(git_fd, 0o700)
+    finally:
+        os.close(git_fd)
+    _preflight_directory_fd(fd)
+    _normalize_directory_fd(
+        fd, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
+    )
+    os.fchown(fd, get_identities().mimir_uid, get_identities().worklink_gid)
+    os.fchmod(fd, 0o2770)
+    return root
+
+
+def reclaim_format_checkout(fd: int, mode: int) -> None:
+    """Reclaim worker-created replacements before returning the live lease."""
+    # Reopen the pinned directory, not its pathname: fd-addressed listings on
+    # shared/FUSE filesystems can retain the pre-launch directory entry cache.
+    fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        _normalize_directory_fd(
+            fresh, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
+            reclaim_special=True,
+        )
+        os.fchmod(fresh, stat.S_IMODE(mode))
+    finally:
+        os.close(fresh)
+
+
+def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]) -> None:
+    """Applied after uid drop, before any repository-controlled code executes.
+
+    Landlock ABI 3+ confines writes to worktree entries, fresh HOME, and the
+    configured shared heavy-lock directory. The checkout root cannot remove or
+    rename directories, so no rule can replace the protected .git directory.
+    libseccomp denies socket creation (including Unix sockets and socketpair),
+    inherited across exec/fork. Missing kernel/library support refuses execution.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    abi = libc.syscall(444, 0, 0, 1)  # landlock_create_ruleset(VERSION)
+    if abi < 3:
+        raise RuntimeError("formatter requires Landlock ABI 3 or newer")
+    handled = sum(1 << bit for bit in (1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14))
+    ruleset_attr = ctypes.c_uint64(handled)
+    ruleset = libc.syscall(444, ctypes.byref(ruleset_attr), ctypes.sizeof(ruleset_attr), 0)
+    if ruleset < 0:
+        raise OSError(ctypes.get_errno(), "formatter Landlock ruleset unavailable")
+
+    class PathBeneath(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+    def allow(fd: int, access: int) -> None:
+        rule = PathBeneath(access, fd)
+        if libc.syscall(445, ruleset, 1, ctypes.byref(rule), 0) != 0:
+            raise OSError(ctypes.get_errno(), "formatter Landlock rule refused")
+
+    def allow_path(path: Path, access: int) -> None:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            allow(fd, access)
+        finally:
+            os.close(fd)
+
+    try:
+        # File writes/atomic replacement and creation at the checkout root.
+        # REMOVE_DIR is intentionally absent; .git is controller-owned mode 700.
+        allow(checkout_fd, sum(1 << bit for bit in (1, 5, 7, 8, 12, 13, 14)))
+        for name in os.listdir(checkout_fd):
+            if name == ".git":
+                continue
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=checkout_fd)
+            try:
+                mode = os.fstat(fd).st_mode
+                if stat.S_ISDIR(mode):
+                    allow(fd, handled)
+                elif stat.S_ISREG(mode):
+                    allow(fd, (1 << 1) | (1 << 14))  # WRITE_FILE, TRUNCATE
+            finally:
+                os.close(fd)
+        allow_path(home, handled)
+        lock = environment.get("MIMIR_HEAVY_LOCK_FILE")
+        if lock:
+            from ..contained_execution import heavy_lock_environment
+
+            heavy_lock_environment(environment)
+            allow_path(Path(lock).parent, handled)
+        if libc.syscall(446, ruleset, 0) != 0:
+            raise OSError(ctypes.get_errno(), "formatter Landlock enforcement refused")
+    finally:
+        os.close(ruleset)
+    seccomp = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+    seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
+    seccomp.seccomp_init.restype = ctypes.c_void_p
+    seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    seccomp.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
+    seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
+    context = seccomp.seccomp_init(0x7FFF0000)  # SCMP_ACT_ALLOW
+    if not context:
+        raise RuntimeError("formatter network filter unavailable")
+    try:
+        for name in (b"socket", b"socketpair", b"io_uring_setup"):
+            number = seccomp.seccomp_syscall_resolve_name(name)
+            if number < 0 or seccomp.seccomp_rule_add(context, 0x00050000 | errno.EPERM, number, 0) != 0:
+                raise RuntimeError("formatter network filter rule refused")
+        if seccomp.seccomp_load(context) != 0:
+            raise RuntimeError("formatter network filter enforcement refused")
+    finally:
+        seccomp.seccomp_release(context)

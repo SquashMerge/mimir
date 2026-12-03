@@ -270,6 +270,7 @@ def test_selected_provider_registers_its_coding_resources() -> None:
     packages = {tool.name for tool in PACKAGE_TOOLS}
     assert len(repository) == 19
     assert "repo_delete_paths" in repository
+    assert "repo_format" in repository
     assert len(forge) == 21
     assert packages == {"package_compare"}
     assert repository.isdisjoint(forge)
