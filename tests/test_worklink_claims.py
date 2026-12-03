@@ -704,25 +704,31 @@ def test_independent_descriptor_excludes_invocations_and_bounds_wait(tmp_path, m
                 claims._run("issue", "show", "1602")
         else:
             import mimir_cultivate.worklink.orchestrator as orchestrator
+            from mimir_cultivate.worklink.dispatch_failures import (
+                dispatch_failure_state_dir, load_failure_state,
+            )
 
             events = []
 
             async def run(self, issue_id, **kwargs):
-                return claims.claim_issue(issue_id)
+                claim = claims.claim_issue(issue_id)
+                assert not claim.claimed and claim.reason == "claim_contention_deferred"
+                return self._defer_leaf_claim(issue_id, claim, autonomous=kwargs["autonomous"])
 
             monkeypatch.setattr(orchestrator.WorklinkRunner, "run", run)
             monkeypatch.setattr(
                 orchestrator, "_log_event",
                 lambda event, **payload: events.append((event, payload)),
             )
-            with pytest.raises(_ChainlinkContentionExhausted, match="contention exhausted"):
-                orchestrator.run_worklink(home=tmp_path, repo=tmp_path, issue_id=1602)
-            failure = next(payload for event, payload in events if event == "worklink_run_failed")
-            assert failure["attempt_consumed"] is False
-            assert failure["attempt"] is None
-            assert failure["terminal_error"] == (
-                "_ChainlinkContentionExhausted: chainlink contention exhausted (chainlink_locks_worktree)"
+            result = orchestrator.run_worklink(
+                home=tmp_path, repo=tmp_path, issue_id=1602, autonomous=True,
             )
+            assert result.status == "refused" and result.reason == "claim_contention_deferred"
+            assert result.attempt is None
+            deferred = next(payload for event, payload in events if event == "claim_contention_deferred")
+            assert deferred["attempt_consumed"] is False
+            assert not any(event == "worklink_run_failed" for event, _ in events)
+            assert load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"] == {}
         assert calls == []
         assert prepared == []
         assert sleeps == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2]
