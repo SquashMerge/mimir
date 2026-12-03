@@ -601,7 +601,7 @@ def test_claim_contention_retry_bound_is_explicit(tmp_path: Path) -> None:
     ).claim_issue(1064, labels=["worklink:ready"])
 
     assert result.claimed is False
-    assert result.reason == "claim_contention_exhausted"
+    assert result.reason == "claim_contention_deferred"
     assert claim_calls == 7
     assert sleeps == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2]
     assert [event["outcome"] for event in events] == [

@@ -27,6 +27,9 @@ MERGE_RETRY_PASSES = 3
 # require changed external state and therefore remain operator-gated.
 AUTO_RESUMABLE_FAILURE_KINDS = frozenset({"tests_failed", "quota_exhausted", "base_fetch_transient", "lease_wait_timeout"})
 MAX_CONSECUTIVE_QUOTA_HOLDS = 4
+CLAIM_CONTENTION_WARNING_AFTER = 3
+MAX_CONSECUTIVE_CLAIM_DEFERRALS = 6
+CLAIM_CONTENTION_BACKOFF_SECONDS = 5
 _DELIVERY_RECEIPTS_DIR = ".delivery-receipts"
 FACTORY_STOP_KINDS = frozenset({"factory_needs_human", "factory_blocked", "factory_partial"})
 #: The epic PR exists but the controller could not bring it under the publication contract.
@@ -138,6 +141,9 @@ def autonomous_dispatch_block_reason(
         return str(exc)
     if state is None:
         return None
+    claim_holds = state.get("claim_contention_backoffs", {})
+    if str(issue_id) in claim_holds and _claim_contention_blocks_dispatch(claim_holds[str(issue_id)], now):
+        return "claim contention backoff blocks fresh autonomous dispatch"
     hold = state.get("lease_wait_backoffs", {}).get(str(issue_id))
     if hold is not None and _incident_blocks_dispatch(hold, now):
         return "heavy lease queue backoff blocks fresh autonomous dispatch"
@@ -151,6 +157,46 @@ def autonomous_dispatch_block_reason(
     if entry["active"] and _incident_blocks_dispatch(entry, now):
         return "an unresolved Worklink incident blocks fresh autonomous dispatch"
     return None
+
+
+def _claim_contention_blocks_dispatch(hold: Any, now: datetime) -> bool:
+    """Malformed scheduling state is not permission for fresh dispatch."""
+    if not isinstance(hold, dict) or not isinstance(hold.get("retry_after"), str):
+        return True
+    try:
+        return datetime.fromisoformat(hold["retry_after"]) > now
+    except (ValueError, TypeError):
+        return True
+
+
+def record_claim_contention_deferral(
+    state_dir: Path, issue_id: int, *, lock_holder: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Track clean claim deferrals separately, never replacing a real incident."""
+    now = now or datetime.now(UTC)
+    with failure_state_transaction(state_dir) as state:
+        holds = state.setdefault("claim_contention_backoffs", {})
+        prior = holds.get(str(issue_id), {})
+        consecutive = int(prior.get("consecutive", 0)) + 1
+        hold = {
+            "issue_id": issue_id, "consecutive": consecutive,
+            "failure_kind": "claim_contention_deferred", "attempt_consumed": False,
+            "first_deferred_at": prior.get("first_deferred_at", now.isoformat()),
+            "retry_after": (now + timedelta(seconds=min(
+                CLAIM_CONTENTION_BACKOFF_SECONDS * 2 ** min(consecutive - 1, 4), 60,
+            ))).isoformat(),
+            "lock_holder": lock_holder,
+        }
+        holds[str(issue_id)] = hold
+    return hold
+
+
+def clear_claim_contention_deferrals(state_dir: Path, issue_id: int) -> None:
+    if not (state_dir / STATE_FILE).exists():
+        return
+    with failure_state_transaction(state_dir) as state:
+        state.get("claim_contention_backoffs", {}).pop(str(issue_id), None)
 
 
 def record_lease_wait_backoff(state_dir: Path, issue_id: int, attempt: int) -> None:
@@ -873,6 +919,9 @@ def pending_failure_alerts(
     backed_off: set[int] = set()
     alerts: list[dict[str, object]] = []
     with failure_state_transaction(state_dir) as state:
+        for issue_id, hold in state.get("claim_contention_backoffs", {}).items():
+            if _claim_contention_blocks_dispatch(hold, now):
+                backed_off.add(int(issue_id))
         for issue_id, hold in state.get("lease_wait_backoffs", {}).items():
             if _incident_blocks_dispatch(hold, now):
                 backed_off.add(int(issue_id))
