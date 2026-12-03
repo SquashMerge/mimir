@@ -25,8 +25,8 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     oracle = json.loads((Path(__file__).parents[3] / "tests/fixtures/plugin_core_policy_baseline.json").read_text())
     tables = oracle["tables"]
     selected = load_plugins(enable="cultivate").policy
-    assert len(CODING_TOOLS) == 44
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare"}:
+    assert len(CODING_TOOLS) == 45
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "pr_mark_ready"}:
         after = selected.tools[name]
         before = oracle["descriptors"][name]
         assert after.owner == "cultivate"
@@ -91,7 +91,7 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     _prepare_inputs(home, monkeypatch)
     with policy_scope(selected):
         extracted = _extractor_results(home)
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare"}:
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "pr_mark_ready"}:
         assert json.loads(_canonical(extracted[name], home)) == oracle["extractor_results"][name], name
 
 
@@ -129,6 +129,20 @@ def test_history_tools_have_exact_provider_policy() -> None:
     assert write.descriptor.sink_target_extractor is _repo_pr_target
     assert write.descriptor.result_origin == ResultOriginKind.NON_INGESTING
     assert write.writes_code_or_state
+
+
+def test_mark_ready_has_edit_scoped_provider_policy():
+    selected = load_plugins(enable="cultivate").policy
+    ready = selected.tools["pr_mark_ready"]
+    rerequest = selected.tools["pr_rerequest_review"]
+    assert ready.typed_action == RepoPRAction.PR_EDIT
+    for name in ("flow", "tier", "operation_class", "result_domain", "profiles",
+                 "memberships", "writes_code_or_state"):
+        assert getattr(ready, name) == getattr(rerequest, name), name
+    assert ready.descriptor == rerequest.descriptor
+    assert set(ready.factory().tool_call_schema.model_json_schema()["properties"]) == {
+        "repository", "pull_request",
+    }
 
 
 def test_delete_paths_has_commit_scoped_provider_policy():

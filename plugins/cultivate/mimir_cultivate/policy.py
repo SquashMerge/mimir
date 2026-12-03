@@ -149,6 +149,10 @@ class RepoReviewState:
     _author_attestation_lock: object = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False,
     )
+    # Host-only (head, review ID) receipts from successful same-turn requests.
+    rerequested_reviews: dict[str, tuple[str, str]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
 
     @property
     def repo(self) -> str:
@@ -501,13 +505,28 @@ _REVIEW_ACTIONS = frozenset({
 
 
 def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope:
-    """Select the owner's action vocabulary for validated server observations."""
-    event_type = fields.get("event_type")
-    allowed = (
-        _REMEDIATION_ACTIONS - {RepoPRAction.PR_EDIT.value, RepoPRAction.PR_REREQUEST.value}
-        if event_type == "pr_ci_failure"
-        else _REMEDIATION_ACTIONS if is_remediation else _REVIEW_ACTIONS
+    """CI-only repairs retain their grants; trusted review repairs may edit.
+
+    Any unresolved trusted changes request qualifies, rather than attempting to
+    interpret reviewer prose to decide whether it requests a description change.
+    The live lookup fails closed and never upgrades another author's PR.
+    """
+    own_remediation = (
+        is_remediation
+        and fields.get("pull_request_author") == fields.get("principal")
+        and bool(fields.get("principal"))
     )
+    allowed = _REMEDIATION_ACTIONS if is_remediation else _REVIEW_ACTIONS
+    if not own_remediation:
+        # Preserve existing repository repair grants (including designated
+        # publishing identities); metadata edits require exact PR authorship.
+        allowed -= {RepoPRAction.PR_EDIT.value}
+    if is_remediation and fields.get("event_type") == "pr_ci_failure":
+        from .forge import has_trusted_changes_request
+
+        candidate = RepoPRActionScope(allowed_operations=allowed, **fields)
+        if not own_remediation or not has_trusted_changes_request(candidate):
+            allowed -= {RepoPRAction.PR_EDIT.value, RepoPRAction.PR_REREQUEST.value}
     return RepoPRActionScope(allowed_operations=frozenset(allowed), **fields)
 
 
@@ -889,7 +908,7 @@ def _names(value: str) -> frozenset[str]:
 _FORGE = _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments
     pr_review_requests pr_submit_review pr_inline_review_comment pr_comment
-    pr_edit_body issue_comment pr_rerequest_review unsupported_operation package_compare""")
+    pr_edit_body pr_mark_ready issue_comment pr_rerequest_review unsupported_operation package_compare""")
 # Provider declaration for PR-lease result classification (with the registered
 # result_origin); the host additionally verifies the exact live checkout lease.
 _REPO = _names("""repo_checkout repo_cleanup repo_fetch repo_status repo_test
@@ -966,6 +985,7 @@ _DESCRIPTORS = MappingProxyType({
     "pr_comments": _D(result_origin=_E | _R),
     "pr_diff": _D(result_origin=_E | _R),
     "pr_edit_body": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=_argument_payload("body")),
+    "pr_mark_ready": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "pr_file_content": _D(result_origin=_E | _R),
     "pr_files": _D(result_origin=_E | _R),
     "pr_inline_review_comment": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=_argument_payload("body")),
@@ -1010,7 +1030,7 @@ _FLOW = MappingProxyType({
         pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
         repo_status repo_diff repo_file_at_revision repo_unmerged"""),
     "both": _names("worklink_run worklink_resume spawn_open_code repo_checkout repo_fetch repo_test"),
-    "sink": _names("""pr_submit_review pr_inline_review_comment pr_comment pr_edit_body issue_comment
+    "sink": _names("""pr_submit_review pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment
         pr_rerequest_review unsupported_operation repo_cleanup repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge
         repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push
         tracker_file_work tracker_comment tracker_set_state package_compare"""),
@@ -1021,7 +1041,7 @@ _TIER = MappingProxyType({
         pr_review_requests repo_status repo_diff repo_file_at_revision repo_unmerged"""),
     "code-execution": _names("worklink_run worklink_resume spawn_open_code repo_test"),
     "scoped-with-provenance": _names("""pr_submit_review pr_inline_review_comment pr_comment
-        pr_edit_body issue_comment pr_rerequest_review unsupported_operation repo_checkout repo_cleanup
+        pr_edit_body pr_mark_ready issue_comment pr_rerequest_review unsupported_operation repo_checkout repo_cleanup
         repo_fetch repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase repo_rebase_abort
         repo_revert repo_revert_abort repo_push tracker_file_work tracker_comment tracker_set_state package_compare"""),
 })
@@ -1031,7 +1051,7 @@ _RESULT_DOMAIN = MappingProxyType({
     "tracker_status": TRACKER_TOOL_NAMES,
     "repository": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
-        pr_submit_review pr_inline_review_comment pr_comment pr_edit_body issue_comment pr_rerequest_review
+        pr_submit_review pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment pr_rerequest_review
         repo_checkout repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_unmerged repo_delete_paths repo_commit
         repo_merge repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push"""),
 })
@@ -1043,22 +1063,22 @@ _READ_BACKEND = _names("""pr_metadata pr_spec pr_list pr_files pr_diff pr_file_c
     repo_checkout repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_unmerged""")
 _HEARTBEAT = _names("""worklink_run pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
-    pr_comment pr_edit_body pr_rerequest_review unsupported_operation package_compare repo_checkout repo_cleanup
+    pr_comment pr_edit_body pr_mark_ready pr_rerequest_review unsupported_operation package_compare repo_checkout repo_cleanup
     repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_restore_file repo_delete_paths repo_unmerged repo_stage repo_commit repo_merge
     repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push""")
 _WRITES = _names("""spawn_open_code worklink_run worklink_resume repo_checkout repo_cleanup
     repo_fetch repo_test repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase
     repo_rebase_abort repo_revert repo_revert_abort repo_push pr_submit_review
-    pr_inline_review_comment pr_comment pr_edit_body issue_comment pr_rerequest_review
+    pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment pr_rerequest_review
     tracker_file_work tracker_comment tracker_set_state""")
 _MEMBERSHIPS = MappingProxyType({
     "write_resource_operations": frozenset(_BUILDS),
     "tainted_writes": _names("repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_rebase repo_revert repo_push repo_test"),
     "standing_review": _names("""pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
-        pr_comment pr_edit_body pr_rerequest_review repo_checkout repo_cleanup repo_fetch
+        pr_comment pr_edit_body pr_mark_ready pr_rerequest_review repo_checkout repo_cleanup repo_fetch
         repo_status repo_test repo_diff repo_file_at_revision repo_unmerged package_compare"""),
-    "remediation_effect": _names("""repo_commit repo_push pr_comment pr_edit_body
+    "remediation_effect": _names("""repo_commit repo_push pr_comment pr_edit_body pr_mark_ready
         pr_inline_review_comment pr_rerequest_review worklink_resume"""),
     "typed_error_signal": _names("worklink_run"),
     "forge_actions": _FORGE - _names("pr_list ci_run_jobs ci_run ci_recent_runs issue_comment"),
@@ -1077,6 +1097,7 @@ _ACTIONS = MappingProxyType({
     "pr_inline_review_comment": RepoPRAction.PR_REVIEW,
     "pr_comment": RepoPRAction.PR_COMMENT,
     "pr_edit_body": RepoPRAction.PR_EDIT,
+    "pr_mark_ready": RepoPRAction.PR_EDIT,
     "pr_rerequest_review": RepoPRAction.PR_REREQUEST,
 })
 

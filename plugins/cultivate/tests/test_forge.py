@@ -622,7 +622,8 @@ class RetiredSources(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RetiredSources())
 from mimir_cultivate import forge
-assert len(forge.FORGE_TOOLS) == 21
+assert len(forge.FORGE_TOOLS) == 22
+assert forge.pr_mark_ready in forge.FORGE_TOOLS
 assert forge._issue_bound_to_pr is not None
 class Client:
     def list_pull_requests(self, repository, **filters):

@@ -1,0 +1,392 @@
+"""Own-PR promotion and review-continuation authorization regressions."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import fields, replace
+
+import pytest
+from langchain_core.tools import ToolException
+
+pytest.importorskip("mimir_cultivate")
+
+from mimir_cultivate import forge
+from mimir_cultivate.policy import RepoPRAction, issue_repo_scope
+from tests.test_forge_tools import (
+    FakeForge, _configure_live_review, _runtime, _scope, selected_forge_policy,
+)
+import mimir.access_control as access_control
+
+
+@pytest.fixture
+def ready_rig(monkeypatch):
+    scope = replace(
+        _scope(RepoPRAction.PR_EDIT, RepoPRAction.PR_REREQUEST),
+        pull_request_author="reviewer", head_repo="owner/repo", head_remote="origin",
+        event_type="pr_review",
+    )
+    live = {
+        "number": 17, "node_id": "PR_17", "state": "open", "draft": True,
+        "user": {"login": "reviewer"},
+        "head": {"sha": scope.observed_head_sha, "ref": "change",
+                 "repo": {"full_name": "owner/repo"}},
+        "base": {"sha": scope.observed_base_sha, "ref": "main",
+                 "repo": {"full_name": "owner/repo"}},
+    }
+    evidence = {
+        "live": live,
+        "checks": {"total_count": 1, "check_runs": [
+            {"name": "hosted", "status": "completed", "conclusion": "success"},
+        ]},
+        "statuses": {"total_count": 0, "statuses": []},
+        "reviews": [],
+        "commit": {"sha": scope.observed_head_sha, "commit": {
+            "committer": {"date": "2026-12-02T12:00:00Z"},
+        }},
+        "result": {"data": {"markPullRequestReadyForReview": {
+            "pullRequest": {"id": "PR_17", "isDraft": False},
+        }}},
+    }
+    calls = []
+    client = forge.GitHubForgeClient(token="fixture-token")
+    monkeypatch.setattr(client, "_confirm_effect_identity", lambda bound: calls.append(("identity", bound)))
+
+    def request(method, endpoint, **kwargs):
+        calls.append((method, endpoint, kwargs))
+        if method == "POST":
+            return evidence["result"] if endpoint == "/graphql" else {}
+        if "/check-runs" in endpoint:
+            return copy.deepcopy(evidence["checks"])
+        if "/status?" in endpoint:
+            return copy.deepcopy(evidence["statuses"])
+        if "/reviews?" in endpoint:
+            return copy.deepcopy(evidence["reviews"])
+        if "/commits/" in endpoint:
+            return copy.deepcopy(evidence["commit"])
+        return copy.deepcopy(evidence["live"])
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "author_is_trusted", lambda _repo, _author: True)
+    monkeypatch.setattr(forge, "_clients", {})
+    monkeypatch.setattr(forge, "_default_client", client)
+    return scope, client, evidence, calls
+
+
+def _posts(calls):
+    return [call for call in calls if call[0] == "POST"]
+
+
+def _review(*, id=1, author="owner", commit="b" * 40,
+            submitted="2026-12-02T11:00:00Z", state="CHANGES_REQUESTED"):
+    return {"id": id, "user": {"login": author}, "state": state,
+            "commit_id": commit, "submitted_at": submitted, "body": "Fix PR body"}
+
+
+def test_mark_ready_own_green_pr_via_injected_tool(ready_rig):
+    scope, _client, evidence, calls = ready_rig
+    evidence["reviews"] = [_review()]
+    assert forge.pr_mark_ready.invoke({
+        "repository": scope.canonical_repo, "pull_request": scope.pr_number,
+        "runtime": _runtime(scope),
+    }) == {"status": "ready"}
+    assert calls[0] == ("identity", scope)
+    post, = _posts(calls)
+    assert post[1] == "/graphql" and post[2]["body"]["variables"] == {"id": "PR_17"}
+    assert "markPullRequestReadyForReview" in post[2]["body"]["query"]
+    assert sum(call[0] == "GET" and call[1].endswith("/pulls/17") for call in calls) == 2
+    assert all(scope.observed_head_sha in call[1] for call in calls
+               if call[0] == "GET" and "/commits/" in call[1])
+
+
+@pytest.mark.parametrize("kind", [
+    "red", "pending", "absent", "incomplete_checks", "malformed_checks",
+    "red_status", "pending_status", "incomplete_statuses", "missing_status_count", "boolean_status_count",
+])
+def test_mark_ready_refuses_ci_not_green_at_head(ready_rig, kind):
+    scope, client, evidence, calls = ready_rig
+    if kind in {"red", "pending"}:
+        evidence["checks"]["check_runs"][0].update(
+            status="in_progress" if kind == "pending" else "completed", conclusion="failure",
+        )
+    elif kind == "absent":
+        evidence["checks"] = {"total_count": 0, "check_runs": []}
+    elif kind == "incomplete_checks":
+        evidence["checks"]["total_count"] = 2
+    elif kind == "malformed_checks":
+        evidence["checks"] = {}
+    else:
+        evidence["statuses"] = {"total_count": 1, "statuses": [
+            {"context": "external", "state": "pending" if kind == "pending_status" else "failure"},
+        ]}
+        if kind == "incomplete_statuses":
+            evidence["statuses"] = {"total_count": 1, "statuses": []}
+        elif kind == "missing_status_count":
+            evidence["statuses"] = {"statuses": []}
+        elif kind == "boolean_status_count":
+            evidence["statuses"] = {"total_count": False, "statuses": []}
+    with pytest.raises(forge.ForgeError, match="ci_not_green_at_head"):
+        client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+
+
+@pytest.mark.parametrize("phase", ["initial", "after_evidence"])
+def test_mark_ready_refuses_head_moved(ready_rig, monkeypatch, phase):
+    scope, client, evidence, calls = ready_rig
+    if phase == "initial":
+        evidence["live"]["head"]["sha"] = "c" * 40
+    else:
+        original = client.list_reviews
+
+        def reviews(bound):
+            result = original(bound)
+            evidence["live"]["head"]["sha"] = "c" * 40
+            return result
+
+        monkeypatch.setattr(client, "list_reviews", reviews)
+    with pytest.raises(forge.ForgeError, match="head_moved"):
+        client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+
+
+@pytest.mark.parametrize("scope_change,live_author,reason", [
+    ({"allowed_operations": frozenset({"repo.inspect", "pr.review"})}, "reviewer", "scope_missing_pr_edit"),
+    ({"pull_request_author": "other"}, "reviewer", "other_pr_author"),
+    ({}, "other", "other_pr_author"),
+    ({"pull_request_author": None}, "reviewer", "other_pr_author"),
+])
+def test_mark_ready_refuses_review_only_and_other_authors(ready_rig, scope_change, live_author, reason):
+    scope, client, evidence, calls = ready_rig
+    evidence["live"]["user"]["login"] = live_author
+    with pytest.raises(forge.ForgeError, match=reason):
+        client.mark_pull_request_ready(replace(scope, **scope_change))
+    assert not _posts(calls)
+
+
+def test_mark_ready_requires_effect_identity_attestation(ready_rig, monkeypatch):
+    scope, client, _evidence, calls = ready_rig
+
+    def refuse(_scope):
+        raise forge.ForgeError("identity mismatch")
+
+    monkeypatch.setattr(client, "_confirm_effect_identity", refuse)
+    with pytest.raises(forge.ForgeError, match="identity mismatch"):
+        client.mark_pull_request_ready(scope)
+    assert not calls
+
+
+@pytest.mark.parametrize("review", [
+    _review(submitted="2026-12-02T13:00:00Z"),
+    _review(commit="a" * 40),
+])
+def test_mark_ready_refuses_new_changes_request(ready_rig, review):
+    scope, client, evidence, calls = ready_rig
+    evidence["reviews"] = [review]
+    with pytest.raises(forge.ForgeError, match="changes_requested_after_head"):
+        client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+
+
+@pytest.mark.parametrize("invalid", ["timestamp", "commit_sha", "commit_date", "naive_timestamps"])
+def test_mark_ready_review_evidence_fails_closed(ready_rig, invalid):
+    scope, client, evidence, calls = ready_rig
+    evidence["reviews"] = [_review(submitted=None if invalid == "timestamp" else "2026-12-02T11:00:00Z")]
+    if invalid == "commit_sha":
+        evidence["commit"]["sha"] = "c" * 40
+    elif invalid == "commit_date":
+        evidence["commit"]["commit"]["committer"]["date"] = "unknown"
+    elif invalid == "naive_timestamps":
+        evidence["reviews"][0]["submitted_at"] = "2026-12-02T11:00:00"
+        evidence["commit"]["commit"]["committer"]["date"] = "2026-12-02T12:00:00"
+    with pytest.raises(forge.ForgeError, match="review_head_unverified"):
+        client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "COMMENTED"])
+def test_mark_ready_respects_latest_decisive_review(ready_rig, state):
+    scope, client, evidence, calls = ready_rig
+    evidence["reviews"] = [_review(commit=scope.observed_head_sha),
+                           _review(id=2, state=state)]
+    if state == "COMMENTED":
+        with pytest.raises(forge.ForgeError, match="changes_requested_after_head"):
+            client.mark_pull_request_ready(scope)
+        assert not _posts(calls)
+    else:
+        client.mark_pull_request_ready(scope)
+        assert _posts(calls)
+
+
+@pytest.mark.parametrize("change", [
+    "none", "new_review", "different_head", "other_reviewer", "existing_other_reviewer",
+    "unrequested_other_reviewer_only", "new_turn",
+])
+def test_mark_ready_same_publication_rerequest_exception(ready_rig, change):
+    scope, _client, evidence, calls = ready_rig
+    evidence["reviews"] = [_review(commit=scope.observed_head_sha)]
+    if change == "existing_other_reviewer":
+        evidence["reviews"].append(_review(id=2, author="another", commit=scope.observed_head_sha))
+    elif change == "unrequested_other_reviewer_only":
+        evidence["reviews"] = [_review(author="another", commit=scope.observed_head_sha)]
+    runtime = _runtime(scope)
+    forge.pr_rerequest_review.func("owner/repo", 17, "owner", runtime=runtime)
+    if change == "new_review":
+        evidence["reviews"].append(_review(id=2, commit=scope.observed_head_sha))
+    elif change == "different_head":
+        runtime.context.repo_review_state.rerequested_reviews["owner"] = ("c" * 40, "1")
+    elif change == "other_reviewer":
+        evidence["reviews"].append(_review(id=2, author="another", commit=scope.observed_head_sha))
+    elif change == "new_turn":
+        runtime = _runtime(scope)
+    calls.clear()
+    if change == "none":
+        assert forge.pr_mark_ready.func("owner/repo", 17, runtime=runtime) == {"status": "ready"}
+        assert _posts(calls)
+    else:
+        with pytest.raises(ToolException, match="changes_requested_after_head"):
+            forge.pr_mark_ready.func("owner/repo", 17, runtime=runtime)
+        assert not _posts(calls)
+
+
+def test_mark_ready_failed_rerequest_is_not_evidence(ready_rig, monkeypatch):
+    scope, client, evidence, calls = ready_rig
+    evidence["reviews"] = [_review(commit=scope.observed_head_sha)]
+    runtime = _runtime(scope)
+
+    def refuse(*_args):
+        raise forge.ForgeError("rerequest failed")
+
+    monkeypatch.setattr(client, "rerequest_review", refuse)
+    with pytest.raises(ToolException, match="rerequest failed"):
+        forge.pr_rerequest_review.func("owner/repo", 17, "owner", runtime=runtime)
+    assert not runtime.context.repo_review_state.rerequested_reviews
+    with pytest.raises(ToolException, match="changes_requested_after_head"):
+        forge.pr_mark_ready.func("owner/repo", 17, runtime=runtime)
+    assert not _posts(calls)
+
+
+@pytest.mark.parametrize("failure", [
+    "closed", "node_id", "graphql_error", "still_draft", "wrong_id", "malformed_result",
+])
+def test_mark_ready_requires_open_bound_pr_and_confirmed_result(ready_rig, failure):
+    scope, client, evidence, calls = ready_rig
+    if failure == "closed":
+        evidence["live"]["state"] = "closed"
+    elif failure == "node_id":
+        evidence["live"].pop("node_id")
+    elif failure == "graphql_error":
+        evidence["result"]["errors"] = [{"message": "refused"}]
+    elif failure == "malformed_result":
+        evidence["result"] = {}
+    else:
+        result = evidence["result"]["data"]["markPullRequestReadyForReview"]["pullRequest"]
+        result.update({"isDraft": True} if failure == "still_draft" else {"id": "OTHER"})
+    with pytest.raises(forge.ForgeError, match={
+        "closed": "pr_not_open", "node_id": "pr_identity_unavailable",
+    }.get(failure, "ready_not_confirmed")):
+        client.mark_pull_request_ready(scope)
+    if failure in {"closed", "node_id"}:
+        assert not _posts(calls)
+
+
+def _scope_fields(scope):
+    return {f.name: getattr(scope, f.name) for f in fields(scope)
+            if f.init and f.name != "allowed_operations"}
+
+
+@pytest.mark.parametrize("event_type", ["pr_review", "issue_comment", "pr_review_comment"])
+def test_review_fix_owner_comment_scope_has_edit(monkeypatch, event_type):
+    client = FakeForge()
+    monkeypatch.setattr(forge, "_default_client", client)
+    _configure_live_review(monkeypatch, client)
+    scope = access_control._repo_pr_scope(
+        provenance="poller_payload", repo="owner/repo", principal="reviewer",
+        event_type=event_type, review_state="CHANGES_REQUESTED", actor="owner",
+        author_is_trusted=True, pr_state="open",
+        number=17, head_repo="owner/repo", head_remote="origin",
+        head_ref="change", head_sha="a" * 40, base_ref="main", base_sha="b" * 40,
+    )
+    assert scope is not None and "pr.edit" in scope.allowed_operations
+    assert "pr.rerequest" in scope.allowed_operations
+
+
+@pytest.mark.parametrize("case,allowed", [
+    ("trusted", True), ("none", False), ("approved", False), ("dismissed", False),
+    ("untrusted", False),
+    ("unavailable", False), ("other_pr", False), ("moved_head", False), ("self_review", False),
+    ("closed", False), ("wrong_repo", False), ("wrong_number", False),
+    ("wrong_snapshot_number", False), ("bot_untrusted", False),
+    ("bot_trusted", True),
+])
+def test_ci_failure_review_continuation_edit_scope(ready_rig, monkeypatch, case, allowed):
+    scope, client, evidence, _calls = ready_rig
+    evidence["reviews"] = [_review()]
+    if case == "none":
+        evidence["reviews"] = []
+    elif case in {"approved", "dismissed"}:
+        evidence["reviews"].append(_review(id=2, state=case.upper()))
+    elif case in {"untrusted", "unavailable"}:
+        monkeypatch.setattr(client, "author_is_trusted",
+                            lambda *_args: False if case == "untrusted" else None)
+    elif case == "other_pr":
+        evidence["live"]["user"]["login"] = "other"
+    elif case == "moved_head":
+        evidence["live"]["head"]["sha"] = "c" * 40
+    elif case == "self_review":
+        evidence["reviews"] = [_review(author=scope.principal)]
+    elif case == "closed":
+        evidence["live"]["state"] = "closed"
+    elif case == "wrong_repo":
+        evidence["live"]["base"]["repo"]["full_name"] = "other/repo"
+    elif case == "wrong_number":
+        # The adapter itself validates provider PR identity before granting.
+        evidence["live"]["number"] = 99
+    elif case == "wrong_snapshot_number":
+        snapshot = client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number)
+        monkeypatch.setattr(client, "get_pull_request_snapshot",
+                            lambda *_args: replace(snapshot, number=99))
+    elif case in {"bot_untrusted", "bot_trusted"}:
+        evidence["reviews"] = [_review(author="reviewer[bot]")]
+        monkeypatch.setenv("MIMIR_GITHUB_TRUSTED_BOT_LOGINS",
+                           "reviewer[bot]" if case == "bot_trusted" else "")
+    fields = _scope_fields(scope)
+    fields["event_type"] = "pr_ci_failure"
+    issued = issue_repo_scope(is_remediation=True, **fields)
+    assert ("pr.edit" in issued.allowed_operations) is allowed
+    assert ("pr.rerequest" in issued.allowed_operations) is allowed
+    assert {"repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
+
+
+@pytest.mark.parametrize("remediation", [False, True])
+def test_review_only_and_other_pr_scopes_never_grant_edit_or_ready(ready_rig, remediation):
+    scope, _client, _evidence, _calls = ready_rig
+    fields = _scope_fields(scope)
+    if remediation:
+        fields["pull_request_author"] = "other"
+    issued = issue_repo_scope(is_remediation=remediation, **fields)
+    assert "pr.edit" not in issued.allowed_operations
+    if remediation:
+        # This constructor does not change unrelated, already-authorized repair
+        # grants, including alternate designated publishing identities.
+        assert {"repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
+    else:
+        assert "pr.rerequest" not in issued.allowed_operations
+    for tool in ("pr_mark_ready", "pr_edit_body"):
+        authorization = access_control.authorize_repo_pr_tool(
+            tool, issued, service_principal=None, enforce=True,
+            flow_direction=access_control.ToolFlowDirection.SINK,
+        )
+        assert not authorization.allowed
+
+
+def test_mark_ready_shipped_poller_has_explicit_capability(tmp_path):
+    import json
+    from pathlib import Path
+    from mimir.pollers import _parse_poller_authority
+
+    manifest = Path(forge.__file__).parent / "defaults/skills/github-poller/pollers.json"
+    record = json.loads(manifest.read_text())["pollers"][0]
+    authority = _parse_poller_authority(
+        record["authority"], name=record["name"], persist_dir=tmp_path,
+        state_root=None, manifest_path=manifest,
+    )
+    assert authority.has_capability("pr_mark_ready")

@@ -878,7 +878,7 @@ def test_scoped_read_without_attestation_adapter_does_not_upgrade_bot(monkeypatc
 def test_scoped_pr_reads_attest_before_fallible_fetch():
     tree = ast.parse((Path(__file__).parents[1] / "plugins/cultivate/mimir_cultivate/forge.py").read_text())
     writes = {"pr_submit_review", "pr_inline_review_comment", "pr_comment",
-              "pr_edit_body", "pr_rerequest_review"}
+              "pr_edit_body", "pr_mark_ready", "pr_rerequest_review"}
     # Reviews/comments are author-filtered after fetching: their individual
     # third-party authors cannot be attested from the PR author alone.
     author_filtered = {"pr_reviews", "pr_comments"}
@@ -6492,7 +6492,7 @@ def test_only_pr_forge_results_label_themselves_without_checkout_attestation():
                   if _forge_pr_result_labels_itself(registered)) == [
         "pr_checks", "pr_comment", "pr_comments", "pr_diff", "pr_edit_body",
         "pr_file_content", "pr_files", "pr_inline_review_comment", "pr_job_log",
-        "pr_metadata", "pr_rerequest_review", "pr_review_requests", "pr_reviews",
+        "pr_mark_ready", "pr_metadata", "pr_rerequest_review", "pr_review_requests", "pr_reviews",
         "pr_spec", "pr_submit_review",
     ]
     assert not any(_forge_pr_result_labels_itself(registered)
