@@ -6605,6 +6605,43 @@ def _repo_test_failure_detail(exc: BaseException) -> str:
     return "other:" + re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
 
 
+_COMPILE_SCHEDULER_FAILURES = 0
+_COMPILE_SCHEDULER_ALERT_AFTER = 3
+
+
+async def _compile_scheduler_failed(
+    exc: BaseException, scrubber: SensitiveMaterialScrubber, *, repository: str, issue: int,
+) -> str:
+    """Keep diagnosis safe for both the agent and the operator notification."""
+    global _COMPILE_SCHEDULER_FAILURES
+    _COMPILE_SCHEDULER_FAILURES += 1
+    failures = _COMPILE_SCHEDULER_FAILURES
+    # Redact BEFORE bounding, including credentials spanning the truncation edge.
+    detail = " ".join(_redact_git_output(
+        scrubber.scrub_text(f"{type(exc).__name__}: {exc}")
+    ).split())[:512]
+    await safe_log_event(
+        "repo_test_scheduler_unavailable", detail=detail, failures=failures,
+        repository=repository, pull_request=issue,
+    )
+    if failures % _COMPILE_SCHEDULER_ALERT_AFTER == 0:
+        from mimir.tools.operator_alert import send_operator_notice
+
+        try:
+            delivered = await send_operator_notice(
+                f"repo_test local compile scheduler unavailable after {failures} attempts: {detail}. "
+                "Fresh connection/startup retries failed; inspect the scheduler socket owner, "
+                "broker process and descriptor limits."
+            )
+        except Exception:
+            delivered = False
+        await safe_log_event(
+            "repo_test_scheduler_operator_alert", detail=detail, failures=failures,
+            delivered=bool(delivered), repository=repository, pull_request=issue,
+        )
+    return detail
+
+
 class RepoProjectTests:
     """Execute the fixed project test command in a disposable contained checkout."""
 
@@ -6818,14 +6855,26 @@ class RepoProjectTests:
         if _focused_rust(selected, legs):
             from .worklink.jobs import LocalJobSlot, local_job_key
 
+            global _COMPILE_SCHEDULER_FAILURES
             try:
                 local_slot = LocalJobSlot(local_job_key(), legs[0].tier)
-            except (OSError, ValueError):
-                await _checkout_io(checkout.close)
+            except (OSError, ValueError) as exc:
+                scrubber.add_path(checkout.path)
+                try:
+                    detail = await _compile_scheduler_failed(
+                        exc, scrubber, repository=repository, issue=issue,
+                    )
+                finally:
+                    await _checkout_io(checkout.close)
                 raise ProjectTestRefusal(
-                    "test_scheduler_unavailable", "local compile scheduler unavailable",
-                    execution_started=False, fixed_message=True,
-                ) from None
+                    "test_scheduler_unavailable",
+                    "local compile scheduler unavailable; retry: a fresh scheduler connection "
+                    "is initialized on each attempt; persistent failures alert the operator "
+                    f"after {_COMPILE_SCHEDULER_ALERT_AFTER} attempts",
+                    execution_started=False, fixed_message=True, detail=detail,
+                ) from exc
+            else:
+                _COMPILE_SCHEDULER_FAILURES = 0
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
             paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
@@ -7908,6 +7957,8 @@ def _project_test_refusal(
     """Use the same agent-facing refusal for execution and queue admission."""
     code = getattr(exc, "code", "project_test_failed")
     message = f"project test rejected ({code}): {exc}"
+    if isinstance(exc, ProjectTestRefusal) and code == "test_scheduler_unavailable" and exc.detail:
+        message += f"\nScheduler cause: {exc.detail}"
     message += "\n" + _remediation_test_guidance(code, scoped=bool(selectors))
     if (
         isinstance(exc, ProjectTestRefusal)
