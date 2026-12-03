@@ -891,7 +891,7 @@ class DirtyPRCheckoutLeaseRefusal(RuntimeError):
             "disposition": "operator_required",
             "message": (
                 f"dirty lease from prior turn {prior}; edits are preserved in place. "
-                "An operator must preserve or discard the draft and clean the lease "
+                "operator action required: preserve or discard the draft and clean the lease "
                 "before checkout can be admitted. Report this refusal; leave the PR unchanged."
             ),
         }
@@ -2153,6 +2153,7 @@ def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runne
         "lease_root": str(lease.lease_root),
         "sha256": _bundle_digest(bundle), "lease": _metadata(lease),
         "branch": branch, "head": head, "published_head": refs.get(PUBLISHED_HEAD_REF),
+        "created_at": datetime.now(UTC).isoformat(),
         "consumed": False,
     })
 
@@ -2186,6 +2187,95 @@ def _read_recovery_record(bundle: Path, root: Path) -> dict[str, Any]:
     return record
 
 
+def _inspect_recovery_bundle(
+    bundle: Path, root: Path, *, runner: Runner = _default_runner,
+) -> dict[str, Any]:
+    """Read-only hints, NEVER provenance or admission authority."""
+    entry: dict[str, Any] = {
+        "bundle_id": bundle.stem, "status": "unverified", "pull_request": None,
+        "branch": None, "head": None, "heads": {}, "branches": [],
+        "created_at": None,
+        "recovery": "operator action required: "
+                    f"`mimir cultivate pr-lease recovery restore --unverified {bundle.stem}` or rebuild",
+    }
+    numbers: set[int] = set()
+    # Even an unreadable bundle may have a useful (explicitly untrusted) hint.
+    sidecar = bundle.with_suffix(".json")
+    if not sidecar.is_symlink():
+        try:
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+            raw = raw.get("lease", {}) if isinstance(raw, dict) else {}
+            if isinstance(raw, dict) and type(raw.get("pr_number")) is int:
+                numbers.add(raw["pr_number"])
+                entry["repository"] = raw.get("canonical_repo")
+        except (OSError, ValueError):
+            pass
+    try:
+        if bundle.is_symlink() or not bundle.is_file():
+            raise RuntimeError("recovery bundle path is redirected or not a regular file")
+        entry["created_at"] = datetime.fromtimestamp(bundle.stat().st_mtime, UTC).isoformat()
+        output = _run(runner, ["git", "bundle", "list-heads", str(bundle)],
+                      "recovery bundle heads unavailable")
+        heads = {}
+        for line in output.splitlines():
+            sha, ref = line.split()
+            if not _SHA_RE.fullmatch(sha):
+                raise ValueError("invalid bundle head")
+            heads[ref] = sha.lower()
+        entry["heads"] = heads
+        branches = sorted(ref.removeprefix("refs/heads/") for ref in heads
+                          if ref.startswith("refs/heads/"))
+        entry["branches"] = branches
+        matching = [branch for branch in branches
+                    if heads[f"refs/heads/{branch}"] == heads.get("HEAD")]
+        branch = matching[0] if len(matching) == 1 else branches[0] if len(branches) == 1 else None
+        entry.update(branch=branch, head=heads.get("HEAD") or (
+            heads.get(f"refs/heads/{branch}") if branch else None))
+        for ref in heads:
+            match = re.fullmatch(r"refs/(?:pull/(\d+)/head|worklink-lease/(\d+)/[^/]+)", ref)
+            if match:
+                numbers.add(int(next(value for value in match.groups() if value)))
+        # Branch suffixes are usually LEAF ISSUE numbers, not PR numbers.
+        # Recover the PR from retained publication evidence, never guess it.
+        evidence = Path(_recovery_home(root)) / "state/worklink/evidence"
+        if branch and not evidence.is_symlink():
+            for path in evidence.glob("*.json"):
+                if path.is_symlink():
+                    continue
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(record, dict) or record.get("branch") != branch:
+                    continue
+                url = record.get("pr_url")
+                match = re.fullmatch(
+                    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?",
+                    url if isinstance(url, str) else "",
+                )
+                if match:
+                    numbers.add(int(match[2]))
+                    entry["repository"] = match[1]
+        # A surviving lease supplies hints only, never artifact authority.
+        for path in root.iterdir():
+            if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                lease = _lease_from_recorded_metadata(path, root)
+            except RuntimeError:
+                continue
+            if lease.destination_ref in heads:
+                numbers.add(lease.pr_number)
+                entry["repository"] = lease.canonical_repo
+    except (OSError, RuntimeError, ValueError) as exc:
+        entry["inspection_error"] = str(exc)
+    if len(numbers) == 1:
+        entry["pull_request"] = numbers.pop()
+    elif numbers:
+        entry["identity_hints_conflict"] = True
+    return entry
+
+
 def list_pr_lease_recovery(
     lease_root: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -2201,8 +2291,8 @@ def list_pr_lease_recovery(
     for bundle in sorted(recovery.glob("*.bundle")):
         try:
             record = _read_recovery_record(bundle, root)
-        except RuntimeError:
-            entries.append({"bundle_id": bundle.stem, "status": "unverified"})
+        except RuntimeError as exc:
+            entries.append({**_inspect_recovery_bundle(bundle, root), "reason": str(exc)})
             continue
         raw = record["lease"]
         entries.append({
@@ -2211,8 +2301,25 @@ def list_pr_lease_recovery(
             "branch": record["branch"], "head": record["head"],
             "published_head": record.get("published_head"),
             "status": "consumed" if record["consumed"] else "available",
+            "heads": _inspect_recovery_bundle(bundle, root)["heads"],
+            "created_at": record.get("created_at") or datetime.fromtimestamp(
+                bundle.stat().st_mtime, UTC).isoformat(),
         })
     return entries
+
+
+def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bool:
+    if raw.get("scope_id") == scope.scope_id:
+        return True
+    # The consumed publication anchor may move on an ordinary remediation
+    # event. Reconstruct only this field, not reviewed/approval heads or other
+    # authority. The live remote and both ancestry relations are checked below.
+    prior = _recorded_action_scope(raw)
+    return (
+        scope.event_type in {"pr_ci_failure", "pr_changes_requested_stale"}
+        and prior is not None
+        and replace(prior, observed_head_sha=scope.observed_head_sha).scope_id == scope.scope_id
+    )
 
 
 def _restore_reclaimed_bundles(
@@ -2239,6 +2346,11 @@ def _restore_reclaimed_bundles(
             "head": record["head"], "published_head": current_published or published,
             "bundle_published_head": record.get("published_head") or "<missing>",
             "detail": detail,
+            "recovery": (
+                "re-scope on the next ordinary PR event" if detail == "scoped_head_stale" else
+                "operator action required: inspect with `mimir cultivate pr-lease recovery list`; "
+                f"select with `mimir cultivate pr-lease recovery restore {bundle.stem}` or rebuild"
+            ),
         }
         if review_state is not None:
             review_state.checkout_recovery_notices.append(notice)
@@ -2255,20 +2367,36 @@ def _restore_reclaimed_bundles(
             continue
         try:
             record = _read_recovery_record(bundle, root)
-        except RuntimeError:
+        except RuntimeError as exc:
             if bundle_id is not None:
                 raise
+            hint = _inspect_recovery_bundle(bundle, root, runner=runner)
+            if (hint["pull_request"] == scope.pr_number
+                    and hint.get("repository", scope.canonical_repo) == scope.canonical_repo):
+                message = (
+                    f"unverified recovery bundle {bundle.stem} holds "
+                    f"{hint['branch'] or '<unknown>'}@{hint['head'] or '<unknown>'}; "
+                    "operator action required: "
+                    f"`mimir cultivate pr-lease recovery restore --unverified {bundle.stem}` or rebuild"
+                )
+                notice = {"reason": "recovery_bundle_unverified", "bundle_id": bundle.stem,
+                          "head": hint["head"] or "<unknown>", "message": message,
+                          "detail": str(exc)}
+                if review_state is not None:
+                    review_state.checkout_recovery_notices.append(notice)
+                _report_retained_candidates("recovery_bundle_unverified", scope, [], **notice)
             continue
         if record["consumed"]:
             continue
-        # A changed forge head also changes the immutable scope id. Such work
-        # cannot be restored across scopes, but still deserves an operator-facing
-        # stranding diagnosis rather than disappearing after a force-push.
+        # Head movement changes the composite scope id. Re-derive that consumed
+        # fact only; incompatible authority and rewritten publication history
+        # still deserve a diagnosis rather than silently disappearing.
         same_identity = all(record["lease"].get(key) == value for key, value in expected.items())
         if not same_identity:
             continue
-        scope_matches = record["lease"].get("scope_id") == scope.scope_id
+        scope_matches = _recovery_scope_matches(record["lease"], scope)
         if not scope_matches and record.get("published_head") == published:
+            stranded(bundle, record, "scope_authority_mismatch")
             continue
         if record["branch"] != scope.head_ref:
             stranded(bundle, record, "branch_mismatch")
@@ -2379,13 +2507,159 @@ def _restore_reclaimed_bundles(
     return candidate, (record["head"],)
 
 
-def restore_pr_lease_recovery(bundle_id: str, lease_root: Path | None = None) -> dict[str, Any]:
-    """Operator-only recovery into one idle, live lease using normal attestation."""
+def _assert_unverified_recovery_operator() -> None:
+    from mimir._context import get_current_turn
+
+    # A flag, TTY or environment variable is not proof of a human. Deployed
+    # agent shells are unprivileged; require the host/container root operator.
+    if os.getuid() != 0 or os.geteuid() != 0 or get_current_turn() is not None:
+        raise RuntimeError(
+            "unverified recovery is unavailable to agents; operator action required: "
+            "run `mimir cultivate pr-lease recovery restore --unverified <id>` "
+            "as root outside an agent turn"
+        )
+
+
+def _log_operator_recovery_event(root: Path, event_type: str, **fields: Any) -> None:
+    from mimir.event_logger import EventLogger
+
+    # Standalone operator CLI does not initialize the server's telemetry
+    # singleton. Use a dedicated durable journal, not best-effort telemetry.
+    EventLogger(root / _RECOVERY_DIRECTORY / "operator-events.jsonl",
+                session_id="pr-lease-recovery").log_durable_sync(event_type, **fields)
+
+
+def _restore_unverified_bundle(bundle: Path, root: Path) -> dict[str, Any]:
+    """Export untrusted history for operator review, never mint lease attestation."""
+    from .forge import _client
+    from .scheduler import active_pr_checkout_lease_paths
+
+    _assert_unverified_recovery_operator()
+    if (bundle.parent.is_symlink() or bundle.is_symlink()
+            or bundle.parent.resolve() != root / _RECOVERY_DIRECTORY):
+        raise RuntimeError("recovery path is redirected; operator action required: repair the path")
+    hint = _inspect_recovery_bundle(bundle, root)
+    if hint.get("inspection_error") or not hint["heads"] or not hint["branch"] or not hint["head"]:
+        raise RuntimeError(
+            "recovery heads are unreadable or ambiguous; operator action required: "
+            "inspect with `git bundle list-heads` and rebuild"
+        )
+    digest = _bundle_digest(bundle)
+    print(json.dumps({**hint, "sha256": digest, "destination": "operator-only checkout"},
+                     sort_keys=True), file=sys.stderr, flush=True)
+    matches = []
+    for path in sorted(root.iterdir()):
+        if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            lease = _lease_from_recorded_metadata(path, root)
+        except RuntimeError:
+            continue
+        # Hints do not select a repository by themselves: require one live
+        # server-issued lease matching the advertised PR branch and PR hint.
+        if (lease.is_active and lease.action_scope is not None
+                and lease.destination_ref == f"refs/heads/{hint['branch']}"
+                and not hint.get("identity_hints_conflict")
+                and lease.pr_number == hint["pull_request"]
+                and hint.get("repository", lease.canonical_repo) == lease.canonical_repo):
+            matches.append(lease)
+    if len(matches) != 1:
+        raise RuntimeError(
+            "recovery requires exactly one current lease for the bundle's PR; "
+            "operator action required: acquire a fresh PR lease, then run restore again"
+        )
+    lease = matches[0]
+    if lease.path.resolve() in {p.resolve() for p in active_pr_checkout_lease_paths()}:
+        raise RuntimeError(
+            "recovery cannot inspect a lease attached to a live turn; "
+            "operator action required: stop the turn before restoring"
+        )
+    assert_live_pr_checkout_lease(lease)
+    _assert_pr_checkout_unreserved(lease.canonical_repo, lease.pr_number)
+    scope = lease.action_scope
+    assert scope is not None
+    target = bundle.parent / f"operator-{bundle.stem}"
+    try:
+        target.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"operator recovery destination already exists at {target}; "
+            "operator action required: inspect the prior recovery checkout"
+        ) from exc
+    runner = _default_runner
+    # No checkout of untrusted content until live ancestry and the audit pass.
+    # This directory has no lease metadata, lineage, or automatic resume path.
+    _run(runner, ["git", "init", "--template=", str(target)], "operator recovery init failed")
+    _run(runner, ["git", "-C", str(target), "remote", "add", "origin", scope.canonical_origin],
+         "operator recovery origin failed")
+
+    def fetch_published() -> str:
+        _run(runner, ["git", "-C", str(target), "fetch", "--no-tags", "origin",
+                      scope.checkout_ref or scope.destination_ref], "recovery PR head fetch failed")
+        return _run(runner, ["git", "-C", str(target), "rev-parse", "FETCH_HEAD^{commit}"],
+                    "recovery PR head unavailable").lower()
+
+    published = fetch_published()
+    _run(runner, ["git", "-C", str(target), "bundle", "verify", str(bundle)],
+         "operator recovery bundle verification failed")
+    work_ref = "refs/mimir/operator-recovery"
+    _run(runner, ["git", "-C", str(target), "fetch", "--no-tags", "--no-write-fetch-head",
+                  str(bundle), f"refs/heads/{hint['branch']}:{work_ref}"],
+         "operator recovery bundle fetch failed")
+    actual = _run(runner, ["git", "-C", str(target), "rev-parse", f"{work_ref}^{{commit}}"],
+                  "operator recovery head unavailable").lower()
+    if actual != hint["head"] or _bundle_digest(bundle) != digest:
+        raise RuntimeError(
+            "recovery bundle changed after inspection; operator action required: inspect and restore again"
+        )
+    ancestry = runner(["git", "-C", str(target), "merge-base", "--is-ancestor", published, actual])
+    if ancestry.returncode != 0:
+        raise RuntimeError(
+            "unverified recovery work_not_descendant of current published head; "
+            "operator action required: rebuild on the current published head"
+        )
+    audit = {
+        "bundle_id": bundle.stem, "repository": scope.canonical_repo,
+        "pull_request": scope.pr_number, "head": actual, "published_head": published,
+        "sha256": digest, "path": str(target), "unverified": True,
+    }
+    # Failure to comment or log prevents the checkout effect. Retain imported
+    # private objects for diagnosis; do not alter the original bundle/manifest.
+    _client(scope).add_pull_request_comment(
+        scope, f"Operator recovery of **unverified** bundle `{bundle.stem}`: "
+        f"`{hint['branch']}@{actual}`, SHA256 `{digest}`, descends from current published "
+        f"`{published}`. Restoring into an operator-only checkout for review; "
+        "no agent lease attestation or push authority is granted.",
+    )
+    _log_operator_recovery_event(root, "pr_checkout_lease_unverified_recovery_authorized", **audit)
+    # Effect-time verification is distinct from discovery and audit transport.
+    # Never check out against a head that moved during inspection or commenting.
+    if fetch_published() != published:
+        raise RuntimeError(
+            "published head moved during recovery; operator action required: "
+            "inspect the retained operator checkout and rebuild on the new head"
+        )
+    _run(runner, ["git", "-C", str(target), "-c", "core.hooksPath=/dev/null",
+                  "checkout", "--detach", actual], "operator recovery checkout failed")
+    _write_recovery_record(target / ".git/mimir-operator-recovery.json", audit)
+    _log_operator_recovery_event(root, "pr_checkout_lease_unverified_recovery_restored", **audit)
+    return {
+        **audit, "status": "restored", "heads": hint["heads"],
+        "recovery": "operator action required: review this untrusted checkout before publishing, or rebuild",
+    }
+
+
+def restore_pr_lease_recovery(
+    bundle_id: str, lease_root: Path | None = None, *, unverified: bool = False,
+) -> dict[str, Any]:
+    """Verified lease admission, or isolated untrusted root-operator export."""
     from mimir.access_control import pr_checkout_lease_attestation
     from mimir.models import AuthContext, TurnInteractivity
     from .forge import _client, pr_trust_verdict
     from .scheduler import active_pr_checkout_lease_paths
 
+    if unverified:
+        _assert_unverified_recovery_operator()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", bundle_id):
         raise ValueError("invalid recovery bundle id")
     if lease_root is not None and lease_root.is_symlink():
@@ -2396,6 +2670,8 @@ def restore_pr_lease_recovery(bundle_id: str, lease_root: Path | None = None) ->
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         bundle = root / _RECOVERY_DIRECTORY / f"{bundle_id}.bundle"
+        if unverified:
+            return _restore_unverified_bundle(bundle, root)
         record = _read_recovery_record(bundle, root)
         if record["consumed"]:
             return {"status": "consumed", "bundle_id": bundle_id}
@@ -2451,7 +2727,17 @@ def restore_pr_lease_recovery(bundle_id: str, lease_root: Path | None = None) ->
                        "recovery_bundle_stranded" if state.checkout_recovery_notices else "not_eligible"),
             "bundle_id": bundle_id, "path": str(restored.path),
             "candidate_commits": candidates, "notices": state.checkout_recovery_notices,
+            **({"recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list` "
+                           "and restore under the correct PR authority, or rebuild"}
+               if not candidates else {}),
         }
+    except RuntimeError as exc:
+        if "operator action required:" in str(exc):
+            raise
+        raise RuntimeError(
+            f"{exc}; operator action required: inspect `mimir cultivate pr-lease recovery list`, "
+            "repair the reported condition and restore explicitly, or rebuild"
+        ) from exc
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -7788,6 +8074,15 @@ def checkout_scoped_pr(
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         detail = _redact_git_output(str(exc))
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, GitTransportError)
+                and not any(recovery in detail for recovery in (
+                    "operator action required:", "re-scope", "repo_push",
+                    "repo_cleanup", "repo_test_result", "call repo_",
+                ))):
+            detail += (
+                "; operator action required: inspect `mimir cultivate pr-lease recovery list` "
+                "and the retained lease, repair the reported condition or rebuild"
+            )
         if state.checkout_lease is not None:
             _publish_attested_lease_result(runtime, state)
         # Admission refusals are a no-checkout result for the host, not a turn
