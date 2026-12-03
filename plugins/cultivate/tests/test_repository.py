@@ -3058,6 +3058,119 @@ def _focused_compile_fixture(tmp_path, monkeypatch, *, tier="medium"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exception", [OSError, ValueError])
+async def test_repo_test_scheduler_refusal_has_redacted_cause_and_event(
+    tmp_path, monkeypatch, exception,
+):
+    from unittest.mock import AsyncMock, Mock
+    from mimir_cultivate.worklink import jobs
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(repository, "_COMPILE_SCHEDULER_FAILURES", 0)
+    event = AsyncMock()
+    monkeypatch.setattr(repository, "safe_log_event", event)
+    cause = exception(
+        f"scheduler failed at {state.checkout_lease.path} "
+        "https://user:private-pass@example.com token=private-token\n"
+        + "x" * 1000
+    )
+    def fail(*args):
+        raise cause
+    monkeypatch.setattr(jobs, "LocalJobSlot", fail)
+    cleanups = []
+    def checkout_factory(*args, **kwargs):
+        checkout = _test_checkout_factory(*args, **kwargs)
+        checkout.close = Mock(wraps=checkout.close)
+        cleanups.append(checkout.close)
+        return checkout
+    executor = repository.RepoProjectTests(state, checkout_factory=checkout_factory)
+    with pytest.raises(repository.ProjectTestRefusal) as raised:
+        await executor.prepare(("tests/core.rs",))
+    refusal = raised.value
+    assert refusal.code == "test_scheduler_unavailable"
+    assert not refusal.execution_started
+    assert "retry" in str(refusal) and "3 attempts" in str(refusal)
+    assert refusal.__cause__ is cause
+    assert refusal.detail.startswith(f"{exception.__name__}: scheduler failed")
+    assert len(refusal.detail) <= 512
+    assert "\n" not in refusal.detail
+    tool_refusal = repository._project_test_refusal(refusal, ("tests/core.rs",))
+    assert f"Scheduler cause: {refusal.detail}" in str(tool_refusal)
+    for secret in ("private-pass", "private-token", str(state.checkout_lease.path)):
+        assert secret not in refusal.detail, "scheduler detail leaked sensitive material"
+        assert secret not in str(tool_refusal)
+    event.assert_awaited_once_with(
+        "repo_test_scheduler_unavailable", detail=refusal.detail, failures=1,
+        repository=state.action_scope.canonical_repo, pull_request=state.action_scope.pr_number,
+    )
+    assert len(cleanups) == 1
+    cleanups[0].assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False, RuntimeError("notice unavailable")])
+async def test_repo_test_scheduler_persistent_failure_escalates_and_success_resets(
+    tmp_path, monkeypatch, delivered,
+):
+    from unittest.mock import AsyncMock
+    import importlib
+    from mimir_cultivate.worklink import jobs
+
+    operator_alert = importlib.import_module("mimir.tools.operator_alert")
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(repository, "_COMPILE_SCHEDULER_FAILURES", 0)
+    event = AsyncMock()
+    notice = AsyncMock(return_value=delivered)
+    if isinstance(delivered, Exception):
+        notice.side_effect = delivered
+    monkeypatch.setattr(repository, "safe_log_event", event)
+    monkeypatch.setattr(operator_alert, "send_operator_notice", notice)
+    original_slot = jobs.LocalJobSlot
+    def fail(*args):
+        raise OSError(24, "Too many open files token=private-token")
+    monkeypatch.setattr(jobs, "LocalJobSlot", fail)
+    executor = repository.RepoProjectTests(state, checkout_factory=_test_checkout_factory)
+    for attempt in range(1, 4):
+        with pytest.raises(repository.ProjectTestRefusal):
+            await executor.prepare(("tests/core.rs",))
+        assert notice.await_count == (1 if attempt == 3 else 0)
+    assert "after 3 attempts: OSError: [Errno 24] Too many open files" in notice.call_args.args[0]
+    assert "private-token" not in notice.call_args.args[0]
+    assert event.call_args.args == ("repo_test_scheduler_operator_alert",)
+    assert event.call_args.kwargs["delivered"] is (delivered is True)
+
+    monkeypatch.setattr(jobs, "LocalJobSlot", original_slot)
+    prepared = await executor.prepare(("tests/core.rs",))
+    try:
+        assert prepared.local_slot.poll()
+        assert repository._COMPILE_SCHEDULER_FAILURES == 0
+    finally:
+        await executor.close_prepared(prepared)
+    monkeypatch.setattr(jobs, "LocalJobSlot", fail)
+    with pytest.raises(repository.ProjectTestRefusal):
+        await executor.prepare(("tests/core.rs",))
+    assert repository._COMPILE_SCHEDULER_FAILURES == 1
+    assert notice.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before,after", [
+    ("_redact_git_output(", "str("),
+    ('scrubber.scrub_text(f"{type(exc).__name__}: {exc}")', 'f"{type(exc).__name__}: {exc}"'),
+])
+async def test_repo_test_scheduler_diagnostic_redaction_mutations_killed(
+    tmp_path, monkeypatch, before, after,
+):
+    monkeypatch.setattr(repository, "_compile_scheduler_failed", _compile_repo_test_mutant(
+        repository._compile_scheduler_failed, before, after,
+    ))
+    with pytest.raises(AssertionError, match="scheduler detail leaked sensitive material"):
+        await test_repo_test_scheduler_refusal_has_redacted_cause_and_event(
+            tmp_path, monkeypatch, OSError,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tier, occupied", [("medium", False), ("large", False), ("medium", True)])
 async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occupied):
     """Prove overlap/admission, not timing; one slot spans both suite legs."""
