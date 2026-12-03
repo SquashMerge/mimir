@@ -505,11 +505,11 @@ _REVIEW_ACTIONS = frozenset({
 
 
 def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope:
-    """CI-only repairs retain their grants; trusted review repairs may edit.
+    """Preserve remediation grants, including body edits on others' PRs.
 
-    Any unresolved trusted changes request qualifies, rather than attempting to
-    interpret reviewer prose to decide whether it requests a description change.
-    The live lookup fails closed and never upgrades another author's PR.
+    CI-only repairs exclude edit/re-request grants unless an own PR has an
+    unresolved trusted changes request. The live lookup fails closed without
+    interpreting reviewer prose. Ready has its own exact-authorship guard.
     """
     own_remediation = (
         is_remediation
@@ -517,10 +517,8 @@ def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionS
         and bool(fields.get("principal"))
     )
     allowed = _REMEDIATION_ACTIONS if is_remediation else _REVIEW_ACTIONS
-    if not own_remediation:
-        # Preserve existing repository repair grants (including designated
-        # publishing identities); metadata edits require exact PR authorship.
-        allowed -= {RepoPRAction.PR_EDIT.value}
+    # Non-CI remediation keeps its existing body-edit grants regardless of
+    # authorship; pr_mark_ready enforces own-PR authorship at the tool boundary.
     if is_remediation and fields.get("event_type") == "pr_ci_failure":
         from .forge import has_trusted_changes_request
 

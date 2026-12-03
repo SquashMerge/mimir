@@ -356,26 +356,60 @@ def test_ci_failure_review_continuation_edit_scope(ready_rig, monkeypatch, case,
     assert {"repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
 
 
-@pytest.mark.parametrize("remediation", [False, True])
-def test_review_only_and_other_pr_scopes_never_grant_edit_or_ready(ready_rig, remediation):
+def test_review_only_scope_never_grants_edit_or_ready(ready_rig):
     scope, _client, _evidence, _calls = ready_rig
-    fields = _scope_fields(scope)
-    if remediation:
-        fields["pull_request_author"] = "other"
-    issued = issue_repo_scope(is_remediation=remediation, **fields)
+    issued = issue_repo_scope(is_remediation=False, **_scope_fields(scope))
     assert "pr.edit" not in issued.allowed_operations
-    if remediation:
-        # This constructor does not change unrelated, already-authorized repair
-        # grants, including alternate designated publishing identities.
-        assert {"repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
-    else:
-        assert "pr.rerequest" not in issued.allowed_operations
+    assert "pr.rerequest" not in issued.allowed_operations
     for tool in ("pr_mark_ready", "pr_edit_body"):
         authorization = access_control.authorize_repo_pr_tool(
             tool, issued, service_principal=None, enforce=True,
             flow_direction=access_control.ToolFlowDirection.SINK,
         )
         assert not authorization.allowed
+
+
+@pytest.mark.parametrize("event_type", ["pr_review", "issue_comment", "pr_review_comment"])
+def test_other_pr_remediation_keeps_body_edit_but_refuses_ready(ready_rig, event_type):
+    scope, _client, evidence, calls = ready_rig
+    evidence["live"]["user"]["login"] = "other"
+    fields = _scope_fields(scope)
+    fields.update(pull_request_author="other", event_type=event_type)
+    issued = issue_repo_scope(is_remediation=True, **fields)
+    assert {"pr.edit", "pr.rerequest", "repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
+    authorization = access_control.authorize_repo_pr_tool(
+        "pr_edit_body", issued, service_principal=None, enforce=True,
+        flow_direction=access_control.ToolFlowDirection.SINK,
+    )
+    assert authorization.allowed
+    runtime = _runtime(issued)
+    assert forge.pr_edit_body.invoke({
+        "repository": issued.canonical_repo, "pull_request": issued.pr_number,
+        "body": "Updated collaborator PR description", "runtime": runtime,
+    }) == {"status": "body_updated"}
+    patches = [call for call in calls if call[0] == "PATCH"]
+    assert patches == [("PATCH", "/repos/owner/repo/pulls/17", {
+        "body": {"body": "Updated collaborator PR description"},
+    })]
+    calls.clear()
+    with pytest.raises(ToolException, match="other_pr_author"):
+        forge.pr_mark_ready.invoke({
+            "repository": issued.canonical_repo, "pull_request": issued.pr_number,
+            "runtime": runtime,
+        })
+    assert not calls
+
+
+def test_other_pr_ci_failure_keeps_edit_and_rerequest_excluded(ready_rig, monkeypatch):
+    scope, _client, _evidence, _calls = ready_rig
+    fields = _scope_fields(scope)
+    fields.update(pull_request_author="other", event_type="pr_ci_failure")
+    monkeypatch.setattr(forge, "has_trusted_changes_request",
+                        lambda _scope: pytest.fail("other PR must not gain review grants"))
+    issued = issue_repo_scope(is_remediation=True, **fields)
+    assert "pr.edit" not in issued.allowed_operations
+    assert "pr.rerequest" not in issued.allowed_operations
+    assert {"repo.write", "repo.commit", "repo.push"} <= issued.allowed_operations
 
 
 def test_mark_ready_shipped_poller_has_explicit_capability(tmp_path):

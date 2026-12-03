@@ -353,7 +353,8 @@ this grant across trusted owner comments and CI continuations. CI-failure-only
 repairs keep their existing grants without `pr.edit` or `pr.rerequest`; an
 unresolved changes request from a trusted reviewer enables both (including body
 corrections, without guessing intent from reviewer prose). Ordinary review
-scopes never get edit or ready authority, nor do others' PRs.
+scopes never get edit or ready authority. Non-CI remediation retains body-edit
+authority on others' PRs; ready remains restricted to the bot's own PRs.
 
 After publishing review fixes and confirming hosted CI is green at the bound
 head, apply requested PR-body changes with `pr_edit_body`, mark the PR ready
