@@ -29,6 +29,24 @@ the RPC listener remains reachable. If no jobs remain active, that condition
 arms the same idle watchdog; a subsequently successful admission clears it.
 Thus the class-only job-log failure shape is not mistaken for a healthy session.
 
+### Distinguish dependency network failures
+
+Identify the failing endpoint before restarting session infrastructure:
+
+- `JobServiceUnavailable` names the session RPC transport failure and listener
+  recovery result.
+- `JobExecutionError` names a failed admission or execution stage inside an
+  already admitted job.
+- A command's own registry error (for example, npm `EIDLETIMEOUT` naming
+  `registry.npmjs.org:443`) is a dependency download failure, not evidence that
+  the session job listener died.
+
+The image-identity CI check also downloads frontend dependencies after its
+source-mode identity proof. A successful source proof followed by an npm registry
+timeout does not invalidate that proof or diagnose a job-service outage. Retry
+the failed CI job after a transient registry failure; do not weaken identity
+checks or change session recovery to hide it.
+
 ## Recovery
 
 The installed session lifetime host now owns policy, jobs, job budget, child
