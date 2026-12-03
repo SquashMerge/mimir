@@ -14,6 +14,7 @@ import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 import yaml
@@ -463,7 +464,8 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
     monkeypatch.setattr(worker_exec, "process_start_ticks", lambda _: "123")
     monkeypatch.setattr(worker_exec, "_executor_process_epoch", lambda: "fixture")
     monkeypatch.setattr(worker_exec, "_send", lambda *args, **kwargs: None)
-    identifier = "00000000-0000-4000-8000-000000000002"
+    # A completed launch leaves an executor tombstone shared with other tests.
+    identifier = str(uuid4())
     request = dict(version=1, op="launch_format", id=identifier, issue=7, attempt=1,
                    device=root.stat().st_dev, inode=root.stat().st_ino,
                    argv=["uv", "run", "formatter"], env={}, projections=[], timeout_s=30,

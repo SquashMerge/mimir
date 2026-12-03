@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -787,7 +788,9 @@ async def test_provider_worker_wire_fd_identity_launch_wait_cancel(
     monkeypatch.setattr(worker_client.WorkerClient, "_connect", connect)
     monkeypatch.setattr(worker_exec, "_executor_source_commit", lambda: "a" * 40)
     client = worker_client.WorkerClient(Capability())
-    identifier = "00000000-0000-4000-8000-000000000002"
+    # The executor retains exited IDs for its lifetime; own fresh IDs rather
+    # than depending on which other wire tests ran in this process.
+    identifier = str(uuid4())
     try:
         assert await worker_client.verify_executor_identity() == {"mode": "source", "source_commit": "a" * 40}
         with pytest.raises(RuntimeError, match="identity does not match"):
@@ -854,13 +857,13 @@ async def test_provider_worker_wire_fd_identity_launch_wait_cancel(
                 await backend.cleanup(handle)
         # The client must filter raw input itself, even when no compute backend
         # prepared the request. Inspect both the wire payload and the real child.
-        for index, (name, endpoint) in enumerate(_SENSITIVE_ENDPOINTS, start=10):
+        for name, endpoint in _SENSITIVE_ENDPOINTS:
             stdout, stderr = open_output_pair(None, 4096, None, 4096)
             try:
                 process = await client.launch(
                     local_checkout=checkout, argv=_ENV_PROBE,
                     env={**_OTLP_SAFE, name: endpoint},
-                    identifier=f"00000000-0000-4000-8000-{index:012x}", timeout_s=10,
+                    identifier=str(uuid4()), timeout_s=10,
                     stdout_sink=stdout, stderr_sink=stderr,
                 )
                 assert await process.wait() == 0
@@ -877,13 +880,13 @@ async def test_provider_worker_wire_fd_identity_launch_wait_cancel(
                 stderr.close()
         # Simulate a crafted client request that bypasses controller filtering.
         monkeypatch.setattr(worker_client, "filter_otlp_env", dict)
-        for index, (name, endpoint) in enumerate(_SENSITIVE_ENDPOINTS, start=30):
+        for name, endpoint in _SENSITIVE_ENDPOINTS:
             stdout, stderr = open_output_pair(None, 4096, None, 4096)
             try:
                 process = await client.launch(
                     local_checkout=checkout, argv=_ENV_PROBE,
                     env={**_OTLP_SAFE, **_OTLP_CARRIERS, name: endpoint},
-                    identifier=f"00000000-0000-4000-8000-{index:012x}", timeout_s=10,
+                    identifier=str(uuid4()), timeout_s=10,
                     stdout_sink=stdout, stderr_sink=stderr,
                 )
                 assert await process.wait() == 0
@@ -898,7 +901,7 @@ async def test_provider_worker_wire_fd_identity_launch_wait_cancel(
             finally:
                 stdout.close()
                 stderr.close()
-        cancel_id = "00000000-0000-4000-8000-000000000003"
+        cancel_id = str(uuid4())
         cancelled = []
         monkeypatch.setattr(worker_exec, "_terminate_process_group", lambda proc: cancelled.append(proc))
         with worker_exec._jobs_lock:
