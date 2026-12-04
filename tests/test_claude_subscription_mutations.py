@@ -30,8 +30,9 @@ class Mutation:
 MUTATIONS = (
     Mutation(
         "old-class-compute-selection", CULTIVATE + "worklink/orchestrator.py",
-        (('elif execution.home_projection_profile != "none":',
-          'elif backend.__class__.__name__ == "OpenCodeBackend":'),),
+        # The first-run selection (the CI-resume path repeats the condition).
+        (('elif execution.home_projection_profile != "none":\n            from .identities import get_identities',
+          'elif backend.__class__.__name__ == "OpenCodeBackend":\n            from .identities import get_identities'),),
         "tests/test_worklink_orchestrator.py::test_claude_compute_selection_uses_capabilities",
         "assert requested_uids == [4242]",
     ),
