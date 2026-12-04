@@ -1827,11 +1827,17 @@ async def test_no_checks_grace_reports_workflow_recovery(propagation_clock) -> N
     assert not forge.ready_calls
 
 
+@pytest.mark.parametrize("slot_full", [False, True])
 @pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("budget", [0, 1])
 @pytest.mark.asyncio
-async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, private, budget) -> None:
-    """A real conflicting base advance while waiting must reach ready in this attempt."""
+async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, private, budget, slot_full) -> None:
+    """A real conflicting base advance while waiting must reach ready in this attempt.
+
+    With every local repair slot taken, a live conflicting head stays in the
+    slot wait (#2304 + #2312 integration): it neither drops back into another
+    CI wait nor starts the repair before admission.
+    """
     import sys
     from mimir_cultivate.worklink.safe_git import ControllerGitPublication
 
@@ -1967,6 +1973,18 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     claim = ClaimRecord(2050, 1, "agent", started)
     forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
+    admissions: list[bool] = []
+    if slot_full:
+        acquire = claims.try_acquire_ci_slot
+
+        def contended(record, *, cap):
+            # The first admission finds every slot taken; the next one is free.
+            admitted = acquire(record, cap=0 if not admissions else cap)
+            admissions.append(admitted)
+            assert admitted or not prompts, "repair started before local admission"
+            return admitted
+
+        monkeypatch.setattr(claims, "try_acquire_ci_slot", contended)
 
     async def observe(**kwargs):
         return validate_evidence(WorklinkEvidence(
@@ -2004,6 +2022,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         assert result.status == ("completed" if budget else "blocked"), result.reason
         assert result.review_ready is bool(budget)
         assert outcomes == (["conflicting", "green"] if budget else ["conflicting"])
+        if slot_full:
+            assert admissions == ([False, True] if budget else [])
         assert propagation_clock[0] == 1010  # one poll, not the three-hour CI deadline
         assert len(pushed) == 1 + budget and len(prompts) == budget and len(focused) == budget
         assert forge.ready_calls == budget
@@ -2124,7 +2144,7 @@ async def test_ignoring_conflicting_mutation_fails_liveness(tmp_path, monkeypatc
     exec(compile(source.replace(needle, "if False:", 1), "<ignored-conflict>", "exec"), namespace)
     monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
     with pytest.raises(AssertionError):
-        await test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, True, 1)
+        await test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, True, 1, False)
 
 
 @pytest.mark.asyncio
