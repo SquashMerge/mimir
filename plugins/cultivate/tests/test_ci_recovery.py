@@ -86,6 +86,48 @@ async def test_resource_lock_busy_then_next_tick_succeeds(recovery_rig):
     assert result.status == "ci_runner_starved" and "next reaper tick" in result.reason
 
 
+@pytest.mark.asyncio
+async def test_reaper_ci_state_change_waits_and_retries_next_tick(recovery_rig, monkeypatch):
+    home, claim, _, _, _, worker = recovery_rig
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    resume = worker.resume_starved_ci
+    calls = []
+    events = []
+
+    async def changing_ci(self, issue_id):
+        assert self.home == home and self.repo == home
+        assert self.agent_id == claim.agent_id
+        calls.append(issue_id)
+        if len(calls) == 1:
+            raise ci_gate._CIStateChanged("checks changed during live read")
+        return await resume(issue_id)
+
+    monkeypatch.setattr(orchestrator.WorklinkRunner, "resume_starved_ci", changing_ci)
+    monkeypatch.setattr(orchestrator, "_log_event", lambda name, **fields: events.append((name, fields)))
+
+    await ci_recovery.resume_for_home(home)
+    assert calls == [claim.issue_id]
+    assert path.read_bytes() == checkpoint
+    assert [name for name, _ in events] == ["worklink_ci_resume_wait"]
+    assert events[0][1]["checkpoint"] == path.name
+    assert "next reaper tick" in events[0][1]["reason"]
+    assert "operator action required" not in events[0][1]["reason"]
+
+    # A later invocation must find the same checkpoint and reach real recovery,
+    # not strand the continuation in the operator-refusal branch.
+    events.clear()
+    await ci_recovery.resume_for_home(home)
+    assert calls == [claim.issue_id, claim.issue_id]
+    assert path.read_bytes() == checkpoint
+    resumed = [fields for name, fields in events if name == "worklink_ci_resume"]
+    assert len(resumed) == 1
+    assert resumed[0]["issue_id"] == claim.issue_id
+    assert resumed[0]["attempt"] == claim.attempt
+    assert resumed[0]["status"] == "ci_runner_starved"
+    assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
+
+
 def test_legacy_starvation_adopted_without_new_head(recovery_rig):
     home, claim, _, evidence, forge, _ = recovery_rig
     from mimir._atomic import atomic_write_json
@@ -168,6 +210,56 @@ def test_checkpoint_fail_closed_mutants(recovery_rig, monkeypatch, guard, field,
     monkeypatch.setattr(ci_recovery, "load_checkpoint", namespace["load_checkpoint"])
     with pytest.raises(pytest.fail.Exception):
         test_checkpoint_integrity_refuses(recovery_rig, field, value)
+
+
+@pytest.mark.parametrize("component", ["home", "state", "worklink"])
+@pytest.mark.parametrize("during_mkdir", [False, True], ids=["existing", "mkdir-race"])
+def test_ci_resource_lock_refuses_symlink_components(tmp_path, monkeypatch, component, during_mkdir):
+    home = tmp_path.resolve() / "home"
+    target = tmp_path.resolve() / "target"
+    target.mkdir(mode=0o700)
+    components = [home, home / "state", home / "state/worklink"]
+    link = components[["home", "state", "worklink"].index(component)]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_races = []
+    if during_mkdir:
+        real_mkdir = os.mkdir
+
+        def raced_mkdir(path, mode=0o777, *, dir_fd=None):
+            if path == link.name and dir_fd is not None:
+                # The component was absent at open; a sibling creator installs
+                # a symlink before mkdir. The second open must still refuse it.
+                os.symlink(str(target), path, dir_fd=dir_fd)
+                mkdir_races.append(path)
+                raise FileExistsError(path)
+            return real_mkdir(path, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "mkdir", raced_mkdir)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+    with factory_issue_resource_lock(home, 2050) as acquired:
+        assert acquired is False
+    assert link.is_symlink()
+    assert list(target.iterdir()) == []
+    assert mkdir_races == ([link.name] if during_mkdir else [])
+
+
+def test_ci_resource_lock_creates_missing_components_beside_symlink(tmp_path):
+    root = tmp_path.resolve()
+    target = root / "target"
+    target.mkdir(mode=0o700)
+    (root / "sibling").symlink_to(target, target_is_directory=True)
+    home = root / "home"
+    assert not home.exists()
+    with factory_issue_resource_lock(home, 2050) as acquired:
+        assert acquired is True
+        lock = home / "state/worklink/factory-issue-2050.lock"
+        assert lock.is_file() and not lock.is_symlink()
+    assert list(target.iterdir()) == []
+    # Created directories and the lock remain usable on subsequent acquisition.
+    with factory_issue_resource_lock(home, 2050) as acquired:
+        assert acquired is True
 
 
 @pytest.mark.parametrize("kind", ["mode", "hardlink", "owner", "symlink"])
