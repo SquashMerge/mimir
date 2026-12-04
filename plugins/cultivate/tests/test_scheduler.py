@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +98,125 @@ async def test_reaper_adopts_before_pruning_and_resumes_ci(tmp_path, monkeypatch
     fire = jobs.add_reaper_job(scheduler, tmp_path)
     await fire()
     assert calls == ["adopt", "prune", "resume"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [
+    None, "repo", "number", "author", "login", "closed", "base_unavailable",
+    "unconfigured", "tampered_bundle", "lease_still_present", "lease_path", "missing_pending",
+    "lookup_failure", "manifest_number_type", "manifest_number_zero",
+])
+async def test_reclaimed_lease_wake_revalidates_live_scope_and_retries(tmp_path, monkeypatch, invalid):
+    from mimir import access_control
+    from mimir import event_logger
+    from mimir.models import NormalizedPullRequestSnapshot
+    from mimir_cultivate import forge, repository
+    from tests.test_pr_checkout_lease import _git, _reclaimed_repair
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
+        tmp_path / "events.jsonl", session_id="lease-wake",
+    ))
+    repo, prior, root, bundle, head = _reclaimed_repair(tmp_path)
+    live_base = prior.observed_base_sha
+    if invalid is None:
+        _git(repo, "checkout", "main")
+        (repo / "main.txt").write_text("new live base\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "advance live base")
+        _git(repo, "push", "origin", "main")
+        live_base = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: prior.canonical_repo)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: (
+        access_control.RepoBindingResolution(
+            (str(repo.resolve()), prior.canonical_origin), (str(repo.resolve()),), 1,
+        )
+    ))
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=prior.canonical_repo, number=7, state="open", author=prior.principal,
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=prior.observed_base_sha,
+    )
+    if invalid in {"repo", "number", "author", "closed"}:
+        key, value = {
+            "repo": ("repo", "other/repo"), "number": ("number", 8),
+            "author": ("author", "someone-else"), "closed": ("state", "closed"),
+        }[invalid]
+        snapshot = replace(snapshot, **{key: value})
+    if invalid == "login":
+        monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "")
+    if invalid == "unconfigured":
+        monkeypatch.setenv("GITHUB_REPOS", "other/repo")
+    if invalid == "tampered_bundle":
+        bundle.write_bytes(bundle.read_bytes() + b"tampering")
+    if invalid == "lease_still_present":
+        record = repository._read_recovery_record(bundle, root)
+        Path(record["lease"]["path"]).mkdir()
+    if invalid in {"lease_path", "missing_pending", "manifest_number_type", "manifest_number_zero"}:
+        record = repository._read_recovery_record(bundle, root)
+        if invalid == "lease_path":
+            record["lease"]["path"] = str(tmp_path / "outside")
+        elif invalid == "missing_pending":
+            record.pop("wake_pending")
+        else:
+            record["lease"]["pr_number"] = True if invalid == "manifest_number_type" else 0
+        repository._write_recovery_record(bundle.with_suffix(".json"), record)
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha",
+                        lambda *_: None if invalid == "base_unavailable" else live_base)
+    api_calls = []
+    def read_snapshot(*args):
+        api_calls.append(args)
+        if invalid == "lookup_failure":
+            raise forge.ForgeError("provider unavailable")
+        return snapshot
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=read_snapshot,
+    ))
+    events = []
+    accepted = False
+
+    async def enqueue(event):
+        events.append(event)
+        if accepted:
+            # A consumer may update the manifest while enqueue is in flight.
+            record = repository._read_recovery_record(bundle, root)
+            repository._write_recovery_record(
+                bundle.with_suffix(".json"), {**record, "consumed": True},
+            )
+        return accepted
+
+    policy = load_plugins(enable="cultivate").policy
+    sched = Scheduler(tmp_path / "scheduler.yaml", enqueue, home=tmp_path, policy=policy)
+    # Exercise the actual registered reaper, even after a restart with no new
+    # expirations. An enqueue refusal leaves the durable outbox pending.
+    jobs.add_pr_checkout_lease_reaper_job(sched, root)
+    fire = sched._scheduler.get_job("pr-checkout-lease-reaper").func
+    await fire()
+    if invalid:
+        assert events == []
+        if invalid in {"unconfigured", "manifest_number_type", "manifest_number_zero"}:
+            assert api_calls == []  # Refuse before making a privileged forge read.
+        assert repository.pending_pr_checkout_lease_wakes(root) or invalid in {
+            "tampered_bundle", "lease_still_present", "lease_path", "missing_pending",
+        }
+        return
+    assert len(events) == 1
+    assert repository.pending_pr_checkout_lease_wakes(root)
+    accepted = True
+    await fire()
+    assert len(events) == 2
+    event = events[-1]
+    assert event.repo_pr_action_scope.observed_head_sha == prior.observed_head_sha != head
+    assert event.repo_pr_action_scope.observed_base_sha == live_base != prior.observed_base_sha
+    auth = access_control.create_auth_context(event, enforce=True, policy=policy)
+    scope = auth.repo_review_state.action_scope
+    assert auth.scoped_pr_grants.get(scope.owner, scope, "repo.checkout") is not None
+    assert not repository.pending_pr_checkout_lease_wakes(root)
+    assert repository._read_recovery_record(bundle, root)["consumed"] is True
+    await fire()
+    assert len(events) == 2
 
 
 @pytest.mark.asyncio

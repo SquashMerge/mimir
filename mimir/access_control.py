@@ -10208,6 +10208,11 @@ def authorize_repo_pr_tool(
             review_state, tool_name=protocol.checkout_tool,
         )
     )
+    retained_refusal = next((
+        notice["message"] for notice in getattr(review_state, "checkout_recovery_notices", ())
+        if notice.get("reason") in {"retained_lease_requires_recovery", "retained_lease_base_changed"}
+        and isinstance(notice.get("message"), str)
+    ), None) if not grant_valid else None
     # Server-issued scopes bind principal to the agent's forge identity. The
     # write action distinguishes remediation (including CI's reduced set) from
     # review scopes. This changes guidance only, never the authorization above.
@@ -10244,7 +10249,7 @@ def authorize_repo_pr_tool(
         is_shadow_decision=not enforce and not in_scope,
         would_block=not in_scope,
         refusal_detail=(
-            recovery_refusal or (
+            recovery_refusal or retained_refusal or (
                 (_OWN_PR_REVIEW_REFUSAL if own_pr_review
                  else f"scope does not grant {', '.join(missing_actions)}")
                 if report_required_actions and missing_actions
