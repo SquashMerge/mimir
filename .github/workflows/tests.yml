@@ -413,11 +413,36 @@ jobs:
         run: |
           uv run python -c 'import os, sys; actual = ".".join(map(str, sys.version_info[:2])); print(sys.version); assert actual == os.environ["UV_PYTHON"], (actual, os.environ["UV_PYTHON"])'
 
-      - name: Install AppArmor syntax checker (no kernel enforcement required)
+      - &install-apparmor
+        name: Install AppArmor syntax checker (no kernel enforcement required)
+        timeout-minutes: 5
         run: |
-          sudo apt-get update
-          sudo apt-get install -y apparmor
-          /usr/sbin/apparmor_parser --version
+          set -euo pipefail
+          # apparmor supplies apparmor_parser for tests/test_acp_apparmor_syntax.py.
+          # Reuse the runner's parser without contacting a package mirror.
+          if [ -x /usr/sbin/apparmor_parser ]; then
+            echo "Reusing the runner's AppArmor syntax checker; skipping apt."
+          else
+            apt_options=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=30
+              -o Acquire::https::Timeout=30
+            )
+            # Wall-clock bounds also cover mirrors that trickle data indefinitely.
+            # Error-Mode=any rejects partial index refreshes (apt can otherwise exit 0).
+            if ! timeout --kill-after=5s 120s sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update; then
+              echo "::error::CI infrastructure: apt-get update for apparmor failed after bounded retries or its 120s deadline; tests have not run." >&2
+              exit 1
+            fi
+            if ! timeout --kill-after=5s 120s sudo apt-get "${apt_options[@]}" install -y apparmor; then
+              echo "::error::CI infrastructure: apt-get install apparmor failed after bounded retries or its 120s deadline; tests have not run." >&2
+              exit 1
+            fi
+          fi
+          /usr/sbin/apparmor_parser --version || {
+            echo "::error::CI infrastructure: AppArmor syntax checker verification failed; tests have not run." >&2
+            exit 1
+          }
 
       - name: Prepare pytest evidence directory
         run: |
@@ -534,11 +559,7 @@ jobs:
         run: |
           uv run --locked --all-packages --extra dev --extra bench python -c 'import os, sys; actual = ".".join(map(str, sys.version_info[:2])); print(sys.version); assert actual == os.environ["UV_PYTHON"], (actual, os.environ["UV_PYTHON"])'
 
-      - name: Install AppArmor syntax checker (no kernel enforcement required)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apparmor
-          /usr/sbin/apparmor_parser --version
+      - *install-apparmor
 
       - name: Prepare pytest evidence directory
         run: |
@@ -659,11 +680,7 @@ jobs:
         # read-only to the worker. The whole-suite leg re-syncs to core-only.
         run: uv sync --locked --all-packages --extra dev --extra bench
 
-      - name: Install AppArmor syntax checker (no kernel enforcement required)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apparmor
-          /usr/sbin/apparmor_parser --version
+      - *install-apparmor
 
       - name: Seed controller-owned state the worker must not be able to read
         # Mode 600 inside a mode 700 directory, owned by the runner. The worker uid
@@ -952,11 +969,7 @@ jobs:
       - name: Report what resolved
         run: uv pip list
 
-      - name: Install AppArmor syntax checker (no kernel enforcement required)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apparmor
-          /usr/sbin/apparmor_parser --version
+      - *install-apparmor
 
       - name: Prepare pytest evidence directory
         run: |
@@ -1034,11 +1047,7 @@ jobs:
       - name: Sync dependencies (with dev and bench extras)
         run: uv sync --extra dev --extra bench
 
-      - name: Install AppArmor syntax checker (no kernel enforcement required)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apparmor
-          /usr/sbin/apparmor_parser --version
+      - *install-apparmor
 
       - name: Prepare pytest evidence directory
         run: |
