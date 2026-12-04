@@ -133,19 +133,25 @@ def _selected_repo_middleware():
     return BudgetGateMiddleware(policy=selected_policy_registry())
 
 
-def _issued_refusal_scope(*, remediation=True, author="mimir-bot", event_type="pr_changes_requested_stale"):
+def _issued_refusal_scope(monkeypatch, *, remediation=True, author="mimir-bot", event_type="pr_changes_requested_stale"):
     from mimir_cultivate.policy import issue_repo_scope
     from tests.test_repo_tool_wiring import _scope
 
     template = _scope(event_type=event_type)
+    monkeypatch.setattr(
+        "mimir_cultivate.policy._live_base_sha",
+        lambda *args: template.observed_base_sha,
+    )
     scope_fields = {
         item.name: getattr(template, item.name) for item in fields(template)
         if item.init and item.name != "allowed_operations"
     }
-    return issue_repo_scope(
+    scope = issue_repo_scope(
         is_remediation=remediation,
         **{**scope_fields, "pull_request_author": author},
     )
+    assert scope is not None
+    return scope
 
 
 def _refusal_auth(scope):
@@ -185,8 +191,8 @@ def refusal_forge(monkeypatch):
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("event_type", ["pr_changes_requested_stale", "pr_ci_failure"])
 @pytest.mark.parametrize("enforce", [False, True])
-def test_own_pr_review_refusal_reaches_budget_gate(tool_name, async_mode, event_type, enforce):
-    scope = _issued_refusal_scope(event_type=event_type)
+def test_own_pr_review_refusal_reaches_budget_gate(monkeypatch, tool_name, async_mode, event_type, enforce):
+    scope = _issued_refusal_scope(monkeypatch, event_type=event_type)
     auth = _refusal_auth(scope)
     args = {"repository": scope.canonical_repo, "pull_request": scope.pr_number}
     decision = ToolRegistry().authorize_tool(tool_name, auth, enforce=True, arguments=args)
@@ -221,8 +227,9 @@ def test_own_pr_review_refusal_reaches_budget_gate(tool_name, async_mode, event_
 @pytest.mark.parametrize("case", [
     "non-own", "unknown-author", "unknown-identity", "other-action", "review-scope", "review-missing-review",
 ])
-def test_other_missing_actions_keep_generic_refusal(case):
+def test_other_missing_actions_keep_generic_refusal(monkeypatch, case):
     scope = _issued_refusal_scope(
+        monkeypatch,
         remediation=not case.startswith("review-"),
         author="another-author" if case == "non-own" else None if case == "unknown-author" else "mimir-bot",
     )

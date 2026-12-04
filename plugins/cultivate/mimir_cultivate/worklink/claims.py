@@ -112,7 +112,7 @@ class AttemptBudget:
 
 
 class _ChainlinkContentionExhausted(RuntimeError):
-    pass
+    claim_reserved = False
 
 
 class _OrphanLockProtected(RuntimeError):
@@ -231,6 +231,7 @@ class ClaimResult:
     record: ClaimRecord | None = None
     attempts_exhausted: bool = False
     reason: str | None = None
+    lock_holder: str | None = None
 
 
 @dataclass(frozen=True)
@@ -530,6 +531,57 @@ class ChainlinkClaims:
         before_claim: Callable[[], None] | None = None,
         issue_title: str = "",
     ) -> ClaimResult:
+        """Defer only contention before a successful lock reservation."""
+        try:
+            return self._claim_issue(
+                issue_id, comments, labels=labels, home_path=home_path,
+                max_active_locks=max_active_locks, active_label=active_label,
+                exclude_active_label=exclude_active_label, before_claim=before_claim,
+                issue_title=issue_title,
+            )
+        except _ChainlinkContentionExhausted as exc:
+            if exc.claim_reserved:
+                raise
+            return ClaimResult(
+                False, reason="claim_contention_deferred",
+                lock_holder=self._contention_lock_holder(
+                    Path(home_path) if home_path is not None else self.home_path,
+                ),
+            )
+
+    @staticmethod
+    def _contention_lock_holder(home: Path | None) -> str | None:
+        """Best-effort Linux flock owner; never steal or alter the stuck lock."""
+        if home is None:
+            return None
+        try:
+            info = (home / "state" / "worklink" / "chainlink-claim.lock").stat()
+            for line in Path("/proc/locks").read_text().splitlines():
+                fields = line.split()
+                if len(fields) < 6 or fields[1] != "FLOCK":
+                    continue
+                major, minor, inode = fields[5].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) == (
+                    os.major(info.st_dev), os.minor(info.st_dev), info.st_ino,
+                ):
+                    return f"chainlink-claim.lock held by PID {fields[4]}"
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _claim_issue(
+        self,
+        issue_id: int,
+        comments: Iterable[str] = (),
+        *,
+        labels: Iterable[str] | None = None,
+        home_path: str | Path | None = None,
+        max_active_locks: int | None = None,
+        active_label: str | None = None,
+        exclude_active_label: str | None = None,
+        before_claim: Callable[[], None] | None = None,
+        issue_title: str = "",
+    ) -> ClaimResult:
         """Claim ``issue_id`` if its lifecycle, evidence, attempts, and cap allow it.
 
         ``max_active_locks`` is the autonomous-dispatch hard bound. The issue
@@ -575,11 +627,17 @@ class ChainlinkClaims:
             # Completed PR evidence is the publication authority. Repair labels
             # before refusing a duplicate run so ready and undispatchable cannot
             # persist together after transient post-publication bookkeeping fails.
-            self.transition_issue(
-                issue_id,
-                status="completed",
-                review_ready=True,
-            )
+            try:
+                self.transition_issue(
+                    issue_id,
+                    status="completed",
+                    review_ready=True,
+                )
+            except _ChainlinkContentionExhausted as exc:
+                # Retained publication evidence and partial label repair are
+                # not a clean, stateless claim deferral.
+                exc.claim_reserved = True
+                raise
             log.info(
                 "Worklink claim refused: issue_id=%s reason=review_ready_evidence_exists "
                 "evidence_path=%s pr_url=%s",
@@ -712,15 +770,12 @@ class ChainlinkClaims:
                 raise
             return ClaimResult(True, record=record)
 
-        try:
-            return self._claim_lock_with_retry(
-                issue_id,
-                home_path=claim_home,
-                before_claim=before_claim,
-                after_claim=finish_claim,
-            )
-        except _ChainlinkContentionExhausted:
-            return ClaimResult(False, reason="claim_contention_exhausted")
+        return self._claim_lock_with_retry(
+            issue_id,
+            home_path=claim_home,
+            before_claim=before_claim,
+            after_claim=finish_claim,
+        )
 
     def _claim_lock_with_retry(
         self,
@@ -730,9 +785,19 @@ class ChainlinkClaims:
         before_claim: Callable[[], None] | None = None,
         after_claim: Callable[[subprocess.CompletedProcess[str]], ClaimResult] | None = None,
     ) -> subprocess.CompletedProcess[str] | ClaimResult:
+        def finalize(result: subprocess.CompletedProcess[str]) -> ClaimResult:
+            assert after_claim is not None
+            try:
+                return after_claim(result)
+            except _ChainlinkContentionExhausted as exc:
+                # Once reserved, even an uncharged attempt may have partial
+                # labels/comments or an unreleased lock. It is not a clean defer.
+                exc.claim_reserved = result.returncode == 0
+                raise
+
         return self._run_with_retry(
             "locks", "claim", str(issue_id), home_path=home_path,
-            before_claim=before_claim, after_claim=after_claim,
+            before_claim=before_claim, after_claim=finalize if after_claim is not None else None,
         )
 
     def _run_with_retry(

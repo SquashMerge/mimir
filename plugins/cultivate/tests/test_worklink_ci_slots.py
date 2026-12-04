@@ -294,6 +294,8 @@ def test_ci_wait_slot_new_reservation_cannot_use_stale_marker(tmp_path, slots):
 # runs the *same* regression assertion against the mutant and requires that
 # assertion to fail, rather than merely checking a source substring. Production
 # files are never modified and monkeypatch restores the original between cases.
+# Claim admission guards live in _claim_issue; regressions still enter through
+# the public claim_issue wrapper so its contention handling remains exercised.
 @pytest.mark.parametrize("subject,old,new,regression,bad", [
     ("local_phase_lock_ids", "lock_ids - set(ci_wait_states(home, lock_ids))", "lock_ids",
      "dispatch", None),
@@ -311,10 +313,10 @@ def test_ci_wait_slot_new_reservation_cannot_use_stale_marker(tmp_path, slots):
     ("_try_acquire_ci_slot_locked", "or latest.claimed_at != record.claimed_at", "", "ownership", "claimed_at"),
     ("_try_acquire_ci_slot_locked", "return False", "return True", "repair", None),
     ("_try_acquire_ci_slot_locked", "or self._earlier_ci_slot_waiter(record.issue_id)", "", "order", None),
-    ("claim_issue", "if issue_id in ci_wait_states(claim_home, {issue_id}):", "if False:", "retained", None),
-    ("claim_issue", "active_ids.add(issue_id)", "pass", "reservation", None),
-    ("claim_issue", "if active > max_active_locks:", "if False:", "reservation", None),
-    ("claim_issue", "if earlier_waiter:",
+    ("_claim_issue", "if issue_id in ci_wait_states(claim_home, {issue_id}):", "if False:", "retained", None),
+    ("_claim_issue", "active_ids.add(issue_id)", "pass", "reservation", None),
+    ("_claim_issue", "if active > max_active_locks:", "if False:", "reservation", None),
+    ("_claim_issue", "if earlier_waiter:",
      "if False:", "fresh_order", None),
 ])
 def test_ci_slot_guard_mutations_fail_regressions(tmp_path, slots, monkeypatch, subject, old, new, regression, bad):

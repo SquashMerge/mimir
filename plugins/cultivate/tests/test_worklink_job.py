@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import socket
 import subprocess
 import sys
 import textwrap
@@ -71,6 +72,143 @@ async def test_local_scheduler_disconnect_releases_capacity(scheduler_key):
     finally:
         first.close()
         second.close()
+
+
+def test_local_job_slot_recovers_when_scheduler_dies_before_ready(monkeypatch):
+    """Kill the connected socket owner, not a mock of the reconnect operation."""
+    import secrets
+
+    key = secrets.token_hex(16)
+    # Own all process witnesses and the namespace used by this test.
+    monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [])
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind("\0wl-local-jobs-" + key)
+    listener.listen()
+    process = subprocess.Popen([
+        sys.executable, "-I", "-c",
+        "import socket, sys; "
+        "listener = socket.socket(fileno=int(sys.argv[1])); "
+        "connection, _ = listener.accept(); listener.close(); "
+        "connection.recv(128); connection.close()",
+        str(listener.fileno()),
+    ], pass_fds=(listener.fileno(),))
+    listener.close()
+    slot = None
+    try:
+        slot = jobs.LocalJobSlot(key)
+        assert slot.poll()
+        assert len(jobs._LOCAL_BROKERS) == 1
+    finally:
+        if slot is not None:
+            slot.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        for broker, _ in jobs._LOCAL_BROKERS:
+            if broker.poll() is None:
+                broker.kill()
+            broker.wait(timeout=5)
+
+
+def test_local_job_slot_reinitialization_mutation_killed(monkeypatch):
+    monkeypatch.setattr(jobs.LocalJobSlot, "__init__", mutant(
+        jobs.LocalJobSlot.__init__, "if attempt == 1:", "if True:",
+    ))
+    with pytest.raises((OSError, ValueError)):
+        test_local_job_slot_recovers_when_scheduler_dies_before_ready(monkeypatch)
+
+
+def test_local_job_slot_startup_failure_has_cause_and_closes_transports(monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    transports = []
+    def connection(*args):
+        transport = Mock()
+        transport.connect.side_effect = ConnectionRefusedError()
+        transports.append(transport)
+        return transport
+
+    errors = []
+    def spawn(*args, **kwargs):
+        assert kwargs["stderr"] == subprocess.PIPE
+        error = BytesIO(b"OSError: [Errno 24] Too many open files")
+        errors.append(error)
+        return SimpleNamespace(pid=123, poll=lambda: 1, stderr=error)
+
+    monkeypatch.setattr(jobs.socket, "socket", connection)
+    monkeypatch.setattr(jobs.subprocess, "Popen", spawn)
+    monkeypatch.setattr(jobs, "_process", lambda pid: None)
+    monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [])
+    with pytest.raises(OSError, match="startup exited 1: OSError:.*Too many open files"):
+        jobs.LocalJobSlot("unit")
+    assert len(transports) == 2
+    assert all(error.closed for error in errors)
+    for transport in transports:
+        transport.close.assert_called_once()
+
+
+def test_local_job_slot_unresponsive_owner_retries_without_bypassing_cap(monkeypatch):
+    from unittest.mock import Mock
+
+    transports = []
+    streams = []
+    def connection(*args):
+        stream = Mock()
+        stream.readline.side_effect = TimeoutError("scheduler admission timed out")
+        transport = Mock()
+        transport.makefile.return_value = stream
+        transports.append(transport)
+        streams.append(stream)
+        return transport
+
+    monkeypatch.setattr(jobs.socket, "socket", connection)
+    spawn = Mock(side_effect=AssertionError("must not replace a live socket owner"))
+    monkeypatch.setattr(jobs.subprocess, "Popen", spawn)
+    with pytest.raises(TimeoutError, match="admission timed out"):
+        jobs.LocalJobSlot("same-cap")
+    spawn.assert_not_called()
+    assert len(transports) == 2
+    for transport, stream in zip(transports, streams):
+        transport.connect.assert_called_once_with("\0wl-local-jobs-same-cap")
+        transport.close.assert_called_once()
+        stream.close.assert_called_once()
+
+
+async def test_local_scheduler_bind_failure_is_not_silently_discarded(monkeypatch):
+    import errno
+
+    start = AsyncMock(side_effect=OSError(errno.EMFILE, "Too many open files"))
+    monkeypatch.setattr(jobs.asyncio, "start_unix_server", start)
+    with pytest.raises(OSError, match="Too many open files"):
+        await jobs._serve_local_scheduler("unit")
+    start.side_effect = OSError(errno.EADDRINUSE, "Address already in use")
+    await jobs._serve_local_scheduler("unit")  # A concurrent winner owns the cap.
+
+
+def test_local_scheduler_startup_reports_short_redacted_cause(monkeypatch, capsys):
+    monkeypatch.setattr(jobs.sys, "argv", ["scheduler", "unit"])
+    monkeypatch.setattr(jobs, "_serve_local_scheduler", AsyncMock(
+        side_effect=OSError("Too many open files token=private-token " + "x" * 2000),
+    ))
+    with pytest.raises(SystemExit) as raised:
+        jobs.local_scheduler_main()
+    assert raised.value.code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("OSError: Too many open files")
+    assert "private-token" not in error, "scheduler startup cause leaked sensitive material"
+    assert len(error) <= 1025
+
+
+def test_local_scheduler_startup_redaction_mutation_killed(monkeypatch, capsys):
+    monkeypatch.setattr(jobs, "_serve_local_scheduler", AsyncMock(
+        side_effect=OSError("Too many open files token=private-token " + "x" * 2000),
+    ))
+    monkeypatch.setattr(jobs, "local_scheduler_main", mutant(
+        jobs.local_scheduler_main, "redact_text(", "str(",
+    ))
+    with pytest.raises(AssertionError, match="scheduler startup cause leaked sensitive material"):
+        test_local_scheduler_startup_reports_short_redacted_cause(monkeypatch, capsys)
 
 
 async def check_local_scheduler_tier_guard():
