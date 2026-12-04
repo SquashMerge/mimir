@@ -430,14 +430,20 @@ def _home_repo_has_live_users(
     process without a cwd can still hold the lock. Include this process,
     non-git processes, and cwd subdirectories of home.
     """
+    process_id = "unknown"
+    operation = "resolve-home"
     try:
         home = home.resolve(strict=True)
+        operation = "list-processes"
         processes = list(proc_root.iterdir())
         if not any(process.name.isdecimal() for process in processes):
+            log.debug("Home lock recovery refused: no numeric process entries")
             return True  # unavailable/non-proc mount: cannot prove quiescence
         for process in processes:
             if not process.name.isdecimal():
                 continue
+            process_id = process.name
+            operation = "stat-process-owner"
             try:
                 process_uid = process.stat().st_uid
             except FileNotFoundError:
@@ -447,36 +453,53 @@ def _home_repo_has_live_users(
             foreign_uid = (
                 lock_stat.st_uid == os.geteuid() and process_uid != lock_stat.st_uid
             )
+            operation = "resolve-cwd"
             try:
                 cwd = (process / "cwd").resolve(strict=True)
             except FileNotFoundError:
                 pass
             except PermissionError:
                 if not foreign_uid:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                              process_id, process_uid, operation)
                     return True
             else:
                 if cwd == home or home in cwd.parents:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s cwd uses home",
+                              process_id, process_uid)
                     return True
+            operation = "list-fds"
             try:
                 descriptors = list((process / "fd").iterdir())
             except FileNotFoundError:
                 continue
             except PermissionError:
                 if not foreign_uid:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                              process_id, process_uid, operation)
                     return True
                 continue
             for descriptor in descriptors:
+                operation = "stat-fd"
                 try:
                     opened = descriptor.stat()
                 except FileNotFoundError:
                     continue
                 except PermissionError:
                     if not foreign_uid:
+                        log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                                  process_id, process_uid, operation)
                         return True
                     continue
                 if (opened.st_dev, opened.st_ino) == (lock_stat.st_dev, lock_stat.st_ino):
+                    log.debug("Home lock recovery refused: pid=%s uid=%s fd holds lock",
+                              process_id, process_uid)
                     return True
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError) as exc:
+        # Deliberately omit exception text and discovered paths: diagnostics
+        # need the refusal category, not arbitrary process-controlled strings.
+        log.debug("Home lock recovery refused: pid=%s operation=%s error=%s errno=%s",
+                  process_id, operation, type(exc).__name__, getattr(exc, "errno", None))
         return True
     return False
 

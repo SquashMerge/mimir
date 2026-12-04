@@ -1753,8 +1753,9 @@ def test_readable_foreign_uid_owner_blocks_recovery(
 
 @pytest.mark.parametrize("failure", ["unknown-uid", "same-uid-cwd", "same-uid-descriptor", "foreign-io"])
 def test_process_inspection_uncertainty_still_fails_closed(
-    home_repo, home_lock_probe, monkeypatch, failure,
+    home_repo, home_lock_probe, monkeypatch, failure, caplog,
 ):
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
     lock = _old_home_lock(home_repo)
     (home_lock_probe / "fd/7").symlink_to(lock)
     real_stat, real_resolve = Path.stat, Path.resolve
@@ -1780,18 +1781,34 @@ def test_process_inspection_uncertainty_still_fails_closed(
     monkeypatch.setattr(Path, "stat", uncertain_stat)
     monkeypatch.setattr(Path, "resolve", uncertain_cwd)
     assert git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+    operation = {
+        "unknown-uid": "stat-process-owner",
+        "same-uid-cwd": "resolve-cwd",
+        "same-uid-descriptor": "stat-fd",
+        "foreign-io": "resolve-cwd",
+    }[failure]
+    assert "pid=123" in caplog.text
+    assert f"operation={operation}" in caplog.text
+    assert "unknown process uid" not in caplog.text
+    assert "same uid cwd unreadable" not in caplog.text
+    assert "same uid descriptor unreadable" not in caplog.text
+    assert "not a permission error" not in caplog.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc")
-async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo):
+async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo, caplog):
     if os.geteuid() == 0:
         pytest.skip("must exercise the unprivileged /proc permission boundary")
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
     lock = _old_home_lock(home_repo)
     # No proc mocks: run both observations and the unlink against the live
-    # process view as the contained test runner's non-root identity.
-    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat())
-    assert await git_tracking._recover_stale_home_lock(home=home_repo, turn_id="real-proc")
+    # process view as the contained test runner's non-root identity. Include
+    # refusal categories in the assertion so bounded CI tails retain them.
+    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat()), caplog.text
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="real-proc",
+    ), caplog.text
     assert not lock.exists()
 
 
