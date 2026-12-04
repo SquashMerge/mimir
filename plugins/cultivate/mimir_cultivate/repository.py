@@ -4734,8 +4734,8 @@ class RepoGitTools:
             "merge-base", proof.original_head, proof.base,
         )).stdout.strip()
         # These are Git-derived paths, not agent input: do not apply _MAX_PATHS.
-        # Keep resolved conflicts even when the incoming tree matches the ancestor.
-        return self._changed_paths(merge_base, proof.base) | proof.conflicted_paths
+        # Resolved or edited paths outside this base diff must be listed explicitly.
+        return self._changed_paths(merge_base, proof.base)
 
     def _merge_evidence_message(self, operation: GitCommit) -> str:
         proof = self._state.conflict_merge
