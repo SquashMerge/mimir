@@ -341,9 +341,13 @@ class QuotaPauseTracker:
 
     def record_rate_limit(
         self, exc: BaseException, *, now: datetime | None = None,
+        provider: str | None = None,
     ) -> tuple[datetime, str]:
         """Classify a 429 and record an appropriate pause. Returns
         ``(reset_at, reason)``.
+
+        ``provider`` supplies the resolved model-spec label when headers do not
+        identify the endpoint (common with Anthropic-compatible gateways).
 
         - If the exception carries an authoritative reset (header /
           Retry-After / ISO timestamp in the message, or a Codex window
@@ -364,12 +368,13 @@ class QuotaPauseTracker:
         # test the current on-disk state, not this instance's snapshot (#484).
         with self._exclusive_lock():
             self._load()
-            return self._record_rate_limit_locked(exc, now=now)
+            return self._record_rate_limit_locked(exc, now=now, provider=provider)
 
     def _record_rate_limit_locked(
-        self, exc: BaseException, *, now: datetime,
+        self, exc: BaseException, *, now: datetime, provider: str | None = None,
     ) -> tuple[datetime, str]:
-        parsed_reset, provider = extract_reset_at(exc)
+        parsed_reset, inferred_provider = extract_reset_at(exc)
+        provider = provider or inferred_provider
         if parsed_reset is not None:
             # Authoritative cap — clear the transient clock so a later
             # header-less 429 starts at the 60s floor, not mid-escalation.

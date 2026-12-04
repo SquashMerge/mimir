@@ -997,6 +997,7 @@ class Scheduler:
         self._enqueue = enqueue
         self._arbiter = arbiter
         self._mutate_lock = asyncio.Lock()
+        self._quota_retry_lock = asyncio.Lock()
         self._started = False
         self._started_at: datetime | None = None
         self._loop_lag_task: asyncio.Task[Any] | None = None
@@ -1470,7 +1471,7 @@ class Scheduler:
     #      both ride this; the schedule_name in extra distinguishes
     #      which skill the agent should run.
     # loop_id: 4.1
-    async def _fire(self, *, job: SchedulerJob) -> None:
+    async def _fire(self, *, job: SchedulerJob) -> bool:
         # Import lazily for the same scheduler/tool-registry cycle avoided by
         # ``_on_job_error`` above.
         from .tools.budget_gate import _bounded_tool_event_error
@@ -1523,7 +1524,7 @@ class Scheduler:
                     channel_id=_scheduler_channel_id(job.name, job.channel_id),
                     reason="scheduled_tick_authority_unavailable",
                 )
-                return
+                return False
         else:
             try:
                 authority = builtin_trigger_service_principal(
@@ -1542,7 +1543,7 @@ class Scheduler:
                         f"authority_profile_rejected: {exc}"
                     ),
                 )
-                return
+                return False
         service_principal = authority.canonical
 
         if job.shell_commands is not None:
@@ -1577,7 +1578,7 @@ class Scheduler:
                         f"shell_commands_rejected: {exc}"
                     ),
                 )
-                return
+                return False
             if declared:
                 authority = dataclasses.replace(
                     authority, declared_shell_commands=declared,
@@ -1619,7 +1620,7 @@ class Scheduler:
                     if decision.burst_multiple is not None else {}
                 ),
             )
-            return
+            return False
 
         await log_event("scheduled_tick", schedule_name=job.name, channel_id=event.channel_id)
         accepted = await self._enqueue(event)
@@ -1630,6 +1631,77 @@ class Scheduler:
                 channel_id=event.channel_id,
                 reason="dispatcher_rejected",
             )
+        return bool(accepted)
+
+    def _quota_retry_state(self) -> dict[str, str]:
+        if self._home is None:
+            return {}
+        try:
+            return json.loads(
+                (self._home / ".mimir" / "scheduled_quota_retries.json").read_text()
+            )
+        except FileNotFoundError:
+            return {}
+
+    async def defer_quota_retry(self, event: AgentEvent, *, turn_id: str) -> None:
+        """Coalesce a failed schedule until recovery; never persist authority."""
+        name = event.extra.get("schedule_name")
+        if self._home is None or event.trigger != "scheduled_tick" or not isinstance(name, str):
+            return
+        from ._atomic import atomic_write_json
+
+        async with self._mutate_lock:
+            pending = await asyncio.to_thread(self._quota_retry_state)
+            pending[name] = turn_id
+            await asyncio.to_thread(
+                atomic_write_json,
+                self._home / ".mimir" / "scheduled_quota_retries.json", pending,
+            )
+
+    async def _retry_quota_work(self) -> set[str]:
+        """Replay failed schedules through current config, authority and gates."""
+        if self._home is None:
+            return set()
+        from ._atomic import atomic_write_json
+        from .quota_pause import QuotaPauseTracker
+
+        async with self._quota_retry_lock:
+            tracker = QuotaPauseTracker(self._home / ".mimir" / "quota_pause.json")
+            # Peek, leaving lazy-expiry/recovery telemetry to the normal arbiter.
+            if tracker.reset_at is not None and tracker.reset_at > datetime.now(tz=UTC):
+                return set()
+            pending = await asyncio.to_thread(self._quota_retry_state)
+            if not pending:
+                return set()
+            loaded = await asyncio.to_thread(load_jobs, self._yaml_path)
+            jobs = loaded[0] if isinstance(loaded, tuple) else loaded
+            by_name = {job.name: job for job in jobs if job.callable_name is None}
+            replayed: set[str] = set()
+            for name, failed_turn_id in pending.items():
+                job = by_name.get(name)
+                # Removal from config is operator cancellation. Rebuild the
+                # event from config rather than replaying serialized privileges.
+                if job is not None:
+                    try:
+                        accepted = await self._fire(job=job)
+                    except Exception:  # noqa: BLE001 — retain and re-arm durable work
+                        log.exception("scheduled quota retry dispatch failed")
+                        continue
+                    if not accepted:
+                        continue
+                    replayed.add(name)
+                async with self._mutate_lock:
+                    current = await asyncio.to_thread(self._quota_retry_state)
+                    if current.get(name) == failed_turn_id:
+                        current.pop(name)
+                        await asyncio.to_thread(
+                            atomic_write_json,
+                            self._home / ".mimir" / "scheduled_quota_retries.json", current,
+                        )
+            if await asyncio.to_thread(self._quota_retry_state):
+                # Queue rejection / other homeostatic gates must not lose work.
+                self.arm_quota_recovery_wake(datetime.now(tz=UTC) + timedelta(seconds=60))
+            return replayed
 
     # ── quota-recovery wake (chainlink: quota-pause backoff) ──────────
     #
@@ -1723,9 +1795,12 @@ class Scheduler:
         return next((job for job in jobs if job.name == "heartbeat"), None)
 
     async def _fire_configured_heartbeat(self) -> None:
+        replayed = await self._retry_quota_work()
         job = await self._configured_heartbeat_job()
         if job is None:
             log.info("quota recovery heartbeat skipped: not configured")
+            return
+        if job.name in replayed or job.name in await asyncio.to_thread(self._quota_retry_state):
             return
         await self._fire(job=job)
 
@@ -1778,6 +1853,8 @@ class Scheduler:
                     early=False,
                 )
             self._disarm_quota_pause_recheck()
+            if "heartbeat" in await self._retry_quota_work():
+                self._disarm_quota_recovery_wake()
             return
 
         if status.reason != "quota_exhausted":
@@ -1968,6 +2045,8 @@ class Scheduler:
             reset_at = tracker.reset_at  # peek; does NOT lazy-expire
             if reset_at is not None:
                 self.arm_quota_recovery_wake(reset_at)
+            elif self._quota_retry_state():
+                self.arm_quota_recovery_wake(datetime.now(tz=UTC))
         except Exception:  # noqa: BLE001
             log.exception("rearm_quota_recovery_on_start failed")
 
