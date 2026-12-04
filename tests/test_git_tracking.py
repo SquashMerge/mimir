@@ -1672,6 +1672,130 @@ def test_home_lock_probe_fails_closed(home_repo, tmp_path, unavailable, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "cwd", "fd"])
+@pytest.mark.parametrize("denied_entry", ["both", "cwd", "fd", "descriptor"])
+async def test_foreign_uid_permission_denied_does_not_hide_same_uid_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner, denied_entry,
+):
+    lock = _old_home_lock(home_repo)
+    foreign = home_lock_probe.parent / "456"
+    foreign.mkdir()
+    (foreign / "cwd").symlink_to(tmp_path, target_is_directory=True)
+    (foreign / "fd").mkdir()
+    (foreign / "fd/9").symlink_to(tmp_path)
+    if owner == "cwd":
+        (home_lock_probe / "cwd").unlink()
+        (home_lock_probe / "cwd").symlink_to(home_repo, target_is_directory=True)
+    elif owner == "fd":
+        (home_lock_probe / "fd/7").symlink_to(lock)
+
+    real_stat, real_resolve, real_iterdir = Path.stat, Path.resolve, Path.iterdir
+    denied = set()
+
+    def process_stat(path, *args, **kwargs):
+        if path == foreign:
+            return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        if path == foreign / "fd/9" and denied_entry == "descriptor":
+            denied.add("descriptor")
+            raise PermissionError("foreign descriptor denied")
+        return real_stat(path, *args, **kwargs)
+
+    def cwd_resolve(path, *args, **kwargs):
+        if path == foreign / "cwd" and denied_entry in {"both", "cwd"}:
+            denied.add("cwd")
+            raise PermissionError("foreign cwd denied")
+        return real_resolve(path, *args, **kwargs)
+
+    def fd_iterdir(path):
+        if path == foreign / "fd" and denied_entry in {"both", "fd"}:
+            denied.add("fd")
+            raise PermissionError("foreign fd directory denied")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "stat", process_stat)
+    monkeypatch.setattr(Path, "resolve", cwd_resolve)
+    monkeypatch.setattr(Path, "iterdir", fd_iterdir)
+    # Put the denied foreign process first to prove it doesn't hide the later
+    # same-uid writer. Other tests cover owners without the permission exception.
+    def ordered_iterdir(path):
+        if path == foreign.parent:
+            return iter([foreign, home_lock_probe])
+        return fd_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", ordered_iterdir)
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="foreign-uid",
+    ) is (owner is None)
+    assert lock.exists() is (owner is not None)
+    assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+
+
+@pytest.mark.parametrize("owner", ["cwd", "fd"])
+def test_readable_foreign_uid_owner_blocks_recovery(
+    home_repo, home_lock_probe, monkeypatch, owner,
+):
+    lock = _old_home_lock(home_repo)
+    if owner == "cwd":
+        (home_lock_probe / "cwd").unlink()
+        (home_lock_probe / "cwd").symlink_to(home_repo, target_is_directory=True)
+    else:
+        (home_lock_probe / "fd/7").symlink_to(lock)
+    real_stat = Path.stat
+
+    def foreign_stat(path, *args, **kwargs):
+        if path == home_lock_probe:
+            return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", foreign_stat)
+    assert git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+
+
+@pytest.mark.parametrize("failure", ["unknown-uid", "same-uid-cwd", "same-uid-descriptor", "foreign-io"])
+def test_process_inspection_uncertainty_still_fails_closed(
+    home_repo, home_lock_probe, monkeypatch, failure,
+):
+    lock = _old_home_lock(home_repo)
+    (home_lock_probe / "fd/7").symlink_to(lock)
+    real_stat, real_resolve = Path.stat, Path.resolve
+
+    def uncertain_stat(path, *args, **kwargs):
+        if path == home_lock_probe:
+            if failure == "unknown-uid":
+                raise PermissionError("unknown process uid")
+            if failure == "foreign-io":
+                return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        if path == home_lock_probe / "fd/7":
+            raise PermissionError("same uid descriptor unreadable")
+        return real_stat(path, *args, **kwargs)
+
+    def uncertain_cwd(path, *args, **kwargs):
+        if path == home_lock_probe / "cwd":
+            if failure == "same-uid-cwd":
+                raise PermissionError("same uid cwd unreadable")
+            if failure == "foreign-io":
+                raise OSError("not a permission error")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", uncertain_stat)
+    monkeypatch.setattr(Path, "resolve", uncertain_cwd)
+    assert git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc")
+async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo):
+    if os.geteuid() == 0:
+        pytest.skip("must exercise the unprivileged /proc permission boundary")
+    lock = _old_home_lock(home_repo)
+    # No proc mocks: run both observations and the unlink against the live
+    # process view as the contained test runner's non-root identity.
+    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+    assert await git_tracking._recover_stale_home_lock(home=home_repo, turn_id="real-proc")
+    assert not lock.exists()
+
+
+@pytest.mark.asyncio
 async def test_home_lock_recovery_retries_only_once(
     home_repo, home_lock_probe, monkeypatch,
 ):

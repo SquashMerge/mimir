@@ -1,1 +1,1 @@
-- Recover stale, unchanged agent-home Git index locks only after fail-closed live-process checks, and notify the operator about persistent home commit failures with a restart-safe daily alert limit.
+- Recover stale, unchanged agent-home Git index locks after conservative live-process checks: unreadable same-uid or unknown-owner entries refuse recovery, while foreign-uid permission denials are tolerated for our own stale locks (with residual foreign-writer risk). Notify the operator about persistent home commit failures with a restart-safe daily alert limit.

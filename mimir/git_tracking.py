@@ -418,9 +418,17 @@ def _home_repo_has_live_users(
 ) -> bool:
     """Conservative Linux cwd/fd probe, not a process-name or PID-file guess.
 
-    Any unreadable process information makes recovery unsafe. Disappearing
-    processes/fds are normal; a process without a cwd can still hold the lock.
-    Include this process, non-git processes, and cwd subdirectories of home.
+    Same-uid or unknown-owner inspection failures refuse recovery. For a lock
+    owned by our effective uid, PermissionError on a verified foreign-uid
+    process is tolerated per cwd/fd entry; all readable evidence is still
+    checked. This permits unprivileged recovery beside container init/root
+    processes, but is NOT proof of quiescence: an unreadable foreign-uid process
+    could hold the lock (including via privilege changes or fd passing). We
+    accept that residual risk only on the home recovery path, after the stale
+    age bound and two unchanged observations, never for fresh locks. Other IO
+    failures still refuse recovery. Disappearing processes/fds are normal; a
+    process without a cwd can still hold the lock. Include this process,
+    non-git processes, and cwd subdirectories of home.
     """
     try:
         home = home.resolve(strict=True)
@@ -431,9 +439,21 @@ def _home_repo_has_live_users(
             if not process.name.isdecimal():
                 continue
             try:
+                process_uid = process.stat().st_uid
+            except FileNotFoundError:
+                continue
+            # Unknown ownership fails closed via the outer handler. Only our
+            # own locks admit the foreign-uid PermissionError exception.
+            foreign_uid = (
+                lock_stat.st_uid == os.geteuid() and process_uid != lock_stat.st_uid
+            )
+            try:
                 cwd = (process / "cwd").resolve(strict=True)
             except FileNotFoundError:
                 pass
+            except PermissionError:
+                if not foreign_uid:
+                    return True
             else:
                 if cwd == home or home in cwd.parents:
                     return True
@@ -441,10 +461,18 @@ def _home_repo_has_live_users(
                 descriptors = list((process / "fd").iterdir())
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                if not foreign_uid:
+                    return True
+                continue
             for descriptor in descriptors:
                 try:
                     opened = descriptor.stat()
                 except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    if not foreign_uid:
+                        return True
                     continue
                 if (opened.st_dev, opened.st_ino) == (lock_stat.st_dev, lock_stat.st_ino):
                     return True
@@ -472,7 +500,10 @@ def _same_lock(left: os.stat_result, right: os.stat_result) -> bool:
 
 
 async def _recover_stale_home_lock(*, home: Path, turn_id: str) -> bool:
-    """Remove only an old, stable, unowned home index lock, under the home lock."""
+    """Recover an old, stable home lock with no observed users, under the home lock.
+
+    See _home_repo_has_live_users for the unreadable foreign-uid residual risk.
+    """
     def observe() -> os.stat_result | None:
         try:
             snapshot = _lock_snapshot(home)
@@ -616,8 +647,9 @@ async def _report_commit_failure(
         from .tools.operator_alert import send_operator_notice
 
         recovery = (
-            "Automatic recovery only removes old, unchanged index locks when no "
-            "process uses the home repo or holds the lock open. Inspect live writers "
+            "Automatic recovery only removes old, unchanged index locks with no "
+            "observed home/lock users; unreadable foreign-uid processes may be "
+            "excluded for our own locks. Inspect live writers "
             "and permissions before manually clearing a lock; otherwise fix the "
             "reported git/hook/identity/disk error. The next turn retries the commit."
         )
