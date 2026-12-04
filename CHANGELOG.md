@@ -8,6 +8,34 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc19] — 2026-12-04
+
+- Bind Cultivate PR remediation to the current base branch tip, so idle PRs recover after a base-advanced refusal without weakening immutable-SHA merge verification. Mergeability events retain their exact, already live-resolved event base. If scope issuance cannot resolve the live tip, report an explicit recoverable deferral and log `github_base_tip_unavailable` rather than returning a reasonless no-scope.
+
+- Resume parked Worklink CI automatically from the reaper when runners recover, and recheck live CI before readiness, approval, reruns and repair.
+
+- Surface unverified PR-lease recovery bundles with heads, PR hints and operator guidance; add audited root-operator recovery into isolated untrusted checkouts, and re-derive consumed remediation scope heads while retaining provenance, ancestry and attestation guards.
+
+- Keep PR reminders retryable across base advances and transient refusals, and refresh heartbeat base inputs without weakening checkout or head authorization.
+
+- Worklink defers clean claim-time Chainlink lock contention with bounded backoff instead of requiring incident clearing. Persistent contention warns after three deferrals and escalates after six, identifying the local lock holder when available.
+
+- Fix Cultivate setup against agents whose Worklink status includes daemon-health preambles; prefer structured `worklink status --json` while retaining fail-closed compatibility with older agents.
+
+- Retry local compile scheduler connections after broker death during admission, retain bounded redacted causes in `repo_test` refusals and events, and alert the operator after three consecutive failed attempts.
+
+- Recover unavailable Worklink session job listeners without replaying admitted jobs, report typed service failures, and fail idle dead-service sessions with work retained after a five-minute watchdog window.
+
+- Detect Worklink PR conflicts during CI wait and repair them by merging a verified live base within the same attempt; diagnose absent workflow triggers after a bounded grace period.
+
+- Allow scoped PR remediation to resolve or abort its own conflicted merge onto a feature branch in the same turn, without relaxing rebase or lease-integrity checks.
+
+- Allow Cultivate to commit large pending base merges without listing Git's merge-staged paths, while preserving the explicit path limit and unrelated staged-path checks.
+
+- Rust `repo_test` legs and setup steps now inherit deployment sccache defaults while preserving explicit env overrides; focused compile-phase timeouts report cache status and advise rerunning rather than treating incomplete compilation as a test failure.
+
+- Add per-suite `repo_test` timeouts, independent setup bounds, timeout diagnosis, and operator-declared hosted-CI advisory lane guidance.
+
 ## [1.0.0rc18] — 2026-12-03
 
 - Keep retained Worklink factory checkouts, sandboxes, and run state until explicit archival, even after incidents are cleared; report reaper retention holds once per attempt.
