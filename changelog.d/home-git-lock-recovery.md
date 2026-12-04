@@ -1,0 +1,1 @@
+- Recover stale, unchanged agent-home Git index locks only after fail-closed live-process checks, and notify the operator about persistent home commit failures with a restart-safe daily alert limit.
