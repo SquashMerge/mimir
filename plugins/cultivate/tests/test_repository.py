@@ -995,6 +995,162 @@ def test_merge_deletion_stages_and_commits_with_two_parents(tmp_path: Path) -> N
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
 
 
+def _pending_base_merge(tmp_path: Path, *, path_count: int = 2):
+    origin, source, scope, old_state = _repo_scope_and_state(
+        tmp_path, base_files={"retired.txt": b"retired\n"},
+    )
+    _git(source, "checkout", "-q", "main")
+    for index in range(path_count):
+        (source / f"incoming-{index}.txt").write_text("incoming base work\n")
+    (source / "literal[1]*\nfile.txt").write_text("literal base path\n")
+    (source / "tracked.txt").write_text("advanced base\n")
+    _git(source, "rm", "--quiet", "retired.txt")
+    _git(source, "add", ".")
+    _git(source, "commit", "-qm", "advance base")
+    base = _git(source, "rev-parse", "HEAD")
+    _git(source, "push", "-q", "origin", "HEAD:main")
+    scope = replace(scope, observed_base_sha=base)
+    state = RepoReviewState(scope)
+    repository.create_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=old_state.checkout_lease.lease_root,
+        review_state=state,
+    )
+    turn = _lineage_turn(scope, state)
+    tools = repository.RepoGitTools(state, auth_context=turn)
+    with pytest.raises(repository.GitRefusal) as conflict:
+        tools.execute(repository.GitMerge())
+    assert conflict.value.code == "merge_conflict"
+    checkout = state.checkout_lease.path
+    (checkout / "tracked.txt").write_text("resolved base and head\n")
+    assert tools.execute(repository.GitStage(("tracked.txt",))).ok
+    return origin, scope, state, tools, turn
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_merge_commit_more_than_256_base_paths_and_push(tmp_path: Path) -> None:
+    origin, scope, state, _, turn = _pending_base_merge(tmp_path, path_count=300)
+    checkout = state.checkout_lease.path
+    original_head = scope.observed_head_sha
+    assert len(_git(checkout, "diff", "--cached", "--name-only", "-z").split("\x00")) > 256
+    # Each tool dispatch constructs a new executor; proof must live in turn state.
+    tools = repository.RepoGitTools(state, auth_context=turn)
+    assert tools.execute(repository.GitCommit(("tracked.txt",), "merge advanced base")).ok
+    head = _git(checkout, "rev-parse", "HEAD")
+    assert _git(checkout, "log", "-1", "--format=%P").split() == [
+        original_head, scope.observed_base_sha,
+    ]
+    assert _git(checkout, "show", "HEAD:incoming-299.txt") == "incoming base work"
+    assert _git(checkout, "show", "HEAD:literal[1]*\nfile.txt") == "literal base path"
+    assert _git(checkout, "ls-tree", "HEAD", "--", "retired.txt") == ""
+    assert _git(checkout, "status", "--porcelain") == ""
+    assert state.checkout_lease.lineage[head] is True
+    assert_lease_attested(turn, scope, state.checkout_lease)
+    assert tools.execute(repository.GitPush()).ok
+    assert _git(origin, "rev-parse", scope.destination_ref) == head
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("late", [False, True])
+def test_merge_commit_refuses_unrelated_staged_path(tmp_path: Path, monkeypatch, late: bool) -> None:
+    _, scope, state, tools, _ = _pending_base_merge(tmp_path)
+    checkout = state.checkout_lease.path
+    staged_resolution = _git(checkout, "show", ":tracked.txt")
+    (checkout / "tracked.txt").write_text("later explicit edit\n")
+    (checkout / "outside.txt").write_text("unrelated staged work\n")
+    if late:
+        stage = tools._stage
+
+        def stage_with_extra(paths):
+            stage(paths)
+            _git(checkout, "add", "outside.txt")
+
+        monkeypatch.setattr(tools, "_stage", stage_with_extra)
+    else:
+        _git(checkout, "add", "outside.txt")
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(("tracked.txt",), "merge base"))
+    assert refused.value.code == "dirty_out_of_scope"
+    assert "'outside.txt'" in str(refused.value)
+    if not late:
+        assert _git(checkout, "show", ":tracked.txt") == staged_resolution
+    assert _git(checkout, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(checkout, "rev-parse", "MERGE_HEAD") == scope.observed_base_sha
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("control", ["missing_proof", "untyped_proof", "old_head", "other_base", "no_merge"])
+def test_merge_commit_scope_requires_own_pending_merge(tmp_path: Path, control: str) -> None:
+    _, scope, state, tools, _ = _pending_base_merge(tmp_path)
+    checkout = state.checkout_lease.path
+    proof = state.conflict_merge
+    if control == "missing_proof":
+        object.__setattr__(state, "conflict_merge", None)
+    elif control == "untyped_proof":
+        object.__setattr__(state, "conflict_merge", SimpleNamespace(**vars(proof)))
+    elif control == "old_head":
+        ancestor = _git(checkout, "rev-parse", f"{scope.observed_head_sha}^")
+        object.__setattr__(state, "conflict_merge", replace(proof, original_head=ancestor))
+    elif control == "other_base":
+        (checkout / ".git" / "MERGE_HEAD").write_text(scope.observed_head_sha + "\n")
+    else:
+        # External abort, then an ordinary staged edit of an incoming path.
+        _git(checkout, "merge", "--abort")
+        (checkout / "incoming-0.txt").write_text("not from a pending merge\n")
+        _git(checkout, "add", "incoming-0.txt")
+        (checkout / "tracked.txt").write_text("ordinary edit\n")
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(("tracked.txt",), "unproven merge"))
+    assert refused.value.code == "dirty_out_of_scope"
+    assert "'incoming-0.txt'" in str(refused.value)
+    assert _git(checkout, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_merge_commit_agent_paths_still_capped(tmp_path: Path) -> None:
+    _, scope, state, tools, _ = _pending_base_merge(tmp_path)
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(
+            tuple(f"explicit-{index}.txt" for index in range(257)), "too many paths",
+        ))
+    assert refused.value.code == "invalid_paths"
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("failure", ["timeout", "output_limit"])
+def test_merge_commit_scope_inspection_failure_is_not_ignored(tmp_path: Path, monkeypatch, failure: str) -> None:
+    _, _, _, tools, _ = _pending_base_merge(tmp_path)
+    command = tools._command
+
+    def fail_merge_head(arguments, **kwargs):
+        if arguments == ("rev-parse", "--verify", "MERGE_HEAD"):
+            raise repository.GitRefusal(failure, "cannot inspect merge head")
+        return command(arguments, **kwargs)
+
+    monkeypatch.setattr(tools, "_command", fail_merge_head)
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(("tracked.txt",), "merge base"))
+    assert refused.value.code == failure
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_merge_commit_proof_is_not_recorded_for_other_merge_head(tmp_path: Path, monkeypatch) -> None:
+    _, scope, state, tools, _ = _pending_base_merge(tmp_path)
+    assert tools.execute(repository.GitMergeAbort()).ok
+    command = tools._command
+
+    def other_merge_head(arguments, **kwargs):
+        if arguments == ("rev-parse", "--verify", "MERGE_HEAD"):
+            return repository.GitProcessResult(0, scope.observed_head_sha + "\n")
+        return command(arguments, **kwargs)
+
+    monkeypatch.setattr(tools, "_command", other_merge_head)
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitMerge())
+    assert refused.value.code == "merge_conflict"
+    assert state.conflict_merge is None
+
+
 def test_project_test_failure_summary_requires_source_inventory(tmp_path: Path) -> None:
     path = tmp_path / "test_sample.py"
     path.write_text("def test_known():\n    assert False\n", encoding="utf-8")

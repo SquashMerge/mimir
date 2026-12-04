@@ -4717,6 +4717,26 @@ class RepoGitTools:
             "--no-renames", before, after, "--",
         )).stdout.split("\x00")))
 
+    def _merge_commit_paths(self) -> frozenset[str]:
+        """Derive implicit scope only for this turn's still-pending base merge."""
+        proof = self._state.conflict_merge if self._state is not None else None
+        if not isinstance(proof, _ConflictMerge) or proof.original_head != self._expected_head:
+            return frozenset()
+        try:
+            merge_head = self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip()
+        except GitRefusal as exc:
+            if exc.code != "git_failed":
+                raise
+            return frozenset()
+        if merge_head != proof.base:
+            return frozenset()
+        merge_base = self._command((
+            "merge-base", proof.original_head, proof.base,
+        )).stdout.strip()
+        # These are Git-derived paths, not agent input: do not apply _MAX_PATHS.
+        # Resolved or edited paths outside this base diff must be listed explicitly.
+        return self._changed_paths(merge_base, proof.base)
+
     def _merge_evidence_message(self, operation: GitCommit) -> str:
         proof = self._state.conflict_merge
         if (
@@ -5186,15 +5206,16 @@ class RepoGitTools:
                 not self._retained and self._scope.event_type == "pr_mergeability_conflicting"
             )
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
+            allowed_paths = set(paths) | self._merge_commit_paths()
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
                 "--no-renames",
             )).stdout.split("\x00")))
-            if not staged_before.issubset(paths):
+            if not staged_before.issubset(allowed_paths):
                 raise GitRefusal(
                     "dirty_out_of_scope",
                     "the index contains paths outside this commit: "
-                    f"{_out_of_scope_paths_message(staged_before - set(paths))}; "
+                    f"{_out_of_scope_paths_message(staged_before - allowed_paths)}; "
                     "include them in `paths`, or unstage them",
                 )
             self._stage(paths)
@@ -5202,11 +5223,11 @@ class RepoGitTools:
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
                 "--no-renames",
             )).stdout.split("\x00")))
-            if (not staged_after and not conflict_resolution) or not staged_after.issubset(paths):
+            if (not staged_after and not conflict_resolution) or not staged_after.issubset(allowed_paths):
                 raise GitRefusal(
                     "dirty_out_of_scope",
                     "staged paths do not match the explicit commit scope: "
-                    f"{_out_of_scope_paths_message(staged_after - set(paths))}; "
+                    f"{_out_of_scope_paths_message(staged_after - allowed_paths)}; "
                     "include them in `paths`, or unstage them",
                 )
             previous = self._expected_head
@@ -5222,8 +5243,9 @@ class RepoGitTools:
             bound_base = self._fetch_bound_base()
             previous = self._expected_head
             conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
+            object.__setattr__(self._state, "conflict_merge", None)
+            pr_paths = frozenset()
             if conflict_resolution:
-                object.__setattr__(self._state, "conflict_merge", None)
                 merge_base = self._command((
                     "merge-base", self._scope.observed_head_sha, bound_base,
                 )).stdout.strip()
@@ -5259,7 +5281,7 @@ class RepoGitTools:
                 unmerged = self._unmerged_paths()
                 if not unmerged:
                     raise
-                if conflict_resolution and self._command((
+                if self._command((
                     "rev-parse", "--verify", "MERGE_HEAD",
                 )).stdout.strip() == bound_base:
                     object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
@@ -9223,7 +9245,10 @@ def repo_commit(
 ) -> dict[str, Any]:
     """Stage explicit paths and commit them with server-owned Git identity.
 
-    Include every staged path, including paths deleted by repo_delete_paths.
+    Include every staged path, including paths deleted by repo_delete_paths,
+    except paths Git staged from this turn's repo_merge of the verified base.
+    For that pending merge, list only paths you resolved or edited; the server
+    derives the merge paths. The 256-path limit still applies to your paths.
     Already-staged deletions are committed without trying to re-add missing files;
     Git commit evidence names the deleted paths.
     On a retained Worklink remediation turn, ``repository`` is the retained
@@ -9247,7 +9272,8 @@ def repo_merge(
     Merge the immutable observed base into the bound checkout. If it merges
     cleanly, the merge commit already exists; next call repo_push.
     On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing
-    every staged path (the merge stages auto-merged files too), then repo_push.
+    only paths you resolved or edited (Git's merge-staged paths are included
+    by the server), then repo_push.
     A pr_mergeability_conflicting scope additionally requires per-path
     repo_commit conflict_evidence. Run repo_test with no selectors; every configured
     leg of the default suite must pass at the merge commit before pushing.

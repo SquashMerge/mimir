@@ -189,7 +189,8 @@ def test_repo_merge_description_is_default_base_update_path():
     )
     assert (
         "On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing "
-        "every staged path (the merge stages auto-merged files too), then repo_push."
+        "only paths you resolved or edited (Git's merge-staged paths are included "
+        "by the server), then repo_push."
         in description
     )
 
@@ -2761,7 +2762,7 @@ def test_conflict_resolution_preserves_both_sides_records_evidence_and_pushes(
     )
     tools.execute(GitStage(("tracked.txt",)))
     assert tools.execute(GitCommit(
-        ("tracked.txt", "base-test", "head-test", "suite"), "resolve merge",
+        ("tracked.txt",), "resolve merge",
         _conflict_commit_evidence(),
     )).ok
     message = _git(lease.path, "log", "-1", "--format=%B")
