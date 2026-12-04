@@ -12722,11 +12722,12 @@ def _result_matches_policy_refusal(result: Any, refusal: "ToolPolicyRefusal") ->
 
 def _log_retained_repository_failure(tool_name: str, result: Any, repository: str,
                                      pull_request: int | None, head: str | None) -> None:
-    """Emit only bounded identifiers, never failure content or server error text."""
+    """Emit identifiers and bounded, redacted normalized request diagnostics."""
     from langchain_core.messages import ToolMessage
 
     try:
         from .event_logger import log_event_sync
+        from .redaction import redact_text
 
         code = None
         if isinstance(result, dict):
@@ -12741,9 +12742,27 @@ def _log_retained_repository_failure(tool_name: str, result: Any, repository: st
             "tests_failed", "merge_conflict", "rebase_conflict", "push_rejected",
         }:
             code = "tool_error"
+        diagnostics = {}
+        if isinstance(result, Exception):
+            # Forge tools preserve the normalized request error as their cause.
+            # Do not log response bodies, arbitrary tool payloads or Git output.
+            error = result.__cause__ or result
+            status_code = getattr(error, "status_code", None)
+            retryable = getattr(error, "retryable", None)
+            if type(retryable) is bool and (
+                status_code is None or type(status_code) is int and 400 <= status_code <= 599
+            ):
+                diagnostics = {
+                    "error": redact_text(str(error)).encode("utf-8")[:1024].decode(
+                        "utf-8", errors="ignore",
+                    ),
+                    "status_code": status_code,
+                    "retryable": retryable,
+                }
         log_event_sync(
             "repository_failure_provenance_retained", tool=tool_name,
             code=code, repository=repository, pull_request=pull_request, head=head,
+            **diagnostics,
         )
     except Exception:  # noqa: BLE001 — telemetry must not change classification
         pass
