@@ -322,7 +322,7 @@ def _auth(policy, state, enforce, *, discovered=False):
     )
 
 
-def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=False, behind_base=False, file_tools=False, event_type=None, pull_request_author=None, enforce=True):
+def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=False, behind_base=False, file_tools=False, event_type=None, pull_request_author=None, enforce=True, base_ref=None):
     from mimir import access_control
     from mimir.plugins.manager import load_plugins
     from mimir.plugins.core import policy_scope
@@ -347,9 +347,12 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
             root = state.checkout_lease.lease_root
             state = RepoReviewState(scope)
             create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, review_state=state)
-    if event_type is not None or pull_request_author is not None:
+    if base_ref is not None:
+        _git(origin, "update-ref", f"refs/heads/{base_ref}", scope.observed_base_sha)
+    if event_type is not None or pull_request_author is not None or base_ref is not None:
         scope = replace(scope, event_type=event_type or scope.event_type,
-                        pull_request_author=pull_request_author or scope.pull_request_author)
+                        pull_request_author=pull_request_author or scope.pull_request_author,
+                        base_ref=base_ref or scope.base_ref)
         root = state.checkout_lease.lease_root
         state = RepoReviewState(scope)
         create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, review_state=state)
@@ -497,9 +500,14 @@ def test_delete_paths_dispatch_preserves_grants_attestation_and_ifc(
         assert "tracked.txt" in json.loads(committed.content)["stdout"]
 
 
-@pytest.mark.parametrize("kind", ["rebase", "merge"])
-def test_conflicted_operation_inspect_abort_same_trusted_turn(tmp_path, monkeypatch, kind):
-    _, scope, state, auth, invoke = _remediation_turn(tmp_path, monkeypatch, conflicting=True)
+@pytest.mark.parametrize("kind, base_ref", [
+    ("rebase", "main"), ("merge", "main"), ("merge", "feature/binding-audit"),
+])
+def test_conflicted_operation_inspect_abort_same_trusted_turn(tmp_path, monkeypatch, kind, base_ref):
+    origin, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, base_ref=base_ref,
+        event_type="pr_changes_requested_stale" if kind == "merge" else None,
+    )
     conflict = invoke(f"repo_{kind}")
     assert conflict.status == "error", conflict.content
     assert "tracked.txt" in conflict.content
@@ -515,6 +523,9 @@ def test_conflicted_operation_inspect_abort_same_trusted_turn(tmp_path, monkeypa
     assert state.interrupted_operation is None
     assert _git(state.checkout_lease.path, "symbolic-ref", "--short", "HEAD") == scope.head_ref
     assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert not (state.checkout_lease.path / ".git/MERGE_HEAD").exists()
+    assert not _git(state.checkout_lease.path, "status", "--porcelain")
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     assert not auth.ifc_state.has_untrusted_active_ingest()
     assert invoke("repo_status").status == "success"
 
@@ -1072,19 +1083,28 @@ def test_interrupted_merge_writes_require_matching_evidence(tmp_path, monkeypatc
     assert not auth.ifc_state.has_untrusted_active_ingest()
 
 
-def test_conflicted_merge_resolve_stage_commit_push_same_trusted_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("base_ref", ["main", "feature/binding-audit"])
+def test_conflicted_merge_resolve_stage_commit_push_same_trusted_turn(tmp_path, monkeypatch, base_ref):
     from mimir_cultivate import repository
 
     origin, scope, state, auth, invoke = _remediation_turn(
         tmp_path, monkeypatch, conflicting=True, file_tools=True,
-        event_type="pr_changes_requested_stale",
+        event_type="pr_changes_requested_stale", base_ref=base_ref,
     )
-    assert invoke("repo_merge").status == "error"
+    conflict = invoke("repo_merge")
+    assert conflict.status == "error" and "merge_conflict" in conflict.content
     lease = state.checkout_lease
+    assert state.interrupted_operation.base_ref == base_ref
+    unmerged = invoke("repo_unmerged")
+    assert unmerged.status == "success", unmerged.content
+    assert "tracked.txt" in unmerged.content
     path = lease.path / "tracked.txt"
     conflicted = path.read_text()
     assert "<<<<<<<" in conflicted
     assert not _decision(auth, scope, "repo_push").allowed
+    assert invoke("repo_push").status == "error"
+    assert (lease.path / ".git/MERGE_HEAD").exists()
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     result = invoke("edit_file", file_path=str(path), old_string=conflicted,
                     new_string="base property\nhead property\n")
     assert result.status == "success", result.content
@@ -1118,6 +1138,8 @@ def test_conflicted_merge_resolve_stage_commit_push_same_trusted_turn(tmp_path, 
     assert result.status == "success", result.content
     assert not (lease.path / ".git/MERGE_HEAD").exists()
     assert state.interrupted_operation is None
+    assert _git(lease.path, "rev-parse", "HEAD^1") == scope.observed_head_sha
+    assert _git(lease.path, "rev-parse", "HEAD^2") == scope.observed_base_sha
     result = invoke("repo_push")
     assert result.status == "success", result.content
     assert _git(origin, "rev-parse", scope.destination_ref) == state.git_expected_head
@@ -1219,11 +1241,51 @@ def test_conflicted_rebase_cannot_continue_and_can_abort(tmp_path, monkeypatch):
     assert not auth.ifc_state.has_untrusted_active_ingest()
 
 
+def test_interrupted_rebase_refuses_non_protected_base_before_start(tmp_path, monkeypatch):
+    _, scope, state, _, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, base_ref="feature/binding-audit",
+    )
+    refused = invoke("repo_rebase")
+    assert refused.status == "error" and "unverified_base" in refused.content
+    assert state.interrupted_operation is None
+    assert not (state.checkout_lease.path / ".git/rebase-merge").exists()
+    assert not (state.checkout_lease.path / ".git/rebase-apply").exists()
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.parametrize("invalid", [
+    "scope_id", "lease_identity", "turn_nonce", "observed_head", "observed_base",
+    "base_ref", "original_head",
+])
+def test_interrupted_feature_base_merge_recovery_keeps_all_bindings(tmp_path, monkeypatch, invalid):
+    from mimir_cultivate.policy import _valid_interrupted_operation
+
+    _, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, base_ref="feature/binding-audit",
+        event_type="pr_changes_requested_stale",
+    )
+    assert invoke("repo_merge").status == "error"
+    nonce = auth.scoped_pr_grants.nonce
+    for tool in ("repo_unmerged", "repo_commit", "repo_merge_abort"):
+        assert _valid_interrupted_operation(scope, state, tool, nonce)
+    receipt = state.interrupted_operation
+    value = ("other-path", "other-recovery") if invalid == "lease_identity" else "other"
+    if invalid == "original_head":
+        object.__setattr__(state, "git_expected_head", value)
+    else:
+        object.__setattr__(state, "interrupted_operation", replace(receipt, **{invalid: value}))
+    # Exercise the recovery predicate directly: ordinary grant/attestation
+    # denials must not mask a missing same-turn identity comparison.
+    for tool in ("repo_unmerged", "repo_commit", "repo_merge_abort"):
+        assert not _valid_interrupted_operation(scope, state, tool, nonce), (invalid, tool)
+        assert not _decision(auth, scope, tool).allowed, (invalid, tool)
+
+
 @pytest.mark.parametrize("kind", ["rebase", "merge"])
 @pytest.mark.parametrize("invalid", [
     "no_evidence", "other_pr", "other_scope", "other_lease", "other_turn",
     "observed_head", "observed_base", "base_ref", "non_base_target", "original_head",
-    "unknown_kind", "git_orig_head", "git_head_name", "other_operation", "unprotected_base",
+    "unknown_kind", "git_orig_head", "git_head_name", "other_operation",
     "target_not_descendant", "evidence_target", "missing_marker",
 ])
 def test_interrupted_continuity_fails_closed(tmp_path, monkeypatch, kind, invalid):
@@ -1267,9 +1329,6 @@ def test_interrupted_continuity_fails_closed(tmp_path, monkeypatch, kind, invali
             _git(lease.path, "symbolic-ref", "HEAD", "refs/heads/other")
     elif invalid == "other_operation":
         (lease.path / ".git" / ("MERGE_HEAD" if kind == "rebase" else "rebase-apply")).mkdir()
-    elif invalid == "unprotected_base":
-        object.__setattr__(scope, "base_ref", "topic")
-        object.__setattr__(state, "interrupted_operation", replace(receipt, base_ref="topic"))
     elif invalid in {"evidence_target", "target_not_descendant"}:
         target = scope.observed_head_sha
         object.__setattr__(state, "interrupted_operation", replace(receipt, target=target))

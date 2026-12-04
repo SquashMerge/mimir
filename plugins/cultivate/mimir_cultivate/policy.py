@@ -751,7 +751,7 @@ def _live_scoped_pr_lease(
 
 def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interrupted=None) -> bool:
     """Add same-turn operation authority to the shared Git recovery identity."""
-    from .repository import hardened_git_command, interrupted_pr_checkout, _PROTECTED_BRANCH_REFS
+    from .repository import hardened_git_command, interrupted_pr_checkout
 
     evidence = state.interrupted_operation
     lease = state.checkout_lease
@@ -771,9 +771,11 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
             or evidence.observed_head != scope.observed_head_sha.lower()
             or evidence.observed_base != scope.observed_base_sha.lower()
             or evidence.base_ref != scope.base_ref
-            or f"refs/heads/{scope.base_ref}" not in _PROTECTED_BRANCH_REFS
             or evidence.original_head != state.git_expected_head):
         return False
+    # Recovery follows our admitted operation, including merges onto feature
+    # bases. Protected-base policy belongs at repo_rebase admission, where it
+    # guards history rewriting, not here where it could strand our own merge.
     # Escalating a limitation and reporting it must remain possible while our
     # own checkout is interrupted. These names still require the same scope,
     # lease, turn nonce and Git markers checked here, plus their ordinary action
