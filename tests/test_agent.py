@@ -3187,6 +3187,118 @@ async def test_server_session_idle_event_reaches_live_synthesis_middleware(
     assert fake_agent.handler_calls == 1, str(fake_agent.result.content)
 
 
+@pytest.mark.parametrize("enforced", [False, True], ids=["shadow", "enforced"])
+async def test_saga_session_end_after_pr_work_only_binds_synthesis_tools_and_writes_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforced: bool,
+):
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.tools import StructuredTool
+    from pydantic import PrivateAttr
+
+    from mimir.server import _session_synthesis_event
+    from mimir.session_manager import ChannelSession
+
+    task_names = (
+        "repo_checkout", "pr_checks", "pull_request_read", "pull_request_review_write",
+        "worklink_run", "shell_exec", "send_message", "operator_alert",
+    )
+    safe_names = {"memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session"}
+    executed = []
+    boundaries = []
+
+    def task_tool(name):
+        def execute():
+            executed.append(name)
+            return "task executed"
+        return StructuredTool.from_function(execute, name=name, description=name)
+
+    def end_session(session_id: str, summary: str) -> str:
+        boundaries.append((session_id, summary))
+        return "boundary recorded"
+
+    class SynthesisModel(BaseChatModel):
+        _bound: list[str] = PrivateAttr(default_factory=list)
+        _seen: list[list[str]] = PrivateAttr(default_factory=list)
+        _results: list[ToolMessage] = PrivateAttr(default_factory=list)
+
+        @property
+        def _llm_type(self):
+            return "synthesis-regression"
+
+        def bind_tools(self, tools, **kwargs):
+            self._bound = [tool.name for tool in tools]
+            return self
+
+        def _generate(self, messages, **kwargs):
+            self._seen.append(list(self._bound))
+            self._results = [m for m in messages if isinstance(m, ToolMessage)]
+            if len(self._seen) == 1:
+                assert "Reviewed PR #1512" in messages[-1].text
+                calls = [{"name": name, "args": {}, "id": name, "type": "tool_call"}
+                         for name in task_names]
+                response = AIMessage(content="", tool_calls=calls)
+            elif len(self._seen) == 2:
+                response = AIMessage(content="", tool_calls=[
+                    {"name": "write_file", "id": "capture", "args": {
+                        "file_path": "memory/channels/poller:github-activity/session.md",
+                        "content": "Review completed; do not resume PR work.",
+                    }},
+                    {"name": "saga_end_session", "id": "boundary", "args": {
+                        "session_id": "saga-pr", "summary": "Reviewed PR #1512",
+                    }},
+                ])
+            else:
+                response = AIMessage(content="synthesis complete")
+            return ChatResult(generations=[ChatGeneration(message=response)])
+
+        async def _agenerate(self, messages, **kwargs):
+            return self._generate(messages, **kwargs)
+
+    agent = _build_agent(
+        tmp_path, fake_agent=_FakeAgent([AIMessage(content="Reviewed PR #1512 successfully.")]),
+        fake_saga=_FakeSaga(),
+    )
+    agent._config.access_control_enforced = enforced
+    # Persist a completed PR-work turn on the same poller channel, then place
+    # that fixture in the trusted session window consumed by synthesis.
+    await agent.run_turn(AgentEvent(
+        trigger="poller", channel_id="poller:github-activity", content="review PR #1512",
+    ))
+    turns = agent._config.turns_log
+    prior = json.loads(turns.read_text().splitlines()[-1])
+    prior.update(saga_session_id="saga-pr", integrity="trusted")
+    turns.write_text(json.dumps(prior) + "\n")
+    model = SynthesisModel()
+    agent._agent = None
+    agent._agent_model = model
+    inventory = [task_tool(name) for name in task_names]
+    inventory += [task_tool(name) for name in ("memory_get", "mimir_get_turn", "saga_feedback")]
+    inventory.append(StructuredTool.from_function(end_session, name="saga_end_session",
+                                                 description="Record session boundary."))
+    monkeypatch.setattr("mimir.tools.all_mimir_tools", lambda **kwargs: inventory)
+    monkeypatch.setattr("mimir.subagents.build_mimir_subagents", lambda **kwargs: [])
+    monkeypatch.setattr(agent, "_current_system_prompt", lambda **kwargs: "Synthesize memory.")
+    monkeypatch.setattr(agent, "_current_skill_sources", lambda: ())
+    event = _session_synthesis_event(ChannelSession(
+        channel_id="poller:github-activity", saga_session_id="saga-pr",
+        started_at=0.0, last_message_at=0.0,
+    ))
+    record = await agent.run_turn(event)
+    assert record.error is None
+    assert len(model._seen) == 3
+    assert all(set(bound) == safe_names for bound in model._seen)
+    assert executed == []
+    for name in task_names:
+        [result] = [m for m in model._results if m.tool_call_id == name]
+        assert result.status == "error"
+        assert "not a valid tool" in result.content
+    assert boundaries == [("saga-pr", "Reviewed PR #1512")]
+    assert (agent._config.home / "memory/channels/poller:github-activity/session.md").read_text() == (
+        "Review completed; do not resume PR work."
+    )
+
+
 async def test_chat_turns_share_only_bounded_human_acknowledgement(tmp_path):
     seen = []
 
@@ -5071,6 +5183,53 @@ async def test_poller_turn_classifies_only_raised_provider_failure(
     assert outcome["attempt_disposition"] == ("transient_provider" if expected else "charge")
     if expected:
         assert outcome["attempt_reason"] == expected
+
+
+@pytest.mark.parametrize("channel", ["poller:github-activity", "scheduler:morning-briefing"])
+@pytest.mark.parametrize("failure", ["429", "usage_limit", "runtime", "model_result"])
+async def test_saga_session_end_failure_never_charges_attempt(tmp_path: Path, failure: str, channel: str):
+    error_type = type("APIStatusError", (Exception,), {})
+
+    class Broken(_FakeAgent):
+        async def astream(self, *args, **kwargs):
+            if failure == "model_result":
+                yield {"messages": [AIMessage(content="", response_metadata={"is_error": True})]}
+                return
+            exc = error_type("provider rate limited") if failure == "429" else RuntimeError(
+                "provider usage limit reached" if failure == "usage_limit" else "unexpected failure",
+            )
+            if failure == "429":
+                exc.status_code = 429
+            raise exc
+
+    agent = _build_agent(tmp_path, fake_agent=Broken([]))
+    await agent.run_turn(AgentEvent(
+        trigger="saga_session_end", channel_id=channel,
+        service_principal="synthesis", source_id="previous-pr-delivery",
+        extra={"saga_session_id": "saga-pr", "poller_name": "github-activity",
+               "items": [{"number": 1512}]},
+    ))
+    [outcome] = [e for e in _read_events(tmp_path) if e["type"] == "turn_failed"]
+    assert outcome["attempt_disposition"] == "exempt_synthesis"
+    assert outcome["attempt_reason"] == "saga_session_end"
+    assert {"source_id", "poller_name", "items"}.isdisjoint(outcome)
+
+
+async def test_saga_session_end_setup_failure_never_charges_attempt(tmp_path, monkeypatch):
+    agent = _build_agent(tmp_path, fake_agent=_FakeAgent([]))
+
+    async def fail_build(*args, **kwargs):
+        raise RuntimeError("synthesis graph setup failed")
+
+    monkeypatch.setattr(agent, "_build_agent_if_needed", fail_build)
+    with pytest.raises(RuntimeError, match="synthesis graph setup failed"):
+        await agent.run_turn(AgentEvent(
+            trigger="saga_session_end", channel_id="scheduler:morning-briefing",
+            service_principal="synthesis",
+        ))
+    [outcome] = [e for e in _read_events(tmp_path) if e["type"] == "turn_failed"]
+    assert outcome["attempt_disposition"] == "exempt_synthesis"
+    assert outcome["attempt_reason"] == "saga_session_end"
 
 
 async def test_poller_turn_provider_retry_after_and_interactive_exclusion(tmp_path: Path):

@@ -1,8 +1,9 @@
-"""Per-request service tool visibility, not an execution authorization boundary.
+"""Per-request service tool visibility and synthesis-only dispatch boundary.
 
 Install after service tool providers but before BudgetGateMiddleware so unknown
 names get the bound inventory, while registered calls still reach the gate.
 The gate's own model-surface filter is ACP-only, not a service-turn modifier.
+Synthesis additionally refuses task calls here, even in shadow mode.
 """
 
 from __future__ import annotations
@@ -39,6 +40,19 @@ _TAINTED_DURABLE_TOOLS = frozenset({
     "commitment_complete", "commitment_snooze", "commitment_dismiss",
 })
 
+# A trigger-level ceiling, independent of the preceding channel's task authority
+# or plugin grants. These are the tools used by the synthesis templates: exact
+# memory reads, journal turn reads, memory capture, feedback and the boundary.
+SYNTHESIS_TOOL_NAMES = frozenset({
+    "memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session",
+})
+
+
+def _is_synthesis(context: Any) -> bool:
+    trigger = (context.get("trigger") if isinstance(context, dict)
+               else getattr(context, "trigger", None))
+    return trigger == "saga_session_end"
+
 
 def _latest_surface(_current: list[str], update: list[str]) -> list[str]:
     return update
@@ -65,7 +79,7 @@ def _tool_name(tool: Any) -> str:
 
 
 class ServiceToolSurfaceMiddleware(AgentMiddleware):
-    """Hide unavailable service operations in shadow and enforcement alike."""
+    """Hide unavailable operations and refuse synthesis task calls in both modes."""
 
     state_schema = ServiceToolSurfaceState
 
@@ -94,7 +108,8 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
 
     def _filter_request(self, request: ModelRequest) -> ModelRequest:
         context = getattr(request.runtime, "context", None)
-        if not _is_service(context):
+        synthesis = _is_synthesis(context)
+        if not _is_service(context) and not synthesis:
             return request
         service = (
             get_trusted_service_from_auth_context(context, policy=self._policy)
@@ -109,6 +124,7 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
         tools = [
             tool for tool in request.tools
             if service is not None and _tool_name(tool)
+            and (not synthesis or _tool_name(tool) in SYNTHESIS_TOOL_NAMES)
             and not (poller_tainted and _tool_name(tool) in _TAINTED_DURABLE_TOOLS)
             and (
                 (
@@ -173,13 +189,20 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
         }))
 
     def _invalid_tool(self, request: ToolCallRequest) -> ToolMessage | None:
-        if request.tool is not None or not _is_service(
-            getattr(request.runtime, "context", None),
+        context = getattr(request.runtime, "context", None)
+        synthesis_denied = (
+            _is_synthesis(context)
+            and request.tool_call["name"] not in SYNTHESIS_TOOL_NAMES
+        )
+        if not synthesis_denied and (
+            request.tool is not None or not _is_service(context)
         ):
             return None
         # This is an observational snapshot, never authority. No global inventory
         # or instance cache: concurrent invocations have independent graph state.
         names = (request.state or {}).get("service_tool_surface_names", [])
+        if synthesis_denied:
+            names = [name for name in names if name in SYNTHESIS_TOOL_NAMES]
         return ToolMessage(
             content=(f"Error: {request.tool_call['name']} is not a valid tool. "
                      f"Available tools: {', '.join(names) or '(none)'}."),

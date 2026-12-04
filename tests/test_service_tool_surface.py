@@ -451,7 +451,7 @@ def test_synthesis_surface_matches_session_boundary_gate(tmp_path, monkeypatch, 
     )
     filtered = ServiceToolSurfaceMiddleware()._filter_request(request)
     expected = [
-        "read_file", "memory_get", "saga_feedback", "saga_end_session",
+        "memory_get", "saga_feedback", "saga_end_session",
         "write_file", "mimir_get_turn",
     ]
     assert [t.name for t in filtered.tools] == expected
@@ -465,25 +465,143 @@ def test_synthesis_surface_matches_session_boundary_gate(tmp_path, monkeypatch, 
     stripped = ServiceToolSurfaceMiddleware()._filter_request(stripped_request)
     # Mutation guard: dropping the catalog/resource intersection must fail this
     # exact assertion, even though all of these tools retain profile capabilities.
-    assert [t.name for t in stripped.tools] == ["read_file", "memory_get"]
-    assert "Available tools: read_file, memory_get." in stripped.system_message.text
+    assert [t.name for t in stripped.tools] == ["memory_get"]
+    assert "Available tools: memory_get." in stripped.system_message.text
 
-    # Catalog OPEN still applies to profile tools, but not to tools outside it.
+    # Catalog OPEN cannot widen the fixed synthesis ceiling.
     open_granted_service = replace(
         stripped_service, capabilities=(*stripped_service.capabilities, "explicit_open"),
     )
     opened = ServiceToolSurfaceMiddleware()._filter_request(request.override(
         runtime=Runtime(context=auth(open_granted_service, enforcement_enabled=enforce)),
     ))
-    assert [t.name for t in opened.tools] == ["read_file", "memory_get", "explicit_open"]
+    assert [t.name for t in opened.tools] == ["memory_get"]
 
-    # The read_file exception remains visible for the turn's own evicted artifacts.
+    # Argument authorization remains the gate's job; the synthesis surface is
+    # narrower still and does not expose read_file or extra OPEN grants.
     for name in ("memory_query", "file_search", "commitment_list", "write_todos", "explicit_open"):
         decision = ToolRegistry().authorize_tool(
             name, auth(service, enforcement_enabled=enforce), enforce=enforce,
         )
         assert decision.allowed is False
         assert decision.reason == "session_boundary_capability_denied"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("name", [
+    "repo_checkout", "pr_checks", "pull_request_read", "operator_alert",
+    "send_message", "shell_exec", "worklink_run", "task", "unknown_tool",
+])
+async def test_synthesis_refuses_registered_task_calls_before_execution(
+    tmp_path, asynchronous, name,
+):
+    service = builtin_trigger_service_principal("session-boundary", tmp_path)
+    request = ToolCallRequest(
+        tool_call={"name": name, "args": {}, "id": "task-call", "type": "tool_call"},
+        tool=tools(name)[0],
+        # A stale/full observational inventory cannot authorize dispatch.
+        state={"service_tool_surface_names": [name, "memory_get"]},
+        runtime=Runtime(context=auth(service)),
+    )
+    executed = []
+
+    def handler(actual):
+        executed.append(actual)
+        return ToolMessage(content="executed", tool_call_id="task-call")
+
+    async def ahandler(actual):
+        return handler(actual)
+
+    middleware = ServiceToolSurfaceMiddleware()
+    result = (await middleware.awrap_tool_call(request, ahandler) if asynchronous else
+              middleware.wrap_tool_call(request, handler))
+    assert executed == []
+    assert result.status == "error"
+    assert result.content == (
+        f"Error: {name} is not a valid tool. Available tools: memory_get."
+    )
+
+
+def test_synthesis_trigger_ceiling_survives_broadened_service_grants(tmp_path):
+    service = builtin_trigger_service_principal("session-boundary", tmp_path)
+    service = replace(
+        service, authority_profile="",
+        capabilities=(*service.capabilities, "read_file", "send_message"),
+        readable_domains=(*service.readable_domains, "filesystem"),
+        sink_destinations=(*service.sink_destinations, "message"),
+    )
+    request = ModelRequest(
+        model=RecordingModel(), messages=[],
+        tools=tools("memory_get", "read_file", "send_message", "web_search"),
+        runtime=Runtime(context=auth(service)),
+    )
+    assert [t.name for t in ServiceToolSurfaceMiddleware()._filter_request(request).tools] == [
+        "memory_get",
+    ]
+
+
+@pytest.mark.parametrize("context", [
+    auth(trigger="saga_session_end"),
+    {"trigger": "saga_session_end"},
+])
+def test_synthesis_missing_service_carrier_does_not_expose_task_tools(context):
+    request = ModelRequest(
+        model=RecordingModel(), messages=[], tools=tools(*INVENTORY),
+        runtime=Runtime(context=context),
+    )
+    assert ServiceToolSurfaceMiddleware()._filter_request(request).tools == []
+
+
+@pytest.mark.usefixtures("middleware_event_logger")
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_synthesis_memory_write_still_obeys_untrusted_ingest(
+    tmp_path, monkeypatch, asynchronous, enforce,
+):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    service = builtin_trigger_service_principal("session-boundary", tmp_path)
+    labels = InformationFlowLabels(sources=(SourceLabel(
+        principal="external", domain="web", resource_id="external-pr-comment",
+        bridge_instance="test", sensitivity="public",
+        authorized_principals=frozenset({"external"}),
+        integrity="untrusted", integrity_effect="active_ingest",
+    ),))
+    context = auth(
+        service, channel_id="poller:github-activity", enforcement_enabled=enforce,
+        ifc_labels=labels, ifc_state=InformationFlowState(labels=labels),
+    )
+    write = tools("write_file")[0]
+    surface = ServiceToolSurfaceMiddleware()
+    model_request = ModelRequest(
+        model=RecordingModel(), messages=[], tools=[write],
+        runtime=Runtime(context=context),
+    )
+    assert [t.name for t in surface._filter_request(model_request).tools] == ["write_file"]
+    request = ToolCallRequest(
+        tool_call={"name": "write_file", "id": "capture", "type": "tool_call",
+                   "args": {"file_path": "memory/channels/poller:github-activity/session.md",
+                            "content": "untrusted note"}},
+        tool=write, state={}, runtime=Runtime(context=context),
+    )
+    executed = []
+
+    def handler(actual):
+        executed.append(actual)
+        return ToolMessage(content="written", tool_call_id="capture")
+
+    async def ahandler(actual):
+        return handler(actual)
+
+    gate = BudgetGateMiddleware()
+
+    async def agate(actual):
+        return await gate.awrap_tool_call(actual, ahandler)
+
+    result = (await surface.awrap_tool_call(request, agate) if asynchronous else
+              surface.wrap_tool_call(request, lambda actual: gate.wrap_tool_call(actual, handler)))
+    assert executed == []
+    assert result.status == "error"
+    assert "untrusted" in result.content
 
 
 def test_non_synthesis_surface_keeps_open_and_resource_checks(monkeypatch):
