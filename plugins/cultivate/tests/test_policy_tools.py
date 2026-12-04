@@ -25,8 +25,8 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     oracle = json.loads((Path(__file__).parents[3] / "tests/fixtures/plugin_core_policy_baseline.json").read_text())
     tables = oracle["tables"]
     selected = load_plugins(enable="cultivate").policy
-    assert len(CODING_TOOLS) == 46
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "repo_format", "pr_mark_ready"}:
+    assert len(CODING_TOOLS) == 47
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "repo_format", "repo_exec", "pr_mark_ready"}:
         after = selected.tools[name]
         before = oracle["descriptors"][name]
         assert after.owner == "cultivate"
@@ -91,7 +91,7 @@ def test_selected_cultivate_matches_frozen_pre_extraction_policy(monkeypatch, tm
     _prepare_inputs(home, monkeypatch)
     with policy_scope(selected):
         extracted = _extractor_results(home)
-    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "repo_format", "pr_mark_ready"}:
+    for name in CODING_TOOLS - {"repo_restore_file", "repo_file_at_revision", "repo_delete_paths", "package_compare", "repo_format", "repo_exec", "pr_mark_ready"}:
         assert json.loads(_canonical(extracted[name], home)) == oracle["extractor_results"][name], name
 
 

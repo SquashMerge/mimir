@@ -9124,6 +9124,140 @@ class _PRFormatterCheckout:
         os.close(self._fd)
 
 
+class _PRExecCheckout(_PRFormatterCheckout):
+    """The same pinned live-lease boundary, with project networking enabled."""
+
+    _pr_exec = True
+
+
+async def _exec_in_lease(
+    state: RepoReviewState, argv: tuple[str, ...], timeout_s: float, *, auth_context: Any,
+) -> dict[str, Any]:
+    from mimir.access_control import _valid_scoped_pr_grant
+    from mimir.plugins.core import selected_policy_registry
+    from .policy import _valid_interrupted_operation
+    from .worklink.jobs import repository_job_admission
+
+    git = RepoGitTools(state, auth_context=auth_context, enforce=True)
+    git._require("repo_exec", RepoPRAction.WRITE)
+    if (getattr(auth_context, "trigger", None) == "saga_session_end"
+            or getattr(getattr(auth_context, "service_authority", None), "canonical", None) == "synthesis"):
+        raise GitRefusal("scope_action_denied", "repo_exec is unavailable to synthesis turns")
+    if getattr(getattr(auth_context, "ifc_state", None), "has_untrusted_active_ingest", lambda: True)():
+        raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
+    scope = state.action_scope
+    protocol = selected_policy_registry().scoped_actions.get("cultivate")
+    if not _valid_scoped_pr_grant(
+        auth_context, "cultivate", RepoPRAction.WRITE, protocol, scope, state, tool_name="repo_exec",
+    ):
+        raise GitRefusal("scope_action_denied", "repo_exec requires this turn's matching lease grant")
+    root = git.validated_checkout_root()
+    if git._has_in_progress_merge_or_rebase() and not _valid_interrupted_operation(
+        scope, state, "repo_exec", auth_context.scoped_pr_grants.nonce,
+    ):
+        raise GitRefusal("exec_git_operation_pending", "finish or abort the unrelated Git operation")
+    if (not isinstance(argv, tuple) or not argv or len(argv) > 1024
+            or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+            or not argv[0] or sum(len(arg.encode()) for arg in argv) > 32768):
+        raise GitRefusal("exec_invalid_argv", "repo_exec requires bounded nonempty argv, not a shell string")
+    import math
+
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s) or timeout_s <= 0):
+        raise GitRefusal("exec_invalid_timeout", "timeout_s must be positive and finite")
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if not home:
+        raise GitRefusal("exec_not_configured", "MIMIR_HOME is required")
+    record = RepositoryInventory.load(Path(home) / "repositories.yaml").repository(state.repo)
+    if record is None or record.mode != "rw":
+        raise GitRefusal("exec_not_configured", "repo_exec requires a configured writable repository")
+    limit = min(timeout_s, max((suite.timeout_s for suite in record.test_suites), default=_TIMEOUT_SECONDS))
+    config = WorklinkConfig.load(Path(home) / "worklink.yaml")
+    toolchain = dict(config.backend_settings.get("opencode", {}).get("test_env", {}))
+    from .worklink.backends.opencode import validate_test_env
+
+    validate_test_env(toolchain)
+    identifier = str(uuid.uuid4())
+    environment = {
+        **base_worker_environment(identifier), "PATH": _PATH, "CI": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+        **_deployment_sccache_env(), **toolchain,
+    }
+    scrubber = SensitiveMaterialScrubber(source_paths=(home,))
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if os.environ.get(key):
+            scrubber.add_scalar(os.environ[key])
+    if any(scrubber.contains_sensitive(value) for value in (*argv, *environment.values())):
+        raise GitRefusal("exec_config_invalid", "command or environment contains controller material")
+    capability = _PRExecCheckout(state)
+    started = time.monotonic()
+    result = None
+    try:
+        async with repository_job_admission(environment):
+            # Admission can queue. Recheck authority and the pinned lease before
+            # handing its FD to the privileged executor.
+            if not _valid_scoped_pr_grant(
+                auth_context, "cultivate", RepoPRAction.WRITE, protocol, scope, state, tool_name="repo_exec",
+            ):
+                raise GitRefusal("scope_action_denied", "repo_exec lease grant expired while queued")
+            if auth_context.ifc_state.has_untrusted_active_ingest():
+                raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
+            git.validated_checkout_root()
+            result = await execute_contained(
+                argv, capability, environment, (), identifier=identifier,
+                timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
+                scrubber=scrubber, retirement="contained_process_tree",
+            )
+        git.validated_checkout_root()
+        return {
+            "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
+            "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
+            "output_overflow": result.output_overflow, "timeout_s": limit,
+            "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
+            "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
+        }
+    finally:
+        capability.close()
+        await safe_log_event(
+            "repo_exec", repository=state.repo, pull_request=state.pr_number,
+            argv=[_safe_output(arg.encode(), scrubber, 1024)[0] for arg in argv],
+            exit_code=result.exit_code if result is not None else None,
+            duration_s=time.monotonic() - started,
+        )
+
+
+@tool
+async def repo_exec(
+    repository: str, pull_request: int, argv: tuple[str, ...], timeout_s: float = 300,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Run project argv in this turn's PR lease as credential-free worklink.
+
+    Requires repo.write and a trusted remediation turn. No shell-string parsing,
+    snapshot, staging, commit, push or forge client. Edits (including partial
+    output on failure) stay in place: inspect repo_status/repo_diff, then use
+    repo_commit. Timeout is capped by configured repository suite limits.
+    """
+    if _retained_scope(runtime, repository, pull_request) is not None:
+        raise _retained_refusal("repo_exec")
+    state = _state(runtime, repository, pull_request)
+    context = getattr(runtime, "context", None)
+    from mimir.access_control import pr_checkout_lease_attestation
+
+    try:
+        with hold_pr_checkout_lease(state.checkout_lease):
+            attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
+            if not attestation.ok:
+                raise LeaseAttestationRefusal(attestation.reason)
+            result = await _exec_in_lease(state, argv, timeout_s, auth_context=context)
+            _publish_attested_lease_result(runtime, state)
+            return result
+    except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
+        _publish_attested_lease_result(runtime, state)
+        code = getattr(exc, "code", "exec_unavailable")
+        raise ToolPolicyRefusal(f"repository exec rejected ({code}): {_redact_git_output(str(exc))}") from None
+
+
 async def _format_in_lease(
     state: RepoReviewState, *, auth_context: Any, runner: ContainedRunner | None = None,
 ) -> dict[str, Any]:
@@ -9743,6 +9877,7 @@ REPO_TOOLS = tuple(_bind_injected_runtime(repo_tool) for repo_tool in (
     repo_fetch,
     repo_status,
     repo_test,
+    repo_exec,
     repo_format,
     repo_diff,
     repo_file_at_revision,

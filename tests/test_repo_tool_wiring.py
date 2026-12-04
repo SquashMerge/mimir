@@ -179,10 +179,11 @@ def test_repo_enforcement_state_preserves_explicit_flag() -> None:
 
 
 @pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("tool_name", ["repo_test", "repo_exec"])
 def test_repo_test_registry_vetoes_untrusted_checkout_even_in_shadow(
-    enforce: bool, selected_repo_policy,
+    enforce: bool, selected_repo_policy, tool_name: str,
 ) -> None:
-    scope = _scope(RepoPRAction.INSPECT, RepoPRAction.TEST)
+    scope = _scope(RepoPRAction.INSPECT, RepoPRAction.TEST, RepoPRAction.WRITE)
     context = _auth(scope)
     source = SourceLabel(
         principal="external-author", domain="repository",
@@ -199,16 +200,28 @@ def test_repo_test_registry_vetoes_untrusted_checkout_even_in_shadow(
     context = replace(
         context, ifc_labels=labels, ifc_state=InformationFlowState(labels),
         enforcement_enabled=False,
-        service_authority=replace(context.service_authority, capabilities=("repo_test",)),
+        service_authority=replace(context.service_authority, capabilities=(tool_name,)),
     )
     decision = ToolRegistry().authorize_tool(
-        "repo_test", context, enforce=enforce,
+        tool_name, context, enforce=enforce,
         arguments={"repository": "owner/repo", "pull_request": 7},
     )
     assert decision.allowed is False
     assert decision.is_shadow_decision is False
     assert decision.reason == "write_blocked_by_untrusted_ingest"
     assert decision.refusal_detail == access_control._tainted_write_refusal()
+
+
+def test_repo_exec_wiring_exposes_argv_but_no_execution_authority(selected_repo_policy):
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from mimir_cultivate.repository import REPO_TOOLS
+
+    tool = next(tool for tool in REPO_TOOLS if tool.name == "repo_exec")
+    schema = convert_to_openai_tool(tool)["function"]["parameters"]
+    assert set(schema["properties"]) == {"repository", "pull_request", "argv", "timeout_s"}
+    assert schema["properties"]["argv"]["type"] == "array"
+    assert schema["properties"]["argv"]["items"]["type"] == "string"
+    assert selected_repo_policy.tools["repo_exec"].typed_action == RepoPRAction.WRITE
 
 
 @pytest.mark.asyncio

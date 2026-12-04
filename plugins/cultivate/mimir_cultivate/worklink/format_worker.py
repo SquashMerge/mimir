@@ -91,6 +91,17 @@ def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]
     libseccomp denies socket creation (including Unix sockets and socketpair),
     inherited across exec/fork. Missing kernel/library support refuses execution.
     """
+    _restrict_live_checkout(checkout_fd, home, environment, project=False)
+
+
+def restrict_pr_execution(checkout_fd: int, home: Path, environment: dict[str, str]) -> None:
+    """Live project commands keep Git protection but may use network/tool caches."""
+    _restrict_live_checkout(checkout_fd, home, environment, project=True)
+
+
+def _restrict_live_checkout(
+    checkout_fd: int, home: Path, environment: dict[str, str], *, project: bool,
+) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     abi = libc.syscall(444, 0, 0, 1)  # landlock_create_ruleset(VERSION)
     if abi < 3:
@@ -134,6 +145,18 @@ def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]
             finally:
                 os.close(fd)
         allow_path(home, handled)
+        if project:
+            # Only operator-validated toolchain/cache paths, never arbitrary
+            # worker environment paths or the controller's home.
+            from .backends.opencode import validate_test_env
+
+            writable = {key: environment[key] for key in (
+                "CARGO_HOME", "RUSTUP_HOME", "SCCACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+                "PLAYWRIGHT_BROWSERS_PATH",
+            ) if key in environment}
+            validate_test_env(writable)
+            for path in writable.values():
+                allow_path(Path(path), handled)
         lock = environment.get("MIMIR_HEAVY_LOCK_FILE")
         if lock:
             from ..contained_execution import heavy_lock_environment
@@ -144,6 +167,8 @@ def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]
             raise OSError(ctypes.get_errno(), "formatter Landlock enforcement refused")
     finally:
         os.close(ruleset)
+    if project:
+        return
     seccomp = ctypes.CDLL("libseccomp.so.2", use_errno=True)
     seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
     seccomp.seccomp_init.restype = ctypes.c_void_p
