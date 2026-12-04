@@ -3533,15 +3533,10 @@ def test_heartbeat_consumed_base_refreshes_without_repinning_checkout(
     client.snapshot_author = "reviewer"
     _configure_live_review(monkeypatch, client)
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
-    snapshot = client.get_pull_request_snapshot("owner/repo", 17)
-    # Contract with #2301: issuance resolves the live base, not a PR's creation
-    # snapshot. Its live-tip implementation is intentionally outside this leaf.
+    # #2301: issuance resolves the live base branch tip, never the PR's lazily
+    # refreshed base.sha. The snapshot keeps its old base throughout this test.
     live_base = ["d" * 40]
-
-    def live_snapshot(repo, number):
-        return replace(snapshot, base_sha=live_base[0])
-
-    monkeypatch.setattr(client, "get_pull_request_snapshot", live_snapshot)
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *args: live_base[0])
     context = _production_auth_context(tmp_path, "scheduled_tick")
     previous = resolve_review_state_for_context(context, "owner/repo", 17)
     if source == "registry":

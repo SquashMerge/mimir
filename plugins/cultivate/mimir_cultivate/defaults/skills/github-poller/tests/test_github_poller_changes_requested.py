@@ -111,6 +111,15 @@ def _patch_api(
         return prs
 
     monkeypatch.setattr(poller, "_gh_api", fake_api)
+    # The reminder series is keyed on the live base tip (#2301 + #2306). These
+    # fixtures model it as each ref-less ``_pr()``'s recorded base, read live
+    # so a test can advance it; PRs with a ref keep the package-wide stub.
+    ref_less = [pr for pr in prs if not (pr.get("base") or {}).get("ref")]
+    if ref_less:
+        monkeypatch.setattr(
+            poller, "_base_branch_tip",
+            lambda repo, ref, token: "b" * 40 if ref else ref_less[0]["base"]["sha"],
+        )
 
 
 def _recovery_entry(

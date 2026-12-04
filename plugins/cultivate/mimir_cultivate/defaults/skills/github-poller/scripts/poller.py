@@ -2933,7 +2933,6 @@ def _check_own_changes_requested(
             continue
         number = pr.get("number")
         head_sha = (pr.get("head") or {}).get("sha") or ""
-        base_sha = (pr.get("base") or {}).get("sha") or ""
         if not number or not head_sha:
             continue
         key = str(number)
@@ -2987,6 +2986,15 @@ def _check_own_changes_requested(
         }
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
+        # The consumed base is the live branch tip, never the PR's lazily
+        # refreshed base.sha (#2301). It keys the attempt series (#2306), the
+        # diff-since-review check and the event. Without it, defer: keep the
+        # cursor untouched and charge nothing.
+        base_sha = _base_branch_tip(repo, (pr.get("base") or {}).get("ref"), token)
+        if base_sha is None:
+            if key in prior:
+                new[key] = prior[key]
+            continue
         # Stale only when no commits landed after the newest blocking
         # review. An unknown head-commit date (API hiccup) counts as
         # stale; the elapsed-time floor bounds reminders during hiccups.
@@ -3209,12 +3217,6 @@ def _check_own_changes_requested(
             prior_attempts = 0
             recovery_after = observed_at_iso if recovery_available else ""
 
-        event_base_sha = _base_branch_tip(repo, (pr.get("base") or {}).get("ref"), token)
-        if event_base_sha is None:
-            # Do not consume an attempt or fall back to the recorded PR base.
-            if key in prior:
-                new[key] = prior[key]
-            continue
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
@@ -3240,7 +3242,7 @@ def _check_own_changes_requested(
             head_remote="origin",
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
-            base_sha=event_base_sha,
+            base_sha=base_sha,
             reviewers=sorted(blocking),
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,

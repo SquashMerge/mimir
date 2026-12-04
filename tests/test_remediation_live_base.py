@@ -138,6 +138,7 @@ def test_reminder_defers_unchanged_without_tip_then_recovers(
     }
     prior = {"42": {
         "head_sha": pr["head"]["sha"],
+        "base_sha": "c" * 40,  # The live tip this series was charged against (#2306).
         "last_reminded_at": "2026-12-03T10:00:00Z",
         "attempts": 1,
         "rearmed_at": "2026-12-02T10:00:00Z",
@@ -191,6 +192,7 @@ def test_reminder_defers_unchanged_without_tip_then_recovers(
     assert event["attempt"] == expected_attempt
     assert recovered == {"42": {
         "head_sha": pr["head"]["sha"],
+        "base_sha": "c" * 40,
         "last_reminded_at": next_tick.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "attempts": expected_attempt,
         **({"rearmed_at": original["42"]["rearmed_at"]} if has_prior else {}),
