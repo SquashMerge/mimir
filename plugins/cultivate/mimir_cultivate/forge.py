@@ -1842,14 +1842,26 @@ def _resolve_heartbeat_git_state(
     )
 
     if not is_configured_github_repo(repository):
-        raise ToolPolicyRefusal("heartbeat_repository_denied: repository is not configured")
+        raise ToolPolicyRefusal(
+            "heartbeat_repository_denied: repository is not configured; "
+            "operator action required: configure the repository"
+        )
     if type(pull_request) is not int or pull_request < 1:
-        raise ToolPolicyRefusal("heartbeat_pr_invalid: pull_request must be a positive integer")
+        raise ToolPolicyRefusal(
+            "heartbeat_pr_invalid: pull_request must be a positive integer; "
+            "operator action required: select a valid pull request"
+        )
     login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
     if not login:
-        raise ToolPolicyRefusal("heartbeat_identity_missing: MIMIR_GITHUB_SELF_LOGIN is empty")
+        raise ToolPolicyRefusal(
+            "heartbeat_identity_missing: MIMIR_GITHUB_SELF_LOGIN is empty; "
+            "operator action required: configure the verified GitHub identity"
+        )
     if not can_resolve_forge_review_scope(context, stage="fetch"):
-        raise ToolPolicyRefusal("heartbeat_authority_denied: trusted pr_metadata capability required")
+        raise ToolPolicyRefusal(
+            "heartbeat_authority_denied: trusted pr_metadata capability required; "
+            "operator action required: configure trusted heartbeat authority"
+        )
     cache = context.server_discovered_pr_states
     registry = context.repo_pr_scope_registry
     existing = cache.resolve(repository, pull_request) if cache is not None else None
@@ -1859,13 +1871,18 @@ def _resolve_heartbeat_git_state(
         existing.action_scope.pull_request_author != login
         or existing.action_scope.principal != login
     ):
-        raise ToolPolicyRefusal("heartbeat_other_author: cached scope is not authored by the configured identity")
+        raise ToolPolicyRefusal(
+            "heartbeat_other_author: cached scope is not authored by the configured identity; "
+            "operator action required: select the configured identity's own PR"
+        )
     try:
         snapshot = _client_for_repository(repository).get_pull_request_snapshot(
             repository.lower(), pull_request,
         )
     except ForgeError as exc:
-        raise ToolException(f"heartbeat_pr_unverified: {exc}") from exc
+        raise ToolException(
+            f"heartbeat_pr_unverified: {exc}; retry on the next heartbeat with a live provider snapshot"
+        ) from exc
     from mimir.models import NormalizedPullRequestSnapshot
 
     if (
@@ -1876,21 +1893,37 @@ def _resolve_heartbeat_git_state(
         or snapshot.number != pull_request
         or snapshot.state != "open"
     ):
-        raise ToolPolicyRefusal("heartbeat_pr_invalid: provider must report the requested open PR")
+        raise ToolPolicyRefusal(
+            "heartbeat_pr_invalid: provider must report the requested open PR; "
+            "operator action required: select a valid open pull request"
+        )
     if snapshot.author != login:
-        raise ToolPolicyRefusal("heartbeat_other_author: PR is not authored by the configured identity")
+        raise ToolPolicyRefusal(
+            "heartbeat_other_author: PR is not authored by the configured identity; "
+            "operator action required: select the configured identity's own PR"
+        )
     scope = create_server_discovered_heartbeat_scope(
         repository, snapshot, event_type="heartbeat_pr_maintenance",
     )
     if scope is None:
-        raise ToolPolicyRefusal("heartbeat_pr_invalid: provider refs or configured repository binding are invalid")
+        raise ToolPolicyRefusal(
+            "heartbeat_pr_invalid: provider refs or configured repository binding are invalid; "
+            "operator action required: repair the repository binding or select valid PR refs"
+        )
     if existing is not None:
         # Never re-pin a live checkout after the provider advances. Git publication
         # also checks the remote ref, closing the race after this API observation.
         refusal = heartbeat_cached_scope_refusal(existing.action_scope, scope)
         if refusal is not None:
             raise ToolPolicyRefusal(refusal)
-        return existing
+        # A live checkout keeps its turn-start base and all lease/evidence pins.
+        # Effect-time base verification will refuse a race; a later heartbeat
+        # gets a new state, never a re-pinned lease. Before checkout it is safe
+        # to consume the freshly issued base without carrying old state forward.
+        if existing.checked_out or existing.action_scope.observed_base_sha == scope.observed_base_sha:
+            return existing
+        if isinstance(cache, ServerDiscoveredPRStates):
+            return cache.refresh_heartbeat_base(existing, scope)
     state = RepoReviewState(scope)
     return cache.remember(state) if cache is not None else state
 
