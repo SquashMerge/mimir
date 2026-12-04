@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import hmac
 import json
@@ -70,10 +71,23 @@ class LocalJobSlot:
         self.tier = tier
         self.position = 0
         self.closed = False
+        # A broker can retire/die between connect and ready. Retry the complete
+        # handshake with a NEW socket, not just connect on the failed transport.
+        # Never change namespaces or kill an unresponsive owner: either could
+        # admit extra work while that owner's existing slots are still in use.
+        for attempt in range(2):
+            try:
+                self._connect(key)
+                return
+            except (OSError, ValueError):
+                if attempt == 1:
+                    raise
+
+    def _connect(self, key: str) -> None:
         self.connection = socket.socket(socket.AF_UNIX)
-        self.connection.settimeout(3)
         endpoint = "\0wl-local-jobs-" + key
         try:
+            self.connection.settimeout(3)
             try:
                 self.connection.connect(endpoint)
             except ConnectionRefusedError:
@@ -84,7 +98,7 @@ class LocalJobSlot:
                      "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
                      "local_scheduler_main()", key],
                     env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 )
                 _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
                                      if process.poll() is None]
@@ -92,21 +106,31 @@ class LocalJobSlot:
                 if identity is not None:
                     _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
                 deadline = time.monotonic() + 3
-                while True:
-                    try:
-                        self.connection.connect(endpoint)
-                        break
-                    except ConnectionRefusedError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.01)
+                try:
+                    while True:
+                        try:
+                            self.connection.connect(endpoint)
+                            break
+                        except ConnectionRefusedError:
+                            status = broker.poll()
+                            if status not in {None, 0}:
+                                diagnostic = broker.stderr.read(2048).decode("utf-8", "replace")
+                                raise OSError(
+                                    f"local scheduler startup exited {status}: {diagnostic}"
+                                ) from None
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                finally:
+                    broker.stderr.close()
             self.stream = self.connection.makefile("rwb", buffering=0)
-            self.stream.write((tier + "\n").encode())
+            self.stream.write((self.tier + "\n").encode())
             if self.stream.readline(128) != b"ready\n":
                 raise ValueError("local scheduler refused admission")
         except BaseException:
             if hasattr(self, "stream"):
                 self.stream.close()
+                del self.stream
             self.connection.close()
             raise
 
@@ -175,9 +199,11 @@ async def _serve_local_scheduler(key: str) -> None:
     scheduler = LocalScheduler()
     try:
         server = await asyncio.start_unix_server(scheduler.accept, "\0wl-local-jobs-" + key, limit=1024)
-    except OSError:
+    except OSError as exc:
         # Concurrent first clients can both spawn; only the socket owner serves.
-        return
+        if exc.errno == errno.EADDRINUSE:
+            return
+        raise
     async with server:
         while True:
             scheduler.activity.clear()
@@ -189,7 +215,15 @@ async def _serve_local_scheduler(key: str) -> None:
 
 
 def local_scheduler_main() -> None:
-    asyncio.run(_serve_local_scheduler(sys.argv[1]))
+    try:
+        asyncio.run(_serve_local_scheduler(sys.argv[1]))
+    except (OSError, ValueError) as exc:
+        from mimir.redaction import redact_text
+
+        # Put the cause first, not behind a traceback which can fill the startup
+        # pipe or push the useful diagnostic outside the parent's bounded read.
+        print(redact_text(f"{type(exc).__name__}: {exc}")[:1024], file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 def command_allowed(policy: list[str], argv: list[str]) -> bool:

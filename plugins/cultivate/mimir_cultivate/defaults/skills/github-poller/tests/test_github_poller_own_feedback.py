@@ -316,6 +316,7 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
     pr["head"]["ref"] = fixture_scope.destination_ref.removeprefix("refs/heads/")
     pr["head"]["sha"] = fixture_scope.observed_head_sha
     pr["base"]["sha"] = fixture_scope.observed_base_sha
+    monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: fixture_scope.observed_base_sha)
     emitted = _drive(monkeypatch, tmp_path, capsys, [_feedback(kind)], pr=pr)
     [payload] = [item for item in emitted if "prompt" in item]
     assert "First call repo_checkout(" in payload["prompt"]

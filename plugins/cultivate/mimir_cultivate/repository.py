@@ -33,6 +33,7 @@ _TEST_LEG_ENV_VALUE = re.compile(r"[A-Za-z0-9_,.-]{0,64}", re.ASCII)
 _RUST_TEST_LEG_ENV_NAMES = frozenset({
     "RUSTUP_HOME", "CARGO_HOME", "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
 })
+_SCCACHE_WRAPPER = "/usr/local/bin/sccache"
 
 
 @dataclass(frozen=True)
@@ -5858,6 +5859,78 @@ class _ResolvedTestLeg:
     ci_gated: bool = False
 
 
+def _rust_test_leg(command: tuple[str, ...], env: dict[str, str]) -> bool:
+    """Rust means cargo argv[0], or an explicitly configured Rust toolchain home."""
+    return Path(command[0]).name == "cargo" or bool({"CARGO_HOME", "RUSTUP_HOME"} & env.keys())
+
+
+def _report_sccache_ignored(reason: str) -> None:
+    from mimir.event_logger import log_event_sync
+
+    try:
+        log_event_sync("repo_test_sccache_ignored", reason_code=reason, level="warning")
+    except Exception:  # noqa: BLE001 — telemetry must not prevent ignoring an unsafe default
+        log.warning("repo_test_sccache_ignored: %s", reason)
+
+
+def _deployment_sccache_env() -> dict[str, str]:
+    """Inherit only deployment defaults, never discover wrappers in a checkout/PATH."""
+    wrapper = os.environ.get("RUSTC_WRAPPER")
+    if not wrapper:
+        return {}
+    path = Path(wrapper)
+    try:
+        valid = (
+            wrapper == _SCCACHE_WRAPPER
+            and path.is_absolute()
+            and path.resolve(strict=True) == path
+            and path.is_file()
+            and os.access(path, os.X_OK)
+        )
+    except (OSError, RuntimeError, ValueError):
+        valid = False
+    if not valid:
+        # Do not copy an untrusted path into telemetry.
+        _report_sccache_ignored("invalid_wrapper")
+        return {}
+    directory = os.environ.get("SCCACHE_DIR")
+    if directory is None:
+        return {}
+    from .worklink.backends.opencode import validate_test_env
+
+    try:
+        validate_test_env({"SCCACHE_DIR": directory})
+    except ValueError:
+        _report_sccache_ignored("invalid_cache_dir")
+        return {}
+    return {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+
+
+def _test_runner_started(result: CollectedExecutionResult) -> bool:
+    """Shared conservative progress check for lane and focused Rust timeouts."""
+    # Missing captured bytes cannot establish absence of test progress.
+    if result.output_overflow or result.stdout_dropped_bytes or result.stderr_dropped_bytes:
+        return True
+    output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", result.stdout + b"\n" + result.stderr)
+    return bool(re.search(
+        rb"(?m)^\s*(?:Finished\s+|Running\s+|Starting\s+\d+\s+tests|running\s+\d+\s+tests"
+        rb"|test result:|(?:PASS|FAIL|TIMEOUT)\s+|test\s+\S+\s+\.\.\."
+        rb"|[.FsxXE]+(?:\s|$))"
+        rb"|^.*\b(?:PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)\b"
+        rb"|^\s*\S+\.py(?:::\S+)?\s+[.FsxXE]+(?:\s|$)"
+        rb"|\[\s*\d+%\]|\b\d+\s+(?:passed|failed|skipped|errors?)\b", output,
+    ))
+
+
+def _rust_compile_timeout(
+    selected: tuple[str, ...], leg: _ResolvedTestLeg, result: CollectedExecutionResult,
+) -> bool:
+    if not selected or not _rust_test_leg(leg.command, dict(leg.env)):
+        return False
+    output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", result.stdout + b"\n" + result.stderr)
+    return bool(re.search(rb"(?m)^\s*Compiling\s+\S+", output)) and not _test_runner_started(result)
+
+
 def _focused_rust(selected: tuple[str, ...], legs: tuple[_ResolvedTestLeg, ...]) -> bool:
     # Setup steps (#2287) are never test legs; classify only the test legs.
     test_legs = [leg for leg in legs if not leg.is_setup]
@@ -6120,6 +6193,8 @@ def _resolve_test_leg(
             "configured test runner is unavailable",
             execution_started=False,
         )
+    if _rust_test_leg(tuple(words), dict(leg.env)):
+        leg_env.update(_deployment_sccache_env())
     leg_env.update(leg.env)
     # rustup dispatches by argv[0]. Validate the resolved target above, but keep
     # the cargo proxy name for fixed-PATH/absolute invocations (never relax the
@@ -6628,6 +6703,43 @@ def _repo_test_failure_detail(exc: BaseException) -> str:
     return "other:" + re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
 
 
+_COMPILE_SCHEDULER_FAILURES = 0
+_COMPILE_SCHEDULER_ALERT_AFTER = 3
+
+
+async def _compile_scheduler_failed(
+    exc: BaseException, scrubber: SensitiveMaterialScrubber, *, repository: str, issue: int,
+) -> str:
+    """Keep diagnosis safe for both the agent and the operator notification."""
+    global _COMPILE_SCHEDULER_FAILURES
+    _COMPILE_SCHEDULER_FAILURES += 1
+    failures = _COMPILE_SCHEDULER_FAILURES
+    # Redact BEFORE bounding, including credentials spanning the truncation edge.
+    detail = " ".join(_redact_git_output(
+        scrubber.scrub_text(f"{type(exc).__name__}: {exc}")
+    ).split())[:512]
+    await safe_log_event(
+        "repo_test_scheduler_unavailable", detail=detail, failures=failures,
+        repository=repository, pull_request=issue,
+    )
+    if failures % _COMPILE_SCHEDULER_ALERT_AFTER == 0:
+        from mimir.tools.operator_alert import send_operator_notice
+
+        try:
+            delivered = await send_operator_notice(
+                f"repo_test local compile scheduler unavailable after {failures} attempts: {detail}. "
+                "Fresh connection/startup retries failed; inspect the scheduler socket owner, "
+                "broker process and descriptor limits."
+            )
+        except Exception:
+            delivered = False
+        await safe_log_event(
+            "repo_test_scheduler_operator_alert", detail=detail, failures=failures,
+            delivered=bool(delivered), repository=repository, pull_request=issue,
+        )
+    return detail
+
+
 class RepoProjectTests:
     """Execute the fixed project test command in a disposable contained checkout."""
 
@@ -6841,14 +6953,26 @@ class RepoProjectTests:
         if _focused_rust(selected, legs):
             from .worklink.jobs import LocalJobSlot, local_job_key
 
+            global _COMPILE_SCHEDULER_FAILURES
             try:
                 local_slot = LocalJobSlot(local_job_key(), legs[0].tier)
-            except (OSError, ValueError):
-                await _checkout_io(checkout.close)
+            except (OSError, ValueError) as exc:
+                scrubber.add_path(checkout.path)
+                try:
+                    detail = await _compile_scheduler_failed(
+                        exc, scrubber, repository=repository, issue=issue,
+                    )
+                finally:
+                    await _checkout_io(checkout.close)
                 raise ProjectTestRefusal(
-                    "test_scheduler_unavailable", "local compile scheduler unavailable",
-                    execution_started=False, fixed_message=True,
-                ) from None
+                    "test_scheduler_unavailable",
+                    "local compile scheduler unavailable; retry: a fresh scheduler connection "
+                    "is initialized on each attempt; persistent failures alert the operator "
+                    f"after {_COMPILE_SCHEDULER_ALERT_AFTER} attempts",
+                    execution_started=False, fixed_message=True, detail=detail,
+                ) from exc
+            else:
+                _COMPILE_SCHEDULER_FAILURES = 0
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
             paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
@@ -7150,22 +7274,35 @@ class RepoProjectTests:
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
+            compile_timeout = _rust_compile_timeout(selected, leg, result)
+            cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
+            tests_started = _test_runner_started(result)
+            hint = (
+                f"tests started or test progress is unknown and did not finish within {limit:g}s; "
+                "a test may hang; investigate before relying on CI."
+                if tests_started else
+                f"this lane could not complete within {limit:g}s; it is not a failed check. "
+                "Raise the suite's `timeout_s`, or rely on hosted CI for this lane, "
+                "if operator guidance allows."
+            )
+            if compile_timeout:
+                cache_status = "active (wrapper enabled)" if cache_active else "inactive"
+                if b"worklink_sccache_fallback" in result.stderr:
+                    cache_status = "inactive (wrapper reported compiler fallback)"
+                hint = (
+                    f"Rust compile phase timed out before any test output within {limit:g}s; sccache {cache_status}. "
+                    "This is incomplete validation, not a test failure. Re-run the same focused "
+                    "repo_test; with sccache active, completed compilations warm the persistent "
+                    "cache on this run. Scoped tests must pass before publication."
+                )
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
                 command, command_source, **truncation, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 stdout_path=stdout_relative,
                 stderr_path=stderr_relative,
-                timeout_phase=(
-                    "compile" if Path(command[0]).name == "cargo"
-                    and command[1:2] in {("build",), ("check",), ("clippy",)}
-                    else "unknown"
-                ),
-                hint=(
-                    f"this lane could not complete within {limit:g}s; it is not a failed check. "
-                    "Raise the suite's `timeout_s`, or rely on hosted CI for this lane, "
-                    "if operator guidance allows."
-                ),
+                timeout_phase="compile" if compile_timeout else ("test" if tests_started else "unknown"),
+                hint=hint,
             )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
@@ -7948,6 +8085,8 @@ def _project_test_refusal(
     """Use the same agent-facing refusal for execution and queue admission."""
     code = getattr(exc, "code", "project_test_failed")
     message = f"project test rejected ({code}): {exc}"
+    if isinstance(exc, ProjectTestRefusal) and code == "test_scheduler_unavailable" and exc.detail:
+        message += f"\nScheduler cause: {exc.detail}"
     message += "\n" + _remediation_test_guidance(code, scoped=bool(selectors))
     if (
         isinstance(exc, ProjectTestRefusal)
@@ -8431,7 +8570,7 @@ def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> st
     return guidance + _advisory_test_guidance(result)
 
 
-def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
+def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool = False) -> str:
     """Publication advice, not authorization or a replacement for CI checks."""
     if code == "test_suite_selection_refused":
         return (
@@ -8448,6 +8587,13 @@ def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
         )
     if code == "repo_test_lease_wait_timeout":
         return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
+    if code == "test_timeout" and compile_timeout:
+        return (
+            "The Rust compile phase timed out before tests ran, not a test failure. "
+            "Re-run the same focused repo_test: completed compilations warm the persistent "
+            "cache when sccache is active (see hint). If inactive, ask the operator to check "
+            "the deployment sccache configuration. Hold publication until scoped tests pass."
+        )
     publish = (
         "After scoped tests pass, commit, push the fix to the PR branch, and "
         "re-request review. In the PR comment state that the in-runner full suite "

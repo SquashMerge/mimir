@@ -1152,6 +1152,154 @@ def test_claim_refusal_dispatch_failure_accounting(
     )
 
 
+@pytest.fixture
+def claim_contention_rig(tmp_path, monkeypatch):
+    import mimir_cultivate.worklink.orchestrator as orchestrator
+    from mimir_cultivate.worklink import dispatch_failures
+
+    now = [datetime(2026, 12, 3, 16, 20, tzinfo=UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0]
+
+    monkeypatch.setattr(dispatch_failures, "datetime", Clock)
+    repo = tmp_path / "repo"
+    worktree = tmp_path / ".worklink" / "repo" / "441-1"
+    calls, base_runner = _orchestrator_runner(repo, worktree, track_claims=True)
+    config = WorklinkConfig(defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True))
+    registry = BackendRegistry(config)
+    backend = FakeBackend()
+    registry.register(backend)
+    contention = {"operation": ["locks", "claim"]}
+    claim_commands = []
+    events = []
+
+    class ContendedClaims(ChainlinkClaims):
+        def __init__(self, **kwargs):
+            original = kwargs.pop("runner")
+
+            def runner(args):
+                claim_commands.append(list(args))
+                if list(args[1:3]) == contention["operation"]:
+                    return cp(
+                        args, returncode=128,
+                        stderr="fatal: Another git process seems to be running in this repository.",
+                    )
+                return original(args)
+
+            super().__init__(
+                **kwargs, runner=runner, contention_max_attempts=2,
+                sleeper=lambda _: None, clock=lambda: now[0],
+            )
+
+    monkeypatch.setattr(orchestrator, "ChainlinkClaims", ContendedClaims)
+    monkeypatch.setattr(WorklinkConfig, "load", lambda *_: config)
+    monkeypatch.setattr(orchestrator, "BackendRegistry", lambda *_: registry)
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: base_runner)
+    monkeypatch.setattr(orchestrator, "_log_event", lambda name, **kw: events.append((name, kw)))
+
+    def run():
+        return run_worklink(
+            home=tmp_path, repo=repo, issue_id=441, backend="fake",
+            autonomous=True, test_command="echo ok",
+        )
+
+    return SimpleNamespace(
+        run=run, now=now, contention=contention, calls=calls,
+        commands=claim_commands, events=events, backend=backend, worktree=worktree,
+        state_dir=dispatch_failures.dispatch_failure_state_dir(tmp_path),
+    )
+
+
+@pytest.mark.parametrize("operation", [["locks", "claim"], ["issue", "show"]])
+def test_claim_contention_deferred_then_next_tick_claims(
+    tmp_path, claim_contention_rig, operation,
+):
+    from mimir_cultivate.worklink.dispatch_failures import (
+        autonomous_dispatch_block_reason, load_failure_state, pending_failure_alerts,
+    )
+
+    rig = claim_contention_rig
+    rig.contention["operation"] = operation
+    result = rig.run()
+    assert result.status == "refused" and result.reason == "claim_contention_deferred"
+    assert result.attempt is None
+    assert load_failure_state(rig.state_dir)["issues"] == {}
+    assert pending_failure_alerts(rig.state_dir, now=rig.now[0]) == ({441}, [])
+    assert autonomous_dispatch_block_reason(rig.state_dir, 441, now=rig.now[0])
+    assert load_run_state(tmp_path, 441) is None
+    assert not rig.worktree.exists()
+    assert rig.backend.orders == []
+    assert not any(command[1:3] in (
+        ["issue", "label"], ["issue", "unlabel"], ["issue", "comment"],
+    ) for command in rig.commands)
+    assert any(name == "claim_contention_deferred" for name, _ in rig.events)
+    command_count = len(rig.commands)
+    assert rig.run().status == "refused"  # No hot loop during backoff.
+    assert len(rig.commands) == command_count
+
+    rig.now[0] += timedelta(minutes=1)
+    rig.contention["operation"] = None
+    assert pending_failure_alerts(rig.state_dir, now=rig.now[0]) == (set(), [])
+    assert autonomous_dispatch_block_reason(rig.state_dir, 441, now=rig.now[0]) is None
+    result = rig.run()
+    assert result.status == "completed" and result.attempt == 1
+    assert any(name == "worklink_claimed" for name, _ in rig.events)
+    assert load_failure_state(rig.state_dir)["claim_contention_backoffs"] == {}
+    assert load_failure_state(rig.state_dir)["issues"] == {}
+
+
+@pytest.mark.parametrize("holder", [None, "chainlink-claim.lock held by PID 12345"])
+def test_persistent_claim_contention_warns_then_escalates(claim_contention_rig, monkeypatch, holder):
+    from mimir_cultivate.worklink.dispatch_failures import (
+        CLAIM_CONTENTION_WARNING_AFTER, MAX_CONSECUTIVE_CLAIM_DEFERRALS,
+        autonomous_dispatch_block_reason, load_failure_state, pending_failure_alerts,
+    )
+
+    rig = claim_contention_rig
+    monkeypatch.setattr(
+        ChainlinkClaims, "_contention_lock_holder",
+        staticmethod(lambda _: holder),
+    )
+    for count in range(1, MAX_CONSECUTIVE_CLAIM_DEFERRALS + 1):
+        result = rig.run()
+        warnings = [kw for name, kw in rig.events if name == "claim_contention_warning"]
+        assert bool(warnings) == (count >= CLAIM_CONTENTION_WARNING_AFTER)
+        state = load_failure_state(rig.state_dir)
+        assert state["claim_contention_backoffs"]["441"]["consecutive"] == count
+        if count < MAX_CONSECUTIVE_CLAIM_DEFERRALS:
+            assert result.status == "refused"
+            assert state["issues"] == {}
+            assert pending_failure_alerts(rig.state_dir, now=rig.now[0]) == ({441}, [])
+        else:
+            assert result.status == "failed"
+            entry = state["issues"]["441"]
+            assert entry["active"] and entry["failure_kind"] == "operator_required"
+            assert entry["attempt_consumed"] is False
+            assert (holder or "stuck lock holder could not be identified") in entry["terminal_error"]
+            assert len(pending_failure_alerts(rig.state_dir, now=rig.now[0])[1]) == 1
+        rig.now[0] += timedelta(minutes=1)
+    assert "unresolved Worklink incident" in autonomous_dispatch_block_reason(
+        rig.state_dir, 441, now=rig.now[0],
+    )
+
+
+def test_claim_finalization_contention_keeps_operator_incident(claim_contention_rig):
+    from mimir_cultivate.worklink.dispatch_failures import load_failure_state
+
+    rig = claim_contention_rig
+    rig.contention["operation"] = ["issue", "label"]
+    with pytest.raises(RuntimeError, match="chainlink contention exhausted"):
+        rig.run()
+    state = load_failure_state(rig.state_dir)
+    assert state["issues"]["441"]["failure_kind"] == "operator_required"
+    assert state["issues"]["441"]["active"]
+    assert not state.get("claim_contention_backoffs")
+    assert not any(name == "claim_contention_deferred" for name, _ in rig.events)
+
+
 def test_leaf_dispatch_failure_clears_ledger_only_after_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

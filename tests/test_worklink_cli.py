@@ -62,6 +62,8 @@ _PROVIDER_CLI_CASES = frozenset({
     "test_stop_cli_refuses_unverified_live_leaf",
     "test_status_factory_cli_shows_source_run_and_existing_columns",
     "test_status_leaf_cli_output_is_unchanged",
+    "test_status_json_cli_has_wire_clean_classifications",
+    "test_status_json_cli_failure_has_no_stdout",
 })
 
 
@@ -1499,6 +1501,57 @@ def test_status_factory_cli_shows_source_run_and_existing_columns(
     ]
     assert "factory run: 989" in output
     assert "disagreement" not in output
+
+
+@pytest.mark.parametrize("classifications", [[], ["clean", "running", "failed", "future-state", "unknown"]])
+def test_status_json_cli_has_wire_clean_classifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    classifications: list[str],
+) -> None:
+    import mimir_cultivate.commands as commands
+    from mimir_cultivate.worklink.control import WorklinkStatus
+
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_health.daemon_health",
+                        lambda env: {"daemon_enabled": True, "daemon_state": "ready", "zombie_count": 0,
+                                     "zombie_parents": [{"binary": "opencode-pty", "parent_pid": 321, "count": 0}]})
+    rows = [WorklinkStatus(index, classification, None, None, None, disagreement="annotation")
+            for index, classification in enumerate(classifications, 1)]
+    if rows:
+        rows.append(WorklinkStatus(None, "unknown", None, None, None))
+    calls = []
+
+    def status(home, *, issue_ids):
+        calls.append((home, issue_ids))
+        return rows
+
+    monkeypatch.setattr(commands, "worklink_status", status)
+    with pytest.raises(SystemExit) as exc:
+        main(["worklink", "status", "7", "--home", str(tmp_path), "--json"])
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == [
+        {"issue_id": row.issue_id, "classification": row.classification} for row in rows
+    ]
+    assert captured.err == ""
+    assert calls == [(tmp_path.resolve(), [7])]
+
+
+def test_status_json_cli_failure_has_no_stdout(monkeypatch, capsys):
+    import mimir_cultivate.commands as commands
+
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_health.daemon_health",
+                        lambda env: {"daemon_enabled": True, "daemon_state": "ready"})
+
+    def status(*args, **kwargs):
+        raise RuntimeError("status unavailable")
+
+    monkeypatch.setattr(commands, "worklink_status", status)
+    with pytest.raises(SystemExit) as exc:
+        main(["worklink", "status", "--json"])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: status unavailable\n"
 
 
 def test_status_leaf_cli_output_is_unchanged(
