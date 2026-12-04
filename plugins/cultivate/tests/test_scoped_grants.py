@@ -51,6 +51,11 @@ def _operator_discovery(tmp_path, monkeypatch, *, roles=("admin",), ingress=None
     from mimir_cultivate.forge import PullRequestProjection
 
     root, fixture_scope = _repo_and_scope(tmp_path)
+    # Scope issuance resolves the base independently of the PR snapshot.
+    monkeypatch.setattr(
+        "mimir_cultivate.policy._live_base_sha",
+        lambda *args: fixture_scope.observed_base_sha,
+    )
     lease_root = tmp_path / "leases"
     lease_root.mkdir()
     monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
