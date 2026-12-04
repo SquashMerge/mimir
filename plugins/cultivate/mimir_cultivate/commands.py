@@ -351,7 +351,7 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     )
     if result.evidence_path:
         print(f"evidence: {result.evidence_path}")
-    return 0 if result.status in {"completed", "blocked"} else 1
+    return 0 if result.status in {"completed", "blocked", "ci_runner_starved", "ci_waiting"} else 1
 
 
 def _config_describe(args: argparse.Namespace) -> int:

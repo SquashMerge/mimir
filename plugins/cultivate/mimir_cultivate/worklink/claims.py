@@ -1181,14 +1181,15 @@ class ChainlinkClaims:
         self._run("issue", "unlabel", str(issue_id), "worklink:blocked", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:failed", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:ci-runner-starved", check=False)
+        self._run("issue", "unlabel", str(issue_id), "worklink:ci-waiting", check=False)
         if stopped:
             return
-        if status == "ci_runner_starved":
-            # No automatic redispatch, generic block, or PR mutation. The
-            # operator decides when runner capacity makes another wait useful.
-            self._run("issue", "label", str(issue_id), "worklink:ci-runner-starved")
+        if status in {"ci_runner_starved", "ci_waiting"}:
+            # Resume the same attempt from the reaper, never dispatch a builder.
+            label = "worklink:ci-runner-starved" if status == "ci_runner_starved" else "worklink:ci-waiting"
+            self._run("issue", "label", str(issue_id), label)
             if reason:
-                self._run("issue", "comment", str(issue_id), f"CI runner starvation: {reason}")
+                self._run("issue", "comment", str(issue_id), f"CI waiting: {reason}; scheduled reaper rechecks live CI")
             return
         if review_ready:
             self._run("issue", "label", str(issue_id), "worklink:review")

@@ -103,6 +103,17 @@ def add_reaper_job(
 
     async def fire() -> None:
         def reap() -> tuple[Any, list[Path], list[Path], list[Any]]:
+            from .worklink.ci_recovery import adopt_legacy_starved
+            # Adopt before pruning: deployed starved leaves predate checkpoints.
+            try:
+                adopt_legacy_starved(home)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                from mimir.event_logger import log_event_sync
+                log_event_sync("worklink_ci_checkpoint_refused",
+                    reason=f"{exc}; operator action required: restore legacy CI publication evidence")
+                # Preserve unknown legacy checkouts without preventing known
+                # checkpoints from making progress below.
+                return reap_stale_claims_for_home(home), [], [], []
             return (
                 reap_stale_claims_for_home(home),
                 report_foreign_owned_git_objects_for_home(
@@ -113,6 +124,8 @@ def add_reaper_job(
             )
 
         result, _, pruned_paths, closed_chainlinks = await run_in_pool(_REAP_POOL, reap)
+        from .worklink.ci_recovery import resume_for_home
+        await resume_for_home(home)
         await log_event(
             "worklink_claims_reaped", count=len(result.reaped),
             issue_ids=[record.issue_id for record in result.reaped],

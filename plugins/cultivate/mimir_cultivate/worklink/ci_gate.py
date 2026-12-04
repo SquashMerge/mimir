@@ -43,6 +43,10 @@ class _TransientForgeReadError(RuntimeError):
     """A failed forge read with a recognized transport diagnostic."""
 
 
+class _CIStateChanged(RuntimeError):
+    """Consumed CI changed during a read; the next ordinary poll retries."""
+
+
 @dataclass(frozen=True)
 class StarvedCheck:
     name: str
@@ -167,14 +171,14 @@ def _actions_job_evidence(run: Runner, repo: str, sha: str, check: Mapping) -> t
         or job.get("id") != job_id or job.get("run_id") != run_id
         or workflow.get("id") != run_id
         or job.get("head_sha") != sha or workflow.get("head_sha") != sha
-        or job.get("status") != "completed"
-        or job.get("conclusion") != check.get("conclusion")
         or not isinstance(workflow.get("repository"), Mapping)
         or not isinstance(workflow.get("head_repository"), Mapping)
         or str(workflow["repository"].get("full_name", "")).lower() != repo.lower()
         or str(workflow["head_repository"].get("full_name", "")).lower() != repo.lower()
     ):
-        raise RuntimeError("Actions job/run repository or immutable head binding unavailable")
+        raise RuntimeError("Actions job/run repository or immutable head binding unavailable; operator action required: restore verified Actions identity")
+    if job.get("status") != "completed" or job.get("conclusion") != check.get("conclusion"):
+        raise _CIStateChanged("CI job changed while reading; next CI poll retries live state")
     return job, workflow
 
 
@@ -253,7 +257,7 @@ def _snapshot(
         # Check the absolute deadline on every read, including within a poll.
         if head == previous_sha and time.monotonic() < settle_deadline:
             return CIResult("pending", "PR head push has not yet propagated")
-        return CIResult("moved", "PR head moved by another actor")
+        return CIResult("moved", "PR head moved by another actor; operator action required: reconcile the authorized head")
 
     if changed := head_change():
         return changed
@@ -267,7 +271,7 @@ def _snapshot(
             raise RuntimeError("CI check response is malformed")
         checks.extend(page["check_runs"])
         if page["total_count"] != pages[0]["total_count"]:
-            raise RuntimeError("CI check count changed while reading")
+            raise _CIStateChanged("CI check count changed while reading; next CI poll retries live state")
     if len(checks) != pages[0]["total_count"]:
         raise RuntimeError("CI checks could not be read completely")
     statuses: list[object] = []
@@ -283,7 +287,9 @@ def _snapshot(
                 seen.add(row["context"])
     if changed := head_change():
         return changed
-    blocker = approval_blocker({"check_runs": checks, "total_count": len(checks)}, {"statuses": statuses})
+    blocker = approval_blocker(
+        {"check_runs": checks, "total_count": len(checks)}, {"statuses": statuses}, expected_head=sha,
+    )
     if blocker and not blocker.startswith("CI checks not green:") and blocker != "no CI checks or commit statuses exist on this head":
         raise RuntimeError(blocker)
     names = tuple(
@@ -342,7 +348,8 @@ def _snapshot(
         return CIResult("green", "CI green", names)
     excerpts: list[str] = []
     ids: list[int] = []
-    infrastructure = any(row.get("conclusion") == "startup_failure" for row in failed)
+    # Cancellation and runner/permission setup are not evidence of broken code.
+    infrastructure = any(row.get("conclusion") in {"startup_failure", "cancelled", "action_required"} for row in failed)
     for row in failed[:3]:
         label = redact_text(clean_log_tail(BytesIO(str(row.get("name", "")).encode()), 200).decode())
         try:
@@ -350,11 +357,13 @@ def _snapshot(
             tail, error = capture_job_log(repo, job_id, token="", timeout=15, limit=2048)
             text = redact_text(clean_log_tail(BytesIO(tail), 2048).decode())
             excerpts.append(f"{label}:\n{text}" if text else f"{label}: CI log limitation: {error}")
-            if row.get("conclusion") == "startup_failure" or re.search(
+            if row.get("conclusion") in {"startup_failure", "cancelled"} or re.search(
                 r"(?:registry.*429|toomanyrequests)", text, re.I,
             ):
                 infrastructure = True
                 ids.append(job_id)
+        except _CIStateChanged:
+            raise
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
             excerpts.append(f"{label}: CI log limitation: verified Actions job evidence unavailable")
     if len(failed) > 3:
@@ -363,6 +372,8 @@ def _snapshot(
         return changed
     # Keep these explicitly delimited as data when inserted into a repair prompt.
     excerpt = json.dumps("\n".join(excerpts)[:3800], ensure_ascii=False)[:4000]
+    if any(row.get("conclusion") == "action_required" for row in failed):
+        blocker += "; operator action required: resolve GitHub action_required checks"
     return CIResult("infrastructure" if infrastructure else "red", blocker, names, excerpt, tuple(dict.fromkeys(ids)), tuple(starved))
 
 
@@ -389,6 +400,9 @@ async def wait_for_ci(
                 _snapshot, run, repo, pr_url, sha,
                 previous_sha=previous_sha, settle_deadline=settle_deadline,
             )
+        except _CIStateChanged as exc:
+            transient_failures = 0
+            latest = CIResult("pending", str(exc))
         except _TransientForgeReadError as exc:
             transient_failures += 1
             reason = (
@@ -396,10 +410,11 @@ async def wait_for_ci(
                 + redact_text(str(exc))[:500]
             )
             if transient_failures >= _MAX_TRANSIENT_FAILURES:
-                return CIResult("error", reason, latest.checks)
+                return CIResult("error", reason + "; operator action required: restore forge access and retry CI", latest.checks)
             latest = CIResult("pending", reason, latest.checks)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
-            return CIResult("error", unobserved + redact_text(str(exc))[:500], latest.checks)
+            return CIResult("error", unobserved + redact_text(str(exc))[:500]
+                + "; operator action required: restore valid CI evidence and retry", latest.checks)
         else:
             transient_failures = 0
         if latest.outcome == "no_checks":
@@ -427,7 +442,8 @@ async def wait_for_ci(
                     continue  # GitHub may still show the cancelled previous attempt.
                 if retries.counts.get(item.name, 0) >= ci_starved_reruns:
                     return CIResult("runner_starved",
-                        f"CI runner starvation exhausted {ci_starved_reruns} reruns: " + latest.reason,
+                        f"CI runner starvation exhausted {ci_starved_reruns} reruns: " + latest.reason
+                        + "; scheduled reaper rechecks live CI automatically",
                         latest.checks, starved=latest.starved)
                 if stopped():
                     return CIResult("stopped", "stopped by operator", latest.checks)
@@ -449,8 +465,8 @@ async def wait_for_ci(
             return latest
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if retries.history:
-                items = tuple(retries.history.values())
+            if latest.starved:
+                items = latest.starved
                 return CIResult("runner_starved", "CI wait timed out: " + _starved_reason(items),
                     latest.checks, starved=items)
             return CIResult("timeout", "CI wait timed out: " + latest.reason, latest.checks)
@@ -460,12 +476,17 @@ async def wait_for_ci(
 async def rerun_infrastructure(run: Runner, repo: str, pr_url: str, sha: str, ids: tuple[int, ...]) -> bool:
     if not ids or not _SLUG.fullmatch(repo) or not _SHA.fullmatch(sha):
         return False
+    match = _PR.fullmatch(pr_url)
+    if match is None or match[1].casefold() != repo.casefold():
+        return False
     for job_id in dict.fromkeys(ids):
         if type(job_id) is not int or job_id <= 0:
             return False
         try:
             job = await asyncio.to_thread(_json, run, ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}"])
             if not isinstance(job, Mapping) or type(job.get("run_id")) is not int:
+                return False
+            if job.get("conclusion") not in {"failure", "timed_out", "startup_failure", "cancelled"}:
                 return False
             await asyncio.to_thread(_actions_job, run, repo, sha, {
                 "details_url": f"https://github.com/{repo}/actions/runs/{job['run_id']}/job/{job_id}",
@@ -484,7 +505,15 @@ async def rerun_infrastructure(run: Runner, repo: str, pr_url: str, sha: str, id
 async def ready_pr(run: Runner, pr_url: str, sha: str) -> None:
     live_head, draft = await asyncio.to_thread(_pr_state, run, pr_url)
     if live_head != sha:
-        raise RuntimeError("PR head moved before ready for review")
+        raise RuntimeError("PR head moved before ready for review; operator action required: reconcile the authorized head")
+    match = _PR.fullmatch(pr_url)
+    if match is None:
+        raise RuntimeError("invalid CI PR identity; operator action required: restore PR identity")
+    live_ci = await asyncio.to_thread(_snapshot, run, match[1], pr_url, sha)
+    if live_ci.outcome != "green":
+        raise _CIStateChanged("CI no longer green before ready; next CI poll retries: " + live_ci.reason)
+    if await asyncio.to_thread(_head, run, pr_url) != sha:
+        raise RuntimeError("PR head moved before ready for review; operator action required: reconcile the authorized head")
     if not draft:
         return  # A trusted reviewer already handed off this head.
     result = await asyncio.to_thread(run, ["gh", "pr", "ready", pr_url], timeout=30)

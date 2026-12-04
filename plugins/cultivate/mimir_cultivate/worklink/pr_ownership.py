@@ -29,6 +29,14 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
     home = Path(home_value)
     target = f"https://github.com/{repository}/pull/{pull_request}"
     try:
+        from .ci_recovery import load_checkpoint
+        for path in (home / "state" / "worklink" / "ci-starved").glob("*.json"):
+            _, claim, evidence = load_checkpoint(path)
+            if same_github_pr_url(evidence.pr_url, target) and not publication_is_released(
+                home, home / "state" / "worklink" / "evidence" / f"{claim.issue_id}-{claim.attempt}.json",
+                evidence.pr_url,
+            ):
+                return "Worklink owns this PR's parked CI continuation; next reaper tick rechecks live CI."
         try:
             paths = sorted(path for path in runs_dir(home).iterdir() if path.suffix == ".json")
         except FileNotFoundError:

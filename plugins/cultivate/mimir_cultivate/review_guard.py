@@ -297,7 +297,7 @@ def _approval_blocker(spec: ReviewSubmission, repo: str, head: str) -> str:
     checks = _text(spec, ["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])
     statuses = _text(spec, ["api", f"repos/{repo}/commits/{head}/status"])
     try:
-        return approval_blocker(json.loads(checks or ""), json.loads(statuses or "")) or ""
+        return approval_blocker(json.loads(checks or ""), json.loads(statuses or ""), expected_head=head) or ""
     except (ValueError, TypeError):
         return "CI checks could not be read"
 
@@ -337,12 +337,21 @@ def claim_review_submission(spec: ReviewSubmission) -> ReviewClaim | None:
             if blocker:
                 lock.release()
                 _release_lock_user(key, lock)
-                raise _review_refusal(blocker)
+                raise _review_refusal(blocker + "; next ordinary review event retries live CI")
         exists = _matching_review_exists(spec, repo, head, reviewer)
         if exists is None:
             lock.release()
             _release_lock_user(key, lock)
             return None
+        if spec.state == "APPROVED":
+            blocker = _approval_blocker(spec, repo, head)
+            if blocker or _head(spec, repo) != head:
+                lock.release()
+                _release_lock_user(key, lock)
+                raise _review_refusal(
+                    blocker + "; next ordinary review event retries live CI" if blocker else
+                    "reviewed head moved; operator action required: review the new head"
+                )
         return ReviewClaim(
             repo=repo, number=number, head=head, reviewer=reviewer, state=spec.state,
             duplicate=exists, _lock=lock, _key=key,

@@ -1670,6 +1670,34 @@
       "tests/test_worklink_tool_pins_poller.py": "1ce74f66db36488f50afcb40ced0b7c45ff44c85a8ca7d5ad720145cd19a3603"
     }
   },
+  "2304-before-live-ci": {
+    "github-ci-watch": {
+      "SKILL.md": "15b13f76e7a7e007c16fae4a988e742ed491c5fe9ccb3a4b6fe21292728ea109",
+      "pollers.json": "a3fa5317bcb5436a27d8f5479e99662e031a55158ea4928349a0a82f5242df8b",
+      "scripts/ci_logs.py": "897902c578741b17b8987da7bd4126a9f918198df05148f4f981c6b012f68c87",
+      "scripts/poller.py": "8f600defe469eea2d0445136a5da31ae430b9a65cab054b9a1bcbd9b5eec8c14",
+      "tests/conftest.py": "0ad004f92857df903eb394bdd197d1d7a946cd1a40a82e2e3c07510e911437da",
+      "tests/github_ci_test_support.py": "02b3334cfeb6a73641cdeeb8ad413fdbc5716fda63b94122cff2b0d6b356cf87",
+      "tests/test_ci_logs.py": "ea1b6bd17544651441d4b1aff24716d479aed0e1057298a8bf4832fe39320a77",
+      "tests/test_ci_state.py": "19967b370dacfe8a65829637e3c9d6ba0b4991cd6b538aec5a6d6f17b85b3964",
+      "tests/test_ci_watch_attention.py": "941aada8f3b8f02187dd54ef3369b32f89be260f8734e9dc926263fee03b7a1d",
+      "tests/test_github_ci_watch.py": "aa1d9cba4f82e4c72c84a511c94bb51d031a348b77057624f7390856f366e43d"
+    }
+  },
+  "2304-live-ci": {
+    "github-ci-watch": {
+      "SKILL.md": "15b13f76e7a7e007c16fae4a988e742ed491c5fe9ccb3a4b6fe21292728ea109",
+      "pollers.json": "a3fa5317bcb5436a27d8f5479e99662e031a55158ea4928349a0a82f5242df8b",
+      "scripts/ci_logs.py": "897902c578741b17b8987da7bd4126a9f918198df05148f4f981c6b012f68c87",
+      "scripts/poller.py": "4cea889bbb979a9ea351218f827804c8b430e48849097d0b9fe11e7e1939ca48",
+      "tests/conftest.py": "5c8080582e85466ee4f6b896c5708d63afe66d2e1fb5f4fda74502beef6c6545",
+      "tests/github_ci_test_support.py": "02b3334cfeb6a73641cdeeb8ad413fdbc5716fda63b94122cff2b0d6b356cf87",
+      "tests/test_ci_logs.py": "ea1b6bd17544651441d4b1aff24716d479aed0e1057298a8bf4832fe39320a77",
+      "tests/test_ci_state.py": "19967b370dacfe8a65829637e3c9d6ba0b4991cd6b538aec5a6d6f17b85b3964",
+      "tests/test_ci_watch_attention.py": "941aada8f3b8f02187dd54ef3369b32f89be260f8734e9dc926263fee03b7a1d",
+      "tests/test_github_ci_watch.py": "aa1d9cba4f82e4c72c84a511c94bb51d031a348b77057624f7390856f366e43d"
+    }
+  },
   "2299-own-pr-ready": {
     "github-poller": {
       "SKILL.md": "9cc5c9dbc5b28de162f0bcf6a941228318efdbcad809938021c193b1cd917e64",

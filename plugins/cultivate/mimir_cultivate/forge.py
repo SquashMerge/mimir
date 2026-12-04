@@ -1190,9 +1190,9 @@ class GitHubForgeClient:
             try:
                 live = self._request("GET", f"/repos/{repository}/pulls/{number}")
             except ForgeError as exc:
-                raise ForgeError("approval refused: reviewed PR head could not be read") from exc
+                raise ForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
             if not isinstance(live, Mapping) or not isinstance(live.get("head"), Mapping) or live["head"].get("sha") != scope.observed_head_sha:
-                raise ForgeError("approval refused: reviewed PR head is no longer current")
+                raise ForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
             try:
                 checks = self._request(
                     "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
@@ -1200,11 +1200,17 @@ class GitHubForgeClient:
                 statuses = self._request(
                     "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status",
                 )
-                blocker = approval_blocker(checks, statuses)
+                blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
             except (ForgeError, requests.RequestException) as exc:
-                raise ForgeError("approval refused: CI checks could not be read") from exc
+                raise ForgeError("approval refused: CI checks could not be read; next ordinary review event retries live CI") from exc
             if blocker:
-                raise ForgeError(f"approval refused: {blocker}")
+                raise ForgeError(f"approval refused: {blocker}; next ordinary review event retries live CI")
+            try:
+                live = self._request("GET", f"/repos/{repository}/pulls/{number}")
+            except (ForgeError, requests.RequestException) as exc:
+                raise ForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
+            if not isinstance(live, Mapping) or not isinstance(live.get("head"), Mapping) or live["head"].get("sha") != scope.observed_head_sha:
+                raise ForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
         data = self._request(
             "POST",
             f"/repos/{repository}/pulls/{number}/reviews",
@@ -1280,18 +1286,24 @@ class GitHubForgeClient:
                 raise ForgeError("pr_mark_ready refused: head_moved")
             return live
 
+        def live_ci() -> None:
+            try:
+                checks = self._request(
+                    "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
+                )
+                statuses = self._request(
+                    "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status?per_page=100",
+                )
+            except (ForgeError, requests.RequestException) as exc:
+                raise ForgeError("pr_mark_ready refused: ci_unavailable; next ordinary PR event retries live CI") from exc
+            blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
+            if (blocker or not isinstance(statuses, Mapping)
+                    or type(statuses.get("total_count")) is not int
+                    or statuses["total_count"] != len(statuses["statuses"])):
+                raise ForgeError("pr_mark_ready refused: ci_not_green_at_head; next ordinary PR event retries live CI")
+
         live_pr()
-        checks = self._request(
-            "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
-        )
-        statuses = self._request(
-            "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status?per_page=100",
-        )
-        blocker = approval_blocker(checks, statuses)
-        if (blocker or not isinstance(statuses, Mapping)
-                or type(statuses.get("total_count")) is not int
-                or statuses["total_count"] != len(statuses["statuses"])):
-            raise ForgeError("pr_mark_ready refused: ci_not_green_at_head")
+        live_ci()
 
         blocking = _changes_requests(self.list_reviews(scope))
         if blocking:
@@ -1313,6 +1325,7 @@ class GitHubForgeClient:
 
         # Re-read after CI/reviews, immediately before the mutation. GitHub's
         # ready mutation has no expectedHeadOid argument.
+        live_ci()
         live = live_pr()
         node_id = live.get("node_id")
         if not isinstance(node_id, str) or not node_id:
@@ -1972,18 +1985,23 @@ def remediation_checkout_preflight(
         log.warning("PR remediation stopped for %s#%s: %s", repository, pull_request, ownership_refusal)
         return None, ownership_refusal
 
-    if heartbeat_git_authority_enabled(get_trusted_service_from_auth_context(context)) or heartbeat_git_authority_enabled(
+    heartbeat_authority = heartbeat_git_authority_enabled(get_trusted_service_from_auth_context(context)) or heartbeat_git_authority_enabled(
         getattr(context, "service_authority", None),
-    ):
-        return resolve_review_state_for_context(context, repository, pull_request), None
+    )
     registry = getattr(context, "repo_pr_scope_registry", None)
     original = registry.resolve(repository, pull_request) if isinstance(
         registry, RepoPRScopeRegistry,
     ) else None
     if original is None:
-        return resolve_review_state_for_context(context, repository, pull_request), None
+        original = resolve_review_state_for_context(context, repository, pull_request)
+        if original.action_scope.event_type != "pr_ci_failure":
+            return original, None
     scope = original.action_scope
-    if scope.event_type not in {"pr_changes_requested_stale", "pr_ci_failure"} or scope.provenance.value != "poller_payload":
+    if heartbeat_authority and scope.event_type != "pr_ci_failure":
+        return resolve_review_state_for_context(context, repository, pull_request), None
+    if scope.event_type not in {"pr_changes_requested_stale", "pr_ci_failure"} or (
+        scope.event_type != "pr_ci_failure" and scope.provenance.value != "poller_payload"
+    ):
         return resolve_review_state_for_context(context, repository, pull_request), None
 
     client = _client_for_repository(repository)
@@ -1997,20 +2015,29 @@ def remediation_checkout_preflight(
     if scope.event_type == "pr_ci_failure":
         fresh = None
         if snapshot.head_sha.lower() != scope.observed_head_sha.lower():
+            if scope.provenance.value != "poller_payload":
+                return None, "pull request head moved; next ordinary CI event authorizes the new head"
             cache = getattr(context, "server_discovered_pr_states", None)
             if not isinstance(cache, ServerDiscoveredPRStates) or not cache.begin_remint(
                 repository, pull_request,
             ):
-                return resolve_review_state_for_context(context, repository, pull_request), None
-            from mimir.access_control import create_server_discovered_heartbeat_scope
+                cached = cache.resolve(repository, pull_request) if isinstance(cache, ServerDiscoveredPRStates) else None
+                if cached is None or cached.action_scope.observed_head_sha.lower() != snapshot.head_sha.lower():
+                    return None, "pull request head moved; next ordinary CI event authorizes the new head"
+                # Re-enter with the exact already-reminted scope, but still
+                # consume live CI below rather than returning cached permission.
+                original = cached
+                scope = cached.action_scope
+            else:
+                from mimir.access_control import create_server_discovered_heartbeat_scope
 
-            fresh_scope = create_server_discovered_heartbeat_scope(
-                repository, snapshot, event_type=scope.event_type,
-            )
-            if fresh_scope is None:
-                return None, "pull request head was superseded"
-            fresh = RepoReviewState(fresh_scope)
-            scope = fresh_scope
+                fresh_scope = create_server_discovered_heartbeat_scope(
+                    repository, snapshot, event_type=scope.event_type,
+                )
+                if fresh_scope is None:
+                    return None, "pull request head was superseded; next ordinary CI event retries authorization"
+                fresh = RepoReviewState(fresh_scope)
+                scope = fresh_scope
         try:
             checks = client.list_checks(scope)
         except ForgeError as exc:
@@ -2019,11 +2046,18 @@ def remediation_checkout_preflight(
         if not any(
             check.status == "completed"
             and check.conclusion in {
-                "failure", "timed_out", "startup_failure", "action_required",
+                "failure", "timed_out",
             }
             for check in checks
         ):
-            return None, "pull request checks are no longer failing"
+            return None, "pull request checks are no longer failing; next ordinary CI event rechecks live CI"
+        try:
+            current = client.get_pull_request_snapshot(repository.lower(), pull_request)
+        except ForgeError as exc:
+            _publish_scoped_error(SimpleNamespace(context=context), scope)
+            raise ToolException(f"repository checkout rejected: {exc}; next ordinary CI event retries live CI") from exc
+        if current.state != "open" or current.head_sha.lower() != scope.observed_head_sha.lower():
+            return None, "pull request head moved; next ordinary CI event authorizes the new head"
         if fresh is not None:
             reminted = cache.remember_remint(original, fresh)
             _seed_verified_remint(context, original.action_scope, reminted.action_scope)

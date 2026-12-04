@@ -387,6 +387,13 @@ class _CIRemediationForge(_RemediationForge):
     def __init__(self, snapshot: NormalizedPullRequestSnapshot, conclusion: str) -> None:
         super().__init__(snapshot)
         self.conclusion = conclusion
+        self.last_snapshot = snapshot
+
+    def get_pull_request_snapshot(self, repository, number):
+        self.snapshot_calls += 1
+        if self.snapshots:
+            self.last_snapshot = self.snapshots.pop(0)
+        return self.last_snapshot
 
     def list_checks(self, scope):  # type: ignore[no-untyped-def]
         return (
@@ -427,11 +434,11 @@ def test_ci_remediation_rechecks_live_state_before_checkout(
     )
 
     assert result["status"] == "stopped"
-    assert result["message"] == message
+    assert result["message"].startswith(message)
     assert "nothing to remediate" in result["guidance"]
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "startup_failure", "action_required"])
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
 def test_ci_superseded_head_remints_at_current_failing_head(monkeypatch, conclusion):
     old = _scope(*RepoPRAction, provenance="poller_payload", event_type="pr_ci_failure")
     context = _auth(old)
@@ -461,9 +468,10 @@ def test_ci_superseded_head_remints_at_current_failing_head(monkeypatch, conclus
     assert context.server_discovered_pr_states.resolve("owner/repo", 7) is fresh
     assert context.repo_pr_scope_registry.resolve("owner/repo", 7).action_scope is old
     assert not context.server_discovered_pr_states.begin_remint("owner/repo", 7)
-    # A second observation cannot mint again, even if the provider advances again.
+    # A second observation cannot mint again or borrow the cached head.
     client.snapshots.append(_snapshot("d" * 40))
-    assert remediation_checkout_preflight(context, "owner/repo", 7) == (fresh, None)
+    stopped_state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert stopped_state is None and "head moved" in reason
     assert minted == [snapshot]
     assert checked == [fresh_scope]
 
@@ -475,6 +483,8 @@ def test_ci_superseded_head_remints_at_current_failing_head(monkeypatch, conclus
     ("open", True, "completed", "success", "pull request checks are no longer failing"),
     ("open", True, "in_progress", "failure", "pull request checks are no longer failing"),
     ("open", True, "completed", "cancelled", "pull request checks are no longer failing"),
+    ("open", True, "completed", "startup_failure", "pull request checks are no longer failing"),
+    ("open", True, "completed", "action_required", "pull request checks are no longer failing"),
     ("open", True, "completed", None, "pull request checks are no longer failing"),
 ])
 def test_ci_superseded_head_preserves_stops(monkeypatch, state, authorized, status, conclusion, message):
@@ -498,7 +508,8 @@ def test_ci_superseded_head_preserves_stops(monkeypatch, state, authorized, stat
     monkeypatch.setattr(client, "list_checks", checks)
     monkeypatch.setattr("mimir.access_control.create_server_discovered_heartbeat_scope", mint)
     set_forge_client(client)
-    assert remediation_checkout_preflight(context, "owner/repo", 7) == (None, message)
+    stopped, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert stopped is None and reason.startswith(message)
     assert len(minted) == int(state == "open")
     assert len(checked) == int(state == "open" and authorized)
     assert context.server_discovered_pr_states.resolve("owner/repo", 7) is None
@@ -510,7 +521,7 @@ def test_ci_superseded_head_preserves_stops(monkeypatch, state, authorized, stat
         "pr_review_requested", "pr_mergeability_rebase", "pr_mergeability_conflicting",
         "heartbeat_pr_maintenance", "unknown",
     )
-] + [(event, "server_discovered") for event in ("pr_ci_failure", "pr_changes_requested_stale")])
+] + [("pr_changes_requested_stale", "server_discovered")])
 def test_remediation_preflight_does_not_refresh_other_scopes(monkeypatch, event_type, provenance):
     scope = _scope(*RepoPRAction, event_type=event_type, provenance=provenance)
     context = _auth(scope)
@@ -521,6 +532,78 @@ def test_remediation_preflight_does_not_refresh_other_scopes(monkeypatch, event_
     assert remediation_checkout_preflight(context, "owner/repo", 7) == (original, None)
     assert client.snapshot_calls == 0
     assert context.server_discovered_pr_states.begin_remint("owner/repo", 7)
+
+
+@pytest.mark.parametrize("provenance", ["poller_payload", "server_discovered"])
+def test_ci_remediation_live_refusal_then_next_event_succeeds(monkeypatch, provenance):
+    scope = _scope(*RepoPRAction, event_type="pr_ci_failure", provenance=provenance)
+    context = _auth(scope)
+    client = _CIRemediationForge(_snapshot(scope.observed_head_sha), "success")
+    set_forge_client(client)
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state is None and "next ordinary CI event" in reason
+    client.conclusion = "failure"
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state.action_scope is scope and reason is None
+    client.conclusion = "cancelled"
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state is None and "no longer failing" in reason
+
+
+def test_ci_remediation_final_head_verification(monkeypatch):
+    scope = _scope(*RepoPRAction, event_type="pr_ci_failure", provenance="poller_payload")
+    context = _auth(scope)
+    client = _CIRemediationForge(_snapshot(scope.observed_head_sha), "failure")
+    client.snapshots.append(_snapshot("d" * 40))
+    set_forge_client(client)
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state is None and "head moved" in reason
+
+
+def test_ci_remediation_reminted_scope_reads_live_every_time(monkeypatch):
+    scope = _scope(*RepoPRAction, event_type="pr_ci_failure", provenance="poller_payload")
+    context = _auth(scope)
+    current = _snapshot("c" * 40)
+    reminted = replace(scope, provenance="server_discovered", observed_head_sha=current.head_sha)
+    monkeypatch.setattr("mimir.access_control.create_server_discovered_heartbeat_scope",
+        lambda *args, **kwargs: reminted)
+    client = _CIRemediationForge(current, "failure")
+    set_forge_client(client)
+    fresh, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert fresh.action_scope is reminted and reason is None
+    client.conclusion = "success"
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state is None and "next ordinary CI event" in reason
+    client.conclusion = "failure"
+    state, reason = remediation_checkout_preflight(context, "owner/repo", 7)
+    assert state is fresh and reason is None
+
+
+@pytest.mark.parametrize("mutation", ["live_checks", "final_head", "remint_snapshot"])
+def test_ci_remediation_effect_verification_mutants(monkeypatch, mutation):
+    import inspect
+    import textwrap
+    import mimir_cultivate.forge as forge
+    source = textwrap.dedent(inspect.getsource(forge.remediation_checkout_preflight))
+    if mutation == "live_checks":
+        source = source.replace("if not any(", "if False and not any(", 1)
+    elif mutation == "remint_snapshot":
+        source = source.replace("original = cached", "return cached, None", 1)
+    else:
+        source = source.replace(
+            'if current.state != "open" or current.head_sha.lower() != scope.observed_head_sha.lower():',
+            "if False:", 1)
+    namespace = dict(vars(forge))
+    exec(compile(source, "<ci-remediation-mutant>", "exec"), namespace)
+    monkeypatch.setattr(__import__(__name__, fromlist=["x"]),
+        "remediation_checkout_preflight", namespace["remediation_checkout_preflight"])
+    with pytest.raises((AssertionError, AttributeError)):
+        if mutation == "live_checks":
+            test_ci_remediation_live_refusal_then_next_event_succeeds(monkeypatch, "server_discovered")
+        elif mutation == "remint_snapshot":
+            test_ci_remediation_reminted_scope_reads_live_every_time(monkeypatch)
+        else:
+            test_ci_remediation_final_head_verification(monkeypatch)
 
 
 @pytest.mark.parametrize("event_type", ["pr_ci_failure", "pr_changes_requested_stale"])
