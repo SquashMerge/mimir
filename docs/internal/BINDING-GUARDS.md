@@ -53,3 +53,26 @@ permissive mutations. PR identity is checked both by individual fields and by
 reconstructed scope equality: the matrix removes both copies of the relevant
 boundary for a discriminating permissive alternative. The two operator entry
 checks call the same identity guard; that guard is mutated, not just one call.
+
+## Worklink CI mergeability
+
+| Guard | Bound fact | Capture | Refusal code/detail | Recovery | Class |
+| --- | --- | --- | --- | --- | --- |
+| CI gate live mergeability | `mergeable` / `mergeStateStatus` belong to the authorized pushed head, not a previous or foreign head | Entry and every CI poll, in the same PR read as `headRefOid`; re-read after collecting checks | `conflicting`; missing metadata fails closed; foreign head is `moved` | Same-attempt base-integration round immediately, sharing `max_ci_repair_rounds`; `UNKNOWN` only retries next poll | **consumed**, re-derived; expected push head remains **authorized**, exact |
+| Base-integration target | Declared PR base's live branch tip equals fetched commit and a second live ref read | Resolve `git/ref/heads/<base>`, fetch the exact branch to a private integration ref, verify before `merge --no-ff --no-commit <sha>` | `base integration failed`; changed PR base/head, dirty checkout, unavailable or moving live base refuse | Re-derive a moving tip (three bounded fetch attempts); otherwise inspect/repair the base or forge transport | **consumed**, live-verified; PR identity/base and published head remain **authorized** |
+| Integration publication continuity | Both authorized published head and verified integration base are ancestors of the candidate | After resolution, controller commit/re-observation, and live PR-head check; before push (repair work order requires focused tests) | `base integration did not preserve published head and verified live base` | Resolve using the pending merge; never rebase or rewrite published history | **authorized**, ancestor constraints retained |
+| Absent-workflow grace | Repeated clean, head-bound observations contain neither checks nor statuses | Ten minutes of consecutive successful no-check observations; unknown mergeability/read failures reset grace | `no workflows triggered for this head (<sha>); check the workflow triggers and the PR state` (not a CI timeout) | Correct workflow triggers / PR state, then retry CI | **consumed**, re-derived |
+
+`plugins/cultivate/tests/test_worklink_ci_gate.py` exercises a conflicting base
+advance during CI wait with real Git, including controller-private publication
+metadata, and proves the repaired merge head reaches review-ready in the same
+attempt. Mutation checks require this liveness test to fail when conflicts are
+ignored, and the unknown-retry test to fail when `UNKNOWN` starts repair. Further
+mutations cover missing mergeability trusted as clean, head/base identity,
+checkout cleanliness, both live-fetch equalities, effect-time head, Git failures,
+and both ancestry constraints. SHA syntax/type validation is defense in depth:
+removing it alone still refuses invalid tips through equality with Git's verified
+commit object, so it is not a permissive mutation.
+
+Approvals/reviews bound to heads, expected push-head guards, runner-starvation
+handling, and poller conflict remediation for non-Worklink PRs are unchanged.

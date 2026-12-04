@@ -40,6 +40,8 @@ class Forge:
         self.reads = 0
         self.ready_at = ready_at
         self.state = "OPEN"
+        self.mergeable = "MERGEABLE"
+        self.merge_state = "CLEAN"
         self.actor = "reviewer"
         self.locks = {"2050": {"issue_id": 2050}}
         self.comments: list[str] = []
@@ -68,7 +70,9 @@ class Forge:
                     self.ready = True
                 if self.change_head and self.reads >= 2:
                     self.head = B
-                result = {"headRefOid": self.head, "state": self.state, "isDraft": not self.ready}
+                result = {"headRefOid": self.head, "state": self.state, "isDraft": not self.ready,
+                          "mergeable": self.mergeable, "mergeStateStatus": self.merge_state,
+                          "baseRefName": "main"}
             else:
                 result = {"body": self.body}
         elif args[:2] == ["gh", "api"]:
@@ -362,7 +366,8 @@ async def test_repair_on_starvation_mutation_fails(tmp_path, monkeypatch) -> Non
 
     source = textwrap.dedent(inspect.getsource(orchestrator.WorklinkRunner._finalize))
     source = source.replace('if ci_result.outcome == "runner_starved":', "if False:", 1)
-    source = source.replace('ci_result.outcome != "red"', 'ci_result.outcome not in {"red", "runner_starved"}', 1)
+    source = source.replace('ci_result.outcome not in {"red", "conflicting"}',
+                            'ci_result.outcome not in {"red", "conflicting", "runner_starved"}', 1)
     namespace = dict(vars(orchestrator))
     exec(compile(source, "<repair-on-starvation>", "exec"), namespace)
     # The scenario installs its forge/publication fakes after this point; use
@@ -1574,3 +1579,480 @@ async def test_early_red_repairs_once_then_waits_for_new_head(tmp_path, monkeypa
     assert observed == [(A, None, "red"), (B, A, "green")]
     assert forges[0].current == {A: 1, B: 2}
     assert forges[0].lag_reads >= 5
+
+
+@pytest.mark.parametrize("head_read", [1, 2])
+@pytest.mark.parametrize("mergeable", ["CONFLICTING", "UNKNOWN"])
+def test_mergeability_is_read_at_entry_and_during_poll(head_read, mergeable) -> None:
+    forge = Forge({A: [check("success")]})
+
+    def run(args, **kwargs):
+        if args[:3] == ["gh", "pr", "view"] and forge.reads + 1 == head_read:
+            assert {"mergeable", "mergeStateStatus"} <= set(args[-1].split(","))
+            forge.mergeable = mergeable
+            forge.merge_state = "DIRTY" if mergeable == "CONFLICTING" else "UNKNOWN"
+        return forge(args, **kwargs)
+
+    result = ci_gate._snapshot(run, "acme/widget", PR, A)
+    assert result.outcome == ("conflicting" if mergeable == "CONFLICTING" else "pending")
+    assert forge.reads == head_read
+
+
+@pytest.mark.asyncio
+async def test_unknown_mergeability_retries_without_repair(propagation_clock) -> None:
+    forge = Forge({A: [check("success")]})
+    forge.mergeable = forge.merge_state = "UNKNOWN"
+
+    def run(args, **kwargs):
+        if forge.reads >= 1:
+            forge.mergeable, forge.merge_state = "MERGEABLE", "CLEAN"
+        return forge(args, **kwargs)
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=1000, stopped=lambda: False)
+    assert result.outcome == "green"
+    assert forge.current[A] == 1
+    assert propagation_clock[0] == 1010
+
+
+@pytest.mark.asyncio
+async def test_conflicting_at_entry_never_spends_ci_wait(propagation_clock) -> None:
+    forge = Forge({})
+    forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=0, stopped=lambda: False)
+    assert result.outcome == "conflicting"
+    assert propagation_clock[0] == 1000 and forge.reads == 1
+
+
+@pytest.mark.parametrize("observed", [B, "c" * 40])
+def test_conflict_mergeability_cannot_authorize_another_head(propagation_clock, observed) -> None:
+    forge = Forge({})
+    forge.head = observed
+    forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
+    result = ci_gate._snapshot(forge, "acme/widget", PR, A,
+        previous_sha=B, settle_deadline=1120)
+    assert result.outcome == ("pending" if observed == B else "moved")
+
+
+@pytest.mark.parametrize("bad_field", ["mergeable", "mergeStateStatus"])
+@pytest.mark.asyncio
+async def test_mergeability_missing_fails_closed(bad_field) -> None:
+    forge = Forge({A: [check("success")]})
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if args[:3] == ["gh", "pr", "view"]:
+            data = json.loads(result.stdout)
+            data.pop(bad_field)
+            result.stdout = json.dumps(data)
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=1000, stopped=lambda: False)
+    assert result.outcome == "error"
+    assert "mergeability is unavailable" in result.reason
+    assert forge.current[A] == 0
+
+
+@pytest.mark.asyncio
+async def test_no_checks_grace_reports_workflow_recovery(propagation_clock) -> None:
+    forge = Forge({A: [check("success")]})
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if "check-runs?" in args[-1]:
+            result.stdout = json.dumps([{"total_count": 0, "check_runs": []}])
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60)
+    assert result.outcome == "no_workflows"
+    assert result.reason == (
+        f"no workflows triggered for this head ({A}); check the workflow triggers and the PR state"
+    )
+    assert "timeout" not in result.reason and "timed out" not in result.reason
+    assert propagation_clock[0] == 1600
+    assert not forge.ready_calls
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("budget", [0, 1])
+@pytest.mark.asyncio
+async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, private, budget) -> None:
+    """A real conflicting base advance while waiting must reach ready in this attempt."""
+    import sys
+    from mimir_cultivate.worklink.safe_git import ControllerGitPublication
+
+    remote, checkout = tmp_path / "remote", tmp_path / "checkout"
+    remote.mkdir()
+
+    def git(path, *args, check=True):
+        return subprocess.run(["git", "-C", str(path), *args],
+            capture_output=True, text=True, check=check, timeout=30)
+
+    git(remote, "init", "-q", "-b", "main")
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+        git(remote, "config", key, value)
+    (remote / "fix.py").write_text('value = "original"\n')
+    git(remote, "add", ".")
+    git(remote, "commit", "-qm", "Initial base")
+    initial = git(remote, "rev-parse", "HEAD").stdout.strip()
+    subprocess.run(["git", "clone", "-q", str(remote), str(checkout)], check=True)
+    git(checkout, "switch", "-qc", "issue/2050-a1")
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.com"),
+                       ("commit.gpgsign", "false"), ("remote.origin.url", "https://github.com/acme/widget.git")):
+        git(checkout, "config", key, value)
+    retained = None
+    if private:
+        fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            retained = ControllerGitPublication.capture(fd, checkout, "issue/2050-a1", tmp_path / "metadata")
+        finally:
+            os.close(fd)
+
+    class Publication:
+        push_url = "https://github.com/acme/widget.git"
+
+        def run(self, *args, **kwargs):
+            if args[0] == "fetch":
+                assert self.push_url in args
+                args = tuple(str(remote) if arg == self.push_url else arg for arg in args)
+            return retained.run(*args, **kwargs)
+
+    publication = Publication() if private else None
+
+    def current(*args):
+        result = publication.run(*args) if publication else git(checkout, *args, check=False)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    forge = Forge({})
+    pushed, prompts, focused, outcomes = [], [], [], []
+    live = [initial]
+
+    def advance_base():
+        if live[0] == initial:
+            (remote / "fix.py").write_text('value = "base"\n')
+            git(remote, "commit", "-qam", "Conflicting sibling")
+            live[0] = git(remote, "rev-parse", "HEAD").stdout.strip()
+            forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
+
+    def runner(args, **kwargs):
+        if args[0] == "git":
+            args = [str(remote) if arg == "https://github.com/acme/widget.git" and "fetch" in args else arg
+                    for arg in args]
+            return subprocess.run(args, capture_output=True, text=kwargs.get("text", True), timeout=30)
+        if args[:2] == ["gh", "api"] and "/git/ref/heads/" in args[-1]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({
+                "ref": "refs/heads/main", "object": {"type": "commit", "sha": live[0]},
+            }), "")
+        if args[:2] == ["gh", "api"] and "check-runs?" in args[-1]:
+            # There can be no CI on the conflicting head; only the integrated
+            # descendant receives a successful hosted check.
+            rows = [] if len(pushed) == 1 else [{**check("success"), "head_sha": forge.head}]
+            return subprocess.CompletedProcess(args, 0,
+                json.dumps([{"total_count": len(rows), "check_runs": rows}]), "")
+        if args[:2] == ["gh", "api"] and "/statuses?" in args[-1]:
+            return subprocess.CompletedProcess(args, 0, "[[]]", "")
+        return forge(args, **kwargs)
+
+    async def wait(*args, **kwargs):
+        sleep = ci_gate.asyncio.sleep
+
+        async def poll(delay):
+            advance_base()
+            await sleep(delay)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ci_gate.asyncio, "sleep", poll)
+            result = await ci_gate.wait_for_ci(*args, **kwargs)
+        outcomes.append(result.outcome)
+        return result
+
+    @dataclass(frozen=True)
+    class Spec:
+        repo_url: str = "https://github.com/acme/widget.git"
+        base_ref: str = "main"
+        timeout_s: int = 5
+        backend_config: dict | None = None
+        factory_credential_settings: tuple = ()
+        builder_lease_credit: bool = False
+
+    class Backend:
+        name = "opencode"
+
+        def work_spec(self, order, **kwargs):
+            prompts.append(order.prompt)
+            assert "Base-integration repair round 1" in order.prompt
+            assert live[0] in order.prompt and pushed[0] in order.prompt
+            assert "Do not rebase" in order.prompt
+            assert current("rev-parse", "MERGE_HEAD") == live[0]
+            assert "<<<<<<<" in (checkout / "fix.py").read_text()
+            return Spec(backend_config={"test_env": {}})
+
+        async def interpret(self, order, result):
+            value = "base+leaf" if prompts else "leaf"
+            (checkout / "fix.py").write_text(f'value = "{value}"\n')
+            if prompts:
+                result = subprocess.run([sys.executable, "-c",
+                    "import runpy; assert runpy.run_path('fix.py')['value'] == 'base+leaf'"],
+                    cwd=checkout, capture_output=True, timeout=30)
+                assert result.returncode == 0
+                focused.append(result.returncode)
+            return RawResult(0, None, "success", None)
+
+    class Compute:
+        async def launch(self, spec):
+            return LaunchHandle("local_subprocess", "42")
+
+        async def wait(self, handle, timeout):
+            return ComputeResult(0, "", "")
+
+        async def cleanup(self, handle):
+            pass
+
+    started = datetime.now(UTC)
+    claim = ClaimRecord(2050, 1, "agent", started)
+    forge.comments.append(claim.to_comment())
+    claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
+
+    async def observe(**kwargs):
+        return validate_evidence(WorklinkEvidence(
+            issue=2050, attempt=1, backend="opencode", branch="issue/2050-a1", checkout=str(checkout),
+            started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
+            diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed",
+            gate_mode="ci", diff_observed=True,
+        ))
+
+    def push(*args, **kwargs):
+        forge.head = current("rev-parse", "HEAD")
+        pushed.append(forge.head)
+        if len(pushed) > 1:
+            forge.mergeable, forge.merge_state = "MERGEABLE", "CLEAN"
+
+    monkeypatch.setattr(orchestrator, "observe_evidence", observe)
+    monkeypatch.setattr(orchestrator, "wait_for_ci", wait)
+    monkeypatch.setattr(orchestrator, "_git_push", push)
+    monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: PR)
+    monkeypatch.setattr(orchestrator, "_with_outside_checkout_detection", lambda value, **kw: value)
+    monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
+    try:
+        result = await orchestrator.WorklinkRunner(home=tmp_path, repo=checkout)._finalize(
+            issue=orchestrator.IssueContext(2050, "Integrate base", "body", set()),
+            claims=claims, claim_record=claim, attempt=1,
+            config=WorklinkConfig(defaults=WorklinkDefaults(max_ci_repair_rounds=budget, ci_wait_timeout_s=10800)),
+            backend=Backend(), compute=Compute(), compute_result=ComputeResult(0, "", ""),
+            order=WorkOrder(issue_id=2050, checkout=checkout, prompt="fix", rules=None, timeout_s=5),
+            lease=CheckoutLease(2050, 1, checkout, checkout, "issue/2050-a1", "main", initial),
+            spec=Spec(backend_config={"test_env": {}}), started=started,
+            test_cmd=None, root_dirty_before=(), runner=runner, publication=publication, gate_mode="ci",
+            terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
+        )
+        assert result.status == ("completed" if budget else "blocked"), result.reason
+        assert result.review_ready is bool(budget)
+        assert outcomes == (["conflicting", "green"] if budget else ["conflicting"])
+        assert propagation_clock[0] == 1010  # one poll, not the three-hour CI deadline
+        assert len(pushed) == 1 + budget and len(prompts) == budget and len(focused) == budget
+        assert forge.ready_calls == budget
+        evidence = json.loads(result.evidence_path.read_text())
+        assert evidence["ci_repair_rounds"] == budget and evidence["attempt"] == 1
+        if budget:
+            assert current("rev-list", "--parents", "-n", "1", "HEAD").split()[1:] == [pushed[0], live[0]]
+            assert current("show", "HEAD:fix.py") == 'value = "base+leaf"'
+        else:
+            assert "budget exhausted" in result.reason
+    finally:
+        if retained:
+            retained.close()
+
+
+@pytest.mark.parametrize("case", [
+    "pr_head", "pr_base", "local_head", "dirty", "ref_identity", "object_type", "missing_tip",
+    "fetched_tip", "moving_base", "base_advanced", "effect_head", "effect_base",
+    "fetch_failure", "merge_failure", None,
+])
+def test_base_integration_live_binding_fails_closed(case) -> None:
+    """No stale ref, missing attestation or different head can start the merge."""
+    calls, reads = [], []
+    forge = Forge({})
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[0] == "git":
+            operation = args[3]
+            output, code = "", 0
+            if operation == "rev-parse":
+                output = (B if case == "local_head" else A) if args[-1] == "HEAD" else (
+                    A if case == "fetched_tip" else B
+                )
+                if case == "base_advanced" and args[-1] != "HEAD" and len(reads) >= 3:
+                    output = "c" * 40
+            elif operation == "status" and case == "dirty":
+                output = " M fix.py"
+            elif operation == "fetch" and case == "fetch_failure":
+                code = 1
+            elif operation == "merge" and case == "merge_failure":
+                code = 128
+            return subprocess.CompletedProcess(args, code, output, "")
+        if args[:2] == ["gh", "api"]:
+            reads.append(args)
+            data = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": B}}
+            if case == "ref_identity":
+                data["ref"] = "refs/heads/other"
+            elif case == "object_type":
+                data["object"]["type"] = "tag"
+            elif case == "missing_tip":
+                data["object"].pop("sha")
+            elif case == "moving_base" and len(reads) % 2 == 0:
+                data["object"]["sha"] = "c" * 40
+            elif case == "base_advanced" and len(reads) >= 2:
+                data["object"]["sha"] = "c" * 40
+            return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+        result = forge(args, **kwargs)
+        data = json.loads(result.stdout)
+        if forge.reads == 1:
+            if case == "pr_head":
+                data["headRefOid"] = B
+            if case == "pr_base":
+                data["baseRefName"] = "other"
+        elif case == "effect_head":
+            data["headRefOid"] = B
+        elif case == "effect_base":
+            data["baseRefName"] = "other"
+        result.stdout = json.dumps(data)
+        return result
+
+    error = None
+    try:
+        tip = orchestrator._prepare_ci_base_integration(
+            Path("/checkout"), "main", "acme/widget", PR, A, runner=run,
+        )
+    except orchestrator.WorklinkError as exc:
+        error = str(exc)
+    if case in {None, "base_advanced"}:
+        assert error is None
+        assert tip == ("c" * 40 if case == "base_advanced" else B)
+        merge = next(args for args in calls if args[0] == "git" and args[3] == "merge")
+        assert merge[4:] == ["--no-ff", "--no-commit", tip]
+        assert len(reads) == (4 if case == "base_advanced" else 2)
+    else:
+        assert error is not None, f"{case} must refuse base integration"
+        merges = [args for args in calls if args[0] == "git" and args[3] == "merge"]
+        assert len(merges) == (1 if case == "merge_failure" else 0)
+        assert len(reads) <= 6
+
+
+@pytest.mark.parametrize("missing", [A, B, None])
+def test_base_integration_preserves_authorized_head_and_live_base(missing) -> None:
+    checked = []
+
+    def run(args):
+        checked.append(args[-2])
+        return subprocess.CompletedProcess(args, int(args[-2] == missing), "", "")
+
+    error = None
+    try:
+        orchestrator._verify_ci_base_integration(Path("/checkout"), A, B, runner=run)
+    except orchestrator.WorklinkError as exc:
+        error = str(exc)
+    assert (error is not None) is (missing is not None)
+    if missing is None:
+        assert checked == [A, B]
+
+
+@pytest.mark.asyncio
+async def test_ignoring_conflicting_mutation_fails_liveness(tmp_path, monkeypatch, propagation_clock) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._snapshot)
+    needle = 'if mergeable == "CONFLICTING":'
+    assert needle in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace(needle, "if False:", 1), "<ignored-conflict>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    with pytest.raises(AssertionError):
+        await test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, True, 1)
+
+
+@pytest.mark.asyncio
+async def test_unknown_as_conflict_mutation_fails(monkeypatch, propagation_clock) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._snapshot)
+    needle = 'if mergeable == "CONFLICTING":'
+    assert needle in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace(needle, 'if mergeable in {"CONFLICTING", "UNKNOWN"}:', 1),
+                 "<unknown-is-conflict>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    with pytest.raises(AssertionError):
+        await test_unknown_mergeability_retries_without_repair(propagation_clock)
+
+
+@pytest.mark.parametrize(("needle", "replacement", "case"), [
+    ('pr.get("headRefOid") != sha', "False", "pr_head"),
+    ('pr.get("baseRefName") != base', "False", "pr_base"),
+    ('checked("rev-parse", "HEAD") != sha', "False", "local_head"),
+    ('if checked("status", "--porcelain=v1", "--untracked-files=all"):', "if False:", "dirty"),
+    ('data.get("ref") != f"refs/heads/{base}"', "False", "ref_identity"),
+    ('obj.get("type") != "commit"', "False", "object_type"),
+    ('fetched == tip and live_tip() == tip', 'live_tip() == tip', "fetched_tip"),
+    ('fetched == tip and live_tip() == tip', 'fetched == tip', "moving_base"),
+    ('pr.get("headRefOid") != sha', "False", "effect_head"),
+    ('pr.get("baseRefName") != base', "False", "effect_base"),
+    ('if result.returncode != 0:', "if False:", "fetch_failure"),
+    ('if merged.returncode != 0:', "if False:", "merge_failure"),
+])
+def test_base_integration_binding_mutations_fail(monkeypatch, needle, replacement, case) -> None:
+    import inspect
+
+    source = inspect.getsource(orchestrator._prepare_ci_base_integration)
+    assert needle in source
+    namespace = dict(vars(orchestrator))
+    exec(compile(source.replace(needle, replacement, 1), "<unbound-base-integration>", "exec"), namespace)
+    monkeypatch.setattr(orchestrator, "_prepare_ci_base_integration", namespace["_prepare_ci_base_integration"])
+    with pytest.raises(AssertionError):
+        test_base_integration_live_binding_fails_closed(case)
+
+
+@pytest.mark.parametrize(("replacement", "missing"), [("(base,)", A), ("(sha,)", B)])
+def test_base_integration_ancestry_mutations_fail(monkeypatch, replacement, missing) -> None:
+    import inspect
+
+    source = inspect.getsource(orchestrator._verify_ci_base_integration)
+    assert "(sha, base)" in source
+    namespace = dict(vars(orchestrator))
+    exec(compile(source.replace("(sha, base)", replacement, 1), "<dropped-integration-parent>", "exec"), namespace)
+    monkeypatch.setattr(orchestrator, "_verify_ci_base_integration", namespace["_verify_ci_base_integration"])
+    with pytest.raises(AssertionError):
+        test_base_integration_preserves_authorized_head_and_live_base(missing)
+
+
+@pytest.mark.asyncio
+async def test_mergeability_head_binding_mutation_fails(monkeypatch, propagation_clock) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._snapshot)
+    assert "if head == sha:" in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace("if head == sha:", "if True:", 1), "<unbound-mergeability>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    with pytest.raises(AssertionError):
+        test_conflict_mergeability_cannot_authorize_another_head(propagation_clock, B)
+
+
+@pytest.mark.parametrize("bad_field", ["mergeable", "mergeStateStatus"])
+@pytest.mark.asyncio
+async def test_missing_mergeability_trusted_mutation_fails(monkeypatch, bad_field) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._snapshot)
+    needle = 'raise RuntimeError("CI PR mergeability is unavailable")'
+    assert needle in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace(needle, "pass", 1), "<trusted-missing-mergeability>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    with pytest.raises(AssertionError):
+        await test_mergeability_missing_fails_closed(bad_field)

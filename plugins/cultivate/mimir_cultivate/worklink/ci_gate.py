@@ -63,7 +63,7 @@ class StarvedReruns:
 
 @dataclass(frozen=True)
 class CIResult:
-    outcome: str  # green, red, infrastructure, runner_starved, timeout, moved, stopped, error
+    outcome: str  # green, red, conflicting, no_checks, no_workflows, infrastructure, runner_starved, timeout, moved, stopped, error
     reason: str
     checks: tuple[tuple[str, str], ...] = ()
     excerpt: str = ""
@@ -118,8 +118,9 @@ def _ready_actor(run: Runner, pr_url: str) -> str:
     return login
 
 
-def _pr_state(run: Runner, pr_url: str) -> tuple[str, bool]:
-    data = _json(run, ["gh", "pr", "view", pr_url, "--json", "headRefOid,state,isDraft"])
+def _pr_state_data(run: Runner, pr_url: str) -> Mapping:
+    fields = "headRefOid,state,isDraft,mergeable,mergeStateStatus,baseRefName"
+    data = _json(run, ["gh", "pr", "view", pr_url, "--json", fields])
     if not isinstance(data, dict) or data.get("state") != "OPEN":
         raise RuntimeError("CI PR is closed or merged")
     draft = data.get("isDraft")
@@ -131,12 +132,18 @@ def _pr_state(run: Runner, pr_url: str) -> tuple[str, bool]:
     if not draft:
         _ready_actor(run, pr_url)
         # The attestation and the head must describe the same live PR state.
-        live = _json(run, ["gh", "pr", "view", pr_url, "--json", "headRefOid,state,isDraft"])
+        live = _json(run, ["gh", "pr", "view", pr_url, "--json", fields])
         if not isinstance(live, dict) or live.get("state") != "OPEN" or live.get("isDraft") is not False:
             raise RuntimeError("CI PR state changed during ready handoff")
         if live.get("headRefOid") != sha:
             raise RuntimeError("PR head moved by another actor")
-    return sha, draft
+        data = live
+    return data
+
+
+def _pr_state(run: Runner, pr_url: str) -> tuple[str, bool]:
+    data = _pr_state_data(run, pr_url)
+    return data["headRefOid"], data["isDraft"]
 
 
 def _head(run: Runner, pr_url: str) -> str:
@@ -226,8 +233,21 @@ def _snapshot(
         raise RuntimeError("CI PR repository does not match pushed head repository")
 
     def head_change() -> CIResult | None:
-        head = _head(run, pr_url)
+        data = _pr_state_data(run, pr_url)
+        head = data["headRefOid"]
         if head == sha:
+            # Mergeability is consumed live, but only for our authorized head.
+            mergeable, state = data.get("mergeable"), data.get("mergeStateStatus")
+            if mergeable not in {"MERGEABLE", "CONFLICTING", "UNKNOWN"} or state not in {
+                "BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE",
+            }:
+                raise RuntimeError("CI PR mergeability is unavailable")
+            if mergeable == "CONFLICTING":
+                return CIResult("conflicting", "PR conflicts with its live base; base integration required")
+            if mergeable == "UNKNOWN" or state == "UNKNOWN":
+                return CIResult("pending", "PR mergeability is still being computed")
+            if state == "DIRTY":
+                return CIResult("pending", "PR mergeability fields are not yet consistent")
             return None
         # Only the head replaced by our own push can be propagation lag.
         # Check the absolute deadline on every read, including within a poll.
@@ -314,7 +334,9 @@ def _snapshot(
     # Definite completed failures can be repaired (or rerun) without waiting for
     # queued jobs. Cancellations with execution evidence still wait as before.
     early_failure = any(row.get("conclusion") in ("failure", "timed_out", "startup_failure") for row in failed)
-    if not names or (pending and not early_failure):
+    if not names:
+        return CIResult("no_checks", blocker or "CI checks have not appeared")
+    if pending and not early_failure:
         return CIResult("pending", blocker or "CI checks pending", names, starved=tuple(starved))
     if blocker is None:
         return CIResult("green", "CI green", names)
@@ -349,12 +371,14 @@ async def wait_for_ci(
     stopped: Callable[[], bool], poll_s: float = 10, previous_sha: str | None = None,
     ci_starved_reruns: int = 2, event_logger: Callable[..., None] | None = None,
     starved_reruns: StarvedReruns | None = None,
+    no_checks_grace_s: float = 600,
 ) -> CIResult:
     started = time.monotonic()
     deadline = started + timeout_s
     settle_deadline = started + 120 if previous_sha is not None else 0
     latest = CIResult("pending", "CI checks have not appeared")
     transient_failures = 0
+    no_checks_since: float | None = None
     retries = starved_reruns if starved_reruns is not None else StarvedReruns()
     unobserved = f"CI was not observed for {pr_url} at head {sha}: "
     while True:
@@ -378,6 +402,18 @@ async def wait_for_ci(
             return CIResult("error", unobserved + redact_text(str(exc))[:500], latest.checks)
         else:
             transient_failures = 0
+        if latest.outcome == "no_checks":
+            now = time.monotonic()
+            if no_checks_since is None:
+                no_checks_since = now
+            if now - no_checks_since >= no_checks_grace_s:
+                return CIResult("no_workflows",
+                    f"no workflows triggered for this head ({sha}); check the workflow triggers and the PR state")
+            latest = CIResult("pending", latest.reason)
+        else:
+            # Unknown mergeability/failed reads are not evidence of a clean PR
+            # with absent workflows.
+            no_checks_since = None
         for item in latest.starved:
             retries.history[item.name] = item
             if item.job_id not in retries.observed_jobs:
