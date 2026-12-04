@@ -176,6 +176,7 @@ def test_repo_review_refusal_names_forms_and_typed_alternatives_without_truncati
         tier=CapabilityTier.CODE_EXECUTION,
         capabilities=(
             "shell_exec", "bash_jobs_list", "bash_job_output", "read_file", "unsupported_operation",
+            "repo_diff", "pr_diff", "pr_file_content", "repo_file_at_revision", "repo_unmerged",
         ),
         creation_path="test",
     ) if with_service else None
@@ -191,6 +192,37 @@ def test_repo_review_refusal_names_forms_and_typed_alternatives_without_truncati
         assert name in reason
     assert "do not retry through shell or HTTP commands." in reason
     assert "TRUNCATED" not in reason
+
+
+@pytest.mark.parametrize("command", [
+    "git diff abcd ef01 --stat", "git log -1 --format=%P", "git show --cc",
+    "git diff HEAD~1..HEAD -- ~/file", "git diff HEAD~1..HEAD > file",
+    "sed -n '1,20p' file", "npm test", "python -c 'print(1)'",
+])
+@pytest.mark.parametrize("capabilities", [
+    frozenset(),
+    frozenset({"pr_metadata", "unsupported_operation"}),
+    frozenset({"repo_diff", "read_file"}),
+])
+def test_repo_review_refusal_only_names_held_alternatives(
+    command: str, capabilities: frozenset[str],
+) -> None:
+    import re
+
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=capabilities, creation_path="test",
+    )
+    argv, reason = parse_service_shell_argv_with_reason(
+        command, "repo_review", service=service,
+    )
+    assert argv is None
+    named = set(re.findall(
+        r"\b(?:pr_\w+|repo_\w+|read_file|glob|grep|ls|unsupported_operation)\b",
+        reason,
+    )) - {"repo_review"}
+    assert named == capabilities
+    assert "do not retry through shell or HTTP commands." in reason
 
 
 def test_repo_review_refusal_does_not_echo_arbitrary_range_or_format_values() -> None:

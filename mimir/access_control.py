@@ -4667,6 +4667,18 @@ def _service_shell_not_admitted_reason(
             "branch": "Use `git branch --list`. ",
             "worktree": "Use `git worktree list --porcelain`. ",
         }.get(subcommand, "For local inspection use `git status --short`. ")
+        typed_alternatives = ""
+        for names, purpose in (
+            (("repo_diff", "pr_diff"), "diffs"),
+            (("pr_file_content", "repo_file_at_revision", "read_file"), "file content"),
+            (("repo_unmerged",), "conflicts"),
+        ):
+            available = [
+                name for name in names
+                if service is None or name in service.capabilities
+            ]
+            if available:
+                typed_alternatives += f"Use {' / '.join(available)} for {purpose}. "
         return (
             admitted_form
             + "The repo_review shell profile admits only hardened local read-only Git "
@@ -4678,10 +4690,8 @@ def _service_shell_not_admitted_reason(
             "or backslash escapes. Two separate operands and ... ranges are refused. "
             "git log/show --format= accepts only oneline|short|medium|full|fuller; "
             "% placeholders are refused. "
-            "Use repo_diff / pr_diff for diffs; pr_file_content / "
-            "repo_file_at_revision / read_file for file content; repo_unmerged for "
-            "conflicts, when exposed and authorized. "
-            "All gh commands, Git mutations and network operations, generic commands, "
+            + typed_alternatives
+            + "All gh commands, Git mutations and network operations, generic commands, "
             "and shell test/install commands are refused, including declared-command "
             "and project-test overrides."
             + (
@@ -4691,8 +4701,8 @@ def _service_shell_not_admitted_reason(
                 "checkout, fetch, tests, and mutations. Use read_file, glob, grep, or ls "
                 "for bounded filesystem inspection. If a typed operation is unavailable, "
                 "report the limitation; do not retry through shell or HTTP commands."
+                + _service_shell_typed_tool_guidance(argv, destination)
             )
-            + _service_shell_typed_tool_guidance(argv, destination)
         )
     supplied = [token for token in argv[1:] if token.startswith("-")]
     named = sorted({
