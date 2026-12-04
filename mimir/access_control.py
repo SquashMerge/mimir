@@ -2812,7 +2812,7 @@ def _repo_review_git_execution_argv(argv: list[str], state: Any) -> list[str] | 
                 ),
             )
         )
-    elif _repo_review_git_read_arguments(subcommand, arguments):
+    elif _repo_review_git_read_arguments(subcommand, arguments, root=root):
         allowed = True
     else:
         return None
@@ -2928,7 +2928,32 @@ def _gh_issue_view_arguments(arguments: list[str]) -> bool:
     return True
 
 
-def _repo_review_git_read_arguments(subcommand: str, arguments: list[str]) -> bool:
+def _repo_review_diff_pathspecs_allowed(pathspecs: list[str], root: Path | None) -> bool:
+    """Confine ordinary pathspecs; do not interpret Git magic or escapes.
+
+    Missing paths are valid for historical diffs. Resolving existing parents
+    still rejects symlink escapes; traversal and escaped/magic spellings stay
+    closed rather than guessing at Git's pathspec interpretation.
+    """
+    if root is None or not pathspecs:
+        return False
+    for pathspec in pathspecs:
+        if (
+            not pathspec or pathspec.startswith(":") or "\\" in pathspec
+            or ".." in Path(pathspec).parts
+        ):
+            return False
+        try:
+            if not (root / pathspec).resolve().is_relative_to(root):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+    return True
+
+
+def _repo_review_git_read_arguments(
+    subcommand: str, arguments: list[str], *, root: Path | None = None,
+) -> bool:
     # This allowlist is intentionally local-only. In particular, ls-remote is
     # excluded even though it is read-only: it contacts a remote and would need
     # a separate authenticated-network policy instead of INSPECT's disabled
@@ -2937,6 +2962,9 @@ def _repo_review_git_read_arguments(subcommand: str, arguments: list[str]) -> bo
     # Options such as grep's ``-c`` are parsed only after the subcommand has
     # already been selected. They cannot become Git's top-level ``-c`` config
     # injection form.
+    format_presets = frozenset(
+        f"--format={preset}" for preset in ("oneline", "short", "medium", "full", "fuller")
+    )
     if subcommand == "log":
         before_separator, separator, pathspecs = arguments, [], []
         if "--" in arguments:
@@ -2952,7 +2980,7 @@ def _repo_review_git_read_arguments(subcommand: str, arguments: list[str]) -> bo
             (not separator or bool(pathspecs))
             and _arguments_match_allowlist(
                 counts_removed,
-                exact_options=frozenset({
+                exact_options=format_presets | frozenset({
                     "--abbrev-commit", "--decorate", "--name-only", "--name-status",
                     "--no-color", "--no-merges", "--no-patch", "--oneline", "--stat",
                 }),
@@ -2963,19 +2991,30 @@ def _repo_review_git_read_arguments(subcommand: str, arguments: list[str]) -> bo
         if subcommand == "diff":
             # Two file operands can implicitly enable --no-index, even inside
             # a repository. Admit only one revision or two-dot range operand
-            # with revision-only endpoints, and no pathspec separator.
+            # with revision-only endpoints. Pathspecs require a two-dot range,
+            # never a worktree/file comparison, and server-root confinement.
             revision = r"(?:HEAD(?:[~^][0-9]*)*|[0-9a-fA-F]{4,40})"
+            pathspecs = None
+            if "--" in arguments:
+                position = arguments.index("--")
+                pathspecs = arguments[position + 1:]
+                arguments = arguments[:position]
             operands = [value for value in arguments if not value.startswith("-")]
             if (
-                "--" in arguments
-                or len(operands) > 1
+                len(operands) > 1
                 or any(not re.fullmatch(rf"{revision}(?:\.\.{revision})?", value)
                        for value in operands)
             ):
                 return False
+            if pathspecs is not None and (
+                len(operands) != 1
+                or not re.fullmatch(rf"{revision}\.\.{revision}", operands[0])
+                or not _repo_review_diff_pathspecs_allowed(pathspecs, root)
+            ):
+                return False
         return _arguments_match_allowlist(
             arguments,
-            exact_options=frozenset({
+            exact_options=(format_presets if subcommand == "show" else frozenset()) | frozenset({
                 "-p", "--abbrev-commit", "--cached", "--check", "--decorate",
                 "--exit-code", "--full-index", "--name-only", "--name-status",
                 "--no-color", "--no-merges", "--no-patch", "--oneline",
@@ -4607,19 +4646,41 @@ def _service_shell_not_admitted_reason(
             "do not retry through shell or HTTP commands."
         )
     if destination == "repo_review":
-        range_detail = ""
-        if len(argv) >= 3 and Path(argv[0]).name == "git" and argv[1] == "diff":
-            revision_range = next((token for token in argv[2:]
-                                   if ".." in token and not token.startswith("-")), None)
-            if revision_range is not None:
-                range_detail = f"Requested revision range {revision_range[:255]}. "
+        subcommand = (
+            _service_shell_git_subcommand(argv)
+            if argv and Path(argv[0]).name == "git" else None
+        )
+        admitted_form = {
+            "diff": (
+                "Use `git diff A..B --stat` (two-dot range, no pathspec), or "
+                "`git diff A..B -- <pathspec>` for paths inside the review root. "
+            ),
+            "log": "Use `git log -1 --format=fuller HEAD`. ",
+            "show": "Use `git show --format=fuller --stat HEAD`. ",
+            "status": "Use `git status --short` or `git status --porcelain`. ",
+            "grep": "Use `git grep -n pattern -- path`. ",
+            "blame": "Use `git blame path`. ",
+            "merge-base": "Use `git merge-base HEAD HEAD~1`. ",
+            "rev-list": "Use `git rev-list --count HEAD`. ",
+            "rev-parse": "Use `git rev-parse --verify HEAD`. ",
+            "remote": "Use `git remote -v` (local configuration only). ",
+            "branch": "Use `git branch --list`. ",
+            "worktree": "Use `git worktree list --porcelain`. ",
+        }.get(subcommand, "For local inspection use `git status --short`. ")
         return (
-            range_detail
+            admitted_form
             + "The repo_review shell profile admits only hardened local read-only Git "
             "inspection bound to a server-owned PR state with inspect permission. "
             "git diff accepts at most one revision or a single <rev>..<rev> range "
             "operand, with endpoints of 4-40 hex characters or HEAD with ~N/^N "
-            "suffixes; two separate operands, ... ranges, and -- are refused. "
+            "suffixes (A and B above stand for these endpoints). Pathspecs after -- "
+            "require a two-dot range and in-root paths, without traversal, Git magic "
+            "or backslash escapes. Two separate operands and ... ranges are refused. "
+            "git log/show --format= accepts only oneline|short|medium|full|fuller; "
+            "% placeholders are refused. "
+            "Use repo_diff / pr_diff for diffs; pr_file_content / "
+            "repo_file_at_revision / read_file for file content; repo_unmerged for "
+            "conflicts, when exposed and authorized. "
             "All gh commands, Git mutations and network operations, generic commands, "
             "and shell test/install commands are refused, including declared-command "
             "and project-test overrides."
@@ -4630,8 +4691,8 @@ def _service_shell_not_admitted_reason(
                 "checkout, fetch, tests, and mutations. Use read_file, glob, grep, or ls "
                 "for bounded filesystem inspection. If a typed operation is unavailable, "
                 "report the limitation; do not retry through shell or HTTP commands."
-                + _service_shell_typed_tool_guidance(argv, destination)
             )
+            + _service_shell_typed_tool_guidance(argv, destination)
         )
     supplied = [token for token in argv[1:] if token.startswith("-")]
     named = sorted({
@@ -4846,6 +4907,10 @@ def parse_service_shell_argv_with_diagnostics(
         except ValueError:
             refused_argv = []
         guidance = _service_shell_typed_tool_guidance(refused_argv, destination)
+        if destination == "repo_review" and refused_argv and Path(refused_argv[0]).name == "git":
+            guidance += " " + _service_shell_not_admitted_reason(
+                refused_argv, destination, service=service,
+            )
         if destination == "repo_review" and refused_argv[:2] == ["git", "show"] and ">" in found:
             from .plugins.core import selected_policy_registry
 
@@ -4870,9 +4935,14 @@ def parse_service_shell_argv_with_diagnostics(
     # A leading tilde is shell home expansion; an embedded tilde such as
     # ``HEAD~1`` is a normal Git revision expression and is passed literally.
     if any(argument.startswith("~") for argument in argv):
+        guidance = (
+            " " + _service_shell_not_admitted_reason(argv, destination, service=service)
+            if destination == "repo_review" and Path(argv[0]).name == "git" else ""
+        )
         return None, (
             "an argument begins with '~', which requires the shell home "
             "expansion this profile does not perform. Use an absolute path."
+            + guidance
         ), ServiceShellBindingRule.SHELL_HOME_EXPANSION
 
     if argv[0] == "/usr/local/bin/chainlink":
