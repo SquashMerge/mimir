@@ -815,8 +815,9 @@ class SlackBridge(Bridge):
         async def on_reaction_added(event: dict[str, Any]) -> None:
             await self._on_reaction(event)
 
-        # The slack-bolt decorator registers under the underlying app.
-        app.message(on_message)
+        # Bolt registration methods return decorators; apply them to the handlers.
+        # Keep subtype filtering in _on_message rather than Bolt's message matcher.
+        app.event("message")(on_message)
         app.event("app_mention")(on_app_mention)
         app.event("reaction_added")(on_reaction_added)
 
