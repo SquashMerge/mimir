@@ -110,13 +110,14 @@ def test_selected_ci_tools_use_plugin_scopes_not_retained_core_tools() -> None:
 
 
 @pytest.mark.parametrize("revision", ["HEAD~4..HEAD", "origin/feature/plugins...HEAD"])
-def test_repo_review_git_range_refusal_names_token(revision: str) -> None:
+def test_repo_review_git_range_refusal_names_admitted_form(revision: str) -> None:
     from mimir.access_control import _service_shell_not_admitted_reason
 
     reason = _service_shell_not_admitted_reason(
         ["git", "diff", "--stat", revision], "repo_review",
     )
-    assert f"revision range {revision}" in reason
+    assert "git diff A..B --stat" in reason
+    assert "two-dot range, no pathspec" in reason
     assert "<rev>..<rev>" in reason
     assert "4-40 hex characters or HEAD" in reason
     assert "inspect permission" in reason
@@ -150,7 +151,89 @@ def test_repo_review_diff_revision_arguments_admitted(arguments: list[str]) -> N
     ["-c", "diff.external=attacker", "HEAD~1..HEAD"],
 ])
 def test_repo_review_diff_revision_arguments_refused(arguments: list[str]) -> None:
+    # A pathspec cannot be admitted without the server-owned root.
     assert not access_control._repo_review_git_read_arguments("diff", arguments)
+
+
+@pytest.mark.parametrize(("command", "nearest_form"), [
+    ("git diff abcd ef01 --stat", "git diff A..B --stat"),
+    ("git diff abcd ef01 -- path", "git diff A..B -- <pathspec>"),
+    ("git --no-pager -C /untrusted diff abcd ef01", "git diff A..B --stat"),
+    ("git show --cc", "git show --format=fuller --stat HEAD"),
+    ("git show --format=%P HEAD", "git show --format=fuller --stat HEAD"),
+    ("git log -1 --format=%P", "git log -1 --format=fuller HEAD"),
+    ("git status --verbose", "git status --short"),
+    ("git show HEAD:file > file", "git show --format=fuller --stat HEAD"),
+    ("git diff HEAD~1..HEAD -- ~/file", "git diff A..B --stat"),
+    ("sed -n '1,20p' file", "git status --short"),
+])
+@pytest.mark.parametrize("with_service", [False, True])
+def test_repo_review_refusal_names_forms_and_typed_alternatives_without_truncation(
+    command: str, nearest_form: str, with_service: bool,
+) -> None:
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION,
+        capabilities=(
+            "shell_exec", "bash_jobs_list", "bash_job_output", "read_file", "unsupported_operation",
+            "repo_diff", "pr_diff", "pr_file_content", "repo_file_at_revision", "repo_unmerged",
+        ),
+        creation_path="test",
+    ) if with_service else None
+    argv, reason = parse_service_shell_argv_with_reason(
+        command, "repo_review", service=service,
+    )
+    assert argv is None
+    assert nearest_form in reason
+    for name in (
+        "repo_diff", "pr_diff", "pr_file_content", "repo_file_at_revision",
+        "read_file", "repo_unmerged",
+    ):
+        assert name in reason
+    assert "do not retry through shell or HTTP commands." in reason
+    assert "TRUNCATED" not in reason
+
+
+@pytest.mark.parametrize("command", [
+    "git diff abcd ef01 --stat", "git log -1 --format=%P", "git show --cc",
+    "git diff HEAD~1..HEAD -- ~/file", "git diff HEAD~1..HEAD > file",
+    "sed -n '1,20p' file", "npm test", "python -c 'print(1)'",
+])
+@pytest.mark.parametrize("capabilities", [
+    frozenset(),
+    frozenset({"pr_metadata", "unsupported_operation"}),
+    frozenset({"repo_diff", "read_file"}),
+])
+def test_repo_review_refusal_only_names_held_alternatives(
+    command: str, capabilities: frozenset[str],
+) -> None:
+    import re
+
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=capabilities, creation_path="test",
+    )
+    argv, reason = parse_service_shell_argv_with_reason(
+        command, "repo_review", service=service,
+    )
+    assert argv is None
+    named = set(re.findall(
+        r"\b(?:pr_\w+|repo_\w+|read_file|glob|grep|ls|unsupported_operation)\b",
+        reason,
+    )) - {"repo_review"}
+    assert named == capabilities
+    assert "do not retry through shell or HTTP commands." in reason
+
+
+def test_repo_review_refusal_does_not_echo_arbitrary_range_or_format_values() -> None:
+    for command in (
+        "git diff HEAD..private-tpSEKRITvalue",
+        "git show --format=tpSEKRITvalue HEAD",
+        "git diff HEAD..HEAD -- " + "private-tpSEKRITvalue" * 100,
+    ):
+        _, reason = parse_service_shell_argv_with_reason(command, "repo_review")
+        assert "tpSEKRITvalue" not in reason
+        assert "repo_unmerged" in reason
 
 
 def test_core_checkout_observation_does_not_import_repository_provider(tmp_path: Path) -> None:
@@ -10271,6 +10354,158 @@ def test_repo_review_git_admits_named_inspection_shapes_with_hardened_argv(
     assert argv[subcommand_index + 1 + len(safety_options):] == shlex.split(command)[2:]
 
 
+@pytest.mark.parametrize("command", [
+    "git diff HEAD~1..HEAD -- sample.txt",
+    "git diff HEAD~1..HEAD --stat -- sample.txt",
+    "git diff HEAD~1..HEAD -- sample.txt removed.txt",
+    "git diff HEAD~1..HEAD -- removed.txt",
+    "git diff HEAD~1..HEAD -- '*.txt'",
+    "git diff HEAD~1..HEAD -- {root}/sample.txt",
+    "git -C {root} diff HEAD~1..HEAD -- sample.txt",
+    *[
+        f"git {subcommand} --format={preset} --stat HEAD"
+        for subcommand in ("log", "show")
+        for preset in ("oneline", "short", "medium", "full", "fuller")
+    ],
+])
+def test_repo_review_widened_forms_run_with_hardened_root_binding(
+    command: str, repo_review_state: RepoReviewState, tmp_path: Path,
+) -> None:
+    root = Path(repo_review_state.root)
+    env = access_control._maintenance_git_probe_env()
+    git = ["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.com"]
+    (root / "sample.txt").write_text("before\n")
+    (root / "removed.txt").write_text("historical\n")
+    subprocess.run([*git, "add", "."], env=env, check=True)
+    subprocess.run([*git, "commit", "-qm", "initial"], env=env, check=True)
+    (root / "sample.txt").write_text("after\n")
+    (root / "removed.txt").unlink()
+    subprocess.run([*git, "add", "."], env=env, check=True)
+    subprocess.run([*git, "commit", "-qm", "changed"], env=env, check=True)
+    command = command.format(root=root)
+    argv = parse_service_shell_argv(command, "repo_review", review_state=repo_review_state)
+
+    assert argv is not None
+    assert argv[1:3] == ["-C", str(root)]
+    assert "--no-ext-diff" in argv
+    assert "--no-textconv" in argv
+    assert "protocol.allow=never" in argv
+    assert "credential.helper=" in argv
+    requested = shlex.split(command)
+    subcommand = next(value for value in requested if value in {"diff", "log", "show"})
+    assert argv[argv.index(subcommand) + 3:] == requested[requested.index(subcommand) + 1:]
+    result = subprocess.run(
+        argv, cwd=tmp_path, env=env, capture_output=True, text=True,
+        timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    expected_path = "removed.txt" if "-- removed.txt" in command else "sample.txt"
+    assert expected_path in result.stdout
+
+
+@pytest.mark.parametrize("pathspec", [
+    "../outside", "{outside}", "escape", "escape-dir/file",
+    ":/../outside", ":(top)../outside", ":(exclude)sample.txt", "",
+    r"..\/outside", "loop", "nested/../../outside",
+])
+def test_repo_review_diff_pathspecs_reject_external_and_ambiguous_paths(
+    pathspec: str, repo_review_state: RepoReviewState,
+) -> None:
+    from mimir.tools import budget_gate
+
+    root = Path(repo_review_state.root)
+    outside = root.parent / "outside"
+    outside.write_text("outside secret\n")
+    (root / "escape").symlink_to(outside)
+    (root / "escape-dir").symlink_to(root.parent, target_is_directory=True)
+    (root / "loop").symlink_to(root / "loop")
+    command = "git diff HEAD~1..HEAD -- " + shlex.quote(pathspec.format(outside=outside))
+    argv, reason = parse_service_shell_argv_with_reason(
+        command, "repo_review", review_state=repo_review_state,
+    )
+    assert argv is None
+    assert "repo_diff / pr_diff" in reason
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION,
+        capabilities=("shell_exec", "bash_jobs_list", "bash_job_output"), creation_path="test",
+    )
+    auth = _service_auth(service, InformationFlowLabels(), repo_review_state=repo_review_state)
+    bound = budget_gate._request_for_authorized_execution(
+        _tool_request(auth, args={"command": command}), "shell_exec", auth,
+    ).tool_call["args"]
+    assert bound["mimir_direct_argv"] == [
+        "/usr/bin/false", "trusted-service shell argv binding failed closed",
+    ]
+    assert reason in bound["mimir_shell_refusal"]
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError, ValueError])
+def test_repo_review_diff_pathspec_resolution_failure_is_closed(
+    failure: type[Exception], repo_review_state: RepoReviewState, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = Path(repo_review_state.root) / "file"
+    original = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == target:
+            raise failure("synthetic pathspec resolution failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert parse_service_shell_argv(
+        "git diff HEAD~1..HEAD -- file", "repo_review", review_state=repo_review_state,
+    ) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git diff HEAD -- sample.txt", "git diff -- sample.txt",
+    "git diff HEAD~1..HEAD --", "git diff HEAD~1...HEAD -- sample.txt",
+    "git diff --no-index HEAD~1..HEAD -- sample.txt",
+    "git diff HEAD~1..HEAD --output=/tmp/leak -- sample.txt",
+    "git diff --format=fuller HEAD",
+    *[
+        f"git {subcommand} {option} HEAD"
+        for subcommand in ("log", "show")
+        for option in (
+            "--format=%P", "--format=format:%H", "--format=raw",
+            "--format=fuller%H", "--format=", "--format=FULL",
+            "--output=/tmp/leak", "--output /tmp/leak", "--ext-diff", "--textconv",
+        )
+    ],
+])
+def test_repo_review_widening_keeps_unsafe_options_and_nonrange_diffs_closed(
+    command: str, repo_review_state: RepoReviewState,
+) -> None:
+    argv, reason = parse_service_shell_argv_with_reason(
+        command, "repo_review", review_state=repo_review_state,
+    )
+    assert argv is None
+    assert "repo_diff / pr_diff" in reason
+
+
+def test_repo_review_diff_no_index_rejects_two_bare_file_operands(
+    repo_review_state: RepoReviewState,
+) -> None:
+    root = Path(repo_review_state.root)
+    # These names pass the hex-revision grammar, but are also file operands.
+    # Dropping only the operand-count guard must fail this test.
+    (root / "abcd").write_text("file operand, not a revision\n")
+    (root / "ef01").write_text("other\n")
+    control = subprocess.run(
+        ["git", "-C", str(root), "diff", "--no-index", "abcd", "ef01"],
+        capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS,
+    )
+    assert control.returncode == 1
+    assert "file operand, not a revision" in control.stdout
+    assert parse_service_shell_argv(
+        "git diff --no-index abcd ef01", "repo_review", review_state=repo_review_state,
+    ) is None
+    assert parse_service_shell_argv(
+        "git diff abcd ef01", "repo_review", review_state=repo_review_state,
+    ) is None
+
+
 @pytest.mark.usefixtures("selected_repository_policy")
 def test_repo_review_commands_agree_for_host_and_contained_git_identity(
     repo_review_git_root: Path,
@@ -10625,7 +10860,7 @@ def test_repo_review_git_deliberately_excludes_ls_remote() -> None:
     "../outside ../outside", "escape escape", "escape-dir/outside escape-dir/outside",
     "-- /dev/null {outside}", "HEAD -- ../outside", "{outside}",
     "escape", "../outside", "HEAD HEAD", "-- HEAD",
-    "abcd ef01 --stat", "HEAD~1..HEAD -- path", "HEAD~1..HEAD --",
+    "abcd ef01 --stat", "HEAD~1..HEAD -- ../outside", "HEAD~1..HEAD --",
     "HEAD~1...HEAD", "a/..b", "../x..y", "foo..bar", "HEAD..foo", "foo..HEAD",
     "--no-index abcd..ef01", "abcd..ef01 --output=/tmp/review-output",
     "abcd..ef01 --ext-diff", "-c diff.external=attacker HEAD~1..HEAD",
