@@ -1326,14 +1326,21 @@ def test_streamed_blob_returns_valid_prefix_when_binary_follows_cap() -> None:
     (401, "authentication failed", False), (403, "operation forbidden", False),
     (404, "file not found", False), (409, "operation conflicted", False),
     (422, "operation rejected", False), (429, "rate limited", True),
-    (503, "forge request failed", True),
+    (400, "forge request failed (HTTP 400, not retryable)", False),
+    (406, "forge diff unavailable or too large (HTTP 406, not retryable); "
+          "use pr_files / pr_file_content", False),
+    (500, "forge request failed (HTTP 500, retryable)", True),
+    (502, "forge request failed (HTTP 502, retryable)", True),
+    (503, "forge request failed (HTTP 503, retryable)", True),
 ])
 def test_streamed_error_mapping_reads_only_small_prefix(status, reason, retryable) -> None:
     response = CountingResponse(status=status)
-    with pytest.raises(github_module._GitHubRequestError, match=f"^{reason}$") as caught:
+    with pytest.raises(github_module._GitHubRequestError) as caught:
         GitHubForgeClient(session=Session([response]))._request(
             "GET", "/test", not_found="file not found",
         )
+    assert str(caught.value) == reason
+    assert caught.value.status_code == status
     assert caught.value.retryable is retryable
     assert response.yielded_bytes <= 65_536
     assert response.closed
@@ -1470,14 +1477,16 @@ def test_github_diff_fetch_keeps_a_finite_input_ceiling() -> None:
         client.get_diff(_scope())
 
 
-def test_provider_errors_are_mapped_without_response_payload() -> None:
+@pytest.mark.parametrize("status", [401, 403, 404, 406, 409, 422, 429, 500, 502])
+def test_provider_errors_are_mapped_without_response_payload(status) -> None:
     client = GitHubForgeClient(session=Session([
-        Response({"message": "token secret details"}, status=403),
+        Response({"message": "token secret details ghp_private_token"}, status=status),
     ]))
 
-    with pytest.raises(ForgeError, match="operation forbidden") as raised:
+    with pytest.raises(ForgeError) as raised:
         client.get_pull_request(_scope())
     assert "secret details" not in str(raised.value)
+    assert "ghp_private_token" not in str(raised.value)
 
 
 def test_adapter_rejects_oversized_bodies_and_path_injection() -> None:

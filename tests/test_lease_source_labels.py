@@ -1562,11 +1562,43 @@ def test_checkout_failure_after_attested_lease_resolution(tmp_path, monkeypatch)
 
 
 @pytest.mark.usefixtures("selected_repository_policy")
-def test_attested_forge_error_after_scope_resolution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status,reason,retryable", [
+    (None, "server failure", None),
+    (401, "authentication failed", False),
+    (403, "operation forbidden", False),
+    (404, "pull request not found; this may be an issue, not a PR; "
+          "issues aren't handled on service turns yet", False),
+    (406, "forge diff unavailable or too large (HTTP 406, not retryable); "
+          "use pr_files / pr_file_content", False),
+    (409, "operation conflicted", False),
+    (422, "operation rejected", False),
+    (429, "rate limited", True),
+    (500, "forge request failed (HTTP 500, retryable)", True),
+    (502, "forge request failed (HTTP 502, retryable)", True),
+])
+def test_attested_forge_error_after_scope_resolution(tmp_path, monkeypatch, status, reason, retryable):
     from langchain_core.tools import ToolException
     from mimir_cultivate.forge import ForgeError
     from mimir_cultivate import forge
     from mimir.plugins.core import selected_policy_registry
+    from tests.test_forge_github import Response, Session
+
+    events = []
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda name, **fields: events.append((name, fields)),
+    )
+    client = forge.GitHubForgeClient(
+        token="credential-not-for-logs",
+        session=Session([Response(
+            {"message": "credential-not-for-logs ghp_private_token server detail"}, status=status,
+        )]) if status is not None else Session([]),
+    )
+
+    def get_diff(scope):
+        if status is None:
+            raise ForgeError(reason)
+        return client.get_diff(scope)
 
     auth, scope, _, _, _ = _real_attested_lease(tmp_path)
     monkeypatch.setattr(forge, "_scope", lambda *_: scope)
@@ -1577,14 +1609,15 @@ def test_attested_forge_error_after_scope_resolution(tmp_path, monkeypatch):
             author=scope.pull_request_author,
         ),
         get_pull_request_identity=lambda *_: _identity(scope),
-        get_diff=lambda *_: (_ for _ in ()).throw(ForgeError("server failure")),
+        get_diff=get_diff,
     ))
     token = begin_protected_result_capture()
     try:
-        with pytest.raises(ToolException, match="server failure") as raised:
+        with pytest.raises(ToolException) as raised:
             forge.pr_diff.func("owner/repo", 7, runtime=SimpleNamespace(context=auth))
     finally:
         provenance = end_protected_result_capture(token)
+    assert str(raised.value) == reason
     labels = classify_protected_result(
         "pr_diff", {"repository": "owner/repo", "pull_request": 7}, auth,
         ToolAuthorization(tool_name="pr_diff", decision="resource_scoped", allowed=True,
@@ -1593,11 +1626,65 @@ def test_attested_forge_error_after_scope_resolution(tmp_path, monkeypatch):
     )
     assert provenance is not None and provenance.sources[0].integrity == "trusted"
     assert labels.sources[0].integrity == "trusted"
+    (event,) = [fields for name, fields in events if name == "repository_failure_provenance_retained"]
+    expected = {
+        "tool": "pr_diff", "code": "tool_error", "repository": "owner/repo",
+        "pull_request": 7, "head": scope.observed_head_sha,
+    }
+    if status is not None:
+        expected.update(error=reason, status_code=status, retryable=retryable)
+    assert event == expected
+    assert all(secret not in str(events) for secret in (
+        "credential-not-for-logs", "ghp_private_token", "server detail",
+    ))
     auth.ifc_state.merge(labels)
     assert SinkGate.check_sink_flow(
         "repo_test", f"owner/repo#pull/7@{scope.observed_head_sha}:{scope.scope_id}",
         auth.ifc_labels, auth, enforce=False, repo_pr_action_scope=scope,
     ).allowed
+
+
+def test_repository_failure_request_diagnostics_are_redacted_and_bounded(monkeypatch):
+    from langchain_core.tools import ToolException
+
+    events = []
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda name, **fields: events.append((name, fields)),
+    )
+    error = RuntimeError("forge request failed (HTTP 502, retryable) ghp_private_token " + "外" * 1024)
+    error.status_code = 502
+    error.retryable = True
+    result = ToolException(str(error))
+    result.__cause__ = error
+    access_control_module._log_retained_repository_failure("pr_diff", result, "owner/repo", 7, "a" * 40)
+    (name, fields), = events
+    assert name == "repository_failure_provenance_retained"
+    assert fields["status_code"] == 502
+    assert fields["retryable"] is True
+    assert fields["error"].startswith("forge request failed (HTTP 502, retryable) [REDACTED]")
+    assert "ghp_private_token" not in str(events)
+    assert 1021 <= len(fields["error"].encode("utf-8")) <= 1024
+    assert "\ufffd" not in fields["error"]
+
+
+@pytest.mark.parametrize("status,retryable", [
+    (None, None), (502, "true"), (502, 1), ("502", True),
+    (True, True), (399, True), (600, True),
+])
+def test_repository_failure_omits_untyped_request_diagnostics(monkeypatch, status, retryable):
+    events = []
+    monkeypatch.setattr(
+        "mimir.event_logger.log_event_sync",
+        lambda name, **fields: events.append((name, fields)),
+    )
+    error = RuntimeError("distinctive raw output")
+    error.status_code = status
+    error.retryable = retryable
+    access_control_module._log_retained_repository_failure("repo_merge", error, "owner/repo", 7, None)
+    (_, fields), = events
+    assert not {"error", "status_code", "retryable"} & fields.keys()
+    assert "distinctive" not in str(events)
 
 
 @pytest.mark.parametrize("author,verdict,moved", [

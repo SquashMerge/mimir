@@ -491,17 +491,26 @@ class GitHubForgeClient:
             prefix = raw[:max_bytes - len(_FILE_TRUNCATION_MARKER.encode("utf-8"))]
             return prefix.decode("utf-8", errors="ignore") + _FILE_TRUNCATION_MARKER
         if response.status_code >= 400:
+            retryable = response.status_code == 429 or response.status_code >= 500
+            retryability = "retryable" if retryable else "not retryable"
             reasons = {
                 401: "authentication failed",
                 403: "operation forbidden",
                 404: not_found,
+                406: (
+                    "forge diff unavailable or too large (HTTP 406, not retryable); "
+                    "use pr_files / pr_file_content"
+                ),
                 409: "operation conflicted",
                 422: "operation rejected",
                 429: "rate limited",
             }
             raise _GitHubRequestError(
-                reasons.get(response.status_code, "forge request failed"),
-                retryable=response.status_code == 429 or response.status_code >= 500,
+                reasons.get(
+                    response.status_code,
+                    f"forge request failed (HTTP {response.status_code}, {retryability})",
+                ),
+                retryable=retryable,
                 status_code=response.status_code,
             )
         if not raw:
