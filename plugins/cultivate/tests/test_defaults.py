@@ -27,7 +27,7 @@ NAMES = {
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2306-bounded-refusal-retries"
-CI_WATCH_RELEASE = "2292-repo-format"
+CI_WATCH_RELEASE = "2304-live-ci"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
 

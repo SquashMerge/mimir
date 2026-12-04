@@ -743,7 +743,7 @@ async def test_repair_effect_live_verification_mutant(tmp_path, monkeypatch):
     import textwrap
     from types import FunctionType
     source = textwrap.dedent(inspect.getsource(orchestrator.WorklinkRunner._finalize))
-    source = source.replace('if current_ci.outcome != "red":', "if False:")
+    source = source.replace('if current_ci.outcome not in {"red", "conflicting"}:', "if False:")
     namespace = dict(vars(orchestrator))
     exec(compile(source, "<repair-snapshot-mutant>", "exec"), namespace)
     compiled = namespace["_finalize"]
