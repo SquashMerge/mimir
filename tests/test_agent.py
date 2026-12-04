@@ -5093,6 +5093,161 @@ async def test_poller_turn_provider_retry_after_and_interactive_exclusion(tmp_pa
     assert "retry_after_s" not in outcomes[1]
 
 
+@pytest.mark.parametrize("trigger", ["poller", "scheduled_tick", "saga_session_end"])
+@pytest.mark.parametrize("hard_refusal", [False, True])
+@pytest.mark.parametrize("message", ["Token Plan usage limit reached", "rate limit exceeded"])
+async def test_provider_limit_disposition_and_identity(
+    tmp_path: Path, monkeypatch, trigger, hard_refusal, message,
+):
+    import httpx
+    from anthropic import RateLimitError
+    from unittest.mock import AsyncMock, Mock
+    from mimir.quota_pause import QuotaPauseTracker
+
+    class Limited:
+        async def astream(self, *args, **kwargs):
+            if hard_refusal:
+                from mimir.tools.budget_gate import _emit_hard_boundary_denied
+
+                _emit_hard_boundary_denied(
+                    tool="bash", boundary="service_scope", reason="service_scope_denied",
+                )
+            raise RateLimitError(
+                message,
+                response=httpx.Response(429, request=httpx.Request(
+                    "POST", "https://api.minimax.io/anthropic/v1/messages",
+                )),
+                body={"error": {"type": "rate_limit_error", "message": message}},
+            )
+            yield
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL",
+                       "https://user:credential@api.minimax.io/anthropic?token=private")
+    agent = _build_agent(tmp_path, fake_agent=Limited())
+    agent._agent_model_spec = "anthropic:MiniMax-M2"
+    agent._scheduler = SimpleNamespace(
+        arm_quota_recovery_wake=Mock(), defer_quota_retry=AsyncMock(),
+    )
+    await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-limit", content="work"))
+    records = _read_events(tmp_path)
+    [failed] = [e for e in records if e["type"] == "turn_failed"]
+    assert failed["attempt_disposition"] == "transient_provider"
+    assert failed["attempt_reason"] == "provider_error_rate_limit:RateLimitError"
+    assert failed["provider_limit"] is True
+    [quota] = [e for e in records if e["type"] == "quota_exhausted"]
+    assert quota["provider"] == quota["model_provider"] == "anthropic"
+    assert quota["base_host"] == "api.minimax.io"
+    assert "credential" not in json.dumps(quota)
+    assert "private" not in json.dumps(quota)
+    tracker = QuotaPauseTracker(agent._config.home / ".mimir" / "quota_pause.json")
+    assert tracker.provider == "anthropic"
+    agent._scheduler.arm_quota_recovery_wake.assert_called_once_with(tracker.reset_at)
+
+
+@pytest.mark.parametrize("trigger", ["scheduled_tick", "saga_session_end", "user_message"])
+async def test_non_limit_model_failures_keep_charge_rules(tmp_path: Path, trigger):
+    class Broken:
+        async def astream(self, *args, **kwargs):
+            exc = type("APIStatusError", (Exception,), {})("server down")
+            exc.status_code = 503
+            raise exc
+            yield
+
+    agent = _build_agent(tmp_path, fake_agent=Broken())
+    await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-1", content="work"))
+    [failed] = [e for e in _read_events(tmp_path) if e["type"] == "turn_failed"]
+    assert failed["attempt_disposition"] == "charge"
+    assert "provider_limit" not in failed
+
+
+@pytest.mark.parametrize("trigger", ["poller", "scheduled_tick", "saga_session_end"])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_early_provider_limit_has_same_disposition_and_provider(
+    tmp_path: Path, monkeypatch, trigger, wrapped,
+):
+    import httpx
+    from anthropic import RateLimitError
+
+    async def fail_build():
+        exc = RateLimitError(
+            "Token Plan usage limit reached",
+            response=httpx.Response(429, request=httpx.Request("POST", "https://api.minimax.io")),
+            body={"error": {"type": "rate_limit_error"}},
+        )
+        if wrapped:
+            raise RuntimeError("model construction failed") from exc
+        raise exc
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.minimax.io/anthropic")
+    agent = _build_agent(tmp_path, fake_agent=_FakeAgent([]))
+    agent._config = replace(agent._config, model_spec="anthropic:MiniMax-M2")
+    monkeypatch.setattr(agent, "_build_agent_if_needed", fail_build)
+    with pytest.raises(RuntimeError if wrapped else RateLimitError):
+        await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-1", content="work"))
+    records = _read_events(tmp_path)
+    [failed] = [e for e in records if e["type"] == "turn_failed"]
+    assert failed["attempt_disposition"] == "transient_provider"
+    assert failed["provider_limit"] is True
+    [quota] = [e for e in records if e["type"] == "quota_exhausted"]
+    assert quota["provider"] == "anthropic"
+    assert quota["base_host"] == "api.minimax.io"
+
+
+async def test_scheduled_quota_failure_redelivered_after_recovery(tmp_path: Path):
+    import httpx
+    from anthropic import RateLimitError
+    from datetime import datetime, timedelta, timezone
+    from mimir.quota_pause import QuotaPauseTracker
+    from mimir.scheduler import Scheduler, SchedulerJob, write_jobs
+
+    class Limited:
+        async def astream(self, *args, **kwargs):
+            raise RateLimitError(
+                "Token Plan usage limit reached",
+                response=httpx.Response(429, request=httpx.Request("POST", "https://api.minimax.io")),
+                body={"error": {"type": "rate_limit_error"}},
+            )
+            yield
+
+    agent = _build_agent(tmp_path, fake_agent=Limited())
+    home = agent._config.home
+    yaml_path = home / "scheduler.yaml"
+    job = SchedulerJob(name="morning-briefing", prompt="brief me", cron="0 8 * * *")
+    write_jobs(yaml_path, [job])
+    enqueued = []
+
+    async def enqueue(event):
+        enqueued.append(event)
+        return True
+
+    scheduler = Scheduler(yaml_path, enqueue, home=home)
+    agent._scheduler = scheduler
+    assert await scheduler._fire(job=job)
+    original = enqueued.pop()
+    record = await agent.run_turn(original)
+    assert record.error is not None
+    assert scheduler._quota_retry_state() == {"morning-briefing": record.turn_id}
+
+    # A restart retains the failed schedule and the recovery wake.
+    scheduler = Scheduler(yaml_path, enqueue, home=home)
+    scheduler.rearm_quota_recovery_on_start()
+    assert scheduler._scheduler.get_job("__quota_recovery__") is not None
+    await scheduler._retry_quota_work()
+    assert enqueued == []  # no retry while still paused
+    QuotaPauseTracker(home / ".mimir" / "quota_pause.json").pause_until(
+        datetime.now(timezone.utc) - timedelta(seconds=1), provider="anthropic",
+    )
+    await scheduler._recheck_quota_pause()
+    [retry] = enqueued
+    assert retry.content == original.content
+    assert retry.channel_id == original.channel_id == "scheduler:morning-briefing"
+    assert retry.service_authority == original.service_authority
+    assert scheduler._quota_retry_state() == {}
+    await scheduler._fire_quota_recovery()
+    assert enqueued == [retry]
+    assert any(e["type"] == "quota_recovered" for e in _read_events(tmp_path))
+
+
 async def test_poller_output_overload_text_does_not_classify_as_provider_error(tmp_path: Path):
     agent = _build_agent(tmp_path, fake_agent=_FakeAgent(response_messages=[
         AIMessage(content="servers are overloaded", response_metadata={"stop_reason": "error"}),

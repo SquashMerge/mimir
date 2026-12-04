@@ -22,6 +22,7 @@ from apscheduler.triggers.date import DateTrigger
 from mimir.event_logger import init_logger
 from mimir.access_control import (
     TRIGGER_AUTHORITY_PROFILES,
+    build_scheduled_tick_service_principal,
     builtin_trigger_service_principal,
     get_service_principal,
     parse_service_shell_argv,
@@ -4819,6 +4820,106 @@ async def test_quota_recovery_paths_skip_disabled_heartbeat(tmp_path: Path):
     await sched._recheck_quota_pause()
 
     assert enqueued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["heartbeat", "morning-briefing"])
+@pytest.mark.parametrize("recovery", ["wake", "early", "expiry"])
+async def test_quota_retry_replays_schedule_once(tmp_path: Path, name, recovery):
+    enqueued = []
+    sched, home, store = _paused_scheduler(tmp_path, enqueued)
+    write_jobs(sched._yaml_path, [SchedulerJob(
+        name=name, prompt="current prompt", cron="0 8 * * *",
+        authority_profile="heartbeat" if name == "heartbeat" else None,
+    )])
+    await sched.defer_quota_retry(AgentEvent(
+        trigger="scheduled_tick", channel_id=f"scheduler:{name}",
+        content="old prompt", extra={"schedule_name": name},
+    ), turn_id="failed-turn")
+    if recovery == "early":
+        _record_pause(home)
+        _fresh_snap(store, "five_hour", 0.30)
+        await sched._recheck_quota_pause()
+    elif recovery == "expiry":
+        _record_pause(home, hours_ahead=-1)
+        await sched._recheck_quota_pause()
+    else:
+        await sched._fire_quota_recovery()
+    assert len(enqueued) == 1
+    assert enqueued[0].extra["schedule_name"] == name
+    assert enqueued[0].content == "current prompt"
+    assert enqueued[0].service_authority is not None
+    assert sched._quota_retry_state() == {}
+    await sched._retry_quota_work()
+    assert len(enqueued) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_quota_retry_retained_on_rejected_enqueue_and_uses_current_authority(
+    tmp_path: Path, raises,
+):
+    attempts = []
+    accepted = False
+
+    async def enqueue(event):
+        attempts.append(event)
+        if raises and not accepted:
+            raise RuntimeError("dispatcher unavailable")
+        return accepted
+
+    path = tmp_path / "scheduler.yaml"
+    job = SchedulerJob(name="briefing", prompt="new prompt", cron="0 8 * * *")
+    write_jobs(path, [job])
+    sched = Scheduler(path, enqueue, home=tmp_path)
+    await sched.defer_quota_retry(AgentEvent(
+        trigger="scheduled_tick", channel_id="scheduler:briefing",
+        extra={"schedule_name": "briefing"},
+    ), turn_id="failed")
+    await sched._fire_quota_recovery()
+    assert sched._quota_retry_state() == {"briefing": "failed"}
+    assert sched._scheduler.get_job("__quota_recovery__") is not None
+    accepted = True
+    await sched._fire_quota_recovery()
+    assert sched._quota_retry_state() == {}
+    assert len(attempts) == 2
+    assert attempts[-1].content == "new prompt"
+    assert attempts[-1].service_authority == build_scheduled_tick_service_principal("briefing", tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_quota_retry_does_not_invent_removed_schedule(tmp_path: Path):
+    enqueued = []
+
+    async def enqueue(event):
+        enqueued.append(event)
+        return True
+
+    path = tmp_path / "scheduler.yaml"
+    write_jobs(path, [])
+    sched = Scheduler(path, enqueue, home=tmp_path)
+    await sched.defer_quota_retry(AgentEvent(
+        trigger="scheduled_tick", channel_id="scheduler:removed",
+        extra={"schedule_name": "removed"},
+    ), turn_id="failed")
+    await sched._fire_quota_recovery()
+    assert enqueued == []
+    assert sched._quota_retry_state() == {}
+
+
+@pytest.mark.asyncio
+async def test_quota_retry_ignores_non_schedule_trigger(tmp_path: Path):
+    async def enqueue(_event):
+        pytest.fail("a poller event must not create scheduled work")
+
+    path = tmp_path / "scheduler.yaml"
+    write_jobs(path, [SchedulerJob(name="briefing", prompt="work", cron="0 8 * * *")])
+    sched = Scheduler(path, enqueue, home=tmp_path)
+    await sched.defer_quota_retry(AgentEvent(
+        trigger="poller", channel_id="poller:mail", extra={"schedule_name": "briefing"},
+    ), turn_id="failed")
+    assert sched._quota_retry_state() == {}
+    await sched._fire_quota_recovery()
 
 
 @pytest.mark.asyncio

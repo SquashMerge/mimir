@@ -514,6 +514,21 @@ def test_record_rate_limit_authoritative_reset_uses_it(tmp_path: Path):
     assert abs((reset_at - reset).total_seconds()) < 2
 
 
+@pytest.mark.parametrize("headers", [
+    {},
+    {"retry-after": "120"},
+    {"anthropic-ratelimit-tokens-reset": "2099-01-01T00:00:00Z"},
+])
+def test_record_rate_limit_persists_explicit_provider(tmp_path: Path, headers):
+    path = tmp_path / "qp.json"
+    exc = Exception("Token Plan usage limit reached")
+    exc.response = _FakeResponse(headers, status_code=429)
+    tracker = QuotaPauseTracker(path)
+    tracker.record_rate_limit(exc, provider="anthropic")
+    assert tracker.provider == "anthropic"
+    assert QuotaPauseTracker(path).provider == "anthropic"
+
+
 def test_record_rate_limit_reloads_and_keeps_concurrent_authoritative_cap(tmp_path: Path):
     """#484: a header-less 429 recorded by a tracker constructed BEFORE a
     concurrent turn wrote an authoritative cap must not clobber that cap down to

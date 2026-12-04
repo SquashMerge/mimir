@@ -677,6 +677,75 @@ async def test_transient_retry_after_and_nontransient_charge(
     assert [event.source_id for event in enqueue.calls] == ["sid-tool"]
 
 
+@pytest.mark.parametrize("recover_failed_turns", [False, True])
+@pytest.mark.parametrize("subtype", ["error_turn", "tool_budget_exhausted"])
+async def test_quota_retry_never_charges_or_drops_after_transient_cap(
+    tmp_path: Path, monkeypatch, recover_failed_turns, subtype,
+):
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX", "0")
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_BASE_S", "10")
+    monkeypatch.setenv("MIMIR_TURN_TRANSIENT_RETRY_MAX_S", "10")
+    event = _make_event("quota-item")
+    await poller_recovery.stash_enqueued_event(
+        tmp_path, event, enqueued_at=(clock[0] - timedelta(seconds=1)).isoformat(),
+    )
+    enqueue = _FakeEnqueue()
+    events = tmp_path / "events.jsonl"
+    common = dict(
+        poller_name="gmail", channel_id=event.channel_id, persist_dir=tmp_path,
+        events_path=events, enqueue=enqueue, max_attempts=0,
+        recover_failed_turns=recover_failed_turns,
+    )
+    for _ in range(2):
+        clock[0] += timedelta(seconds=1)
+        _write_outcome(
+            events, type_="turn_failed", channel_id=event.channel_id,
+            source_id=event.source_id, ts=clock[0].isoformat(),
+            attempt_disposition="transient_provider", provider_limit=True,
+            attempt_reason="provider_error_rate_limit:RateLimitError",
+            result_subtype=subtype,
+        )
+        summary = await poller_recovery.reconcile_failed_turns(**common)
+        assert summary["gave_up"] == summary["reenqueued"] == 0
+        entry = poller_recovery._load_state(tmp_path)["inflight"][event.source_id]
+        assert entry["attempts"] == 0
+        clock[0] = datetime.fromisoformat(entry["transient_due_at"])
+        assert (await poller_recovery.reconcile_failed_turns(**common))["reenqueued"] == 1
+    assert [item.source_id for item in enqueue.calls] == [event.source_id] * 2
+    assert poller_recovery._load_state(tmp_path)["inflight"][event.source_id]["attempts"] == 0
+
+
+async def test_quota_retry_survives_poller_suppression_longer_than_stash_ttl(
+    tmp_path: Path, monkeypatch,
+):
+    clock = [datetime(2026, 12, 4, tzinfo=timezone.utc)]
+    monkeypatch.setattr(poller_recovery, "_utc_now", lambda: clock[0])
+    event = _make_event("long-quota-outage")
+    await poller_recovery.stash_enqueued_event(tmp_path, event)
+    clock[0] += timedelta(seconds=1)
+    _write_outcome(
+        tmp_path / "events.jsonl", type_="turn_failed", channel_id=event.channel_id,
+        source_id=event.source_id, ts=clock[0].isoformat(),
+        attempt_disposition="transient_provider", provider_limit=True,
+    )
+    clock[0] += timedelta(days=3)
+    enqueue = _FakeEnqueue()
+    common = dict(
+        poller_name="gmail", channel_id=event.channel_id, persist_dir=tmp_path,
+        events_path=tmp_path / "events.jsonl", enqueue=enqueue, stash_ttl_hours=48,
+    )
+    assert (await poller_recovery.reconcile_failed_turns(**common))["expired"] == 0
+    # Persisted waiting state also survives a later cycle with no new outcome.
+    clock[0] += timedelta(days=3)
+    summary = await poller_recovery.reconcile_failed_turns(**common)
+    assert summary["expired"] == summary["gave_up"] == 0
+    assert summary["reenqueued"] == 1
+    assert [item.source_id for item in enqueue.calls] == [event.source_id]
+    assert poller_recovery._load_state(tmp_path)["inflight"][event.source_id]["attempts"] == 0
+
+
 async def test_transient_live_state_retry_does_not_charge_until_exhaustion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
