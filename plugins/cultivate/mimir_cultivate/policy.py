@@ -9,6 +9,7 @@ from enum import StrEnum
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
@@ -17,6 +18,7 @@ import threading
 import time
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from mimir.tool_descriptors import (
     ResultOriginKind, SinkCategory, ToolDescriptor, _argument_payload, _generic_target,
@@ -24,6 +26,7 @@ from mimir.tool_descriptors import (
 from mimir.plugins.registry import TrustedScopeConstructors
 
 if TYPE_CHECKING:
+    from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
 
 
@@ -525,13 +528,60 @@ _REVIEW_ACTIONS = frozenset({
 })
 
 
-def issue_repo_scope(*, is_remediation: bool, **fields: object) -> RepoPRActionScope:
+def _live_base_sha(repo: str, base_ref: str) -> str | None:
+    """Resolve server-discovered remediation independently of PR base.sha."""
+    from mimir.pollers import _github_api_attestation
+
+    result = _github_api_attestation(
+        f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}",
+        os.environ.get("GITHUB_TOKEN", ""),
+    )
+    tip = result[1] if result is not None and result[0] == 200 else None
+    obj = tip.get("object") if isinstance(tip, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if (
+        isinstance(tip, dict) and tip.get("ref") == f"refs/heads/{base_ref}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha)
+    ):
+        return sha.lower()
+    return None
+
+
+def issue_repo_scope(
+    *, is_remediation: bool, **fields: object,
+) -> RepoPRActionScope | RepoPRScopeResolution:
     """Preserve remediation grants, including body edits on others' PRs.
 
     CI-only repairs exclude edit/re-request grants unless an own PR has an
     unresolved trusted changes request. The live lookup fails closed without
     interpreting reviewer prose. Ready has its own exact-authorship guard.
     """
+    if (
+        is_remediation
+        and fields.get("provenance") == RepoPRScopeProvenance.SERVER_DISCOVERED
+        and fields.get("event_type") not in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}
+    ):
+        base = _live_base_sha(fields["canonical_repo"], fields["base_ref"])
+        if base is None:
+            from mimir.access_control import RepoPRScopeResolution
+            from mimir.event_logger import log_event_sync
+
+            try:
+                log_event_sync(
+                    "github_base_tip_unavailable",
+                    repo=fields["canonical_repo"], number=fields["pr_number"],
+                    base_ref=fields["base_ref"], trigger_event_type=fields["event_type"],
+                )
+            except RuntimeError:
+                # Standalone callers may not initialize the process logger.
+                pass
+            return RepoPRScopeResolution(refusal_reason=(
+                "pull-request operation deferred: live base tip for "
+                f"{fields['base_ref']} unavailable; the next event for this PR "
+                "re-resolves it (no action needed)"
+            ))
+        fields["observed_base_sha"] = base
     own_remediation = (
         is_remediation
         and fields.get("pull_request_author") == fields.get("principal")
@@ -722,7 +772,7 @@ def _live_scoped_pr_lease(
 
 def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interrupted=None) -> bool:
     """Add same-turn operation authority to the shared Git recovery identity."""
-    from .repository import hardened_git_command, interrupted_pr_checkout, _PROTECTED_BRANCH_REFS
+    from .repository import hardened_git_command, interrupted_pr_checkout
 
     evidence = state.interrupted_operation
     lease = state.checkout_lease
@@ -742,9 +792,11 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
             or evidence.observed_head != scope.observed_head_sha.lower()
             or evidence.observed_base != scope.observed_base_sha.lower()
             or evidence.base_ref != scope.base_ref
-            or f"refs/heads/{scope.base_ref}" not in _PROTECTED_BRANCH_REFS
             or evidence.original_head != state.git_expected_head):
         return False
+    # Recovery follows our admitted operation, including merges onto feature
+    # bases. Protected-base policy belongs at repo_rebase admission, where it
+    # guards history rewriting, not here where it could strand our own merge.
     # Escalating a limitation and reporting it must remain possible while our
     # own checkout is interrupted. These names still require the same scope,
     # lease, turn nonce and Git markers checked here, plus their ordinary action

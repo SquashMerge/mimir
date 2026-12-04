@@ -1246,30 +1246,68 @@ print(json.dumps(sorted(leases)))
 """
 
 
+def _parse_worklink_status(status: str, *, json_output: bool) -> list[tuple[str, str]]:
+    """Read only leaf identities/classifications; never infer idle from unknown output."""
+    error = "Cannot read Worklink status; retry after inspecting the agent."
+    if json_output:
+        try:
+            payload = json.loads(status)
+        except ValueError:
+            raise SetupError(error) from None
+        if not isinstance(payload, list):
+            raise SetupError(error)
+        leaves = []
+        for row in payload:
+            if (not isinstance(row, dict) or type(row.get("issue_id")) is not int
+                    or row["issue_id"] < 0 or not isinstance(row.get("classification"), str)
+                    or not row["classification"]):
+                raise SetupError(error)
+            leaves.append((str(row["issue_id"]), row["classification"]))
+        return leaves
+
+    rows = status.splitlines()
+    for index, row in enumerate(rows):
+        if row == "No Worklink leaf runs or labeled issues." and index == len(rows) - 1:
+            return []
+        if row.startswith("ISSUE  STATE "):
+            break
+        # Older agents may print daemon health and indented annotations first.
+    else:
+        raise SetupError(error)
+    leaves = []
+    for row in rows[index + 1:]:
+        # Indented rows annotate the preceding issue, not in-flight work.
+        if row.startswith("  "):
+            continue
+        fields = row.split()
+        if len(fields) < 2 or not fields[0].isdigit():
+            raise SetupError(error)
+        leaves.append((fields[0], fields[1]))
+    return leaves
+
+
 def _check_in_flight(deploy: Path, run) -> None:
     """A running agent must be idle before setup can recreate or restart it."""
     from .worklink.control import NON_BLOCKING_CLASSIFICATIONS, RETAINED_CLASSIFICATIONS
 
-    status = run(["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
-                  "mimir", "worklink", "status"], cwd=deploy)
-    rows = status.splitlines()
-    if rows == ["No Worklink leaf runs or labeled issues."]:
-        active = []
-    elif rows and rows[0].startswith("ISSUE  STATE "):
-        active = []
-        for row in rows[1:]:
-            # Indented rows annotate the preceding issue, not in-flight work.
-            if row.startswith("  "):
-                continue
-            fields = row.split()
-            if len(fields) < 2 or not fields[0].isdigit():
-                raise SetupError("Cannot read Worklink status; retry after inspecting the agent.")
-            if fields[1] in RETAINED_CLASSIFICATIONS:
-                print(f"Retained Worklink work (not in flight): #{fields[0]} ({fields[1]})")
-            if fields[1] not in NON_BLOCKING_CLASSIFICATIONS:
-                active.append(f"Worklink #{fields[0]} ({fields[1]})")
-    else:
-        raise SetupError("Cannot read Worklink status; retry after inspecting the agent.")
+    command = ["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
+               "mimir", "worklink", "status"]
+    json_output = True
+    try:
+        status = run(command + ["--json"], cwd=deploy)
+    except _CommandFailed as exc:
+        # Only an explicit old-parser rejection permits the legacy text path.
+        # Transport/status failures and malformed JSON must never imply idle.
+        if not re.search(r"(?m)(?:^|: )error: unrecognized arguments: --json\s*$", exc.output):
+            raise
+        json_output = False
+        status = run(command, cwd=deploy)
+    active = []
+    for issue_id, classification in _parse_worklink_status(status, json_output=json_output):
+        if classification in RETAINED_CLASSIFICATIONS:
+            print(f"Retained Worklink work (not in flight): #{issue_id} ({classification})")
+        if classification not in NON_BLOCKING_CLASSIFICATIONS:
+            active.append(f"Worklink #{issue_id} ({classification})")
     try:
         leases = json.loads(run(["docker", "compose", "exec", "-T", "-u", "mimir", "agent",
                                  "python", "-c", _PR_LEASE_PROBE], cwd=deploy))

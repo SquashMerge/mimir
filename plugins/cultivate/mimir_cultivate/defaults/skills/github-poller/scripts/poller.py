@@ -1431,6 +1431,25 @@ def _auto_review_mode(inventory: RepositoryInventory, repo: str) -> str:
     return record.auto_review if record is not None else "all"
 
 
+def _base_branch_tip(repo: str, base_ref: object, token: str) -> str | None:
+    """Read fresh authority, never the PR's lazily refreshed base.sha."""
+    if not isinstance(base_ref, str) or not base_ref:
+        return None
+    tip = _gh_api(f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}", token)
+    obj = tip.get("object") if isinstance(tip, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if (
+        isinstance(tip, dict) and tip.get("ref") == f"refs/heads/{base_ref}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha)
+    ):
+        return sha.lower()
+    if _ACTIVE_TICK_BUDGET is not None:
+        _ACTIVE_TICK_BUDGET.hard_truncated = True
+        _ACTIVE_TICK_BUDGET.note_truncation("base_tip_unavailable", 1)
+    return None
+
+
 def _pr_scope_fields(
     pr: dict, repo: str, *, token: str = "", me: str = "",
     trust_cache: dict | None = None, tick_budget: TickBudget | None = None,
@@ -1466,7 +1485,10 @@ def _pr_scope_fields(
         "head_ref": head.get("ref"),
         "head_sha": head.get("sha"),
         "base_ref": base.get("ref"),
-        "base_sha": base.get("sha"),
+        "base_sha": (
+            _base_branch_tip(repo, base.get("ref"), token)
+            if me and author == me else base.get("sha")
+        ),
         "pr_draft": pr.get("draft"),
     }
 
@@ -1495,6 +1517,7 @@ def _queue_own_feedback(
 
 def _emit_own_feedback(
     repo: str, me: str, pending: dict[str, dict], seen: set[str],
+    *, token: str,
 ) -> int:
     """Emit one remediation per PR, then persist each included feedback id."""
     count = 0
@@ -1504,6 +1527,9 @@ def _emit_own_feedback(
             continue
         pr = entry["pr"]
         number = pr["number"]
+        scope_fields = _pr_scope_fields(pr, repo, token=token, me=me)
+        if scope_fields["base_sha"] is None:
+            continue
         prompt = (
             f"Trusted feedback on your open PR #{number} on {repo}: {pr.get('title', '')}\n"
             "Decide whether each comment needs a change. Make the requested changes, "
@@ -1526,7 +1552,7 @@ def _emit_own_feedback(
             prompt, event_type=first_kind, repo=repo, number=number,
             url=feedback[0][2], author=me, actor=feedback[0][3],
             **({"state": "COMMENTED"} if first_kind == "pr_review" else {}),
-            pr_state="open", **_pr_scope_fields(pr, repo, me=me),
+            pr_state="open", **scope_fields,
         )
         seen.update(key for key, *_ in feedback)
         count += 1
@@ -1986,7 +2012,7 @@ def _check_issue_comments(
         )
         count += int(emitted)
     if own_feedback is None:
-        count += _emit_own_feedback(repo, me, pending, seen)
+        count += _emit_own_feedback(repo, me, pending, seen, token=token)
     return count
 
 
@@ -2073,7 +2099,7 @@ def _check_pr_review_comments(
             author=author,
         ))
     if own_feedback is None:
-        count += _emit_own_feedback(repo, me, pending, seen)
+        count += _emit_own_feedback(repo, me, pending, seen, token=token)
     return count
 
 
@@ -3183,6 +3209,12 @@ def _check_own_changes_requested(
             prior_attempts = 0
             recovery_after = observed_at_iso if recovery_available else ""
 
+        event_base_sha = _base_branch_tip(repo, (pr.get("base") or {}).get("ref"), token)
+        if event_base_sha is None:
+            # Do not consume an attempt or fall back to the recorded PR base.
+            if key in prior:
+                new[key] = prior[key]
+            continue
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
@@ -3208,7 +3240,7 @@ def _check_own_changes_requested(
             head_remote="origin",
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
-            base_sha=base_sha,
+            base_sha=event_base_sha,
             reviewers=sorted(blocking),
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
@@ -3644,6 +3676,11 @@ def _deliver_pr_ci(
             "baseline": True,
         }
 
+    event_base_sha = None
+    if not attention and me and (pr.get("user") or {}).get("login") == me:
+        event_base_sha = _base_branch_tip(repo, base.get("ref"), token)
+        if event_base_sha is None:
+            return 0, entry if isinstance(entry, dict) else {}
     if not _claim_delivery(delivery_key, observed_at):
         return 0, {
             "head_sha": head_sha,
@@ -3745,7 +3782,7 @@ def _deliver_pr_ci(
             head_remote="origin",
             head_ref=head.get("ref"),
             base_ref=base.get("ref"),
-            base_sha=base.get("sha"),
+            base_sha=event_base_sha,
             **common,
         )
     else:
@@ -4136,16 +4173,21 @@ def _check_pr_reviews(
             # is what grants remediation authority (write/commit/push), and
             # naming the reviewer here left the agent able to read the review
             # but not to act on it.
+            scope_fields = _pr_scope_fields(
+                pr, repo, token=token, me=me,
+                trust_cache=trust_cache, tick_budget=tick_budget,
+            )
+            if me and (pr.get("user") or {}).get("login") == me and scope_fields["base_sha"] is None:
+                continue
             _emit(prompt, event_type="pr_review",
                   repo=repo, number=pr_number, url=url, state=state,
                   author=(pr.get("user") or {}).get("login"),
                   actor=reviewer_login, reviewer=reviewer_login,
                   pr_state=pr.get("state") or "open",
-                   **_pr_scope_fields(pr, repo, token=token, me=me,
-                                      trust_cache=trust_cache, tick_budget=tick_budget))
+                  **scope_fields)
             count += 1
     if own_feedback is None:
-        count += _emit_own_feedback(repo, me, pending, seen)
+        count += _emit_own_feedback(repo, me, pending, seen, token=token)
     return count
 
 
@@ -4330,7 +4372,7 @@ def main() -> None:
             auto_review=_auto_review_mode(inventory, repo),
             reply_root_cache=reply_root_cache,
         )
-        total += _emit_own_feedback(repo, me, pending_feedback, feedback_seen)
+        total += _emit_own_feedback(repo, me, pending_feedback, feedback_seen, token=token)
         new_feedback_all[repo] = sorted(feedback_seen)
         new_pr_heads_all[repo] = new_repo_heads
         new_rr_all[repo] = new_repo_rr

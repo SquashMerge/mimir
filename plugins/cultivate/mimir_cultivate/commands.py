@@ -43,6 +43,8 @@ def add_argparse(
     status_p = worklink_sub.add_parser("status", help="List and classify leaf Worklink runs.")
     status_p.add_argument("issue_ids", type=int, nargs="*", help="Optional issue ids to inspect.")
     status_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+    status_p.add_argument("--json", action="store_true", dest="status_json",
+                          help="Emit a JSON list of issue_id/classification objects, without annotations.")
 
     describe_p = worklink_sub.add_parser("config-describe", help="Show effective operator overrides.")
     describe_p.add_argument("--home", type=Path, default=None, help="Agent home.")
@@ -466,7 +468,7 @@ def _status(args: argparse.Namespace) -> int:
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
     health = daemon_health(dict(os.environ))
-    if health.get("daemon_enabled"):
+    if health.get("daemon_enabled") and not getattr(args, "status_json", False):
         count = health.get("zombie_count")
         print(f"OpenCode daemon: {health.get('daemon_state', 'unavailable')} "
               f"zombies={count if count is not None else 'unknown'}")
@@ -477,6 +479,10 @@ def _status(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "status_json", False):
+        print(json.dumps([{"issue_id": row.issue_id, "classification": row.classification}
+                          for row in rows]))
+        return 0
     if not rows:
         print("No Worklink leaf runs or labeled issues.")
         return 0

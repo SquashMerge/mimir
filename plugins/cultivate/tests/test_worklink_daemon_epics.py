@@ -289,10 +289,17 @@ async def test_epic_shell_cleanup_incomplete_names_remaining_shell_and_session(t
                     return
             await delete(shell_id, directory)
         monkeypatch.setattr(client, "delete_shell", failing_delete)
-        cancel = boundary.controller.cancel
-        async def bounded_cancel():
-            return await cancel(timeout_s=0.3)
-        monkeypatch.setattr(boundary.controller, "cancel", bounded_cancel)
+        cleanup = boundary.controller._cancel_epic_shells
+        async def cleanup_then_expire():
+            clean = await cleanup()
+            # Exercise the real cleanup pass before expiring a non-quiescent
+            # tree. A short wall-clock deadline can fire before shell witnesses
+            # are captured on busy CI hosts; latency is not this test's subject.
+            # Listing failures still propagate directly from the real client.
+            if not clean:
+                raise TimeoutError
+            return clean
+        monkeypatch.setattr(boundary.controller, "_cancel_epic_shells", cleanup_then_expire)
         with pytest.raises(ComputeCleanupError, match=retained):
             await compute.cancel(handle)
         recovered = SessionController.recover(client, boundary.controller.path,
@@ -300,6 +307,7 @@ async def test_epic_shell_cleanup_incomplete_names_remaining_shell_and_session(t
         assert recovered.record.cancellation_state == "unverified"
         assert retained in recovered.record.cleanup_error
         assert daemon.shells[retained]["metadata"]["sessionID"] in recovered.record.cleanup_error
+        assert ("HTTP failure" if fault == "listing-failure" else "TimeoutError") in recovered.record.cleanup_error
         assert daemon.shells[retained]["status"] == "running"
         assert not load_factory_record(tmp_path, record.run_id).children_reaped
 

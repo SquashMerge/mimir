@@ -49,7 +49,7 @@ from .compute import (
     with_worker_environment,
 )
 from .claims import (
-    ChainlinkClaims, ClaimRecord, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
+    ChainlinkClaims, ClaimRecord, ClaimResult, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
     SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
     WORKLINK_EPIC_LABEL, record_clean_park,
     claim_records_from_comments,
@@ -1124,6 +1124,55 @@ class WorklinkRunner:
             owner.pending = False
         return owner
 
+    def _defer_leaf_claim(
+        self, issue_id: int, claim: ClaimResult, *, autonomous: bool,
+    ) -> WorklinkRunResult:
+        from .dispatch_failures import (
+            CLAIM_CONTENTION_WARNING_AFTER, MAX_CONSECUTIVE_CLAIM_DEFERRALS,
+            dispatch_failure_state_dir, record_claim_contention_deferral,
+        )
+
+        # A typed pre-reservation refusal alone cannot certify that a prior
+        # attempt left nothing behind. Never forgive retained recovery state.
+        state_path = run_state_path(self.home, issue_id)
+        if (state_path.exists() or state_path.is_symlink()
+                or load_factory_records_for_issue(self.home, issue_id)):
+            return WorklinkRunResult(
+                issue_id, None, "failed",
+                reason="claim contention with retained Worklink state requires recovery",
+            )
+        hold = record_claim_contention_deferral(
+            dispatch_failure_state_dir(self.home), issue_id, lock_holder=claim.lock_holder,
+        )
+        count = hold["consecutive"]
+        _log_event(
+            "claim_contention_deferred", issue_id=issue_id,
+            consecutive=count, retry_after=hold["retry_after"],
+            attempt_consumed=False, resource="chainlink_locks_worktree",
+            lock_holder=claim.lock_holder,
+        )
+        if count >= CLAIM_CONTENTION_WARNING_AFTER:
+            _log_event(
+                "claim_contention_warning", level="warning", issue_id=issue_id,
+                consecutive=count, lock_holder=claim.lock_holder,
+                resource="chainlink_locks_worktree",
+            )
+        if count >= MAX_CONSECUTIVE_CLAIM_DEFERRALS:
+            reason = (
+                f"claim contention persisted for {count} consecutive deferred claims "
+                f"(chainlink_locks_worktree); "
+                f"{claim.lock_holder or 'stuck lock holder could not be identified'}"
+            )
+            assert self._incident_owner is not None
+            self._incident_owner.record(
+                producer="claim_contention", home=self.home, issue_id=issue_id,
+                attempt=None, error=reason, exit_status=1, autonomous=autonomous,
+            )
+            return WorklinkRunResult(
+                issue_id, None, "failed", reason=reason, incident_recorded=autonomous,
+            )
+        return WorklinkRunResult(issue_id, None, "refused", reason="claim_contention_deferred")
+
     async def run(
         self,
         issue_id: int,
@@ -1388,6 +1437,8 @@ class WorklinkRunner:
         if not claim.claimed or claim.record is None:
             if claiming_state_written:
                 clear_run_state(self.home, issue.issue_id)
+            if claim.reason == "claim_contention_deferred":
+                return self._defer_leaf_claim(issue.issue_id, claim, autonomous=autonomous)
             _log_event(
                 "worklink_claim_failed",
                 issue_id=issue.issue_id,
@@ -1398,6 +1449,9 @@ class WorklinkRunner:
                 reason=claim.reason or "claim_failed"
             )
         record = claim.record
+        from .dispatch_failures import clear_claim_contention_deferrals, dispatch_failure_state_dir
+
+        clear_claim_contention_deferrals(dispatch_failure_state_dir(self.home), issue.issue_id)
         terminal_release = _TerminalClaimRelease(
             claims,
             home=self.home,
@@ -6795,6 +6849,7 @@ def _claim_refusal_status(reason: str | None) -> str:
     if reason in {
         "duplicate_run_live",
         "claim_contention_exhausted",
+        "claim_contention_deferred",
         "lifecycle_state_incompatible",
         "review_ready_evidence_exists",
         "publication_intent_exists",

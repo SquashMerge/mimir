@@ -2946,6 +2946,48 @@ def _load_poller_module():
     return module
 
 
+def test_poller_retries_claim_contention_after_backoff(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import dispatch_failures
+
+    poller = _load_poller_module()
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("WORKLINK_REPO", str(tmp_path / "repo"))
+    monkeypatch.setattr(poller, "BackendRegistry", lambda _: None)
+    monkeypatch.setattr(poller.WorklinkConfig, "load", lambda _: object())
+    monkeypatch.setattr(poller.ChainlinkClaims, "reconcile_orphan_locks", lambda *_, **__: [])
+    monkeypatch.setattr(poller, "_deliver_merge_reconciliations", lambda *_: None)
+    monkeypatch.setattr(poller, "_deliver_factory_transitions", lambda *_: None)
+    monkeypatch.setattr(poller, "_deliver_disabled_epic_notice", lambda *_: None)
+    monkeypatch.setattr(poller, "consume_worklink_budget_continuations", lambda *_, **__: [])
+    monkeypatch.setattr(poller, "_active_lock_issue_ids", lambda _: set())
+    monkeypatch.setattr(poller, "_configured_cap", lambda _: 1)
+    monkeypatch.setattr(poller, "factory_max_concurrent", lambda: 1)
+    monkeypatch.setattr(poller, "_worklink_dispatch_plan", lambda *_, **__: (
+        [poller.DispatchItem(2307, "leaf")], 1, 0, 0, set(), [],
+    ))
+    events, dispatched = [], []
+    monkeypatch.setattr(poller, "_emit", events.append)
+    monkeypatch.setattr(
+        poller, "_dispatch", lambda **kw: dispatched.append(kw["item"].issue_id) or 1,
+    )
+    now = [datetime(2026, 12, 3, 16, 20, tzinfo=UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0]
+
+    monkeypatch.setattr(dispatch_failures, "datetime", Clock)
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    hold = dispatch_failures.record_claim_contention_deferral(state_dir, 2307, now=now[0])
+    assert poller.main() == 0 and dispatched == []
+    assert events[-1]["backed_off"] == 1
+    now[0] = datetime.fromisoformat(hold["retry_after"])
+    assert poller.main() == 0 and dispatched == [2307]
+    assert not any("prompt" in event for event in events)
+    assert dispatch_failures.load_failure_state(state_dir)["issues"] == {}
+
+
 def test_stale_worklink_lock_released_on_next_tick(tmp_path, monkeypatch):
     poller = _load_poller_module()
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))

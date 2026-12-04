@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import hmac
 import json
@@ -28,11 +29,21 @@ from .daemon_processes import _alive, _process, snapshot_descendants, terminate_
 
 SOCKET_ENV = "WORKLINK_JOB_SOCKET"
 AUTH_ENV = "WORKLINK_JOB_AUTH"
+HOST_ENV = "WORKLINK_JOB_HOST_SOCKET"
 MAX_WAIT_S = 60.0  # Well below even the shortest supported backend shell cap.
 LOG_BYTES = 256 * 1024
 TAIL_BYTES = 16 * 1024
 MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
+RECOVERY_TIMEOUT_S = 10
 _LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
+
+
+def failure_cause(exc: BaseException) -> str:
+    """Class and symbolic errno only, never credential-bearing OS messages."""
+    name = type(exc).__name__
+    if isinstance(exc, OSError) and exc.errno is not None:
+        name += f" ({errno.errorcode.get(exc.errno, 'unknown errno')})"
+    return name
 
 
 def command_descendants() -> list[list[int]]:
@@ -70,10 +81,23 @@ class LocalJobSlot:
         self.tier = tier
         self.position = 0
         self.closed = False
+        # A broker can retire/die between connect and ready. Retry the complete
+        # handshake with a NEW socket, not just connect on the failed transport.
+        # Never change namespaces or kill an unresponsive owner: either could
+        # admit extra work while that owner's existing slots are still in use.
+        for attempt in range(2):
+            try:
+                self._connect(key)
+                return
+            except (OSError, ValueError):
+                if attempt == 1:
+                    raise
+
+    def _connect(self, key: str) -> None:
         self.connection = socket.socket(socket.AF_UNIX)
-        self.connection.settimeout(3)
         endpoint = "\0wl-local-jobs-" + key
         try:
+            self.connection.settimeout(3)
             try:
                 self.connection.connect(endpoint)
             except ConnectionRefusedError:
@@ -84,7 +108,7 @@ class LocalJobSlot:
                      "from mimir_cultivate.worklink.jobs import local_scheduler_main; "
                      "local_scheduler_main()", key],
                     env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 )
                 _LOCAL_BROKERS[:] = [(process, witness) for process, witness in _LOCAL_BROKERS
                                      if process.poll() is None]
@@ -92,21 +116,31 @@ class LocalJobSlot:
                 if identity is not None:
                     _LOCAL_BROKERS.append((broker, [broker.pid, identity[1]]))
                 deadline = time.monotonic() + 3
-                while True:
-                    try:
-                        self.connection.connect(endpoint)
-                        break
-                    except ConnectionRefusedError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.01)
+                try:
+                    while True:
+                        try:
+                            self.connection.connect(endpoint)
+                            break
+                        except ConnectionRefusedError:
+                            status = broker.poll()
+                            if status not in {None, 0}:
+                                diagnostic = broker.stderr.read(2048).decode("utf-8", "replace")
+                                raise OSError(
+                                    f"local scheduler startup exited {status}: {diagnostic}"
+                                ) from None
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                finally:
+                    broker.stderr.close()
             self.stream = self.connection.makefile("rwb", buffering=0)
-            self.stream.write((tier + "\n").encode())
+            self.stream.write((self.tier + "\n").encode())
             if self.stream.readline(128) != b"ready\n":
                 raise ValueError("local scheduler refused admission")
         except BaseException:
             if hasattr(self, "stream"):
                 self.stream.close()
+                del self.stream
             self.connection.close()
             raise
 
@@ -175,9 +209,11 @@ async def _serve_local_scheduler(key: str) -> None:
     scheduler = LocalScheduler()
     try:
         server = await asyncio.start_unix_server(scheduler.accept, "\0wl-local-jobs-" + key, limit=1024)
-    except OSError:
+    except OSError as exc:
         # Concurrent first clients can both spawn; only the socket owner serves.
-        return
+        if exc.errno == errno.EADDRINUSE:
+            return
+        raise
     async with server:
         while True:
             scheduler.activity.clear()
@@ -189,7 +225,15 @@ async def _serve_local_scheduler(key: str) -> None:
 
 
 def local_scheduler_main() -> None:
-    asyncio.run(_serve_local_scheduler(sys.argv[1]))
+    try:
+        asyncio.run(_serve_local_scheduler(sys.argv[1]))
+    except (OSError, ValueError) as exc:
+        from mimir.redaction import redact_text
+
+        # Put the cause first, not behind a traceback which can fill the startup
+        # pipe or push the useful diagnostic outside the parent's bounded read.
+        print(redact_text(f"{type(exc).__name__}: {exc}")[:1024], file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 def command_allowed(policy: list[str], argv: list[str]) -> bool:
@@ -251,6 +295,12 @@ class JobService:
         self.cleanup_error = False
         self.holders: list[asyncio.StreamWriter] = []
         self.local_holders: list[LocalJobSlot] = []
+        self.infrastructure: list[list[int]] = []
+        self.recover = None
+        self.admission_error: str | None = None
+
+    def command_descendants(self) -> list[list[int]]:
+        return [w for w in command_descendants() if w not in self.infrastructure]
 
     def append(self, job: Job, data: bytes) -> None:
         job.log.extend(data)
@@ -285,6 +335,7 @@ class JobService:
         process = None
         pump = None
         slot = None
+        stage = "job admission"
         try:
             async with self.execution:
                 # Previously admitted jobs may have been waiting when another
@@ -294,6 +345,7 @@ class JobService:
                 try:
                     environment = dict(self.environment)
                     if environment.get("WORKLINK_LEASE_SOCKET"):
+                        stage = "controller lease relay"
                         reader, connection = await asyncio.open_unix_connection(
                             environment["WORKLINK_LEASE_SOCKET"], limit=1024)
                         connection.write((json.dumps({
@@ -304,10 +356,13 @@ class JobService:
                             raise ValueError("controller refused heavy lease")
                     elif environment.get("MIMIR_HEAVY_LOCK_FILE"):
                         raise ValueError("heavy jobs require the controller lease relay")
+                    stage = "local compile scheduler"
                     slot = LocalJobSlot(self.local_key, job.tier)
                     def checkpoint(**updates):
                         job.queue_position = updates["queue_position"]
                     await slot.acquire(checkpoint)
+                    self.admission_error = None
+                    stage = "command execution"
                     # Nested helpers MUST honor this signal before trying either
                     # the shared lock or the relay. Cultivate's installed .sh does.
                     environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
@@ -347,7 +402,7 @@ class JobService:
                         # Include escaped process groups and reparented children.
                         # The installed service is a Linux subreaper.
                         try:
-                            survivors = await terminate_descendants(command_descendants())
+                            survivors = await terminate_descendants(self.command_descendants())
                             if survivors:
                                 raise RuntimeError("job process cleanup unverified")
                             await process.wait()
@@ -384,7 +439,14 @@ class JobService:
         except asyncio.CancelledError:
             job.exit_code = 130
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-            self.append(job, f"worklink-job: {type(exc).__name__}\n".encode())
+            # This is a downstream admission/command failure, not a failed
+            # connection from the CLI to this service. Never conflate the two.
+            self.append(job, f"worklink-job: JobExecutionError: {stage}: {failure_cause(exc)}; "
+                        "command not retried; inspect the named service\n".encode())
+            if stage in {"controller lease relay", "local compile scheduler"}:
+                # The listener can still be healthy while its job infrastructure
+                # is unreachable (the original class-only job-log incident).
+                self.admission_error = f"{stage}: {failure_cause(exc)}; job admission unavailable"
             job.exit_code = 1
         finally:
             if pump is not None and not pump.done():
@@ -404,10 +466,19 @@ class JobService:
                 or not hmac.compare_digest(request["auth"], self.token)):
             raise ValueError("unknown session job")
         op = request.get("op")
+        if op == "recover" and self.recover is not None:
+            if self.stopping:
+                raise JobServiceUnavailable("ListenerRestartRefused: session host is closing")
+            await self.recover()
+            return {"recovered": True, "listener": self.infrastructure}
         if op == "start":
             return self.result(self.start(request.get("argv"), request.get("cwd"), request.get("tier")))
         if op == "active":
-            return {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values())}
+            result = {"active": self.cleanup_error or any(not job.done.is_set() for job in self.jobs.values()),
+                      "jobs": len(self.jobs)}
+            if self.admission_error:
+                result["service_error"] = self.admission_error
+            return result
         if op == "close":
             self.stopping = True  # Fence admission before cancelling anything.
             await self.close_jobs()
@@ -445,6 +516,8 @@ class JobService:
         try:
             request = json.loads(await asyncio.wait_for(reader.readline(), 5))
             response = await self.dispatch(request)
+        except JobServiceUnavailable as exc:
+            response = {"error": str(exc), "type": "job_service_unavailable"}
         except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
             response = {"error": "job request refused"}
         try:
@@ -470,7 +543,7 @@ class JobService:
                 job.state, job.exit_code = "done", 130
                 job.done.set()
         if self.cleanup_error:
-            survivors = await terminate_descendants(command_descendants())
+            survivors = await terminate_descendants(self.command_descendants())
             if survivors:
                 raise RuntimeError("job process cleanup unverified")
             self.cleanup_error = False
@@ -483,18 +556,50 @@ class JobService:
             self.local_holders.clear()
 
 
-async def rpc(reference: dict, op: str, **arguments: object) -> dict:
-    reader, writer = await asyncio.open_unix_connection(address(reference["socket"]), limit=128 * 1024)
+class JobServiceUnavailable(RuntimeError):
+    """Safe, typed transport failure; no payload or credential in diagnostics."""
+
+
+async def _rpc(reference: dict, op: str, **arguments: object) -> dict:
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(address(reference["socket"]), limit=128 * 1024), 3)
     try:
         writer.write((json.dumps({"auth": reference["auth"], "op": op, **arguments}) + "\n").encode())
         await writer.drain()
         response = json.loads(await asyncio.wait_for(reader.readline(), MAX_WAIT_S + 5))
         if "error" in response:
+            if response.get("type") == "job_service_unavailable":
+                raise JobServiceUnavailable(response["error"])
             raise ValueError(response["error"])
         return response
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+async def rpc(reference: dict, op: str, **arguments: object) -> dict:
+    # Only a refused/missing listener is unambiguously before admission. Never
+    # replay an uncertain start after a reset/timeout once bytes may be sent.
+    try:
+        return await _rpc(reference, op, **arguments)
+    except (ConnectionRefusedError, FileNotFoundError) as cause:
+        recovery = reference.get("host_socket")
+        if recovery is None:
+            raise JobServiceUnavailable(
+                f"JobServiceUnavailable: {failure_cause(cause)}; recovery unavailable (no lifetime host)") from None
+        try:
+            async with asyncio.timeout(RECOVERY_TIMEOUT_S):
+                await _rpc({**reference, "socket": recovery}, "recover")
+            return await _rpc(reference, op, **arguments)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            detail = str(exc) if isinstance(exc, JobServiceUnavailable) else failure_cause(exc)
+            raise JobServiceUnavailable(
+                f"JobServiceUnavailable: {failure_cause(cause)}; listener restart and one retry failed: "
+                f"{detail}; stop attempt with work preserved") from None
+    except (OSError, TimeoutError) as exc:
+        raise JobServiceUnavailable(
+            f"JobServiceUnavailable: {failure_cause(exc)}; admission uncertain, not replayed; "
+            "stop attempt with work preserved") from None
 
 
 def reference_path(controller: Path, session: str) -> Path:
@@ -507,7 +612,8 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
 
     logs = Path(environment["HOME"]) / (session + ".jobs")
     logs.mkdir(mode=0o700)
-    reference = {"socket": "@wl-job-" + secrets.token_hex(16), "auth": secrets.token_hex(32),
+    reference = {"socket": "@wl-job-" + secrets.token_hex(16),
+                 "host_socket": "@wl-job-host-" + secrets.token_hex(16), "auth": secrets.token_hex(32),
                  "finished": str(logs / "closed.json")}
     config = {"policy": policy, "checkout": str(checkout), "logs": str(logs),
               "environment": environment, "reference": reference, "deadline_ms": deadline_ms,
@@ -541,10 +647,12 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
         atomic_json(Path(reference["finished"]), {"closed": True},
                     uid=os.geteuid(), gid=os.getegid(), mode=0o600)
         raise
-    return {SOCKET_ENV: reference["socket"], AUTH_ENV: reference["auth"]}
+    return {SOCKET_ENV: reference["socket"], AUTH_ENV: reference["auth"],
+            HOST_ENV: reference["host_socket"]}
 
 
-async def session_jobs(controller: Path, session: str, *, close: bool = False) -> bool:
+async def session_jobs(controller: Path, session: str, *, close: bool = False,
+                       require_live: bool = False) -> bool:
     from .daemon_service import read_json
 
     try:
@@ -560,9 +668,36 @@ async def session_jobs(controller: Path, session: str, *, close: bool = False) -
             raise RuntimeError("session job cleanup unverified") from None
         if ended != {"closed": True}:
             raise RuntimeError("session job cleanup unverified")
+        if require_live:
+            raise JobServiceUnavailable(
+                "JobServiceUnavailable: lifetime host exited with clean shutdown; "
+                "cannot recover listener without host; retain work and end attempt")
         return False
     if not close:
-        return (await rpc(reference, "active"))["active"]
+        try:
+            async with asyncio.timeout(RECOVERY_TIMEOUT_S + 4):
+                status = await rpc(reference, "active")
+            if not status["active"] and status.get("service_error"):
+                raise JobServiceUnavailable(
+                    "JobServiceUnavailable: " + status["service_error"] +
+                    "; no command replayed; inspect named dependency or stop with work preserved")
+            return status["active"]
+        except (JobServiceUnavailable, TimeoutError) as cause:
+            # A working lifetime host can still own a long-running job even
+            # when listener replacement fails. Do not mistake that for idleness.
+            if reference.get("host_socket"):
+                try:
+                    async with asyncio.timeout(3):
+                        status = await _rpc({**reference, "socket": reference["host_socket"]}, "active")
+                    if status["active"]:
+                        return True
+                except (OSError, ValueError, RuntimeError, TimeoutError):
+                    pass
+            if isinstance(cause, TimeoutError):
+                raise JobServiceUnavailable(
+                    "JobServiceUnavailable: host health probe timed out; "
+                    "bounded listener recovery/probe failed; retain work") from None
+            raise
     await rpc(reference, "close")
     # Acknowledgment alone isn't quiescence. Verify the exact service exited.
     async with asyncio.timeout(5):
@@ -583,9 +718,19 @@ async def serve(config: dict) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, service.stop.set)
-    server = await asyncio.start_unix_server(service.accept, address(config["reference"]["socket"]), limit=65536)
-    print("ready", flush=True)
+    # The lifetime host owns all job state/processes. A disposable public
+    # listener forwards requests; replacing it cannot reset MAX_JOBS, lose a
+    # running job, or require resubmitting a command.
+    from .job_listener import Listener
+    listener = Listener(config["reference"], service.infrastructure)
+    service.recover = listener.recover
+    server = await asyncio.start_unix_server(
+        service.accept, address(config["reference"].get("host_socket", config["reference"]["socket"])),
+        limit=65536)
     try:
+        if "host_socket" in config["reference"]:
+            await listener.recover()
+        print("ready", flush=True)
         await asyncio.wait_for(service.stop.wait(), max(0, config["deadline_ms"] / 1000 - time.time()))
     except TimeoutError:
         pass
@@ -593,6 +738,7 @@ async def serve(config: dict) -> None:
         server.close()
         await server.wait_closed()
         await service.close_jobs()
+        await listener.retire()
         for task in list(service.handlers):
             task.cancel()
         await asyncio.gather(*service.handlers, return_exceptions=True)
@@ -620,9 +766,13 @@ def main() -> int:
         args["argv"] = args["argv"][1:] if args["argv"][:1] == ["--"] else args["argv"]
         args["cwd"] = os.getcwd()
     try:
-        reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV]}
+        reference = {"socket": os.environ[SOCKET_ENV], "auth": os.environ[AUTH_ENV],
+                     "host_socket": os.environ.get(HOST_ENV)}
         print(json.dumps(asyncio.run(rpc(reference, op, **args))))
         return 0
+    except JobServiceUnavailable as exc:
+        print(f"worklink-job: {exc}", file=sys.stderr)
+        return 1
     except (KeyError, OSError, ValueError, TimeoutError):
         print("worklink-job: session job request refused", file=sys.stderr)
         return 1

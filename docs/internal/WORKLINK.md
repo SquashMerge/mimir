@@ -205,6 +205,7 @@ repositories:
         command: ./tools/verify --lane checks
       - name: lint
         command: ./tools/verify --lane lint
+        timeout_s: 5400
 ```
 
 This is the trellis two-leg stopgap (npm install, then checks) expressed with
@@ -217,17 +218,44 @@ path from CI, and `repo_test(..., suite="checks")` / `suite="lint"` without
 selectors. The default stays reserved for `test_command`; focused selectors
 still map to package-qualified nextest filters.
 
+With Rust setup's `--sccache`, the focused cargo leg above automatically inherits
+deployment `RUSTC_WRAPPER` and `SCCACHE_DIR`; no per-leg cache env is needed.
+The same applies to Rust setup steps. Classification is per step: either the
+command is `cargo …` (absolute cargo paths included), or its declared `env`
+contains `CARGO_HOME` or `RUSTUP_HOME`. For a Rust verify wrapper such as the
+checks/lint lanes, use a named leg with e.g.
+`env: {CARGO_HOME: /opt/rust/cargo, RUSTUP_HOME: /opt/rust/rustup}` to identify
+the toolchain. Node-only setup remains unchanged. Explicit leg values win; inherited
+defaults come only from deployment env and the wrapper must be setup's executable
+`/usr/local/bin/sccache`, never a repository-controlled path. Each snapshot keeps
+its own target directory. If a focused run reports `test_timeout` in the compile
+phase before tests start, read the sccache status in `hint` and re-run the same
+focused test: completed compilations warm the persistent cache when active.
+Do not classify this as a failed test or publish before scoped tests pass.
+
 `setup` is optional (omitting it preserves existing behavior), with zero to four
 entries using the leg `name`, `command`, and optional `env` format. Names are
 unique within setup. Commands are shell-free argv, resolved like test legs;
 environment overrides use the same allowlist and value validation as legs.
 Setup cannot declare `default_paths` and never receives selectors or any leg's
 fallback paths. Each step runs once, in order before all test legs, in the same
-disposable snapshot, under the same lease policy and shared timeout budget.
+disposable snapshot, under the same lease policy. Each setup step has its own
+1800-second bound; test legs share their suite's `timeout_s` (default 1800,
+integer range 60–10800). Lease waiting and kill grace add on top as before.
 Focused Rust selector runs retain their lease exemption, including setup.
 A nonzero exit, timeout or output overflow stops setup and all remaining work:
 `test_setup_failed` carries the failed command, exit code and bounded output,
 never a test pass or full-suite evidence. No network permissions are added.
+
+An operator may set `ci_gated: true` on a suite only after verifying hosted CI
+covers the same lane and operator policy permits CI as the gate. `repo_test`
+lists that coverage per suite and labels the local run advisory; an omitted or
+false flag declares no parity. This trusted inventory setting is not a test
+pass or publication authorization. A lane timeout reports `timeout_phase` and
+the configured limit and recommends raising `timeout_s` or relying on hosted
+CI only if operator guidance allows. See
+[Repository Test Suites](../configuration.md#repository-test-suites) for the
+configuration and trust implications.
 
 ### 0. Epics: use the opencode feature-factory (chainlink #833)
 

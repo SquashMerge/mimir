@@ -4182,7 +4182,8 @@ def test_github_content_author_uses_api_and_ignores_payload_claim(
 
 
 @pytest.mark.parametrize("event_type", [
-    "pr_changes_requested_stale", "pr_mergeability_conflicting", "pr_mergeability_rebase",
+    "pr_changes_requested_stale", "pr_ci_failure",
+    "pr_mergeability_conflicting", "pr_mergeability_rebase",
 ])
 def test_github_framework_trigger_trust_requires_matching_live_self_pr(
     monkeypatch: pytest.MonkeyPatch,
@@ -4210,7 +4211,7 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
             "ref": "worklink/11", "sha": "a" * 40,
             "repo": {"full_name": "acme/widget"},
         },
-        "base": {"ref": "main", "sha": "c" * 40 if "mergeability" in event_type else "b" * 40},
+        "base": {"ref": "main", "sha": "c" * 40},
     }
     monkeypatch.setattr(
         "mimir.pollers._github_api_attestation",
@@ -4247,11 +4248,15 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
     (200, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": "b" * 39}}),
     (200, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": None}}),
 ])
-def test_mergeability_framework_attestation_refuses_unverified_base(monkeypatch, base_attestation):
+@pytest.mark.parametrize("event_type", [
+    "pr_changes_requested_stale", "pr_ci_failure",
+    "pr_mergeability_conflicting", "pr_mergeability_rebase",
+])
+def test_remediation_framework_attestation_refuses_unverified_base(monkeypatch, base_attestation, event_type):
     from mimir import pollers
 
     item = {
-        "event_type": "pr_mergeability_conflicting", "number": 11,
+        "event_type": event_type, "number": 11,
         "url": "https://github.com/acme/widget/pull/11", "author": "mimir-bot",
         "head_repo": "acme/widget", "head_remote": "origin", "head_ref": "worklink/11",
         "head_sha": "a" * 40, "base_ref": "release/next",
@@ -4324,7 +4329,10 @@ def test_framework_trigger_attests_case_insensitive_repository_and_exact_pr(
                  "repo": {"full_name": forge_repo}},
         "base": {"ref": "main", "sha": "b" * 40},
     }
-    monkeypatch.setattr(pollers, "_github_api_attestation", lambda *args: (200, live))
+    monkeypatch.setattr(pollers, "_github_api_attestation", lambda endpoint, token: (
+        (200, live) if "/pulls/" in endpoint else
+        (200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}})
+    ))
 
     def trusted() -> bool:
         return pollers._github_framework_trigger_is_trusted(event_repo, item, "token", "mimir-bot")
@@ -4384,6 +4392,8 @@ async def test_github_fire_attestation_network_budget(
         if "/collaborators/" in endpoint:
             response.status = 204
             payload = None
+        elif "/git/ref/heads/" in endpoint:
+            payload = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}}
         else:
             number = int(endpoint.rsplit("/", 1)[1])
             payload = {
@@ -4411,10 +4421,11 @@ async def test_github_fire_attestation_network_budget(
         calls.clear()
         enq = _CapturingEnqueue()
         await run_poller(cfg, enqueue=enq)
-        expected_calls = 1 if mode in {"same", "changed"} else ceiling
+        expected_calls = 2 if mode == "changed" else ceiling
         assert len(calls) == expected_calls
-        trusted_count = {"same": count, "changed": 1, "distinct": ceiling,
-                         "actor-first": 4, "framework-first": 4}[mode]
+        # Each admitted remediation now independently reads its live base tip.
+        trusted_count = {"same": ceiling - 1, "changed": 1, "distinct": ceiling // 2,
+                         "actor-first": 3, "framework-first": 3}[mode]
         assert len(enq.events) == count
         assert [event.ifc_labels.has_untrusted_active_ingest for event in enq.events] == (
             [False] * trusted_count + [True] * (count - trusted_count)
@@ -4458,7 +4469,10 @@ print(json.dumps({item!r}))
     }
     monkeypatch.setattr(
         "mimir.pollers._github_api_attestation",
-        lambda _endpoint, _token: (200, live),
+        lambda endpoint, token: (
+            (200, live) if "/pulls/" in endpoint else
+            (200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}})
+        ),
     )
     monkeypatch.setattr(
         "mimir.pollers._github_content_author",

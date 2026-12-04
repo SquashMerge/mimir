@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2306-bounded-refusal-retries"
+GITHUB_POLLER_RELEASE = "2301-2306-binding-audit-integration"
 CI_WATCH_RELEASE = "2304-live-ci"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"

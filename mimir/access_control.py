@@ -1205,9 +1205,10 @@ def _repo_pr_scope_resolution(
         checkout_ref=None if is_remediation else f"refs/pull/{number}/head",
         pull_request_author=pull_request_author if pull_request_author is not None else principal,
     )
-    return RepoPRScopeResolution(scope=scope_type(
-        is_remediation=is_remediation, **scope_fields,
-    ))
+    issued = scope_type(is_remediation=is_remediation, **scope_fields)
+    if isinstance(issued, RepoPRScopeResolution):
+        return issued
+    return RepoPRScopeResolution(scope=issued)
 
 
 def _repo_pr_scope(**kwargs: Any) -> Any:

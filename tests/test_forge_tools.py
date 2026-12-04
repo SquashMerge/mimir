@@ -3221,6 +3221,7 @@ def _poller_context(tmp_path, store: ServerDiscoveredPRScopeStore | None = None)
 def _configure_live_review(
     monkeypatch: pytest.MonkeyPatch, client: FakeForge,
 ) -> None:
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *args: "d" * 40)
     set_forge_client(client)
     monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
     monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "reviewer")
@@ -4606,6 +4607,7 @@ def test_server_discovered_changes_requested_review_requires_live_write_grant(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *args: "d" * 40)
     client = FakeForge()
     client.snapshot_author = "reviewer"
     client.reviews = (
