@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import sys
 import textwrap
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -58,9 +59,8 @@ def test_command_cleanup_excludes_only_exact_installed_broker(monkeypatch):
     assert jobs.command_descendants() == [[111, 13], [222, 12]]
 
 
-async def test_local_scheduler_disconnect_releases_capacity():
-    import secrets
-    key = secrets.token_hex(16)
+async def test_local_scheduler_disconnect_releases_capacity(scheduler_key):
+    key = scheduler_key
     first = jobs.LocalJobSlot(key, "large")
     second = jobs.LocalJobSlot(key)
     try:
@@ -265,12 +265,43 @@ async def holder(environment):
     return process
 
 
+@pytest.fixture(scope="module")
+def scheduler_key():
+    """Own a ready broker, not its unrelated cold-start/idle-expiry race (#2309)."""
+    key = os.urandom(16).hex()
+    code = textwrap.dedent("""
+        import asyncio, sys
+        from mimir_cultivate.worklink.jobs import LocalScheduler
+        async def main():
+            scheduler = LocalScheduler()
+            server = await asyncio.start_unix_server(
+                scheduler.accept, "\\0wl-local-jobs-" + sys.argv[1], limit=1024)
+            print("ready", flush=True)
+            async with server:
+                await server.serve_forever()
+        asyncio.run(main())
+    """)
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-c", code, key], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}, cwd="/",
+    )
+    try:
+        assert select.select([process.stdout], [], [], 15)[0], "test scheduler startup timed out"
+        assert process.stdout.readline() == b"ready\n"
+        yield key
+    finally:
+        process.kill()
+        process.communicate(timeout=5)
+
+
 @pytest.fixture
-async def service(tmp_path):
+async def service(tmp_path, monkeypatch, scheduler_key):
     """Only this fixture's own service/processes, never ambient process state."""
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     references = []
+    # Own the scheduler namespace too; ambient builders are not test fixtures.
+    monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: scheduler_key)
 
     async def start(*, policy=None, environment=None, deadline_s=60, session=None):
         sid = session or f"ses_test{len(references)}"
@@ -341,6 +372,230 @@ async def done(reference, identifier):
                 return result
 
 
+async def kill_listener(reference):
+    host = {**reference, "socket": reference["host_socket"]}
+    witness = (await jobs._rpc(host, "recover"))["listener"][0]
+    _signal(witness, 9)
+    await until(lambda: not _alive(witness))
+    return witness
+
+
+async def test_worklink_job_listener_recovers_without_losing_jobs_or_budget(service, tmp_path):
+    _, reference, values = await service()
+    started = tmp_path / "started"
+    release = tmp_path / "release"
+    job = await start_job(reference, tmp_path,
+        f"from pathlib import Path; import time; Path({str(started)!r}).touch(); "
+        f"\nwhile not Path({str(release)!r}).exists(): time.sleep(.01)\nprint('kept job')")
+    try:
+        await until(started.exists)
+    except TimeoutError:
+        pytest.fail(f"job did not start: {await jobs.rpc(reference, 'log', id=job['id'])}")
+    await kill_listener(reference)
+    assert (await jobs.rpc(reference, "wait", id=job["id"], timeout=0))["id"] == job["id"]
+    await kill_listener(reference)
+    # A real installed CLI exercises environment transport and listener restart.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs",
+        "wait", job["id"], "--timeout", "0",
+        env={**os.environ, **values}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(process.communicate(), 8)
+    assert process.returncode == 0, stderr.decode()
+    assert json.loads(stdout)["id"] == job["id"]
+    host = {**reference, "socket": reference["host_socket"]}
+    assert (await jobs._rpc(host, "active"))["jobs"] == 1
+    release.touch()
+    assert (await done(reference, job["id"]))["log"] == "kept job"
+    await kill_listener(reference)
+    second = await start_job(reference, tmp_path)
+    assert (await done(reference, second["id"]))["exit_code"] == 0
+    assert (await jobs._rpc(host, "active"))["jobs"] == 2
+
+
+async def test_worklink_job_listener_recovery_mutation_killed(service, tmp_path, monkeypatch):
+    with monkeypatch.context() as mutation:
+        mutation.setattr(jobs, "rpc", mutant(
+            jobs.rpc, 'await _rpc({**reference, "socket": recovery}, "recover")', "pass"))
+        with pytest.raises(jobs.JobServiceUnavailable, match="restart and one retry failed"):
+            await test_worklink_job_listener_recovers_without_losing_jobs_or_budget(service, tmp_path)
+
+
+async def test_worklink_job_persistently_dead_host_is_typed(service, tmp_path):
+    _, reference, values = await service()
+    listener = await kill_listener(reference)
+    # Replace the listener, then kill its authority host too.
+    host = {**reference, "socket": reference["host_socket"]}
+    listener = (await jobs._rpc(host, "recover"))["listener"][0]
+    witness = [reference["pid"], reference["ticks"]]
+    _signal(witness, 9)
+    await until(lambda: not _alive(witness))
+    try:
+        with pytest.raises(jobs.JobServiceUnavailable, match="lifetime host unreachable"):
+            await start_job(reference, tmp_path)
+        _signal(listener, 9)
+        await until(lambda: not _alive(listener))
+        with pytest.raises(jobs.JobServiceUnavailable, match="restart and one retry failed"):
+            await start_job(reference, tmp_path)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-m", "mimir_cultivate.worklink.jobs",
+            "start", "--", sys.executable, "-c", "print('must not run')",
+            env={**os.environ, **values}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 8)
+        assert process.returncode == 1 and not stdout
+        assert b"JobServiceUnavailable:" in stderr and b"restart and one retry failed" in stderr
+    finally:
+        _signal(listener, 9)
+
+
+async def test_worklink_job_recovery_still_authenticates(service, tmp_path):
+    _, reference, _ = await service()
+    await kill_listener(reference)
+    with pytest.raises(jobs.JobServiceUnavailable, match="restart and one retry failed"):
+        await start_job({**reference, "auth": "foreign-session"}, tmp_path)
+    # An unauthorized recovery did not even replace the listener.
+    with pytest.raises(ConnectionRefusedError):
+        await jobs._rpc(reference, "active")
+    assert (await start_job(reference, tmp_path))["id"]
+
+
+async def test_worklink_job_recovery_auth_mutation_killed(tmp_path, monkeypatch):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path,
+                              environment={}, token="owner")
+    service.recover = AsyncMock()
+    request = {"auth": "foreign", "op": "recover"}
+    with pytest.raises(ValueError):
+        await service.dispatch(request)
+    service.recover.assert_not_awaited()
+    monkeypatch.setattr(jobs.JobService, "dispatch", mutant(
+        jobs.JobService.dispatch,
+        'or not hmac.compare_digest(request["auth"], self.token)', "or False"))
+    with pytest.raises(pytest.fail.Exception):
+        with pytest.raises(ValueError):
+            await service.dispatch(request)
+
+
+async def test_worklink_job_listener_retirement_fence_and_mutation_killed(monkeypatch):
+    from mimir_cultivate.worklink.job_listener import Listener
+    listener = Listener({}, [])
+    listener.close = AsyncMock()
+    listener._recover = AsyncMock()
+    await listener.retire()
+    with pytest.raises(jobs.JobServiceUnavailable, match="host is closing"):
+        await listener.recover()
+    listener._recover.assert_not_awaited()
+    monkeypatch.setattr(Listener, "recover", mutant(
+        Listener.recover, "if self.closed:", "if False:"))
+    with pytest.raises(pytest.fail.Exception):
+        with pytest.raises(jobs.JobServiceUnavailable):
+            await listener.recover()
+
+
+async def test_worklink_job_host_closing_recovery_fence_and_mutation_killed(tmp_path, monkeypatch):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    service.recover = AsyncMock()
+    service.stopping = True
+    with pytest.raises(jobs.JobServiceUnavailable, match="host is closing"):
+        await service.dispatch({"auth": "own", "op": "recover"})
+    service.recover.assert_not_awaited()
+    monkeypatch.setattr(jobs.JobService, "dispatch", mutant(
+        jobs.JobService.dispatch, "if self.stopping:", "if False:"))
+    with pytest.raises(pytest.fail.Exception):
+        with pytest.raises(jobs.JobServiceUnavailable):
+            await service.dispatch({"auth": "own", "op": "recover"})
+
+
+@pytest.mark.parametrize("before,after", [
+    ("if not job_clean:", "if False:"),
+    ("return False", "return True"),
+])
+def test_worklink_job_unverified_cancellation_mutations_killed(monkeypatch, before, after):
+    persist = Mock()
+    controller = SimpleNamespace(
+        record=SimpleNamespace(job_service_failure="job service idle"), _persist=persist)
+    def check():
+        assert SessionController._finish_cancellation(controller, False) is False
+        assert persist.call_args.kwargs["cancellation_state"] == "unverified"
+        assert "job service idle" in persist.call_args.kwargs["cleanup_error"]
+    check()
+    monkeypatch.setattr(SessionController, "_finish_cancellation", mutant(
+        SessionController._finish_cancellation, before, after))
+    with pytest.raises(AssertionError):
+        check()
+
+
+@pytest.mark.parametrize("replacement", [
+    "if False",
+    "if w[0] not in [item[0] for item in self.infrastructure]",
+])
+def test_worklink_job_listener_cleanup_exclusion_is_exact_and_mutation_killed(
+    tmp_path, monkeypatch, replacement,
+):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    service.infrastructure[:] = [[111, 12]]
+    monkeypatch.setattr(jobs, "command_descendants", lambda: [[111, 12], [111, 13], [222, 12]])
+    def check():
+        assert service.command_descendants() == [[111, 13], [222, 12]]
+    check()
+    changed = mutant(jobs.JobService.command_descendants, "if w not in self.infrastructure", replacement)
+    # This method shares its name with the module helper it calls. exec's
+    # top-level binding must not turn that helper into accidental recursion.
+    changed.__globals__["command_descendants"] = jobs.command_descendants
+    monkeypatch.setattr(jobs.JobService, "command_descendants", changed)
+    with pytest.raises(AssertionError):
+        check()
+
+
+async def test_worklink_job_uncertain_admission_is_never_replayed(monkeypatch):
+    call = AsyncMock(side_effect=ConnectionResetError)
+    monkeypatch.setattr(jobs, "_rpc", call)
+    with pytest.raises(jobs.JobServiceUnavailable, match="admission uncertain, not replayed"):
+        await jobs.rpc({"host_socket": "host"}, "start")
+    assert call.await_count == 1
+
+
+async def test_worklink_job_recovery_retries_once_and_names_safe_cause(monkeypatch):
+    call = AsyncMock(side_effect=[ConnectionRefusedError(), {"recovered": True}, ConnectionRefusedError()])
+    monkeypatch.setattr(jobs, "_rpc", call)
+    with pytest.raises(jobs.JobServiceUnavailable, match="restart and one retry failed"):
+        await jobs.rpc({"socket": "listener", "host_socket": "host"}, "start")
+    assert [item.args[1] for item in call.await_args_list] == ["start", "recover", "start"]
+    call.side_effect = [ConnectionRefusedError(), OSError(24, "private-auth-material")]
+    with pytest.raises(jobs.JobServiceUnavailable, match="EMFILE") as error:
+        await jobs.rpc({"socket": "listener", "host_socket": "host"}, "start")
+    assert "private-auth-material" not in str(error.value)
+
+
+async def test_worklink_job_downstream_connection_failure_names_service(service, tmp_path):
+    _, reference, _ = await service(environment={
+        "WORKLINK_LEASE_SOCKET": "\0missing-relay-" + os.urandom(8).hex(), "WORKLINK_LEASE_AUTH": "private"})
+    result = await done(reference, (await start_job(reference, tmp_path))["id"])
+    assert result["exit_code"] == 1
+    assert "JobExecutionError: controller lease relay: ConnectionRefusedError" in result["log"]
+    assert "command not retried" in result["log"]
+    assert str(tmp_path) not in result["log"] and "private" not in result["log"]
+    with pytest.raises(jobs.JobServiceUnavailable, match="controller lease relay"):
+        await jobs.session_jobs(tmp_path / "controller.json", "ses_test0", require_live=True)
+
+
+async def test_worklink_job_successful_admission_clears_degraded_health(tmp_path, monkeypatch):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    service.admission_error = "local compile scheduler: ConnectionRefusedError"
+    output = asyncio.StreamReader()
+    output.feed_eof()
+    monkeypatch.setattr(jobs, "LocalJobSlot", lambda *args: SimpleNamespace(
+        acquire=AsyncMock(), close=Mock()))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=SimpleNamespace(
+        returncode=0, stdout=output, wait=AsyncMock(return_value=0))))
+    monkeypatch.setattr(jobs, "command_descendants", lambda: [])
+    monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
+    job = jobs.Job("unit", [sys.executable], tmp_path, "medium")
+    await service.run(job)
+    assert job.exit_code == 0
+    assert service.admission_error is None
+
+
 async def test_worklink_job_refuses_disallowed_payload(service, tmp_path):
     _, reference, _ = await service(policy=["git *", "worklink-job *"])
     with pytest.raises(ValueError, match="refused"):
@@ -349,7 +604,7 @@ async def test_worklink_job_refuses_disallowed_payload(service, tmp_path):
         await jobs.rpc(reference, "start", argv=["worklink-job", "start", "--", "arbitrary"],
                        cwd=str(tmp_path), tier="medium")
     assert list((tmp_path / "home/ses_test0.jobs").glob("*.log")) == []
-    assert (await jobs.rpc(reference, "active")) == {"active": False}
+    assert (await jobs.rpc(reference, "active")) == {"active": False, "jobs": 0}
 
 
 async def test_worklink_job_original_policy_not_client_environment(service, tmp_path):
@@ -391,7 +646,9 @@ async def test_worklink_job_cli_detaches_and_supports_wait_log_cancel(service, t
             cwd=tmp_path, env={**os.environ, **values},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), 4)
+        # This proves detachment from the 60-second job, not provider-import
+        # latency. The old four-second guard also times out on the base service.
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 8)
         assert process.returncode == 0, stderr.decode()
         return json.loads(stdout)
     marker = tmp_path / "started"
@@ -678,6 +935,8 @@ async def check_cleanup_guard(tmp_path, monkeypatch):
     process = SimpleNamespace(returncode=0, stdout=output, wait=AsyncMock(return_value=0))
     monkeypatch.setattr(asyncio, "open_unix_connection", AsyncMock(return_value=(reader, writer)))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(jobs, "LocalJobSlot", lambda *args: SimpleNamespace(
+        acquire=AsyncMock(), close=Mock()))
     monkeypatch.setattr(jobs, "snapshot_descendants", lambda _: [[123, 456]])
     monkeypatch.setattr(jobs, "terminate_descendants", AsyncMock(return_value=[[123, 456]]))
     monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
@@ -702,6 +961,8 @@ async def test_worklink_job_already_queued_after_cleanup_failure_and_mutation(tm
     output.feed_eof()
     spawn = AsyncMock(return_value=SimpleNamespace(returncode=0, stdout=output, wait=AsyncMock(return_value=0)))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(jobs, "LocalJobSlot", lambda *args: SimpleNamespace(
+        acquire=AsyncMock(), close=Mock()))
     monkeypatch.setattr(jobs, "snapshot_descendants", lambda _: [])
     monkeypatch.setattr(jobs, "terminate_descendants", AsyncMock(return_value=[]))
     monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
@@ -928,7 +1189,8 @@ async def test_worklink_job_missing_or_refused_relay_never_executes(service, tmp
         await relay.close()
 
 
-async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path):
+async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path, monkeypatch, scheduler_key):
+    monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: scheduler_key)
     home = tmp_path / "private"
     home.mkdir(mode=0o700)
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
@@ -960,12 +1222,243 @@ async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path):
             await jobs.session_jobs(controller.path, sid, close=True)
 
 
-async def test_worklink_job_retained_quiescence_mutation_killed(tmp_path, monkeypatch):
+@pytest.fixture
+async def watchdog_controller(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions
+
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    # Whole seconds make the millisecond-boundary assertions deterministic.
+    clock = [int(time.time())]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, tmp_path / "controller.json",
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build",
+                                   (f"{sys.executable} *",)),
+            issue_id=2310, attempt=1, generation="unit", checkout=tmp_path,
+            environment={"PATH": os.environ["PATH"], "HOME": str(home)}, timeout_s=3600,
+        )
+        try:
+            yield controller, daemon, clock
+        finally:
+            await jobs.session_jobs(controller.path, controller.record.opencode_session_id, close=True)
+
+
+async def test_worklink_job_watchdog_does_not_arm_on_healthy_service(watchdog_controller):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    sid = controller.record.opencode_session_id
+    messages = list(daemon.sessions[sid].messages)
+    for _ in range(3):
+        outcome = await controller.observe()
+        assert outcome.execution_state == "started" and outcome.error is None
+        assert controller.record.job_down_since_ms == 0
+        assert controller.record.job_progress_at_ms == 0
+        assert controller.record.job_service_failure is None
+        assert daemon.sessions[sid].active
+        clock[0] += IDLE_WINDOW_MS // 1000 + 1
+    assert daemon.sessions[sid].messages == messages
+    assert not any(path.endswith("/interrupt") for _, path, _, _ in daemon.requests)
+
+
+async def test_worklink_job_watchdog_tool_only_progress_then_expiry(watchdog_controller, monkeypatch):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    sid = controller.record.opencode_session_id
+    session_jobs = jobs.session_jobs
+
+    async def unavailable(*args, close=False, **kwargs):
+        if close:
+            return await session_jobs(*args, close=True, **kwargs)
+        raise jobs.JobServiceUnavailable("fixture transport unavailable")
+
+    monkeypatch.setattr(jobs, "session_jobs", unavailable)
+    assert (await controller.observe()).error is None
+    edits = controller.record.job_edit_signature
+    logs = controller.record.job_log_signature
+    down_since = controller.record.job_down_since_ms
+    assert down_since == clock[0] * 1000
+    assert edits and logs
+    for index in range(3):
+        previous = controller.record.job_progress_signature
+        clock[0] += IDLE_WINDOW_MS // 1000 - 1
+        daemon.activity(sid, clock[0] * 1000)
+        daemon.sessions[sid].messages[-1]["content"].append({
+            "type": "tool", "id": f"owned-read-{index}", "name": "read",
+            "state": {"status": "running", "input": {}, "metadata": {}},
+            "time": {"created": clock[0] * 1000},
+        })
+        outcome = await controller.observe()
+        assert outcome.execution_state == "started" and outcome.error is None
+        assert controller.record.job_progress_at_ms == clock[0] * 1000
+        assert controller.record.job_progress_signature != previous
+        assert controller.record.job_down_since_ms == down_since
+        # Neither checkout edits nor owned job logs can mask ignored tools.
+        assert controller.record.job_edit_signature == edits
+        assert controller.record.job_log_signature == logs
+    latest = controller.record.job_progress_at_ms
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == latest
+    clock[0] += 2
+    outcome = await controller.observe()
+    assert outcome.error.type == "job_service_idle"
+    assert outcome.execution_state == "incomplete"
+    assert not daemon.sessions[sid].active
+
+
+async def test_worklink_job_watchdog_recovery_restarts_outage_window(watchdog_controller, monkeypatch):
+    from mimir_cultivate.worklink.job_watchdog import IDLE_WINDOW_MS
+
+    controller, daemon, clock = watchdog_controller
+    session_jobs = jobs.session_jobs
+    down = True
+
+    async def service_health(*args, close=False, **kwargs):
+        if down and not close:
+            raise jobs.JobServiceUnavailable("fixture transport unavailable")
+        return await session_jobs(*args, close=close, **kwargs)
+
+    monkeypatch.setattr(jobs, "session_jobs", service_health)
+    assert (await controller.observe()).error is None
+    first_outage = controller.record.job_progress_at_ms
+    assert first_outage == clock[0] * 1000
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == first_outage
+    down = False
+    assert (await controller.observe()).error is None
+    assert controller.record.job_down_since_ms == 0
+    assert controller.record.job_progress_at_ms == 0
+    assert controller.record.job_progress_signature == ""
+    assert controller.record.job_edit_signature == ""
+    assert controller.record.job_log_signature == ""
+    controller = SessionController.recover(
+        controller.client, controller.path, generation="unit", checkout=Path(controller.record.checkout_path))
+    assert controller.record.job_down_since_ms == 0
+    assert controller.record.job_progress_at_ms == 0
+    # The second outage begins beyond the ORIGINAL expiry, without any new
+    # tool, log or checkout progress. Recovery alone must grant a fresh window.
+    clock[0] += 2
+    down = True
+    outcome = await controller.observe()
+    assert outcome.execution_state == "started" and outcome.error is None
+    second_outage = clock[0] * 1000
+    assert second_outage - first_outage > IDLE_WINDOW_MS
+    assert controller.record.job_down_since_ms == second_outage
+    assert controller.record.job_progress_at_ms == second_outage
+    clock[0] += IDLE_WINDOW_MS // 1000 - 1
+    assert (await controller.observe()).error is None
+    assert controller.record.job_progress_at_ms == second_outage
+    clock[0] += 2
+    outcome = await controller.observe()
+    assert outcome.error.type == "job_service_idle"
+    assert not daemon.sessions[controller.record.opencode_session_id].active
+
+
+@pytest.mark.parametrize("clean", [True, False, "downstream"])
+async def test_worklink_job_dead_service_watchdog_progress_and_recovery(tmp_path, monkeypatch, clean):
+    from mimir_cultivate.worklink import daemon_sessions, job_watchdog
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    clock = [time.time()]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, tmp_path / "controller.json",
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build",
+                                   (f"{sys.executable} *",)),
+            issue_id=2310, attempt=1, generation="unit", checkout=tmp_path,
+            environment={"PATH": os.environ["PATH"], "HOME": str(home), **({
+                "WORKLINK_LEASE_SOCKET": "missing-relay-" + os.urandom(8).hex(),
+                "WORKLINK_LEASE_AUTH": "private",
+            } if clean == "downstream" else {})}, timeout_s=3600,
+        )
+        sid = controller.record.opencode_session_id
+        reference = read_json(jobs.reference_path(controller.path, sid), uid=os.geteuid(), mode=0o600)
+        host = {**reference, "socket": reference["host_socket"]}
+        listener = (await jobs._rpc(host, "recover"))["listener"][0]
+        try:
+            if clean is True:
+                await jobs.session_jobs(controller.path, sid, close=True)
+            elif clean == "downstream":
+                failed_job = await start_job(reference, tmp_path)
+                assert (await done(reference, failed_job["id"]))["exit_code"] == 1
+            else:
+                witness = [reference["pid"], reference["ticks"]]
+                _signal(witness, 9)
+                await until(lambda: not _alive(witness))
+            assert (await controller.observe()).execution_state == "started"
+            first = controller.record.job_progress_at_ms
+            clock[0] += 299
+            assert (await controller.observe()).execution_state == "started"
+            assert controller.record.job_progress_at_ms == first
+            # An edit and actual tool activity each buy a fresh window.
+            work = tmp_path / "keep.py"
+            work.write_text("work = 'preserved'\n")
+            await controller.observe()
+            assert controller.record.job_progress_at_ms > first
+            clock[0] += 299
+            daemon.activity(sid, clock[0] * 1000)
+            # Empty/narration-only messages are not tool activity.
+            previous = controller.record.job_progress_at_ms
+            await controller.observe()
+            assert controller.record.job_progress_at_ms == previous
+            daemon.sessions[sid].messages[-1]["content"].append({
+                "type": "tool", "id": "owned-read", "name": "read",
+                "state": {"status": "running", "input": {}, "metadata": {}},
+                "time": {"created": clock[0] * 1000},
+            })
+            await controller.observe()
+            clock[0] += 299
+            # Output from a previously admitted job is progress too, even if
+            # its host died and it has not edited the checkout.
+            (Path(reference["finished"]).parent / ("b" * 32 + ".log")).write_text("job output\n")
+            await controller.observe()
+            latest = controller.record.job_progress_at_ms
+            # Fresh observer processes must not reset the durable idle clock.
+            controller = SessionController.recover(client, controller.path, generation="unit", checkout=tmp_path)
+            clock[0] += (job_watchdog.IDLE_WINDOW_MS - 1) / 1000
+            assert (await controller.observe()).execution_state == "started"
+            assert controller.record.job_progress_at_ms == latest
+            # A failed/oversized scan must not manufacture another idle window.
+            monkeypatch.setattr(job_watchdog, "edit_fingerprint", lambda *args: "")
+            clock[0] += .002
+            outcome = await controller.observe()
+            assert outcome.execution_state == "incomplete"
+            assert outcome.error.type == "job_service_idle"
+            assert "300s" in outcome.error.message and "Job service down" in outcome.error.message
+            assert outcome.cancellation_state == ("verified" if clean else "unverified")
+            assert work.read_text() == "work = 'preserved'\n"
+            assert controller.path.exists()
+            assert controller.record.deadline_at_ms > clock[0] * 1000
+            controller = SessionController.recover(client, controller.path, generation="unit", checkout=tmp_path)
+            assert (await controller.observe()).error == outcome.error
+        finally:
+            _signal(listener, 9)
+            if _alive([reference["pid"], reference["ticks"]]):
+                await jobs.session_jobs(controller.path, sid, close=True)
+
+
+async def test_worklink_job_watchdog_mutation_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(SessionController, "_job_service_watchdog", mutant(
+        SessionController._job_service_watchdog,
+        "elif now - self.record.job_progress_at_ms >= IDLE_WINDOW_MS:", "elif False:",
+        # Imports in the function supply its dependencies, as in production.
+    ))
+    with pytest.raises(AssertionError):
+        await test_worklink_job_dead_service_watchdog_progress_and_recovery(tmp_path, monkeypatch, True)
+
+
+async def test_worklink_job_retained_quiescence_mutation_killed(tmp_path, monkeypatch, scheduler_key):
     monkeypatch.setattr(SessionController, "quiescence", mutant(
         SessionController.quiescence,
         "if await session_jobs(self.path, self.record.opencode_session_id):", "if False:"))
     with pytest.raises(pytest.fail.Exception):
-        await test_worklink_job_controller_quiescence_and_cleanup(tmp_path)
+        await test_worklink_job_controller_quiescence_and_cleanup(tmp_path, monkeypatch, scheduler_key)
 
 
 def test_worklink_job_builtin_permission_does_not_mutate_payload_policy():

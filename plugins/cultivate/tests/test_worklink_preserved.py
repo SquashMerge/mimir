@@ -76,6 +76,56 @@ def _preserve(home, operator, checkout, *, attempt=1, reason="needs spec repair"
     )
 
 
+async def test_dead_job_service_watchdog_preserves_attempt_ref(rig, monkeypatch):
+    import asyncio
+    import time
+    from mimir_cultivate.worklink import daemon_sessions, jobs
+    from mimir_cultivate.worklink.backends.base import SessionRequest
+    from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
+    from mimir_cultivate.worklink.daemon_sessions import SessionController
+    from mimir_cultivate.worklink.orchestrator import WorklinkRunner
+    from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
+
+    home, operator, _, checkout, _ = rig
+    home.chmod(0o700)
+    private = home / "session-home"
+    private.mkdir(mode=0o700)
+    clock = [time.time()]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, home / "controller.json",
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build", ("git *",)),
+            issue_id=7, attempt=1, generation="unit", checkout=checkout.resolve(),
+            environment={"HOME": str(private), "PATH": os.environ["PATH"]}, timeout_s=3600,
+        )
+        try:
+            _change_everything(checkout)
+            await jobs.session_jobs(controller.path, controller.record.opencode_session_id, close=True)
+            assert (await controller.observe()).execution_state == "started"
+            clock[0] += 300.001
+            outcome = await asyncio.wait_for(controller.observe(), 5)
+            assert outcome.error.type == "job_service_idle"
+            assert outcome.cancellation_state == "verified"
+            assert not daemon.sessions[outcome.opencode_session_id].active
+            # Use the same unpublished-attempt finalizer as failure/stop, not a
+            # fabricated ref or a preservation implementation copied into tests.
+            comments = []
+            WorklinkRunner._preserve_unpublished_attempt(
+                SimpleNamespace(home=home, repo=operator),
+                SimpleNamespace(_run=lambda *args: comments.append(args)),
+                SimpleNamespace(path=checkout, branch="issue/7-a1", issue_id=7, attempt=1,
+                                local_base="main", base_ref="main"),
+                None, outcome.error.message, _run, 3,
+            )
+            assert _git(operator, "show", "refs/worklink/7/1:app.py") == "print('changed, uncommitted')"
+            assert _git(operator, "show", "refs/worklink/7/1:untracked_module.py") == "NEW = True"
+            assert _git(operator, "show", "refs/worklink/7/1:committed.py") == "x = 1"
+            assert any("WORKLINK_PRESERVED issue=7 attempt=1" in str(args) for args in comments)
+        finally:
+            await jobs.session_jobs(controller.path, controller.record.opencode_session_id, close=True)
+
+
 def test_blocked_attempt_keeps_committed_uncommitted_and_untracked_work(rig) -> None:
     home, operator, forge, checkout, base = rig
     record_dispatch_spec(home, 7, 1, "Title", "Spec body")
