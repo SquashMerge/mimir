@@ -414,6 +414,11 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
 
     monkeypatch.setattr(orch, "observe_evidence", observe)
     monkeypatch.setattr(orch, "wait_for_ci", red_ci)
+    # #2304 re-derives live CI before starting a repair; it agrees with the wait.
+    monkeypatch.setattr(
+        "mimir_cultivate.worklink.ci_gate._snapshot",
+        lambda *args, **kwargs: SimpleNamespace(outcome="red", reason="test failed", excerpt="bounded log", checks=()),
+    )
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         boundary = AdmissionBoundary(daemon, client, checkout, lost_ack=failure == "lost_ack")
         boundary.issue_id = 441

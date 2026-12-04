@@ -16147,6 +16147,11 @@ async def test_contained_leaf_and_ci_repair_retirement_boundaries(tmp_path, monk
     monkeypatch.setattr(orch, "ready_pr", ready)
     monkeypatch.setattr(orch, "observe_evidence", observe)
     monkeypatch.setattr(orch, "wait_for_ci", ci)
+    # #2304 re-derives live CI before starting a repair; it agrees with the wait.
+    monkeypatch.setattr(
+        "mimir_cultivate.worklink.ci_gate._snapshot",
+        lambda *args, **kwargs: SimpleNamespace(outcome="red", reason="test failed", excerpt="bounded log", checks=()),
+    )
     controller = WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry)
     task = asyncio.create_task(controller.run(441, backend_name=backend.name))
     waiting = asyncio.create_task(entered.wait())

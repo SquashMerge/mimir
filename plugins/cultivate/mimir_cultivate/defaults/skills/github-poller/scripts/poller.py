@@ -482,6 +482,8 @@ _SELF_CLEARING_REFUSAL_REASON_FRAGMENTS = (
     "divergent unpublished PR checkout lease candidates; refusing implicit selection:",
     "PR checkout lease collision",
     "PR checkout lease recovery scope mismatch at",
+    "base_advanced_since_event",
+    "declared base changed since event:",
 )
 _REFUSAL_SELF_CLEARING = "self_clearing"
 _REFUSAL_OPERATOR_GATED = "operator_gated"
@@ -626,6 +628,7 @@ def _review_recovery_state(
     event_types: frozenset[str] = _REVIEW_TURN_EVENT_TYPES,
     after: str = "",
     head_sha: str = "",
+    base_sha: str = "",
     pending_before: str = "",
 ) -> tuple[int, bool, bool, bool, list[str], str, list[str], int, int, str, str] | None:
     """Return charged/pending/refusal details from framework recovery state.
@@ -674,6 +677,7 @@ def _review_recovery_state(
                 and item.get("repo") == repo
                 and str(item.get("number")) == number
                 and (not head_sha or item.get("head_sha") == head_sha)
+                and (not base_sha or item.get("base_sha") == base_sha)
             )
         }
         if not matching_types:
@@ -2877,14 +2881,17 @@ def _check_own_changes_requested(
     that review) is the authoritative "fixes still owed" signal, so it
     is re-derived from the live snapshot each poll.
 
-    Reminder contract: ``prior`` maps each PR key to ``head_sha``,
+    Reminder contract: ``prior`` maps each PR key to ``head_sha``, ``base_sha``,
     ``last_reminded_at``, and ``attempts``. As in the review-request path,
     an unchanged unresolved head re-emits up to
     ``REVIEW_REQUEST_MAX_ATTEMPTS``, then emits a one-shot ``*_gave_up``
     signal and parks at ``cap + 1``. Because emissions can remain queued
     without a delivered turn, the parked state re-arms after a long backstop;
     this preserves a bounded series without making queue loss permanently
-    silence an unresolved PR. A head change starts a fresh attempt budget.
+    silence an unresolved PR. A head or consumed base change starts a fresh
+    attempt budget, excluding outcomes/refusals for the old base. Refused turns
+    never charge attempts; self-clearing refusals retry at the ordinary cadence
+    up to the refusal cap for unchanged head/base, then re-arm after 24 hours.
     Legacy entries migrate quietly as one prior attempt with
     ``last_reminded_at=now`` so deployment does not produce a reminder storm.
     Cleanup remains rebuild-on-every-poll: closed, merged, fixed, and
@@ -2926,10 +2933,12 @@ def _check_own_changes_requested(
             continue
         number = pr.get("number")
         head_sha = (pr.get("head") or {}).get("sha") or ""
-        base_sha = (pr.get("base") or {}).get("sha") or ""
         if not number or not head_sha:
             continue
         key = str(number)
+        # Record the consumed input even on debounce/refusal paths. Legacy
+        # cursors have no base pin; they retain their quiet migration behavior,
+        # but their unbound recovery outcomes cannot suppress a fresh base.
         # Out of budget: carry the prior entry forward untouched rather than
         # dropping it. `new` REPLACES the cursor entry, so omitting a key would
         # reset that PR's last_reminded_at and attempts — re-arming a reminder the
@@ -2977,6 +2986,15 @@ def _check_own_changes_requested(
         }
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
+        # The consumed base is the live branch tip, never the PR's lazily
+        # refreshed base.sha (#2301). It keys the attempt series (#2306), the
+        # diff-since-review check and the event. Without it, defer: keep the
+        # cursor untouched and charge nothing.
+        base_sha = _base_branch_tip(repo, (pr.get("base") or {}).get("ref"), token)
+        if base_sha is None:
+            if key in prior:
+                new[key] = prior[key]
+            continue
         # Stale only when no commits landed after the newest blocking
         # review. An unknown head-commit date (API hiccup) counts as
         # stale; the elapsed-time floor bounds reminders during hiccups.
@@ -3003,6 +3021,7 @@ def _check_own_changes_requested(
             # one now so migration cannot fan out across every tracked PR.
             new[key] = {
                 "head_sha": head_sha,
+                "base_sha": base_sha,
                 "last_reminded_at": observed_at_iso,
                 "attempts": 1,
             }
@@ -3022,6 +3041,7 @@ def _check_own_changes_requested(
                 # migrate it instead of interpreting every entry as attempt 0.
                 new[key] = {
                     "head_sha": head_sha,
+                    "base_sha": base_sha,
                     "last_reminded_at": observed_at_iso,
                     "attempts": 1,
                 }
@@ -3034,17 +3054,19 @@ def _check_own_changes_requested(
                 # Quiet repair for malformed structured state.
                 new[key] = {
                     "head_sha": head_sha,
+                    "base_sha": base_sha,
                     "last_reminded_at": observed_at_iso,
                     "attempts": 1,
                 }
                 continue
-            if prior_head != head_sha:
-                # A push is the observable outcome of the prior remediation.
-                # If a newer review still leaves this head stale, it is a new
-                # bounded attempt series rather than continuation of the old.
+            if prior_head != head_sha or prior_entry.get("base_sha", base_sha) != base_sha:
+                # Neither delivered attempts nor refusal history for an older
+                # head/base describe remediation against these fresh facts.
                 head_changed = True
             else:
-                prior_attempts = raw_attempts
+                # An old cursor without a consumed base cannot attest which
+                # series its budget belongs to. Adopt it without a new charge.
+                prior_attempts = raw_attempts if "base_sha" in prior_entry else 0
                 raw_after = prior_entry.get("rearmed_at")
                 if isinstance(raw_after, str):
                     recovery_after = raw_after
@@ -3067,6 +3089,7 @@ def _check_own_changes_requested(
             event_types=_CHANGES_REQUESTED_TURN_EVENT_TYPES,
             after=recovery_after,
             head_sha=head_sha,
+            base_sha=base_sha,
         )
         recovery_available = recovery is not None
         latest_refusal_at = ""
@@ -3087,6 +3110,7 @@ def _check_own_changes_requested(
             ):
                 new[key] = {
                     "head_sha": head_sha,
+                    "base_sha": base_sha,
                     "last_reminded_at": last_reminded_at if last_reminded else observed_at_iso,
                     "attempts": prior_attempts,
                     **({"rearmed_at": recovery_after} if recovery_after else {}),
@@ -3119,18 +3143,19 @@ def _check_own_changes_requested(
             if refused_at is not None and suppress_until_backstop and (
                 observed_at - refused_at < CHANGES_REQUESTED_GAVE_UP_BACKSTOP
             ):
-                # Permanent faults stay quiet. Self-clearing refusals get the
-                # normal cadence, but a repeatedly refused series is bounded too.
+                # Bound repeated refusals for unchanged facts. Fresh head/base
+                # observations already exclude the old series above.
                 new[key] = {
                     "head_sha": head_sha,
+                    "base_sha": base_sha,
                     "last_reminded_at": last_reminded_at or observed_at_iso,
                     "attempts": prior_attempts,
                     **({"rearmed_at": recovery_after} if recovery_after else {}),
                 }
                 continue
             if refused_at is not None and refusal_series_gave_up:
-                # Exclude the exhausted refusal series after its daily re-arm;
-                # refusal outcomes remain uncharged from the attempt budget.
+                # Daily re-arm starts a fresh refusal series without charging
+                # refused outcomes against the delivered-attempt budget.
                 recovery_after = observed_at_iso
 
         eligible_after = max(
@@ -3140,8 +3165,10 @@ def _check_own_changes_requested(
         if last_reminded is not None and observed_at - last_reminded < eligible_after:
             new[key] = {
                 "head_sha": head_sha,
+                "base_sha": base_sha,
                 "last_reminded_at": last_reminded_at,
                 "attempts": prior_attempts,
+                **({"rearmed_at": recovery_after} if recovery_after else {}),
             }
             continue
         if key in prior and last_reminded is None and not head_changed:
@@ -3149,6 +3176,7 @@ def _check_own_changes_requested(
             # entry rather than turning cursor corruption into an emit storm.
             new[key] = {
                 "head_sha": head_sha,
+                "base_sha": base_sha,
                 "last_reminded_at": observed_at_iso,
                 "attempts": max(prior_attempts, 1),
             }
@@ -3177,8 +3205,10 @@ def _check_own_changes_requested(
             ):
                 new[key] = {
                     "head_sha": head_sha,
+                    "base_sha": base_sha,
                     "last_reminded_at": last_reminded_at,
                     "attempts": prior_attempts,
+                    **({"rearmed_at": recovery_after} if recovery_after else {}),
                 }
                 continue
             # Emission is not delivery: a whole bounded series may have sat in
@@ -3187,12 +3217,6 @@ def _check_own_changes_requested(
             prior_attempts = 0
             recovery_after = observed_at_iso if recovery_available else ""
 
-        event_base_sha = _base_branch_tip(repo, (pr.get("base") or {}).get("ref"), token)
-        if event_base_sha is None:
-            # Do not consume an attempt or fall back to the recorded PR base.
-            if key in prior:
-                new[key] = prior[key]
-            continue
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
@@ -3218,7 +3242,7 @@ def _check_own_changes_requested(
             head_remote="origin",
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
-            base_sha=event_base_sha,
+            base_sha=base_sha,
             reviewers=sorted(blocking),
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
@@ -3226,10 +3250,17 @@ def _check_own_changes_requested(
             prior_refusal_reasons=refusal_reasons,
             prior_refusal_classification=(refusal_classification or None),
             prior_self_clearing_refusals=self_clearing_refusals,
+            prior_refusal_recovery=(
+                "operator action required: resolve the reported policy/configuration refusal"
+                if refusal_classification == _REFUSAL_OPERATOR_GATED else
+                "retry on the next ordinary reminder with freshly derived facts"
+                if refusal_reasons else None
+            ),
         )
         count += 1
         new[key] = {
             "head_sha": head_sha,
+            "base_sha": base_sha,
             "last_reminded_at": observed_at_iso,
             "attempts": prior_attempts if recovery_available else attempt,
             **({"rearmed_at": recovery_after} if recovery_after else {}),

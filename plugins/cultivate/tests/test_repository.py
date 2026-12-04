@@ -1834,20 +1834,19 @@ def test_divergent_unique_work_is_preserved_and_fresh_lease_acquired(
 def test_repo_rebase_records_unpublished_replay_and_next_turn_discards_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    # Consume the live base before issuance/checkout. Moving it afterwards is a
+    # base_advanced_since_event refusal, not a successful replay to record.
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, advance_base=True)
     lease = state.checkout_lease
-    _git(source, "checkout", "-q", "main")
-    (source / "base-update.txt").write_text("advanced base\n")
-    _git(source, "add", "base-update.txt")
-    _git(source, "commit", "-qm", "advance base")
-    advanced = _git(source, "rev-parse", "HEAD")
-    _git(source, "push", "-q", "origin", "HEAD:main")
+    advanced = scope.observed_base_sha
     from mimir.plugins.core import policy_scope
     with policy_scope(load_plugins(enable="cultivate").policy):
         repository.RepoGitTools(
             state, auth_context=_lineage_turn(scope, state),
         ).execute(repository.GitRebase())
     rebased = _git(lease.path, "rev-parse", "HEAD")
+    assert rebased != scope.observed_head_sha
+    assert _git(lease.path, "merge-base", "HEAD", advanced) == advanced
     assert json.loads((lease.path / repository._METADATA).read_text())["lineage"][rebased] is True
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     next_scope = replace(scope, observed_base_sha=advanced, event_type="pr_review_requested")
@@ -1982,8 +1981,11 @@ def test_inherited_ref_without_source_reachability_is_preserved(
     fresh, candidates = repository.acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=lease.lease_root, review_state=state,
     )
-    notice, = state.checkout_recovery_notices
-    assert events == ["pr_checkout_lease_preserved_divergent"]
+    notice, = [item for item in state.checkout_recovery_notices if "ref" in item]
+    unverified, = [item for item in state.checkout_recovery_notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
+    assert "operator action required:" in unverified["message"]
+    assert events == ["pr_checkout_lease_preserved_divergent", "recovery_bundle_unverified"]
     assert fresh.path != lease.path and not lease.path.exists() and candidates == ()
     assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
     import shutil
@@ -2039,7 +2041,10 @@ def test_behind_head_with_untracked_file_recovers_empty_incremental_bundle(
     fresh, candidates = repository.acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=lease.lease_root, review_state=state,
     )
-    notice, = state.checkout_recovery_notices
+    notice, = [item for item in state.checkout_recovery_notices if "ref" in item]
+    unverified, = [item for item in state.checkout_recovery_notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
+    assert "operator action required:" in unverified["message"]
     assert fresh.path != lease.path and not lease.path.exists() and candidates == ()
     assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert _git(source, "rev-parse", notice["ref"]) == original.observed_base_sha
@@ -2282,9 +2287,17 @@ def test_preserved_notice_reaches_real_checkout_result(tmp_path: Path, monkeypat
             ToolRuntime(state={}, context=auth, config={}, stream_writer=lambda _: None,
                         tool_call_id="checkout", store=None),
         )
-    notice, = result["preserved_prior_work"]
+    notices = result["preserved_prior_work"]
+    assert len(notices) == 2
+    notice, = [item for item in notices if "ref" in item]
+    unverified, = [item for item in notices
+                   if item.get("reason") == "recovery_bundle_unverified"]
     assert notice["ref"] == f"refs/worklink-lease/{scope.pr_number}/{lease.recovery_id}"
     assert Path(notice["bundle"]).is_file() and Path(notice["archive"]).is_file()
+    assert unverified["bundle_id"] == Path(notice["bundle"]).stem
+    assert "operator action required:" in unverified["message"]
+    assert f"restore --unverified {unverified['bundle_id']}" in unverified["message"]
+    assert result["candidate_commits"] == ()
     assert result["path"] != str(lease.path)
 
 

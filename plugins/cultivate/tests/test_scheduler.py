@@ -77,6 +77,29 @@ async def test_explicit_empty_reaper_cron_disables_job(tmp_path: Path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_reaper_adopts_before_pruning_and_resumes_ci(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import autonomy, ci_recovery
+    calls = []
+    monkeypatch.delenv("WORKLINK_REPO", raising=False)
+    monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+    monkeypatch.setattr(ci_recovery, "adopt_legacy_starved", lambda home: calls.append("adopt"))
+    monkeypatch.setattr(autonomy, "reap_stale_claims_for_home",
+        lambda home: SimpleNamespace(reaped=[], examined=0, skipped=0, skipped_issue_ids=[]))
+    monkeypatch.setattr(autonomy, "prune_stale_attempt_checkouts_for_home", lambda home: calls.append("prune") or [])
+    monkeypatch.setattr(autonomy, "close_merged_chainlinks_for_home", lambda home: [])
+    async def resume(home):
+        calls.append("resume")
+    async def logged(*args, **kwargs):
+        pass
+    monkeypatch.setattr(jobs, "log_event", logged)
+    monkeypatch.setattr(ci_recovery, "resume_for_home", resume)
+    scheduler = SimpleNamespace(register_callable=lambda **kw: kw["fn"])
+    fire = jobs.add_reaper_job(scheduler, tmp_path)
+    await fire()
+    assert calls == ["adopt", "prune", "resume"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cron", [None, "*/7 * * * *"])
 async def test_non_worklink_home_has_no_reaper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cron: str | None,

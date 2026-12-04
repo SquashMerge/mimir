@@ -2090,8 +2090,11 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     ).add_parser("recovery", help="Inspect or restore reclaimed work.")
     recovery_actions = recovery.add_subparsers(dest="recovery_action", required=True)
     recovery_actions.add_parser("list", help="List retained recovery bundles as JSON.")
-    recovery_actions.add_parser("restore", help="Fast-forward a bundle into its current idle lease.").add_argument(
-        "bundle_id",
+    restore = recovery_actions.add_parser("restore", help="Restore retained work for its current PR.")
+    restore.add_argument("bundle_id")
+    restore.add_argument(
+        "--unverified", action="store_true",
+        help="Root operator only: show heads and restore into an untrusted operator checkout, not an agent lease.",
     )
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
@@ -2180,13 +2183,15 @@ def dispatch(args: argparse.Namespace) -> int:
 
         try:
             result = (list_pr_lease_recovery() if args.recovery_action == "list"
-                      else restore_pr_lease_recovery(args.bundle_id))
+                      else restore_pr_lease_recovery(args.bundle_id, unverified=args.unverified))
             print(json.dumps(result, sort_keys=True))
             return 0 if isinstance(result, list) or result["status"] in {"restored", "consumed"} else 1
         except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
             from mimir.redaction import redact_text
 
-            print(f"pr-lease recovery: {redact_text(str(exc))}", file=sys.stderr)
+            print(f"pr-lease recovery: {redact_text(str(exc))}; operator action required: "
+                  "inspect `mimir cultivate pr-lease recovery list`, repair the reported "
+                  "condition and restore explicitly, or rebuild", file=sys.stderr)
             return 1
     if getattr(args, "cultivate_action", None) != "setup":
         print("Use `mimir cultivate setup --help` for guided setup.")

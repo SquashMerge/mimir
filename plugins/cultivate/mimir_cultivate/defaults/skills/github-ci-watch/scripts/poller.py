@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -230,6 +231,21 @@ def _failure_logs(repo: str, run_id: int, conclusion: str = "failure") -> str:
     return "\n".join(lines) or f"Log limitation: no {job_kind} job reported; HTTP status unavailable."
 
 
+def _live_run(repo: str, observed: dict) -> dict | None:
+    """List/event conclusions are consumed, not permission to remediate."""
+    run_id, head = observed.get("databaseId"), observed.get("headSha")
+    if (type(run_id) is not int or run_id <= 0 or not isinstance(head, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40}", head) is None):
+        return None
+    live = _gh("api", f"repos/{repo}/actions/runs/{run_id}")
+    if (not isinstance(live, dict) or type(live.get("id")) is not int or live["id"] != run_id
+            or live.get("head_sha") != head
+            or not isinstance(live.get("repository"), dict)
+            or str(live["repository"].get("full_name", "")).casefold() != repo.casefold()):
+        return None
+    return {**observed, "status": live.get("status"), "conclusion": live.get("conclusion")}
+
+
 def _check_repo(repo: str, seen: dict[str, dict]) -> None:
     """Advance this repository's settled prefix without stepping over pending runs."""
     overrides = json.loads(os.environ.get("GITHUB_CI_MAX_AGE_DAYS_BY_REPO", "{}"))
@@ -309,6 +325,16 @@ def _check_repo(repo: str, seen: dict[str, dict]) -> None:
             continue
 
         if conclusion in FAILURE_CONCLUSIONS | ATTENTION_CONCLUSIONS:
+            live = _live_run(repo, run)
+            if live is None or live.get("status") != "completed":
+                # Preserve the cursor gap; the next normal poll must observe
+                # a rerunning job's eventual outcome.
+                next_watermark = min(next_watermark, run_id - 1)
+                continue
+            run = live
+            conclusion = run.get("conclusion")
+            if conclusion not in FAILURE_CONCLUSIONS | ATTENTION_CONCLUSIONS:
+                continue
             try:
                 created_at = datetime.fromisoformat(run.get("createdAt", "").replace("Z", "+00:00"))
                 age = (now - created_at).total_seconds()
@@ -352,12 +378,25 @@ def _check_repo(repo: str, seen: dict[str, dict]) -> None:
                     "Optional enrichment: call ci_run(repository, run_id) for run metadata, "
                     "ci_run_jobs(repository, run_id) for jobs and failed steps, and "
                     "ci_recent_runs(repository, branch) to compare recent runs on the branch. "
+                    "Before deciding on remediation, re-read ci_run and ci_recent_runs: "
+                    "this event is consumed evidence, not cached CI authority. "
+                    "Cancellation or runner starvation alone does not authorize code repair. "
                     "If fetching or reading fails, report the limitation rather than guessing."
                 ),
             }
             workflow_id = run.get("workflowDatabaseId")
             if type(workflow_id) is int and workflow_id > 0:
                 item["workflow_id"] = workflow_id
+            # Log enrichment can take most of the poll budget. Re-derive CI at
+            # the emission boundary rather than publishing that earlier read.
+            final = _live_run(repo, run)
+            if final is None or final.get("status") != "completed":
+                next_watermark = min(next_watermark, run_id - 1)
+                continue
+            if final.get("conclusion") != conclusion:
+                if final.get("conclusion") in FAILURE_CONCLUSIONS | ATTENTION_CONCLUSIONS:
+                    next_watermark = min(next_watermark, run_id - 1)
+                continue  # Recovered green, or next poll classifies new attention.
             _emit(item)
             _log(f"Emitted {kind}: {repo} {workflow} run {run_id}")
             alerted.add(run_id)

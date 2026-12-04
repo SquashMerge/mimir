@@ -1649,8 +1649,8 @@ def test_rebase_grant_continuity_status_rebase_diff_test_commit_push(tmp_path, m
     assert _git(origin, "rev-parse", scope.destination_ref) == committed
 
 
-def _rebased_turn(tmp_path, monkeypatch):
-    turn = _remediation_turn(tmp_path, monkeypatch, behind_base=True)
+def _rebased_turn(tmp_path, monkeypatch, *, event_type=None):
+    turn = _remediation_turn(tmp_path, monkeypatch, behind_base=True, event_type=event_type)
     result = turn[-1]("repo_rebase")
     assert result.status == "success", result.content
     assert json.loads(result.content)["ok"]
@@ -1715,7 +1715,11 @@ def test_rebase_continuity_refuses_different_target(tmp_path, monkeypatch, field
 
 
 def test_rebase_continuity_refuses_non_base_rebase(tmp_path, monkeypatch):
-    origin, scope, state, auth, invoke = _remediation_turn(tmp_path, monkeypatch, behind_base=True)
+    # CI remediation retains its live descendant-base rewrite policy. Reminder
+    # and heartbeat scopes instead refuse a base race before rewriting.
+    origin, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, behind_base=True, event_type="pr_ci_failure",
+    )
     source = scope.canonical_root
     from pathlib import Path
     (Path(source) / "later-base.txt").write_text("not the observed base\n")
@@ -1731,7 +1735,9 @@ def test_rebase_continuity_refuses_non_base_rebase(tmp_path, monkeypatch):
 
 
 def test_rebase_continuity_revoked_by_later_non_base_rebase(tmp_path, monkeypatch):
-    _, scope, state, auth, invoke = _rebased_turn(tmp_path, monkeypatch)
+    _, scope, state, auth, invoke = _rebased_turn(
+        tmp_path, monkeypatch, event_type="pr_ci_failure",
+    )
     from pathlib import Path
     source = Path(scope.canonical_root)
     (source / "base-only.txt").write_text("changed base\n")
@@ -1742,6 +1748,37 @@ def test_rebase_continuity_revoked_by_later_non_base_rebase(tmp_path, monkeypatc
     assert json.loads(result.content)["ok"]
     assert state._scoped_rebase is None
     _assert_rebase_followons_refused(scope, state, auth)
+
+
+@pytest.mark.parametrize("event_type", ["pr_changes_requested_stale", "heartbeat_pr_maintenance"])
+@pytest.mark.parametrize("already_rebased", [False, True])
+def test_maintenance_rebase_base_race_refuses_without_continuity(
+    tmp_path, monkeypatch, event_type, already_rebased,
+):
+    if already_rebased:
+        origin, scope, state, auth, invoke = _rebased_turn(
+            tmp_path, monkeypatch, event_type=event_type,
+        )
+        assert state._scoped_rebase is not None
+    else:
+        origin, scope, state, auth, invoke = _remediation_turn(
+            tmp_path, monkeypatch, behind_base=True, event_type=event_type,
+        )
+    from pathlib import Path
+    source = Path(scope.canonical_root)
+    (source / "base-only.txt").write_text("base moved during maintenance\n")
+    _git(source, "commit", "-qam", "move base during maintenance")
+    _git(source, "push", "-q", "origin", "HEAD:main")
+    previous = _git(state.checkout_lease.path, "rev-parse", "HEAD")
+    result = invoke("repo_rebase")
+    assert result.status == "error", result.content
+    assert "[base_advanced_since_event]" in result.content
+    assert "next ordinary reminder/heartbeat" in result.content
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == previous
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+    assert state._scoped_rebase is None
+    if already_rebased:
+        _assert_rebase_followons_refused(scope, state, auth)
 
 
 def test_rebase_continuity_refuses_shell_rebase_even_with_matching_metadata(tmp_path, monkeypatch):

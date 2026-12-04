@@ -404,6 +404,11 @@ def prune_stale_attempt_checkouts_for_home(
         retained_run_paths = {
             Path(state.checkout).resolve() for state in list_run_states(home) if state.checkout
         }
+        from .ci_recovery import retained_checkouts
+        try:
+            retained_run_paths.update(retained_checkouts(home))
+        except (OSError, ValueError, KeyError, TypeError):
+            return []  # Unreadable ownership cannot authorize pruning.
         records = {Path(record.checkout).resolve(): record for record in list_orphan_block_records(home)}
         now = datetime.now(timezone.utc)
         pruned = prune_attempt_checkouts(

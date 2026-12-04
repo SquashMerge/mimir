@@ -1605,19 +1605,17 @@ def test_rebase_cannot_clean_up_tainted_local_commit(tmp_path: Path) -> None:
     from mimir import access_control
     from mimir_cultivate.repository import _METADATA
 
-    _origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    _origin, _source, scope, state = _repo_scope_and_state(tmp_path, advance_base=True)
     lease = state.checkout_lease
     (lease.path / "tracked.txt").write_text("tainted fix\n")
     RepoGitTools(state, auth_context=_lineage_turn(scope, state, tainted=True),
                  enforce=False).execute(GitCommit(("tracked.txt",), "tainted fix"))
-    _git(source, "checkout", "-q", "main")
-    (source / "base-change.txt").write_text("base update\n")
-    _git(source, "add", "base-change.txt")
-    _git(source, "commit", "-qm", "base update")
-    _git(source, "push", "-q", "origin", "HEAD:main")
+    before_rebase = state.git_expected_head
     clean = _lineage_turn(scope, state)
     RepoGitTools(state, auth_context=clean).execute(GitRebase())
     head = state.git_expected_head
+    assert head != before_rebase
+    assert _git(lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
     lineage = json.loads((lease.path / _METADATA).read_text())["lineage"]
     assert lineage[head] is False
     assert not access_control._attested_pr_checkout_lease(clean, scope, lease)
@@ -1627,7 +1625,9 @@ def test_rebase_cannot_clean_up_tainted_local_commit(tmp_path: Path) -> None:
 def test_rebase_onto_live_advanced_protected_base_stays_attested(tmp_path: Path) -> None:
     from mimir import access_control
 
-    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    # Other rewrite families still accept a descendant live protected base.
+    # Reminder/heartbeat races are covered by the bound-base refusal tests.
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type="pr_ci_failure")
     turn = _lineage_turn(scope, state)
     _git(source, "checkout", "-q", "main")
     (source / "new-base.txt").write_text("advanced base\n")
@@ -1661,7 +1661,8 @@ def test_rebase_onto_live_advanced_protected_base_stays_attested(tmp_path: Path)
 
 
 def test_rebase_refuses_non_descendant_protected_base(tmp_path: Path) -> None:
-    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    # Reach the ancestry guard in the non-snapshot-bound rewrite path.
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type="pr_ci_failure")
     _git(source, "checkout", "--orphan", "unrelated")
     _git(source, "commit", "-qm", "unrelated root")
     unrelated = _git(source, "rev-parse", "HEAD")
@@ -2651,11 +2652,15 @@ def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> 
     ("pr_review_comment", GitMerge()),
     ("issue_comment", GitMerge()),
     ("heartbeat_pr_maintenance", GitMerge()),
+    ("heartbeat_pr_maintenance", GitRebase()),
+    ("pr_changes_requested_stale", GitRebase()),
 ])
 @pytest.mark.parametrize("before_checkout", [False, True])
 def test_base_advanced_since_event_refuses_without_mutation(
     tmp_path: Path, event, operation, before_checkout,
 ) -> None:
+    from mimir import access_control
+
     origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type=event)
     _git(source, "checkout", "-q", "main")
     (source / "advanced.txt").write_text("sibling landed after event\n")
@@ -2687,6 +2692,18 @@ def test_base_advanced_since_event_refuses_without_mutation(
     assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
     assert _git(lease.path, "status", "--porcelain") == ""
+    if event in {"heartbeat_pr_maintenance", "pr_changes_requested_stale"}:
+        # Next ordinary event/heartbeat resolves the live base at issuance
+        # (#2301 contract), rather than retaining the refused event's snapshot.
+        fresh_scope = replace(scope, observed_base_sha=advanced)
+        assert access_control.heartbeat_cached_scope_refusal(scope, fresh_scope) is None
+        fresh = RepoReviewState(fresh_scope)
+        create_pr_checkout_lease(
+            fresh_scope, owner=fresh_scope.principal, lease_root=lease.lease_root,
+            review_state=fresh,
+        )
+        assert RepoGitTools(fresh).execute(operation).ok
+        assert _git(fresh.checkout_lease.path, "merge-base", "HEAD", advanced) == advanced
 
 
 def test_bound_base_fetch_mismatch_refuses_before_merge(tmp_path: Path) -> None:
@@ -6145,7 +6162,9 @@ async def test_failed_repo_test_on_lineage_advanced_lease_retains_attestation(tm
     """Attested clean lineage preserves main's failed-result classification."""
     from mimir import access_control
     monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: "owner/repo")
-    _origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    _origin, _source, scope, state = _repo_scope_and_state(
+        tmp_path, advance_base=(case == "rebased_onto_base"),
+    )
     object.__setattr__(scope, "pull_request_author", scope.principal)
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(tmp_path / "leases"))
     turn = _lineage_turn(scope, state)
@@ -6154,11 +6173,9 @@ async def test_failed_repo_test_on_lineage_advanced_lease_retains_attestation(tm
         (lease.path / "tracked.txt").write_text("local remediation\n")
         RepoGitTools(state, auth_context=turn, enforce=False).execute(GitCommit(("tracked.txt",), "local fix"))
     elif case == "rebased_onto_base":
-        _git(source, "checkout", "-q", "main")
-        (source / "base-change.txt").write_text("base update\n")
-        _git(source, "add", "base-change.txt"); _git(source, "commit", "-qm", "base update")
-        _git(source, "push", "-q", "origin", "HEAD:main")
         RepoGitTools(state, auth_context=turn).execute(GitRebase())
+        assert state.git_expected_head != scope.observed_head_sha
+        assert _git(lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
     assert_lease_attested(turn, scope, lease)
     integ, allowed = await _red_run_after_lineage(monkeypatch, scope, state, turn)
     assert integ == "trusted"

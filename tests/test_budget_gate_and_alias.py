@@ -356,8 +356,10 @@ def test_scoped_pr_dispatch_refusal_preserves_server_hint():
 @pytest.mark.parametrize("snapshot_state,head,check_status,conclusion,message", [
     ("closed", "a" * 40, "completed", "failure", "pull request is closed or merged"),
     ("merged", "a" * 40, "completed", "failure", "pull request is closed or merged"),
-    ("open", "c" * 40, "completed", "failure", "pull request head was superseded"),
-    ("open", "a" * 40, "in_progress", None, "pull request checks are no longer failing"),
+    ("open", "c" * 40, "completed", "failure",
+     "pull request head was superseded; next ordinary CI event retries authorization"),
+    ("open", "a" * 40, "in_progress", None,
+     "pull request checks are no longer failing; next ordinary CI event rechecks live CI"),
 ])
 @pytest.mark.usefixtures("selected_repository_policy")
 def test_stopped_ci_checkout_reaches_agent_without_lease(
