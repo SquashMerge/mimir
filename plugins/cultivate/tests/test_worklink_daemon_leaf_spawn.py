@@ -632,10 +632,16 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
             else:
                 monkeypatch.setattr(orch.ChainlinkClaims, "_issue_has_label",
                                     lambda self, issue_id, label: label == "worklink:in-progress")
+                reclaims = []
                 monkeypatch.setattr(orch.ControllerGitPublication, "capture",
-                                    lambda *args: SimpleNamespace(close=lambda: None))
+                                    lambda *args: SimpleNamespace(
+                                        close=lambda: None,
+                                        reclaim_checkout=lambda: reclaims.append(sid) or [],
+                                    ))
             result = await orch.WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).reattach(441)
-            assert result.status == "failed"
+            assert result.status == "failed", result.reason
+            if failure != "gate_cancel":
+                assert reclaims == [sid]
             assert load_run_state(tmp_path, 441) is None, (result.reason, json.loads(evidence_files[-1].read_text())["failure_reason"])
             assert ["chainlink", "locks", "release", "441"] in calls
             assert json.loads(evidence_files[-1].read_text())["opencode_session_id"] == sid

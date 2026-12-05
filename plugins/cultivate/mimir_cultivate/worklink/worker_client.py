@@ -34,7 +34,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v25-repo-exec"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v26-publication-reclaim"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -658,6 +658,29 @@ class WorkerClient:
             sock.close()
         if response != {"status": "deleted", "path": str(self.path_checkout)}:
             raise RuntimeError(f"worker executor attempt deletion failed: {response}")
+
+    def reclaim_checkout(self, fd: int, *, issue: int, attempt: int) -> list[str]:
+        observed = os.fstat(fd)
+        request = {
+            "version": 1, "op": "reclaim_checkout",
+            "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": issue, "attempt": attempt,
+            "device": observed.st_dev, "inode": observed.st_ino,
+        }
+        sock = self._connect(120)
+        try:
+            sock.sendmsg(
+                [json.dumps(request).encode()],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+            )
+            response = json.loads(sock.recv(MAX_REQUEST_BYTES))
+        finally:
+            sock.close()
+        if (not isinstance(response, dict) or response.get("status") != "reclaimed"
+                or not isinstance(response.get("failed_paths"), list)
+                or not all(isinstance(path, str) for path in response["failed_paths"])):
+            raise RuntimeError(f"worker executor publication reclaim failed: {response}")
+        return response["failed_paths"]
 
     def factory_file_operation(
         self,

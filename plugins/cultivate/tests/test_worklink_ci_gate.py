@@ -689,8 +689,10 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(compute_module, "OpenCodeDaemonComputeBackend",
             lambda: reconstructed.append(True) or Compute())
         monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *a: issue)
+        reclaims = []
         monkeypatch.setattr(ci_recovery, "reattach_publication",
             lambda *a: SimpleNamespace(initial_head=A, close=lambda: None,
+                reclaim_checkout=lambda: reclaims.append(True) or [],
                 run=lambda *args, **kw: forge(["git", "-C", str(tmp_path), *args])))
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
         def recovered_push(*args, **kw):
@@ -707,9 +709,10 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             assert resumed["status"] == "blocked" and "moved" in resumed["failure_reason"]
             assert not repair_prompts
         else:
-            assert resumed["status"] == "completed"
+            assert resumed["status"] == "completed", resumed["failure_reason"]
             assert forge.ready
             assert len(repair_prompts) == (1 if recovery == "red" else 0)
+        assert bool(reclaims) is (recovery == "red")
         assert len(opened) == 1 and forge.reruns == 2
         assert reconstructed == [True]
         monkeypatch.setattr(StarvationForge, "__call__", original_call)
@@ -1870,6 +1873,9 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
 
     class Publication:
         push_url = "https://github.com/acme/widget.git"
+
+        def reclaim_checkout(self):
+            return retained.reclaim_checkout()
 
         def recovery_state(self):
             return retained.recovery_state()
