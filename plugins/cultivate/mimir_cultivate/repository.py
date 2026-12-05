@@ -1176,13 +1176,14 @@ def _pending_pr_checkout_job(lease: PRCheckoutLease) -> bool:
 
 def _renew_pr_checkout_handoff(
     lease: PRCheckoutLease, *, last_turn_id: str | None,
+    ttl: timedelta = timedelta(hours=2),
 ) -> None:
     """Persist before updating the shared object; never mint a new identity."""
     metadata = lease.path / _METADATA
     if metadata.is_symlink() or metadata.parent.is_symlink():
         raise RuntimeError("PR checkout lease metadata may not be a symlink")
     renewed = replace(
-        lease, expires_at=datetime.now(UTC) + timedelta(hours=2),
+        lease, expires_at=datetime.now(UTC) + ttl,
         last_turn_id=last_turn_id,
     )
     metadata.write_text(
@@ -7825,7 +7826,7 @@ class RepoProjectTests:
 # Model-facing repository tools
 import logging
 import base64
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict
 import os
 import re
@@ -9290,6 +9291,73 @@ class _PRExecCheckout(_PRFormatterCheckout):
     _pr_exec = True
 
 
+@asynccontextmanager
+async def _pr_checkout_job_admission(
+    state: RepoReviewState, auth_context: Any, tool_name: str,
+    action: RepoPRAction, environment: dict[str, str], timeout_s: float,
+):
+    """Renew only a continuously held checkout and its original live turn grant.
+
+    The shared root lock prevents reclamation during admission, but does not
+    extend metadata expiry. Snapshot authority before queueing: an elapsed lease
+    must not prevent the admission recheck, nor may a dead turn renew it.
+    """
+    from mimir.access_control import _valid_scoped_pr_grant
+    from mimir.plugins.core import selected_policy_registry
+    from .worklink.jobs import repository_job_admission
+
+    scope = state.action_scope
+    protocol = selected_policy_registry().scoped_actions.get("cultivate")
+    if not _valid_scoped_pr_grant(
+        auth_context, "cultivate", action, protocol, scope, state, tool_name=tool_name,
+    ):
+        raise GitRefusal("scope_action_denied", f"{tool_name} requires this turn's matching lease grant")
+    grants = auth_context.scoped_pr_grants
+    grant = grants.get("cultivate", scope, action.value, checkout=False)
+    lease = state.checkout_lease
+    with hold_pr_checkout_lease(lease):
+        original_metadata = (lease.path / _METADATA).read_text(encoding="utf-8")
+        original_expiry = lease.expires_at
+        async with repository_job_admission(environment):
+            if (
+                auth_context.scoped_pr_grants is not grants
+                or grants.get("cultivate", scope, action.value, checkout=False) is not grant
+                or grant is None or time.monotonic() >= grant.expires_at
+                or grant.turn_nonce != grants.nonce
+                or state.action_scope is not scope or state.checkout_lease is not lease
+                or lease.revoked
+            ):
+                raise GitRefusal("scope_action_denied", f"{tool_name} lease grant expired while queued")
+            if auth_context.ifc_state.has_untrusted_active_ingest():
+                raise GitRefusal("scope_action_denied", f"{tool_name} blocked by untrusted active ingest")
+            metadata = lease.path / _METADATA
+            if (metadata.is_symlink() or metadata.parent.is_symlink()
+                    or metadata.read_text(encoding="utf-8") != original_metadata
+                    or lease.expires_at != original_expiry):
+                raise GitRefusal("inactive_checkout", "checkout lease changed while queued")
+            # No await between tentative renewal and the full existing authority
+            # check. Roll it back if any other scope/lease guard no longer holds.
+            _renew_pr_checkout_handoff(
+                lease, last_turn_id=lease.last_turn_id,
+                ttl=timedelta(hours=2, seconds=timeout_s),
+            )
+            try:
+                if not _valid_scoped_pr_grant(
+                    auth_context, "cultivate", action, protocol, scope, state, tool_name=tool_name,
+                ):
+                    raise GitRefusal("scope_action_denied", f"{tool_name} lease grant expired while queued")
+            except BaseException:
+                metadata.write_text(original_metadata, encoding="utf-8")
+                object.__setattr__(lease, "expires_at", original_expiry)
+                raise
+            try:
+                yield
+            finally:
+                # Execution has a finite bound, including after controller death.
+                # Once it retires, return to the ordinary two-hour handoff TTL.
+                _renew_pr_checkout_handoff(lease, last_turn_id=lease.last_turn_id)
+
+
 def _refresh_exec_index(git: RepoGitTools) -> None:
     """Repair reclaim's stat-only changes as the lease owner, without staging."""
     result = git._raw(("update-index", "-q", "--refresh"))
@@ -9305,7 +9373,6 @@ async def _exec_in_lease(
     from mimir.access_control import _valid_scoped_pr_grant
     from mimir.plugins.core import selected_policy_registry
     from .policy import _valid_interrupted_operation
-    from .worklink.jobs import repository_job_admission
 
     git = RepoGitTools(state, auth_context=auth_context, enforce=True)
     git._require("repo_exec", RepoPRAction.WRITE)
@@ -9362,7 +9429,9 @@ async def _exec_in_lease(
     started = time.monotonic()
     result = None
     try:
-        async with repository_job_admission(environment):
+        async with _pr_checkout_job_admission(
+            state, auth_context, "repo_exec", RepoPRAction.WRITE, environment, limit,
+        ):
             # Admission can queue. Recheck authority and the pinned lease before
             # handing its FD to the privileged executor.
             if not _valid_scoped_pr_grant(
@@ -9482,25 +9551,26 @@ async def _format_in_lease(
         environment["UV_OFFLINE"] = "1"
         scrubber = SensitiveMaterialScrubber(checkout=root, source_paths=(home, temporary))
         command = _remap_command(root, leg.command)
-        leased = bool(heavy_lock_environment()) and (root / "scripts/heavy_run.sh").is_file()
         timeout = _TIMEOUT_SECONDS
-        if leased:
-            environment.setdefault("MIMIR_HEAVY_TIER", "medium")
-            environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))
-            command = _lease_test_command(command, environment, identifier, timeout)
-            timeout += int(environment["MIMIR_HEAVY_LOCK_TIMEOUT"]) + 2 * _LEASE_KILL_GRACE_SECONDS
         if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
             raise GitRefusal("format_config_invalid", "formatter command or environment contains a controller path")
         capability = _PRFormatterCheckout(state)
         try:
-            launched = time.monotonic()
-            result = await (runner or execute_contained)(
-                command, capability, environment, (), identifier=identifier,
-                timeout_s=timeout, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
-                scrubber=scrubber, retirement="contained_process_tree",
-            )
-            if leased:
-                result, _queued = _lease_test_result(result, identifier, launched, time.monotonic())
+            async def execute():
+                return await (runner or execute_contained)(
+                    command, capability, environment, (), identifier=identifier,
+                    timeout_s=timeout, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
+                    scrubber=scrubber, retirement="contained_process_tree",
+                )
+
+            if runner is not None:
+                result = await execute()
+            else:
+                async with _pr_checkout_job_admission(
+                    state, auth_context, "repo_format", RepoPRAction.COMMIT, environment, timeout,
+                ):
+                    git.validated_checkout_root()
+                    result = await execute()
             observed = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
             await _checkout_io(lambda: _restore_format_modes(root, backup, {**before, **observed}))
             after = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
