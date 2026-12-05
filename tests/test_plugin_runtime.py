@@ -672,23 +672,41 @@ def test_factory_observes_selected_module_views_and_nested_selection_restores():
 
 
 @pytest.mark.asyncio
-async def test_production_synthesis_renderer_uses_agent_policy_without_view_monkeypatch(tmp_path, monkeypatch):
+async def test_production_synthesis_renderer_keeps_fixed_ceiling_under_selected_agent_policy(
+    tmp_path, monkeypatch,
+):
     from mimir.models import AgentEvent, InformationFlowLabels
     from mimir.plugins.core import core_policy_registry, selected_policy_registry
+    from mimir.templates import render_saga_session_end
+    from mimir.tools.service_tool_surface import SYNTHESIS_TOOL_NAMES
     from tests.test_turn_prompt_assembly import _make_agent
 
     agent = _make_agent(tmp_path)
     selected = _policy(lambda: SimpleNamespace(name="sample_read"), boundary=True)
-    agent._config.plugin_manager = PluginManager(selected, ())
+    assert "sample_read" in selected.profiles["session-boundary"].capabilities
+    seen = []
+
+    def observe_renderer(**kwargs):
+        # Observe real policy selection without replacing registry views or
+        # the production renderer: the fixed synthesis ceiling must win even
+        # while a plugin-broadened session-boundary profile is selected.
+        seen.append(selected_policy_registry())
+        return render_saga_session_end(**kwargs)
+
+    monkeypatch.setattr("mimir.agent.render_saga_session_end", observe_renderer)
     monkeypatch.setattr("mimir.agent._filter_session_turns", lambda *args, **kwargs: [])
     ctx = SimpleNamespace(saga_session_id="session", ifc_labels=InformationFlowLabels())
     event = AgentEvent(trigger="saga_session_end", channel_id="channel", content="close")
-    prompt = await agent._build_synthesis_prompt(ctx, event)
-    assert "- `sample_read`\n" in prompt.content
-    assert selected_policy_registry() is core_policy_registry()
-    agent._config.plugin_manager = PluginManager(core_policy_registry(), ())
-    prompt = await agent._build_synthesis_prompt(ctx, event)
-    assert "- `sample_read`\n" not in prompt.content
+    for policy in (selected, core_policy_registry()):
+        agent._config.plugin_manager = PluginManager(policy, ())
+        prompt = await agent._build_synthesis_prompt(ctx, event)
+        listed = prompt.content.split(
+            "Available tools for this session-boundary turn (from its capability set):\n", 1,
+        )[1].split("File reads,", 1)[0]
+        assert listed.splitlines() == [f"- `{tool}`" for tool in sorted(SYNTHESIS_TOOL_NAMES)]
+        assert "- `sample_read`\n" not in prompt.content
+        assert selected_policy_registry() is core_policy_registry()
+    assert seen == [selected, core_policy_registry()]
 
 
 @pytest.mark.asyncio
