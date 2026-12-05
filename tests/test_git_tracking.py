@@ -1936,19 +1936,62 @@ def test_process_inspection_uncertainty_still_fails_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc")
-async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo, caplog):
+@pytest.mark.parametrize("process_kind", ["private-python", "private-git", "cwd-owner", "fd-owner"])
+async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(
+    home_repo, tmp_path, monkeypatch, caplog, process_kind,
+):
+    from functools import partial
+
     if os.geteuid() == 0:
         pytest.skip("must exercise the unprivileged /proc permission boundary")
     caplog.set_level("DEBUG", logger="mimir.git_tracking")
     lock = _old_home_lock(home_repo)
-    # No proc mocks: run both observations and the unlink against the live
-    # process view as the contained test runner's non-root identity. Include
-    # refusal categories in the assertion so bounded CI tails retain them.
-    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat()), caplog.text
-    assert await git_tracking._recover_stale_home_lock(
-        home=home_repo, turn_id="real-proc",
-    ), caplog.text
-    assert not lock.exists()
+    # Own the process set, not its /proc contents. An unrelated CI process may
+    # exec git, exit its leader thread, or deny inspection between observations.
+    # Symlinks retain the kernel's real cwd/fd/comm and permission checks without
+    # requiring an ambient, system-wide proof of quiescence.
+    proc_root = tmp_path / "owned-proc"
+    proc_root.mkdir()
+    source = """
+import ctypes
+import sys
+
+kind, lock = sys.argv[1:]
+libc = ctypes.CDLL(None)
+assert libc.prctl(15, b"git" if kind == "private-git" else b"python3", 0, 0, 0) == 0
+held = open(lock, "rb") if kind == "fd-owner" else None
+if kind.startswith("private-"):
+    assert libc.prctl(4, 0, 0, 0, 0) == 0
+print("ready", flush=True)
+sys.stdin.read()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", source, process_kind, str(lock)],
+        cwd=home_repo if process_kind == "cwd-owner" else tmp_path,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert child.stdout.readline() == "ready\n"
+            process = proc_root / str(child.pid)
+            process.symlink_to(Path("/proc") / str(child.pid), target_is_directory=True)
+            if process_kind.startswith("private-"):
+                with pytest.raises(PermissionError):
+                    list((process / "fd").iterdir())
+                assert (process / "comm").read_text() == (
+                    "git\n" if process_kind == "private-git" else "python3\n"
+                )
+            probe = partial(git_tracking._home_repo_has_live_users, proc_root=proc_root)
+            monkeypatch.setattr(git_tracking, "_home_repo_has_live_users", probe)
+            recovered = process_kind == "private-python"
+            assert probe(home_repo, lock.stat()) is not recovered, caplog.text
+            assert await git_tracking._recover_stale_home_lock(
+                home=home_repo, turn_id="real-proc",
+            ) is recovered, caplog.text
+            assert lock.exists() is not recovered
+        finally:
+            _, stderr = child.communicate(timeout=5)
+        assert child.returncode == 0, stderr
 
 
 @pytest.mark.asyncio
