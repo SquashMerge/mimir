@@ -102,7 +102,7 @@ async def test_reaper_adopts_before_pruning_and_resumes_ci(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [
-    None, "repo", "number", "author", "login", "closed", "base_unavailable",
+    None, "repo", "number", "author", "login", "login_unset", "closed", "base_unavailable",
     "unconfigured", "tampered_bundle", "lease_still_present", "lease_path", "missing_pending",
     "lookup_failure", "manifest_number_type", "manifest_number_zero",
 ])
@@ -147,6 +147,8 @@ async def test_reclaimed_lease_wake_revalidates_live_scope_and_retries(tmp_path,
         snapshot = replace(snapshot, **{key: value})
     if invalid == "login":
         monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "")
+    if invalid == "login_unset":
+        monkeypatch.delenv("MIMIR_GITHUB_SELF_LOGIN", raising=False)
     if invalid == "unconfigured":
         monkeypatch.setenv("GITHUB_REPOS", "other/repo")
     if invalid == "tampered_bundle":
@@ -217,6 +219,82 @@ async def test_reclaimed_lease_wake_revalidates_live_scope_and_retries(tmp_path,
     assert repository._read_recovery_record(bundle, root)["consumed"] is True
     await fire()
     assert len(events) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["own", "other_author", "unset_login", "blank_login"])
+async def test_reclaimed_lease_wake_checks_self_identity_before_scope_issuance(
+    tmp_path, monkeypatch, identity,
+):
+    from mimir import access_control
+    from mimir.models import NormalizedPullRequestSnapshot
+    from mimir_cultivate import forge, repository
+    from tests.test_pr_checkout_lease import _reclaimed_repair
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    _, prior, root, bundle, _ = _reclaimed_repair(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
+    if identity == "unset_login":
+        monkeypatch.delenv("MIMIR_GITHUB_SELF_LOGIN", raising=False)
+    elif identity == "blank_login":
+        monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "   ")
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=prior.canonical_repo, number=prior.pr_number, state="open",
+        author="someone-else" if identity == "other_author" else prior.principal,
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=prior.observed_base_sha,
+    )
+    lookups, scope_calls, events, acknowledgements = [], [], [], []
+
+    def read_snapshot(*args):
+        lookups.append(args)
+        return snapshot
+
+    def issue_scope(*args, **kwargs):
+        scope_calls.append((args, kwargs))
+        return prior
+
+    original_acknowledge = repository.acknowledge_pr_checkout_lease_wake
+
+    def acknowledge(*args):
+        acknowledgements.append(args)
+        original_acknowledge(*args)
+
+    async def enqueue(event):
+        events.append(event)
+        return True
+
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=read_snapshot,
+    ))
+    # The integration test above also exercises the issuer's own identity guard.
+    # Make it permissive here so that guard cannot mask a missing scheduler check.
+    monkeypatch.setattr(access_control, "create_server_discovered_heartbeat_scope", issue_scope)
+    monkeypatch.setattr(repository, "acknowledge_pr_checkout_lease_wake", acknowledge)
+    policy = load_plugins(enable="cultivate").policy
+    sched = Scheduler(tmp_path / "scheduler.yaml", enqueue, home=tmp_path, policy=policy)
+    jobs.add_pr_checkout_lease_reaper_job(sched, root)
+    before = repository._read_recovery_record(bundle, root)
+    assert before["wake_pending"] is True
+    await sched._scheduler.get_job("pr-checkout-lease-reaper").func()
+
+    assert lookups == [(prior.canonical_repo, prior.pr_number)]
+    after = repository._read_recovery_record(bundle, root)
+    if identity == "own":
+        assert scope_calls == [((prior.canonical_repo, snapshot), {
+            "event_type": "heartbeat_pr_maintenance",
+        })]
+        assert len(events) == 1
+        assert events[0].repo_pr_action_scope == prior
+        assert acknowledgements == [(bundle, root)]
+        assert after == {**before, "wake_pending": False}
+    else:
+        assert scope_calls == []
+        assert events == []
+        assert acknowledgements == []
+        assert after == before
+        assert repository.pending_pr_checkout_lease_wakes(root)
 
 
 @pytest.mark.asyncio
