@@ -334,7 +334,7 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
         origin, scope, state, _ = _two_sided_conflict_tools(tmp_path)
         # Generic interrupted-operation tests exercise both merge and rebase.
         # Conflict-resolution authority itself is now exclusively merge-based.
-        event_type = event_type or "pr_mergeability_rebase"
+        event_type = event_type or "heartbeat_pr_maintenance"
     else:
         origin, source, scope, state = _repo_scope_and_state(tmp_path)
         if behind_base:

@@ -168,7 +168,9 @@ def test_repo_rebase_description_matches_history_rewrite_events():
     description = repo_rebase.description  # The description exposed to the model.
     assert "Available only on turns for history-rewrite event types" in description
     assert "_HISTORY_REWRITE_EVENT_TYPES" in description
-    event_text = description.split("_HISTORY_REWRITE_EVENT_TYPES (mimir/repo_tools.py):", 1)[1]
+    event_text = description.split(
+        "_HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):", 1
+    )[1]
     event_text = event_text.split("In other PR-remediation scopes", 1)[0]
     named_events = re.findall(r"`([a-z][a-z0-9_]*)`", event_text)
     assert len(named_events) == len(set(named_events))
@@ -2612,12 +2614,17 @@ def test_sibling_merge_incoming_history_is_readable_and_exactly_bound(
         )
 
 
-def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> None:
+@pytest.mark.parametrize("already_merged", [False, True])
+def test_resumed_merge_uses_bound_base_not_stale_lease_base(
+    tmp_path: Path, already_merged: bool,
+) -> None:
     from mimir_cultivate.repository import repo_file_at_revision
 
     _, _, scope, state = _repo_scope_and_state(
         tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
     )
+    if already_merged:
+        assert RepoGitTools(state).execute(GitMerge()).ok
     state = _resume_with_stale_fetched_base(scope, state)
     lease = state.checkout_lease
     stale_base = lease.base_sha
@@ -2627,11 +2634,12 @@ def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> 
         calls.append(argv)
         return _bounded_subprocess_runner(argv, **kwargs)
 
-    assert RepoGitTools(state, runner=runner).execute(GitRebase()).ok
-    assert next(argv for argv in calls if "rebase" in argv)[-3:] == (
-        "rebase", "--", scope.observed_base_sha,
+    assert RepoGitTools(state, runner=runner).execute(GitMerge()).ok
+    assert next(argv for argv in calls if "merge" in argv)[-2:] == (
+        "--", scope.observed_base_sha,
     )
-    assert _git(lease.path, "rev-parse", "HEAD^") == scope.observed_base_sha != stale_base
+    assert _git(lease.path, "rev-parse", "HEAD^2") == scope.observed_base_sha != stale_base
+    assert _git(lease.path, "rev-parse", "HEAD^1") == scope.observed_head_sha
     assert _git(lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
     assert lease.base_sha == lease.verified_base_sha == scope.observed_base_sha
     assert (lease.path / "main.txt").read_text() == "new main work\n"
@@ -2645,7 +2653,7 @@ def test_resumed_rebase_uses_bound_base_not_stale_lease_base(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("event,operation", [
     ("pr_mergeability_conflicting", GitMerge()),
-    ("pr_mergeability_rebase", GitRebase()),
+    ("pr_mergeability_rebase", GitMerge()),
     ("pr_changes_requested_stale", GitMerge()),
     ("pr_ci_failure", GitMerge()),
     ("pr_review", GitMerge()),
@@ -3046,7 +3054,7 @@ def test_turn_pushes_twice_as_fast_forwards(repo_tools, recreate_tools) -> None:
 def _clean_rebase_tools(
     tmp_path: Path,
     *,
-    event_type: str = "pr_mergeability_rebase",
+    event_type: str = "heartbeat_pr_maintenance",
 ) -> tuple[Path, Path, RepoPRActionScope, RepoReviewState]:
     origin, source, scope, old_state = _repo_scope_and_state(tmp_path)
     original_author = _git(source, "show", "-s", "--format=%an <%ae>", scope.observed_head_sha)
@@ -3073,7 +3081,7 @@ def _clean_rebase_tools(
     return origin, source, rebase_scope, state
 
 
-def test_mergeability_rebase_push_uses_exact_head_lease_and_preserves_author(
+def test_heartbeat_rebase_push_uses_exact_head_lease_and_preserves_author(
     tmp_path: Path,
 ) -> None:
     origin, _source, scope, state = _clean_rebase_tools(tmp_path)
@@ -3095,6 +3103,37 @@ def test_mergeability_rebase_push_uses_exact_head_lease_and_preserves_author(
     assert _git(origin, "rev-parse", scope.destination_ref) == _git(
         state.checkout_lease.path, "rev-parse", "HEAD",
     )
+    assert cleanup_pr_checkout_lease(state.checkout_lease, review_state=state) is True
+
+
+def test_mergeability_update_refuses_rebase_but_merges_and_pushes_with_head_lease(
+    tmp_path: Path,
+) -> None:
+    origin, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    tools = RepoGitTools(state, runner=runner)
+    with pytest.raises(GitRefusal) as refused:
+        tools.execute(GitRebase())
+    assert refused.value.code == "rebase_in_lease_refused"
+    assert not any("rebase" in argv for argv in calls)
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert tools.execute(GitMerge()).ok
+    head = _git(state.checkout_lease.path, "rev-parse", "HEAD")
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD^1") == scope.observed_head_sha
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD^2") == scope.observed_base_sha
+    assert tools.execute(GitPush()).ok
+    push = next(argv for argv in calls if "push" in argv)
+    assert not any(arg.startswith("--force") for arg in push)
+    assert f"HEAD:{scope.destination_ref}" in push
+    assert any("ls-remote" in argv and scope.destination_ref in argv for argv in calls)
+    assert _git(origin, "rev-parse", scope.destination_ref) == head
     assert cleanup_pr_checkout_lease(state.checkout_lease, review_state=state) is True
 
 
@@ -3228,7 +3267,7 @@ def test_head_accepted_by_rewritten_push_is_accepted_by_cleanup_when_commit_skip
     _git(source, "push", "-q", "origin", "HEAD:main")
     rebase_scope = replace(
         scope,
-        event_type="pr_mergeability_rebase",
+        event_type="heartbeat_pr_maintenance",
         observed_base_sha=advanced_base,
     )
     state = RepoReviewState(rebase_scope)
@@ -3246,7 +3285,7 @@ def test_head_accepted_by_rewritten_push_is_accepted_by_cleanup_when_commit_skip
     assert cleanup_pr_checkout_lease(lease, review_state=state) is True
 
 
-def test_mergeability_rebase_stale_lease_refuses_concurrent_push(tmp_path: Path) -> None:
+def test_heartbeat_rebase_stale_lease_refuses_concurrent_push(tmp_path: Path) -> None:
     origin, source, scope, state = _clean_rebase_tools(tmp_path)
     _git(source, "checkout", "-q", "worklink/7")
     (source / "concurrent.txt").write_text("concurrent\n", encoding="utf-8")

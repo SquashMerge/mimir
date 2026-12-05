@@ -4191,7 +4191,6 @@ _HISTORY_REWRITE_EVENT_TYPES = frozenset({
     "heartbeat_pr_maintenance",
     "pr_changes_requested_stale",
     "pr_ci_failure",
-    "pr_mergeability_rebase",
 })
 _PROTECTED_BRANCH_REFS = frozenset({"refs/heads/main", "refs/heads/master"})
 _recent_agent_pushes: OrderedDict[tuple[str, int, str, str], None] = OrderedDict()
@@ -5057,7 +5056,7 @@ class RepoGitTools:
         rewrite: bool = False,
     ) -> None:
         """Persist the actual new commits and the live turn's integrity verdict."""
-        if self._state is None or self._expected_head == previous:
+        if self._state is None or (self._expected_head == previous and verified_base is None):
             return
         from mimir.access_control import _turn_has_untrusted_active_ingest
 
@@ -5078,7 +5077,10 @@ class RepoGitTools:
                 "rev-list", "--max-count=501", self._expected_head, "--not", previous,
                 *((verified_base or lease.base_sha,) if verified_base or lease.base_sha else ()), "--",
             )).stdout.splitlines()
-            if len(commits) > 500 or (not commits and self._expected_head != (verified_base or lease.base_sha)):
+            if len(commits) > 500 or (
+                not commits and self._expected_head != previous
+                and self._expected_head != (verified_base or lease.base_sha)
+            ):
                 raise ValueError("local commit range is missing or oversized")
             clean = self._auth_context is not None and not _turn_has_untrusted_active_ingest(
                 self._auth_context, None,
@@ -5687,7 +5689,9 @@ class RepoGitTools:
                 # published PR head. Merge that immutable head too: recovery
                 # must offer a fast-forward path without granting rewrite authority.
                 self._refresh_expected_head()
-                self._record_local_head(previous)
+                # Bound-base verification is independent of rewrite authority:
+                # merge-only events must refresh stale resumed lease metadata too.
+                self._record_local_head(previous, verified_base=bound_base)
                 previous = self._expected_head
                 # This second merge is not onto the scoped base; it cannot
                 # receive interrupted-base recovery authority.
@@ -5756,8 +5760,7 @@ class RepoGitTools:
             if f"refs/heads/{self._scope.base_ref}" not in _PROTECTED_BRANCH_REFS:
                 raise GitRefusal("unverified_base", "rebase requires a protected base")
             if self._scope.event_type in {
-                "pr_mergeability_rebase", "heartbeat_pr_maintenance",
-                "pr_changes_requested_stale",
+                "heartbeat_pr_maintenance", "pr_changes_requested_stale",
             }:
                 verified_base = self._fetch_bound_base()
             else:
@@ -9897,12 +9900,11 @@ def repo_rebase(
     """Start a bound rebase. Abort an interrupted rebase rather than continuing.
 
     Available only on turns for history-rewrite event types in
-    _HISTORY_REWRITE_EVENT_TYPES (mimir/repo_tools.py):
-    `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`,
-    `pr_mergeability_rebase`.
+    _HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):
+    `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
-    Automatic pr_mergeability_rebase uses the event's exact base; if it moves,
-    base_advanced_since_event requires a fresh event.
+    Merge-only maintenance verifies the event's exact base independently of
+    history-rewrite authority; a moved base requires a fresh event.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
