@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -141,6 +142,95 @@ def test_publication_uses_private_index_refs_and_objects(tmp_path: Path) -> None
     assert (repo / ".git" / "config").read_bytes() == checkout_config
     assert _git(repo, "status", "--short").stdout == " M tracked.txt\n"
     assert not metadata_path.exists()
+
+
+def _reattach_refusal(tmp_path, monkeypatch, fault):
+    repo, _, branch = _repository(tmp_path)
+    publication, checkout_fd = _capture(repo, branch, tmp_path)
+    capture = publication.recovery_state()
+    metadata = publication.metadata_path
+    publication.preserve_metadata = True
+    publication.close()
+    os.close(checkout_fd)
+    if fault == "path":
+        other = tmp_path / "outside" / metadata.name
+        shutil.copytree(metadata, other)
+        capture["metadata_path"] = str(other)
+    elif fault == "branch":
+        capture["branch"] = "another-attempt"
+    elif fault.endswith("_identity"):
+        capture[fault]["inode"] += 1
+    elif fault == "mode":
+        metadata.chmod(0o755)
+    elif fault == "owner":
+        from types import SimpleNamespace
+        fstat = os.fstat
+        inode = metadata.stat().st_ino
+
+        def changed_owner(fd):
+            value = fstat(fd)
+            if value.st_ino == inode:
+                return SimpleNamespace(st_dev=value.st_dev, st_ino=value.st_ino,
+                                       st_mode=value.st_mode, st_uid=value.st_uid + 1)
+            return value
+
+        monkeypatch.setattr(safe_git_module.os, "fstat", changed_owner)
+    elif fault == "corrupt":
+        # Syntactically valid, but no commit object: index parsing alone cannot
+        # prove that the retained publication still names a usable commit.
+        (metadata / "git/HEAD").write_text("f" * 40 + "\n")
+    elif fault == "missing_index":
+        (metadata / "index").unlink()
+    elif fault == "corrupt_index":
+        (metadata / "index").write_bytes(b"corrupt index")
+    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises((OSError, SafeGitError, subprocess.CalledProcessError)):
+            restored = ControllerGitPublication.reattach(
+                fd, capture, branch=branch, metadata_root=tmp_path / "metadata",
+            )
+            restored.close()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("fault", [
+    "path", "branch", "checkout_identity", "git_identity", "object_identity",
+    "metadata_identity", "mode", "owner", "corrupt", "missing_index", "corrupt_index",
+])
+def test_publication_reattach_refuses_changed_capture(tmp_path, monkeypatch, fault):
+    _reattach_refusal(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.parametrize("fault,old,new", [
+    ("path",
+     'metadata_path.parent != metadata_root or not metadata_path.name.startswith("publication-")',
+     "False"),
+    ("branch", 'capture["branch"] != branch or capture["branch_ref"] != _validated_branch_ref(branch)',
+     "False"),
+    *[(f"{name}_identity",
+       'GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"])',
+       "False") for name in ("checkout", "git", "object", "metadata")],
+    ("mode", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
+    ("owner", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
+    ("corrupt", 'publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True)', "pass"),
+    ("missing_index", 'os.stat("index", dir_fd=metadata_fd, follow_symlinks=False)', "pass"),
+    ("corrupt_index", 'publication.run("ls-files", "--stage", check=True)', "pass"),
+])
+def test_publication_reattach_guard_mutants(tmp_path, monkeypatch, fault, old, new):
+    import inspect
+    import textwrap
+    from types import FunctionType
+    original = ControllerGitPublication.reattach.__func__
+    source = textwrap.dedent(inspect.getsource(original)).replace("@classmethod\n", "", 1)
+    assert old in source
+    namespace = dict(vars(safe_git_module))
+    exec(compile(source.replace(old, new, 1), "<publication-reattach-mutant>", "exec"), namespace)
+    compiled = namespace["reattach"]
+    mutant = FunctionType(compiled.__code__, vars(safe_git_module))
+    monkeypatch.setattr(ControllerGitPublication, "reattach", classmethod(mutant))
+    with pytest.raises(pytest.fail.Exception):
+        _reattach_refusal(tmp_path, monkeypatch, fault)
 
 
 def test_publication_ignores_hostile_checkout_config_and_hooks(tmp_path: Path) -> None:
