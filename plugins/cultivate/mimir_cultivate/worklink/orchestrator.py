@@ -2927,7 +2927,7 @@ class WorklinkRunner:
             if retained is not None and _state_session_handle(retained) is not None:
                 return refused("CI repair session recovery retained; operator action required: verify cancellation through Worklink reattach")
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
-            merged_sha = await asyncio.to_thread(merged_checkpoint_commit, runner, evidence)
+            merged_sha = await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo)
             if merged_sha is None:
                 live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)
                 if live.outcome in {"pending", "runner_starved", "infrastructure"}:
@@ -2949,7 +2949,7 @@ class WorklinkRunner:
                 if merged_sha is not None:
                     # Re-verify after reservation; cached CI is never merge authority.
                     from .ci_gate import _CIStateChanged
-                    if await asyncio.to_thread(merged_checkpoint_commit, runner, evidence) != merged_sha:
+                    if await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo) != merged_sha:
                         raise _CIStateChanged("merged CI PR changed during finalization")
                     completed = replace(
                         evidence, status="completed", failure_reason=None, blocked_reason=None,

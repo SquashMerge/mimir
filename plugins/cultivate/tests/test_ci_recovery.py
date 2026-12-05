@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -57,6 +58,8 @@ def terminal_rig(recovery_rig, monkeypatch):
 
     def run(args, **kwargs):
         calls.append(args)
+        if args[:1] == ["git"] and "merge-base" in args:
+            return subprocess.CompletedProcess(args, 1, "", "")
         result = forge(args, **kwargs)
         if args[:3] == ["gh", "pr", "view"] and "mergeCommit" in args[-1]:
             result.stdout = json.dumps({**json.loads(result.stdout), **terminal})
@@ -95,6 +98,77 @@ async def test_resume_merged_finalizes_authorized_head(terminal_rig, status):
     assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
     assert sum(args[:3] == ["gh", "pr", "view"] for args in calls) == 2
     assert forge.ready_calls == forge.reruns == 0
+    assert not any(args[:1] == ["git"] for args in calls)  # Equality is network-free.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["descendant", "unrelated", "fetch_failed", "ancestry_error"])
+async def test_resume_merged_checks_publication_ancestry(terminal_rig, monkeypatch, history):
+    from mimir_cultivate.worklink.run_state import load_run_state
+
+    (home, claim, state, evidence, forge, _), _, calls, events = terminal_rig
+    source = home / "upstream"
+    source.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    git("init")
+    git("commit", "--allow-empty", "-m", "authorized publication")
+    authorized = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-m", "trusted remediation")
+    descendant = git("rev-parse", "HEAD")
+    git("checkout", "--orphan", "unrelated")
+    git("commit", "--allow-empty", "-m", "replacement history")
+    unrelated = git("rev-parse", "HEAD")
+    subprocess.run(["git", "init", str(home)], capture_output=True, text=True, check=True)
+    forge.head = unrelated if history == "unrelated" else descendant
+    ci_recovery.save_checkpoint(home, state, claim, replace(evidence, head_sha=authorized))
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    run = orchestrator._runner_for_home(home, "chainlink")
+    git_calls = []
+
+    def with_repository(args, **kwargs):
+        if args[:1] != ["git"]:
+            return run(args, **kwargs)
+        git_calls.append(args)
+        assert args[:3] == ["git", "-C", str(home)]
+        if args[3] == "fetch":
+            assert args[4:] == ["--no-tags", "--", "https://github.com/acme/widget.git", authorized, forge.head]
+            if history == "fetch_failed":
+                return subprocess.CompletedProcess(args, 128, "", "unavailable")
+            # Real fetch and ancestry, with only the network transport replaced.
+            args = [*args[:6], str(source), *args[7:]]
+        else:
+            assert args[3:] == ["merge-base", "--is-ancestor", authorized, forge.head]
+            if history == "ancestry_error":
+                return subprocess.CompletedProcess(args, 128, "", "missing object")
+        return subprocess.run(args, capture_output=True, text=True, check=False, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: with_repository)
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == ("completed" if history == "descendant" else "refused")
+    if history == "descendant":
+        assert not path.exists()
+        assert load_run_state(home, claim.issue_id) is None
+        completed = json.loads(result.evidence_path.read_text())
+        assert completed["head_sha"] == authorized
+        assert completed["status"] == "completed"
+        assert len(git_calls) == 4  # Fetch + ancestry repeated after reservation.
+        assert sum(args[:3] == ["gh", "pr", "view"] for args in calls) == 2
+    else:
+        assert path.read_bytes() == checkpoint
+        assert load_run_state(home, claim.issue_id) is not None
+        assert not (home / "state/worklink/evidence").exists()
+        assert f"mimir worklink reconcile-ci-checkpoint {claim.issue_id}" in result.reason
+        assert ("head mismatch" if history == "unrelated" else "ancestry unavailable") in result.reason
+        assert len(git_calls) == (1 if history == "fetch_failed" else 2)
+    assert not forge.locks
+    assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events) is (history == "descendant")
 
 
 @pytest.mark.asyncio
@@ -227,7 +301,7 @@ async def test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatc
 @pytest.mark.asyncio
 async def test_resume_merged_live_recheck_mutant(terminal_rig, monkeypatch):
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
-           "await asyncio.to_thread(merged_checkpoint_commit, runner, evidence) != merged_sha", "False")
+           "await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo) != merged_sha", "False")
     with pytest.raises(AssertionError):
         await test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatch, "head")
 

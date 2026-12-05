@@ -139,28 +139,66 @@ def retained_checkouts(home: Path) -> set[Path]:
     }
 
 
+def _merged_head_contains_publication(
+    runner: Callable[..., subprocess.CompletedProcess[str]], evidence: WorklinkEvidence,
+    repo: Path, head: str,
+) -> bool:
+    """Fetch immutable PR-branch commits, not the squash/rebase merge commit."""
+    from .ci_gate import _PR, _SHA
+
+    if not isinstance(head, str) or _SHA.fullmatch(head) is None:
+        return False
+    match = _PR.fullmatch(evidence.pr_url or "")
+    if match is None:
+        return False
+    recovery = f"mimir worklink reconcile-ci-checkpoint {evidence.issue}"
+    unavailable = (
+        "merged CI PR ancestry unavailable; operator action required: "
+        f"restore repository access before `{recovery}`"
+    )
+    git = ["git", "-C", str(repo)]
+    try:
+        fetched = runner([
+            *git, "fetch", "--no-tags", "--", f"https://github.com/{match[1]}.git",
+            evidence.head_sha, head,
+        ], timeout=120)
+        if fetched.returncode != 0:
+            raise RuntimeError(unavailable)
+        ancestry = runner([
+            *git, "merge-base", "--is-ancestor", evidence.head_sha, head,
+        ], timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(unavailable) from exc
+    if ancestry.returncode not in {0, 1}:
+        raise RuntimeError(unavailable)
+    return ancestry.returncode == 0
+
+
 def merged_checkpoint_commit(
     runner: Callable[..., subprocess.CompletedProcess[str]], evidence: WorklinkEvidence,
+    repo: Path,
 ) -> str | None:
     """Read terminal PR identity without weakening the open-PR CI guards.
 
-    Exact PR-head binding also covers squash/rebase merges, whose resulting
-    commit need not have the published head as a Git ancestor.
+    Equality is the fast path; remediation/base-merge descendants must contain
+    the authorized publication in the PR branch's history, even for squash merges.
     """
     from .ci_gate import _json, _SHA
 
+    recovery = f"mimir worklink reconcile-ci-checkpoint {evidence.issue}"
     data = _json(runner, ["gh", "pr", "view", evidence.pr_url, "--json",
                          "headRefOid,state,mergeCommit"])
     if not isinstance(data, dict) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
-        raise RuntimeError("CI PR state is unavailable")
+        raise RuntimeError(f"CI PR state is unavailable; operator action required: verify live PR state before `{recovery}`")
     if data["state"] == "OPEN":
         return None
-    recovery = f"mimir worklink reconcile-ci-checkpoint {evidence.issue}"
     if data["state"] == "CLOSED":
         raise RuntimeError(
             f"CI PR is closed unmerged; operator action required: reopen the authorized PR, then run `{recovery}`"
         )
-    if data.get("headRefOid") != evidence.head_sha:
+    if data.get("headRefOid") != evidence.head_sha and not _merged_head_contains_publication(
+        runner, evidence, repo, data.get("headRefOid"),
+    ):
         raise RuntimeError(
             f"merged CI PR head mismatch: authorized {evidence.head_sha}, "
             f"observed {data.get('headRefOid')}; operator action required: "
@@ -169,7 +207,9 @@ def merged_checkpoint_commit(
     merge = data.get("mergeCommit")
     sha = merge.get("oid") if isinstance(merge, dict) else None
     if not isinstance(sha, str) or _SHA.fullmatch(sha) is None:
-        raise RuntimeError("merged CI PR merge commit is unavailable")
+        raise RuntimeError(
+            f"merged CI PR merge commit is unavailable; operator action required: verify the merge before `{recovery}`"
+        )
     return sha
 
 
