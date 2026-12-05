@@ -8,6 +8,32 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc20] — 2026-12-05
+
+- Recover retained PR checkouts immediately when the scoped base changes, preserving unpublished work without adopting it, reporting actionable lease refusals, and waking PR maintenance after reclamation.
+
+- Add `repo_exec` for trusted PR remediation turns to run credential-free project commands in their own checkout lease and commit generated files.
+
+- Worklink retains and re-attaches the original controller-private Git publication when parked CI needs repair, preserving the authorized head and refusing missing, corrupt, or moved publications without trusting the shared checkout's HEAD.
+
+- Worklink now finalizes parked CI attempts when their published PR head or a verified descendant was merged out of band, throttles recovery refusals, and offers `mimir worklink reconcile-ci-checkpoint <issue>` for live reconciliation.
+
+- Make stalled ACP detach refusal tests load-tolerant without weakening the production refusal bound.
+
+- Reuse CI runners' AppArmor syntax checker when available and bound fallback apt retries, network waits, and setup duration, reporting mirror failures as infrastructure errors.
+
+- Include HTTP status and retryability in unmapped Cultivate forge errors and failure events, with per-file recovery guidance for HTTP 406.
+
+- Recover stale, unchanged agent-home Git index locks after conservative live-process checks: unknown owners and unreadable same-uid git/unknown identities refuse recovery; foreign-uid permission denials and same-uid EACCES with readable non-git identities are tolerated for our own stale locks (with documented residual unreadable-writer risk). Notify the operator about persistent home commit failures with a restart-safe daily alert limit.
+
+- Classify provider usage-limit 429s consistently without charging attempts, identify compatible endpoints in quota events, and re-deliver failed scheduled work after quota recovery.
+
+- Make repo-review shell refusals name admitted Git forms and typed alternatives; allow root-confined two-dot diffs with pathspecs and the five standard log/show format presets while preserving read-only Git hardening.
+
+- Fix Slack inbound message listener registration so messages reach bridge admission and turn enqueueing.
+
+- Restrict session-end synthesis to memory and journal tools, refuse task calls before execution, and exempt synthesis failures from delivery and remediation attempts.
+
 ## [1.0.0rc19] — 2026-12-04
 
 - Bind Cultivate PR remediation to the current base branch tip, so idle PRs recover after a base-advanced refusal without weakening immutable-SHA merge verification. Mergeability events retain their exact, already live-resolved event base. If scope issuance cannot resolve the live tip, report an explicit recoverable deferral and log `github_base_tip_unavailable` rather than returning a reasonless no-scope.

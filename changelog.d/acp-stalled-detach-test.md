@@ -1,1 +1,0 @@
-- Make stalled ACP detach refusal tests load-tolerant without weakening the production refusal bound.

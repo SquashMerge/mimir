@@ -1,1 +1,0 @@
-- Make repo-review shell refusals name admitted Git forms and typed alternatives; allow root-confined two-dot diffs with pathspecs and the five standard log/show format presets while preserving read-only Git hardening.
