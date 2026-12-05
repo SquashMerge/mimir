@@ -16,7 +16,7 @@ import time
 import uuid
 
 from .backends.base import SessionError, SessionOutcome, SessionRequest
-from .daemon_client import DaemonClientError, OpenCodeDaemonClient
+from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
 
 
 # Leave ample time for the operation itself before the executor kills the helper.
@@ -74,6 +74,16 @@ def _inbox_payload(kind: object, payload: object) -> bool:
 
 
 def _message(value: object, *, session_id: str | None = None) -> dict:
+    if isinstance(value, MessageMetadata) and session_id is None:
+        # Only the local streaming reader can construct this projection. Validate
+        # lifecycle metadata exactly as for full history, without requiring bodies.
+        full = dict(value)
+        if value.get("type") == "user":
+            full["text"] = ""
+        elif value.get("type") == "assistant":
+            full["content"] = []
+        _message(full)
+        return value
     if (not isinstance(value, dict) or not _identifier(value.get("id"), "msg")
             or not isinstance(value.get("time"), dict) or not _number(value["time"].get("created"))
             or not isinstance(value.get("type"), str)):
@@ -405,20 +415,24 @@ class SessionController:
             ))
         return controller
 
-    async def _messages(self, session_id: str | None = None) -> list[dict]:
+    async def _messages(self, session_id: str | None = None, *, metadata_only: bool = False) -> list[dict]:
         messages = []
         cursor = None
+        cursors = set()
         size = 0
+        pages = 0
         limit = 100
         while True:
             try:
                 page = await self._bounded(self.client.messages(session_id or self.record.opencode_session_id, cursor=cursor,
-                                                  order="asc" if cursor is None else None, limit=limit))
+                                                  order="asc" if cursor is None else None, limit=limit,
+                                                  **({"metadata_only": True} if metadata_only else {})))
             except DaemonClientError as exc:
                 # A real build's history exceeds the client's per-response bound
                 # long before 100 messages (tool output is large). Cursors are
                 # positions, not page offsets, so re-read the same position with a
-                # narrower page. A single message over the bound still fails closed.
+                # narrower page. The transport projects an oversized single
+                # message, retaining lifecycle fields and a truncation witness.
                 if exc.reason != "item too large" or limit == 1:
                     raise
                 limit = max(1, limit // 4)
@@ -432,14 +446,16 @@ class SessionController:
             messages.extend(_message(item) for item in page["data"])
             if len({item["id"] for item in messages}) != len(messages):
                 raise DaemonClientError("duplicate history identity")
-            size += len(json.dumps(page).encode())
-            if len(messages) > 4096 or size > 64 * 1024 * 1024:
+            pages += 1
+            size += getattr(page, "bytes_read", len(json.dumps(page).encode()))
+            if len(messages) > 4096 or size > MAX_HISTORY_BYTES or pages > 4096:
                 raise DaemonClientError("session history exceeds bound")
             next_cursor = page["cursor"].get("next")
             if next_cursor is None:
                 return messages
-            if next_cursor == cursor:
+            if next_cursor in cursors:
                 raise DaemonClientError("repeated message cursor")
+            cursors.add(next_cursor)
             cursor = next_cursor
 
     async def _read_log(self, *, baseline: bool = False) -> None:
@@ -549,7 +565,7 @@ class SessionController:
 
         for session in tree:
             location(session.get("location"))
-            for message in await self._messages(session["id"]):
+            for message in await self._messages(session["id"], metadata_only=True):
                 if message["type"] == "location-switched":
                     location(message.get("location"))
                     if message.get("previous") is not None:
@@ -647,7 +663,7 @@ class SessionController:
     async def _refresh(self) -> tuple[list[dict], list[dict]]:
         await self._read_log()
         inbox = await self._inbox()
-        messages = await self._messages()
+        messages = await self._messages(metadata_only=self._cancelling)
         self._shells = await self._owned_shells()
         stable = True
         if not self._shells and messages and messages[-1].get("type") == "idle":
@@ -663,7 +679,7 @@ class SessionController:
             # between still shows up after the idle.
             witnessed = messages[-1]["id"]
             inbox = await self._inbox()
-            messages = await self._messages()
+            messages = await self._messages(metadata_only=self._cancelling)
             stable = bool(messages) and messages[-1].get("id") == witnessed
         users = {m["id"] for m in [*messages, *inbox] if m.get("type") == "user"
                  and m["id"] not in self.record.baseline_message_ids}
@@ -711,6 +727,8 @@ class SessionController:
         edits = await asyncio.to_thread(edit_fingerprint, Path(self.record.checkout_path), excluded)
         tools = [part for message in messages if message.get("type") == "assistant"
                  for part in message.get("content", []) if part.get("type") == "tool"]
+        tools.extend({"id": message["id"], "sha256": message.sha256}
+                     for message in messages if isinstance(message, MessageMetadata))
         signature = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()
         if not self.record.job_down_since_ms:
             self._persist(job_down_since_ms=now, job_progress_at_ms=now,
@@ -789,6 +807,15 @@ class SessionController:
             size = 0
             overflow = False
             for message in messages:
+                if isinstance(message, MessageMetadata):
+                    marker = (f"[message {message['id']} truncated: size={message.size} "
+                              f"sha256={message.sha256}]")
+                    size += len(marker.encode()) + (1 if chunks else 0)
+                    if size > stdout_limit:
+                        overflow = True
+                        break
+                    chunks.append(marker)
+                    continue
                 if message.get("type") != "assistant":
                     continue
                 for part in message.get("content", []):
@@ -916,7 +943,7 @@ class SessionController:
                     reason = ("retained_pending_resume" if any(
                         m["type"] == "synthetic" for m in inbox["data"]) else "retained_pending_input")
                     raise DaemonClientError(reason)
-                messages = await self._messages(sid)
+                messages = await self._messages(sid, metadata_only=True)
                 # An empty never-started descendant is idle; the driver must
                 # have a durable ended turn, not merely an absent heartbeat.
                 if not messages and sid != self.record.opencode_session_id:
