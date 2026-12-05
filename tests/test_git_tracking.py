@@ -1736,7 +1736,7 @@ async def test_foreign_uid_permission_denied_does_not_hide_same_uid_owner(
 @pytest.mark.parametrize("identity", [
     b"mimir\n", b"python3\n", b"git\n", b"git-upload-pack\n",
     b"", b"\n", b"missing-newline", b"x" * 16 + b"\n", b"bad\x00name\n",
-    "unreadable", "missing",
+    "unreadable", "missing", "exited", "io-error",
 ])
 async def test_same_uid_denied_process_requires_readable_non_git_identity(
     home_repo, home_lock_probe, monkeypatch, denied_entry, identity, caplog,
@@ -1774,9 +1774,14 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
 
     def open_comm(path, *args, **kwargs):
         if path == comm:
+            assert denied  # comm is only consulted after a denied cwd/fd probe
             comm_reads.append(path)
             if identity == "unreadable":
                 raise PermissionError(errno.EACCES, "private identity")
+            if identity == "exited":
+                raise ProcessLookupError(errno.ESRCH, "process exited")
+            if identity == "io-error":
+                raise OSError(errno.EIO, "identity read failed")
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -1784,8 +1789,12 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "open", open_comm)
     # With cwd denied only, the readable lock fd must still block recovery.
-    # An eligible identity excuses only denied evidence, not readable ownership.
-    recovered = identity in (b"mimir\n", b"python3\n") and denied_entry != "cwd"
+    # A non-git identity or vanished process excuses only denied evidence, not
+    # readable ownership. "missing" exercises a real FileNotFoundError on comm.
+    recovered = (
+        identity in (b"mimir\n", b"python3\n", "missing", "exited")
+        and denied_entry != "cwd"
+    )
     assert await git_tracking._recover_stale_home_lock(
         home=home_repo, turn_id="same-uid-denied",
     ) is recovered
@@ -1793,18 +1802,43 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
     assert comm_reads and denied  # prove the fallback actually ran
     if recovered:
         assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+    refusal_logs = [
+        record.getMessage() for record in caplog.records
+        if "Home lock recovery refused:" in record.getMessage()
+        and "permission denied" in record.getMessage()
+    ]
+    if identity in (b"git\n", b"git-upload-pack\n"):
+        expected_comm = identity[:-1].decode("ascii")
+    elif identity not in (b"mimir\n", b"python3\n", "missing", "exited"):
+        expected_comm = "unreadable"
+    else:
+        expected_comm = None
+    if expected_comm is not None:
+        expected_operation = {
+            "both": "resolve-cwd", "cwd": "resolve-cwd",
+            "fd": "list-fds", "descriptor": "stat-fd",
+        }[denied_entry]
+        assert refusal_logs == [
+            f"Home lock recovery refused: pid={pid.name} uid={os.geteuid()} "
+            f"operation={expected_operation} comm={expected_comm} permission denied"
+        ]
+    else:
+        # Exempt identities, including exited processes, never log a refusal.
+        assert refusal_logs == []
     assert "private identity" not in caplog.text
     assert "python3" not in caplog.text and "mimir\n" not in caplog.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [None, "cwd", "fd"])
-async def test_same_uid_denied_non_git_does_not_hide_later_owner(
-    home_repo, tmp_path, home_lock_probe, monkeypatch, owner,
+@pytest.mark.parametrize("identity", [b"mimir\n", "missing"])
+async def test_same_uid_denied_non_git_or_exited_process_does_not_hide_later_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner, identity,
 ):
     lock = _old_home_lock(home_repo)
     denied_pid = home_lock_probe
-    (denied_pid / "comm").write_text("mimir\n")
+    if isinstance(identity, bytes):
+        (denied_pid / "comm").write_bytes(identity)
     writer = denied_pid.parent / "456"
     writer.mkdir()
     (writer / "comm").write_text("git\n")
@@ -1936,19 +1970,67 @@ def test_process_inspection_uncertainty_still_fails_closed(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc")
-async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo, caplog):
+async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(
+    home_repo, tmp_path, monkeypatch, caplog,
+):
+    from functools import partial
+
     if os.geteuid() == 0:
         pytest.skip("must exercise the unprivileged /proc permission boundary")
     caplog.set_level("DEBUG", logger="mimir.git_tracking")
     lock = _old_home_lock(home_repo)
-    # No proc mocks: run both observations and the unlink against the live
-    # process view as the contained test runner's non-root identity. Include
-    # refusal categories in the assertion so bounded CI tails retain them.
-    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat()), caplog.text
-    assert await git_tracking._recover_stale_home_lock(
-        home=home_repo, turn_id="real-proc",
-    ), caplog.text
-    assert not lock.exists()
+    child = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import ctypes, sys\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "assert libc.prctl(15, b'mimir-probe', 0, 0, 0) == 0\n"
+            "assert libc.prctl(4, 0, 0, 0, 0) == 0\n"  # PR_SET_DUMPABLE
+            "print('ready', flush=True)\n"
+            "sys.stdin.read(1)\n",
+        ],
+        cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline() == "ready\n"
+        child_proc = Path("/proc") / str(child.pid)
+        assert child_proc.stat().st_uid == os.geteuid()
+        assert (child_proc / "comm").read_bytes() == b"mimir-probe\n"
+        # Exercise actual kernel EACCES, not a mocked permission boundary.
+        with pytest.raises(PermissionError):
+            list((child_proc / "fd").iterdir())
+
+        # Own the process enumeration, not the proc data: every entry points to
+        # a live kernel /proc directory. Unrelated runner processes (including
+        # git/git-* identities that must fail closed) cannot determine success.
+        proc = tmp_path / "owned-proc"
+        proc.mkdir()
+        for pid in (child.pid, os.getpid()):
+            (proc / str(pid)).symlink_to(Path("/proc") / str(pid), target_is_directory=True)
+        monkeypatch.setattr(
+            git_tracking, "_home_repo_has_live_users",
+            partial(git_tracking._home_repo_has_live_users, proc_root=proc),
+        )
+
+        # Prove this real process view still detects a readable lock holder,
+        # even beside the inaccessible non-git child.
+        with lock.open("rb"):
+            assert not await git_tracking._recover_stale_home_lock(
+                home=home_repo, turn_id="real-proc-held",
+            ), caplog.text
+            assert lock.exists()
+        caplog.clear()
+        # Both observations and the unlink use real proc cwd/fd/comm data.
+        assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat()), caplog.text
+        assert await git_tracking._recover_stale_home_lock(
+            home=home_repo, turn_id="real-proc",
+        ), caplog.text
+        assert not lock.exists()
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
 
 
 @pytest.mark.asyncio
