@@ -3321,6 +3321,49 @@ def _rerun_infrastructure_jobs(repo: str, checks: list[dict], token: str) -> boo
     return bool(run_ids)
 
 
+def _handle_trusted_ci_attention(
+    repo: str, pr: dict, token: str, runs: list[dict], entry: object,
+    delivery_key: str, tick_budget: TickBudget | None,
+) -> tuple[int, dict]:
+    """One cancelled-job rerun, then one operator signal per immutable head."""
+    head_sha = pr["head"]["sha"]
+    same_head = isinstance(entry, dict) and entry.get("head_sha") == head_sha
+    state = dict(entry) if same_head else {"head_sha": head_sha}
+    if state.get("notice_emitted"):
+        return 0, state
+    # A rerun uses the same run id. Its attempt/update time distinguishes a new
+    # cancellation from the old result still visible immediately after the POST.
+    snapshot = sorted(
+        f"{run.get('id')}:{run.get('run_attempt')}:{run.get('completed_at')}"
+        for run in runs
+    )
+    if not state.get("rerun_attempted"):
+        budget = tick_budget if tick_budget is not None else _ACTIVE_TICK_BUDGET
+        if budget is not None and budget.call_timeout() is None:
+            # Keep a non-baselined delivery key so the next tick can retry even
+            # after the collection watermark moves beyond this cancellation.
+            return 0, {**state, "delivery_key": delivery_key}
+        rerun_ok = _rerun_infrastructure_jobs(repo, [
+            {"html_url": f"https://github.com/{repo}/actions/runs/{run.get('id')}"}
+            for run in runs
+        ], token)
+        state = {
+            "head_sha": head_sha, "rerun_attempted": True, "rerun_ok": rerun_ok,
+            "rerun_baseline": snapshot,
+        }
+        if rerun_ok:
+            return 0, state
+    elif state.get("rerun_ok") and state.get("rerun_baseline") == snapshot:
+        return 0, state
+    _emit_signal(
+        "pr_ci_attention_gave_up", repo=repo, number=pr["number"],
+        head_sha=head_sha, cancelled_run_ids=[run.get("id") for run in runs],
+        rerun_attempted=True, rerun_ok=state.get("rerun_ok") is True,
+    )
+    state["notice_emitted"] = True
+    return 1, state
+
+
 def _check_pr_ci_failures(
     repo: str,
     since: str,
@@ -3336,14 +3379,16 @@ def _check_pr_ci_failures(
     """Route newly completed check failures and unexplained cancellations.
 
     Owned PRs receive a mutation-capable remediation event. Other authors only
-    produce a notification signal. Cancellations only produce attention prompts,
-    never remediation. API failures preserve affected cursor entries.
+    produce a notification signal. Trusted cancellations get one deterministic
+    rerun then a signal, never a turn or remediation. API failures preserve
+    affected cursor entries.
     """
     observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     observed_iso = observed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     prior_checked = prior.get("_last_checked")
     window_since = prior_checked if isinstance(prior_checked, str) else since
     since_dt = _parse_utc_datetime(window_since)
+    trust_cache = trust_cache if trust_cache is not None else {}
     prs = _gh_api(
         f"repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=100",
         token,
@@ -3427,6 +3472,19 @@ def _check_pr_ci_failures(
             if key in prior:
                 new[key] = prior[key]
             continue
+        cancelled = [
+            run for run in runs
+            if run.get("head_sha") == head_sha
+            and run.get("status") == "completed"
+            and run.get("conclusion") == "cancelled"
+        ]
+        attention = [
+            dict(
+                run, name=f"run {run.get('id')}",
+                completed_at=run.get("updated_at") or run.get("created_at"),
+            )
+            for run in cancelled if classify_cancelled_run(run, runs) == "UNKNOWN"
+        ]
         # A submitted review may clear requested_reviewers. Retain completion
         # markers for the PR's open lifetime, including across head changes.
         checks_concluded = all(
@@ -3435,7 +3493,9 @@ def _check_pr_ci_failures(
             and bool(item.get("conclusion"))
             for item in [*checks, *runs]
         )
-        if me and not pr.get("draft") and checks_concluded:
+        # An unexplained cancellation is infrastructure attention, not a CI-only
+        # review result. Do not sneak a model turn in through the follow-up lane.
+        if me and not pr.get("draft") and checks_concluded and not attention:
             entry = prior.get(review_ci_key)
             completed_reviews = list(entry.get("completed_reviews", [])) if isinstance(entry, dict) else []
             failed = [check for check in checks if check.get("conclusion") not in {
@@ -3566,12 +3626,6 @@ def _check_pr_ci_failures(
                                 "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
                                                       else None),
                             }
-        cancelled = [
-            run for run in runs
-            if run.get("head_sha") == head_sha
-            and run.get("status") == "completed"
-            and run.get("conclusion") == "cancelled"
-        ]
         def belongs_to_cancelled(check: dict, candidates: list[dict]) -> bool:
             cancelled_ids = {str(run["id"]) for run in candidates if run.get("id")}
             cancelled_suites = {
@@ -3596,14 +3650,13 @@ def _check_pr_ci_failures(
             and check.get("conclusion") in CI_FAILURE_CONCLUSIONS
             and not belongs_to_cancelled(check, cancelled)
         ]
-        attention = [
-            dict(
-                run, name=f"run {run.get('id')}",
-                completed_at=run.get("updated_at") or run.get("created_at"),
-            )
-            for run in cancelled if classify_cancelled_run(run, runs) == "UNKNOWN"
-        ]
-        new.pop(attention_key, None)
+        attention_entry = prior.get(attention_key)
+        if not (
+            isinstance(attention_entry, dict)
+            and attention_entry.get("head_sha") == head_sha
+            and attention_entry.get("rerun_attempted")
+        ):
+            new.pop(attention_key, None)
         for delivery_cursor, items, is_attention in (
             (key, failures, False), (attention_key, attention, True),
         ):
@@ -3647,19 +3700,43 @@ def _deliver_pr_ci(
     head_sha = head["sha"]
     observed_iso = observed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     delivery_key = _delivery_key(repo, number, head_sha, failures)
+    attention_trust: dict[str, object] = {}
+    trusted = False
     if attention:
+        from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+
+        if remediation_ownership_refusal(repo, number) is not None:
+            return 0, {}
+        if me and (pr.get("user") or {}).get("login") == me:
+            trusted = True
+        else:
+            verdict, cause = _pr_author_trust(
+                repo, number, pr.get("html_url", ""), token,
+                trust_cache if trust_cache is not None else {}, tick_budget=tick_budget,
+            )
+            attention_trust = {
+                "pr_author_is_trusted": verdict, "pr_author_trust_cause": cause,
+            }
+            trusted = verdict is True
         delivery_key += ":attention"
+        if (trusted and isinstance(entry, dict) and entry.get("head_sha") == head_sha
+                and entry.get("rerun_attempted")):
+            return _handle_trusted_ci_attention(
+                repo, pr, token, failures, entry, delivery_key, tick_budget,
+            )
     same_failure = isinstance(entry, dict) and entry.get("delivery_key") == delivery_key
     raw_emitted_at = entry.get("emitted_at") if isinstance(entry, dict) else None
     emitted_at = (
         _parse_utc_datetime(raw_emitted_at)
         if isinstance(raw_emitted_at, str) else None
     )
-    delivered = _delivery_receipt_exists(delivery_key)
+    # Legacy attention turn receipts do not acknowledge the deterministic rerun.
+    deterministic_attention = attention and trusted
+    delivered = not deterministic_attention and _delivery_receipt_exists(delivery_key)
     if same_failure and (
         entry.get("baseline") is True
         or delivered
-        or emitted_at is not None
+        or not deterministic_attention and emitted_at is not None
         and observed_at - emitted_at < CI_DELIVERY_RETRY_INTERVAL
     ):
         return 0, entry
@@ -3677,6 +3754,11 @@ def _deliver_pr_ci(
             "emitted_at": observed_iso,
             "baseline": True,
         }
+
+    if attention and trusted:
+        return _handle_trusted_ci_attention(
+            repo, pr, token, failures, entry, delivery_key, tick_budget,
+        )
 
     event_base_sha = None
     if not attention and me and (pr.get("user") or {}).get("login") == me:
@@ -3711,16 +3793,7 @@ def _deliver_pr_ci(
             url=pr.get("html_url", ""), head_sha=head_sha,
             # Attention is content-only, not a PR action scope. Preserve that
             # boundary while transporting the other author's paired verdict.
-            **(
-                {key: value for key, value in
-                 _pr_scope_fields(
-                     pr, repo, token=token, me=me,
-                     trust_cache=trust_cache, tick_budget=tick_budget,
-                 ).items()
-                 if key in {"pr_author_is_trusted", "pr_author_trust_cause"}}
-                if (pr.get("user") or {}).get("login") != me
-                else {}
-            ),
+            **attention_trust,
             cancelled_run_ids=[run.get("id") for run in failures],
             delivery_key=delivery_key,
         )
