@@ -46,7 +46,12 @@ def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:
     data = json.loads(checkpoint_path(home, issue_id).read_text(encoding="utf-8"))
     capture = data.get("publication")
     if not isinstance(capture, dict):
-        raise SafeGitError("controller-private publication capture is missing")
+        raise SafeGitError(
+            "controller-private publication capture is missing; operator action required: "
+            f"run `mimir worklink reconcile-ci-checkpoint {issue_id}` when available (#2325), "
+            "or manually restore the original controller-private publication metadata and "
+            "its matching CI checkpoint from a trusted backup; never recapture the shared checkout HEAD"
+        )
     fd = os.open(state.checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         return ControllerGitPublication.reattach(

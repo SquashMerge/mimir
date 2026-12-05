@@ -83,7 +83,7 @@ async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, 
         await test_resume_exact_authority_refusal(recovery_rig, field)
 
 
-async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
+async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_first=False):
     """Real private commits + reaper + real repair commit, no live forge or builder."""
     home = tmp_path.resolve()
     checkout = home / "checkout"
@@ -113,10 +113,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
     finally:
         os.close(fd)
     (checkout / "fix.py").write_text("published leaf\n")
-    publication.run("add", "fix.py", check=True)
-    publication.run("commit", "-qm", "published leaf", check=True)
+    if not park_first:
+        publication.run("add", "fix.py", check=True)
+        publication.run("commit", "-qm", "published leaf", check=True)
+        publication.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
     published = publication.run("rev-parse", "HEAD", check=True).stdout.strip()
-    publication.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
     now = datetime.now(UTC)
     claim = ClaimRecord(2050, 1, "agent", now)
     state = WorklinkRunState(
@@ -133,30 +134,7 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
         gate_mode="ci", pr_url=PR, head_sha=published,
         ci_repair_rounds=1 if fault == "budget" else 0,
     )
-    ci_recovery.save_checkpoint(home, state, claim, evidence, publication=publication)
     metadata = publication.metadata_path
-    if fault == "head":
-        publication.run("commit", "--allow-empty", "-qm", "unauthorized move", check=True)
-    publication.close()
-    assert metadata.is_dir(), "parking must retain the original private publication"
-    assert git("rev-parse", "HEAD") == base != published
-    assert git("status", "--short") == "M fix.py"
-    # Resume must not recapture trusted settings from the current checkout.
-    git("config", "user.name", "Changed Checkout")
-    if fault in {"missing", "green_missing", "late_missing"}:
-        path = ci_recovery.checkpoint_path(home, 2050)
-        data = json.loads(path.read_text())
-        data.pop("publication")
-        path.write_text(json.dumps(data))
-    elif fault == "corrupt":
-        (metadata / "git/HEAD").write_text("corrupt\n")
-    elif fault == "corrupt_index":
-        (metadata / "index").write_bytes(b"corrupt index")
-    elif fault == "missing_metadata":
-        metadata.rename(metadata.with_name(metadata.name + "-old"))
-    elif fault == "replaced":
-        metadata.rename(metadata.with_name(metadata.name + "-old"))
-        metadata.mkdir(mode=0o700)
 
     forge = Forge({published: [check("success" if fault == "green_missing" else "failure")]})
     forge.head = published
@@ -164,6 +142,8 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
     forge.labels = {"worklink:ci-waiting"}
     forge.locks = {}
     prompts, pushed, events = [], [], []
+    initial_publications = []
+    opened = []
 
     def runner(args, **kwargs):
         if args[:2] == ["git", "-C"]:
@@ -214,6 +194,15 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
         assert pub.metadata_path == metadata
         assert pub.user_name == "Original Controller"
         head = pub.run("rev-parse", "HEAD", check=True).stdout.strip()
+        if park_first and not initial_publications:
+            # First publication is real, but GitHub is a deterministic pending
+            # check until wait_for_ci reaches its actual timeout branch.
+            pub.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
+            initial_publications.append(head)
+            forge.head = head
+            forge.heads[head] = [{**check(None), "status": "in_progress", "head_sha": head}]
+            forge.current[head] = 0
+            return
         assert pub.run("rev-parse", "HEAD^", check=True).stdout.strip() == published
         pub.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
         pushed.append(head)
@@ -259,6 +248,81 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
     worker = orchestrator.WorklinkRunner(home=home, repo=checkout, runner=runner,
         registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
     monkeypatch.setattr(orchestrator, "WorklinkRunner", lambda **kw: worker)
+    if park_first:
+        from mimir_cultivate.worklink.claims import ChainlinkClaims
+        from mimir_cultivate.worklink.orchestrator import WorkOrder
+
+        issue = orchestrator.IssueContext(2050, "Fix", "body", set())
+        claims = ChainlinkClaims(agent_id=claim.agent_id, runner=runner, home_path=home)
+        forge.locks["2050"] = {"issue_id": 2050}
+        lease = orchestrator.CheckoutLease(
+            2050, 1, checkout, checkout, branch, "main", local_base="main",
+            isolated_checkout=True, worker_authorized=True,
+        )
+
+        def open_pr(*args, **kwargs):
+            opened.append(kwargs.get("draft"))
+            return PR
+
+        monkeypatch.setattr(orchestrator, "_open_pr", open_pr)
+        # No save_checkpoint or wait_for_ci doubles: the initial builder's
+        # working edit is committed/published by _finalize, pending CI times
+        # out, and only the production park path can persist the capture.
+        try:
+            parked = await worker._finalize(
+                issue=issue, claims=claims, claim_record=claim, attempt=1,
+                config=WorklinkConfig.load(home / "worklink.yaml"),
+                backend=Backend(), compute=Compute(), compute_result=ComputeResult(0, "", ""),
+                order=WorkOrder(issue_id=2050, checkout=checkout, prompt="fix", rules=None, timeout_s=5),
+                lease=lease, spec=Spec(backend_config={"test_env": {}}), started=now,
+                test_cmd=None, root_dirty_before=(), runner=runner, publication=publication,
+                terminal_release=orchestrator._TerminalClaimRelease(
+                    claims, home=home, issue_id=2050, attempt=1,
+                ), gate_mode="ci",
+            )
+            assert parked.status == "ci_waiting", parked.reason
+            assert "CI wait timed out" in parked.reason
+            assert opened == [True] and len(initial_publications) == 1
+            published = initial_publications[0]
+            assert not prompts and not pushed and not forge.ready
+            assert "worklink:ci-waiting" in forge.labels and not forge.locks
+            path = ci_recovery.checkpoint_path(home, 2050)
+            saved = json.loads(path.read_text())
+            assert saved["publication"]["metadata_path"] == str(metadata)
+            assert saved["evidence"]["head_sha"] == published
+            state, saved_claim, evidence = ci_recovery.load_checkpoint(path)
+            assert saved_claim == claim and state.phase == "ci_wait"
+            assert publication.preserve_metadata
+        finally:
+            publication.close()
+        # A later ordinary reaper observes red CI, not the pending snapshot
+        # that caused parking. It must reuse this exact private publication.
+        forge.heads[published] = [{**check("failure"), "head_sha": published}]
+        forge.current[published] = 0
+    else:
+        ci_recovery.save_checkpoint(home, state, claim, evidence, publication=publication)
+        if fault == "head":
+            publication.run("commit", "--allow-empty", "-qm", "unauthorized move", check=True)
+        publication.close()
+    assert metadata.is_dir(), "parking must retain the original private publication"
+    assert git("rev-parse", "HEAD") == base != published
+    assert git("status", "--short") == "M fix.py"
+    # Resume must not recapture trusted settings from the current checkout.
+    git("config", "user.name", "Changed Checkout")
+    if fault in {"missing", "green_missing", "late_missing"}:
+        path = ci_recovery.checkpoint_path(home, 2050)
+        data = json.loads(path.read_text())
+        data.pop("publication")
+        path.write_text(json.dumps(data))
+    elif fault == "corrupt":
+        (metadata / "git/HEAD").write_text("corrupt\n")
+    elif fault == "corrupt_index":
+        (metadata / "index").write_bytes(b"corrupt index")
+    elif fault == "missing_metadata":
+        metadata.rename(metadata.with_name(metadata.name + "-old"))
+    elif fault == "replaced":
+        metadata.rename(metadata.with_name(metadata.name + "-old"))
+        metadata.mkdir(mode=0o700)
     await ci_recovery.resume_for_home(home)
     resumed = [fields for name, fields in events if name == "worklink_ci_resume"]
     assert len(resumed) == 1, events
@@ -271,6 +335,10 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
         else:
             assert "publication re-attachment failed" in result["reason"]
             assert "restore the original publication and its CI checkpoint" in result["reason"]
+        if fault == "missing":
+            assert "mimir worklink reconcile-ci-checkpoint 2050" in result["reason"]
+            assert "trusted backup" in result["reason"]
+            assert "never recapture the shared checkout HEAD" in result["reason"]
         assert ci_recovery.checkpoint_path(home, 2050).exists()
         assert not prompts and not pushed
     elif fault in {"late_head", "late_missing"}:
@@ -297,6 +365,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
 ])
 async def test_reaper_private_publication_cycle(tmp_path, monkeypatch, fault):
     await private_publication_cycle(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.asyncio
+async def test_reaper_private_publication_real_timeout_cycle(tmp_path, monkeypatch):
+    await private_publication_cycle(tmp_path, monkeypatch, park_first=True)
 
 
 @pytest.mark.asyncio
