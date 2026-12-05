@@ -61,12 +61,14 @@ from .evidence import (
     _configured_gate_tmp_root,
     _paths_from_status,
     _run_compute_gate,
+    CommandResult,
     EvidenceValidation,
     TestResult,
     WorklinkEvidence,
     observe_evidence,
     pytest_report_environment,
     read_pytest_result,
+    validate_evidence,
 )
 from .identities import get_identities
 from .planning import (
@@ -2882,7 +2884,7 @@ class WorklinkRunner:
 
     async def resume_starved_ci(self, issue_id: int) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
-        from .ci_recovery import checkpoint_path, load_checkpoint
+        from .ci_recovery import checkpoint_path, load_checkpoint, merged_checkpoint_commit
         from .ci_gate import _snapshot, _PR
         from .claims import _claim_is_newer
         from .publication_release import publication_is_released
@@ -2925,10 +2927,12 @@ class WorklinkRunner:
             if retained is not None and _state_session_handle(retained) is not None:
                 return refused("CI repair session recovery retained; operator action required: verify cancellation through Worklink reattach")
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
-            live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)
-            if live.outcome in {"pending", "runner_starved", "infrastructure"}:
-                return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
-                    reason=live.reason + "; next reaper tick rechecks live CI")
+            merged_sha = await asyncio.to_thread(merged_checkpoint_commit, runner, evidence)
+            if merged_sha is None:
+                live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)
+                if live.outcome in {"pending", "runner_starved", "infrastructure"}:
+                    return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
+                        reason=live.reason + "; next reaper tick rechecks live CI")
             # Do not steal an active controller's issue reservation.
             if claims._lock_still_held_by(claim):
                 return refused("CI issue lock is held; next reaper tick retries")
@@ -2942,6 +2946,47 @@ class WorklinkRunner:
             try:
                 if not claims._lock_still_held_by(claim):
                     return refused("CI issue reservation unavailable; next reaper tick retries")
+                if merged_sha is not None:
+                    # Re-verify after reservation; cached CI is never merge authority.
+                    from .ci_gate import _CIStateChanged
+                    if await asyncio.to_thread(merged_checkpoint_commit, runner, evidence) != merged_sha:
+                        raise _CIStateChanged("merged CI PR changed during finalization")
+                    completed = replace(
+                        evidence, status="completed", failure_reason=None, blocked_reason=None,
+                        finished_at=datetime.now(UTC).isoformat(),
+                        observed_pr_head_sha=evidence.head_sha,
+                        commands=[*evidence.commands, CommandResult(
+                            cmd=f"gh pr view {evidence.pr_url} --json headRefOid,state,mergeCommit",
+                            exit_code=0,
+                            summary=f"MERGED authorized head={evidence.head_sha} merge_commit={merged_sha}",
+                        )],
+                    )
+                    validation = validate_evidence(completed)
+                    evidence_path = _write_evidence(self.home, completed, review_ready=validation.review_ready)
+                    _comment_evidence(claims, completed, validation, evidence_path)
+                    # Release clears the controller run state (and therefore its
+                    # CI slot). Keep the checkpoint until release is confirmed.
+                    if not terminal_release():
+                        return refused("merged CI claim release unconfirmed; next reaper tick retries")
+                    # As on ordinary publication, a partial label mutation must
+                    # not strand durable completed evidence behind a revoked
+                    # checkpoint. The normal terminal reaper can repair labels.
+                    errors: list[str] = []
+                    _run_post_publication_bookkeeping(
+                        "issue transition",
+                        lambda: claims.transition_issue(issue_id, status="completed",
+                            review_ready=True, attempt=claim.budget_attempt or claim.attempt),
+                        issue_id=issue_id, attempt=claim.attempt, pr_url=evidence.pr_url, errors=errors,
+                    )
+                    path.unlink(missing_ok=True)
+                    _log_event("worklink_ci_resume_finalized_merged",
+                        issue_id=issue_id, attempt=claim.attempt, pr_url=evidence.pr_url,
+                        head_sha=evidence.head_sha, merge_commit=merged_sha,
+                        evidence_path=str(evidence_path))
+                    return WorklinkRunResult(issue_id, claim.attempt, "completed",
+                        review_ready=True, pr_url=evidence.pr_url, evidence_path=evidence_path,
+                        checkout=Path(state.checkout), branch=state.branch,
+                        reason=_append_post_publication_error(None, "; ".join(errors)) if errors else None)
                 registry = self.registry or BackendRegistry(config)
                 backend = registry.get(state.backend)
                 compute = registry.get_compute(state.compute_name)

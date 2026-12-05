@@ -8,14 +8,21 @@ it cannot reset a spent rerun allowance.
 from __future__ import annotations
 
 from dataclasses import fields, replace
+from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+from typing import TYPE_CHECKING, Callable
 
 from mimir._atomic import atomic_write_json
 from .claims import ChainlinkClaims, ClaimRecord, _claim_is_newer, claim_records_from_comments
 from .evidence import CommandResult, TestCounts, TestResult, WorklinkEvidence, validate_evidence
 from .run_state import WorklinkRunState
+
+if TYPE_CHECKING:
+    from .orchestrator import WorklinkRunResult
 
 
 def checkpoint_path(home: Path, issue_id: int) -> Path:
@@ -132,21 +139,102 @@ def retained_checkouts(home: Path) -> set[Path]:
     }
 
 
-async def resume_for_home(home: Path) -> None:
-    from .orchestrator import WorklinkRunner, _log_event
+def merged_checkpoint_commit(
+    runner: Callable[..., subprocess.CompletedProcess[str]], evidence: WorklinkEvidence,
+) -> str | None:
+    """Read terminal PR identity without weakening the open-PR CI guards.
+
+    Exact PR-head binding also covers squash/rebase merges, whose resulting
+    commit need not have the published head as a Git ancestor.
+    """
+    from .ci_gate import _json, _SHA
+
+    data = _json(runner, ["gh", "pr", "view", evidence.pr_url, "--json",
+                         "headRefOid,state,mergeCommit"])
+    if not isinstance(data, dict) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
+        raise RuntimeError("CI PR state is unavailable")
+    if data["state"] == "OPEN":
+        return None
+    recovery = f"mimir worklink reconcile-ci-checkpoint {evidence.issue}"
+    if data["state"] == "CLOSED":
+        raise RuntimeError(
+            f"CI PR is closed unmerged; operator action required: reopen the authorized PR, then run `{recovery}`"
+        )
+    if data.get("headRefOid") != evidence.head_sha:
+        raise RuntimeError(
+            f"merged CI PR head mismatch: authorized {evidence.head_sha}, "
+            f"observed {data.get('headRefOid')}; operator action required: "
+            f"restore exact publication ownership before `{recovery}`"
+        )
+    merge = data.get("mergeCommit")
+    sha = merge.get("oid") if isinstance(merge, dict) else None
+    if not isinstance(sha, str) or _SHA.fullmatch(sha) is None:
+        raise RuntimeError("merged CI PR merge commit is unavailable")
+    return sha
+
+
+def _log_refusal(home: Path, path: Path, reason: str) -> None:
+    """Persist suppression across reaper processes; changed evidence logs anew."""
+    from .orchestrator import _log_event
+
+    marker = home / "state/worklink/ci-resume-refusals" / path.name
+    now = datetime.now(UTC)
+    try:
+        identity = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        identity = "unreadable"
+    try:
+        previous = json.loads(marker.read_text(encoding="utf-8"))
+        if (previous["checkpoint"] == identity and previous["reason"] == reason
+                and now - datetime.fromisoformat(previous["logged_at"]) < timedelta(days=1)):
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    _log_event("worklink_ci_resume_refused", checkpoint=path.name, reason=reason)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(marker, {"checkpoint": identity, "reason": reason, "logged_at": now.isoformat()})
+    except OSError:
+        pass  # Suppression is best-effort; never abort recovery of other leaves.
+
+
+async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
+    """Shared operator/reaper entrypoint: always re-read live authority and PR."""
+    from .orchestrator import WorklinkRunner, WorklinkRunResult, _log_event
     from .ci_gate import _TransientForgeReadError, _CIStateChanged
 
+    path = checkpoint_path(home, issue_id)
+    try:
+        state, claim, _ = load_checkpoint(path)
+        result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
+            state.issue_id,
+        )
+    except (_TransientForgeReadError, _CIStateChanged) as exc:
+        reason = f"{exc}; next reaper tick retries live CI"
+        _log_event("worklink_ci_resume_wait", checkpoint=path.name, reason=reason)
+        return WorklinkRunResult(issue_id, None, "ci_waiting", reason=reason)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        result = WorklinkRunResult(issue_id, None, "refused", reason=str(exc))
+    if result.status == "refused":
+        if path.exists():
+            _log_refusal(home, path, result.reason or "CI continuation refused")
+        return result
+    try:
+        (home / "state/worklink/ci-resume-refusals" / path.name).unlink(missing_ok=True)
+    except OSError:
+        pass
+    _log_event("worklink_ci_resume", issue_id=issue_id, attempt=result.attempt,
+               status=result.status, reason=result.reason)
+    return result
+
+
+async def resume_for_home(home: Path) -> None:
     for path in sorted((home / "state" / "worklink" / "ci-starved").glob("*.json")):
         try:
-            state, claim, _ = load_checkpoint(path)
-            result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
-                state.issue_id,
-            )
-            _log_event("worklink_ci_resume", issue_id=state.issue_id, attempt=claim.attempt,
-                       status=result.status, reason=result.reason)
-        except (_TransientForgeReadError, _CIStateChanged) as exc:
-            _log_event("worklink_ci_resume_wait", checkpoint=path.name,
-                       reason=f"{exc}; next reaper tick retries live CI")
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            _log_event("worklink_ci_resume_refused", checkpoint=path.name,
-                       reason=f"{exc}; operator action required: reconcile the CI checkpoint")
+            issue_id = int(path.stem)
+            if issue_id < 1 or str(issue_id) != path.stem:
+                raise ValueError("noncanonical issue id")
+        except ValueError:
+            _log_refusal(home, path, "CI checkpoint filename is not a canonical positive issue id")
+            continue
+        await reconcile_checkpoint(home, issue_id)

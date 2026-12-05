@@ -14,7 +14,7 @@ from mimir_cultivate.worklink.claims import ClaimRecord
 from mimir_cultivate.worklink.evidence import WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
-from test_worklink_ci_gate import A, PR, Forge, check
+from test_worklink_ci_gate import A, B, PR, Forge, check
 from test_ci_live_guards import mutate
 
 
@@ -43,6 +43,269 @@ def recovery_rig(tmp_path, monkeypatch):
     worker = orchestrator.WorklinkRunner(home=home, repo=home, runner=forge)
     monkeypatch.setattr(ci_gate, "_snapshot", lambda *a, **kw: ci_gate.CIResult("pending", "checks queued"))
     return home, claim, state, evidence, forge, worker
+
+
+@pytest.fixture
+def terminal_rig(recovery_rig, monkeypatch):
+    from mimir_cultivate.worklink.run_state import save_run_state
+
+    home, claim, state, evidence, forge, worker = recovery_rig
+    forge.state = "MERGED"
+    terminal = {"mergeCommit": {"oid": "c" * 40}}
+    calls = []
+    events = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        result = forge(args, **kwargs)
+        if args[:3] == ["gh", "pr", "view"] and "mergeCommit" in args[-1]:
+            result.stdout = json.dumps({**json.loads(result.stdout), **terminal})
+        return result
+
+    # Keep the real entrypoint/runner construction for both CLI and reaper.
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: run)
+    monkeypatch.setattr(orchestrator, "_log_event", lambda name, **fields: events.append((name, fields)))
+    save_run_state(home, state)
+    return recovery_rig, terminal, calls, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ci_runner_starved", "ci_waiting"])
+async def test_resume_merged_finalizes_authorized_head(terminal_rig, status):
+    from mimir_cultivate.worklink.run_state import load_run_state
+
+    (home, claim, state, evidence, forge, _), _, calls, events = terminal_rig
+    forge.labels = {"worklink:ci-runner-starved" if status == "ci_runner_starved" else "worklink:ci-waiting"}
+    ci_recovery.save_checkpoint(home, state, claim, replace(evidence, status=status))
+    await ci_recovery.resume_for_home(home)
+    assert not ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+
+    path = home / "state/worklink/evidence" / f"{claim.issue_id}-{claim.attempt}.json"
+    completed = json.loads(path.read_text())
+    assert completed["status"] == "completed"
+    assert completed["head_sha"] == completed["observed_pr_head_sha"] == A
+    assert completed["review_ready"] is True
+    assert "merge_commit=" + "c" * 40 in completed["commands"][-1]["summary"]
+    assert any("WORKLINK_EVIDENCE" in comment and "status=completed" in comment for comment in forge.comments)
+    assert load_run_state(home, claim.issue_id) is None  # CI slot released.
+    assert not forge.locks
+    assert not forge.labels.intersection({"worklink:ci-waiting", "worklink:ci-runner-starved"})
+    assert ci_recovery.retained_checkouts(home) == set()
+    assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
+    assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
+    assert sum(args[:3] == ["gh", "pr", "view"] for args in calls) == 2
+    assert forge.ready_calls == forge.reruns == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["head", "missing_head", "merge_commit", "state"])
+async def test_resume_merged_refuses_unbound_identity(terminal_rig, bad):
+    (home, claim, _, _, forge, _), terminal, _, events = terminal_rig
+    if bad == "head":
+        forge.head = B
+    elif bad == "missing_head":
+        terminal["headRefOid"] = None
+    elif bad == "merge_commit":
+        terminal["mergeCommit"] = None
+    else:
+        forge.state = "UNKNOWN"
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "refused"
+    if bad in {"head", "missing_head"}:
+        assert "head mismatch" in result.reason and A in result.reason
+        if bad == "head":
+            assert B in result.reason
+    assert path.read_bytes() == checkpoint
+    assert not (home / "state/worklink/evidence").exists()
+    assert not forge.locks
+    assert not any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_resume_closed_unmerged_refusal_throttled(terminal_rig):
+    (home, claim, _, _, forge, _), _, _, events = terminal_rig
+    forge.state = "CLOSED"
+    for _ in range(2):
+        await ci_recovery.resume_for_home(home)
+    refusals = [fields for name, fields in events if name == "worklink_ci_resume_refused"]
+    assert len(refusals) == 1
+    assert "closed unmerged" in refusals[0]["reason"]
+    assert f"mimir worklink reconcile-ci-checkpoint {claim.issue_id}" in refusals[0]["reason"]
+    assert "reopen" in refusals[0]["reason"]
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    # A daily reminder is allowed, and a changed refusal is immediate.
+    marker = home / "state/worklink/ci-resume-refusals" / f"{claim.issue_id}.json"
+    payload = json.loads(marker.read_text())
+    payload["logged_at"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    marker.write_text(json.dumps(payload))
+    await ci_recovery.resume_for_home(home)
+    assert sum(name == "worklink_ci_resume_refused" for name, _ in events) == 2
+    forge.state, forge.head = "MERGED", B
+    await ci_recovery.resume_for_home(home)
+    assert sum(name == "worklink_ci_resume_refused" for name, _ in events) == 3
+    # Suppression never suppresses live checks or subsequent finalization.
+    forge.head = A
+    await ci_recovery.resume_for_home(home)
+    assert not ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("outcome", ["merged", "mismatched", "closed", "pending"])
+def test_reconcile_ci_checkpoint_cli_same_checks(terminal_rig, capsys, outcome):
+    import argparse
+    from mimir_cultivate import commands
+
+    (home, claim, _, _, forge, _), _, calls, events = terminal_rig
+    if outcome == "mismatched":
+        forge.head = B
+    elif outcome == "closed":
+        forge.state = "CLOSED"
+    elif outcome == "pending":
+        forge.state = "OPEN"
+    parser = argparse.ArgumentParser()
+    commands.add_argparse(parser.add_subparsers())
+    args = parser.parse_args(["worklink", "reconcile-ci-checkpoint", str(claim.issue_id), "--home", str(home)])
+    result = commands.dispatch(args, parser)
+    assert result == (1 if outcome in {"mismatched", "closed"} else 0)
+    output = capsys.readouterr().out
+    expected = {"merged": "completed", "mismatched": "head mismatch",
+                "closed": "closed unmerged", "pending": "ci_runner_starved"}[outcome]
+    assert expected in output
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists() is (outcome != "merged")
+    assert any(args[:3] == ["gh", "pr", "view"] for args in calls)
+    assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events) is (outcome == "merged")
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_refusal_regression_mutant(terminal_rig, monkeypatch):
+    mutate(monkeypatch, ci_recovery, "merged_checkpoint_commit",
+           'if data["state"] == "CLOSED":', 'if data["state"] in {"CLOSED", "MERGED"}:')
+    with pytest.raises(AssertionError):
+        await test_resume_merged_finalizes_authorized_head(terminal_rig, "ci_waiting")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad,old", [
+    ("head", 'data.get("headRefOid") != evidence.head_sha'),
+    ("missing_head", 'data.get("headRefOid") != evidence.head_sha'),
+    ("merge_commit", 'not isinstance(sha, str) or _SHA.fullmatch(sha) is None'),
+    ("state", 'not isinstance(data, dict) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}'),
+])
+async def test_resume_merged_identity_guard_mutants(terminal_rig, monkeypatch, bad, old):
+    mutate(monkeypatch, ci_recovery, "merged_checkpoint_commit", old, "False")
+    with pytest.raises(AssertionError):
+        await test_resume_merged_refuses_unbound_identity(terminal_rig, bad)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["head", "state", "commit"])
+async def test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatch, change):
+    (home, claim, _, _, forge, _), terminal, _, events = terminal_rig
+    run = orchestrator._runner_for_home(home, "chainlink")
+
+    def changed(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[1:3] == ["locks", "claim"]:
+            if change == "head":
+                forge.head = B
+            elif change == "state":
+                forge.state = "OPEN"
+            else:
+                terminal["mergeCommit"] = {"oid": "d" * 40}
+        return result
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: changed)
+    await ci_recovery.resume_for_home(home)
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert not (home / "state/worklink/evidence").exists()
+    assert not forge.locks
+    assert not any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_live_recheck_mutant(terminal_rig, monkeypatch):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+           "await asyncio.to_thread(merged_checkpoint_commit, runner, evidence) != merged_sha", "False")
+    with pytest.raises(AssertionError):
+        await test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatch, "head")
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_retains_checkpoint_until_release_confirmed(terminal_rig, monkeypatch):
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.run_state import load_run_state
+
+    (home, claim, _, _, forge, _), _, _, events = terminal_rig
+    with monkeypatch.context() as patch:
+        patch.setattr(ChainlinkClaims, "release_issue", lambda *a: False)
+        result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "refused" and "release unconfirmed" in result.reason
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert load_run_state(home, claim.issue_id) is not None
+    assert not any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
+    assert "worklink:ci-runner-starved" in forge.labels
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_release_guard_mutant(terminal_rig, monkeypatch):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+           "if not terminal_release():", "if False:")
+    with pytest.raises(AssertionError):
+        await test_resume_merged_retains_checkpoint_until_release_confirmed(terminal_rig, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_partial_label_failure_does_not_strand_checkpoint(terminal_rig, monkeypatch):
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+
+    (home, claim, _, _, forge, _), _, _, events = terminal_rig
+
+    def transition(*args, **kwargs):
+        forge.labels.clear()
+        raise RuntimeError("label write unavailable")
+
+    monkeypatch.setattr(ChainlinkClaims, "transition_issue", transition)
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "completed" and "label write unavailable" in result.reason
+    assert not ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert not forge.locks
+    assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_resume_merged_allows_normal_checkout_cleanup(terminal_rig, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from mimir_cultivate.worklink import autonomy
+
+    (home, _, _, _, _, _), _, _, _ = terminal_rig
+    await test_resume_merged_finalizes_authorized_head(terminal_rig, "ci_waiting")
+
+    @contextmanager
+    def interlock(*args, **kwargs):
+        yield True
+
+    monkeypatch.setattr(autonomy, "factory_checkout_interlock", interlock)
+    monkeypatch.setattr(autonomy, "list_factory_records", lambda *a, **kw: SimpleNamespace(records=[], failures=[]))
+    monkeypatch.setattr(autonomy, "_report_reclaimed_attempt", lambda *a: False)
+    monkeypatch.setattr(autonomy, "_prune_preserved_for_closed_issues", lambda *a, **kw: None)
+    monkeypatch.setattr(autonomy, "prune_attempt_checkouts",
+        lambda repo, **kw: [] if kw["is_active"](home) else [home])
+    assert autonomy.prune_stale_attempt_checkouts_for_home(home, repo=home) == [home]
+
+
+@pytest.mark.asyncio
+async def test_reaper_corrupt_checkpoint_does_not_block_merged_sibling(terminal_rig):
+    (home, claim, _, _, _, _), _, _, events = terminal_rig
+    corrupt = ci_recovery.checkpoint_path(home, claim.issue_id).with_name("bad-name.json")
+    corrupt.write_text("{")
+    await ci_recovery.resume_for_home(home)
+    assert not ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert corrupt.exists()
+    assert sum(name == "worklink_ci_resume_refused" for name, _ in events) == 1
+    assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
 
 
 @pytest.mark.asyncio

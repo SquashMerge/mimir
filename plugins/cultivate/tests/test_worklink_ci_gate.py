@@ -726,7 +726,7 @@ async def test_reaper_snapshot_binding_mutant(tmp_path, monkeypatch):
     from test_ci_live_guards import mutate
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
         "live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)",
-        'from .ci_gate import CIResult\n        live = CIResult("runner_starved", "cached starvation verdict")')
+        'from .ci_gate import CIResult\n            live = CIResult("runner_starved", "cached starvation verdict")')
     with pytest.raises(AssertionError):
         await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted", "green")
 
