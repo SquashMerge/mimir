@@ -35,6 +35,7 @@ the same debounce window. Tests reset module state via
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -413,22 +414,49 @@ async def _git(
             await asyncio.sleep(delay)
 
 
+def _same_uid_non_git_process(process: Path, process_uid: int, lock_uid: int) -> bool:
+    """Narrow fallback for a denied cwd/fd probe, never a quiescence proof."""
+    if process_uid != lock_uid or lock_uid != os.geteuid():
+        return False
+    try:
+        # Linux comm is at most 15 bytes plus newline. Bound the read and fail
+        # closed on missing, unreadable, empty, truncated or malformed identity.
+        with (process / "comm").open("rb") as stream:
+            raw = stream.read(17)
+    except OSError:
+        return False
+    if not (2 <= len(raw) <= 16 and raw.endswith(b"\n")):
+        return False
+    name = raw[:-1]
+    if not all(33 <= char <= 126 for char in name):
+        return False
+    # Include dashed Git helper executables, not arbitrary substring matches.
+    return name != b"git" and not name.startswith(b"git-")
+
+
 def _home_repo_has_live_users(
     home: Path, lock_stat: os.stat_result, *, proc_root: Path = Path("/proc"),
 ) -> bool:
-    """Conservative Linux cwd/fd probe, not a process-name or PID-file guess.
+    """Conservative Linux cwd/fd probe with a narrow denied-access name heuristic.
 
-    Same-uid or unknown-owner inspection failures refuse recovery. For a lock
-    owned by our effective uid, PermissionError on a verified foreign-uid
-    process is tolerated per cwd/fd entry; all readable evidence is still
-    checked. This permits unprivileged recovery beside container init/root
-    processes, but is NOT proof of quiescence: an unreadable foreign-uid process
-    could hold the lock (including via privilege changes or fd passing). We
-    accept that residual risk only on the home recovery path, after the stale
-    age bound and two unchanged observations, never for fresh locks. Other IO
-    failures still refuse recovery. Disappearing processes/fds are normal; a
-    process without a cwd can still hold the lock. Include this process,
-    non-git processes, and cwd subdirectories of home.
+    Unknown-owner inspection failures refuse recovery. For a lock owned by our
+    effective uid, PermissionError on a verified foreign-uid process is tolerated
+    per cwd/fd entry; all readable evidence is still checked. This permits
+    unprivileged recovery beside container init/root processes, but is NOT proof
+    of quiescence: an unreadable foreign-uid process could hold the lock
+    (including via privilege changes or fd passing).
+
+    Same-uid EACCES is tolerated only with a readable, nonempty comm
+    identifying a non-git process. This admits hardened, non-dumpable agent
+    processes: ordinary exec of git resets dumpability, making the writer
+    inspectable. Git/git-* or unavailable identities still refuse recovery.
+    Names are not ownership proof: a renamed/non-dumpable writer, non-git writer,
+    inherited/passed fd or exec race can defeat this heuristic. We accept these
+    residual risks only on the home recovery path after the stale age bound and
+    two unchanged observations, never for fresh locks. Readable cwd/fd ownership
+    always blocks, including for non-git processes; other IO failures still
+    refuse recovery. Disappearing processes/fds are normal; a process without
+    a cwd can still hold the lock. Include this process and home subdirectories.
     """
     process_id = "unknown"
     operation = "resolve-home"
@@ -458,8 +486,11 @@ def _home_repo_has_live_users(
                 cwd = (process / "cwd").resolve(strict=True)
             except FileNotFoundError:
                 pass
-            except PermissionError:
-                if not foreign_uid:
+            except PermissionError as exc:
+                if not foreign_uid and (
+                    exc.errno != errno.EACCES
+                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                ):
                     log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
                               process_id, process_uid, operation)
                     return True
@@ -473,8 +504,11 @@ def _home_repo_has_live_users(
                 descriptors = list((process / "fd").iterdir())
             except FileNotFoundError:
                 continue
-            except PermissionError:
-                if not foreign_uid:
+            except PermissionError as exc:
+                if not foreign_uid and (
+                    exc.errno != errno.EACCES
+                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                ):
                     log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
                               process_id, process_uid, operation)
                     return True
@@ -485,8 +519,11 @@ def _home_repo_has_live_users(
                     opened = descriptor.stat()
                 except FileNotFoundError:
                     continue
-                except PermissionError:
-                    if not foreign_uid:
+                except PermissionError as exc:
+                    if not foreign_uid and (
+                        exc.errno != errno.EACCES
+                        or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                    ):
                         log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
                                   process_id, process_uid, operation)
                         return True
@@ -525,7 +562,7 @@ def _same_lock(left: os.stat_result, right: os.stat_result) -> bool:
 async def _recover_stale_home_lock(*, home: Path, turn_id: str) -> bool:
     """Recover an old, stable home lock with no observed users, under the home lock.
 
-    See _home_repo_has_live_users for the unreadable foreign-uid residual risk.
+    See _home_repo_has_live_users for unreadable-process residual risks.
     """
     def observe() -> os.stat_result | None:
         try:
@@ -671,8 +708,9 @@ async def _report_commit_failure(
 
         recovery = (
             "Automatic recovery only removes old, unchanged index locks with no "
-            "observed home/lock users; unreadable foreign-uid processes may be "
-            "excluded for our own locks. Inspect live writers "
+            "observed home/lock users; foreign-uid permission denials and same-uid "
+            "EACCES with a readable non-git comm may be excluded for our own locks "
+            "(residual unreadable-writer risk). Inspect live writers "
             "and permissions before manually clearing a lock; otherwise fix the "
             "reported git/hook/identity/disk error. The next turn retries the commit."
         )

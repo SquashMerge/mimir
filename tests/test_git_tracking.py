@@ -23,6 +23,7 @@ subprocess-wrapper code path is exercised. A monkeypatched
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -1728,6 +1729,144 @@ async def test_foreign_uid_permission_denied_does_not_hide_same_uid_owner(
     ) is (owner is None)
     assert lock.exists() is (owner is not None)
     assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_entry", ["both", "cwd", "fd", "descriptor"])
+@pytest.mark.parametrize("identity", [
+    b"mimir\n", b"python3\n", b"git\n", b"git-upload-pack\n",
+    b"", b"\n", b"missing-newline", b"x" * 16 + b"\n", b"bad\x00name\n",
+    "unreadable", "missing",
+])
+async def test_same_uid_denied_process_requires_readable_non_git_identity(
+    home_repo, home_lock_probe, monkeypatch, denied_entry, identity, caplog,
+):
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
+    lock = _old_home_lock(home_repo)
+    pid = home_lock_probe
+    comm = pid / "comm"
+    if isinstance(identity, bytes):
+        comm.write_bytes(identity)
+    (pid / "fd/7").symlink_to(lock)
+    real_resolve, real_iterdir, real_stat, real_open = (
+        Path.resolve, Path.iterdir, Path.stat, Path.open,
+    )
+    denied = set()
+    comm_reads = []
+
+    def resolve(path, *args, **kwargs):
+        if path == pid / "cwd" and denied_entry in {"both", "cwd"}:
+            denied.add("cwd")
+            raise PermissionError(errno.EACCES, "private cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    def iterdir(path):
+        if path == pid / "fd" and denied_entry in {"both", "fd"}:
+            denied.add("fd")
+            raise PermissionError(errno.EACCES, "private fd")
+        return real_iterdir(path)
+
+    def stat(path, *args, **kwargs):
+        if path == pid / "fd/7" and denied_entry == "descriptor":
+            denied.add("descriptor")
+            raise PermissionError(errno.EACCES, "private descriptor")
+        return real_stat(path, *args, **kwargs)
+
+    def open_comm(path, *args, **kwargs):
+        if path == comm:
+            comm_reads.append(path)
+            if identity == "unreadable":
+                raise PermissionError(errno.EACCES, "private identity")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "open", open_comm)
+    # With cwd denied only, the readable lock fd must still block recovery.
+    # An eligible identity excuses only denied evidence, not readable ownership.
+    recovered = identity in (b"mimir\n", b"python3\n") and denied_entry != "cwd"
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="same-uid-denied",
+    ) is recovered
+    assert lock.exists() is not recovered
+    assert comm_reads and denied  # prove the fallback actually ran
+    if recovered:
+        assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+    assert "private identity" not in caplog.text
+    assert "python3" not in caplog.text and "mimir\n" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "cwd", "fd"])
+async def test_same_uid_denied_non_git_does_not_hide_later_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner,
+):
+    lock = _old_home_lock(home_repo)
+    denied_pid = home_lock_probe
+    (denied_pid / "comm").write_text("mimir\n")
+    writer = denied_pid.parent / "456"
+    writer.mkdir()
+    (writer / "comm").write_text("git\n")
+    (writer / "cwd").symlink_to(home_repo if owner == "cwd" else tmp_path)
+    (writer / "fd").mkdir()
+    if owner == "fd":
+        (writer / "fd/7").symlink_to(lock)
+    real_resolve, real_iterdir = Path.resolve, Path.iterdir
+    inspected = set()
+
+    def resolve(path, *args, **kwargs):
+        if path == denied_pid / "cwd":
+            inspected.add("denied-cwd")
+            raise PermissionError(errno.EACCES, "private cwd")
+        if path == writer / "cwd":
+            inspected.add("writer-cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    def iterdir(path):
+        if path == denied_pid.parent:
+            return iter([denied_pid, writer])
+        if path == denied_pid / "fd":
+            inspected.add("denied-fd")
+            raise PermissionError(errno.EACCES, "private fd")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="later-owner",
+    ) is (owner is None)
+    assert lock.exists() is (owner is not None)
+    assert inspected == {"denied-cwd", "denied-fd", "writer-cwd"}
+
+
+@pytest.mark.parametrize("failure", ["unknown-owner", "other-lock-owner", "io", "eperm"])
+def test_non_git_identity_does_not_excuse_other_uncertainty(
+    home_repo, home_lock_probe, monkeypatch, failure,
+):
+    lock = _old_home_lock(home_repo)
+    (home_lock_probe / "comm").write_text("mimir\n")
+    real_stat, real_resolve = Path.stat, Path.resolve
+
+    def stat(path, *args, **kwargs):
+        if path == home_lock_probe and failure == "unknown-owner":
+            raise PermissionError(errno.EACCES, "unknown owner")
+        return real_stat(path, *args, **kwargs)
+
+    def resolve(path, *args, **kwargs):
+        if path == home_lock_probe / "cwd":
+            if failure == "io":
+                raise OSError(errno.EIO, "inspection failed")
+            code = errno.EPERM if failure == "eperm" else errno.EACCES
+            raise PermissionError(code, "private cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    snapshot = lock.stat()
+    if failure == "other-lock-owner":
+        snapshot = SimpleNamespace(st_uid=os.geteuid() + 1)
+    assert git_tracking._home_repo_has_live_users(home_repo, snapshot)
 
 
 @pytest.mark.parametrize("owner", ["cwd", "fd"])
