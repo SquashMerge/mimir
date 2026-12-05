@@ -35,10 +35,13 @@ the same debounce window. Tests reset module state via
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import logging
 import os
 import random
 import signal
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,6 +81,7 @@ class _IndexLockEpisode:
 
 
 _index_lock_episodes: dict[str, _IndexLockEpisode] = {}
+_commit_failure_states: dict[str, dict[str, Any]] = {}
 
 # Retry schedule after a push failure. Tests monkeypatch this.
 PUSH_RETRY_DELAYS: tuple[float, ...] = (300.0, 900.0, 2700.0)  # 5m, 15m, 45m
@@ -127,6 +131,10 @@ COMMAND_TIMEOUT_SECONDS = 10.0
 INDEX_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.15, 0.35)
 INDEX_LOCK_RETRY_JITTER_SECONDS = 0.025
 INDEX_LOCK_STALE_SECONDS = 10 * 60
+INDEX_LOCK_OBSERVATION_SECONDS = 0.1
+COMMIT_FAILURE_ALERT_COUNT = 3
+COMMIT_FAILURE_ALERT_SECONDS = 30 * 60
+COMMIT_FAILURE_REALERT_SECONDS = 24 * 60 * 60
 _INDEX_TOUCHING_SUBCOMMANDS = frozenset({"add", "commit", "fetch", "pull", "reset"})
 _INDEX_LOCK_COLLISION_MARKERS = (
     "file exists",
@@ -168,6 +176,7 @@ def reset_module_state() -> None:
     _push_debounce_locks.clear()
     _proposal_cleanup_skip_reasons.clear()
     _index_lock_episodes.clear()
+    _commit_failure_states.clear()
 
 
 # ─── git error type + subprocess wrapper ─────────────────────────────
@@ -375,9 +384,8 @@ async def _git(
 
     Raises ``GitError`` on non-zero exit or ``asyncio.TimeoutError`` on
     timeout. Only rc=128 index-lock collisions on index-touching commands are
-    retried; every other failure is raised immediately. This helper never
-    deletes ``index.lock``: stale-lock removal remains an operator-approved
-    recovery action because an mtime/process-name probe cannot prove ownership.
+    retried; every other failure is raised immediately. This generic helper
+    never deletes locks; only the per-turn home add/commit path may recover one.
     """
     attempts = 0
     while True:
@@ -404,6 +412,327 @@ async def _git(
             if INDEX_LOCK_RETRY_JITTER_SECONDS > 0:
                 delay += random.uniform(0.0, INDEX_LOCK_RETRY_JITTER_SECONDS)
             await asyncio.sleep(delay)
+
+
+def _same_uid_non_git_process(process: Path, process_uid: int, lock_uid: int) -> bool:
+    """Narrow fallback for a denied cwd/fd probe, never a quiescence proof."""
+    if process_uid != lock_uid or lock_uid != os.geteuid():
+        return False
+    try:
+        # Linux comm is at most 15 bytes plus newline. Bound the read and fail
+        # closed on missing, unreadable, empty, truncated or malformed identity.
+        with (process / "comm").open("rb") as stream:
+            raw = stream.read(17)
+    except OSError:
+        return False
+    if not (2 <= len(raw) <= 16 and raw.endswith(b"\n")):
+        return False
+    name = raw[:-1]
+    if not all(33 <= char <= 126 for char in name):
+        return False
+    # Include dashed Git helper executables, not arbitrary substring matches.
+    return name != b"git" and not name.startswith(b"git-")
+
+
+def _home_repo_has_live_users(
+    home: Path, lock_stat: os.stat_result, *, proc_root: Path = Path("/proc"),
+) -> bool:
+    """Conservative Linux cwd/fd probe with a narrow denied-access name heuristic.
+
+    Unknown-owner inspection failures refuse recovery. For a lock owned by our
+    effective uid, PermissionError on a verified foreign-uid process is tolerated
+    per cwd/fd entry; all readable evidence is still checked. This permits
+    unprivileged recovery beside container init/root processes, but is NOT proof
+    of quiescence: an unreadable foreign-uid process could hold the lock
+    (including via privilege changes or fd passing).
+
+    Same-uid EACCES is tolerated only with a readable, nonempty comm
+    identifying a non-git process. This admits hardened, non-dumpable agent
+    processes: ordinary exec of git resets dumpability, making the writer
+    inspectable. Git/git-* or unavailable identities still refuse recovery.
+    Names are not ownership proof: a renamed/non-dumpable writer, non-git writer,
+    inherited/passed fd or exec race can defeat this heuristic. We accept these
+    residual risks only on the home recovery path after the stale age bound and
+    two unchanged observations, never for fresh locks. Readable cwd/fd ownership
+    always blocks, including for non-git processes; other IO failures still
+    refuse recovery. Disappearing processes/fds are normal; a process without
+    a cwd can still hold the lock. Include this process and home subdirectories.
+    """
+    process_id = "unknown"
+    operation = "resolve-home"
+    try:
+        home = home.resolve(strict=True)
+        operation = "list-processes"
+        processes = list(proc_root.iterdir())
+        if not any(process.name.isdecimal() for process in processes):
+            log.debug("Home lock recovery refused: no numeric process entries")
+            return True  # unavailable/non-proc mount: cannot prove quiescence
+        for process in processes:
+            if not process.name.isdecimal():
+                continue
+            process_id = process.name
+            operation = "stat-process-owner"
+            try:
+                process_uid = process.stat().st_uid
+            except FileNotFoundError:
+                continue
+            # Unknown ownership fails closed via the outer handler. Only our
+            # own locks admit the foreign-uid PermissionError exception.
+            foreign_uid = (
+                lock_stat.st_uid == os.geteuid() and process_uid != lock_stat.st_uid
+            )
+            operation = "resolve-cwd"
+            try:
+                cwd = (process / "cwd").resolve(strict=True)
+            except FileNotFoundError:
+                pass
+            except PermissionError as exc:
+                if not foreign_uid and (
+                    exc.errno != errno.EACCES
+                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                ):
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                              process_id, process_uid, operation)
+                    return True
+            else:
+                if cwd == home or home in cwd.parents:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s cwd uses home",
+                              process_id, process_uid)
+                    return True
+            operation = "list-fds"
+            try:
+                descriptors = list((process / "fd").iterdir())
+            except FileNotFoundError:
+                continue
+            except PermissionError as exc:
+                if not foreign_uid and (
+                    exc.errno != errno.EACCES
+                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                ):
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                              process_id, process_uid, operation)
+                    return True
+                continue
+            for descriptor in descriptors:
+                operation = "stat-fd"
+                try:
+                    opened = descriptor.stat()
+                except FileNotFoundError:
+                    continue
+                except PermissionError as exc:
+                    if not foreign_uid and (
+                        exc.errno != errno.EACCES
+                        or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
+                    ):
+                        log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
+                                  process_id, process_uid, operation)
+                        return True
+                    continue
+                if (opened.st_dev, opened.st_ino) == (lock_stat.st_dev, lock_stat.st_ino):
+                    log.debug("Home lock recovery refused: pid=%s uid=%s fd holds lock",
+                              process_id, process_uid)
+                    return True
+    except (OSError, RuntimeError) as exc:
+        # Deliberately omit exception text and discovered paths: diagnostics
+        # need the refusal category, not arbitrary process-controlled strings.
+        log.debug("Home lock recovery refused: pid=%s operation=%s error=%s errno=%s",
+                  process_id, operation, type(exc).__name__, getattr(exc, "errno", None))
+        return True
+    return False
+
+
+def _lock_snapshot(home: Path) -> os.stat_result:
+    # Do not follow a .git indirection into another checkout or a lock symlink.
+    if not stat.S_ISDIR((home / ".git").lstat().st_mode):
+        raise OSError("home .git is not a directory")
+    snapshot = (home / ".git" / "index.lock").lstat()
+    if not stat.S_ISREG(snapshot.st_mode):
+        raise OSError("home index.lock is not a regular file")
+    return snapshot
+
+
+def _same_lock(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev, left.st_ino, left.st_size, left.st_mtime_ns, left.st_ctime_ns,
+    ) == (
+        right.st_dev, right.st_ino, right.st_size, right.st_mtime_ns, right.st_ctime_ns,
+    )
+
+
+async def _recover_stale_home_lock(*, home: Path, turn_id: str) -> bool:
+    """Recover an old, stable home lock with no observed users, under the home lock.
+
+    See _home_repo_has_live_users for unreadable-process residual risks.
+    """
+    def observe() -> os.stat_result | None:
+        try:
+            snapshot = _lock_snapshot(home)
+            if time.time() - snapshot.st_mtime < INDEX_LOCK_STALE_SECONDS:
+                return None
+            if _home_repo_has_live_users(home, snapshot):
+                return None
+            return snapshot
+        except OSError:
+            return None
+
+    first = await asyncio.to_thread(observe)
+    if first is None:
+        return False
+    await asyncio.sleep(INDEX_LOCK_OBSERVATION_SECONDS)
+
+    def remove_if_unchanged() -> bool:
+        second = observe()
+        if second is None or not _same_lock(first, second):
+            return False
+        try:
+            # Recheck identity after the process scan. Do not yield between
+            # this check and unlink; a replaced/rewritten lock is not ours.
+            if not _same_lock(second, _lock_snapshot(home)):
+                return False
+            (home / ".git" / "index.lock").unlink()
+        except OSError:
+            return False
+        return True
+
+    if not await asyncio.to_thread(remove_if_unchanged):
+        return False
+    await log_event(
+        "git_stale_lock_recovered", turn_id=turn_id,
+        path=str(home / ".git" / "index.lock"),
+        age_seconds=round(time.time() - first.st_mtime, 1), size=first.st_size,
+    )
+    return True
+
+
+async def _home_commit_git(*args: str, home: Path, turn_id: str) -> GitResult:
+    """Preserve normal retries, then allow just one post-recovery attempt."""
+    try:
+        return await _git(*args, cwd=home)
+    except GitError as exc:
+        if (
+            args[0] not in {"add", "commit"}
+            or not _is_index_lock_collision(
+                returncode=exc.returncode, stderr=exc.stderr, args=args,
+            )
+            or not await _recover_stale_home_lock(home=home, turn_id=turn_id)
+        ):
+            raise
+        try:
+            return await _git_once(*args, cwd=home, timeout=COMMAND_TIMEOUT_SECONDS)
+        except GitError as retry_exc:
+            raise GitError(
+                retry_exc.returncode, retry_exc.stderr, retry_exc.cmd,
+                stdout=retry_exc.stdout, attempts=exc.attempts + 1,
+            ) from retry_exc
+
+
+def _commit_health_state(home: Path) -> tuple[Path, dict[str, Any]]:
+    # Git metadata is neither staged nor subject to the home's allowlist.
+    path = home / ".git" / "mimir-commit-health.json"
+    key = _home_key(home)
+    if key in _commit_failure_states:
+        return path, _commit_failure_states[key]
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("invalid home commit health state")
+    except FileNotFoundError:
+        state = {}
+    except (OSError, ValueError):
+        log.warning("Could not read home git commit health state", exc_info=True)
+        state = {}
+    _commit_failure_states[key] = state
+    return path, state
+
+
+def _update_commit_health(
+    home: Path, *, failed: bool, turn_id: str = "", notified: bool = False,
+) -> dict[str, Any]:
+    from ._atomic import atomic_write_json
+
+    path, state = _commit_health_state(home)
+    previous = state.copy()
+    now = time.time()
+    if notified:
+        state["last_alert"] = now
+    elif failed:
+        if state.get("last_turn") != turn_id:
+            state["count"] = state.get("count", 0) + 1
+            state.setdefault("first_failure", now)
+            state["last_turn"] = turn_id
+    else:
+        # Retain the daily limit even across successful turns and restarts.
+        state = {"last_alert": state["last_alert"]} if "last_alert" in state else {}
+    _commit_failure_states[_home_key(home)] = state
+    if state != previous:
+        try:
+            atomic_write_json(path, state)
+        except OSError:
+            # Disk-full/permission errors can be the cause of the Git failure.
+            # Still alert and deduplicate in memory while persistence is broken.
+            log.warning("Could not persist home git commit health state", exc_info=True)
+    return state
+
+
+async def _clear_commit_failures(home: Path) -> None:
+    try:
+        await asyncio.to_thread(_update_commit_health, home, failed=False)
+    except (OSError, ValueError, TypeError):
+        log.warning("Could not reset home git commit failure state", exc_info=True)
+
+
+async def _report_commit_failure(
+    *, home: Path, turn_id: str, stage: str, exc: BaseException,
+) -> None:
+    error = _short_err(exc)
+    await log_event(
+        "git_commit_failed", stage=stage, turn_id=turn_id, error=error,
+        attempts=getattr(exc, "attempts", 1),
+    )
+    await _record_index_lock_block(
+        home=home, turn_id=turn_id, operation="commit", exc=exc,
+    )
+    try:
+        state = await asyncio.to_thread(
+            _update_commit_health, home, failed=True, turn_id=turn_id,
+        )
+        now = time.time()
+        if (
+            state["count"] < COMMIT_FAILURE_ALERT_COUNT
+            and now - state["first_failure"] < COMMIT_FAILURE_ALERT_SECONDS
+        ):
+            return
+        if now - state.get("last_alert", float("-inf")) < COMMIT_FAILURE_REALERT_SECONDS:
+            return
+        from .tools.operator_alert import send_operator_notice
+
+        recovery = (
+            "Automatic recovery only removes old, unchanged index locks with no "
+            "observed home/lock users; foreign-uid permission denials and same-uid "
+            "EACCES with a readable non-git comm may be excluded for our own locks "
+            "(residual unreadable-writer risk). Inspect live writers "
+            "and permissions before manually clearing a lock; otherwise fix the "
+            "reported git/hook/identity/disk error. The next turn retries the commit."
+        )
+        delivered = await asyncio.wait_for(
+            send_operator_notice(
+                f"Home git versioning is failing in {home} "
+                f"({state['count']} consecutive failed turns, stage={stage}). "
+                f"Cause: {error}\nRecovery: {recovery}"
+            ),
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+        if not delivered:
+            raise RuntimeError("operator alert destination unavailable")
+        await asyncio.to_thread(_update_commit_health, home, failed=True, notified=True)
+        await log_event("git_commit_failure_alert", turn_id=turn_id, error=error)
+    except Exception as alert_exc:
+        # A missing destination/failed send must not masquerade as delivery.
+        # Leave it eligible for another attempt on the next failed turn.
+        log.warning("Home git failure alert unavailable: %s", _short_err(alert_exc))
+        await log_event(
+            "git_commit_failure_alert_failed", turn_id=turn_id, error=_short_err(alert_exc),
+        )
 
 
 async def _record_index_lock_block(
@@ -588,11 +917,12 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     try:
         result = await _git("status", "--porcelain", cwd=home)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
-        await log_event(
-            "git_commit_failed", stage="status", turn_id=turn_id, error=_short_err(exc),
+        await _report_commit_failure(
+            home=home, stage="status", turn_id=turn_id, exc=exc,
         )
         return False
     if not result.stdout.strip():
+        await _clear_commit_failures(home)
         return False  # no-op fast path; do NOT schedule a push.
 
     porcelain = result.stdout
@@ -601,18 +931,14 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     # per-turn auto-commit. Exclude them even when already tracked; unstage any
     # pre-staged changes without changing the worktree or approved HEAD blobs.
     try:
-        await _git("add", "-A", "--", ".", ":(top,exclude)state/social-outbox", cwd=home)
+        await _home_commit_git(
+            "add", "-A", "--", ".", ":(top,exclude)state/social-outbox",
+            home=home, turn_id=turn_id,
+        )
         await _git("reset", "-q", "HEAD", "--", "state/social-outbox", cwd=home)
     except (GitError, asyncio.TimeoutError, OSError) as exc:
-        await _record_index_lock_block(
-            home=home, turn_id=turn_id, operation="commit", exc=exc,
-        )
-        await log_event(
-            "git_commit_failed",
-            stage="add",
-            turn_id=turn_id,
-            error=_short_err(exc),
-            attempts=getattr(exc, "attempts", 1),
+        await _report_commit_failure(
+            home=home, stage="add", turn_id=turn_id, exc=exc,
         )
         return False
 
@@ -629,7 +955,7 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
     if summary:
         msg = f"{msg}\n\n{summary}"
     try:
-        await _git("commit", "-m", msg, cwd=home)
+        await _home_commit_git("commit", "-m", msg, home=home, turn_id=turn_id)
     except GitError as exc:
         # "nothing to commit" / "no changes added" / "working tree clean" is a
         # soft no-op (everything staged got gitignored, or only embedded-repo
@@ -644,28 +970,19 @@ async def _stage_and_commit(*, turn_id: str, trigger: str, home: Path) -> bool:
                 "working tree clean",
             )
         ):
+            await _clear_commit_failures(home)
             return False
-        await log_event(
-            "git_commit_failed",
-            stage="commit",
-            turn_id=turn_id,
-            error=_short_err(exc),
-            attempts=getattr(exc, "attempts", 1),
-        )
-        await _record_index_lock_block(
-            home=home, turn_id=turn_id, operation="commit", exc=exc,
+        await _report_commit_failure(
+            home=home, stage="commit", turn_id=turn_id, exc=exc,
         )
         return False
     except (asyncio.TimeoutError, OSError) as exc:
-        await log_event(
-            "git_commit_failed",
-            stage="commit",
-            turn_id=turn_id,
-            error=_short_err(exc),
-            attempts=getattr(exc, "attempts", 1),
+        await _report_commit_failure(
+            home=home, stage="commit", turn_id=turn_id, exc=exc,
         )
         return False
     await _recover_index_lock_episode(home=home, turn_id=turn_id)
+    await _clear_commit_failures(home)
     return True
 
 

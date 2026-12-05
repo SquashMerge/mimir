@@ -268,7 +268,8 @@ def test_selected_provider_registers_its_coding_resources() -> None:
     repository = {tool.name for tool in REPO_TOOLS}
     forge = {tool.name for tool in FORGE_TOOLS}
     packages = {tool.name for tool in PACKAGE_TOOLS}
-    assert len(repository) == 20
+    assert len(repository) == 21
+    assert "repo_exec" in repository
     assert "repo_delete_paths" in repository
     assert "repo_format" in repository
     assert len(forge) == 22
@@ -278,7 +279,7 @@ def test_selected_provider_registers_its_coding_resources() -> None:
     with pytest.raises(KeyError):
         core_runtime_names("coding")
     coding = {"spawn_open_code", "worklink_run", "worklink_resume"} | repository | forge | packages
-    assert len(coding) == 46
+    assert len(coding) == 47
     owned = coding | TRACKER_TOOL_NAMES
     assert len(TRACKER_TOOL_NAMES) == 3
     assert {name for name, tool in manager.policy.tools.items() if tool.owner == "cultivate"} == owned

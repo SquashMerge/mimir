@@ -44,7 +44,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v24-repo-format"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v25-repo-exec"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -253,6 +253,10 @@ def _drop_launch_worker(checkout_fd: int, home: Path, operation: str, environmen
         from .format_worker import restrict_formatter
 
         restrict_formatter(checkout_fd, home, environment)
+    if operation == "launch_repo_exec":
+        from .format_worker import restrict_pr_execution
+
+        restrict_pr_execution(checkout_fd, home, environment)
     # Never write inside a worker-owned scratch parent while privileged. This
     # marker is supplied only for gates with explicitly configured scratch.
     scratch = environment.get("WORKLINK_GATE_SCRATCH")
@@ -1508,7 +1512,7 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     retirement = request["retirement"]
     if not isinstance(retirement, str) or retirement not in {"process", "contained_process_tree"}:
         raise RuntimeError("unknown worker retirement policy")
-    formatting = request.get("op") == "launch_format"
+    formatting = request.get("op") in {"launch_format", "launch_repo_exec"}
     if formatting and (request["home_projection_profile"] != "none" or request["projections"]
                        or retirement != "contained_process_tree"):
         raise RuntimeError("formatter requires credential-free process-tree containment")
@@ -1531,6 +1535,11 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             raise RuntimeError("worker output FD must be a regular file")
     command = _validate_command(request)
     environment = _validate_environment(request["env"])
+    if request.get("op") == "launch_repo_exec" and {
+        "GH_TOKEN", "GITHUB_TOKEN", "MIMIR_HOME", "OPENCODE_CONFIG", "CLAUDE_CONFIG_DIR",
+        "WORKLINK_JOB_AUTH", "WORKLINK_JOB_SOCKET", "WORKLINK_LEASE_AUTH", "WORKLINK_LEASE_SOCKET",
+    }.intersection(environment):
+        raise RuntimeError("repo_exec refuses controller credentials")
     if request["home_projection_profile"] == "claude_leaf" and {
         "GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY",
     }.intersection(environment):
@@ -1555,6 +1564,7 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     proc: subprocess.Popen[bytes] | _FactoryProcess | None = None
     supervisor_parent = supervisor_child = None
     control_pipes = []
+    reclaim_pending = formatting
     try:
         if path_addressed:
             fds.insert(0, _open_factory_checkout(request, for_launch=True) if factory else _open_path_checkout(request))
@@ -1652,6 +1662,7 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             from .format_worker import reclaim_format_checkout
 
             reclaim_format_checkout(fds[0], format_mode)
+            reclaim_pending = False
         with _jobs_lock:
             # Publish the tombstone atomically with removal, before home cleanup
             # or terminal delivery can delay controller-side collection.
@@ -1689,6 +1700,10 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
                 channel.close()
         for pipe in control_pipes:
             pipe.close()
+        if reclaim_pending:
+            from .format_worker import reclaim_format_checkout
+
+            reclaim_format_checkout(fds[0], format_mode)
         if home != Path():
             _cleanup_home(home)
 
@@ -1864,7 +1879,7 @@ def handle_connection(connection: socket.socket) -> None:
         if request.get("op") in {"session_create", "session_observe", "session_cancel", "session_release", "session_tree_activity",
                                  "session_rearm", "session_release_quiescent", "session_resume"}:
             _handle_session(connection, request, fds)
-        elif request.get("op") in {"launch", "launch_path", "launch_format"}:
+        elif request.get("op") in {"launch", "launch_path", "launch_format", "launch_repo_exec"}:
             _handle_launch(connection, request, fds)
         elif request.get("op") in {"launch_factory", "launch_factory_control"}:
             _handle_launch_factory(connection, request, fds)

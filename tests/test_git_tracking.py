@@ -23,6 +23,7 @@ subprocess-wrapper code path is exercised. A monkeypatched
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -1381,6 +1382,8 @@ async def test_stale_index_lock_episode_emits_once_recovers_and_can_recur(
 ) -> None:
     lock_path = home_repo / ".git" / "index.lock"
     lock_path.write_bytes(b"owner marker")
+    # This episode remains blocked: a live user forbids automatic recovery.
+    monkeypatch.setattr(git_tracking, "_home_repo_has_live_users", lambda *a: True)
     monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_DELAYS", (0.0,))
     monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_JITTER_SECONDS", 0.0)
 
@@ -1451,6 +1454,7 @@ async def test_stale_index_lock_counts_blocked_pulls_and_commits(
 ) -> None:
     lock_path = home_repo / ".git" / "index.lock"
     lock_path.write_bytes(b"owner")
+    monkeypatch.setattr(git_tracking, "_home_repo_has_live_users", lambda *a: True)
     monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_DELAYS", (0.0,))
     monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_JITTER_SECONDS", 0.0)
 
@@ -1478,6 +1482,656 @@ async def test_stale_index_lock_counts_blocked_pulls_and_commits(
     assert stale[0]["blocked_commits"] == 1
     assert stale[0]["blocked_pulls"] == 1
     assert lock_path.read_bytes() == b"owner"
+
+
+@pytest.fixture
+def home_lock_probe(home_repo, tmp_path, monkeypatch):
+    """Own the complete process view; never depend on the test runner's cwd."""
+    from functools import partial
+
+    proc = tmp_path / "proc"
+    pid = proc / "123"
+    pid.mkdir(parents=True)
+    (pid / "cwd").symlink_to(tmp_path, target_is_directory=True)
+    (pid / "fd").mkdir()
+    monkeypatch.setattr(
+        git_tracking, "_home_repo_has_live_users",
+        partial(git_tracking._home_repo_has_live_users, proc_root=proc),
+    )
+    monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(git_tracking, "INDEX_LOCK_RETRY_JITTER_SECONDS", 0.0)
+    monkeypatch.setattr(git_tracking, "INDEX_LOCK_OBSERVATION_SECONDS", 0.0)
+    return pid
+
+
+def _old_home_lock(home, content=b""):
+    lock = home / ".git" / "index.lock"
+    lock.write_bytes(content)
+    old = time.time() - git_tracking.INDEX_LOCK_STALE_SECONDS - 10
+    os.utime(lock, (old, old))
+    return lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["add", "commit"])
+@pytest.mark.parametrize("content", [b"", b"unchanged abandoned index"])
+async def test_stale_home_lock_recovery_commits(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, stage, content,
+):
+    real_once = git_tracking._git_once
+    attempts = 0
+    lock = home_repo / ".git" / "index.lock"
+    outbox = home_repo / "state/social-outbox"
+    outbox.mkdir(parents=True)
+    (outbox / "unreviewed.md").write_text("must not commit\n")
+    (home_repo / "README.md").write_text("durable turn\n")
+
+    async def observe(*args, **kwargs):
+        nonlocal attempts
+        assert kwargs["cwd"] == home_repo
+        if args[0] == stage:
+            if attempts == 0:
+                _old_home_lock(home_repo, content)
+            attempts += 1
+        return await real_once(*args, **kwargs)
+
+    monkeypatch.setattr(git_tracking, "_git_once", observe)
+    await git_tracking.commit_turn_changes(
+        home=home_repo, turn_id="stale-recovery", trigger="test",
+    )
+    assert attempts == 5  # four existing attempts plus exactly one recovery retry
+    assert not lock.exists()
+    events = _read_events(tmp_path)
+    recovered = [e for e in events if e["type"] == "git_stale_lock_recovered"]
+    assert len(recovered) == 1
+    assert recovered[0]["age_seconds"] >= git_tracking.INDEX_LOCK_STALE_SECONDS
+    assert recovered[0]["size"] == len(content)
+    assert not [e for e in events if e["type"] == "git_commit_failed"]
+    info = subprocess.run(
+        ["git", "log", "-1", "--format=%an <%ae>%n%B"],
+        cwd=home_repo, check=True, capture_output=True, text=True,
+    ).stdout
+    assert "test <test@example.com>" in info
+    assert "turn stale-recovery (test)" in info
+    paths = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "HEAD"],
+        cwd=home_repo, check=True, capture_output=True, text=True,
+    ).stdout
+    assert "social-outbox" not in paths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["cwd", "subdirectory", "fd", "cwd-missing-fd"])
+async def test_live_process_prevents_home_lock_recovery(
+    home_repo, tmp_path, home_lock_probe, owner,
+):
+    lock = _old_home_lock(home_repo)
+    pid = home_lock_probe
+    if owner in {"cwd", "subdirectory"}:
+        cwd = home_repo
+        if owner == "subdirectory":
+            cwd = home_repo / "memory"
+            cwd.mkdir()
+        (pid / "cwd").unlink()
+        (pid / "cwd").symlink_to(cwd, target_is_directory=True)
+    else:
+        (pid / "fd/7").symlink_to(lock)
+        if owner == "cwd-missing-fd":
+            (pid / "cwd").unlink()
+    (home_repo / "README.md").write_text("blocked\n")
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="live", trigger="test")
+    assert lock.exists()
+    events = _read_events(tmp_path)
+    assert len([e for e in events if e["type"] == "git_commit_failed"]) == 1
+    assert not [e for e in events if e["type"] == "git_stale_lock_recovered"]
+
+
+@pytest.mark.asyncio
+async def test_fresh_home_lock_is_not_recovered(home_repo, tmp_path, home_lock_probe):
+    lock = home_repo / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    (home_repo / "README.md").write_text("blocked\n")
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="fresh", trigger="test")
+    assert lock.exists()
+    assert any(e["type"] == "git_commit_failed" for e in _read_events(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["write", "replace", "new-owner", "final-replace"])
+async def test_changing_home_lock_is_not_recovered(
+    home_repo, home_lock_probe, monkeypatch, change,
+):
+    lock = _old_home_lock(home_repo, b"old")
+    probe = git_tracking._home_repo_has_live_users
+    scans = 0
+
+    def racing_probe(home, snapshot):
+        nonlocal scans
+        scans += 1
+        if scans == (2 if change in {"final-replace", "new-owner"} else 1):
+            if change == "new-owner":
+                (home_lock_probe / "fd/8").symlink_to(lock)
+            elif change == "write":
+                lock.write_bytes(b"changed")
+                old = time.time() - git_tracking.INDEX_LOCK_STALE_SECONDS - 10
+                os.utime(lock, (old, old))
+            else:
+                # Keep the original inode allocated, so replacement cannot reuse it.
+                lock.rename(lock.with_suffix(".old"))
+                _old_home_lock(home, b"old")
+        return probe(home, snapshot)
+
+    monkeypatch.setattr(git_tracking, "_home_repo_has_live_users", racing_probe)
+    assert not await git_tracking._recover_stale_home_lock(home=home_repo, turn_id="race")
+    assert lock.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", ["lock-symlink", "git-symlink", "git-file"])
+async def test_home_lock_recovery_rejects_indirection(
+    home_repo, tmp_path, home_lock_probe, unsafe,
+):
+    lock = _old_home_lock(home_repo)
+    if unsafe == "lock-symlink":
+        target = tmp_path / "other-lock"
+        lock.rename(target)
+        lock.symlink_to(target)
+        old = time.time() - git_tracking.INDEX_LOCK_STALE_SECONDS - 10
+        os.utime(lock, (old, old), follow_symlinks=False)
+    else:
+        metadata = tmp_path / "other-git"
+        (home_repo / ".git").rename(metadata)
+        if unsafe == "git-symlink":
+            (home_repo / ".git").symlink_to(metadata, target_is_directory=True)
+        else:
+            (home_repo / ".git").write_text(f"gitdir: {metadata}\n")
+    assert not await git_tracking._recover_stale_home_lock(home=home_repo, turn_id="unsafe")
+    assert (target if unsafe == "lock-symlink" else metadata / "index.lock").exists()
+
+
+@pytest.mark.parametrize("unavailable", ["proc-missing", "proc-empty", "permission"])
+def test_home_lock_probe_fails_closed(home_repo, tmp_path, unavailable, monkeypatch):
+    lock = _old_home_lock(home_repo)
+    proc = tmp_path / "unavailable-proc"
+    if unavailable != "proc-missing":
+        proc.mkdir()
+    if unavailable == "permission":
+        pid = proc / "123"
+        pid.mkdir()
+        (pid / "cwd").symlink_to(tmp_path, target_is_directory=True)
+        real_iterdir = Path.iterdir
+
+        def denied(path):
+            if path == pid / "fd":
+                raise PermissionError("cannot inspect process descriptors")
+            return real_iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", denied)
+    assert git_tracking._home_repo_has_live_users(
+        home_repo, lock.stat(), proc_root=proc,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "cwd", "fd"])
+@pytest.mark.parametrize("denied_entry", ["both", "cwd", "fd", "descriptor"])
+async def test_foreign_uid_permission_denied_does_not_hide_same_uid_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner, denied_entry,
+):
+    lock = _old_home_lock(home_repo)
+    foreign = home_lock_probe.parent / "456"
+    foreign.mkdir()
+    (foreign / "cwd").symlink_to(tmp_path, target_is_directory=True)
+    (foreign / "fd").mkdir()
+    (foreign / "fd/9").symlink_to(tmp_path)
+    if owner == "cwd":
+        (home_lock_probe / "cwd").unlink()
+        (home_lock_probe / "cwd").symlink_to(home_repo, target_is_directory=True)
+    elif owner == "fd":
+        (home_lock_probe / "fd/7").symlink_to(lock)
+
+    real_stat, real_resolve, real_iterdir = Path.stat, Path.resolve, Path.iterdir
+    denied = set()
+
+    def process_stat(path, *args, **kwargs):
+        if path == foreign:
+            return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        if path == foreign / "fd/9" and denied_entry == "descriptor":
+            denied.add("descriptor")
+            raise PermissionError("foreign descriptor denied")
+        return real_stat(path, *args, **kwargs)
+
+    def cwd_resolve(path, *args, **kwargs):
+        if path == foreign / "cwd" and denied_entry in {"both", "cwd"}:
+            denied.add("cwd")
+            raise PermissionError("foreign cwd denied")
+        return real_resolve(path, *args, **kwargs)
+
+    def fd_iterdir(path):
+        if path == foreign / "fd" and denied_entry in {"both", "fd"}:
+            denied.add("fd")
+            raise PermissionError("foreign fd directory denied")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "stat", process_stat)
+    monkeypatch.setattr(Path, "resolve", cwd_resolve)
+    monkeypatch.setattr(Path, "iterdir", fd_iterdir)
+    # Put the denied foreign process first to prove it doesn't hide the later
+    # same-uid writer. Other tests cover owners without the permission exception.
+    def ordered_iterdir(path):
+        if path == foreign.parent:
+            return iter([foreign, home_lock_probe])
+        return fd_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", ordered_iterdir)
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="foreign-uid",
+    ) is (owner is None)
+    assert lock.exists() is (owner is not None)
+    assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_entry", ["both", "cwd", "fd", "descriptor"])
+@pytest.mark.parametrize("identity", [
+    b"mimir\n", b"python3\n", b"git\n", b"git-upload-pack\n",
+    b"", b"\n", b"missing-newline", b"x" * 16 + b"\n", b"bad\x00name\n",
+    "unreadable", "missing",
+])
+async def test_same_uid_denied_process_requires_readable_non_git_identity(
+    home_repo, home_lock_probe, monkeypatch, denied_entry, identity, caplog,
+):
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
+    lock = _old_home_lock(home_repo)
+    pid = home_lock_probe
+    comm = pid / "comm"
+    if isinstance(identity, bytes):
+        comm.write_bytes(identity)
+    (pid / "fd/7").symlink_to(lock)
+    real_resolve, real_iterdir, real_stat, real_open = (
+        Path.resolve, Path.iterdir, Path.stat, Path.open,
+    )
+    denied = set()
+    comm_reads = []
+
+    def resolve(path, *args, **kwargs):
+        if path == pid / "cwd" and denied_entry in {"both", "cwd"}:
+            denied.add("cwd")
+            raise PermissionError(errno.EACCES, "private cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    def iterdir(path):
+        if path == pid / "fd" and denied_entry in {"both", "fd"}:
+            denied.add("fd")
+            raise PermissionError(errno.EACCES, "private fd")
+        return real_iterdir(path)
+
+    def stat(path, *args, **kwargs):
+        if path == pid / "fd/7" and denied_entry == "descriptor":
+            denied.add("descriptor")
+            raise PermissionError(errno.EACCES, "private descriptor")
+        return real_stat(path, *args, **kwargs)
+
+    def open_comm(path, *args, **kwargs):
+        if path == comm:
+            comm_reads.append(path)
+            if identity == "unreadable":
+                raise PermissionError(errno.EACCES, "private identity")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "open", open_comm)
+    # With cwd denied only, the readable lock fd must still block recovery.
+    # An eligible identity excuses only denied evidence, not readable ownership.
+    recovered = identity in (b"mimir\n", b"python3\n") and denied_entry != "cwd"
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="same-uid-denied",
+    ) is recovered
+    assert lock.exists() is not recovered
+    assert comm_reads and denied  # prove the fallback actually ran
+    if recovered:
+        assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+    assert "private identity" not in caplog.text
+    assert "python3" not in caplog.text and "mimir\n" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "cwd", "fd"])
+async def test_same_uid_denied_non_git_does_not_hide_later_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner,
+):
+    lock = _old_home_lock(home_repo)
+    denied_pid = home_lock_probe
+    (denied_pid / "comm").write_text("mimir\n")
+    writer = denied_pid.parent / "456"
+    writer.mkdir()
+    (writer / "comm").write_text("git\n")
+    (writer / "cwd").symlink_to(home_repo if owner == "cwd" else tmp_path)
+    (writer / "fd").mkdir()
+    if owner == "fd":
+        (writer / "fd/7").symlink_to(lock)
+    real_resolve, real_iterdir = Path.resolve, Path.iterdir
+    inspected = set()
+
+    def resolve(path, *args, **kwargs):
+        if path == denied_pid / "cwd":
+            inspected.add("denied-cwd")
+            raise PermissionError(errno.EACCES, "private cwd")
+        if path == writer / "cwd":
+            inspected.add("writer-cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    def iterdir(path):
+        if path == denied_pid.parent:
+            return iter([denied_pid, writer])
+        if path == denied_pid / "fd":
+            inspected.add("denied-fd")
+            raise PermissionError(errno.EACCES, "private fd")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="later-owner",
+    ) is (owner is None)
+    assert lock.exists() is (owner is not None)
+    assert inspected == {"denied-cwd", "denied-fd", "writer-cwd"}
+
+
+@pytest.mark.parametrize("failure", ["unknown-owner", "other-lock-owner", "io", "eperm"])
+def test_non_git_identity_does_not_excuse_other_uncertainty(
+    home_repo, home_lock_probe, monkeypatch, failure,
+):
+    lock = _old_home_lock(home_repo)
+    (home_lock_probe / "comm").write_text("mimir\n")
+    real_stat, real_resolve = Path.stat, Path.resolve
+
+    def stat(path, *args, **kwargs):
+        if path == home_lock_probe and failure == "unknown-owner":
+            raise PermissionError(errno.EACCES, "unknown owner")
+        return real_stat(path, *args, **kwargs)
+
+    def resolve(path, *args, **kwargs):
+        if path == home_lock_probe / "cwd":
+            if failure == "io":
+                raise OSError(errno.EIO, "inspection failed")
+            code = errno.EPERM if failure == "eperm" else errno.EACCES
+            raise PermissionError(code, "private cwd")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    snapshot = lock.stat()
+    if failure == "other-lock-owner":
+        snapshot = SimpleNamespace(st_uid=os.geteuid() + 1)
+    assert git_tracking._home_repo_has_live_users(home_repo, snapshot)
+
+
+@pytest.mark.parametrize("owner", ["cwd", "fd"])
+def test_readable_foreign_uid_owner_blocks_recovery(
+    home_repo, home_lock_probe, monkeypatch, owner,
+):
+    lock = _old_home_lock(home_repo)
+    if owner == "cwd":
+        (home_lock_probe / "cwd").unlink()
+        (home_lock_probe / "cwd").symlink_to(home_repo, target_is_directory=True)
+    else:
+        (home_lock_probe / "fd/7").symlink_to(lock)
+    real_stat = Path.stat
+
+    def foreign_stat(path, *args, **kwargs):
+        if path == home_lock_probe:
+            return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", foreign_stat)
+    assert git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+
+
+@pytest.mark.parametrize("failure", ["unknown-uid", "same-uid-cwd", "same-uid-descriptor", "foreign-io"])
+def test_process_inspection_uncertainty_still_fails_closed(
+    home_repo, home_lock_probe, monkeypatch, failure, caplog,
+):
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
+    lock = _old_home_lock(home_repo)
+    (home_lock_probe / "fd/7").symlink_to(lock)
+    real_stat, real_resolve = Path.stat, Path.resolve
+
+    def uncertain_stat(path, *args, **kwargs):
+        if path == home_lock_probe:
+            if failure == "unknown-uid":
+                raise PermissionError("unknown process uid")
+            if failure == "foreign-io":
+                return SimpleNamespace(st_uid=lock.stat().st_uid + 1)
+        if path == home_lock_probe / "fd/7":
+            raise PermissionError("same uid descriptor unreadable")
+        return real_stat(path, *args, **kwargs)
+
+    def uncertain_cwd(path, *args, **kwargs):
+        if path == home_lock_probe / "cwd":
+            if failure == "same-uid-cwd":
+                raise PermissionError("same uid cwd unreadable")
+            if failure == "foreign-io":
+                raise OSError("not a permission error")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", uncertain_stat)
+    monkeypatch.setattr(Path, "resolve", uncertain_cwd)
+    assert git_tracking._home_repo_has_live_users(home_repo, lock.stat())
+    operation = {
+        "unknown-uid": "stat-process-owner",
+        "same-uid-cwd": "resolve-cwd",
+        "same-uid-descriptor": "stat-fd",
+        "foreign-io": "resolve-cwd",
+    }[failure]
+    assert "pid=123" in caplog.text
+    assert f"operation={operation}" in caplog.text
+    assert "unknown process uid" not in caplog.text
+    assert "same uid cwd unreadable" not in caplog.text
+    assert "same uid descriptor unreadable" not in caplog.text
+    assert "not a permission error" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc")
+async def test_stale_unheld_home_lock_recovers_with_real_proc_nonroot(home_repo, caplog):
+    if os.geteuid() == 0:
+        pytest.skip("must exercise the unprivileged /proc permission boundary")
+    caplog.set_level("DEBUG", logger="mimir.git_tracking")
+    lock = _old_home_lock(home_repo)
+    # No proc mocks: run both observations and the unlink against the live
+    # process view as the contained test runner's non-root identity. Include
+    # refusal categories in the assertion so bounded CI tails retain them.
+    assert not git_tracking._home_repo_has_live_users(home_repo, lock.stat()), caplog.text
+    assert await git_tracking._recover_stale_home_lock(
+        home=home_repo, turn_id="real-proc",
+    ), caplog.text
+    assert not lock.exists()
+
+
+@pytest.mark.asyncio
+async def test_home_lock_recovery_retries_only_once(
+    home_repo, home_lock_probe, monkeypatch,
+):
+    lock = _old_home_lock(home_repo)
+    attempts = 0
+
+    async def still_blocked(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise git_tracking.GitError(128, _INDEX_LOCK_ERROR, args)
+
+    monkeypatch.setattr(git_tracking, "_git_once", still_blocked)
+    with pytest.raises(git_tracking.GitError) as caught:
+        await git_tracking._home_commit_git("add", "-A", home=home_repo, turn_id="once")
+    assert caught.value.attempts == attempts == 5
+    assert not lock.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "stderr"),
+    [("add", "permission denied"), ("pull", _INDEX_LOCK_ERROR), ("status", _INDEX_LOCK_ERROR)],
+)
+async def test_home_lock_recovery_is_scoped_to_add_commit_collisions(
+    home_repo, home_lock_probe, monkeypatch, command, stderr,
+):
+    lock = _old_home_lock(home_repo)
+    monkeypatch.setattr(
+        git_tracking, "_git",
+        AsyncMock(side_effect=git_tracking.GitError(128, stderr, (command,))),
+    )
+    with pytest.raises(git_tracking.GitError):
+        await git_tracking._home_commit_git(command, home=home_repo, turn_id="scope")
+    assert lock.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "unlink-denied"])
+async def test_home_lock_recovery_filesystem_errors_fail_closed(
+    home_repo, home_lock_probe, monkeypatch, failure,
+):
+    lock = home_repo / ".git" / "index.lock"
+    if failure == "unlink-denied":
+        _old_home_lock(home_repo)
+        unlink = Path.unlink
+
+        def deny(path, *args, **kwargs):
+            if path == lock:
+                raise PermissionError("lock removal denied")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", deny)
+    assert not await git_tracking._recover_stale_home_lock(home=home_repo, turn_id="io")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["status", "add", "commit"])
+async def test_persistent_home_commit_failure_alert_is_deduplicated(
+    home_repo, monkeypatch, stage,
+):
+    import importlib
+
+    alerts = importlib.import_module("mimir.tools.operator_alert")
+    notice = AsyncMock(return_value=True)
+    monkeypatch.setattr(alerts, "send_operator_notice", notice)
+    real_git = git_tracking._git
+    clock = SimpleNamespace(time=Mock(return_value=time.time()))
+    monkeypatch.setattr(git_tracking, "time", clock)
+
+    async def fail(*args, **kwargs):
+        if args[0] == stage:
+            raise git_tracking.GitError(1, "hook/disk failure", args)
+        return await real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_tracking, "_git", fail)
+    (home_repo / "README.md").write_text("blocked\n")
+    for turn in range(2):
+        await git_tracking.commit_turn_changes(home=home_repo, turn_id=str(turn), trigger="test")
+    notice.assert_not_awaited()
+    for turn in range(2, 5):
+        await git_tracking.commit_turn_changes(home=home_repo, turn_id=str(turn), trigger="test")
+    notice.assert_awaited_once()
+    text = notice.await_args.args[0]
+    assert "hook/disk failure" in text
+    assert "Recovery:" in text and str(home_repo) in text
+    # State survives a module restart and even a later successful episode.
+    git_tracking.reset_module_state()
+    clock.time.return_value += git_tracking.COMMIT_FAILURE_REALERT_SECONDS - 1
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="later", trigger="test")
+    notice.assert_awaited_once()
+    clock.time.return_value += 2
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="daily", trigger="test")
+    assert notice.await_count == 2
+    monkeypatch.setattr(git_tracking, "_git", real_git)
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="ok", trigger="test")
+    assert git_tracking._commit_health_state(home_repo)[1].get("count", 0) == 0
+    monkeypatch.setattr(git_tracking, "_git", fail)
+    (home_repo / "README.md").write_text("new failure\n")
+    for turn in range(3):
+        await git_tracking.commit_turn_changes(
+            home=home_repo, turn_id=f"new-{turn}", trigger="test",
+        )
+    assert notice.await_count == 2  # daily limit spans episodes
+
+
+@pytest.mark.asyncio
+async def test_home_commit_alert_elapsed_threshold_and_delivery_retry(home_repo, monkeypatch):
+    import importlib
+
+    alerts = importlib.import_module("mimir.tools.operator_alert")
+    notice = AsyncMock(side_effect=[False, RuntimeError("offline"), True])
+    monkeypatch.setattr(alerts, "send_operator_notice", notice)
+    now = time.time()
+    monkeypatch.setattr(git_tracking, "time", SimpleNamespace(time=lambda: now))
+    error = git_tracking.GitError(128, "disk full", ("add",))
+    await git_tracking._report_commit_failure(
+        home=home_repo, turn_id="first", stage="add", exc=error,
+    )
+    notice.assert_not_awaited()
+    now += git_tracking.COMMIT_FAILURE_ALERT_SECONDS
+    for turn in ["elapsed", "retry-1", "retry-2", "dedup"]:
+        await git_tracking._report_commit_failure(
+            home=home_repo, turn_id=turn, stage="add", exc=error,
+        )
+    assert notice.await_count == 3  # only delivered alerts suppress future attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["read", "write"])
+async def test_home_commit_alert_survives_health_state_io_failure(home_repo, monkeypatch, failure):
+    import importlib
+    from mimir import _atomic
+
+    alerts = importlib.import_module("mimir.tools.operator_alert")
+    notice = AsyncMock(return_value=True)
+    monkeypatch.setattr(alerts, "send_operator_notice", notice)
+    if failure == "read":
+        read_text = Path.read_text
+
+        def deny(path, *args, **kwargs):
+            if path.name == "mimir-commit-health.json":
+                raise PermissionError("unreadable health state")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny)
+    else:
+        monkeypatch.setattr(
+            _atomic, "atomic_write_json", Mock(side_effect=OSError("disk full")),
+        )
+    for turn in range(5):
+        await git_tracking._report_commit_failure(
+            home=home_repo, turn_id=str(turn), stage="add", exc=OSError("disk full"),
+        )
+    notice.assert_awaited_once()
+    assert "disk full" in notice.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_home_commit_alert_timeout_does_not_wedge_commits(home_repo, tmp_path, monkeypatch):
+    import importlib
+
+    alerts = importlib.import_module("mimir.tools.operator_alert")
+
+    async def never_delivers(text):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(alerts, "send_operator_notice", never_delivers)
+    monkeypatch.setattr(git_tracking, "COMMAND_TIMEOUT_SECONDS", 0.01)
+    for turn in range(3):
+        await asyncio.wait_for(git_tracking._report_commit_failure(
+            home=home_repo, turn_id=str(turn), stage="add", exc=OSError("disk full"),
+        ), timeout=1)
+    assert any(
+        e["type"] == "git_commit_failure_alert_failed" for e in _read_events(tmp_path)
+    )
+    assert "last_alert" not in git_tracking._commit_health_state(home_repo)[1]
+    # A clean turn ends the failure streak, too (without creating a commit).
+    monkeypatch.setattr(git_tracking, "COMMAND_TIMEOUT_SECONDS", 10)
+    await git_tracking.commit_turn_changes(home=home_repo, turn_id="clean", trigger="test")
+    assert git_tracking._commit_health_state(home_repo)[1].get("count", 0) == 0
 
 
 @pytest.mark.asyncio

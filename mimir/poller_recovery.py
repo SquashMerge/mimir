@@ -458,8 +458,8 @@ def _gc_expired_inflight(
             del inflight[source_id]
             dropped += 1
             continue
-        if entry.get("pending_enqueue") is True:
-            continue  # Intentional budget waiting is not an abandoned turn.
+        if entry.get("pending_enqueue") is True or entry.get("quota_waiting") is True:
+            continue  # Intentional budget/quota waiting is not an abandoned turn.
         dt = _parse_iso(entry.get("stashed_at"))
         if dt is None:
             entry["stashed_at"] = now_dt.isoformat()  # backfill; GC next window
@@ -877,8 +877,25 @@ async def reconcile_failed_turns(
                 or settled_at < settled_cutoff):
             del settled[key]
 
-    # GC abandoned entries first so a vanished turn can't pin the stash
-    # forever (#310).
+    watermark = state.get("last_reconciled", "")
+    scan_cutoff = watermark or _oldest_inflight_timestamp(inflight)
+    outcomes = await asyncio.to_thread(
+        _read_outcomes_since, events_path, channel_id, scan_cutoff,
+    ) if inflight else []
+    # A poller can be suppressed for longer than the stash TTL during a
+    # plan outage. Observe quota outcomes before GC so that deliberate wait
+    # cannot be mistaken for a vanished turn on the first recovery cycle.
+    for rec in outcomes:
+        source_id = rec.get("source_id")
+        entry = inflight.get(source_id) if isinstance(source_id, str) else None
+        if isinstance(entry, dict):
+            entry["quota_waiting"] = (
+                rec.get("type") == "turn_failed"
+                and rec.get("attempt_disposition") == "transient_provider"
+                and rec.get("provider_limit") is True
+            )
+
+    # GC genuinely abandoned entries so a vanished turn can't pin the stash.
     summary["expired"], summary["dropped"] = _gc_expired_inflight(
         inflight, stash_ttl_hours, now_dt,
     )
@@ -902,11 +919,6 @@ async def reconcile_failed_turns(
         await asyncio.to_thread(_save_state, persist_dir, state)
         return summary
 
-    watermark = state.get("last_reconciled", "")
-    scan_cutoff = watermark or _oldest_inflight_timestamp(inflight)
-    outcomes = await asyncio.to_thread(
-        _read_outcomes_since, events_path, channel_id, scan_cutoff,
-    )
     # Advance the watermark only past outcomes we FULLY handle (#309). On
     # enqueue back-pressure we stop early and leave it before the un-handled
     # outcome so it's retried (#305).
@@ -979,14 +991,17 @@ async def reconcile_failed_turns(
                 # but do not feed this subtype into generic poller recovery.
                 # Per-trigger sizing and durable resumption are tracked by
                 # #992/#994 respectively.
-                if rec.get("result_subtype") == "tool_budget_exhausted":
+                if (rec.get("result_subtype") == "tool_budget_exhausted"
+                        and rec.get("provider_limit") is not True):
                     del inflight[source_id]
                     if isinstance(ts, str):
                         watermark = max(watermark, ts)
                     continue
                 if disposition == "transient_provider":
                     transient_attempt = int(entry.get("transient_retries", 0)) + 1
-                    if transient_attempt <= transient_max:
+                    # Quota outages never become model attempts, even after a
+                    # long plan outage has exhausted the transport retry cap.
+                    if rec.get("provider_limit") is True or transient_attempt <= transient_max:
                         delay = _transient_delay(
                             transient_attempt, transient_base, transient_cap,
                             rec.get("retry_after_s"),
@@ -1174,6 +1189,8 @@ async def reconcile_failed_turns(
             entry.pop("transient_due_at", None)
             entry.pop("transient_reason", None)
             entry["enqueued_at"] = _utc_now_iso()
+            if entry.pop("quota_waiting", False):
+                entry["stashed_at"] = entry["enqueued_at"]
             summary["reenqueued"] += 1
         else:
             summary["deferred"] += 1

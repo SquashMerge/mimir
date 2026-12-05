@@ -91,7 +91,7 @@ from ._langchain_codex_plus_patches import (
 )
 from ._deepagents_summarization import install_offload_traceback_logging_patch
 from ._jsonl_tail import tail_jsonl_records
-from ._llm_retry import _is_retryable_error
+from ._provider_errors import ProviderErrorKind, classify_provider_error
 from ._provider_errors import TransientTransportError
 from ._reasoning_effort import EFFORT_LEVELS as _EFFORT_LEVELS
 from ._reasoning_effort import validate_effort as _validate_effort
@@ -260,7 +260,7 @@ def _unready_tool_owners(policy: Any) -> frozenset[str]:
 
 
 def _transient_provider_failure(exc: BaseException) -> tuple[str | None, float | None]:
-    """Only a raised provider/transport exception can exempt a poller attempt."""
+    """Only a raised provider/transport exception can exempt an attempt."""
     name = type(exc).__name__
     if name in {"Exception", "RuntimeError"} or not (
         name in {"ReadError", "ConnectError", "RemoteProtocolError", "ReadTimeout",
@@ -271,9 +271,12 @@ def _transient_provider_failure(exc: BaseException) -> tuple[str | None, float |
         or getattr(getattr(exc, "response", None), "status_code", None) is not None
     ):
         return None, None
-    retryable, reason = _is_retryable_error(exc)
-    if not retryable:
+    classification = classify_provider_error(exc)
+    if classification.kind not in {
+        ProviderErrorKind.RATE_LIMIT, ProviderErrorKind.QUOTA, ProviderErrorKind.TRANSIENT,
+    }:
         return None, None
+    reason = f"provider_error_{classification.kind.value}:{name}"
     headers = getattr(getattr(exc, "response", None), "headers", None)
     if headers is None:
         headers = getattr(exc, "headers", None)
@@ -2285,6 +2288,62 @@ class Agent:
             if registry is not None and event.trigger == "repo_test_complete":
                 registry.release_completion(event.extra.get("job_id"))
 
+    async def _record_quota_failure(
+        self, event: AgentEvent, exc: BaseException, *,
+        turn_id: str, provider_limit: bool,
+    ) -> None:
+        """Preserve the quota brake, telemetry and recovery in every turn phase."""
+        from urllib.parse import urlparse
+        from .quota_pause import QuotaPauseTracker, is_quota_exhaustion
+
+        if not is_quota_exhaustion(exc):
+            return
+        try:
+            from .billing import record_codex_plus_rejection
+
+            record_codex_plus_rejection(self._rate_limits, exc)
+            tracker = QuotaPauseTracker(self._config.home / ".mimir" / "quota_pause.json")
+            model_spec = str(getattr(self, "_agent_model_spec", None)
+                             or self._config.model_spec)
+            model_provider = model_spec.partition(":")[0]
+            base_url = str(getattr(self._agent_model, "anthropic_api_url", None)
+                           or os.environ.get("ANTHROPIC_BASE_URL", ""))
+            try:
+                base_host = urlparse(base_url).hostname
+            except ValueError:
+                base_host = None
+            # An authoritative reset pauses until then; header-less 429s retain
+            # the existing short escalating backoff.
+            reset_at, pause_reason = tracker.record_rate_limit(exc, provider=model_provider)
+            sched = getattr(self, "_scheduler", None)
+            if provider_limit and sched is not None and hasattr(sched, "defer_quota_retry"):
+                try:
+                    await sched.defer_quota_retry(event, turn_id=turn_id)
+                except Exception:  # noqa: BLE001 — do not suppress the recovery wake
+                    log.exception("scheduled quota retry persistence failed")
+            if tracker.last_save_ok is not False:
+                await log_event(
+                    "quota_exhausted",
+                    channel_id=event.channel_id,
+                    turn_id=turn_id,
+                    reset_at=reset_at.isoformat(),
+                    pause_reason=pause_reason,
+                    provider=model_provider,
+                    model_provider=model_provider,
+                    base_host=base_host,
+                    exception_class=type(exc).__name__,
+                    exception_message=str(exc)[:240],
+                )
+                if sched is not None and hasattr(sched, "arm_quota_recovery_wake"):
+                    try:
+                        sched.arm_quota_recovery_wake(reset_at)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "arm_quota_recovery_wake failed; next scheduled tick will still recover"
+                        )
+        except Exception:  # noqa: BLE001 — defensive boundary
+            log.exception("quota_pause emit failed; continuing")
+
     async def _run_turn_impl(
         self, event: AgentEvent, *, turn_id: str | None = None,
         session_id: str | None = None, saga_session_id: str | None = None,
@@ -2310,15 +2369,14 @@ class Agent:
             )
 
         async def report_early_failure(exc: Exception, ctx: Any, failed_turn_id: str) -> None:
-            if (
-                event.trigger in {"poller", "saga_session_end"}
-                and not getattr(ctx, "outcome_emitted", False)
-            ):
+            if not getattr(ctx, "outcome_emitted", False):
                 try:
                     transient_reason, retry_after_s = _transient_provider_failure(exc)
+                    provider_exc = exc
                     # Checkout wrappers preserve provider failures as causes.
                     cause = exc.__cause__
                     while transient_reason is None and cause is not None:
+                        provider_exc = cause
                         transient_reason, retry_after_s = _transient_provider_failure(cause)
                         if (transient_reason is None
                                 and type(cause).__name__ == "_GitHubRequestError"
@@ -2327,26 +2385,35 @@ class Agent:
                         if transient_reason is None and isinstance(cause, TransientTransportError):
                             transient_reason = f"provider_error_transient:{type(cause).__name__}"
                         cause = cause.__cause__
-                    await log_event(
-                        "turn_failed", channel_id=event.channel_id,
-                        turn_id=failed_turn_id, trigger=event.trigger,
-                        error=f"{type(exc).__name__}: {exc}"[:240],
-                        traceback="".join(traceback.format_exception(
-                            type(exc), exc, exc.__traceback__, limit=12,
-                        ))[-4000:],
-                        phase="pre_model_loop",
-                        tool_call_count=0,
-                        attempt_disposition=(
-                            "exempt_synthesis" if event.trigger == "saga_session_end" else
-                            "transient_provider" if transient_reason else "charge"
-                        ),
-                        attempt_reason=(
-                            "saga_session_end" if event.trigger == "saga_session_end" else
-                            transient_reason or f"{type(exc).__name__}: {exc}"[:240]
-                        ),
-                        **({"retry_after_s": retry_after_s} if retry_after_s else {}),
-                        **_turn_outcome_identity(event),
-                    )
+                    provider_limit = bool(transient_reason and transient_reason.startswith(
+                        ("provider_error_rate_limit:", "provider_error_quota:"),
+                    ))
+                    if provider_limit:
+                        await self._record_quota_failure(
+                            event, provider_exc, turn_id=failed_turn_id, provider_limit=True,
+                        )
+                    if provider_limit or event.trigger in {"poller", "saga_session_end"}:
+                        await log_event(
+                            "turn_failed", channel_id=event.channel_id,
+                            turn_id=failed_turn_id, trigger=event.trigger,
+                            error=f"{type(exc).__name__}: {exc}"[:240],
+                            traceback="".join(traceback.format_exception(
+                                type(exc), exc, exc.__traceback__, limit=12,
+                            ))[-4000:],
+                            phase="pre_model_loop",
+                            tool_call_count=0,
+                            attempt_disposition=(
+                                "exempt_synthesis" if event.trigger == "saga_session_end" else
+                                "transient_provider" if transient_reason else "charge"
+                            ),
+                            attempt_reason=(
+                                "saga_session_end" if event.trigger == "saga_session_end" else
+                                transient_reason or f"{type(exc).__name__}: {exc}"[:240]
+                            ),
+                            **({"provider_limit": True} if provider_limit else {}),
+                            **({"retry_after_s": retry_after_s} if retry_after_s else {}),
+                            **_turn_outcome_identity(event),
+                        )
                 except Exception:  # noqa: BLE001 — never mask the original
                     log.exception("early-phase turn_failed emit failed")
             if not getattr(ctx, "outcome_emitted", False):
@@ -3660,6 +3727,7 @@ class Agent:
         # below keeps this inert on provider versions that don't surface it.
         turn_error_request_summary: dict[str, Any] | None = None
         transient_reason: str | None = None
+        provider_limit = False
         retry_after_s: float | None = None
         messages: list[Any] = []
         callback_usage: dict[str | int, dict[str, int]] = {}
@@ -3787,8 +3855,14 @@ class Agent:
             except Exception:
                 # Never include provider error text (which may carry a body).
                 log.warning("Codex refresh operator alert unavailable")
-            if event.trigger == "poller":
-                transient_reason, retry_after_s = _transient_provider_failure(exc)
+            provider_reason, provider_retry_after = _transient_provider_failure(exc)
+            provider_limit = bool(provider_reason and provider_reason.startswith(
+                ("provider_error_rate_limit:", "provider_error_quota:"),
+            ))
+            # Limits are infrastructure failures for every trigger. Preserve
+            # existing charge rules for other non-poller model failures.
+            if provider_limit or event.trigger == "poller":
+                transient_reason, retry_after_s = provider_reason, provider_retry_after
             error = redact_text(f"{type(exc).__name__}: {exc}")[:2048]
             exception_traceback = redact_text("".join(
                 traceback.format_exception(type(exc), exc, exc.__traceback__, limit=16)
@@ -3800,51 +3874,9 @@ class Agent:
             if isinstance(_req_summary, dict):
                 turn_error_request_summary = _req_summary
             log.error("agent.astream failed: %s", error)
-            # Mid-turn quota exhaustion handling (SPEC §4.9 / §16 item 18).
-            # If the model call surfaced as a 429, record a pause so
-            # subsequent scheduled ticks suppress until the window
-            # resets, and emit a structured ``quota_exhausted`` event
-            # (algedonic negative). User-message turns still try to
-            # run per §4.9 — they'll get their own 429 and surface
-            # it to the operator via send_message rather than vanishing.
-            try:
-                from .quota_pause import QuotaPauseTracker, is_quota_exhaustion
-                if is_quota_exhaustion(exc):
-                    from .billing import record_codex_plus_rejection
-
-                    record_codex_plus_rejection(self._rate_limits, exc)
-                    tracker = QuotaPauseTracker(
-                        self._config.home / ".mimir" / "quota_pause.json"
-                    )
-                    # Classify: an authoritative reset → pause until then;
-                    # a header-less 429 → short escalating backoff (so a
-                    # transient burst doesn't sit out a full window).
-                    reset_at, pause_reason = tracker.record_rate_limit(exc)
-                    if tracker.last_save_ok is not False:
-                        await log_event(
-                            "quota_exhausted",
-                            channel_id=event.channel_id,
-                            turn_id=turn_id,
-                            reset_at=reset_at.isoformat(),
-                            pause_reason=pause_reason,
-                            provider=tracker.provider,
-                            exception_class=type(exc).__name__,
-                            exception_message=str(exc)[:240],
-                        )
-                        # Arm a recovery wake so the agent retries exactly
-                        # when the window should roll over, instead of idling
-                        # until the next hourly scheduled tick.
-                        sched = getattr(self, "_scheduler", None)
-                        if sched is not None and hasattr(sched, "arm_quota_recovery_wake"):
-                            try:
-                                sched.arm_quota_recovery_wake(reset_at)
-                            except Exception:  # noqa: BLE001
-                                log.exception(
-                                    "arm_quota_recovery_wake failed; next "
-                                    "scheduled tick will still recover"
-                                )
-            except Exception:  # noqa: BLE001 — defensive boundary
-                log.exception("quota_pause emit failed; continuing")
+            await self._record_quota_failure(
+                event, exc, turn_id=turn_id, provider_limit=provider_limit,
+            )
         finally:
             # chainlink #376: drop the in-flight registry entry (rejects a late
             # inject as no_active_turn; a crashed turn can't leak a stale active
@@ -3949,7 +3981,7 @@ class Agent:
         outcome_is_error = bool(error or result_fields["result_is_error"])
         # A completed no-work checkout refusal does not spend the poller's
         # remediation budget. Unrelated model failures retain their disposition.
-        refusal_is_exempt = bool(
+        refusal_is_exempt = not provider_limit and bool(
             (hard_refusals and not remediation_effects
              and (not checkout_refusals or not outcome_is_error))
             or (
@@ -3986,6 +4018,7 @@ class Agent:
             ),
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
+            **({"provider_limit": True} if provider_limit else {}),
         }
 
         # Algedonic: surface EVERY turn failure as an event so a dropped

@@ -390,11 +390,12 @@ def test_repo_format_worker_validates_and_reclaims_live_tree(tmp_path, monkeypat
         capability.close()
 
 
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
 @pytest.mark.parametrize("profile,retirement", [("claude_leaf", "contained_process_tree"), ("none", "process")])
-def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, monkeypatch, profile, retirement):
+def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, monkeypatch, profile, retirement, operation):
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     request = {name: None for name in worker_exec._LAUNCH_FIELDS}
-    request.update(op="launch_format", id="00000000-0000-4000-8000-000000000001",
+    request.update(op=operation, id="00000000-0000-4000-8000-000000000001",
                    executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
                    home_projection_profile=profile, projections=[], retirement=retirement,
                    issue=7, attempt=1, device=os.fstat(fd).st_dev, inode=os.fstat(fd).st_ino)
@@ -439,7 +440,9 @@ def test_repo_format_new_replacements_do_not_retain_worker_write_permissions(tmp
     assert (root / "new").stat().st_mode & 0o777 == 0o644
 
 
-def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
+@pytest.mark.parametrize("credentials", [None, "GH_TOKEN", "GITHUB_TOKEN", "MIMIR_HOME", "WORKLINK_LEASE_AUTH"])
+def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, monkeypatch, operation, credentials):
     root = tmp_path / "checkout"
     root.mkdir()
     homes = tmp_path / "homes"
@@ -466,7 +469,7 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
     monkeypatch.setattr(worker_exec, "_send", lambda *args, **kwargs: None)
     # A completed launch leaves an executor tombstone shared with other tests.
     identifier = str(uuid4())
-    request = dict(version=1, op="launch_format", id=identifier, issue=7, attempt=1,
+    request = dict(version=1, op=operation, id=identifier, issue=7, attempt=1,
                    device=root.stat().st_dev, inode=root.stat().st_ino,
                    argv=["uv", "run", "formatter"], env={}, projections=[], timeout_s=30,
                    stdout_limit=1024, stderr_limit=1024,
@@ -476,11 +479,17 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
            os.open(tmp_path / "stdout", os.O_RDWR | os.O_CREAT, 0o600),
            os.open(tmp_path / "stderr", os.O_RDWR | os.O_CREAT, 0o600)]
     try:
-        worker_exec._handle_launch(Mock(), request, fds)
+        if credentials is not None and operation == "launch_repo_exec":
+            request["env"][credentials] = "fixture-secret"
+            with pytest.raises(RuntimeError, match="refuses controller credentials"):
+                worker_exec._handle_launch(Mock(), request, fds)
+        else:
+            worker_exec._handle_launch(Mock(), request, fds)
     finally:
         for fd in fds:
             os.close(fd)
-    assert calls == ["validate", "reclaim"]
+    assert calls == (["validate"] if credentials is not None and operation == "launch_repo_exec"
+                     else ["validate", "reclaim"])
     assert not (homes / identifier).exists()
 
 
