@@ -9290,6 +9290,15 @@ class _PRExecCheckout(_PRFormatterCheckout):
     _pr_exec = True
 
 
+def _refresh_exec_index(git: RepoGitTools) -> None:
+    """Repair reclaim's stat-only changes as the lease owner, without staging."""
+    result = git._raw(("update-index", "-q", "--refresh"))
+    # Modified and unmerged entries legitimately return 1. Git still refreshes
+    # clean entries, which reset --merge needs to recognize as up to date.
+    if result.timed_out or result.output_limited or result.returncode not in {0, 1}:
+        raise GitRefusal("exec_index_refresh_failed", "could not refresh lease index after ownership reclaim")
+
+
 async def _exec_in_lease(
     state: RepoReviewState, argv: tuple[str, ...], timeout_s: float, *, auth_context: Any,
 ) -> dict[str, Any]:
@@ -9363,12 +9372,25 @@ async def _exec_in_lease(
             if auth_context.ifc_state.has_untrusted_active_ingest():
                 raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
             git.validated_checkout_root()
-            result = await execute_contained(
-                argv, capability, environment, (), identifier=identifier,
-                timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
-                scrubber=scrubber, retirement="contained_process_tree",
-            )
+            try:
+                result = await execute_contained(
+                    argv, capability, environment, (), identifier=identifier,
+                    timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
+                    scrubber=scrubber, retirement="contained_process_tree",
+                )
+            except BaseException as execution_error:
+                # Reclaim also runs before executor/protocol errors and cancellation
+                # escape. Repair its stat changes without masking the original error.
+                try:
+                    git.validated_checkout_root()
+                    _refresh_exec_index(git)
+                except Exception as refresh_error:
+                    raise execution_error from refresh_error
+                raise
         git.validated_checkout_root()
+        # The executor reclaims ownership before returning, even on failure or
+        # timeout. Its chown/chmod invalidates cached stats of untouched files.
+        _refresh_exec_index(git)
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
