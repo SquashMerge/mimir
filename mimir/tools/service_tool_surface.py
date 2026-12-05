@@ -40,12 +40,17 @@ _TAINTED_DURABLE_TOOLS = frozenset({
     "commitment_complete", "commitment_snooze", "commitment_dismiss",
 })
 
-# A trigger-level ceiling, independent of the preceding channel's task authority
-# or plugin grants. These are the tools used by the synthesis templates: exact
-# memory reads, journal turn reads, memory capture, feedback and the boundary.
-SYNTHESIS_TOOL_NAMES = frozenset({
-    "memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session",
-})
+
+def synthesis_tool_names(policy: Any = None) -> frozenset[str]:
+    """One runtime-policy ceiling for synthesis binding, dispatch and prompts.
+
+    Plugin-declared session-boundary extensions belong to this ceiling; grants
+    inherited from the preceding session's task do not.
+    """
+    from mimir.plugins.core import selected_policy_registry
+
+    selected = policy if policy is not None else selected_policy_registry()
+    return selected.profiles["session-boundary"].capabilities
 
 
 def _is_synthesis(context: Any) -> bool:
@@ -109,6 +114,7 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
     def _filter_request(self, request: ModelRequest) -> ModelRequest:
         context = getattr(request.runtime, "context", None)
         synthesis = _is_synthesis(context)
+        ceiling = synthesis_tool_names(self._policy) if synthesis else frozenset()
         if not _is_service(context) and not synthesis:
             return request
         service = (
@@ -124,7 +130,7 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
         tools = [
             tool for tool in request.tools
             if service is not None and _tool_name(tool)
-            and (not synthesis or _tool_name(tool) in SYNTHESIS_TOOL_NAMES)
+            and (not synthesis or _tool_name(tool) in ceiling)
             and not (poller_tainted and _tool_name(tool) in _TAINTED_DURABLE_TOOLS)
             and (
                 (
@@ -190,9 +196,10 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
 
     def _invalid_tool(self, request: ToolCallRequest) -> ToolMessage | None:
         context = getattr(request.runtime, "context", None)
+        ceiling = synthesis_tool_names(self._policy) if _is_synthesis(context) else frozenset()
         synthesis_denied = (
             _is_synthesis(context)
-            and request.tool_call["name"] not in SYNTHESIS_TOOL_NAMES
+            and request.tool_call["name"] not in ceiling
         )
         if not synthesis_denied and (
             request.tool is not None or not _is_service(context)
@@ -202,7 +209,7 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
         # or instance cache: concurrent invocations have independent graph state.
         names = (request.state or {}).get("service_tool_surface_names", [])
         if synthesis_denied:
-            names = [name for name in names if name in SYNTHESIS_TOOL_NAMES]
+            names = [name for name in names if name in ceiling]
         return ToolMessage(
             content=(f"Error: {request.tool_call['name']} is not a valid tool. "
                      f"Available tools: {', '.join(names) or '(none)'}."),

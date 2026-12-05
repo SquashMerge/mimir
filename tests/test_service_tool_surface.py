@@ -434,6 +434,21 @@ def test_untrusted_service_fails_closed(context):
     assert "Available tools: (none)." in captured[0].system_message.text
 
 
+def test_core_synthesis_policy_excludes_task_tool_families():
+    from mimir.plugins.core import core_policy_registry
+    from mimir.tools.service_tool_surface import synthesis_tool_names
+
+    names = synthesis_tool_names(core_policy_registry())
+    assert names == {
+        "memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session",
+    }
+    assert not names.intersection({
+        "repo_checkout", "pr_checks", "pull_request_read", "worklink_run",
+        "shell_exec", "bash_async", "send_message", "operator_alert", "task",
+    })
+    assert not any(name.startswith(("repo_", "pr_", "worklink_")) for name in names)
+
+
 @pytest.mark.parametrize("enforce", [False, True])
 def test_synthesis_surface_matches_session_boundary_gate(tmp_path, monkeypatch, enforce):
     service = builtin_trigger_service_principal("session-boundary", tmp_path)

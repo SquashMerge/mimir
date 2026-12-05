@@ -22,7 +22,7 @@ import re
 import pytest
 
 from mimir import access_control
-from mimir.tools.service_tool_surface import SYNTHESIS_TOOL_NAMES
+from mimir.tools.service_tool_surface import synthesis_tool_names
 from mimir.templates import (
     SAGA_SESSION_END_DEFAULT,
     SAGA_SESSION_END_LEAN_DEFAULT,
@@ -422,7 +422,7 @@ class TestRenderSagaSessionEnd:
             # The full, general-purpose skill also documents other turn types.
             # Its wrapper explicitly makes these synthesis instructions prevail.
             prompt = prompt.split("\n\n## Memory skill (`memory`)", 1)[0]
-            allowed = SYNTHESIS_TOOL_NAMES
+            allowed = synthesis_tool_names()
             tool_names = set(access_control._TOOL_FLOW_MAP) | set(
                 access_control.TRIGGER_CAPABILITY_TIERS
             )
@@ -497,10 +497,8 @@ class TestRenderSagaSessionEnd:
         assert "`memory_get`" not in guidance
         assert "verify only via" not in guidance
 
-    def test_rendered_tool_list_uses_synthesis_ceiling_not_registered_profile(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from mimir.plugins.core import register_core_tools
+    def test_rendered_tool_list_uses_selected_session_boundary_profile(self) -> None:
+        from mimir.plugins.core import policy_scope, register_core_tools
         from mimir.plugins.registry import PolicyRegistry
         from mimir.tool_descriptors import ResultOriginKind
 
@@ -517,27 +515,27 @@ class TestRenderSagaSessionEnd:
             writes_code_or_state=False, profiles=(), read_backend=False,
         )
         registrar.add_to_profile("session-boundary", "new_boundary_tool")
-        registered = registry.freeze().authority_profiles["session-boundary"]
-        monkeypatch.setattr(access_control, "TRIGGER_AUTHORITY_PROFILES", registry.authority_profiles)
+        policy = registry.freeze()
+        registered = policy.profiles["session-boundary"].capabilities
         assert "new_boundary_tool" in registered
-        with pytest.raises(TypeError):
-            access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"] = (
-                registered | {"unregistered_tool"}
-            )
-        for turns in (self._turns_with_atoms(), self._turns_no_atoms()):
-            prompt = render_saga_session_end(
-                channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
-                turns_window=turns, prompts_dir=None,
-            )
-            listed = re.search(
-                r"Available tools for this session-boundary turn \(from its capability set\):\n"
-                r"((?:- `[^`]+`\n)+)", prompt,
-            )
-            assert listed is not None
-            assert re.findall(r"^- `([^`]+)`$", listed[1], re.MULTILINE) == sorted(
-                SYNTHESIS_TOOL_NAMES
-            )
-            assert "- `new_boundary_tool`\n" not in prompt
+        with policy_scope(policy):
+            with pytest.raises(TypeError):
+                access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"] = (
+                    registered | {"unregistered_tool"}
+                )
+            for turns in (self._turns_with_atoms(), self._turns_no_atoms()):
+                prompt = render_saga_session_end(
+                    channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
+                    turns_window=turns, prompts_dir=None,
+                )
+                listed = re.search(
+                    r"Available tools for this session-boundary turn \(from its capability set\):\n"
+                    r"((?:- `[^`]+`\n)+)", prompt,
+                )
+                assert listed is not None
+                assert re.findall(r"^- `([^`]+)`$", listed[1], re.MULTILINE) == sorted(registered)
+                assert "- `new_boundary_tool`\n" in prompt
+        assert "new_boundary_tool" not in synthesis_tool_names()
 
 
 # ─── chainlink #388: malformed operator template must not crash synthesis ──
