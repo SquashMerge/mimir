@@ -1802,6 +1802,29 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
     assert comm_reads and denied  # prove the fallback actually ran
     if recovered:
         assert denied == ({"cwd", "fd"} if denied_entry == "both" else {denied_entry})
+    refusal_logs = [
+        record.getMessage() for record in caplog.records
+        if "Home lock recovery refused:" in record.getMessage()
+        and "permission denied" in record.getMessage()
+    ]
+    if identity in (b"git\n", b"git-upload-pack\n"):
+        expected_comm = identity[:-1].decode("ascii")
+    elif identity not in (b"mimir\n", b"python3\n", "missing", "exited"):
+        expected_comm = "unreadable"
+    else:
+        expected_comm = None
+    if expected_comm is not None:
+        expected_operation = {
+            "both": "resolve-cwd", "cwd": "resolve-cwd",
+            "fd": "list-fds", "descriptor": "stat-fd",
+        }[denied_entry]
+        assert refusal_logs == [
+            f"Home lock recovery refused: pid={pid.name} uid={os.geteuid()} "
+            f"operation={expected_operation} comm={expected_comm} permission denied"
+        ]
+    else:
+        # Exempt identities, including exited processes, never log a refusal.
+        assert refusal_logs == []
     assert "private identity" not in caplog.text
     assert "python3" not in caplog.text and "mimir\n" not in caplog.text
 
