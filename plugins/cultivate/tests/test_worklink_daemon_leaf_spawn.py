@@ -104,6 +104,95 @@ async def test_leaf_production_create_prompt_model_and_permissions(tmp_path, mon
         assert raw.opencode_session_id == result.handle.identifier
 
 
+async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, monkeypatch):
+    """Exercise the real runner's cleanup-before-publication ordering, without git/CI services."""
+    from types import SimpleNamespace
+    from mimir_cultivate.worklink import orchestrator as orch
+    from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
+    from mimir_cultivate.worklink.checkout import CheckoutLease
+    from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
+    from tests.test_worklink_orchestrator import _orchestrator_runner
+
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
+    monkeypatch.setattr(orch, "assert_base_repo_not_worker_writable", lambda *args, **kwargs: None)
+    repo, checkout = tmp_path / "repo", tmp_path / "checkout"
+    checkout.mkdir(mode=0o700)
+    _, runner = _orchestrator_runner(repo, checkout, track_claims=True)
+    monkeypatch.setattr(orch, "_cultivate_selected", lambda: False)
+    monkeypatch.setattr(orch, "_create_backend_checkout", lambda *args, **kwargs:
+        CheckoutLease(441, 1, repo, checkout, "issue/441-a1", "main", isolated_checkout=True))
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_health.daemon_health",
+        lambda env: {"ok": True, "launch_generation": "generation"})
+    monkeypatch.setattr(orch.RepositoryInventory, "load", lambda *args: SimpleNamespace(
+        declared=True, repository=lambda slug: SimpleNamespace(
+            worklink_gate="ci", quick_gate_command="uv run pytest", base_branch="main")))
+    monkeypatch.setattr(orch, "_gate_checkout_snapshot", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
+    for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
+        monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
+
+    async def evidence(**kwargs):
+        assert kwargs["backend_status"] == "success"
+        return EvidenceValidation("completed", True, (), WorklinkEvidence(
+            issue=441, attempt=1, backend="opencode", branch="issue/441-a1", checkout=str(checkout),
+            started_at="2026-12-05T00:00:00+00:00", finished_at="2026-12-05T00:00:01+00:00",
+            files_changed=["fixture.json"], diff_stat="changed", commands=[], tests=None,
+            pr_url=None, status="completed", head_sha="a" * 40))
+    monkeypatch.setattr(orch, "observe_evidence", evidence)
+    async def green_ci(*args, **kwargs):
+        return SimpleNamespace(outcome="green", reason="checks passed", excerpt="", checks=())
+    monkeypatch.setattr(orch, "wait_for_ci", green_ci)
+    monkeypatch.setattr(orch, "_update_ci_pr_body", lambda *args, **kwargs: None)
+    async def ready(*args, **kwargs):
+        return None
+    monkeypatch.setattr(orch, "ready_pr", ready)
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        class LargeToolBoundary(SessionBoundary):
+            async def session_observe(self, handle, **kwargs):
+                if self.finish:
+                    daemon.sessions[handle.identifier].messages.append({
+                        "id": "msg_large_tool", "type": "assistant", "time": {"created": 2},
+                        "agent": "build", "model": {"providerID": "openai", "id": "gpt-test"},
+                        "content": [{"type": "tool", "id": "tool_large", "name": "read",
+                            "time": {"created": 2, "completed": 3},
+                            "state": {"status": "completed", "input": {}, "content": [
+                                {"type": "text", "text": "x" * (2 * 1024 * 1024)}]}}]})
+                return await super().session_observe(handle, **kwargs)
+
+        boundary = LargeToolBoundary(daemon, client, checkout)
+        boundary.issue_id = 441
+        compute = OpenCodeDaemonComputeBackend(client=boundary)
+        monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
+            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if kwargs else compute)
+        published = []
+        def publish(*args, **kwargs):
+            assert boundary.controller.record.cancellation_state == "verified"
+            assert boundary.controller._retired
+            published.append(True)
+            return "https://github.com/owner/repo/pull/1"
+        monkeypatch.setattr(orch, "_open_pr", publish)
+        registry = BackendRegistry(WorklinkConfig())
+        registry.register(OpenCodeBackend(bash_allowlist=("git *", "uv *")))
+        result = await orch.WorklinkRunner(home=tmp_path, repo=repo, runner=runner,
+                                          registry=registry).run(441, backend_name="opencode")
+        assert published == [True], result.reason
+        assert result.status == "completed", result.reason
+        transcripts = list((tmp_path / "state/worklink/transcripts").glob("*.json"))
+        assert transcripts
+        assert "msg_large_tool truncated" in transcripts[0].read_text()
+
+
+async def test_fail_on_oversized_message_mutation_prevents_publication(tmp_path, monkeypatch):
+    from test_worklink_daemon_client import mutant
+    monkeypatch.setattr(OpenCodeDaemonClient, "messages", mutant(OpenCodeDaemonClient.messages,
+        'if exc.reason != "item too large" or limit != 1:', "if True:"))
+    with pytest.raises(AssertionError):
+        await test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, monkeypatch)
+
+
 async def assert_leaf_permission_mutation(tmp_path, mutation):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         await leaf(tmp_path, daemon, client)

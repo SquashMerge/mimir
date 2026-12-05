@@ -1336,16 +1336,159 @@ async def test_narrowing_after_an_advanced_cursor_keeps_the_exact_ordered_histor
         assert pages[0] == (False, "100") and any(cursor and int(limit) < 100 for cursor, limit in pages)
 
 
-async def test_single_message_over_the_response_bound_still_fails_closed(tmp_path):
+async def test_single_message_over_the_response_bound_is_truncated(tmp_path):
     async with FakeOpenCodeDaemon() as daemon, \
             OpenCodeDaemonClient(**daemon.connection, max_item_bytes=64 * 1024) as client:
         controller = await create(client, tmp_path)
         sid = controller.record.opencode_session_id
         _bulky(daemon.sessions[sid].messages, 1, 80 * 1024)
         daemon.finish(sid)
-        with pytest.raises(DaemonClientError, match="item too large"):
-            await controller.observe()
-        assert controller.record.execution_state != "succeeded"
+        outcome = await controller.observe()
+        message = daemon.sessions[sid].messages[1]
+        raw = json.dumps(message).encode()
+        assert outcome.execution_state == "succeeded"
+        assert f"message {message['id']} truncated: size={len(raw)}" in outcome.stdout
+        assert f"sha256={hashlib.sha256(raw).hexdigest()}" in outcome.stdout
+        assert "x" * 100 not in outcome.stdout
+        assert await controller.quiescence() is None
+        assert await controller.cancel()
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_two_mib_tool_message_quiescence(tmp_path, running):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        _bulky(daemon.sessions[sid].messages, 1, 2 * 1024 * 1024)
+        message = daemon.sessions[sid].messages[-1]
+        message["content"] = [{"type": "tool", "id": "tool_large", "name": "read",
+            "time": {"created": 2, "completed": 3},
+            "state": {"status": "completed", "input": {},
+                      "content": [{"type": "text", "text": "x" * (2 * 1024 * 1024)}]}}]
+        if not running:
+            daemon.finish(sid)
+        assert await controller.quiescence() == ("retained_running" if running else None)
+        if running:
+            daemon.interrupt_noop = True
+            assert not await controller.cancel(timeout_s=0.1)
+            assert controller.record.cancellation_state == "unverified"
+        else:
+            assert (await controller.observe()).execution_state == "succeeded"
+            assert await controller.cancel()
+
+
+@pytest.mark.parametrize("defect", ["page", "cursor", "duplicate", "cycle", "message-count", "bytes", "pages"])
+async def test_metadata_history_remains_fail_closed(tmp_path, monkeypatch, defect):
+    from mimir_cultivate.worklink import daemon_sessions
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid)
+        original = client.messages
+        calls = 0
+        async def broken(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if defect == "pages":
+                assert calls <= 4097, "pagination must be bounded"
+                return {"data": [], "cursor": {"previous": None, "next": f"page{calls}"}}
+            if defect == "cycle":
+                assert calls <= 3, "cycles must be rejected"
+                kwargs["cursor"] = None
+            page = await original(*args, **kwargs)
+            if defect == "page":
+                page["data"] = {}
+            elif defect == "cursor":
+                page["cursor"]["next"] = 17
+            elif defect == "duplicate":
+                page["data"].append(page["data"][-1])
+            elif defect == "cycle":
+                page["data"] = []
+                page["cursor"]["next"] = "a" if calls % 2 else "b"
+            elif defect == "message-count":
+                page["data"] = [{"id": f"msg_{i}", "time": {"created": 1}, "type": "idle",
+                                 "outcome": "succeeded"} for i in range(4097)]
+            else:
+                # Count discarded body bytes, not just retained metadata.
+                monkeypatch.setattr(daemon_sessions, "MAX_HISTORY_BYTES", page.bytes_read - 1)
+            return page
+        monkeypatch.setattr(client, "messages", broken)
+        reason = {"page": "invalid message page", "cursor": "invalid message page",
+                  "duplicate": "duplicate history identity", "cycle": "repeated message cursor",
+                  "message-count": "session history exceeds bound", "bytes": "session history exceeds bound",
+                  "pages": "session history exceeds bound"}[defect]
+        with pytest.raises(DaemonClientError, match=reason):
+            await controller.quiescence()
+
+
+@pytest.mark.parametrize("before,after,defect", [
+    ('if len({item["id"] for item in messages}) != len(messages):', "if False:", "duplicate"),
+    ("len(messages) > 4096", "False", "message-count"),
+    ("size > MAX_HISTORY_BYTES", "False", "bytes"),
+    ("pages > 4096", "False", "pages"),
+    ("if next_cursor in cursors:", "if False:", "cycle"),
+])
+async def test_metadata_history_guard_mutations_are_killed(tmp_path, monkeypatch, before, after, defect):
+    from test_worklink_daemon_client import mutant
+    monkeypatch.setattr(SessionController, "_messages", mutant(SessionController._messages, before, after))
+    with pytest.raises((pytest.fail.Exception, AssertionError)):
+        await test_metadata_history_remains_fail_closed(tmp_path, monkeypatch, defect)
+
+
+async def test_running_oversized_history_guard_mutation_is_killed(tmp_path, monkeypatch):
+    from test_worklink_daemon_client import mutant
+    monkeypatch.setattr(SessionController, "quiescence", mutant(SessionController.quiescence,
+        'elif not messages or messages[-1]["type"] != "idle":', "elif False:"))
+    with pytest.raises(AssertionError):
+        await test_two_mib_tool_message_quiescence(tmp_path, True)
+
+
+@pytest.mark.parametrize("field,value", [("id", "../foreign"), ("time", {"created": True}),
+                                         ("type", 17), ("outcome", "busy")])
+async def test_projected_lifecycle_metadata_is_validated(tmp_path, field, value):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid)
+        messages = deepcopy(daemon.sessions[sid].messages)
+        messages[-1][field] = value
+        daemon.faults[("GET", f"/api/session/{sid}/message")].append(SyntheticFault(
+            body=json.dumps({"data": messages, "cursor": {"previous": None, "next": None}}).encode()))
+        with pytest.raises(DaemonClientError, match="invalid"):
+            await controller.quiescence()
+
+
+async def test_projected_lifecycle_validation_mutation_is_killed(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions
+    from test_worklink_daemon_client import mutant
+    monkeypatch.setattr(daemon_sessions, "_message", mutant(daemon_sessions._message,
+        "_message(full)", "pass"))
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        await test_projected_lifecycle_metadata_is_validated(tmp_path, "outcome", "busy")
+
+
+async def test_projected_quiescence_requires_stable_idle(tmp_path, monkeypatch):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        daemon.finish(sid)
+        original = controller._tree_shells
+        async def changed_idle(tree):
+            shells = await original(tree)
+            idle = {**daemon.sessions[sid].messages[-1], "id": "msg_changed_idle"}
+            daemon.sessions[sid].messages.append(idle)
+            return shells
+        monkeypatch.setattr(controller, "_tree_shells", changed_idle)
+        with pytest.raises(DaemonClientError, match="retained_activity_changed"):
+            await controller.quiescence()
+
+
+async def test_projected_quiescence_stability_mutation_is_killed(tmp_path, monkeypatch):
+    from test_worklink_daemon_client import mutant
+    monkeypatch.setattr(SessionController, "quiescence", mutant(SessionController.quiescence,
+        "if first != second:", "if False:"))
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        await test_projected_quiescence_requires_stable_idle(tmp_path, monkeypatch)
 
 
 class _RecordedClient:
@@ -1358,7 +1501,8 @@ class _RecordedClient:
     async def log(self, session_id, *, after=None, follow=True):
         yield ServerEvent("message", self.watermark)
 
-    async def messages(self, session_id, *, cursor=None, order=None, limit=None, message_type=None):
+    async def messages(self, session_id, *, cursor=None, order=None, limit=None, message_type=None,
+                       metadata_only=False):
         data = [item for page in self.snapshot["pages"] for item in page["data"]]
         return {"data": deepcopy(data), "cursor": {"previous": None, "next": None}}
 

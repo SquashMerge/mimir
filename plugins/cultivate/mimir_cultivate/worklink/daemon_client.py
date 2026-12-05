@@ -5,6 +5,8 @@ particular this transport never retries a request, including a lost POST ACK.
 """
 from __future__ import annotations
 
+import codecs
+import hashlib
 import json
 import math
 import re
@@ -16,6 +18,7 @@ import aiohttp
 from yarl import URL
 
 MAX_ITEM_BYTES = 1024 * 1024
+MAX_HISTORY_BYTES = 64 * 1024 * 1024
 MAX_SEQUENCE = 9007199254740991
 
 
@@ -56,6 +59,200 @@ def _decode(raw: bytes) -> dict[str, Any]:
 
 def _invalid_constant(value: str) -> None:
     raise ValueError("Non-JSON number")
+
+
+class MessageMetadata(dict):
+    """Locally projected message, never a remotely supplied truncation marker.
+
+    Size and digest cover the exact UTF-8 JSON message object read, including
+    discarded bodies, not its projection or the surrounding page envelope.
+    """
+
+    def __init__(self, value: dict, size: int, sha256: str) -> None:
+        super().__init__(value)
+        self.size = size
+        self.sha256 = sha256
+
+
+class _MessagePage(dict):
+    def __init__(self, value: dict, size: int) -> None:
+        super().__init__(value)
+        self.bytes_read = size
+
+
+class _MessageJSON:
+    """Streaming JSON projection for message pages (the daemon has no projection API).
+
+    Parse and validate discarded values too; never infer idle from a partial
+    document. Only lifecycle/location fields survive. Neither a body string nor
+    a collection of small body values needs to fit in memory.
+    """
+
+    _fields = {"id", "time", "type", "outcome", "location", "previous"}
+    _run = re.compile(r'[^"\\\x00-\x1f]+')
+
+    def __init__(self, content, bound: int) -> None:
+        self.chunks = content.iter_chunked(16384).__aiter__()
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.buffer = ""
+        self.offset = 0
+        self.eof = False
+        self.size = 0
+        self.retained = 0
+        self.bound = bound
+        self.digest = None
+        self.message_size = 0
+
+    async def _peek(self) -> str:
+        while self.offset == len(self.buffer) and not self.eof:
+            try:
+                chunk = await anext(self.chunks)
+            except StopAsyncIteration:
+                self.buffer = self.decoder.decode(b"", final=True)
+                self.eof = True
+            else:
+                self.size += len(chunk)
+                if self.size > MAX_HISTORY_BYTES:
+                    raise DaemonClientError("session history exceeds bound")
+                self.buffer = self.decoder.decode(chunk)
+            self.offset = 0
+        return self.buffer[self.offset:self.offset + 1]
+
+    def _take(self, count: int = 1) -> str:
+        raw = self.buffer[self.offset:self.offset + count]
+        self.offset += count
+        if self.digest is not None:
+            encoded = raw.encode("utf-8")
+            self.digest.update(encoded)
+            self.message_size += len(encoded)
+        return raw
+
+    def _charge(self, raw: str) -> None:
+        self.retained += len(raw.encode("utf-8"))
+        if self.retained > self.bound:
+            raise DaemonClientError("item too large")
+
+    async def _space(self) -> None:
+        while await self._peek() in {" ", "\t", "\r", "\n"}:
+            self._take()
+
+    async def _expect(self, expected: str) -> None:
+        if await self._peek() != expected:
+            raise ValueError("Invalid JSON delimiter")
+        self._take()
+
+    async def _string(self, keep: bool) -> str | None:
+        await self._expect('"')
+        if keep:
+            self._charge('""')
+        parts = []
+        while True:
+            char = await self._peek()
+            if char == '"':
+                self._take()
+                return json.loads('"' + "".join(parts) + '"') if keep else None
+            if not char or ord(char) < 32:
+                raise ValueError("Invalid JSON string")
+            if char == "\\":
+                raw = self._take()
+                escape = await self._peek()
+                if escape not in {'"', "\\", "/", "b", "f", "n", "r", "t", "u"}:
+                    raise ValueError("Invalid JSON escape")
+                raw += self._take()
+                if escape == "u":
+                    for _ in range(4):
+                        if await self._peek() not in set("0123456789abcdefABCDEF"):
+                            raise ValueError("Invalid JSON unicode escape")
+                        raw += self._take()
+            else:
+                match = self._run.match(self.buffer, self.offset)
+                raw = self._take(match.end() - self.offset)
+            if keep:
+                self._charge(raw)
+                parts.append(raw)
+
+    async def _value(self, keep: bool = True, path: tuple = (), depth: int = 0):
+        if depth > 64:
+            raise ValueError("JSON nesting exceeds bound")
+        await self._space()
+        message = path == ("data", "item")
+        if message:
+            self.digest = hashlib.sha256()
+            self.message_size = 0
+        char = await self._peek()
+        if char == "{":
+            self._take()
+            if keep:
+                self._charge("{}")
+            result = {} if keep else None
+            await self._space()
+            if await self._peek() != "}":
+                while True:
+                    key = await self._string(keep)
+                    await self._space()
+                    await self._expect(":")
+                    if keep:
+                        self._charge(":")
+                    selected = keep and (not message or key in self._fields)
+                    value = await self._value(selected, path + (key,), depth + 1)
+                    if selected:
+                        if key in result:
+                            raise ValueError("Duplicate metadata key")
+                        result[key] = value
+                    await self._space()
+                    if await self._peek() != ",":
+                        break
+                    self._take()
+                    if keep:
+                        self._charge(",")
+                    await self._space()
+            await self._expect("}")
+        elif char == "[":
+            self._take()
+            if keep:
+                self._charge("[]")
+            result = [] if keep else None
+            await self._space()
+            if await self._peek() != "]":
+                while True:
+                    value = await self._value(keep, path + ("item",), depth + 1)
+                    if keep:
+                        result.append(value)
+                    await self._space()
+                    if await self._peek() != ",":
+                        break
+                    self._take()
+                    if keep:
+                        self._charge(",")
+            await self._expect("]")
+        elif char == '"':
+            result = await self._string(keep)
+        else:
+            parts = []
+            while (char := await self._peek()) and char not in " \t\r\n,]}":
+                parts.append(self._take())
+                if len(parts) > 1024:
+                    raise ValueError("JSON scalar exceeds bound")
+            result = json.loads("".join(parts), parse_constant=_invalid_constant)
+            if keep:
+                self._charge("".join(parts))
+        if message:
+            digest, size = self.digest.hexdigest(), self.message_size
+            self.digest = None
+            if not isinstance(result, dict):
+                raise ValueError("Invalid message object")
+            result = MessageMetadata(result, size, digest)
+        return result
+
+    async def read(self) -> dict:
+        try:
+            result = _object(await self._value())
+            await self._space()
+            if await self._peek():
+                raise ValueError("Trailing JSON")
+            return result
+        except (ValueError, UnicodeError, RecursionError):
+            raise DaemonClientError("invalid JSON") from None
 
 
 class OpenCodeDaemonClient:
@@ -337,7 +534,7 @@ class OpenCodeDaemonClient:
 
     async def messages(
         self, session_id: str, *, cursor: str | None = None, order: str | None = None,
-        limit: int | None = None, message_type: str | None = None,
+        limit: int | None = None, message_type: str | None = None, metadata_only: bool = False,
     ) -> dict[str, Any]:
         if cursor is not None and order is not None:
             raise ValueError("Cursor and order are mutually exclusive")
@@ -348,7 +545,16 @@ class OpenCodeDaemonClient:
         params = {key: str(value) for key, value in (
             ("cursor", cursor), ("order", order), ("limit", limit), ("type", message_type),
         ) if value is not None}
-        result = _object(await self._request("GET", self._path(session_id, "message"), params=params))
+        path = self._path(session_id, "message")
+        if metadata_only:
+            result = await self._message_metadata(path, params)
+        else:
+            try:
+                result = _object(await self._request("GET", path, params=params))
+            except DaemonClientError as exc:
+                if exc.reason != "item too large" or limit != 1:
+                    raise
+                result = await self._message_metadata(path, params)
         self._list(result)
         page = _object(result.get("cursor"))
         if set(page) - {"previous", "next"} or any(
@@ -356,6 +562,24 @@ class OpenCodeDaemonClient:
         ):
             raise DaemonClientError("invalid message cursor")
         return result
+
+    async def _message_metadata(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        # This exception to the 1 MiB response limit is private to message GETs.
+        # The streaming projection is still bounded at 1 MiB; wire bytes count
+        # against the controller's unchanged 64 MiB whole-history budget.
+        try:
+            async with self._connection().get(
+                self._url + path, params=params, allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise DaemonClientError("HTTP failure", status=response.status)
+                if response.content_type != "application/json":
+                    raise DaemonClientError("invalid content type")
+                parser = _MessageJSON(response.content, self._bound)
+                result = await parser.read()
+                return _MessagePage(result, parser.size)
+        except (aiohttp.ClientError, TimeoutError):
+            raise DaemonClientError("transport failure") from None
 
     async def inbox(self, session_id: str) -> dict[str, Any]:
         result = _object(await self._request("GET", self._path(session_id, "inbox")))
