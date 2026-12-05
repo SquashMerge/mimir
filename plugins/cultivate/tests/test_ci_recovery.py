@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +18,12 @@ from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
 from test_worklink_ci_gate import A, PR, Forge, check
 from test_ci_live_guards import mutate
+from mimir_cultivate.worklink.safe_git import ControllerGitPublication
+from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
+from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
+from mimir_cultivate.worklink.compute import ComputeResult
+from mimir_cultivate.worklink.evidence import validate_evidence
+from mimir_cultivate.worklink.execution_policy import ExecutionPolicy
 
 
 @pytest.fixture
@@ -73,6 +81,257 @@ async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, 
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci", expression, "False")
     with pytest.raises(AssertionError):
         await test_resume_exact_authority_refusal(recovery_rig, field)
+
+
+async def private_publication_cycle(tmp_path, monkeypatch, fault=None):
+    """Real private commits + reaper + real repair commit, no live forge or builder."""
+    home = tmp_path.resolve()
+    checkout = home / "checkout"
+    remote = home / "remote.git"
+
+    def git(*args, path=checkout):
+        return subprocess.run(["git", "-C", str(path), *args],
+                              capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+
+    git("init", "--bare", "-q", str(remote), path=home)
+    git("init", "-q", "-b", "main", str(checkout), path=home)
+    git("config", "user.name", "Original Controller")
+    git("config", "user.email", "controller@example.test")
+    git("config", "commit.gpgsign", "false")
+    git("remote", "add", "origin", "https://github.com/acme/widget.git")
+    (checkout / "fix.py").write_text("base\n")
+    git("add", "fix.py")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    branch = "issue/2050-a1"
+    git("switch", "-qc", branch)
+    fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        publication = ControllerGitPublication.capture(
+            fd, checkout, branch, home / "state/worklink/publication",
+        )
+    finally:
+        os.close(fd)
+    (checkout / "fix.py").write_text("published leaf\n")
+    publication.run("add", "fix.py", check=True)
+    publication.run("commit", "-qm", "published leaf", check=True)
+    published = publication.run("rev-parse", "HEAD", check=True).stdout.strip()
+    publication.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
+    now = datetime.now(UTC)
+    claim = ClaimRecord(2050, 1, "agent", now)
+    state = WorklinkRunState(
+        issue_id=2050, attempt=1, backend="opencode", compute_name="local_subprocess",
+        handle_substrate="controller", handle_identifier="0", branch=branch,
+        base_ref="main", local_base="main", repo=str(checkout),
+        repo_url="https://github.com/acme/widget.git", test_command=None,
+        started_at=now.isoformat(), checkout=str(checkout), phase="ci_wait",
+    )
+    evidence = WorklinkEvidence(
+        issue=2050, attempt=1, backend="opencode", branch=branch, checkout=str(checkout),
+        started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
+        diff_stat="1 file", commands=[], tests=None, status="ci_waiting",
+        gate_mode="ci", pr_url=PR, head_sha=published,
+        ci_repair_rounds=1 if fault == "budget" else 0,
+    )
+    ci_recovery.save_checkpoint(home, state, claim, evidence, publication=publication)
+    metadata = publication.metadata_path
+    if fault == "head":
+        publication.run("commit", "--allow-empty", "-qm", "unauthorized move", check=True)
+    publication.close()
+    assert metadata.is_dir(), "parking must retain the original private publication"
+    assert git("rev-parse", "HEAD") == base != published
+    assert git("status", "--short") == "M fix.py"
+    # Resume must not recapture trusted settings from the current checkout.
+    git("config", "user.name", "Changed Checkout")
+    if fault in {"missing", "green_missing", "late_missing"}:
+        path = ci_recovery.checkpoint_path(home, 2050)
+        data = json.loads(path.read_text())
+        data.pop("publication")
+        path.write_text(json.dumps(data))
+    elif fault == "corrupt":
+        (metadata / "git/HEAD").write_text("corrupt\n")
+    elif fault == "corrupt_index":
+        (metadata / "index").write_bytes(b"corrupt index")
+    elif fault == "missing_metadata":
+        metadata.rename(metadata.with_name(metadata.name + "-old"))
+    elif fault == "replaced":
+        metadata.rename(metadata.with_name(metadata.name + "-old"))
+        metadata.mkdir(mode=0o700)
+
+    forge = Forge({published: [check("success" if fault == "green_missing" else "failure")]})
+    forge.head = published
+    forge.comments = [claim.to_comment()]
+    forge.labels = {"worklink:ci-waiting"}
+    forge.locks = {}
+    prompts, pushed, events = [], [], []
+
+    def runner(args, **kwargs):
+        if args[:2] == ["git", "-C"]:
+            return subprocess.run(args, capture_output=True, text=True, timeout=30)
+        return forge(args, **kwargs)
+
+    @dataclass(frozen=True)
+    class Spec:
+        repo_url: str = state.repo_url
+        base_ref: str = "main"
+        timeout_s: int = 5
+        backend_config: dict | None = None
+        factory_credential_settings: tuple = ()
+        builder_lease_credit: bool = False
+        execution: ExecutionPolicy = ExecutionPolicy()
+
+    class Backend:
+        name = "opencode"
+
+        def work_spec(self, order, **kwargs):
+            if "CI repair round" in order.prompt:
+                prompts.append(order.prompt)
+            return Spec(backend_config={"test_env": {}})
+
+        async def interpret(self, order, result):
+            return RawResult(0, None, "success", None)
+
+    class Compute:
+        async def launch(self, spec):
+            assert prompts and published in forge.heads
+            assert fault is None, "unauthorized repair launched"
+            (checkout / "fix.py").write_text("repaired leaf\n")
+            return LaunchHandle("local_subprocess", "42")
+
+        async def wait(self, handle, timeout):
+            return ComputeResult(0, "", "")
+
+        async def cleanup(self, handle):
+            pass
+
+    async def observe(**kwargs):
+        return validate_evidence(replace(
+            evidence, status="completed", pr_url=None, head_sha=None,
+        ))
+
+    def push(*args, **kwargs):
+        pub = kwargs["publication"]
+        assert pub.metadata_path == metadata
+        assert pub.user_name == "Original Controller"
+        head = pub.run("rev-parse", "HEAD", check=True).stdout.strip()
+        assert pub.run("rev-parse", "HEAD^", check=True).stdout.strip() == published
+        pub.run("push", str(remote), f"HEAD:refs/heads/{branch}", check=True)
+        pushed.append(head)
+        forge.head = head
+        forge.heads[head] = [{**check("success"), "head_sha": head}]
+        forge.current[head] = 0
+
+    monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"fixture failure", ""))
+    monkeypatch.setattr(orchestrator, "observe_evidence", observe)
+    monkeypatch.setattr(orchestrator, "_git_push", push)
+    monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read",
+                        lambda *a: orchestrator.IssueContext(2050, "Fix", "body", set()))
+    monkeypatch.setattr(orchestrator, "_log_event", lambda name, **kw: events.append((name, kw)))
+    monkeypatch.setattr(WorklinkConfig, "load", lambda *a: WorklinkConfig(
+        defaults=WorklinkDefaults(max_ci_repair_rounds=1, ci_wait_timeout_s=1),
+    ))
+    if fault == "late_missing":
+        snapshot = ci_gate._snapshot
+        snapshots = []
+
+        def newly_red(*args, **kwargs):
+            snapshots.append(True)
+            if len(snapshots) == 1:
+                return ci_gate.CIResult("green", "initial green observation")
+            return snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(ci_gate, "_snapshot", newly_red)
+    if fault in {"race", "late_head"}:
+        from mimir_cultivate.worklink.claims import ChainlinkClaims
+        acquire = ChainlinkClaims.try_acquire_ci_slot
+
+        def recovered(self, *args, **kwargs):
+            result = acquire(self, *args, **kwargs)
+            if fault == "race":
+                forge.heads[published] = [{**check("success"), "head_sha": published}]
+            else:
+                (metadata / "git/refs/heads" / branch).write_text(base + "\n")
+            return result
+
+        monkeypatch.setattr(ChainlinkClaims, "try_acquire_ci_slot", recovered)
+    worker = orchestrator.WorklinkRunner(home=home, repo=checkout, runner=runner,
+        registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
+    monkeypatch.setattr(orchestrator, "WorklinkRunner", lambda **kw: worker)
+    await ci_recovery.resume_for_home(home)
+    resumed = [fields for name, fields in events if name == "worklink_ci_resume"]
+    assert len(resumed) == 1, events
+    result = resumed[0]
+    if fault in {"head", "missing", "missing_metadata", "corrupt", "corrupt_index", "replaced"}:
+        assert result["status"] == "refused", result
+        assert "operator action required" in result["reason"]
+        if fault == "head":
+            assert "checkout head changed" in result["reason"]
+        else:
+            assert "publication re-attachment failed" in result["reason"]
+            assert "restore the original publication and its CI checkpoint" in result["reason"]
+        assert ci_recovery.checkpoint_path(home, 2050).exists()
+        assert not prompts and not pushed
+    elif fault in {"late_head", "late_missing"}:
+        assert result["status"] == "blocked", result
+        assert ("checkout head changed" if fault == "late_head" else
+                "controller-private publication capture is missing") in result["reason"]
+        assert not prompts and not pushed
+    else:
+        assert result["status"] == ("blocked" if fault == "budget" else "completed"), result
+        assert len(prompts) == len(pushed) == (0 if fault else 1)
+        assert not ci_recovery.checkpoint_path(home, 2050).exists()
+        if not fault:
+            assert git("rev-parse", f"refs/heads/{branch}", path=remote) == pushed[0]
+            assert git("rev-parse", "HEAD") == base
+            final = json.loads((home / "state/worklink/evidence/2050-1.json").read_text())
+            assert final["head_sha"] == pushed[0] and final["ci_repair_rounds"] == 1
+            assert not metadata.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [
+    None, "head", "late_head", "missing", "missing_metadata", "late_missing",
+    "corrupt", "corrupt_index", "replaced", "green_missing", "budget", "race",
+])
+async def test_reaper_private_publication_cycle(tmp_path, monkeypatch, fault):
+    await private_publication_cycle(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,old,new,fault", [
+    ("resume_starved_ci",
+     'publication.run("rev-parse", "HEAD", check=True).stdout.strip()',
+     'runner(["git", "-C", str(lease.path), "rev-parse", "HEAD"]).stdout.strip()', None),
+    ("_finalize", 'local_head = publication.run("rev-parse", "HEAD")',
+     'local_head = runner(["git", "-C", str(lease.path), "rev-parse", "HEAD"])', None),
+    ("resume_starved_ci",
+     'publication.run("rev-parse", "HEAD", check=True).stdout.strip() != evidence.head_sha',
+     "False", "head"),
+    ("_finalize", "local_head.returncode != 0 or local_head.stdout.strip() != sha",
+     "False", "late_head"),
+])
+async def test_private_publication_head_mutants(tmp_path, monkeypatch, method, old, new, fault):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, method, old, new)
+    with pytest.raises(AssertionError):
+        await private_publication_cycle(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.asyncio
+async def test_private_publication_no_fallback_mutant(tmp_path, monkeypatch):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+           'if live.outcome in {"red", "conflicting"}:', "if False:")
+    with pytest.raises(AssertionError):
+        await private_publication_cycle(tmp_path, monkeypatch, "missing")
+
+
+@pytest.mark.asyncio
+async def test_private_publication_missing_at_effect_mutant(tmp_path, monkeypatch):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "_finalize",
+           "if publication is None:", "if False:")
+    with pytest.raises((AssertionError, AttributeError)):
+        await private_publication_cycle(tmp_path, monkeypatch, "late_missing")
 
 
 @pytest.mark.asyncio
