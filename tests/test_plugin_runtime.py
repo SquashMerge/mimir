@@ -684,6 +684,7 @@ async def test_production_synthesis_renderer_uses_agent_policy_without_view_monk
     from mimir.models import AgentEvent, InformationFlowLabels, SourceLabel
     from mimir.plugins.core import core_policy_registry, selected_policy_registry
     from mimir.templates import render_saga_session_end
+    from mimir.readonly_backend import MimirFilesystemMiddleware, WriteGuardBackend
     from tests.test_turn_prompt_assembly import _make_agent
 
     agent = _make_agent(tmp_path)
@@ -727,7 +728,12 @@ async def test_production_synthesis_renderer_uses_agent_policy_without_view_monk
             channel_id="channel", interactivity=None, is_service=True,
             service_authority=service, enforcement_enabled=enforced,
         )
-        inventory = all_mimir_tools(policy=policy)
+        # DeepAgents adds filesystem tools separately from all_mimir_tools.
+        # Include that real provider surface before asserting the complete
+        # synthesis inventory, including write_file, matches the prompt.
+        filesystem = MimirFilesystemMiddleware(backend=WriteGuardBackend(tmp_path, ["state"]))
+        inventory = [*all_mimir_tools(policy=policy), *filesystem.tools]
+        assert "write_file" in {item.name for item in inventory}
         middleware = ServiceToolSurfaceMiddleware(policy)
         request = ModelRequest(
             model=SimpleNamespace(), messages=[], tools=inventory, runtime=Runtime(context=context),
