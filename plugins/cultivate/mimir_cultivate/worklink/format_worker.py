@@ -50,9 +50,11 @@ def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
             record["path"] != str(path) or record["lease_root"] != str(root)
             or record["pr_number"] != request["issue"]
             or path.name != f'{record["scope_id"][:16]}-{record["recovery_id"]}'
-            or datetime.fromisoformat(record["expires_at"]) <= datetime.now(UTC)
         ):
-            raise RuntimeError("formatter lease identity is stale or mismatched")
+            raise RuntimeError("formatter lease identity is mismatched")
+        expires_at = datetime.fromisoformat(record["expires_at"])
+        if expires_at <= datetime.now(UTC):
+            raise RuntimeError(f"formatter lease expired at {expires_at.isoformat()}")
         # Git state stays controller-only: the formatter must never stage, commit,
         # or change lease evidence. Landlock separately forbids replacing .git.
         os.fchmod(git_fd, 0o700)

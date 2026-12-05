@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
 from mimir.tools.refusals import ToolPolicyRefusal
 from mimir_cultivate import contained_execution, repository
+from mimir_cultivate import policy as repository_policy
 from mimir_cultivate.policy import RepoPRAction, RepoReviewState
 from mimir_cultivate.worklink import format_worker, jobs, worker_client
 from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
@@ -86,6 +88,246 @@ async def invoke(live, argv=("true",), timeout_s=300):
     return await repository.repo_exec.coroutine(
         "owner/repo", 7, argv, timeout_s, runtime=live.runtime,
     )
+
+
+@pytest.fixture(params=["repo_exec", "repo_format"])
+def lease_job(live_exec, monkeypatch, request):
+    live = live_exec
+    path = live.home / "repositories.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["repositories"][0]["format_command"] = "true"
+    path.write_text(yaml.safe_dump(config))
+    now = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return now[0]
+
+    for module in (repository, repository_policy, format_worker):
+        monkeypatch.setattr(module, "datetime", Clock)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+
+    async def call(timeout_s=300):
+        if request.param == "repo_exec":
+            return await invoke(live, timeout_s=timeout_s)
+        return await repository.repo_format.coroutine("owner/repo", 7, runtime=live.runtime)
+
+    return SimpleNamespace(
+        live=live, call=call, now=now, tool=request.param,
+        action=RepoPRAction.WRITE if request.param == "repo_exec" else RepoPRAction.COMMIT,
+    )
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_renew_after_admission_outlasts_lease_ttl(lease_job, monkeypatch):
+    job = lease_job
+    lease = job.live.state.checkout_lease
+    original_expiry = lease.expires_at
+    identity = (lease.path, lease.recovery_id, lease.scope_id)
+    launched = []
+    execution_bound = 3 * 60 * 60
+    config_path = job.live.home / "repositories.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config["repositories"][0]["test_suites"][0]["timeout_s"] = execution_bound
+    config_path.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(repository, "_TIMEOUT_SECONDS", execution_bound)
+
+    @asynccontextmanager
+    async def admission(env):
+        # Only the wall clock advances: the turn's monotonic grant remains valid.
+        job.now[0] = original_expiry + timedelta(hours=1)
+        assert not lease.is_active
+        env["MIMIR_HEAVY_LOCK_HELD"] = "1"
+        yield
+
+    async def transport(argv, capability, env, projections, **options):
+        assert env["MIMIR_HEAVY_LOCK_HELD"] == "1"
+        assert (lease.path, lease.recovery_id, lease.scope_id) == identity
+        capability.verify(lease.path)
+        assert format_worker.validate_format_checkout(capability._fd, {
+            "device": capability.device, "inode": capability.inode, "issue": 7, "attempt": 1,
+        }) == lease.lease_root
+        # Admission renewal also covers the full bounded execution duration.
+        assert options["timeout_s"] == execution_bound
+        job.now[0] += timedelta(seconds=options["timeout_s"])
+        assert lease.is_active
+        completed = await asyncio.to_thread(
+            subprocess.run, argv, cwd=lease.path, env=env, capture_output=True, check=False,
+        )
+        launched.append(capability.path)
+        return contained_execution.CollectedExecutionResult(
+            completed.returncode, completed.stdout, completed.stderr, False, False, 0, 0, True,
+        )
+
+    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    assert (await job.call(timeout_s=execution_bound))["ok"]
+    assert launched == [identity[0]]
+    assert (lease.path, lease.recovery_id, lease.scope_id) == identity
+    assert lease.expires_at == job.now[0] + timedelta(hours=2)
+    record = json.loads((lease.path / repository._METADATA).read_text())
+    assert datetime.fromisoformat(record["expires_at"]) == lease.expires_at
+    # No background renewal/pending reservation survives the call.
+    job.now[0] = lease.expires_at
+    assert not lease.is_active
+    reclaimed = repository.reclaim_expired_pr_checkout_leases(
+        lease.lease_root, now=job.now[0], event_logger=lambda *args, **kwargs: None,
+    )
+    assert len(reclaimed) == 1 and reclaimed[0].reclaimed
+    assert not lease.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_cancelled_queue_does_not_renew(lease_job, monkeypatch):
+    job = lease_job
+    lease = job.live.state.checkout_lease
+    before = (lease.path / repository._METADATA).read_bytes()
+
+    @asynccontextmanager
+    async def admission(env):
+        job.now[0] = lease.expires_at + timedelta(seconds=1)
+        raise asyncio.CancelledError
+        yield
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("cancelled queue reached worker")
+
+    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    monkeypatch.setattr(repository, "execute_contained", forbidden)
+    with pytest.raises(asyncio.CancelledError):
+        await job.call()
+    assert (lease.path / repository._METADATA).read_bytes() == before
+    assert not lease.is_active
+    reclaimed = repository.reclaim_expired_pr_checkout_leases(
+        lease.lease_root, now=job.now[0], event_logger=lambda *args, **kwargs: None,
+    )
+    assert len(reclaimed) == 1 and reclaimed[0].reclaimed
+
+
+@pytest.mark.parametrize("change", [
+    "removed", "replaced", "expired", "nonce", "context_grants", "scope", "lease",
+    "revoked", "metadata", "expiry", "taint", "superseded",
+])
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_admission_renewal_requires_live_authority(
+    lease_job, monkeypatch, change,
+):
+    job = lease_job
+    live = job.live
+    lease = live.state.checkout_lease
+    original_expiry = lease.expires_at
+    grants = live.runtime.context.scoped_pr_grants
+    follow = grants._follow[("cultivate", live.scope.scope_id)]
+    grant = follow[job.action.value]
+    renewals = []
+    renew = repository._renew_pr_checkout_handoff
+
+    def observe_renewal(*args, **kwargs):
+        renewals.append(True)
+        return renew(*args, **kwargs)
+
+    @asynccontextmanager
+    async def admission(env):
+        job.now[0] = original_expiry + timedelta(seconds=1)
+        if change == "removed":
+            follow.pop(job.action.value)
+        elif change == "replaced":
+            follow[job.action.value] = replace(grant)
+        elif change == "expired":
+            object.__setattr__(grant, "expires_at", repository.time.monotonic() - 1)
+        elif change == "nonce":
+            grants.nonce = "other-turn"
+        elif change == "context_grants":
+            object.__setattr__(live.runtime.context, "scoped_pr_grants", None)
+        elif change == "scope":
+            object.__setattr__(live.state, "action_scope", replace(live.scope))
+        elif change == "lease":
+            object.__setattr__(live.state, "checkout_lease", replace(lease))
+        elif change == "revoked":
+            lease.revoke()
+        elif change == "metadata":
+            path = lease.path / repository._METADATA
+            record = json.loads(path.read_text())
+            record["recovery_id"] = "0" * 32
+            path.write_text(json.dumps(record))
+        elif change == "expiry":
+            object.__setattr__(lease, "expires_at", original_expiry + timedelta(hours=1))
+        elif change == "taint":
+            monkeypatch.setattr(type(live.runtime.context.ifc_state),
+                                "has_untrusted_active_ingest", lambda _: True)
+        else:
+            registry = live.runtime.context.repo_pr_scope_registry
+            monkeypatch.setattr(type(registry), "resolve", lambda *args: object())
+        yield
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("invalid admission authority reached worker")
+
+    monkeypatch.setattr(repository, "_renew_pr_checkout_handoff", observe_renewal)
+    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    monkeypatch.setattr(repository, "execute_contained", forbidden)
+    with pytest.raises(ToolPolicyRefusal):
+        await job.call()
+    # A full scope recheck can fail only after tentative renewal; it must roll
+    # back. All other invalidations must be caught before writing any renewal.
+    assert renewals == ([True] if change == "superseded" else [])
+    assert lease.expires_at == (
+        original_expiry + timedelta(hours=1) if change == "expiry" else original_expiry
+    )
+    assert datetime.fromisoformat(json.loads(
+        (lease.path / repository._METADATA).read_text(),
+    )["expires_at"]) == original_expiry
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_require_grant_before_admission(lease_job, monkeypatch):
+    lease_job.live.runtime.context.scoped_pr_grants._follow.clear()
+
+    @asynccontextmanager
+    async def forbidden_admission(env):
+        pytest.fail("missing grant reached job admission")
+        yield
+
+    monkeypatch.setattr(jobs, "repository_job_admission", forbidden_admission)
+    with pytest.raises(ToolPolicyRefusal, match="scope_action_denied"):
+        await lease_job.call()
+
+
+@pytest.mark.parametrize("outcome", ["failure", "error", "cancelled"])
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_retirement_restores_normal_ttl(lease_job, monkeypatch, outcome):
+    job = lease_job
+    lease = job.live.state.checkout_lease
+    original_expiry = lease.expires_at
+
+    @asynccontextmanager
+    async def admission(env):
+        job.now[0] = original_expiry + timedelta(seconds=1)
+        yield
+
+    async def transport(*args, **kwargs):
+        assert lease.is_active
+        job.now[0] += timedelta(seconds=10)
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "error":
+            raise RuntimeError("executor unavailable")
+        return contained_execution.CollectedExecutionResult(1, b"", b"", False, False, 0, 0, True)
+
+    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    if outcome == "failure":
+        assert not (await job.call())["ok"]
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else ToolPolicyRefusal):
+            await job.call()
+    assert lease.expires_at == job.now[0] + timedelta(hours=2)
+    job.now[0] = lease.expires_at
+    assert not lease.is_active
 
 
 @pytest.fixture
