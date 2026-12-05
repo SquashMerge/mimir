@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from github_poller_test_support import poller
@@ -678,34 +680,21 @@ def test_cancelled_run_never_authorizes_remediation(
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
     monkeypatch.setattr(poller, "_gh_api", _api(_pr(author), checks, runs))
     monkeypatch.setattr(poller, "capture_job_log", lambda *a, **kw: pytest.fail("log capture"))
+    rerun = Mock(return_value=True)
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)
     count, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
     output = capsys.readouterr().out
     if outcome != "UNKNOWN":
         assert count == 0 and output == ""
         assert set(cursor) == {"_last_checked"}
+        rerun.assert_not_called()
         return
-    assert count == 1
-    event = json.loads(output)
-    # Attention stays content-only, without checkout or remediation authority.
-    # Other authors additionally carry the paired trust verdict.
-    expected_fields = {
-        "poller", "source_platform", "prompt", "subject_type", "event_type",
-        "repo", "number", "url", "head_sha", "cancelled_run_ids", "delivery_key",
-    }
-    if author != "mimir-bot":
-        expected_fields.update({
-            "pr_author_is_trusted", "pr_author_trust_cause",
-        })
-        assert event["pr_author_is_trusted"] is True
-        assert event["pr_author_trust_cause"] is None
-    assert set(event) == expected_fields
-    assert event["event_type"] == "pr_ci_attention"
-    assert event["cancelled_run_ids"] == [50]
-    assert event["head_sha"] == HEAD
-    assert "does not authorize remediation" in event["prompt"]
-    assert "https://github.com/o/r/actions/runs/50" in event["prompt"]
-    assert "CI log limitation:" in event["prompt"]
-    assert cursor["42:attention"]["delivery_key"] == event["delivery_key"]
+    assert count == 0 and output == ""
+    rerun.assert_called_once_with(
+        "o/r", [{"html_url": "https://github.com/o/r/actions/runs/50"}], "token",
+    )
+    assert cursor["42:attention"]["rerun_attempted"] is True
+    assert cursor["42:attention"]["rerun_ok"] is True
 
 
 def _real_attention_trust(monkeypatch):
@@ -720,8 +709,9 @@ def _real_attention_trust(monkeypatch):
     return author, collaborator
 
 
+@pytest.mark.parametrize("supply_cache", [False, True])
 def test_external_cancelled_run_reuses_admission_trust_at_delivery(
-    monkeypatch, captured_emits,
+    monkeypatch, captured_emits, supply_cache,
 ):
     author, collaborator = _real_attention_trust(monkeypatch)
     api = _api(_pr("contributor"), [], [_run()])
@@ -734,20 +724,19 @@ def test_external_cancelled_run_reuses_admission_trust_at_delivery(
         return api(endpoint, token)
 
     monkeypatch.setattr(poller, "_gh_api", after_admission)
+    rerun = Mock(return_value=True)
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)
     cache = {}
     count, _ = poller._check_pr_ci_failures(
         "o/r", SINCE, "token", "mimir-bot", {},
-        trust_cache=cache, tick_budget=poller.TickBudget(),
+        trust_cache=cache if supply_cache else None, tick_budget=poller.TickBudget(),
     )
-    assert count == 1
-    event, = captured_emits
-    assert event["event_type"] == "pr_ci_attention"
-    assert event["pr_author_is_trusted"] is True
-    assert event["pr_author_trust_cause"] is None
+    assert count == 0 and captured_emits == []
+    rerun.assert_called_once()
     author.assert_called_once()
     collaborator.assert_called_once_with("repos/o/r/collaborators/contributor", "token")
-    assert cache == {("o/r", 42): "contributor", ("o/r", "contributor"): True}
-    assert "head_ref" not in event and "failed_checks" not in event
+    if supply_cache:
+        assert cache == {("o/r", 42): "contributor", ("o/r", "contributor"): True}
 
 
 @pytest.mark.parametrize("cache_state", ["empty", "author_only", "fully_attested"])
@@ -761,15 +750,24 @@ def test_external_ci_attention_exhausted_delivery_budget_never_looks_up(
     if cache_state == "fully_attested":
         cache[("o/r", "contributor")] = True
     spent = poller.TickBudget(hard_deadline_seconds=0.0)
+    rerun = Mock(side_effect=AssertionError("budget-refused rerun"))
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)
     # Production projects cancelled runs to delivery items with completed_at;
     # without it, first observation is baselined before trust resolution.
     cancelled = _run()
     attention = dict(cancelled, completed_at=cancelled["updated_at"])
-    assert poller._deliver_pr_ci(
+    count, entry = poller._deliver_pr_ci(
         "o/r", _pr("contributor"), "token", "mimir-bot", [attention], {},
         datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc), None,
         attention=True, trust_cache=cache, tick_budget=spent,
-    )[0] == 1
+    )
+    if cache_state == "fully_attested":
+        assert count == 0 and captured_emits == []
+        assert not entry.get("rerun_attempted")
+        author.assert_not_called()
+        collaborator.assert_not_called()
+        return
+    assert count == 1
     event, = captured_emits
     assert event["event_type"] == "pr_ci_attention"
     assert event["pr_author_is_trusted"] is (True if cache_state == "fully_attested" else None)
@@ -787,20 +785,21 @@ def test_attention_and_independent_failure_have_separate_deliveries(monkeypatch,
     )
     legitimate = dict(_check(), id=102, name="legitimate")
     monkeypatch.setattr(poller, "_gh_api", _api(_pr(), [cancelled_check, legitimate], [_run()]))
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", Mock(return_value=True))
     count, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
-    assert count == 2
-    failure, attention = captured_emits
+    assert count == 1
+    failure, = captured_emits
     assert failure["event_type"] == "pr_ci_failure"
     assert [check["id"] for check in failure["failed_checks"]] == [102]
-    assert attention["event_type"] == "pr_ci_attention"
-    assert "failed_checks" not in attention and "head_ref" not in attention
-    assert cursor["42"]["delivery_key"] != cursor["42:attention"]["delivery_key"]
+    assert cursor["42:attention"]["rerun_attempted"] is True
 
 
 def test_attention_retries_claims_receipts_and_resolution(monkeypatch, captured_emits, tmp_path):
     now = datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc)
     runs = [_run()]
-    monkeypatch.setattr(poller, "_gh_api", _api(_pr(), [], runs))
+    # Preserve the content-only delivery path when trust is lost after admission.
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (False, None))
+    monkeypatch.setattr(poller, "_gh_api", _api(_pr("contributor"), [], runs))
     _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {}, now=now)
     key = cursor["42:attention"]["delivery_key"]
     # Even an overlapping process with an old cursor respects the atomic claim.
@@ -868,6 +867,8 @@ def test_only_completed_cancelled_current_head_runs_are_classified(monkeypatch, 
 
 def test_run_listing_recovers_without_losing_attention(monkeypatch, captured_emits):
     api = _api(_pr(), [], [_run()])
+    rerun = Mock(return_value=True)
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)
     monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: (
         None if "/actions/runs?" in endpoint else api(endpoint, token)
     ))
@@ -877,7 +878,8 @@ def test_run_listing_recovers_without_losing_attention(monkeypatch, captured_emi
     count, _ = poller._check_pr_ci_failures(
         "o/r", "2026-08-16T10:10:00Z", "token", "mimir-bot", cursor,
     )
-    assert count == 1 and captured_emits[0]["event_type"] == "pr_ci_attention"
+    assert count == 0 and captured_emits == []
+    rerun.assert_called_once()
 
 
 def test_old_cancelled_run_is_baselined_without_retry(monkeypatch, captured_emits):
@@ -893,3 +895,236 @@ def test_old_cancelled_run_is_baselined_without_retry(monkeypatch, captured_emit
         "o/r", SINCE, "token", "mimir-bot", cursor, now=now + timedelta(hours=1),
     )
     assert count == 0 and captured_emits == []
+
+
+@pytest.fixture
+def trusted_cancellation(monkeypatch, captured_emits):
+    pr = _pr("contributor")
+    runs = [_run(run_attempt=1)]
+    checks = []
+    reviews = []
+    signals = []
+    post = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(poller, "_gh_api", _api(pr, checks, runs, reviews=reviews))
+    monkeypatch.setattr(poller.subprocess, "run", post)
+    monkeypatch.setattr(poller, "_emit_signal", lambda signal, **extra: signals.append((signal, extra)))
+    monkeypatch.setattr(poller, "_remediation_logs", lambda *a: pytest.fail("cancellation log fetch"))
+    now = datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc)
+
+    def observe(prior=None):
+        # Round-trip as production does between poller processes.
+        count, cursor = poller._check_pr_ci_failures(
+            "o/r", SINCE, "token", "mimir-bot", json.loads(json.dumps(prior or {})),
+            now=now,
+        )
+        assert captured_emits == []  # Never queue a model turn.
+        return count, cursor
+
+    return SimpleNamespace(
+        pr=pr, runs=runs, checks=checks, reviews=reviews,
+        signals=signals, post=post, observe=observe,
+    )
+
+
+def test_trusted_cancellation_reruns_once_without_turn(trusted_cancellation):
+    ci = trusted_cancellation
+    count, cursor = ci.observe()
+    assert count == 0 and ci.signals == []
+    assert ci.post.call_count == 1
+    args, kwargs = ci.post.call_args
+    assert args == ([
+        "gh", "api", "--method", "POST", "repos/o/r/actions/runs/50/rerun-failed-jobs",
+    ],)
+    assert kwargs["env"]["GH_TOKEN"] == "token"
+    assert 0 < kwargs["timeout"] <= poller.GH_API_TIMEOUT_SECONDS
+    assert cursor["42:attention"] == {
+        "head_sha": HEAD, "rerun_attempted": True, "rerun_ok": True,
+        "rerun_baseline": ["50:1:2026-08-16T10:01:00Z"],
+    }
+    assert cursor["_last_checked"] == "2026-08-16T10:02:00Z"
+
+
+def test_trusted_cancellation_legacy_turn_receipt_does_not_suppress_rerun(
+    monkeypatch, trusted_cancellation,
+):
+    ci = trusted_cancellation
+    attention = [dict(ci.runs[0], name="run 50")]
+    key = poller._delivery_key("o/r", 42, HEAD, attention) + ":attention"
+    monkeypatch.setattr(poller, "_delivery_receipt_exists", lambda key: True)
+    count, cursor = ci.observe({
+        "_last_checked": "2026-08-16T10:02:00Z",
+        "42:attention": {"head_sha": HEAD, "delivery_key": key, "emitted_at": SINCE},
+    })
+    assert count == 0 and ci.signals == []
+    assert cursor["42:attention"]["rerun_attempted"] is True
+    assert ci.post.call_count == 1
+
+
+def test_trusted_cancellation_does_not_resume_withheld_review(monkeypatch, trusted_cancellation):
+    ci = trusted_cancellation
+    monkeypatch.setattr(poller, "_remediation_logs", lambda *a: "")
+    ci.reviews.append(_deferred_review())
+    ci.checks.append(dict(
+        _check("cancelled"), details_url="https://github.com/o/r/actions/runs/50/job/101",
+    ))
+    count, cursor = ci.observe()
+    assert count == 0 and ci.signals == []
+    assert ci.post.call_count == 1
+    ci.runs[0]["run_attempt"] = 2
+    count, _ = ci.observe(cursor)
+    assert count == 1 and ci.signals[0][0] == "pr_ci_attention_gave_up"
+    assert ci.post.call_count == 1
+
+
+def test_trusted_cancellation_unchanged_snapshot_waits_without_rerunning(trusted_cancellation):
+    ci = trusted_cancellation
+    _, cursor = ci.observe()
+    count, repeated = ci.observe(cursor)
+    assert count == 0 and ci.signals == []
+    assert repeated == cursor
+    assert ci.post.call_count == 1
+
+
+@pytest.mark.parametrize("changed", ["attempt", "timestamp"])
+def test_trusted_cancellation_second_attempt_signals_once_then_stays_quiet(
+    trusted_cancellation, changed,
+):
+    ci = trusted_cancellation
+    _, cursor = ci.observe()
+    ci.runs[0].update(
+        {"run_attempt": 2} if changed == "attempt" else {"updated_at": "2026-08-16T10:03:00Z"},
+    )
+    count, cursor = ci.observe(cursor)
+    assert count == 1
+    assert ci.signals == [("pr_ci_attention_gave_up", {
+        "repo": "o/r", "number": 42, "head_sha": HEAD, "cancelled_run_ids": [50],
+        "rerun_attempted": True, "rerun_ok": True,
+    })]
+    assert cursor["42:attention"]["notice_emitted"] is True
+    # Even a different cancelled run does not re-arm the notice for this head.
+    ci.runs[:] = [_run(60, run_attempt=1, updated_at="2026-08-16T10:04:00Z")]
+    count, cursor = ci.observe(cursor)
+    assert count == 0 and len(ci.signals) == 1
+    assert ci.post.call_count == 1
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "oserror"])
+def test_trusted_cancellation_rerun_request_failure_signals_once(trusted_cancellation, failure):
+    ci = trusted_cancellation
+    if failure == "http":
+        ci.post.return_value = SimpleNamespace(returncode=1)
+    else:
+        ci.post.side_effect = (
+            subprocess.TimeoutExpired("gh", 1) if failure == "timeout" else OSError("unavailable")
+        )
+    count, cursor = ci.observe()
+    assert count == 1 and len(ci.signals) == 1
+    assert ci.signals[0][0] == "pr_ci_attention_gave_up"
+    assert ci.signals[0][1]["rerun_ok"] is False
+    assert cursor["42:attention"]["rerun_ok"] is False
+    assert cursor["42:attention"]["rerun_attempted"] is True
+    assert cursor["42:attention"]["notice_emitted"] is True
+    count, _ = ci.observe(cursor)
+    assert count == 0 and len(ci.signals) == 1
+    assert ci.post.call_count == 1
+
+
+def test_trusted_cancellation_new_head_resets_rerun_and_notice(trusted_cancellation):
+    ci = trusted_cancellation
+    _, cursor = ci.observe()
+    ci.runs[0].update(run_attempt=2, updated_at="2026-08-16T10:03:00Z")
+    _, cursor = ci.observe(cursor)
+    assert len(ci.signals) == 1
+    ci.pr["head"]["sha"] = "c" * 40
+    ci.runs[:] = [_run(60, head_sha="c" * 40, updated_at="2026-08-16T10:04:00Z")]
+    count, cursor = ci.observe(cursor)
+    assert count == 0 and len(ci.signals) == 1
+    assert ci.post.call_count == 2
+    assert cursor["42:attention"]["head_sha"] == "c" * 40
+    assert not cursor["42:attention"].get("notice_emitted")
+    ci.runs[0].update(run_attempt=2, updated_at="2026-08-16T10:05:00Z")
+    count, _ = ci.observe(cursor)
+    assert count == 1 and len(ci.signals) == 2
+
+
+@pytest.mark.parametrize("interim", ["in_progress", "success", "superseded"])
+def test_trusted_cancellation_keeps_head_budget_through_interim_observations(
+    trusted_cancellation, interim,
+):
+    ci = trusted_cancellation
+    _, cursor = ci.observe()
+    original = cursor["42:attention"]
+    if interim == "superseded":
+        ci.runs.append(_run(51, status="in_progress", conclusion=None))
+    else:
+        ci.runs[0].update(
+            status="in_progress" if interim == "in_progress" else "completed",
+            conclusion=None if interim == "in_progress" else "success",
+        )
+    count, cursor = ci.observe(cursor)
+    assert count == 0 and cursor["42:attention"] == original
+    ci.runs[:] = [_run(run_attempt=2, updated_at="2026-08-16T10:04:00Z")]
+    count, _ = ci.observe(cursor)
+    assert count == 1 and len(ci.signals) == 1
+    assert ci.post.call_count == 1
+
+
+def test_trusted_cancellation_budget_refusal_defers_without_spending_attempt(
+    monkeypatch, trusted_cancellation,
+):
+    ci = trusted_cancellation
+    monkeypatch.setattr(poller, "_ACTIVE_TICK_BUDGET", poller.TickBudget(hard_deadline_seconds=0))
+    count, cursor = ci.observe()
+    assert count == 0 and ci.signals == []
+    assert not cursor["42:attention"].get("rerun_attempted")
+    assert ci.post.call_count == 0
+    monkeypatch.setattr(poller, "_ACTIVE_TICK_BUDGET", None)
+    count, cursor = ci.observe(cursor)
+    assert count == 0 and cursor["42:attention"]["rerun_ok"] is True
+    assert ci.post.call_count == 1
+
+
+def test_trusted_cancellation_rerun_timeout_is_clamped(monkeypatch, trusted_cancellation):
+    ci = trusted_cancellation
+    budget = poller.TickBudget()
+    monkeypatch.setattr(budget, "hard_remaining", lambda: 3.0)
+    monkeypatch.setattr(poller, "_ACTIVE_TICK_BUDGET", budget)
+    count, _ = ci.observe()
+    assert count == 0 and ci.signals == []
+    assert ci.post.call_args.kwargs["timeout"] == 3.0
+
+
+@pytest.mark.parametrize("verdict,cause", [(False, None), (None, "collaborator_transport")])
+def test_untrusted_or_unattested_cancellation_keeps_content_only_attention(
+    monkeypatch, captured_emits, verdict, cause,
+):
+    # Admission policy is unchanged; independently exercise the delivery boundary
+    # for a lost/unavailable attestation after collection.
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (verdict, cause))
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", lambda *a: pytest.fail("untrusted rerun"))
+    count, _ = poller._deliver_pr_ci(
+        "o/r", _pr("contributor"), "token", "mimir-bot",
+        [dict(_run(), completed_at="2026-08-16T10:01:00Z")], {},
+        datetime(2026, 8, 16, 10, 2, tzinfo=timezone.utc), None, attention=True,
+    )
+    assert count == 1
+    event, = captured_emits
+    assert event["event_type"] == "pr_ci_attention"
+    assert event["pr_author_is_trusted"] is verdict
+    assert event["pr_author_trust_cause"] == cause
+    assert event["head_sha"] == HEAD and event["cancelled_run_ids"] == [50]
+    assert not {"head_ref", "head_repo", "base_sha", "failed_checks"} & event.keys()
+
+
+@pytest.mark.parametrize("reason", ["Worklink owns this PR", "Ownership could not be verified"])
+def test_worklink_owned_cancellation_never_reruns_or_notifies(
+    monkeypatch, trusted_cancellation, reason,
+):
+    ci = trusted_cancellation
+    monkeypatch.setattr(
+        "mimir_cultivate.worklink.pr_ownership.remediation_ownership_refusal",
+        lambda *a: reason,
+    )
+    count, _ = ci.observe()
+    assert count == 0 and ci.signals == []
+    assert ci.post.call_count == 0

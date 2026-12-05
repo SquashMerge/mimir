@@ -304,6 +304,20 @@ For each repo in `GITHUB_REPOS`:
   newly completed check normally refreshes the affected PR into that window.
   Follow the focused-tests-then-push remediation policy above; PR CI supplies
   full-suite evidence, not a local default-suite run before publication.
+- **Cancelled CI without a known replacement** — on trusted-author open PRs,
+  the poller deterministically requests one Actions `rerun-failed-jobs` rerun of
+  the cancelled runs per repository/PR/head SHA. This also reruns cancelled jobs.
+  It emits no `pr_ci_attention` item and starts no model turn. An unchanged
+  cancellation snapshot waits for the rerun result; a subsequent cancellation
+  at that head, or a failed rerun request, emits one `pr_ci_attention_gave_up`
+  operator signal through the algedonic path, then stays quiet. A new head resets
+  the rerun and notice budget. Worklink-owned PRs are skipped: Worklink's CI gate
+  owns their lifecycle. Untrusted or unavailable author attestations never
+  authorize reruns; existing admission rules and content-only `pr_ci_attention`
+  delivery/classification remain unchanged. Cancellation never authorizes code
+  remediation or resumes a withheld CI-only review while unexplained; independent
+  code-failure delivery is unaffected. Old cancellations follow the first-observation baseline
+  rule, and all API work remains subject to the tick budget.
 
 ### CI remediation scope
 
@@ -455,6 +469,10 @@ the same claim retry-eligible after five minutes, while atomic files under
 The `pr_ci_failures` per-PR `:review_ci` entry also records delivered
 `pr_checks_completed` head keys and the one infrastructure rerun attempt for
 the current head; these markers survive restarts and a new head re-arms delivery.
+The per-PR `:attention` entry records `head_sha`, `rerun_attempted`, `rerun_ok`,
+the original run attempt/update snapshot, and `notice_emitted` for trusted-author
+cancellations. These markers survive running, green, or superseded observations
+at the same head so another cancellation cannot restart the budget.
 
 ## Disabling temporarily
 
