@@ -226,12 +226,15 @@ async def test_reclaimed_lease_wake_revalidates_live_scope_and_retries(tmp_path,
 async def test_reclaimed_lease_wake_checks_self_identity_before_scope_issuance(
     tmp_path, monkeypatch, identity,
 ):
-    from mimir import access_control
+    from mimir import access_control, event_logger
     from mimir.models import NormalizedPullRequestSnapshot
     from mimir_cultivate import forge, repository
     from tests.test_pr_checkout_lease import _reclaimed_repair
 
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
+        tmp_path / "events.jsonl", session_id="lease-wake-identity",
+    ))
     _, prior, root, bundle, _ = _reclaimed_repair(tmp_path)
     monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
     monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
