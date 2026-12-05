@@ -44,7 +44,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v25-repo-exec"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v26-publication-reclaim"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -1166,6 +1166,30 @@ def _handle_delete_attempt(
     _send(connection, {"status": "deleted", "path": raw})
 
 
+def _handle_reclaim_checkout(
+    connection: socket.socket, request: dict[str, Any], fds: list[int],
+) -> None:
+    from .publication_checkout import reclaim_directory, validate_reclaim_checkout
+
+    if set(request) != _IDENTITY_FIELDS | {"issue", "attempt", "device", "inode"} or len(fds) != 1:
+        raise RuntimeError("publication reclaim requires the exact contract and one FD")
+    _validate_executor_identity(request)
+    validate_reclaim_checkout(fds[0], request)
+    failed = reclaim_directory(fds[0])
+    # Bound both the path count and encoded bytes, including hostile filenames.
+    sample = []
+    budget = 60_000
+    for path in failed:
+        size = len(json.dumps(path).encode())
+        if len(sample) >= 200 or size > budget:
+            break
+        sample.append(path)
+        budget -= size
+    if len(sample) < len(failed):
+        sample.append(f"[{len(failed) - len(sample)} additional unreclaimed paths]")
+    _send(connection, {"status": "reclaimed", "failed_paths": sample})
+
+
 def _handle_cancel(connection: socket.socket, request: dict[str, Any], fds: list[int]) -> None:
     if fds or set(request) != _CANCEL_FIELDS:
         raise RuntimeError("invalid cancel request")
@@ -1893,6 +1917,8 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_identity(connection, request, fds)
         elif request.get("op") == "delete_attempt":
             _handle_delete_attempt(connection, request, fds)
+        elif request.get("op") == "reclaim_checkout":
+            _handle_reclaim_checkout(connection, request, fds)
         elif request.get("op") in {"write_file", "edit_file", "replace_file"}:
             _handle_factory_file(connection, request, fds)
         else:

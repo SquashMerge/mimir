@@ -549,6 +549,7 @@ def test_unreadable_untracked_is_omitted_and_reported_without_retries(rig, monke
     record = _lifecycle(home)
     assert record["status"] == "preserved" and record["failures"] == 0
     assert record["omitted_paths"] == ["target-ratchet/private.lock"]
+    assert "target-ratchet/private.lock" in record["reason"]
     assert len(events) == 1 and events[0][0] == "worklink_attempt_preserved"
     assert events[0][1]["omitted_paths"] == ["target-ratchet/private.lock"]
     assert 'omitted_paths=["target-ratchet/private.lock"]' in comments[0]
@@ -609,18 +610,48 @@ def test_many_unreadable_paths_have_bounded_reports_and_true_count(rig, monkeypa
 def test_unreadable_tracked_work_is_not_silently_omitted(rig, monkeypatch):
     home, operator, _, checkout, _ = rig
     _change_everything(checkout)
-    original = preserved_mod.ControllerGitPublication.run
+    original = Path.open
 
-    def denied(git, *args, **kwargs):
-        if args[:2] == ("add", "-u"):
-            return subprocess.CompletedProcess(args, 1, "", "app.py: Permission denied")
-        return original(git, *args, **kwargs)
+    def denied(path, *args, **kwargs):
+        if path == checkout / "app.py":
+            raise PermissionError("app.py: Permission denied")
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(preserved_mod.ControllerGitPublication, "run", denied)
+    monkeypatch.setattr(Path, "open", denied)
     record = _preserve(home, operator, checkout)
-    assert record.status == "retry_pending"
-    assert record.ref is None and "app.py: Permission denied" in record.error
-    assert record.omitted_paths == []
+    assert record.status == "preserved" and record.ref is not None
+    assert record.error is None and "app.py" in record.reason
+    assert record.omitted_paths == ["app.py"]
+    assert set(record.files) == {"committed.py", "untracked_module.py"}
+    assert _git(operator, "show", f"{record.ref}:app.py") == "print('base')"
+    assert _git(operator, "show", f"{record.ref}:untracked_module.py") == "NEW = True"
+
+
+def test_path_becoming_unreadable_during_staging_does_not_lose_other_edits(rig, monkeypatch):
+    home, operator, _, checkout, _ = rig
+    _change_everything(checkout)
+    original_run = preserved_mod.ControllerGitPublication.run
+    original_open = Path.open
+    denied_now = []
+
+    def run(git, *args, **kwargs):
+        if args[:2] == ("--literal-pathspecs", "add") and "app.py" in args:
+            denied_now.append(True)
+            return subprocess.CompletedProcess(args, 1, "", "app.py: Permission denied")
+        return original_run(git, *args, **kwargs)
+
+    def denied(path, *args, **kwargs):
+        if denied_now and path == checkout / "app.py":
+            raise PermissionError("app.py")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(preserved_mod.ControllerGitPublication, "run", run)
+    monkeypatch.setattr(Path, "open", denied)
+    record = _preserve(home, operator, checkout)
+    assert record.ref and record.status == "preserved" and record.error is None
+    assert record.omitted_paths == ["app.py"] and "app.py" in record.reason
+    assert set(record.files) == {"committed.py", "untracked_module.py"}
+    assert _git(operator, "show", f"{record.ref}:app.py") == "print('base')"
 
 
 @pytest.mark.parametrize("operation", ["list", "add"])
@@ -658,4 +689,4 @@ def test_staging_never_opens_special_untracked_files(tmp_path, monkeypatch):
     omitted = []
     preserved_mod._stage_attempt(SimpleNamespace(run=run), tmp_path, omitted)
     assert omitted == ["fifo"]
-    assert calls == [("add", "-u"), ("ls-files", "-z", "--others", "--exclude-standard")]
+    assert calls == [("ls-files", "-z", "--cached", "--others", "--exclude-standard")]
