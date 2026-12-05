@@ -5290,8 +5290,15 @@ async def test_provider_limit_disposition_and_identity(
     await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-limit", content="work"))
     records = _read_events(tmp_path)
     [failed] = [e for e in records if e["type"] == "turn_failed"]
-    assert failed["attempt_disposition"] == "transient_provider"
-    assert failed["attempt_reason"] == "provider_error_rate_limit:RateLimitError"
+    # Synthesis never consumes the prior task's attempt budget, even when
+    # quota telemetry and recovery still record the underlying provider limit.
+    assert failed["attempt_disposition"] == (
+        "exempt_synthesis" if trigger == "saga_session_end" else "transient_provider"
+    )
+    assert failed["attempt_reason"] == (
+        "saga_session_end" if trigger == "saga_session_end"
+        else "provider_error_rate_limit:RateLimitError"
+    )
     assert failed["provider_limit"] is True
     [quota] = [e for e in records if e["type"] == "quota_exhausted"]
     assert quota["provider"] == quota["model_provider"] == "anthropic"
@@ -5347,8 +5354,13 @@ async def test_quota_disposition_provider_and_scheduled_deferral(
 
     records = _read_events(tmp_path)
     [failed] = [e for e in records if e["type"] == "turn_failed"]
-    assert failed["attempt_disposition"] == "transient_provider"
-    assert failed["attempt_reason"] == "provider_error_quota:APIError"
+    assert failed["attempt_disposition"] == (
+        "exempt_synthesis" if trigger == "saga_session_end" else "transient_provider"
+    )
+    assert failed["attempt_reason"] == (
+        "saga_session_end" if trigger == "saga_session_end"
+        else "provider_error_quota:APIError"
+    )
     assert failed["provider_limit"] is True
     [quota] = [e for e in records if e["type"] == "quota_exhausted"]
     assert quota["provider"] == quota["model_provider"] == "anthropic"
@@ -5373,7 +5385,11 @@ async def test_non_limit_model_failures_keep_charge_rules(tmp_path: Path, trigge
     agent = _build_agent(tmp_path, fake_agent=Broken())
     await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-1", content="work"))
     [failed] = [e for e in _read_events(tmp_path) if e["type"] == "turn_failed"]
-    assert failed["attempt_disposition"] == "charge"
+    assert failed["attempt_disposition"] == (
+        "exempt_synthesis" if trigger == "saga_session_end" else "charge"
+    )
+    if trigger == "saga_session_end":
+        assert failed["attempt_reason"] == "saga_session_end"
     assert "provider_limit" not in failed
 
 
@@ -5403,7 +5419,13 @@ async def test_early_provider_limit_has_same_disposition_and_provider(
         await agent.run_turn(AgentEvent(trigger=trigger, channel_id="ch-1", content="work"))
     records = _read_events(tmp_path)
     [failed] = [e for e in records if e["type"] == "turn_failed"]
-    assert failed["attempt_disposition"] == "transient_provider"
+    assert failed["attempt_disposition"] == (
+        "exempt_synthesis" if trigger == "saga_session_end" else "transient_provider"
+    )
+    assert failed["attempt_reason"] == (
+        "saga_session_end" if trigger == "saga_session_end"
+        else "provider_error_rate_limit:RateLimitError"
+    )
     assert failed["provider_limit"] is True
     [quota] = [e for e in records if e["type"] == "quota_exhausted"]
     assert quota["provider"] == "anthropic"

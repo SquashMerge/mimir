@@ -426,8 +426,10 @@ class TestRenderSagaSessionEnd:
             tool_names = set(access_control._TOOL_FLOW_MAP) | set(
                 access_control.TRIGGER_CAPABILITY_TIERS
             )
+            # Tool references are code-formatted; ordinary prose such as
+            # "the session's task" must not be mistaken for the `task` tool.
             named_tools = set(re.findall(
-                r"\b(?:" + "|".join(map(re.escape, sorted(tool_names, key=len, reverse=True))) + r")\b",
+                r"`(" + "|".join(map(re.escape, sorted(tool_names, key=len, reverse=True))) + r")`",
                 prompt,
             ))
             assert named_tools == allowed
