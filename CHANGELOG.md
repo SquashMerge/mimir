@@ -8,6 +8,18 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc21] — 2026-12-05
+
+- Add real-lease regression coverage for `repo_exec` root group-write/setgid preparation, top-level build output reclaim, and ignored outputs remaining unstaged on success and failure.
+
+- Reclaim worker-private checkout files before Worklink publication and attempt preservation, refresh the controller index, and preserve readable work with named omissions when a path remains inaccessible.
+
+- Fix Worklink cleanup and publication when an OpenCode message exceeds 1 MiB, using bounded lifecycle metadata and recording oversized transcript messages with their size and SHA-256.
+
+- Keep PR checkout leases valid across queued repository execution and formatting, recheck turn authority at admission, and report expired worker leases explicitly.
+
+- Refresh PR lease index stats after `repo_exec` ownership reclaim so unchanged files do not prevent aborting a conflicted merge; preserve content edits and existing execution confinement.
+
 ## [1.0.0rc20] — 2026-12-05
 
 - Recover retained PR checkouts immediately when the scoped base changes, preserving unpublished work without adopting it, reporting actionable lease refusals, and waking PR maintenance after reclamation.
