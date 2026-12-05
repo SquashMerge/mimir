@@ -20,7 +20,7 @@ import pytest
 import yaml
 
 from mimir import access_control
-from mimir.plugins.core import policy_scope
+from mimir.plugins.core import policy_scope, selected_policy_registry
 from mimir.plugins.manager import load_plugins
 from mimir.tools.refusals import ToolPolicyRefusal
 from mimir_cultivate import repository
@@ -34,6 +34,7 @@ from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
 def selected_policy(monkeypatch):
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_HELD", raising=False)
     with policy_scope(load_plugins(enable="cultivate").policy):
         yield
 
@@ -56,6 +57,20 @@ def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None
 def python_command(code):
     # Resolve through the worker's fixed PATH, not the private controller venv.
     return shlex.join(["python3", "-c", code])
+
+
+def format_runtime(scope, state, monkeypatch, *, tainted=False):
+    runtime = _history_runtime(scope, state, tainted=tainted)
+    policy = selected_policy_registry()
+    grants = access_control.ScopedPRGrants(
+        scope.principal, (scope,), protocols=policy.scoped_actions,
+        _issuer=access_control._SCOPED_PR_ISSUER,
+    )
+    token = grants.consume_checkout("cultivate", scope)
+    assert grants.observe_checkout("cultivate", scope, state.checkout_lease, token)
+    runtime.context = replace(runtime.context, scoped_pr_grants=grants, _plugin_slot_policy=policy)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    return runtime
 
 
 async def local_runner(argv, capability, environment, projections, **options):
@@ -91,7 +106,7 @@ async def test_repo_format_applies_in_lease_without_staging_or_committing(
         monkeypatch.setattr(sys, "executable", str(interpreter))
     configure(tmp_path, monkeypatch, scope, command=python_command(
         "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')"))
-    runtime = _history_runtime(scope, state)
+    runtime = format_runtime(scope, state, monkeypatch)
     monkeypatch.setattr(repository, "execute_contained", local_runner)
     before_index = _git(state.root, "write-tree")
     result = await repository.repo_format.coroutine("owner/repo", 7, runtime=runtime)
@@ -208,7 +223,7 @@ async def test_repo_format_refuses_before_execution(tmp_path, monkeypatch, guard
         data = yaml.safe_load((home / "repositories.yaml").read_text())
         del data["repositories"][0]["format_command"]
         (home / "repositories.yaml").write_text(yaml.safe_dump(data))
-    runtime = _history_runtime(scope, state, tainted=guard == "untrusted")
+    runtime = format_runtime(scope, state, monkeypatch, tainted=guard == "untrusted")
     if guard == "attestation":
         runtime.context.ifc_state.pr_checkout_author_trust.clear()
     invoked = []
@@ -275,7 +290,8 @@ def test_repo_format_configuration_accepts_cargo_and_leg_environment(tmp_path, m
 
 
 @pytest.mark.parametrize("bad", ["parent", "inode", "issue", "git_directory", "metadata", "expiry"])
-def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
+def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad, operation):
     _, _, scope, state = _repo_scope_and_state(tmp_path)
     lease = state.checkout_lease
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
@@ -283,7 +299,7 @@ def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
         mimir_uid=os.getuid(), worklink_gid=os.getgid(),
     ))
     capability = repository._PRFormatterCheckout(state)
-    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1)
+    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1, op=operation)
     (lease.path / ".git").chmod(0o700)
     (lease.path / repository._METADATA).chmod(0o600)
     if bad == "parent":
@@ -302,7 +318,8 @@ def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
         record["expires_at"] = "2000-01-01T00:00:00+00:00"
         path.write_text(json.dumps(record))
     try:
-        with pytest.raises(RuntimeError):
+        expected = "lease expired at 2000-01-01T00:00:00\\+00:00" if bad == "expiry" else None
+        with pytest.raises(RuntimeError, match=expected):
             format_worker.validate_format_checkout(capability._fd, request)
     finally:
         capability.close()
