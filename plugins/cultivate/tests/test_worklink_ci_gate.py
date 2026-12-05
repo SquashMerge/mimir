@@ -689,9 +689,9 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(compute_module, "OpenCodeDaemonComputeBackend",
             lambda: reconstructed.append(True) or Compute())
         monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *a: issue)
-        monkeypatch.setattr(orchestrator.ControllerGitPublication, "capture",
+        monkeypatch.setattr(ci_recovery, "reattach_publication",
             lambda *a: SimpleNamespace(initial_head=A, close=lambda: None,
-                run=lambda *args: forge(["git", "-C", str(tmp_path), *args])))
+                run=lambda *args, **kw: forge(["git", "-C", str(tmp_path), *args])))
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
         def recovered_push(*args, **kw):
             pushed.append(forge.head)
@@ -726,7 +726,7 @@ async def test_reaper_snapshot_binding_mutant(tmp_path, monkeypatch):
     from test_ci_live_guards import mutate
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
         "live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)",
-        'from .ci_gate import CIResult\n        live = CIResult("runner_starved", "cached starvation verdict")')
+        'from .ci_gate import CIResult\n            live = CIResult("runner_starved", "cached starvation verdict")')
     with pytest.raises(AssertionError):
         await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted", "green")
 
@@ -1870,6 +1870,9 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
 
     class Publication:
         push_url = "https://github.com/acme/widget.git"
+
+        def recovery_state(self):
+            return retained.recovery_state()
 
         def run(self, *args, **kwargs):
             if args[0] == "fetch":

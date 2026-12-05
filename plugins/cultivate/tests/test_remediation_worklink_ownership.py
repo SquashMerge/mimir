@@ -156,7 +156,7 @@ def test_existing_remediation_lease_cannot_write_owned_pr(tmp_path, monkeypatch,
         assert tools.execute(repository.GitStatus()).ok  # Inspection still allowed.
 
 
-def test_rebase_proceeds_after_worklink_releases_pr(tmp_path, monkeypatch):
+def test_merge_proceeds_after_worklink_releases_pr(tmp_path, monkeypatch):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "mimir-bot")
     _, _, scope, state = _repo_scope_and_state(
@@ -168,7 +168,7 @@ def test_rebase_proceeds_after_worklink_releases_pr(tmp_path, monkeypatch):
         with pytest.raises(repository.GitRefusal, match="Worklink owns"):
             repository.RepoGitTools(state).execute(repository.GitRebase())
         clear_run_state(tmp_path, run.issue_id)
-        assert repository.RepoGitTools(state).execute(repository.GitRebase()).ok
+        assert repository.RepoGitTools(state).execute(repository.GitMerge()).ok
     assert _git(state.checkout_lease.path, "rev-parse", "HEAD") != scope.observed_head_sha
     assert _git(state.checkout_lease.path, "merge-base", "HEAD", scope.observed_base_sha) == scope.observed_base_sha
 

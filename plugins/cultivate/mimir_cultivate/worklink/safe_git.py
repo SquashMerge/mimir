@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import ctypes
 import errno
 import fcntl
@@ -78,6 +78,7 @@ class ControllerGitPublication:
         self._git_path = metadata_path / "git"
         self._index_path = metadata_path / "index"
         self._closed = False
+        self.preserve_metadata = False
         self._lock = threading.Lock()
 
     @classmethod
@@ -156,6 +157,81 @@ class ControllerGitPublication:
             os.close(retained_checkout_fd)
             raise
 
+    def recovery_state(self) -> dict:
+        """Controller-only capture, stored alongside the exact CI checkpoint."""
+        self._require_open()
+        self._validate_identities()
+        return {
+            "metadata_path": str(self.metadata_path),
+            "metadata_identity": asdict(self._metadata_identity),
+            "checkout_identity": asdict(self.checkout_identity),
+            "git_identity": asdict(self.git_identity),
+            "object_identity": asdict(self.object_identity),
+            "branch": self.branch, "branch_ref": self.branch_ref,
+            "initial_head": self.initial_head, "push_url": self.push_url,
+            "repo_slug": self.repo_slug, "user_name": self.user_name,
+            "user_email": self.user_email,
+            "credential_settings": self.credential_settings,
+        }
+
+    @classmethod
+    def reattach(
+        cls, checkout_fd: int, capture: dict, *, branch: str, metadata_root: Path,
+    ) -> ControllerGitPublication:
+        """Reopen the original capture, never recapture worker Git configuration."""
+        metadata_path = Path(capture["metadata_path"])
+        if metadata_path.parent != metadata_root or not metadata_path.name.startswith("publication-"):
+            raise SafeGitError("publication metadata path is outside the controller root")
+        if capture["branch"] != branch or capture["branch_ref"] != _validated_branch_ref(branch):
+            raise SafeGitError("publication branch identity changed")
+        fds: list[int] = []
+        try:
+            retained = os.dup(checkout_fd)
+            fds.append(retained)
+            git_fd = _open_directory(retained, ".git", "checkout Git directory")
+            fds.append(git_fd)
+            object_fd = _open_directory(git_fd, "objects", "checkout Git object database")
+            fds.append(object_fd)
+            root_fd = os.open(metadata_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fds.append(root_fd)
+            metadata_fd = _open_directory(root_fd, metadata_path.name, "publication metadata")
+            fds.append(metadata_fd)
+            for fd, name in (
+                (retained, "checkout"), (git_fd, "git"), (object_fd, "object"),
+                (metadata_fd, "metadata"),
+            ):
+                if GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"]):
+                    raise SafeGitError(f"publication {name} identity changed")
+            value = os.fstat(metadata_fd)
+            if value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700:
+                raise SafeGitError("publication metadata is not controller-private")
+            publication = cls(
+                checkout_fd=retained, git_fd=git_fd, object_fd=object_fd,
+                checkout_identity=GitDirectoryIdentity.from_fd(retained),
+                git_identity=GitDirectoryIdentity.from_fd(git_fd),
+                object_identity=GitDirectoryIdentity.from_fd(object_fd),
+                metadata_path=metadata_path,
+                metadata_identity=GitDirectoryIdentity.from_fd(metadata_fd),
+                branch=branch, branch_ref=capture["branch_ref"],
+                initial_head=capture["initial_head"], push_url=capture["push_url"],
+                repo_slug=capture["repo_slug"], user_name=capture["user_name"],
+                user_email=capture["user_email"],
+                credential_settings=tuple(tuple(pair) for pair in capture["credential_settings"]),
+            )
+            # Alternates contain process-local fd paths; refresh only that binding,
+            # preserving the private refs, objects, configuration and index.
+            (publication._git_path / "objects/info/alternates").write_text(f"{_fd_path(object_fd)}\n")
+            # Git treats a missing index as empty, not as a broken capture.
+            os.stat("index", dir_fd=metadata_fd, follow_symlinks=False)
+            publication.run("ls-files", "--stage", check=True)
+            publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True)
+            publication.preserve_metadata = True
+            fds[:3] = []  # Ownership transferred to the handle.
+            return publication
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+
     def run(
         self,
         *args: str,
@@ -223,7 +299,10 @@ class ControllerGitPublication:
                 value = self.metadata_path.stat(follow_symlinks=False)
             except FileNotFoundError:
                 value = None
-            if value is not None and GitDirectoryIdentity(value.st_dev, value.st_ino) == self._metadata_identity:
+            if (
+                not self.preserve_metadata and value is not None
+                and GitDirectoryIdentity(value.st_dev, value.st_ino) == self._metadata_identity
+            ):
                 rmtree_missing_ok(self.metadata_path)
             self._closed = True
 

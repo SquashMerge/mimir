@@ -414,24 +414,30 @@ async def _git(
             await asyncio.sleep(delay)
 
 
-def _same_uid_non_git_process(process: Path, process_uid: int, lock_uid: int) -> bool:
-    """Narrow fallback for a denied cwd/fd probe, never a quiescence proof."""
+def _same_uid_non_git_process(
+    process: Path, process_uid: int, lock_uid: int,
+) -> tuple[bool, str]:
+    """Return the denied-probe exemption and a bounded, sanitized comm outcome."""
     if process_uid != lock_uid or lock_uid != os.geteuid():
-        return False
+        return False, "unreadable"
     try:
         # Linux comm is at most 15 bytes plus newline. Bound the read and fail
-        # closed on missing, unreadable, empty, truncated or malformed identity.
+        # closed on unreadable, empty, truncated or malformed live identity.
         with (process / "comm").open("rb") as stream:
             raw = stream.read(17)
+    except (FileNotFoundError, ProcessLookupError):
+        # The process exited after the denied probe; it cannot hold the lock.
+        return True, "exited"
     except OSError:
-        return False
+        return False, "unreadable"
     if not (2 <= len(raw) <= 16 and raw.endswith(b"\n")):
-        return False
+        return False, "unreadable"
     name = raw[:-1]
     if not all(33 <= char <= 126 for char in name):
-        return False
+        return False, "unreadable"
+    # Only validated printable ASCII (at most 15 bytes) reaches the debug log.
     # Include dashed Git helper executables, not arbitrary substring matches.
-    return name != b"git" and not name.startswith(b"git-")
+    return name != b"git" and not name.startswith(b"git-"), name.decode("ascii")
 
 
 def _home_repo_has_live_users(
@@ -446,10 +452,11 @@ def _home_repo_has_live_users(
     of quiescence: an unreadable foreign-uid process could hold the lock
     (including via privilege changes or fd passing).
 
-    Same-uid EACCES is tolerated only with a readable, nonempty comm
-    identifying a non-git process. This admits hardened, non-dumpable agent
-    processes: ordinary exec of git resets dumpability, making the writer
-    inspectable. Git/git-* or unavailable identities still refuse recovery.
+    Same-uid EACCES is tolerated if the process has exited, or with a readable,
+    nonempty comm identifying a non-git process. This admits hardened,
+    non-dumpable agent processes: ordinary exec of git resets dumpability,
+    making the writer inspectable. Git/git-* or unavailable identities still
+    refuse recovery.
     Names are not ownership proof: a renamed/non-dumpable writer, non-git writer,
     inherited/passed fd or exec race can defeat this heuristic. We accept these
     residual risks only on the home recovery path after the stale age bound and
@@ -487,12 +494,14 @@ def _home_repo_has_live_users(
             except FileNotFoundError:
                 pass
             except PermissionError as exc:
-                if not foreign_uid and (
-                    exc.errno != errno.EACCES
-                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
-                ):
-                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
-                              process_id, process_uid, operation)
+                exempt, comm = False, "unreadable"
+                if not foreign_uid and exc.errno == errno.EACCES:
+                    exempt, comm = _same_uid_non_git_process(
+                        process, process_uid, lock_stat.st_uid,
+                    )
+                if not foreign_uid and not exempt:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s comm=%s permission denied",
+                              process_id, process_uid, operation, comm)
                     return True
             else:
                 if cwd == home or home in cwd.parents:
@@ -505,12 +514,14 @@ def _home_repo_has_live_users(
             except FileNotFoundError:
                 continue
             except PermissionError as exc:
-                if not foreign_uid and (
-                    exc.errno != errno.EACCES
-                    or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
-                ):
-                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
-                              process_id, process_uid, operation)
+                exempt, comm = False, "unreadable"
+                if not foreign_uid and exc.errno == errno.EACCES:
+                    exempt, comm = _same_uid_non_git_process(
+                        process, process_uid, lock_stat.st_uid,
+                    )
+                if not foreign_uid and not exempt:
+                    log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s comm=%s permission denied",
+                              process_id, process_uid, operation, comm)
                     return True
                 continue
             for descriptor in descriptors:
@@ -520,12 +531,14 @@ def _home_repo_has_live_users(
                 except FileNotFoundError:
                     continue
                 except PermissionError as exc:
-                    if not foreign_uid and (
-                        exc.errno != errno.EACCES
-                        or not _same_uid_non_git_process(process, process_uid, lock_stat.st_uid)
-                    ):
-                        log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s permission denied",
-                                  process_id, process_uid, operation)
+                    exempt, comm = False, "unreadable"
+                    if not foreign_uid and exc.errno == errno.EACCES:
+                        exempt, comm = _same_uid_non_git_process(
+                            process, process_uid, lock_stat.st_uid,
+                        )
+                    if not foreign_uid and not exempt:
+                        log.debug("Home lock recovery refused: pid=%s uid=%s operation=%s comm=%s permission denied",
+                                  process_id, process_uid, operation, comm)
                         return True
                     continue
                 if (opened.st_dev, opened.st_ino) == (lock_stat.st_dev, lock_stat.st_ino):

@@ -252,8 +252,12 @@ For each repo in `GITHUB_REPOS`:
 - **Mergeability of your own PRs** — GitHub's per-PR `mergeable` result is
   reconciled with the declared base/head comparison. A clean branch behind its
   base emits `pr_mergeability_rebase`, which uses the existing scoped checkout,
-  rebases onto the declared base, runs tests, and pushes with a lease against the
-  observed head. The automatic path is restricted to PRs with no blocking
+  merges the event's exact declared base with `repo_merge`, runs tests, and
+  pushes with a lease against the observed head, without rewriting history.
+  Once a conflict is observed, its routing and retry budget remain latched to
+  that head across base moves and temporary clean/blocked snapshots until the
+  head changes; do not retry it as a clean behind-base update.
+  The automatic path is restricted to PRs with no blocking
   `CHANGES_REQUESTED` review, so moving the head cannot silently discharge
   unaddressed feedback. An eligible conflict emits `pr_mergeability_conflicting`:
   use `repo_merge` to merge the declared base into the PR branch, enumerate every
@@ -401,8 +405,9 @@ PR-remediation scope. If it merges cleanly, the merge commit already exists;
 next call `repo_push`. On conflicts: `repo_unmerged`, resolve, `repo_stage`,
 then `repo_commit` listing every staged path (the merge stages auto-merged
 files too), then `repo_push`. Use `repo_rebase` only on history-rewrite turns (`heartbeat_pr_maintenance`,
-`pr_changes_requested_stale`, `pr_ci_failure`, `pr_mergeability_rebase`)
-where the poller prompt asks for it; use
+`pr_changes_requested_stale`, `pr_ci_failure`)
+where the poller prompt asks for it; `pr_mergeability_rebase` is a historical
+name for merge-only maintenance and never grants rebase authority. Use
 `repo_merge` elsewhere.
 
 ## What it doesn't watch (deliberate)
