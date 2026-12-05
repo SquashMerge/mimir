@@ -1,1 +1,0 @@
-- Reuse CI runners' AppArmor syntax checker when available and bound fallback apt retries, network waits, and setup duration, reporting mirror failures as infrastructure errors.

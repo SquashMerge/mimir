@@ -1,1 +1,0 @@
-- Include HTTP status and retryability in unmapped Cultivate forge errors and failure events, with per-file recovery guidance for HTTP 406.

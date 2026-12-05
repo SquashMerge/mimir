@@ -1,1 +1,0 @@
-- Restrict session-end synthesis to memory and journal tools, refuse task calls before execution, and exempt synthesis failures from delivery and remediation attempts.
