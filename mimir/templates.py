@@ -23,6 +23,10 @@ turns from this session — the full transcripts are NOT embedded here
 line carries cost, tool-call count, output preview, and atom IDs cited
 so you can score atoms and write memory without re-reading anything.
 
+Do not continue, redo or verify the session's task.
+No repository, PR, CI, messaging or operator-alert actions are permitted.
+Record anything still open in `unfinished`; do not act on it in this turn.
+
 Available tools for this session-boundary turn (from its capability set):
 {available_tools}
 File reads, directory listings, memory search, todo tools, and commitment
@@ -102,10 +106,12 @@ laundering guardrails:
   id already present in this session context. Otherwise describe the behavior
   plainly, or tag a claim needing a file read `[verify before quoting]`.
 - For artifact-status claims in `summary`, `unfinished`, or `closed_since`
-  — PRs, Chainlink IDs, branches, files, jobs, proposals — verify only via
-  `memory_get` or `mimir_get_turn` against ids already in the session context.
-  If the claim would require reading a file or another canonical source,
-  mark it `[verify before quoting]` instead of presenting it as known-live state.
+  — PRs, CI, Chainlink IDs, branches, files, jobs, proposals — use only the
+  provided turn summaries or `mimir_get_turn` for turn ids already present in
+  this session context. These record session evidence, not known-live state.
+  If that evidence does not establish the claim, mark it `[verify before quoting]`.
+  Never use forge or repository tools to confirm status, or read a file or
+  another canonical source; leave any needed live checks in `unfinished`.
 - `closed_since` is only for refs you confirmed resolved during this
   session; do not use it to tidy old summaries based on memory alone.
 
@@ -172,6 +178,10 @@ this is a leaner bookkeeping turn focused on memory capture and the
 session boundary record. Each turn line below carries cost,
 tool-call count, and output preview.
 
+Do not continue, redo or verify the session's task.
+No repository, PR, CI, messaging or operator-alert actions are permitted.
+Record anything still open in `unfinished`; do not act on it in this turn.
+
 Available tools for this session-boundary turn (from its capability set):
 {available_tools}
 File reads, directory listings, memory search, todo tools, and commitment
@@ -233,10 +243,12 @@ laundering guardrails:
   id already present in this session context. Otherwise describe the behavior
   plainly, or tag a claim needing a file read `[verify before quoting]`.
 - For artifact-status claims in `summary`, `unfinished`, or `closed_since`
-  — PRs, Chainlink IDs, branches, files, jobs, proposals — verify only via
-  `memory_get` or `mimir_get_turn` against ids already in the session context.
-  If the claim would require reading a file or another canonical source,
-  mark it `[verify before quoting]` instead of presenting it as known-live state.
+  — PRs, CI, Chainlink IDs, branches, files, jobs, proposals — use only the
+  provided turn summaries or `mimir_get_turn` for turn ids already present in
+  this session context. These record session evidence, not known-live state.
+  If that evidence does not establish the claim, mark it `[verify before quoting]`.
+  Never use forge or repository tools to confirm status, or read a file or
+  another canonical source; leave any needed live checks in `unfinished`.
 - `closed_since` is only for refs you confirmed resolved during this
   session; do not use it to tidy old summaries based on memory alone.
 
@@ -438,10 +450,10 @@ def render_saga_session_end(
     templates. Operator overrides cannot omit it, and braces in the skill
     content are not interpreted as template placeholders. No extra placeholder
     is needed in either override."""
-    from .access_control import TRIGGER_AUTHORITY_PROFILES
+    from .tools.service_tool_surface import synthesis_tool_names
 
     available_tools = "\n".join(
-        f"- `{tool}`" for tool in sorted(TRIGGER_AUTHORITY_PROFILES["session-boundary"])
+        f"- `{tool}`" for tool in sorted(synthesis_tool_names())
     )
     if _session_has_atoms(turns_window):
         template = load_template(

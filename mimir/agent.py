@@ -1305,6 +1305,10 @@ def _turn_outcome_identity(event: AgentEvent) -> dict:
     extras list) only for poller-triggered turns, so non-poller turns
     don't bloat their outcome events with absent fields.
     """
+    # Bookkeeping is not a delivery/remediation attempt, even if a caller
+    # carries over the previous poller item's correlation metadata.
+    if event.trigger == "saga_session_end":
+        return {}
     out: dict = {}
     if event.source_id:
         out["source_id"] = event.source_id
@@ -2388,7 +2392,7 @@ class Agent:
                         await self._record_quota_failure(
                             event, provider_exc, turn_id=failed_turn_id, provider_limit=True,
                         )
-                    if provider_limit or event.trigger == "poller":
+                    if provider_limit or event.trigger in {"poller", "saga_session_end"}:
                         await log_event(
                             "turn_failed", channel_id=event.channel_id,
                             turn_id=failed_turn_id, trigger=event.trigger,
@@ -2398,8 +2402,14 @@ class Agent:
                             ))[-4000:],
                             phase="pre_model_loop",
                             tool_call_count=0,
-                            attempt_disposition=("transient_provider" if transient_reason else "charge"),
-                            attempt_reason=transient_reason or f"{type(exc).__name__}: {exc}"[:240],
+                            attempt_disposition=(
+                                "exempt_synthesis" if event.trigger == "saga_session_end" else
+                                "transient_provider" if transient_reason else "charge"
+                            ),
+                            attempt_reason=(
+                                "saga_session_end" if event.trigger == "saga_session_end" else
+                                transient_reason or f"{type(exc).__name__}: {exc}"[:240]
+                            ),
                             **({"provider_limit": True} if provider_limit else {}),
                             **({"retry_after_s": retry_after_s} if retry_after_s else {}),
                             **_turn_outcome_identity(event),
@@ -3990,10 +4000,12 @@ class Agent:
             # This is framework-authored from boundary middleware state, never
             # inferred from model text or a tool error message.
             "attempt_disposition": (
+                "exempt_synthesis" if event.trigger == "saga_session_end" else
                 "exempt_hard_refusal" if refusal_is_exempt else
                 "transient_provider" if transient_reason else "charge"
             ),
             "attempt_reason": (
+                "saga_session_end" if event.trigger == "saga_session_end" else
                 ", ".join(
                     sorted({
                         str(item.get("reason") or item.get("boundary"))
