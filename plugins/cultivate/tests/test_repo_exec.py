@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
+from langchain_core.tools import ToolException
 import pytest
 import yaml
 
@@ -36,10 +37,13 @@ def live_exec(tmp_path, monkeypatch, request):
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
     policy = load_plugins(enable="cultivate").policy
     with policy_scope(policy):
-        _, source, scope, state = _repo_scope_and_state(tmp_path)
+        _, source, scope, state = _repo_scope_and_state(tmp_path, base_files={
+            "untouched.txt": b"untouched\n", "merged.txt": b"original base\n",
+        })
         if getattr(request, "param", None) == "merge":
             _git(source, "checkout", "-q", "main")
             (source / "tracked.txt").write_text("advanced base\n")
+            (source / "merged.txt").write_text("merged from main\n")
             _git(source, "commit", "-qam", "advance base")
             _git(source, "push", "-q", "origin", "HEAD:main")
             scope = replace(scope, observed_base_sha=_git(source, "rev-parse", "HEAD"))
@@ -82,6 +86,126 @@ async def invoke(live, argv=("true",), timeout_s=300):
     return await repository.repo_exec.coroutine(
         "owner/repo", 7, argv, timeout_s, runtime=live.runtime,
     )
+
+
+@pytest.fixture
+def reclaiming_exec(live_exec, monkeypatch):
+    """Run real argv and reclaim; replace only the privileged worker transport."""
+    root = Path(live_exec.state.root)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    reclaims = []
+
+    async def transport(argv, capability, env, projections, **options):
+        capability.verify(root)
+        mode = root.stat().st_mode
+        format_worker.validate_format_checkout(capability._fd, {
+            "device": capability.device, "inode": capability.inode, "issue": 7, "attempt": 1,
+        })
+        timed_out = False
+        try:
+            completed = await asyncio.to_thread(
+                subprocess.run, argv, cwd=root, env=env, capture_output=True,
+                check=False, timeout=options["timeout_s"],
+            )
+            code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            code, stdout, stderr = -9, exc.stdout or b"", exc.stderr or b""
+        finally:
+            format_worker.reclaim_format_checkout(capability._fd, mode)
+            reclaims.append(True)
+        return contained_execution.CollectedExecutionResult(
+            code, stdout, stderr, timed_out, False, 0, 0, True,
+        )
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    return reclaims
+
+
+@pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+@pytest.mark.asyncio
+async def test_repo_exec_reclaim_refresh_allows_merge_abort(live_exec, reclaiming_exec, outcome):
+    live = live_exec
+    root = Path(live.state.root)
+    head = _git(root, "rev-parse", "HEAD")
+    with pytest.raises(ToolException, match="merge_conflict"):
+        repository.repo_merge.func("owner/repo", 7, runtime=live.runtime)
+    assert (root / "merged.txt").read_text() == "merged from main\n"
+    before = (root / "merged.txt").stat()
+    # Cross Git/filesystems' coarse ctime granularity so even a fast successful
+    # command reliably invalidates the index stats, not just the timeout case.
+    await asyncio.sleep(1.1)
+    code = (
+        "from pathlib import Path; import sys, time; "
+        "Path('tracked.txt').write_text('resolved\\n'); "
+        "Path('tracked.txt').chmod(0o666); "
+        + ("time.sleep(60)" if outcome == "timeout" else
+           f"sys.exit({101 if outcome == 'failure' else 0})")
+    )
+    result = await invoke(live, ("python3", "-c", code), 1 if outcome == "timeout" else 60)
+    assert result["ok"] is (outcome == "success")
+    assert result["timed_out"] is (outcome == "timeout")
+    if outcome == "failure":
+        assert result["returncode"] == 101
+    assert reclaiming_exec == [True]
+    assert (root / "tracked.txt").read_text() == "resolved\n"
+    assert (root / "merged.txt").stat().st_ctime_ns != before.st_ctime_ns
+    for name in ("tracked.txt", "merged.txt", "untouched.txt"):
+        observed = (root / name).stat()
+        assert (observed.st_uid, observed.st_gid) == (os.getuid(), os.getgid())
+        assert observed.st_mode & 0o7777 == 0o660
+    # Do not run status/diff here: their own refresh could mask the regression.
+    assert repository.repo_merge_abort.func("owner/repo", 7, runtime=live.runtime)["ok"]
+    assert _git(root, "rev-parse", "HEAD") == head
+    assert _git(root, "status", "--porcelain") == ""
+    assert (root / "tracked.txt").read_text() == "pull request\n"
+    assert (root / "merged.txt").read_text() == "original base\n"
+    assert not (root / ".git/MERGE_HEAD").exists()
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_reclaim_reports_only_content_changes(live_exec, reclaiming_exec):
+    live = live_exec
+    root = Path(live.state.root)
+    index = _git(root, "write-tree")
+    code = "from pathlib import Path; Path('tracked.txt').write_text('regenerated\\n')"
+    assert (await invoke(live, ("python3", "-c", code)))["ok"]
+    assert reclaiming_exec == [True]
+    assert _git(root, "write-tree") == index  # Refresh must not stage edits.
+    status = repository.repo_status.func("owner/repo", 7, runtime=live.runtime)
+    records = status["stdout"].split("\0")
+    assert [record.rsplit(" ", 1)[-1] for record in records if record] == ["tracked.txt"]
+    diff = repository.repo_diff.func("owner/repo", 7, runtime=live.runtime)
+    assert [line for line in diff["stdout"].splitlines() if line.startswith("diff --git ")] == [
+        "diff --git a/tracked.txt b/tracked.txt",
+    ]
+    assert "+regenerated" in diff["stdout"]
+    assert (root / "untouched.txt").read_text() == "untouched\n"
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout", "output_limit"])
+@pytest.mark.asyncio
+async def test_repo_exec_index_refresh_fails_closed(live_exec, reclaiming_exec, monkeypatch, failure):
+    original = repository.RepoGitTools._raw
+    refreshes = []
+
+    def raw(self, arguments, **kwargs):
+        if arguments == ("update-index", "-q", "--refresh"):
+            refreshes.append(True)
+            assert reclaiming_exec == [True]  # Refresh only after reclaim.
+            return repository.GitProcessResult(
+                128 if failure == "exit" else 0, "", "",
+                timed_out=failure == "timeout", output_limited=failure == "output_limit",
+            )
+        return original(self, arguments, **kwargs)
+
+    monkeypatch.setattr(repository.RepoGitTools, "_raw", raw)
+    with pytest.raises(ToolPolicyRefusal, match="exec_index_refresh_failed"):
+        await invoke(live_exec)
+    assert refreshes == [True]
 
 
 @pytest.mark.asyncio

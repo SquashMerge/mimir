@@ -9287,6 +9287,15 @@ class _PRExecCheckout(_PRFormatterCheckout):
     _pr_exec = True
 
 
+def _refresh_exec_index(git: RepoGitTools) -> None:
+    """Repair reclaim's stat-only changes as the lease owner, without staging."""
+    result = git._raw(("update-index", "-q", "--refresh"))
+    # Modified and unmerged entries legitimately return 1. Git still refreshes
+    # clean entries, which reset --merge needs to recognize as up to date.
+    if result.timed_out or result.output_limited or result.returncode not in {0, 1}:
+        raise GitRefusal("exec_index_refresh_failed", "could not refresh lease index after ownership reclaim")
+
+
 async def _exec_in_lease(
     state: RepoReviewState, argv: tuple[str, ...], timeout_s: float, *, auth_context: Any,
 ) -> dict[str, Any]:
@@ -9366,6 +9375,9 @@ async def _exec_in_lease(
                 scrubber=scrubber, retirement="contained_process_tree",
             )
         git.validated_checkout_root()
+        # The executor reclaims ownership before returning, even on failure or
+        # timeout. Its chown/chmod invalidates cached stats of untouched files.
+        _refresh_exec_index(git)
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
