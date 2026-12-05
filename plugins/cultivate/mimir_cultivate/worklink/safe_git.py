@@ -288,6 +288,25 @@ class ControllerGitPublication:
             timeout=timeout,
         )
 
+    def reclaim_checkout(self) -> list[str]:
+        """Repair worker permissions, then refresh only the private index stats."""
+        from .publication_checkout import reclaim_for_publication
+
+        with self._lock:
+            self._require_open()
+            self._validate_identities()
+            failed = reclaim_for_publication(self._checkout_fd)
+            self._validate_identities()
+        self.refresh_index()
+        return failed
+
+    def refresh_index(self) -> None:
+        """Refresh stat-only changes without staging worker content."""
+        refreshed = self.run("update-index", "-q", "--refresh", timeout=120)
+        # Changed/unmerged entries return 1; neither means a refresh failure.
+        if refreshed.returncode not in {0, 1}:
+            raise SafeGitError("publication index refresh failed after ownership reclaim")
+
     def close(self) -> None:
         with self._lock:
             if self._closed:

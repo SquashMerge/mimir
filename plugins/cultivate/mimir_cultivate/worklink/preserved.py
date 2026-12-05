@@ -183,17 +183,43 @@ def _open_checkout(checkout: Path) -> int:
 def _checkout_git(
     checkout: Path, trusted_repo: Path, branch: str, metadata_root: Path,
     publication: ControllerGitPublication | None,
-) -> Iterator[ControllerGitPublication]:
+) -> Iterator[tuple[ControllerGitPublication, str | None]]:
+    reclaim_error = None
     if publication is not None:
-        yield publication
+        try:
+            failed = publication.reclaim_checkout()
+            if failed:
+                reclaim_error = "checkout reclaim failed: " + ", ".join(failed)
+        except Exception as exc:
+            reclaim_error = f"checkout reclaim failed: {type(exc).__name__}: {exc}"
+        yield publication, reclaim_error
         return
     fd = _open_checkout(checkout)
     try:
-        captured = ControllerGitPublication.capture(fd, trusted_repo, branch, metadata_root)
+        # A retained worker may also have written private Git objects/refs.
+        # Repair those before initializing the controller's private index.
+        from .publication_checkout import reclaim_for_publication
+
+        try:
+            failed = reclaim_for_publication(fd)
+            if failed:
+                reclaim_error = "checkout reclaim failed: " + ", ".join(failed)
+        except Exception as exc:
+            reclaim_error = f"checkout reclaim failed: {type(exc).__name__}: {exc}"
+        try:
+            captured = ControllerGitPublication.capture(fd, trusted_repo, branch, metadata_root)
+        except Exception as exc:
+            if reclaim_error:
+                raise RuntimeError(f"{reclaim_error}; Git capture failed: {exc}") from exc
+            raise
     finally:
         os.close(fd)
     with captured:
-        yield captured
+        try:
+            captured.refresh_index()
+        except Exception as exc:
+            reclaim_error = f"{reclaim_error or ''}; index refresh failed: {exc}"
+        yield captured, reclaim_error
 
 
 def _git_ok(result: subprocess.CompletedProcess[Any], what: str) -> str:
@@ -232,11 +258,10 @@ def _gate_summary(home: Path, issue_id: int, attempt: int) -> str | None:
 
 
 def _stage_attempt(git: ControllerGitPublication, checkout: Path, omitted: list[str]) -> None:
-    # Never silently omit tracked work. Errors retain the existing bounded
-    # retry/terminal lifecycle.
-    _git_ok(git.run("add", "-u", timeout=GIT_TIMEOUT_S), "add tracked")
-    result = git.run("ls-files", "-z", "--others", "--exclude-standard", timeout=GIT_TIMEOUT_S)
-    _git_ok(result, "list untracked")
+    # Probe tracked work too: one unreadable replacement must not discard all
+    # the other edits. The HEAD version stays in the snapshot for omitted paths.
+    result = git.run("ls-files", "-z", "--cached", "--others", "--exclude-standard", timeout=GIT_TIMEOUT_S)
+    _git_ok(result, "list attempt files")
     selected = []
     for path in result.stdout.split("\0"):
         if not path:
@@ -255,6 +280,8 @@ def _stage_attempt(git: ControllerGitPublication, checkout: Path, omitted: list[
                 # Git cannot preserve special files. Never block on a FIFO.
                 omitted.append(path)
                 continue
+        except FileNotFoundError:
+            selected.append(path)  # Stage tracked deletions.
         except OSError:
             omitted.append(path)
         else:
@@ -262,8 +289,35 @@ def _stage_attempt(git: ControllerGitPublication, checkout: Path, omitted: list[
     # Literal pathspecs prevent worker filenames selecting omitted files.
     # Batch build trees to stay below the OS argv limit.
     for start in range(0, len(selected), 200):
-        _git_ok(git.run("--literal-pathspecs", "add", "--", *selected[start:start + 200],
-                        timeout=GIT_TIMEOUT_S), "add untracked")
+        batch = selected[start:start + 200]
+        result = git.run("--literal-pathspecs", "add", "-A", "--", *batch, timeout=GIT_TIMEOUT_S)
+        if result.returncode == 0:
+            continue
+        # A path may become unreadable between probing and Git's open. Retry
+        # individually so that failure does not discard the rest of the batch.
+        for path in batch:
+            result = git.run("--literal-pathspecs", "add", "-A", "--", path, timeout=GIT_TIMEOUT_S)
+            if result.returncode != 0:
+                target = checkout / path
+                try:
+                    if target.is_symlink():
+                        os.readlink(target)
+                    else:
+                        with target.open("rb", buffering=0) as stream:
+                            stream.read(1)
+                except PermissionError:
+                    omitted.append(path)
+                    continue
+            _git_ok(result, "add attempt files")
+
+
+def _reason_with_omissions(reason: str | None, reclaim_error: str | None, omitted: list[str]) -> str | None:
+    diagnostics = [reclaim_error] if reclaim_error else []
+    if omitted:
+        diagnostics.append("unreadable/unsupported paths omitted: " + ", ".join(omitted[:MAX_FILES]))
+    if not diagnostics:
+        return reason
+    return redact_text("; ".join(diagnostics) + ("; " + reason if reason else ""))[:MAX_REASON]
 
 
 def preserve_attempt(
@@ -317,9 +371,12 @@ def _preserve_attempt(
     bounded_reason = redact_text(reason)[:MAX_REASON] if reason else None
     base = head = None
     omitted: list[str] = []
+    reclaim_error = None
     try:
         with _checkout_git(checkout, trusted_repo, branch,
-                           home / "state" / "worklink" / "publication", publication) as git:
+                           home / "state" / "worklink" / "publication", publication) as (git, reclaim_error):
+            # A repair outage must not discard recoverable work. Snapshot all
+            # readable paths and carry diagnostics in the durable blocked reason.
             # Snapshot tracked and untracked work in the controller-owned index;
             # the worker's own index and config never take part.
             _git_ok(git.run("read-tree", "HEAD", timeout=GIT_TIMEOUT_S), "read-tree")
@@ -338,7 +395,7 @@ def _preserve_attempt(
         names = _git_ok(runner(["git", "-C", str(trusted_repo), "diff", "--name-only", floor, head]),
                         "diff --name-only")
         files = [name for name in names.splitlines() if name]
-        if not files and not omitted:
+        if not files and not omitted and not reclaim_error:
             runner(["git", "-C", str(trusted_repo), "update-ref", "-d", ref])
             atomic_write_json(_lifecycle_dir(home, issue_id) / f"{attempt}.json", {
                 "issue": issue_id, "attempt": attempt, "status": "empty",
@@ -350,7 +407,8 @@ def _preserve_attempt(
         text, truncated = _bounded(patch.stdout or "", MAX_PATCH_BYTES)
         record = PreservedAttempt(
             issue=issue_id, attempt=attempt, ref=ref, base_sha=base, head_sha=head,
-            files=files[:MAX_FILES], gate=gate, reason=bounded_reason,
+            files=files[:MAX_FILES], gate=gate,
+            reason=_reason_with_omissions(bounded_reason, reclaim_error, omitted),
             spec_sha256=spec["sha256"] if spec else None, created_at=created,
             patch_truncated=truncated,
             omitted_paths=omitted[:MAX_FILES], omitted_count=len(omitted),
@@ -363,7 +421,8 @@ def _preserve_attempt(
         terminal = _unrecoverable(exc) or failures >= MAX_PRESERVATION_ATTEMPTS
         record = PreservedAttempt(
             issue=issue_id, attempt=attempt, ref=None, base_sha=base, head_sha=head,
-            gate=gate, reason=bounded_reason, spec_sha256=spec["sha256"] if spec else None,
+            gate=gate, reason=_reason_with_omissions(bounded_reason, reclaim_error, omitted),
+            spec_sha256=spec["sha256"] if spec else None,
             created_at=created, error=redact_text(f"{type(exc).__name__}: {exc}")[:MAX_REASON],
             status="unpreservable" if terminal else "retry_pending", failures=failures,
             retry_after=None if terminal else time.time() + RETRY_BACKOFF_S * 2 ** (failures - 1),

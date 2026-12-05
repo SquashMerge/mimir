@@ -2187,7 +2187,15 @@ class WorklinkRunner:
         # gate, no folded trusted-test job).
         async def _observe() -> EvidenceValidation:
             # The post-commit re-observation must use exactly the same inputs.
-            snapshot = None if executor_failed else _gate_checkout_snapshot(
+            reclaim_error = None
+            if publication is not None:
+                try:
+                    failed = publication.reclaim_checkout()
+                    if failed:
+                        raise WorklinkError("checkout reclaim failed: " + ", ".join(failed))
+                except Exception as exc:
+                    reclaim_error = exc
+            snapshot = None if executor_failed or reclaim_error is not None else _gate_checkout_snapshot(
                 lease.path, runner=runner, publication=publication,
                 protected=builder_paths if builder_paths else None,
             )
@@ -2222,6 +2230,11 @@ class WorklinkRunner:
                 builder_lease_wait_s=compute_result.lease_wait_s,
                 builder_lease_extension_s=compute_result.lease_extension_s,
                 builder_elapsed_s=compute_result.run_duration_s))
+            if reclaim_error is not None:
+                return _publication_failed_validation(
+                    observed, step="checkout reclaim", error=reclaim_error,
+                    issue_id=issue.issue_id, attempt=attempt,
+                )
             if snapshot is None:
                 return observed
             after = _gate_checkout_snapshot(
@@ -7902,6 +7915,11 @@ def _commit_checkout_changes(
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
 ) -> None:
+    if publication is not None:
+        failed = publication.reclaim_checkout()
+        if failed:
+            raise WorklinkError("checkout reclaim failed: " + ", ".join(failed))
+
     def run_git(*args: str) -> subprocess.CompletedProcess[str]:
         if publication is not None:
             return publication.run(*args)

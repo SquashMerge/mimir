@@ -439,57 +439,75 @@ def _copy_unlinked_file(directory_fd: int, name: str, value: os.stat_result) -> 
 def _normalize_directory_fd(
     directory_fd: int, owner_uid: int, group_gid: int, *, excluded: tuple[str, ...] = (),
     reclaim_special: bool = False,
+    failed_paths: list[str] | None = None, prefix: str = "",
 ) -> None:
     entries = os.listdir(directory_fd)
     for name in entries:
         if name in excluded:
             continue
-        value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        if stat.S_ISDIR(value.st_mode):
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=directory_fd,
+        try:
+            _normalize_entry_fd(
+                directory_fd, name, owner_uid, group_gid,
+                reclaim_special=reclaim_special, failed_paths=failed_paths, prefix=prefix,
             )
-            try:
-                observed = os.fstat(child_fd)
-                if (observed.st_dev, observed.st_ino) != (value.st_dev, value.st_ino):
-                    raise RuntimeError("checkout entry changed during normalization")
-                _normalize_directory_fd(child_fd, owner_uid, group_gid, reclaim_special=reclaim_special)
-                os.fchown(child_fd, owner_uid, group_gid)
-                os.fchmod(child_fd, 0o2770)
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(value.st_mode):
-            execute_bits = 0o110 if value.st_mode & 0o111 else 0
-            if value.st_nlink > 1:
-                _copy_unlinked_file(directory_fd, name, value)
-                value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            entry_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
-            try:
-                observed = os.fstat(entry_fd)
-                if not stat.S_ISREG(observed.st_mode) or (
-                    observed.st_dev, observed.st_ino
-                ) != (value.st_dev, value.st_ino):
-                    raise RuntimeError("checkout entry changed during normalization")
-                os.fchown(entry_fd, owner_uid, group_gid)
-                os.fchmod(entry_fd, 0o660 | execute_bits)
-            finally:
-                os.close(entry_fd)
-        elif stat.S_ISLNK(value.st_mode):
-            observed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            if not stat.S_ISLNK(observed.st_mode) or (
+        except OSError:
+            if failed_paths is None:
+                raise
+            failed_paths.append(prefix + name)
+
+
+def _normalize_entry_fd(
+    directory_fd: int, name: str, owner_uid: int, group_gid: int, *,
+    reclaim_special: bool, failed_paths: list[str] | None, prefix: str,
+) -> None:
+    value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if stat.S_ISDIR(value.st_mode):
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=directory_fd,
+        )
+        try:
+            observed = os.fstat(child_fd)
+            if (observed.st_dev, observed.st_ino) != (value.st_dev, value.st_ino):
+                raise RuntimeError("checkout entry changed during normalization")
+            _normalize_directory_fd(
+                child_fd, owner_uid, group_gid, reclaim_special=reclaim_special,
+                failed_paths=failed_paths, prefix=prefix + name + "/",
+            )
+            os.fchown(child_fd, owner_uid, group_gid)
+            os.fchmod(child_fd, 0o2770)
+        finally:
+            os.close(child_fd)
+    elif stat.S_ISREG(value.st_mode):
+        execute_bits = 0o110 if value.st_mode & 0o111 else 0
+        if value.st_nlink > 1:
+            _copy_unlinked_file(directory_fd, name, value)
+            value = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        entry_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        try:
+            observed = os.fstat(entry_fd)
+            if not stat.S_ISREG(observed.st_mode) or (
                 observed.st_dev, observed.st_ino
             ) != (value.st_dev, value.st_ino):
                 raise RuntimeError("checkout entry changed during normalization")
-            os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
-        else:
-            if not reclaim_special:
-                raise RuntimeError(f"special checkout entry refused: {name}")
-            # Only used after a contained formatter's descendants have retired:
-            # reclaim metadata without opening devices/FIFOs, so the controller
-            # can refuse and roll back the unsafe worktree.
-            os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
+            os.fchown(entry_fd, owner_uid, group_gid)
+            os.fchmod(entry_fd, 0o660 | execute_bits)
+        finally:
+            os.close(entry_fd)
+    elif stat.S_ISLNK(value.st_mode):
+        observed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if not stat.S_ISLNK(observed.st_mode) or (
+            observed.st_dev, observed.st_ino
+        ) != (value.st_dev, value.st_ino):
+            raise RuntimeError("checkout entry changed during normalization")
+        os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
+    else:
+        if not reclaim_special:
+            raise RuntimeError(f"special checkout entry refused: {name}")
+        # Reclaim metadata without opening devices/FIFOs, so callers can refuse
+        # or omit unsupported entries without blocking.
+        os.chown(name, owner_uid, group_gid, dir_fd=directory_fd, follow_symlinks=False)
 
 
 def _normalize_checkout_fd(

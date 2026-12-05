@@ -1,1 +1,0 @@
-- Refresh PR lease index stats after `repo_exec` ownership reclaim so unchanged files do not prevent aborting a conflicted merge; preserve content edits and existing execution confinement.

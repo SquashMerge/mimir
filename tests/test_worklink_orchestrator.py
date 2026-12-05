@@ -14792,6 +14792,10 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
     calls = []
 
     class Publication:
+        def reclaim_checkout(self):
+            calls.append(("reclaim_checkout",))
+            return []
+
         def run(self, *args, **kwargs):
             calls.append(args)
             if args == ("diff", "--cached", "--quiet"):
@@ -14864,6 +14868,7 @@ def test_authorized_publication_helpers_never_use_checkout_runner(tmp_path: Path
     )
 
     assert updated.evidence.head_sha == "a" * 40
+    assert calls[0] == ("reclaim_checkout",)
     assert ("add", "-A", "--", "changed.txt") in calls
     assert ("commit", "-m", (
         "title\n\n"
@@ -15192,6 +15197,11 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             self.calls = []
             self.commit_seen = False
 
+        def reclaim_checkout(self):
+            assert self.closed == 0
+            self.calls.append(("reclaim_checkout",))
+            return []
+
         def run(self, *args, check=False, text=True):
             assert self.closed == 0
             self.calls.append(args)
@@ -15519,6 +15529,9 @@ def test_authorized_runner_closes_real_attempt_capabilities(
         assert "PYTEST_ADDOPTS" in bound_specs[0].env
         assert bound_specs[0].backend_config["pass_env"] == ("PYTEST_ADDOPTS",)
     if expected_published:
+        assert publication.calls.index(("reclaim_checkout",)) < next(
+            index for index, call in enumerate(publication.calls) if call[0] == "commit"
+        )
         assert bound_specs[0].local_argv == ("opencode", "run")
         assert all(
             spec.local_argv == ("/bin/sh", "-c", "pytest -q")
