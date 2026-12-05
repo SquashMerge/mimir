@@ -71,8 +71,9 @@ def events(monkeypatch):
     return captured
 
 
-def test_behind_clean_emits_scoped_rebase_and_push_work(monkeypatch, events):
-    _patch_api(monkeypatch, mergeable=True, behind=12)
+@pytest.mark.parametrize("base_ref", ["main", "feature/integration"])
+def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, events, base_ref):
+    _patch_api(monkeypatch, mergeable=True, behind=12, base_ref=base_ref)
 
     count, cursor = poller._check_own_mergeability(
         "o/r", "tok", "mimir-bot", {}, now=NOW,
@@ -88,12 +89,20 @@ def test_behind_clean_emits_scoped_rebase_and_push_work(monkeypatch, events):
     }
     [event] = events
     assert event["event_type"] == "pr_mergeability_rebase"
-    assert event["base_ref"] == "main"
+    assert event["base_ref"] == base_ref
     assert event["base_sha"] == BASE
     assert event["head_sha"] == HEAD
+    assert "repo_merge to merge the lease's declared base commit into the PR branch" in event["prompt"]
+    assert "never rebase or history rewriting" in event["prompt"]
+    assert "rebase onto" not in event["prompt"]
+    assert "repo_merge_abort" in event["prompt"]
+    assert "report the conflict on the PR" in event["prompt"]
     assert "run the repository tests" in event["prompt"]
+    assert "then repo_push" in event["prompt"]
     assert "retain its lease" in event["prompt"]
-    assert "Do not merge" in event["prompt"]
+    assert f"starting head {HEAD}" in event["prompt"]
+    assert "if the lease is stale, do not retry or overwrite the concurrent push" in event["prompt"]
+    assert "Do not merge the PR" in event["prompt"]
 
 
 def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypatch, events):
@@ -437,10 +446,9 @@ def test_spent_attempt_budget_still_costs_api_calls_without_the_tick_bound(
     assert len(bounded) == poller.PR_RECONCILE_MIN_PER_PASS
 
 
-@pytest.mark.parametrize("mergeable", [False, True])
-def test_sibling_merge_binds_live_base_and_retries_immediately(monkeypatch, events, mergeable):
+def test_sibling_merge_binds_live_base_and_retries_clean_update_immediately(monkeypatch, events):
     tip = "c" * 40
-    _patch_api(monkeypatch, mergeable=mergeable, behind=1, base_tip=tip)
+    _patch_api(monkeypatch, mergeable=True, behind=1, base_tip=tip)
     count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
     assert count == 1
     assert events[-1]["base_sha"] == tip
@@ -448,12 +456,131 @@ def test_sibling_merge_binds_live_base_and_retries_immediately(monkeypatch, even
     # Even an exhausted old base gets a fresh attempt, without waiting for backoff.
     cursor["42"]["attempts"] = poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1
     newer = "d" * 40
-    _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip=newer)
+    _patch_api(monkeypatch, mergeable=True, behind=2, base_tip=newer)
     count, fresh = poller._check_own_mergeability("o/r", "tok", "mimir-bot", cursor, now=NOW)
     assert count == 1
     assert fresh["42"]["attempts"] == 1
     assert events[-1]["base_sha"] == newer
     assert fresh["42"]["base_sha"] == newer
+
+
+@pytest.mark.parametrize("later_mergeable", [False, True])
+def test_conflicted_update_never_reemits_behind_base_at_unchanged_head(
+    monkeypatch, events, later_mergeable,
+):
+    _patch_api(monkeypatch, mergeable=True, behind=1)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    assert count == 1
+    assert events[-1]["event_type"] == "pr_mergeability_rebase"
+
+    # The attempted base update did not advance H, and the live PR now conflicts.
+    _patch_api(monkeypatch, mergeable=False, behind=1)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=1),
+    )
+    assert count == 1
+    assert cursor["42"]["reason"] == "conflicting"
+    assert events[-1]["event_type"] == "pr_mergeability_conflicting"
+    events.clear()
+
+    # A new base cannot reset this head's conflict backoff, even if GitHub
+    # reports it as mergeable again. The prompt still binds the fresh base.
+    newer = "d" * 40
+    _patch_api(monkeypatch, mergeable=later_mergeable, behind=2, base_tip=newer)
+    count, same = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=1, minutes=1),
+    )
+    assert (count, same, events) == (0, cursor, [])
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2),
+    )
+    assert count == 1
+    assert cursor["42"]["reason"] == "conflicting"
+    assert cursor["42"]["attempts"] == 2
+    assert events[-1]["event_type"] == "pr_mergeability_conflicting"
+    assert events[-1]["base_sha"] == newer
+    assert "reviewers" in events[-1]
+    assert not any(e.get("event_type") == "pr_mergeability_rebase" for e in events)
+
+
+@pytest.mark.parametrize("mergeable", [False, True])
+def test_conflict_gave_up_survives_base_move(monkeypatch, events, mergeable):
+    prior = {"42": {
+        "head_sha": HEAD, "base_sha": BASE, "reason": "conflicting",
+        "last_attempt_at": "2026-07-31T10:00:00Z",
+        "attempts": poller.REVIEW_REQUEST_MAX_ATTEMPTS,
+    }}
+    _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip="c" * 40)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", prior, now=NOW)
+    assert count == 1
+    assert events[-1]["signal"] == "pr_mergeability_rebase_gave_up"
+    assert events[-1]["reason"] == "conflicting"
+    assert cursor["42"]["attempts"] == poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1
+    events.clear()
+    _patch_api(monkeypatch, mergeable=mergeable, behind=3, base_tip="d" * 40)
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2),
+    ) == (0, cursor)
+    assert events == []
+
+
+@pytest.mark.parametrize("pause", ["current", "blocking"])
+def test_conflict_latch_survives_no_action_snapshot(monkeypatch, events, pause):
+    _patch_api(monkeypatch, mergeable=False, behind=1)
+    _, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    events.clear()
+    _patch_api(monkeypatch, mergeable=True, behind=0 if pause == "current" else 2,
+               reviews=[{
+                   "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+                   "submitted_at": "2026-07-31T11:00:00Z",
+               }] if pause == "blocking" else [])
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2),
+    ) == (0, cursor)
+    _patch_api(monkeypatch, mergeable=True, behind=2, base_tip="c" * 40)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=3),
+    )
+    assert count == 1
+    assert events[-1]["event_type"] == "pr_mergeability_conflicting"
+
+
+@pytest.mark.parametrize("mergeable", [False, True])
+def test_changed_head_rearms_update_after_conflict(monkeypatch, events, mergeable):
+    prior = {"42": {
+        "head_sha": "e" * 40, "base_sha": BASE, "reason": "conflicting",
+        "last_attempt_at": "2026-07-31T12:00:00Z",
+        "attempts": poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1,
+    }}
+    _patch_api(monkeypatch, mergeable=mergeable, behind=1)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", prior, now=NOW)
+    assert count == 1
+    assert events[-1]["event_type"] == (
+        "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
+    )
+    assert cursor["42"]["reason"] == ("behind_base" if mergeable else "conflicting")
+    assert cursor["42"]["attempts"] == 1
+
+
+def test_conflicted_update_is_latched_even_without_cycle_budget(monkeypatch, events):
+    _patch_api(monkeypatch, mergeable=True, behind=1)
+    _, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    events.clear()
+    _patch_api(monkeypatch, mergeable=False, behind=1)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW, attempt_budget=[0],
+    )
+    assert count == 0
+    assert events == []
+    assert cursor["42"]["reason"] == "conflicting"
+    assert cursor["42"]["attempts"] == 0
+    _patch_api(monkeypatch, mergeable=True, behind=2, base_tip="c" * 40)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2),
+    )
+    assert count == 1
+    assert events[-1]["event_type"] == "pr_mergeability_conflicting"
+    assert cursor["42"]["attempts"] == 1
 
 
 @pytest.mark.parametrize("recorded", [None, "", "stale", "e" * 40])

@@ -3827,8 +3827,11 @@ def _check_own_mergeability(
 ) -> tuple[int, dict[str, object]]:
     """Reconcile non-review merge failures on the agent's own open PRs.
 
-    Only a computed boolean ``mergeable`` is actionable. Attempts are bounded
-    per (PR, head, base, reason), and ``attempt_budget`` limits the whole poll cycle.
+    Only a computed boolean ``mergeable`` is actionable. Behind-base attempts
+    are bounded per (PR, head, base). Once a head conflicts, it stays on the
+    reviewer-facing conflict path with a head-bound budget even if the base
+    moves or GitHub later reports a clean merge. ``attempt_budget`` limits the
+    whole poll cycle.
     """
     if not me:
         return 0, {}
@@ -3919,7 +3922,18 @@ def _check_own_mergeability(
             if key in prior:
                 new[key] = prior[key]
             continue
+        entry = prior.get(key)
+        conflicted_head = (
+            isinstance(entry, dict)
+            and entry.get("head_sha") == head_sha
+            and entry.get("reason") == "conflicting"
+        )
+        reason = "conflicting" if not mergeable or conflicted_head else "behind_base"
         if mergeable and behind_by <= 0:
+            # Keep the conflict latch until the head changes, including through
+            # a temporarily current/clean base snapshot.
+            if conflicted_head:
+                new[key] = entry
             continue
 
         reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token)
@@ -3939,15 +3953,15 @@ def _check_own_mergeability(
         if blocking:
             # Moving the head could make an unaddressed blocking review appear
             # stale. The changes-requested reconciler owns this PR until cleared.
+            if conflicted_head:
+                new[key] = entry
             continue
-        reason = "conflicting" if not mergeable else "behind_base"
         attempts = 0
         last_attempt: datetime | None = None
-        entry = prior.get(key)
         if (
             isinstance(entry, dict)
             and entry.get("head_sha") == head_sha
-            and entry.get("base_sha") == base_sha
+            and (reason == "conflicting" or entry.get("base_sha") == base_sha)
             and entry.get("reason") == reason
         ):
             raw_attempts = entry.get("attempts")
@@ -3963,7 +3977,16 @@ def _check_own_mergeability(
             new[key] = entry
             continue
         if not budget or budget[0] <= 0:
-            if entry is not None:
+            if reason == "conflicting" and not conflicted_head:
+                # Observing a conflict must survive a spent cycle budget too;
+                # no resolution attempt has been authorized or charged yet.
+                new[key] = {
+                    "head_sha": head_sha,
+                    "base_sha": base_sha,
+                    "reason": reason,
+                    "attempts": 0,
+                }
+            elif entry is not None:
                 new[key] = entry
             continue
         if attempts == REVIEW_REQUEST_MAX_ATTEMPTS:
@@ -4005,17 +4028,22 @@ def _check_own_mergeability(
             attempt=attempt,
             max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
         )
-        if mergeable:
+        if reason == "behind_base":
             prompt = (
                 f"Your PR #{number} on {repo} is {behind_by} commit(s) behind its "
                 f"declared base {base.get('ref')} at {base_sha}: {title}\n"
                 "It has no blocking CHANGES_REQUESTED review and GitHub reports the "
-                "merge as clean. Use the scoped PR checkout, rebase onto the lease's "
-                "declared base commit, run the repository tests, then repo_push. The "
+                "merge as clean. Use the scoped PR checkout and repo_merge to merge "
+                "the lease's declared base commit into the PR branch. Use merge "
+                "commits, never rebase or history rewriting. If the merge conflicts, "
+                "abort with repo_merge_abort and report the conflict on the PR for "
+                "reviewer-facing resolution rather than retrying a behind-base update. "
+                "If it merges cleanly, run the repository tests, then repo_push. The "
                 f"push must retain its lease against starting head {head_sha}; if the "
                 "lease is stale, do not retry or overwrite the concurrent push. Do not "
                 f"merge the PR.\n{url}"
             )
+            # Keep the historical wire name and its integrity classification.
             event_type = "pr_mergeability_rebase"
         else:
             reviewers = sorted({
@@ -4061,7 +4089,7 @@ def _check_own_mergeability(
             prompt,
             event_type=event_type,
             behind_by=behind_by,
-            **({"reviewers": reviewers} if not mergeable else {}),
+            **({"reviewers": reviewers} if reason == "conflicting" else {}),
             **(
                 {**_pr_scope_fields(
                     pr, repo, token=token, me=me,
