@@ -1783,9 +1783,59 @@ async def test_stalled_turn_detach_refuses_within_bound(
     release = asyncio.Event()
     monkeypatch.setattr(agent_module, "ACP_PROMPT_CANCEL_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(agent_module, "ACP_SESSION_DETACH_GRACE_SECONDS", 0.01)
-    # This test exercises the patched grace, not merely eventual refusal.
-    # Keep response guards below the unpatched 2s cancel/detach budgets.
-    refusal_guard = 1.0
+    # Response delivery includes scheduling, replay and provider cleanup: it is
+    # not the detach latency boundary. Observe that boundary independently of
+    # these loose hang guards, without racing the host's wall clock.
+    hang_guard = 60
+    detach_observations: dict[asyncio.Task[Any], tuple[list[float], list[str]]] = {}
+    refused_detaches: list[list[str]] = []
+    real_wait_for = asyncio.wait_for
+    real_detach = agent._detach_state
+
+    async def observe_wait_for(awaitable: Any, timeout: float) -> Any:
+        observation = detach_observations.get(asyncio.current_task())
+        if observation is None:
+            return await real_wait_for(awaitable, timeout)
+        waits, events = observation
+        waits.append(timeout)
+        try:
+            return await real_wait_for(awaitable, timeout)
+        except TimeoutError:
+            events.append("expired")
+            # This owned witness runs on the next loop turn, however long CPU
+            # contention delays that turn. Refusal must precede it, not merely
+            # arrive sometime before the 60s hang guard.
+            asyncio.get_running_loop().call_soon(events.append, "next_loop_turn")
+            raise
+
+    async def observe_detach(candidate: SessionState) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        waits: list[float] = []
+        events: list[str] = []
+        active = candidate.active_prompt
+        assert active is not None
+        expected_waits = [0.01] if active.cancelling else [0.01, 0.01]
+        detach_observations[task] = (waits, events)
+        try:
+            with pytest.raises(sdk.RequestError, match="retry session/load") as refused:
+                await real_detach(candidate)
+            assert waits == expected_waits, "configured cancel/detach bound was not used"
+            assert events[-1:] == ["expired"], "detach did not refuse at grace expiry"
+            assert not active.completed.is_set()
+            assert not release.is_set()
+            events.append("refused")
+            refused_detaches.append(events)
+            raise refused.value
+        finally:
+            detach_observations.pop(task)
+
+    # Keep the observer local to the agent, not asyncio or the SDK/test guards.
+    monkeypatch.setattr(
+        agent_module, "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"wait_for": observe_wait_for})),
+    )
+    monkeypatch.setattr(agent, "_detach_state", observe_detach)
 
     async def turn(event: Any, **kwargs: Any) -> None:
         entered.set()
@@ -1837,11 +1887,11 @@ async def test_stalled_turn_detach_refuses_within_bound(
     runner = asyncio.create_task(connection.main_loop())
     revalidating = None
     try:
-        await asyncio.wait_for(entered.wait(), HANG_GUARD_SECONDS)
+        await asyncio.wait_for(entered.wait(), hang_guard)
         active = state.active_prompt
         assert active is not None
         if already_cancelling:
-            await asyncio.wait_for(agent.cancel(session_id), refusal_guard)
+            await asyncio.wait_for(agent.cancel(session_id), hang_guard)
         if route == "revalidate":
             async def invalid_tools(candidate: SessionState) -> None:
                 raise agent_module.ProviderSchemaError("missing")
@@ -1855,7 +1905,8 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 if task.get_coro().__name__ == "_revalidate_provider"
             )
             with pytest.raises(sdk.RequestError, match="retry session/load"):
-                await asyncio.wait_for(asyncio.shield(revalidating), refusal_guard)
+                await asyncio.wait_for(asyncio.shield(revalidating), hang_guard)
+            assert len(refused_detaches) == 1
 
         # Repeated wire requests must receive the specific refusal and return
         # their dispatcher slots, even though the model remains stalled.
@@ -1870,11 +1921,12 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 "jsonrpc": "2.0", "id": request_id, "method": "session/load",
                 "params": {"sessionId": session_id, "cwd": "/two"},
             })
-            response = await asyncio.wait_for(transport.outgoing.get(), refusal_guard)
+            response = await asyncio.wait_for(transport.outgoing.get(), hang_guard)
             assert response["id"] == request_id
             assert response["error"]["code"] == -32003
             assert "retry session/load" in response["error"]["message"]
-            async with asyncio.timeout(HANG_GUARD_SECONDS):
+            assert len(refused_detaches) == request_id + 1 + (route == "revalidate")
+            async with asyncio.timeout(hang_guard):
                 while dispatcher._runner_tasks:
                     await asyncio.sleep(0)
             assert dispatcher._runner_slots._value == capacity
@@ -1886,7 +1938,7 @@ async def test_stalled_turn_detach_refuses_within_bound(
             assert agent._journals._sessions[session_id] is prior_journal
             assert prior_journal.current_client is prior_client
             assert state.provider is None and provider.closed
-            async with asyncio.timeout(HANG_GUARD_SECONDS):
+            async with asyncio.timeout(hang_guard):
                 while "connection-1" not in client.disconnects:
                     await asyncio.sleep(0)
             if load_server:
@@ -1906,17 +1958,17 @@ async def test_stalled_turn_detach_refuses_within_bound(
                 await agent.prompt(session_id, [sdk.TextContentBlock(type="text", text="blocked")])
 
         release.set()
-        assert (await asyncio.wait_for(prompting, HANG_GUARD_SECONDS)).stop_reason == "cancelled"
+        assert (await asyncio.wait_for(prompting, hang_guard)).stop_reason == "cancelled"
         monkeypatch.undo()
         await agent.load_session("/retry", session_id)
         assert agent._sessions[session_id] is not state
     finally:
         release.set()
-        await asyncio.wait_for(asyncio.gather(prompting, return_exceptions=True), HANG_GUARD_SECONDS)
+        await asyncio.wait_for(asyncio.gather(prompting, return_exceptions=True), hang_guard)
         if revalidating is not None:
-            await asyncio.wait_for(asyncio.gather(revalidating, return_exceptions=True), HANG_GUARD_SECONDS)
+            await asyncio.wait_for(asyncio.gather(revalidating, return_exceptions=True), hang_guard)
         await transport.incoming.put(None)
-        await asyncio.wait_for(runner, HANG_GUARD_SECONDS)
+        await asyncio.wait_for(runner, hang_guard)
         await connection.close()
 
 
