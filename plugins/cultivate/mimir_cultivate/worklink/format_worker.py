@@ -16,6 +16,24 @@ from .checkout import _normalize_directory_fd, _preflight_directory_fd
 from .identities import get_identities
 
 
+def _prepare_readonly_git(fd: int) -> None:
+    """Expose controller Git objects/stages, never writable metadata or aliases."""
+    for name in os.listdir(fd):
+        child = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            observed = os.fstat(child)
+            if (observed.st_uid != get_identities().mimir_uid
+                    or not (stat.S_ISREG(observed.st_mode) or stat.S_ISDIR(observed.st_mode))):
+                raise RuntimeError("shell Git metadata is not controller-owned and read-only")
+            if stat.S_ISDIR(observed.st_mode):
+                _prepare_readonly_git(child)
+                os.fchmod(child, 0o755)
+            elif name != "mimir-pr-checkout-lease.json":
+                os.fchmod(child, (stat.S_IMODE(observed.st_mode) | 0o444) & ~0o022)
+        finally:
+            os.close(child)
+
+
 def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
     """Only the controller's configured PR root, never arbitrary received FDs."""
     raw_root = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "")
@@ -53,9 +71,11 @@ def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
             or datetime.fromisoformat(record["expires_at"]) <= datetime.now(UTC)
         ):
             raise RuntimeError("formatter lease identity is stale or mismatched")
-        # Git state stays controller-only: the formatter must never stage, commit,
-        # or change lease evidence. Landlock separately forbids replacing .git.
-        os.fchmod(git_fd, 0o700)
+        # Shells may inspect objects/index stages, but Git remains controller-owned
+        # and non-writable. Formatters retain the stricter no-read boundary.
+        if request.get("op") == "launch_repo_exec":
+            _prepare_readonly_git(git_fd)
+        os.fchmod(git_fd, 0o755 if request.get("op") == "launch_repo_exec" else 0o700)
     finally:
         os.close(git_fd)
     _preflight_directory_fd(fd)
@@ -73,6 +93,11 @@ def reclaim_format_checkout(fd: int, mode: int) -> None:
     # shared/FUSE filesystems can retain the pre-launch directory entry cache.
     fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     try:
+        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fresh)
+        try:
+            os.fchmod(git_fd, 0o700)
+        finally:
+            os.close(git_fd)
         _normalize_directory_fd(
             fresh, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
             reclaim_special=True,

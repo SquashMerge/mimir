@@ -7390,7 +7390,7 @@ class SinkGate:
                     None,
                 )
             return (
-                tool_name in _WORKLINK_BUILD_TOOLS
+                tool_name in _WORKLINK_BUILD_TOOLS | {"repo_exec"}
                 and not has_untrusted_active_ingest,
                 None,
             )
