@@ -74,6 +74,12 @@ def add_argparse(
     release_p.add_argument("--reason", required=True, help="Why this publication is being released.")
     release_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
+    reconcile_p = worklink_sub.add_parser(
+        "reconcile-ci-checkpoint", help="Recheck live CI publication and reconcile a parked attempt."
+    )
+    reconcile_p.add_argument("issue_id", type=int)
+    reconcile_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+
     leaf_p = worklink_sub.add_parser(
         "clear-leaf-state", help="Clear retained leaf state only after verified worker retirement."
     )
@@ -229,6 +235,19 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.worklink_action == "release-publication":
         return _release_publication(args)
+
+    if args.worklink_action == "reconcile-ci-checkpoint":
+        from mimir.event_logger import init_logger
+        from .worklink.ci_recovery import reconcile_checkpoint
+
+        home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
+        if args.issue_id < 1:
+            print("reconcile-ci-checkpoint refused: positive issue id required", file=sys.stderr)
+            return 1
+        init_logger(home / "logs/events.jsonl", session_id=f"worklink-ci-reconcile-{args.issue_id}")
+        result = asyncio.run(reconcile_checkpoint(home, args.issue_id))
+        print(f"worklink #{args.issue_id}: {result.status}" + (f": {result.reason}" if result.reason else ""))
+        return 1 if result.status in {"refused", "failed", "blocked"} else 0
 
     if args.worklink_action == "clear-leaf-state":
         return _clear_leaf_state(args)
