@@ -1736,7 +1736,7 @@ async def test_foreign_uid_permission_denied_does_not_hide_same_uid_owner(
 @pytest.mark.parametrize("identity", [
     b"mimir\n", b"python3\n", b"git\n", b"git-upload-pack\n",
     b"", b"\n", b"missing-newline", b"x" * 16 + b"\n", b"bad\x00name\n",
-    "unreadable", "missing",
+    "unreadable", "missing", "exited", "io-error",
 ])
 async def test_same_uid_denied_process_requires_readable_non_git_identity(
     home_repo, home_lock_probe, monkeypatch, denied_entry, identity, caplog,
@@ -1774,9 +1774,14 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
 
     def open_comm(path, *args, **kwargs):
         if path == comm:
+            assert denied  # comm is only consulted after a denied cwd/fd probe
             comm_reads.append(path)
             if identity == "unreadable":
                 raise PermissionError(errno.EACCES, "private identity")
+            if identity == "exited":
+                raise ProcessLookupError(errno.ESRCH, "process exited")
+            if identity == "io-error":
+                raise OSError(errno.EIO, "identity read failed")
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -1784,8 +1789,12 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "open", open_comm)
     # With cwd denied only, the readable lock fd must still block recovery.
-    # An eligible identity excuses only denied evidence, not readable ownership.
-    recovered = identity in (b"mimir\n", b"python3\n") and denied_entry != "cwd"
+    # A non-git identity or vanished process excuses only denied evidence, not
+    # readable ownership. "missing" exercises a real FileNotFoundError on comm.
+    recovered = (
+        identity in (b"mimir\n", b"python3\n", "missing", "exited")
+        and denied_entry != "cwd"
+    )
     assert await git_tracking._recover_stale_home_lock(
         home=home_repo, turn_id="same-uid-denied",
     ) is recovered
@@ -1799,12 +1808,14 @@ async def test_same_uid_denied_process_requires_readable_non_git_identity(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [None, "cwd", "fd"])
-async def test_same_uid_denied_non_git_does_not_hide_later_owner(
-    home_repo, tmp_path, home_lock_probe, monkeypatch, owner,
+@pytest.mark.parametrize("identity", [b"mimir\n", "missing"])
+async def test_same_uid_denied_non_git_or_exited_process_does_not_hide_later_owner(
+    home_repo, tmp_path, home_lock_probe, monkeypatch, owner, identity,
 ):
     lock = _old_home_lock(home_repo)
     denied_pid = home_lock_probe
-    (denied_pid / "comm").write_text("mimir\n")
+    if isinstance(identity, bytes):
+        (denied_pid / "comm").write_bytes(identity)
     writer = denied_pid.parent / "456"
     writer.mkdir()
     (writer / "comm").write_text("git\n")

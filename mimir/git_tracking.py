@@ -415,14 +415,17 @@ async def _git(
 
 
 def _same_uid_non_git_process(process: Path, process_uid: int, lock_uid: int) -> bool:
-    """Narrow fallback for a denied cwd/fd probe, never a quiescence proof."""
+    """Excuse a denied probe for a same-uid non-git or vanished process only."""
     if process_uid != lock_uid or lock_uid != os.geteuid():
         return False
     try:
         # Linux comm is at most 15 bytes plus newline. Bound the read and fail
-        # closed on missing, unreadable, empty, truncated or malformed identity.
+        # closed on unreadable, empty, truncated or malformed live identity.
         with (process / "comm").open("rb") as stream:
             raw = stream.read(17)
+    except (FileNotFoundError, ProcessLookupError):
+        # The process exited after the denied probe; it cannot hold the lock.
+        return True
     except OSError:
         return False
     if not (2 <= len(raw) <= 16 and raw.endswith(b"\n")):
@@ -446,10 +449,11 @@ def _home_repo_has_live_users(
     of quiescence: an unreadable foreign-uid process could hold the lock
     (including via privilege changes or fd passing).
 
-    Same-uid EACCES is tolerated only with a readable, nonempty comm
-    identifying a non-git process. This admits hardened, non-dumpable agent
-    processes: ordinary exec of git resets dumpability, making the writer
-    inspectable. Git/git-* or unavailable identities still refuse recovery.
+    Same-uid EACCES is tolerated if the process has exited, or with a readable,
+    nonempty comm identifying a non-git process. This admits hardened,
+    non-dumpable agent processes: ordinary exec of git resets dumpability,
+    making the writer inspectable. Git/git-* or unavailable identities still
+    refuse recovery.
     Names are not ownership proof: a renamed/non-dumpable writer, non-git writer,
     inherited/passed fd or exec race can defeat this heuristic. We accept these
     residual risks only on the home recovery path after the stale age bound and
