@@ -22,6 +22,7 @@ import re
 import pytest
 
 from mimir import access_control
+from mimir.tools.service_tool_surface import SYNTHESIS_TOOL_NAMES
 from mimir.templates import (
     SAGA_SESSION_END_DEFAULT,
     SAGA_SESSION_END_LEAN_DEFAULT,
@@ -421,7 +422,7 @@ class TestRenderSagaSessionEnd:
             # The full, general-purpose skill also documents other turn types.
             # Its wrapper explicitly makes these synthesis instructions prevail.
             prompt = prompt.split("\n\n## Memory skill (`memory`)", 1)[0]
-            allowed = access_control.SYNTHESIS_TOOL_NAMES
+            allowed = SYNTHESIS_TOOL_NAMES
             tool_names = set(access_control._TOOL_FLOW_MAP) | set(
                 access_control.TRIGGER_CAPABILITY_TIERS
             )
@@ -532,7 +533,7 @@ class TestRenderSagaSessionEnd:
             )
             assert listed is not None
             assert re.findall(r"^- `([^`]+)`$", listed[1], re.MULTILINE) == sorted(
-                access_control.SYNTHESIS_TOOL_NAMES
+                SYNTHESIS_TOOL_NAMES
             )
             assert "- `new_boundary_tool`\n" not in prompt
 

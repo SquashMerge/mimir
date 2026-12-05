@@ -450,7 +450,7 @@ def render_saga_session_end(
     templates. Operator overrides cannot omit it, and braces in the skill
     content are not interpreted as template placeholders. No extra placeholder
     is needed in either override."""
-    from .access_control import SYNTHESIS_TOOL_NAMES
+    from .tools.service_tool_surface import SYNTHESIS_TOOL_NAMES
 
     available_tools = "\n".join(
         f"- `{tool}`" for tool in sorted(SYNTHESIS_TOOL_NAMES)
