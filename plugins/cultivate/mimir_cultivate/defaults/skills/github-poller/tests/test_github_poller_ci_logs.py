@@ -88,7 +88,7 @@ def ci(monkeypatch, tmp_path):
 @pytest.mark.parametrize("path", [
     "changes_requested", "stale", "rearmed", "ci_failure", "ci_attention",
 ])
-def test_remediation_log_read_reachable(ci, capsys, path):
+def test_remediation_log_read_reachable(ci, monkeypatch, capsys, path):
     # Use the actual installed-skill declaration, not an invented test grant.
     # Removing approved_urls/fetch_url must kill this positive reachability test.
     if path == "changes_requested":
@@ -101,6 +101,7 @@ def test_remediation_log_read_reachable(ci, capsys, path):
         poller._check_own_changes_requested("o/r", "test-token", "bot", prior, now=NOW)
     else:
         if path == "ci_attention":
+            _untrusted_attention(ci, monkeypatch)
             ci.run.update(status="completed", conclusion="cancelled", workflow_id=7,
                           created_at=SINCE, updated_at="2026-09-08T11:00:00Z")
             ci.check["conclusion"] = ci.job["conclusion"] = "cancelled"
@@ -115,6 +116,7 @@ def test_remediation_log_read_reachable(ci, capsys, path):
         assert set(event) == {
             "poller", "source_platform", "prompt", "subject_type", "event_type",
             "repo", "number", "url", "head_sha", "cancelled_run_ids", "delivery_key",
+            "pr_author_is_trusted", "pr_author_trust_cause",
         }
         assert "https://github.com/o/r/actions/runs/50" in prompt
         assert "does not authorize remediation" in prompt
@@ -131,8 +133,16 @@ def test_remediation_log_read_reachable(ci, capsys, path):
     assert sum("--allow-escape-sequences" in call for call in ci.calls) == 1
 
 
+def _untrusted_attention(ci, monkeypatch):
+    """Exercise legacy content-only attention after an admission/trust change."""
+    ci.pr["user"]["login"] = "outsider"
+    monkeypatch.setattr(poller, "_trusted_pr", lambda *a, **kw: True)
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (False, None))
+
+
 @pytest.mark.parametrize("unavailable", ["checks", "job", "logs", "binding"])
 def test_attention_keeps_run_link_and_limitation_without_evidence(ci, monkeypatch, capsys, unavailable):
+    _untrusted_attention(ci, monkeypatch)
     ci.run.update(status="completed", conclusion="cancelled", workflow_id=7,
                   created_at=SINCE, updated_at="2026-09-08T11:00:00Z")
     ci.check["conclusion"] = ci.job["conclusion"] = "cancelled"
@@ -160,6 +170,7 @@ def test_attention_keeps_run_link_and_limitation_without_evidence(ci, monkeypatc
 
 
 def test_attention_evidence_excludes_silenced_run_checks(ci, monkeypatch, capsys):
+    _untrusted_attention(ci, monkeypatch)
     ci.run.update(status="completed", conclusion="cancelled", workflow_id=7,
                   created_at=SINCE, updated_at="2026-09-08T11:00:00Z")
     # The unknown run's failed job is evidence, not remediation authority.

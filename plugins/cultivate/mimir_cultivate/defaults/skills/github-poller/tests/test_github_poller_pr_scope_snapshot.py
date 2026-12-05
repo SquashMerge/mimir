@@ -460,7 +460,7 @@ def test_check_prs_skips_self_without_attestation(monkeypatch, captured):
 
 
 @pytest.mark.parametrize("verdict,cause", [
-    (True, None), (False, None), (None, "collaborator_timeout"),
+    (False, None), (None, "collaborator_timeout"),
 ])
 def test_external_ci_attention_carries_verdict_without_granting_scope(
     monkeypatch, captured, verdict, cause,
