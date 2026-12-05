@@ -168,7 +168,9 @@ def test_repo_rebase_description_matches_history_rewrite_events():
     description = repo_rebase.description  # The description exposed to the model.
     assert "Available only on turns for history-rewrite event types" in description
     assert "_HISTORY_REWRITE_EVENT_TYPES" in description
-    event_text = description.split("_HISTORY_REWRITE_EVENT_TYPES (mimir/repo_tools.py):", 1)[1]
+    event_text = description.split(
+        "_HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):", 1
+    )[1]
     event_text = event_text.split("In other PR-remediation scopes", 1)[0]
     named_events = re.findall(r"`([a-z][a-z0-9_]*)`", event_text)
     assert len(named_events) == len(set(named_events))
