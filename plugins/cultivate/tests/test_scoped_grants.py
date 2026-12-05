@@ -2589,6 +2589,158 @@ def test_designated_checkout_resumes_only_the_framework_attested_lease(
     assert not designated()
 
 
+@pytest.mark.parametrize("boundary", [
+    None, "active", "preservation_failure", "unattested",
+    "same_base_attested", "same_base_unattested",
+])
+def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
+    tmp_path, monkeypatch, boundary,
+):
+    """Replay host precheckout, then the model's checkout (formerly grant_missing)."""
+    from mimir import access_control
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir.plugins.core import policy_scope
+    from mimir.plugins.manager import load_plugins
+    from mimir_cultivate import forge, repository
+
+    repo, prior = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: prior.canonical_repo)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: (
+        access_control.RepoBindingResolution(
+            (str(repo.resolve()), prior.canonical_origin), (str(repo.resolve()),), 1,
+        )
+    ))
+    # First turn merges the then-live main without pushing.
+    _git(repo, "checkout", "main")
+    (repo / "main.txt").write_text("first base advance\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "advance main")
+    old_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", "main")
+    prior = replace(prior, observed_base_sha=old_base, pull_request_author=prior.principal)
+    lease = create_pr_checkout_lease(prior, owner=prior.principal, lease_root=root)
+    _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
+         "-c", f"user.email={DEFAULT_USER_EMAIL}", "merge", "--no-edit", old_base)
+    local_head = _git(lease.path, "rev-parse", "HEAD")
+    lease = replace(lease, head_sha=local_head, lineage={
+        local_head: boundary not in {"unattested", "same_base_unattested"},
+    })
+    (lease.path / repository._METADATA).write_text(json.dumps(repository._metadata(lease)))
+    # A fresh owner-comment scope binds main's new tip, not PR base.sha.
+    live_base = old_base
+    if boundary not in {"same_base_attested", "same_base_unattested"}:
+        (repo / "main.txt").write_text("second base advance\n")
+        _git(repo, "commit", "-qam", "advance main again")
+        live_base = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "origin", "main")
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=prior.canonical_repo, number=7, state="open", author=prior.principal,
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=old_base,
+    )
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *_: live_base)
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: prior.observed_head_sha)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lambda *_: snapshot, get_pull_request_identity=lambda *_: snapshot,
+        author_is_trusted=lambda *_: True,
+    ))
+    if boundary == "active":
+        monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths",
+                            lambda: {lease.path})
+    if boundary == "preservation_failure":
+        def fail_preservation(*_args, **_kwargs):
+            raise RuntimeError("cannot preserve bundle")
+        monkeypatch.setattr(repository, "_preserve_checkout_head", fail_preservation)
+    policy = load_plugins(enable="cultivate").policy
+    authority = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout", "repo_status"),
+        creation_path="test", policy=policy, poller_owner="cultivate",
+    )
+    item = dict(
+        event_type="issue_comment", repo=prior.canonical_repo, number=7,
+        author=prior.principal, actor="owner", author_is_trusted=True, pr_state="open",
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=live_base,
+    )
+    with policy_scope(policy):
+        auth = create_auth_context(AgentEvent(
+            trigger="poller", channel_id="poller:github-activity",
+            service_principal=authority.canonical, service_authority=authority,
+            extra={"poller_name": "github-activity", "items": [item]},
+        ), enforce=True, policy=policy, ifc_labels=InformationFlowLabels())
+        state = auth.repo_review_state
+        scope = state.action_scope
+        assert "repo.checkout" in scope.allowed_operations
+        assert scope.observed_base_sha == live_base
+        protocol = policy.scoped_actions["cultivate"]
+        token = consume_scoped_pr_checkout(auth, scope, scope.owner)
+        result = repository.checkout_scoped_pr(
+            scope.canonical_repo, 7, SimpleNamespace(context=auth, pre_turn_checkout=True),
+        )
+        if boundary in {"active", "preservation_failure", "same_base_unattested"}:
+            assert result["status"] == "attestation_refused"
+            decision = ToolRegistry().authorize_tool(
+                "repo_checkout", auth, enforce=True, policy=policy,
+                arguments={"repository": scope.canonical_repo, "pull_request": 7},
+            )
+            assert not decision.allowed
+            assert decision.grant_refusal_reason == "grant_missing"
+            with pytest.raises(ToolException) as refused:
+                repository.checkout_scoped_pr(
+                    scope.canonical_repo, 7, SimpleNamespace(context=auth),
+                )
+            for detail in (decision.refusal_detail, str(result["details"]), str(refused.value)):
+                assert f"{scope.canonical_repo}#7" in detail
+                assert local_head in detail
+                assert lease.expires_at.isoformat() in detail
+                assert "pr-lease recovery list" in detail
+            assert json.loads((lease.path / repository._METADATA).read_text())[
+                "expires_at"
+            ] == lease.expires_at.isoformat()
+            return
+        if result["status"] != "attestation_refused":
+            assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocol)
+            current = state.checkout_lease
+            auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (
+                (str(current.path), current.recovery_id), (),
+            )
+        diagnostics = []
+        assert _valid_scoped_pr_grant(
+            auth, scope.owner, RepoPRAction.CHECKOUT, protocol, scope, state,
+            tool_name="repo_checkout", diagnostics=diagnostics,
+        ), (diagnostics, result)
+        resumed = repository.checkout_scoped_pr(
+            scope.canonical_repo, 7, SimpleNamespace(context=auth),
+        )
+        assert resumed["status"] == "resumed"
+        assert resumed["path"] == str(state.checkout_lease.path)
+        if boundary == "same_base_attested":
+            assert state.checkout_lease.path == lease.path
+            assert _git(lease.path, "rev-parse", "HEAD") == local_head
+            assert not (root / repository._RECOVERY_DIRECTORY).exists()
+            return
+        assert not lease.path.exists()
+        assert state.checkout_lease.path != lease.path
+        assert state.checkout_lease.base_sha == live_base
+        assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == prior.observed_head_sha
+        bundles = list((root / repository._RECOVERY_DIRECTORY).glob("*.bundle"))
+        assert len(bundles) == 1
+        assert local_head in _git(repo, "bundle", "list-heads", str(bundles[0]))
+        record = repository._read_recovery_record(bundles[0], root)
+        assert record["wake_pending"] is True and record["consumed"] is False
+        assert record["lease"]["lineage"][local_head] is (boundary != "unattested")
+        assert bundles[0].with_suffix(".checkout.tar.gz").is_file()
+        assert state.checkout_recovery_notices
+
+
 def test_budget_gate_resume_token_requires_the_framework_lease(policy, tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -672,23 +672,99 @@ def test_factory_observes_selected_module_views_and_nested_selection_restores():
 
 
 @pytest.mark.asyncio
-async def test_production_synthesis_renderer_uses_agent_policy_without_view_monkeypatch(tmp_path, monkeypatch):
-    from mimir.models import AgentEvent, InformationFlowLabels
+@pytest.mark.parametrize("has_atoms", [False, True], ids=["lean", "full"])
+@pytest.mark.parametrize("enforced", [False, True])
+async def test_production_synthesis_renderer_uses_agent_policy_without_view_monkeypatch(
+    tmp_path, monkeypatch, has_atoms, enforced,
+):
+    from langchain_core.messages import ToolMessage
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    from mimir.access_control import builtin_trigger_service_principal
+    from mimir.models import AgentEvent, InformationFlowLabels, SourceLabel
     from mimir.plugins.core import core_policy_registry, selected_policy_registry
+    from mimir.templates import render_saga_session_end
+    from mimir.readonly_backend import MimirFilesystemMiddleware, WriteGuardBackend
     from tests.test_turn_prompt_assembly import _make_agent
 
     agent = _make_agent(tmp_path)
-    selected = _policy(lambda: SimpleNamespace(name="sample_read"), boundary=True)
-    agent._config.plugin_manager = PluginManager(selected, ())
-    monkeypatch.setattr("mimir.agent._filter_session_turns", lambda *args, **kwargs: [])
-    ctx = SimpleNamespace(saga_session_id="session", ifc_labels=InformationFlowLabels())
+    tool = StructuredTool.from_function(lambda: "sample", name="sample_read", description="Sample")
+    selected = _policy(lambda: tool, boundary=True)
+    task_only = _policy(lambda: tool)
+    assert "sample_read" in selected.profiles["session-boundary"].capabilities
+    seen = []
+
+    def observe_renderer(**kwargs):
+        # Keep the production renderer and registry views; observe the policy
+        # selected by the real Agent synthesis builder.
+        seen.append(selected_policy_registry())
+        return render_saga_session_end(**kwargs)
+
+    monkeypatch.setattr("mimir.agent.render_saga_session_end", observe_renderer)
+    turns = [{"saga_atom_ids": ["atom-1"]}] if has_atoms else []
+    monkeypatch.setattr("mimir.agent._filter_session_turns", lambda *args, **kwargs: turns)
+    labels = InformationFlowLabels(sources=(SourceLabel(
+        principal="user:admin", domain="journal", resource_id="turn:test",
+        bridge_instance="test", sensitivity="private",
+        authorized_principals=frozenset({"user:admin"}),
+    ),))
+    ctx = SimpleNamespace(saga_session_id="session", ifc_labels=labels)
     event = AgentEvent(trigger="saga_session_end", channel_id="channel", content="close")
-    prompt = await agent._build_synthesis_prompt(ctx, event)
-    assert "- `sample_read`\n" in prompt.content
-    assert selected_policy_registry() is core_policy_registry()
-    agent._config.plugin_manager = PluginManager(core_policy_registry(), ())
-    prompt = await agent._build_synthesis_prompt(ctx, event)
-    assert "- `sample_read`\n" not in prompt.content
+    for policy in (selected, task_only, core_policy_registry()):
+        agent._config.plugin_manager = PluginManager(policy, ())
+        expected = policy.profiles["session-boundary"].capabilities
+        prompt = await agent._build_synthesis_prompt(ctx, event)
+        listed = prompt.content.split(
+            "Available tools for this session-boundary turn (from its capability set):\n", 1,
+        )[1].split("File reads,", 1)[0]
+        assert listed.splitlines() == [f"- `{name}`" for name in sorted(expected)]
+        assert ("- `sample_read`\n" in prompt.content) is (policy is selected)
+        assert selected_policy_registry() is core_policy_registry()
+
+        service = builtin_trigger_service_principal("session-boundary", tmp_path, policy=policy)
+        context = AuthContext(
+            principal=service.canonical, canonical_principal=service.canonical,
+            roles=("service",), event_ingress=None, trigger="saga_session_end",
+            channel_id="channel", interactivity=None, is_service=True,
+            service_authority=service, enforcement_enabled=enforced,
+        )
+        # DeepAgents adds filesystem tools separately from all_mimir_tools.
+        # Include that real provider surface before asserting the complete
+        # synthesis inventory, including write_file, matches the prompt.
+        filesystem = MimirFilesystemMiddleware(backend=WriteGuardBackend(tmp_path, ["state"]))
+        inventory = [*all_mimir_tools(policy=policy), *filesystem.tools]
+        assert "write_file" in {item.name for item in inventory}
+        middleware = ServiceToolSurfaceMiddleware(policy)
+        request = ModelRequest(
+            model=SimpleNamespace(), messages=[], tools=inventory, runtime=Runtime(context=context),
+        )
+        # No ambient policy scope here: the middleware must use its agent's
+        # policy, not the core fallback or a different agent's selection.
+        filtered = middleware._filter_request(request)
+        names = {item.name for item in filtered.tools}
+        assert names == expected
+        call = ToolCallRequest(
+            tool_call={"name": "sample_read", "args": {}, "id": "sample", "type": "tool_call"},
+            tool=tool, state={"service_tool_surface_names": sorted(names)},
+            runtime=Runtime(context=context),
+        )
+        executed = []
+
+        def handler(actual):
+            executed.append(actual)
+            return ToolMessage(content="sample", tool_call_id="sample")
+
+        async def ahandler(actual):
+            return handler(actual)
+
+        sync = middleware.wrap_tool_call(call, handler)
+        asynchronous = await middleware.awrap_tool_call(call, ahandler)
+        assert len(executed) == (2 if policy is selected else 0)
+        if policy is selected:
+            assert sync.content == asynchronous.content == "sample"
+        else:
+            assert sync.status == asynchronous.status == "error"
+    assert seen == [selected, task_only, core_policy_registry()]
 
 
 @pytest.mark.asyncio

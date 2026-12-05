@@ -2166,7 +2166,7 @@ def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runne
         "sha256": _bundle_digest(bundle), "lease": _metadata(lease),
         "branch": branch, "head": head, "published_head": refs.get(PUBLISHED_HEAD_REF),
         "created_at": datetime.now(UTC).isoformat(),
-        "consumed": False,
+        "consumed": False, "wake_pending": True,
     })
 
 
@@ -2197,6 +2197,36 @@ def _read_recovery_record(bundle: Path, root: Path) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         raise RuntimeError("recovery bundle manifest unavailable") from exc
     return record
+
+
+def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Recovery manifests are a durable wake outbox, not checkout authority."""
+    if root.is_symlink():
+        raise RuntimeError("PR checkout lease root may not be a symlink")
+    root = root.resolve(strict=True)
+    pending = []
+    for bundle in sorted((root / _RECOVERY_DIRECTORY).glob("*.bundle")):
+        try:
+            record = _read_recovery_record(bundle, root)
+            path = Path(record["lease"]["path"])
+            if (record.get("wake_pending") is True and path.parent == root
+                    and not path.exists()):
+                pending.append((bundle, record))
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            continue
+    return pending
+
+
+def acknowledge_pr_checkout_lease_wake(bundle: Path, root: Path) -> None:
+    """Acknowledge only accepted delivery, preserving concurrent consumption."""
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        record = _read_recovery_record(bundle, root)
+        _write_recovery_record(bundle.with_suffix(".json"), {**record, "wake_pending": False})
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _inspect_recovery_bundle(
@@ -2880,6 +2910,7 @@ def reclaim_expired_pr_checkout_leases(
             reclaimed = False
             recovery_bundle: Path | None = None
             canonical_origin_contains_head: bool | None = None
+            head = lease.head_sha
             step = "proof"
 
             def on_step(value: str) -> None:
@@ -2968,6 +2999,9 @@ def reclaim_expired_pr_checkout_leases(
             results.append(result)
             event_logger(
                 "pr_checkout_lease_reclaimed" if reclaimed else "pr_checkout_lease_unreclaimable",
+                repository=lease.canonical_repo, pull_request=lease.pr_number,
+                local_head=head,
+                expires_at=lease.expires_at.isoformat(),
                 lease=result.lease,
                 path=str(result.path),
                 expired_by_s=round(result.expired_by_s, 3),
@@ -3245,6 +3279,73 @@ def _attest_resume_candidate(
         # Persistence and its cleanup must finish before authority is attached.
         if review_state is not None:
             review_state.revoke_checkout_lease(lease)
+
+
+def _reclaim_changed_base_candidate(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, head: str, *, runner: Runner,
+    notices: list[dict[str, str]] | None,
+) -> bool:
+    """A changed base gets fresh authority, never adoption of the old history."""
+    if (lease.scope_base_sha.lower() == scope.observed_base_sha.lower()
+            or head == scope.observed_head_sha.lower()):
+        return False
+    from .scheduler import active_pr_checkout_lease_paths
+
+    def active() -> set[Path]:
+        return {p.resolve(strict=False) for p in active_pr_checkout_lease_paths()}
+
+    if lease.path.resolve() in active() or _pending_pr_checkout_job(lease):
+        raise RuntimeError("live PR checkout lease cannot be reclaimed")
+    actual_head, reusable = _foreign_candidate_head(
+        lease, scope, owner=scope.principal, runner=runner,
+    )
+    if not reusable or actual_head != head:
+        raise RuntimeError("changed-base PR checkout lease identity mismatch")
+    ancestry = runner([
+        "git", "-C", str(lease.path), "merge-base", "--is-ancestor",
+        scope.observed_head_sha.lower(), head,
+    ])
+    if ancestry.returncode == 1:
+        return False  # Keep the existing divergent-history preservation path.
+    if ancestry.returncode != 0:
+        raise RuntimeError("changed-base PR checkout lease ancestry inspection failed")
+    _run(runner, ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
+                  scope.checkout_ref or scope.destination_ref],
+         "PR head fetch failed before changed-base reclamation")
+    remote_head = _run(
+        runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        "PR head unavailable before changed-base reclamation",
+    ).lower()
+    if remote_head != scope.observed_head_sha.lower():
+        raise RuntimeError("PR head advanced before changed-base reclamation")
+    # Acquisition has already classified this same-PR candidate. Preserve all
+    # refs, metadata and dirty/ignored files just as expiry does. No attestation
+    # is inferred from reclamation; the old scope remains in the manifest.
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    bundle = _preserve_checkout_head(lease, head, runner)
+    _preserve_dirty_worktree(lease, bundle, include_git=True)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    try:
+        _reclaim_tombstone(lease, active, lambda _step: None)
+    except _LeaseBecameActive as exc:
+        raise RuntimeError("live PR checkout lease cannot be reclaimed") from exc
+    lease.revoke()
+    notice = {
+        "reason": "retained_lease_base_changed", "head": head,
+        "bundle": str(bundle), "expires_at": lease.expires_at.isoformat(),
+        "recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list`; "
+                    "review the preserved work or rebuild on the fresh base",
+    }
+    notice["message"] = (
+        f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: local HEAD {head}, "
+        f"expires {lease.expires_at.isoformat()}, preserved in {bundle}. {notice['recovery']}"
+    )
+    if notices is not None:
+        notices.append(notice)
+    _report_retained_candidates(
+        "pr_checkout_lease_reclaimed_base_changed", scope, [(bundle, head)], **notice,
+    )
+    return True
 
 
 def _rebind_foreign_candidate(
@@ -3757,7 +3858,10 @@ def acquire_pr_checkout_lease(
             existing = _lease_from_recorded_metadata(path, root)
             if interrupted_pr_checkout(existing, scope, runner=runner) is not None:
                 continue
-            if _discard_divergent_candidate(
+            if _reclaim_changed_base_candidate(
+                existing, scope, _head, runner=runner,
+                notices=review_state.checkout_recovery_notices if review_state else None,
+            ) or _discard_divergent_candidate(
                 existing, scope, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
             ):
@@ -3860,6 +3964,39 @@ def acquire_pr_checkout_lease(
         )
         _report_lease_acquired(lease, acquisition="recovery" if restored else "fresh", runner=runner)
         return lease, restored
+    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal):
+        if review_state is not None:
+            # Keep a host-derived diagnosis even when pre-turn checkout consumed
+            # its one-shot grant and tentative attachment has been revoked.
+            for path in sorted(root.iterdir()):
+                if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+                    continue
+                try:
+                    retained = _lease_from_recorded_metadata(path, root)
+                    if (retained.canonical_repo != scope.canonical_repo
+                            or retained.pr_number != scope.pr_number):
+                        continue
+                    head = (retained.head_sha if _SHA_RE.fullmatch(retained.head_sha)
+                            else "<unavailable>")
+                    try:
+                        head = _run(runner, ["git", "-C", str(path), "rev-parse", "HEAD"],
+                                    "retained checkout head unavailable")
+                    except (OSError, RuntimeError):
+                        head += " (recorded; inspection unavailable)"
+                    review_state.checkout_recovery_notices.append({
+                        "reason": "retained_lease_requires_recovery",
+                        "message": (
+                            f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
+                            f"local HEAD {head}, expires {retained.expires_at.isoformat()}, "
+                            f"checkout {path}. Operator action required: stop any owning turn/job; "
+                            "preserve the checkout and inspect "
+                            "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
+                            "or rebuild on the live base."
+                        ),
+                    })
+                except (OSError, RuntimeError, ValueError):
+                    continue
+        raise
     finally:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_UN)
@@ -8272,15 +8409,31 @@ def checkout_scoped_pr(
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
+        recovery_details = "; ".join(
+            notice["message"] for notice in state.checkout_recovery_notices
+            if notice.get("reason") in {"retained_lease_requires_recovery", "retained_lease_base_changed"}
+        )
+        if recovery_details:
+            exc.args = (f"{exc}; {recovery_details}",)
         attached = state.checkout_lease
         if attached is not None:
             attached.revoke()
             state.revoke_checkout_lease(attached)
         if getattr(runtime, "pre_turn_checkout", False):
-            return {"status": "attestation_refused", "reason": exc.reason}
+            return {
+                "status": "attestation_refused", "reason": exc.reason,
+                **({"details": {"retained_leases": state.checkout_recovery_notices}}
+                   if state.checkout_recovery_notices else {}),
+            }
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         detail = _redact_git_output(str(exc))
+        recovery_details = "; ".join(
+            notice["message"] for notice in state.checkout_recovery_notices
+            if notice.get("reason") in {"retained_lease_requires_recovery", "retained_lease_base_changed"}
+        )
+        if recovery_details:
+            detail += f"; {recovery_details}"
         if (isinstance(exc, RuntimeError) and not isinstance(exc, GitTransportError)
                 and not any(recovery in detail for recovery in (
                     "operator action required:", "re-scope", "repo_push",
@@ -8296,7 +8449,11 @@ def checkout_scoped_pr(
         # crash. Preserve transport retries and metadata-persistence faults.
         if (getattr(runtime, "pre_turn_checkout", False) and isinstance(exc, RuntimeError)
                 and not isinstance(exc, GitTransportError)):
-            return {"status": "attestation_refused", "reason": "checkout_state_mismatch", "message": detail}
+            return {
+                "status": "attestation_refused", "reason": "checkout_state_mismatch", "message": detail,
+                **({"details": {"retained_leases": state.checkout_recovery_notices}}
+                   if state.checkout_recovery_notices else {}),
+            }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
     resolve_author_trust()
     _publish_attested_lease_result(runtime, state)

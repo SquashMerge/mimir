@@ -195,6 +195,101 @@ def test_unused_lease_expires_without_renewal(tmp_path: Path, monkeypatch: pytes
         recover_pr_checkout_lease(lease.path, scope, owner=scope.principal, lease_root=root)
 
 
+@pytest.mark.parametrize("boundary", [
+    "active", "pending", "identity", "head", "archive", "race", "remote_stale", "ancestry_error",
+])
+def test_changed_base_reclaim_preserves_unsafe_candidates(tmp_path, monkeypatch, boundary):
+    from mimir_cultivate import repository, scheduler
+
+    repo, scope = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    (lease.path / "repair.txt").write_text("unpublished\n")
+    _git(lease.path, "add", ".")
+    _git(lease.path, "commit", "-qm", "retained repair")
+    head = _git(lease.path, "rev-parse", "HEAD")
+    requested_head = head
+    if boundary == "head":
+        (lease.path / "repair.txt").write_text("concurrent later commit\n")
+        _git(lease.path, "commit", "-qam", "another local commit")
+        head = _git(lease.path, "rev-parse", "HEAD")
+    new_scope = replace(scope, observed_base_sha="b" * 40)
+    before = (lease.path / repository._METADATA).read_bytes()
+    calls = 0
+
+    def active():
+        nonlocal calls
+        calls += 1
+        return {lease.path} if boundary == "active" or (boundary == "race" and calls > 1) else set()
+
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", active)
+    monkeypatch.setattr(repository, "_pending_pr_checkout_job", lambda _: boundary == "pending")
+    if boundary == "identity":
+        lease = replace(lease, owner="another-principal")
+    if boundary == "archive":
+        def fail_archive(*_args, **_kwargs):
+            raise RuntimeError("archive unavailable")
+        monkeypatch.setattr(repository, "_preserve_dirty_worktree", fail_archive)
+    if boundary == "remote_stale":
+        (repo / "new.txt").write_text("new published head\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "new publication")
+        _git(repo, "push", "origin", scope.destination_ref)
+    def runner(argv):
+        if boundary == "ancestry_error" and "merge-base" in argv:
+            return subprocess.CompletedProcess(argv, 128, "", "inspection failed")
+        return repository._default_runner(argv)
+    with pytest.raises(RuntimeError):
+        repository._reclaim_changed_base_candidate(
+            lease, new_scope, requested_head,
+            runner=runner, notices=[],
+        )
+    assert lease.path.exists()
+    assert (lease.path / repository._METADATA).read_bytes() == before
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+    if boundary in {"active", "pending", "identity", "head", "ancestry_error", "remote_stale"}:
+        assert not (root / repository._RECOVERY_DIRECTORY).exists()
+
+
+def test_changed_base_reclaim_keeps_index_dirty_untracked_and_ignored_work(tmp_path, monkeypatch):
+    from mimir_cultivate import repository
+
+    _, scope = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    (lease.path / "repair.txt").write_text("unpublished commit\n")
+    _git(lease.path, "add", ".")
+    _git(lease.path, "commit", "-qm", "repair")
+    head = _git(lease.path, "rev-parse", "HEAD")
+    (lease.path / "file.txt").write_text("staged\n")
+    _git(lease.path, "add", "file.txt")
+    index = (lease.path / ".git/index").read_bytes()
+    (lease.path / "file.txt").write_text("unstaged\n")
+    (lease.path / "untracked.txt").write_text("untracked\n")
+    (lease.path / ".git/info/exclude").write_text("ignored.txt\n")
+    (lease.path / "ignored.txt").write_text("ignored\n")
+    notices = []
+    assert repository._reclaim_changed_base_candidate(
+        lease, replace(scope, observed_base_sha="b" * 40), head,
+        runner=repository._default_runner, notices=notices,
+    )
+    assert not lease.path.exists()
+    bundle = Path(notices[0]["bundle"])
+    assert head in _git(root, "bundle", "list-heads", str(bundle))
+    with tarfile.open(bundle.with_suffix(".checkout.tar.gz")) as archive:
+        for name, contents in (
+            (".git/index", index), ("file.txt", b"unstaged\n"),
+            ("untracked.txt", b"untracked\n"), ("ignored.txt", b"ignored\n"),
+        ):
+            assert archive.extractfile(f"worktree/{name}").read() == contents
+    record = repository._read_recovery_record(bundle, root)
+    assert record["wake_pending"] is True
+    assert record["lease"]["scope_id"] == scope.scope_id
+
+
 def test_second_attempt_resumes_unpushed_commit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -889,6 +984,10 @@ def test_reaper_preserves_and_reclaims_expired_unpublished_work(tmp_path: Path) 
     assert reclaimed["lease"] == lease.path.name
     assert reclaimed["publication_proof_present"] is True
     assert reclaimed["recovery_bundle"] == str(bundle)
+    assert reclaimed["repository"] == scope.canonical_repo
+    assert reclaimed["pull_request"] == scope.pr_number
+    assert reclaimed["local_head"] == fix_head
+    assert reclaimed["expires_at"] == expired_at.isoformat()
 
 
 def test_reaper_preserves_expired_lease_without_publication_proof(tmp_path: Path) -> None:

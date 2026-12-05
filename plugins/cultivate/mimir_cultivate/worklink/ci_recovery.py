@@ -20,6 +20,7 @@ from mimir._atomic import atomic_write_json
 from .claims import ChainlinkClaims, ClaimRecord, _claim_is_newer, claim_records_from_comments
 from .evidence import CommandResult, TestCounts, TestResult, WorklinkEvidence, validate_evidence
 from .run_state import WorklinkRunState
+from .safe_git import ControllerGitPublication, SafeGitError
 
 if TYPE_CHECKING:
     from .orchestrator import WorklinkRunResult
@@ -31,6 +32,7 @@ def checkpoint_path(home: Path, issue_id: int) -> Path:
 
 def save_checkpoint(
     home: Path, state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
+    *, publication: ControllerGitPublication | None = None,
 ) -> None:
     from .orchestrator import _evidence_json
 
@@ -39,7 +41,32 @@ def save_checkpoint(
     atomic_write_json(path, {
         "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
         "evidence": _evidence_json(evidence),
+        "publication": publication.recovery_state() if publication is not None else None,
     })
+    if publication is not None:
+        publication.preserve_metadata = True
+
+
+def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:
+    """Restore only the capture bound to this validated attempt checkpoint."""
+    state, _, _ = load_checkpoint(checkpoint_path(home, issue_id))
+    data = json.loads(checkpoint_path(home, issue_id).read_text(encoding="utf-8"))
+    capture = data.get("publication")
+    if not isinstance(capture, dict):
+        raise SafeGitError(
+            "controller-private publication capture is missing; operator action required: "
+            f"run `mimir worklink reconcile-ci-checkpoint {issue_id}` when available (#2325), "
+            "or manually restore the original controller-private publication metadata and "
+            "its matching CI checkpoint from a trusted backup; never recapture the shared checkout HEAD"
+        )
+    fd = os.open(state.checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return ControllerGitPublication.reattach(
+            fd, capture, branch=state.branch,
+            metadata_root=home / "state" / "worklink" / "publication",
+        )
+    finally:
+        os.close(fd)
 
 
 def _tests(data: dict | None) -> TestResult | None:

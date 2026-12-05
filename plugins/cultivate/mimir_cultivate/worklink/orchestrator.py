@@ -2017,6 +2017,7 @@ class WorklinkRunner:
         gate_mode: str = "local",
         on_session_state: Callable[[LaunchHandle | None, bool], None] | None = None,
         ci_resume: WorklinkEvidence | None = None,
+        ci_publication_error: str | None = None,
     ) -> WorklinkRunResult:
         """Post-launch pipeline: interpret the worker result, observe evidence,
         open the PR on a passing gate, then transition + clean up.
@@ -2475,10 +2476,13 @@ class WorklinkRunner:
                     if state is None or state.phase != "ci_repair":
                         continue  # Live red/conflicting, but admission broke before a slot.
                     if ci_resume is not None:
-                        local_head = (
-                            publication.run("rev-parse", "HEAD") if publication is not None else
-                            runner(["git", "-C", str(lease.path), "rev-parse", "HEAD"], timeout=30)
-                        )
+                        if publication is None:
+                            ci_reason = ci_publication_error or (
+                                "CI repair controller-private publication unavailable; operator action required: "
+                                "restore the original publication and its CI checkpoint"
+                            )
+                            break
+                        local_head = publication.run("rev-parse", "HEAD")
                         if local_head.returncode != 0 or local_head.stdout.strip() != sha:
                             ci_reason = "CI repair checkout head changed; operator action required: restore authorized checkout"
                             break
@@ -2656,7 +2660,7 @@ class WorklinkRunner:
                 state = load_run_state(self.home, issue.issue_id)
                 if state is None:
                     raise RuntimeError("CI continuation state unavailable; operator action required: restore attempt state")
-                save_checkpoint(self.home, state, claim_record, validation.evidence)
+                save_checkpoint(self.home, state, claim_record, validation.evidence, publication=publication)
         post_publication_errors: list[str] = []
 
         def run_bookkeeping(name: str, action: Callable[[], Any]) -> Any | None:
@@ -2884,7 +2888,7 @@ class WorklinkRunner:
 
     async def resume_starved_ci(self, issue_id: int) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
-        from .ci_recovery import checkpoint_path, load_checkpoint, merged_checkpoint_commit
+        from .ci_recovery import checkpoint_path, load_checkpoint, merged_checkpoint_commit, reattach_publication
         from .ci_gate import _snapshot, _PR
         from .claims import _claim_is_newer
         from .publication_release import publication_is_released
@@ -2943,6 +2947,7 @@ class WorklinkRunner:
                 claims, home=self.home, issue_id=issue_id, attempt=claim.attempt,
             )
             publication = None
+            publication_error = None
             try:
                 if not claims._lock_still_held_by(claim):
                     return refused("CI issue reservation unavailable; next reaper tick retries")
@@ -3003,14 +3008,19 @@ class WorklinkRunner:
                     state.base_ref, local_base=state.local_base,
                     isolated_checkout=True, worker_authorized=True,
                 )
-                fd = os.open(lease.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
-                    publication = ControllerGitPublication.capture(
-                        fd, self.repo, state.branch, self.home / "state" / "worklink" / "publication",
+                    publication = reattach_publication(self.home, issue_id)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                    publication_error = (
+                        "CI repair controller-private publication re-attachment failed: "
+                        + redact_text(str(exc))[:500]
+                        + "; operator action required: restore the original publication and its CI checkpoint"
                     )
-                finally:
-                    os.close(fd)
-                if publication.initial_head != evidence.head_sha:
+                    if live.outcome in {"red", "conflicting"}:
+                        return refused(publication_error)
+                if publication is not None and live.outcome in {"red", "conflicting"} and (
+                    publication.run("rev-parse", "HEAD", check=True).stdout.strip() != evidence.head_sha
+                ):
                     return refused("CI repair checkout head changed; operator action required: restore authorized checkout")
                 started = _parse_chainlink_datetime(state.started_at) or datetime.now(UTC)
                 order = WorkOrder(
@@ -3036,11 +3046,14 @@ class WorklinkRunner:
                     spec=spec, started=started, test_cmd=state.test_command,
                     root_dirty_before=_dirty_paths(self.repo, runner=runner), runner=runner, publication=publication,
                     terminal_release=terminal_release, gate_mode="ci", ci_resume=evidence,
+                    ci_publication_error=publication_error,
                     on_session_state=remember_session,
                 ), claims=claims, record=claim)
                 if (result.status not in {"ci_runner_starved", "ci_waiting", "refused"}
                         and load_run_state(self.home, issue_id) is None):
                     path.unlink(missing_ok=True)
+                    if publication is not None:
+                        publication.preserve_metadata = False
                 return result
             finally:
                 if publication is not None:

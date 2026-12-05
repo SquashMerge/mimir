@@ -22,6 +22,7 @@ import re
 import pytest
 
 from mimir import access_control
+from mimir.tools.service_tool_surface import synthesis_tool_names
 from mimir.templates import (
     SAGA_SESSION_END_DEFAULT,
     SAGA_SESSION_END_LEAN_DEFAULT,
@@ -421,12 +422,14 @@ class TestRenderSagaSessionEnd:
             # The full, general-purpose skill also documents other turn types.
             # Its wrapper explicitly makes these synthesis instructions prevail.
             prompt = prompt.split("\n\n## Memory skill (`memory`)", 1)[0]
-            allowed = access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"]
+            allowed = synthesis_tool_names()
             tool_names = set(access_control._TOOL_FLOW_MAP) | set(
                 access_control.TRIGGER_CAPABILITY_TIERS
             )
+            # Tool references are code-formatted; ordinary prose such as
+            # "the session's task" must not be mistaken for the `task` tool.
             named_tools = set(re.findall(
-                r"\b(?:" + "|".join(map(re.escape, sorted(tool_names, key=len, reverse=True))) + r")\b",
+                r"`(" + "|".join(map(re.escape, sorted(tool_names, key=len, reverse=True))) + r")`",
                 prompt,
             ))
             assert named_tools == allowed
@@ -470,10 +473,32 @@ class TestRenderSagaSessionEnd:
                 prompt,
             )
 
-    def test_rendered_tool_list_follows_registered_capabilities(
-        self, monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize("has_atoms", [False, True], ids=["lean", "full"])
+    def test_rendered_defaults_forbid_continuation_and_live_status_checks(
+        self, has_atoms: bool,
     ) -> None:
-        from mimir.plugins.core import register_core_tools
+        prompt = render_saga_session_end(
+            channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
+            turns_window=self._turns_with_atoms() if has_atoms else self._turns_no_atoms(),
+            prompts_dir=None,
+        ).split("\n\n## Memory skill (`memory`)", 1)[0]
+        assert "Do not continue, redo or verify the session's task." in prompt
+        assert "No repository, PR, CI, messaging or operator-alert actions are permitted." in prompt
+        assert "Record anything still open in `unfinished`; do not act on it in this turn." in prompt
+        artifact_guidance = prompt.split("- For artifact-status claims", 1)[1].split(
+            "- `closed_since`", 1,
+        )[0]
+        guidance = " ".join(artifact_guidance.split())
+        assert "use only the provided turn summaries or `mimir_get_turn`" in guidance
+        assert "turn ids already present in this session context" in guidance
+        assert "`[verify before quoting]`" in guidance
+        assert "Never use forge or repository tools to confirm status" in guidance
+        assert "leave any needed live checks in `unfinished`" in guidance
+        assert "`memory_get`" not in guidance
+        assert "verify only via" not in guidance
+
+    def test_rendered_tool_list_uses_selected_session_boundary_profile(self) -> None:
+        from mimir.plugins.core import policy_scope, register_core_tools
         from mimir.plugins.registry import PolicyRegistry
         from mimir.tool_descriptors import ResultOriginKind
 
@@ -490,20 +515,27 @@ class TestRenderSagaSessionEnd:
             writes_code_or_state=False, profiles=(), read_backend=False,
         )
         registrar.add_to_profile("session-boundary", "new_boundary_tool")
-        registered = registry.freeze().authority_profiles["session-boundary"]
-        monkeypatch.setattr(access_control, "TRIGGER_AUTHORITY_PROFILES", registry.authority_profiles)
+        policy = registry.freeze()
+        registered = policy.profiles["session-boundary"].capabilities
         assert "new_boundary_tool" in registered
-        with pytest.raises(TypeError):
-            access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"] = (
-                registered | {"unregistered_tool"}
-            )
-        for turns in (self._turns_with_atoms(), self._turns_no_atoms()):
-            prompt = render_saga_session_end(
-                channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
-                turns_window=turns, prompts_dir=None,
-            )
-            assert "- `new_boundary_tool`\n" in prompt
-            assert all(f"- `{tool}`\n" in prompt for tool in registered)
+        with policy_scope(policy):
+            with pytest.raises(TypeError):
+                access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"] = (
+                    registered | {"unregistered_tool"}
+                )
+            for turns in (self._turns_with_atoms(), self._turns_no_atoms()):
+                prompt = render_saga_session_end(
+                    channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
+                    turns_window=turns, prompts_dir=None,
+                )
+                listed = re.search(
+                    r"Available tools for this session-boundary turn \(from its capability set\):\n"
+                    r"((?:- `[^`]+`\n)+)", prompt,
+                )
+                assert listed is not None
+                assert re.findall(r"^- `([^`]+)`$", listed[1], re.MULTILINE) == sorted(registered)
+                assert "- `new_boundary_tool`\n" in prompt
+        assert "new_boundary_tool" not in synthesis_tool_names()
 
 
 # ─── chainlink #388: malformed operator template must not crash synthesis ──
