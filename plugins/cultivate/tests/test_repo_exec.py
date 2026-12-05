@@ -125,9 +125,9 @@ def reclaiming_exec(live_exec, monkeypatch):
 
 
 @pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
-@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "executor_error", "cancelled"])
 @pytest.mark.asyncio
-async def test_repo_exec_reclaim_refresh_allows_merge_abort(live_exec, reclaiming_exec, outcome):
+async def test_repo_exec_reclaim_refresh_allows_merge_abort(live_exec, reclaiming_exec, monkeypatch, outcome):
     live = live_exec
     root = Path(live.state.root)
     head = _git(root, "rev-parse", "HEAD")
@@ -145,11 +145,28 @@ async def test_repo_exec_reclaim_refresh_allows_merge_abort(live_exec, reclaimin
         + ("time.sleep(60)" if outcome == "timeout" else
            f"sys.exit({101 if outcome == 'failure' else 0})")
     )
-    result = await invoke(live, ("python3", "-c", code), 1 if outcome == "timeout" else 60)
-    assert result["ok"] is (outcome == "success")
-    assert result["timed_out"] is (outcome == "timeout")
-    if outcome == "failure":
-        assert result["returncode"] == 101
+    if outcome in {"executor_error", "cancelled"}:
+        class ExecutorError(Exception):
+            pass
+
+        error = asyncio.CancelledError() if outcome == "cancelled" else ExecutorError("executor protocol error")
+        transport = repository.execute_contained
+
+        async def raising_transport(*args, **kwargs):
+            await transport(*args, **kwargs)
+            assert reclaiming_exec == [True]
+            raise error
+
+        monkeypatch.setattr(repository, "execute_contained", raising_transport)
+        with pytest.raises(type(error)) as caught:
+            await invoke(live, ("python3", "-c", code), 60)
+        assert caught.value is error
+    else:
+        result = await invoke(live, ("python3", "-c", code), 1 if outcome == "timeout" else 60)
+        assert result["ok"] is (outcome == "success")
+        assert result["timed_out"] is (outcome == "timeout")
+        if outcome == "failure":
+            assert result["returncode"] == 101
     assert reclaiming_exec == [True]
     assert (root / "tracked.txt").read_text() == "resolved\n"
     assert (root / "merged.txt").stat().st_ctime_ns != before.st_ctime_ns
@@ -205,6 +222,41 @@ async def test_repo_exec_index_refresh_fails_closed(live_exec, reclaiming_exec, 
     monkeypatch.setattr(repository.RepoGitTools, "_raw", raw)
     with pytest.raises(ToolPolicyRefusal, match="exec_index_refresh_failed"):
         await invoke(live_exec)
+    assert refreshes == [True]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.asyncio
+async def test_repo_exec_refresh_failure_preserves_execution_exception(
+    live_exec, reclaiming_exec, monkeypatch, cancelled,
+):
+    class ExecutorError(Exception):
+        pass
+
+    error = asyncio.CancelledError() if cancelled else ExecutorError("executor protocol error")
+    transport = repository.execute_contained
+
+    async def raising_transport(*args, **kwargs):
+        await transport(*args, **kwargs)
+        raise error
+
+    original = repository.RepoGitTools._raw
+    refreshes = []
+
+    def raw(self, arguments, **kwargs):
+        if arguments == ("update-index", "-q", "--refresh"):
+            assert reclaiming_exec == [True]
+            refreshes.append(True)
+            return repository.GitProcessResult(128, "", "")
+        return original(self, arguments, **kwargs)
+
+    monkeypatch.setattr(repository, "execute_contained", raising_transport)
+    monkeypatch.setattr(repository.RepoGitTools, "_raw", raw)
+    with pytest.raises(type(error)) as caught:
+        await invoke(live_exec)
+    assert caught.value is error
+    assert isinstance(caught.value.__cause__, repository.GitRefusal)
+    assert caught.value.__cause__.code == "exec_index_refresh_failed"
     assert refreshes == [True]
 
 

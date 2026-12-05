@@ -9369,11 +9369,21 @@ async def _exec_in_lease(
             if auth_context.ifc_state.has_untrusted_active_ingest():
                 raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
             git.validated_checkout_root()
-            result = await execute_contained(
-                argv, capability, environment, (), identifier=identifier,
-                timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
-                scrubber=scrubber, retirement="contained_process_tree",
-            )
+            try:
+                result = await execute_contained(
+                    argv, capability, environment, (), identifier=identifier,
+                    timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
+                    scrubber=scrubber, retirement="contained_process_tree",
+                )
+            except BaseException as execution_error:
+                # Reclaim also runs before executor/protocol errors and cancellation
+                # escape. Repair its stat changes without masking the original error.
+                try:
+                    git.validated_checkout_root()
+                    _refresh_exec_index(git)
+                except Exception as refresh_error:
+                    raise execution_error from refresh_error
+                raise
         git.validated_checkout_root()
         # The executor reclaims ownership before returning, even on failure or
         # timeout. Its chown/chmod invalidates cached stats of untouched files.
