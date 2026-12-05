@@ -160,8 +160,70 @@ def add_pr_checkout_lease_reaper_job(
             reclaim_expired_pr_checkout_leases, lease_root,
             active_paths=active_pr_checkout_lease_paths,
         )
+        await _wake_reclaimed_pr_checkouts(scheduler, lease_root)
 
     return scheduler.register_callable(
         name=job_id, fn=fire, default_cron=cron_expr, job_id=job_id,
         misfire_grace_time=900, max_instances=1, coalesce=True,
     )
+
+
+async def _wake_reclaimed_pr_checkouts(scheduler: Any, lease_root: Path) -> None:
+    """Retry durable recovery wakes; mint authority solely from live forge facts."""
+    from mimir.access_control import (
+        builtin_trigger_service_principal, create_server_discovered_heartbeat_scope,
+        is_configured_github_repo,
+    )
+    from mimir.models import AgentEvent, NormalizedPullRequestSnapshot
+    from mimir.plugins.core import policy_scope
+    from .forge import _client_for_repository
+    from .repository import (
+        acknowledge_pr_checkout_lease_wake, pending_pr_checkout_lease_wakes,
+    )
+
+    pending = await asyncio.to_thread(pending_pr_checkout_lease_wakes, lease_root)
+    for bundle, record in pending:
+        repo = record["lease"].get("canonical_repo")
+        number = record["lease"].get("pr_number")
+        try:
+            # The manifest supplies a target hint only. Never replay its scope,
+            # producing-turn grants, local HEAD or content as trusted input.
+            if not is_configured_github_repo(repo) or type(number) is not int or number <= 0:
+                continue
+            with policy_scope(scheduler._policy):
+                snapshot = await asyncio.to_thread(
+                    _client_for_repository(repo).get_pull_request_snapshot, repo, number,
+                )
+                if (not isinstance(snapshot, NormalizedPullRequestSnapshot)
+                        or snapshot.repo.casefold() != repo.casefold()
+                        or snapshot.number != number
+                        or not os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
+                        or snapshot.author != os.environ["MIMIR_GITHUB_SELF_LOGIN"].strip()):
+                    continue
+                scope = await asyncio.to_thread(
+                    create_server_discovered_heartbeat_scope, repo, snapshot,
+                    event_type="heartbeat_pr_maintenance",
+                )
+                if scope is None:
+                    continue
+                authority = builtin_trigger_service_principal(
+                    "heartbeat", scheduler._home, policy=scheduler._policy,
+                )
+            event = AgentEvent(
+                trigger="scheduled_tick", channel_id=f"scheduler:pr-lease-{repo}#{number}",
+                service_principal=authority.canonical, service_authority=authority,
+                repo_pr_action_scope=scope,
+                content=(
+                    f"Retained checkout work for {repo}#{number} was preserved in recovery. "
+                    "Resume maintenance of this PR with repo_checkout; inspect preserved_prior_work. "
+                    "Do not adopt unverified recovery history."
+                ),
+                extra={"schedule_name": "pr-checkout-lease-recovery"},
+            )
+            if await scheduler._enqueue(event):
+                await asyncio.to_thread(acknowledge_pr_checkout_lease_wake, bundle, lease_root)
+                await log_event("pr_checkout_lease_recovery_wake", repository=repo, pull_request=number)
+        except Exception as exc:
+            # Retain the pending bit on lookup/dispatch/persistence failure.
+            await log_event("pr_checkout_lease_recovery_wake_deferred",
+                            repository=repo, pull_request=number, error=type(exc).__name__)
