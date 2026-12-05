@@ -39,6 +39,7 @@ def live_exec(tmp_path, monkeypatch, request):
     with policy_scope(policy):
         _, source, scope, state = _repo_scope_and_state(tmp_path, base_files={
             "untouched.txt": b"untouched\n", "merged.txt": b"original base\n",
+            ".gitignore": b"/target/\n",
         })
         if getattr(request, "param", None) == "merge":
             _git(source, "checkout", "-q", "main")
@@ -201,6 +202,97 @@ async def test_repo_exec_reclaim_reports_only_content_changes(live_exec, reclaim
     ]
     assert "+regenerated" in diff["stdout"]
     assert (root / "untouched.txt").read_text() == "untouched\n"
+
+
+@pytest.mark.parametrize("exit_code", [0, 101])
+@pytest.mark.asyncio
+async def test_repo_exec_prepares_lease_root_and_reclaims_ignored_target(live_exec, monkeypatch, exit_code):
+    live = live_exec
+    root = Path(live.state.root)
+    root.chmod(0o755)  # The deployed lease layout, not an already writable build checkout.
+    controller_uid, worker_gid = os.getuid(), os.getgid()
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=controller_uid, worklink_gid=worker_gid,
+    ))
+    index = _git(root, "write-tree")
+    home_before = {
+        path: (path.stat().st_uid, path.stat().st_gid, path.stat().st_mode, path.read_bytes())
+        for path in live.home.iterdir()
+    }
+    reclaimed = []
+
+    async def transport(argv, capability, env, projections, **options):
+        capability.verify(root)
+        assert worker_client.WorkerClient(capability)._launch_op == "launch_repo_exec"
+        mode = root.stat().st_mode
+        assert mode & 0o7777 == 0o755
+        format_worker.validate_format_checkout(capability._fd, {
+            "device": capability.device, "inode": capability.inode, "issue": 7, "attempt": 1,
+        })
+        assert root.stat().st_uid == controller_uid
+        assert (root / ".git").stat().st_mode & 0o7777 == 0o700
+        try:
+            completed = await asyncio.to_thread(
+                subprocess.run, argv, cwd=root, env=env, capture_output=True,
+                check=False, timeout=options["timeout_s"],
+            )
+        finally:
+            format_worker.reclaim_format_checkout(capability._fd, mode)
+            reclaimed.append(True)
+        return contained_execution.CollectedExecutionResult(
+            completed.returncode, completed.stdout, completed.stderr, False, False, 0, 0, True,
+        )
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    code = f"""
+import os
+from pathlib import Path
+root = Path('.')
+# The transport uses synthetic identities on unprivileged test hosts. Assert the
+# worker's group access explicitly so owner access cannot mask missing root prep.
+assert root.stat().st_gid == {worker_gid}
+assert root.stat().st_mode & 0o7777 == 0o2770
+os.umask(0o077)
+Path('.probe').write_text('probe')
+Path('.probe').unlink()
+Path('.probe-dir').mkdir()
+Path('.probe-dir').rmdir()
+Path('target').mkdir()
+Path('target/x').write_text('compiled')
+for path in (Path('target'), Path('target/x')):
+    assert path.stat().st_gid == {worker_gid}
+    assert not path.stat().st_mode & 0o002
+Path('tracked.txt').write_text('regenerated\\n')
+raise SystemExit({exit_code})
+"""
+    result = await invoke(live, ("python3", "-c", code))
+    assert result["returncode"] == exit_code, result["stderr"]
+    assert result["ok"] is (exit_code == 0)
+    assert reclaimed == [True]
+    assert root.stat().st_mode & 0o7777 == 0o755
+    assert (root.stat().st_uid, root.stat().st_gid) == (controller_uid, worker_gid)
+    assert (root / "target/x").read_text() == "compiled"
+    for path, mode in ((root / "target", 0o2770), (root / "target/x", 0o660)):
+        observed = path.stat()
+        assert (observed.st_uid, observed.st_gid) == (controller_uid, worker_gid)
+        assert observed.st_mode & 0o7777 == mode
+    assert not (root / ".probe").exists() and not (root / ".probe-dir").exists()
+    assert _git(root, "write-tree") == index  # Reclaim/refresh must never stage outputs.
+    assert _git(root, "check-ignore", "target/x") == "target/x"
+    status = repository.repo_status.func("owner/repo", 7, runtime=live.runtime)
+    assert [record.rsplit(" ", 1)[-1] for record in status["stdout"].split("\0") if record] == [
+        "tracked.txt",
+    ]
+    assert repository.repo_commit.func(
+        "owner/repo", 7, ("tracked.txt",), "regenerate fixtures", runtime=live.runtime,
+    )["ok"]
+    assert _git(root, "ls-files", "--", "target") == ""
+    assert _git(root, "status", "--porcelain") == ""
+    assert (root / "target/x").read_text() == "compiled"
+    assert {
+        path: (path.stat().st_uid, path.stat().st_gid, path.stat().st_mode, path.read_bytes())
+        for path in live.home.iterdir()
+    } == home_before
 
 
 @pytest.mark.parametrize("failure", ["exit", "timeout", "output_limit"])
