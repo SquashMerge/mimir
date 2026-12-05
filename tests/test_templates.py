@@ -421,7 +421,7 @@ class TestRenderSagaSessionEnd:
             # The full, general-purpose skill also documents other turn types.
             # Its wrapper explicitly makes these synthesis instructions prevail.
             prompt = prompt.split("\n\n## Memory skill (`memory`)", 1)[0]
-            allowed = access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"]
+            allowed = access_control.SYNTHESIS_TOOL_NAMES
             tool_names = set(access_control._TOOL_FLOW_MAP) | set(
                 access_control.TRIGGER_CAPABILITY_TIERS
             )
@@ -470,7 +470,31 @@ class TestRenderSagaSessionEnd:
                 prompt,
             )
 
-    def test_rendered_tool_list_follows_registered_capabilities(
+    @pytest.mark.parametrize("has_atoms", [False, True], ids=["lean", "full"])
+    def test_rendered_defaults_forbid_continuation_and_live_status_checks(
+        self, has_atoms: bool,
+    ) -> None:
+        prompt = render_saga_session_end(
+            channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
+            turns_window=self._turns_with_atoms() if has_atoms else self._turns_no_atoms(),
+            prompts_dir=None,
+        ).split("\n\n## Memory skill (`memory`)", 1)[0]
+        assert "Do not continue, redo or verify the session's task." in prompt
+        assert "No repository, PR, CI, messaging or operator-alert actions are permitted." in prompt
+        assert "Record anything still open in `unfinished`; do not act on it in this turn." in prompt
+        artifact_guidance = prompt.split("- For artifact-status claims", 1)[1].split(
+            "- `closed_since`", 1,
+        )[0]
+        guidance = " ".join(artifact_guidance.split())
+        assert "use only the provided turn summaries or `mimir_get_turn`" in guidance
+        assert "turn ids already present in this session context" in guidance
+        assert "`[verify before quoting]`" in guidance
+        assert "Never use forge or repository tools to confirm status" in guidance
+        assert "leave any needed live checks in `unfinished`" in guidance
+        assert "`memory_get`" not in guidance
+        assert "verify only via" not in guidance
+
+    def test_rendered_tool_list_uses_synthesis_ceiling_not_registered_profile(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from mimir.plugins.core import register_core_tools
@@ -502,8 +526,15 @@ class TestRenderSagaSessionEnd:
                 channel_id="chan-1", saga_session_id="saga-1", idle_minutes=10,
                 turns_window=turns, prompts_dir=None,
             )
-            assert "- `new_boundary_tool`\n" in prompt
-            assert all(f"- `{tool}`\n" in prompt for tool in registered)
+            listed = re.search(
+                r"Available tools for this session-boundary turn \(from its capability set\):\n"
+                r"((?:- `[^`]+`\n)+)", prompt,
+            )
+            assert listed is not None
+            assert re.findall(r"^- `([^`]+)`$", listed[1], re.MULTILINE) == sorted(
+                access_control.SYNTHESIS_TOOL_NAMES
+            )
+            assert "- `new_boundary_tool`\n" not in prompt
 
 
 # ─── chainlink #388: malformed operator template must not crash synthesis ──
