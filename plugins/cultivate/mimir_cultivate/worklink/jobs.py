@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import errno
 import hashlib
@@ -167,6 +169,72 @@ class LocalJobSlot:
             self.closed = True
             self.stream.close()
             self.connection.close()
+
+
+@asynccontextmanager
+async def repository_job_admission(environment: dict[str, str]) -> AsyncIterator[None]:
+    """Controller-side admission for credential-free, live-lease project jobs.
+
+    Use the same installed heavy helper and local scheduler as session jobs;
+    neither a checkout helper nor worker-reported lease ownership is trusted.
+    The caller must retire its worker tree before leaving this context.
+    """
+    if environment.get("MIMIR_HEAVY_LOCK_HELD") or os.environ.get("MIMIR_HEAVY_LOCK_HELD"):
+        environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
+        yield
+        return
+    from mimir.heavy_run import helper_path
+    from ..contained_execution import heavy_lock_environment
+
+    holder = None
+    slot = None
+    lease_env = heavy_lock_environment(environment)
+    tier = environment.get("MIMIR_HEAVY_TIER", "medium")
+    try:
+        if lease_env:
+            launch = asyncio.create_task(asyncio.create_subprocess_exec(
+                sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",
+                "import sys; sys.stdin.buffer.read()",
+                env={**lease_env, "PATH": "/usr/bin:/bin", "MIMIR_HEAVY_TIER": tier,
+                     "MIMIR_HEAVY_REPORT_FD": "1"},
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            ))
+            try:
+                holder = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                holder = await launch
+                raise
+            async with asyncio.timeout(float(lease_env.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
+                for expected in (b"queued\n", b"acquired\n"):
+                    if await holder.stdout.readline() != expected:
+                        raise RuntimeError("repository job heavy lease unavailable")
+        slot = LocalJobSlot(local_job_key(environment), tier)
+        async with asyncio.timeout(float(lease_env.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
+            await slot.acquire()
+        environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
+        yield
+    finally:
+        async def retire():
+            if holder is not None:
+                if holder.returncode is None:
+                    holder.terminate()
+                try:
+                    await asyncio.wait_for(holder.wait(), 5)
+                except TimeoutError:
+                    holder.kill()
+                    await holder.wait()
+            if slot is not None:
+                slot.close()
+
+        retirement = asyncio.create_task(retire())
+        while True:
+            try:
+                await asyncio.shield(retirement)
+                break
+            except asyncio.CancelledError:
+                continue
+        environment.pop("MIMIR_HEAVY_LOCK_HELD", None)
 
 
 class LocalScheduler:

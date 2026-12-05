@@ -816,7 +816,7 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
         # rebases deliberately remain limited to inspection and abort above.
         allowed.update({
             "repo_merge_abort", "edit_file", "write_file", "repo_stage",
-            "repo_file_at_revision", "repo_restore_file", "repo_test", "repo_commit",
+            "repo_file_at_revision", "repo_restore_file", "repo_test", "repo_commit", "repo_exec",
             "repo_diff", "pr_files", "pr_file_content",
             # Typed fetch only fills objects/FETCH_HEAD for the bound refs; it
             # cannot update our branch, detach HEAD or replace MERGE_HEAD.
@@ -982,7 +982,7 @@ _FORGE = _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_edit_body pr_mark_ready issue_comment pr_rerequest_review unsupported_operation package_compare""")
 # Provider declaration for PR-lease result classification (with the registered
 # result_origin); the host additionally verifies the exact live checkout lease.
-_REPO = _names("""repo_checkout repo_cleanup repo_fetch repo_status repo_test repo_format
+_REPO = _names("""repo_checkout repo_cleanup repo_fetch repo_status repo_test repo_format repo_exec
     repo_diff repo_file_at_revision repo_restore_file repo_delete_paths repo_unmerged repo_stage repo_commit repo_merge repo_merge_abort
     repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push""")
 CODING_TOOLS = _FORGE | _REPO | frozenset(_BUILDS) | {"spawn_open_code"}
@@ -1087,6 +1087,7 @@ _DESCRIPTORS = MappingProxyType({
     "repo_status": _D(result_origin=_R, git_operation_result=True),
     "repo_test": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_format": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
+    "repo_exec": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_unmerged": _D(result_origin=_R, git_operation_result=True),
     "spawn_open_code": _D(SinkCategory.SPAWN, _spawn_target, "spawn_process", ifc_delegation=True),
     "tracker_comment": _D(SinkCategory.FORGE, _tracker_target, "bound_tracker_issue", result_origin=_N, sink_payload_extractor=_argument_payload("body")),
@@ -1101,7 +1102,7 @@ _FLOW = MappingProxyType({
     "source": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
         repo_status repo_diff repo_file_at_revision repo_unmerged"""),
-    "both": _names("worklink_run worklink_resume spawn_open_code repo_checkout repo_fetch repo_test repo_format"),
+    "both": _names("worklink_run worklink_resume spawn_open_code repo_checkout repo_fetch repo_test repo_format repo_exec"),
     "sink": _names("""pr_submit_review pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment
         pr_rerequest_review unsupported_operation repo_cleanup repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge
         repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push
@@ -1111,7 +1112,7 @@ _TIER = MappingProxyType({
     "scope-contained": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
         pr_checks pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments
         pr_review_requests repo_status repo_diff repo_file_at_revision repo_unmerged"""),
-    "code-execution": _names("worklink_run worklink_resume spawn_open_code repo_test repo_format"),
+    "code-execution": _names("worklink_run worklink_resume spawn_open_code repo_test repo_format repo_exec"),
     "scoped-with-provenance": _names("""pr_submit_review pr_inline_review_comment pr_comment
         pr_edit_body pr_mark_ready issue_comment pr_rerequest_review unsupported_operation repo_checkout repo_cleanup
         repo_fetch repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase repo_rebase_abort
@@ -1124,7 +1125,7 @@ _RESULT_DOMAIN = MappingProxyType({
     "repository": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
         pr_submit_review pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment pr_rerequest_review
-        repo_checkout repo_fetch repo_status repo_test repo_format repo_diff repo_file_at_revision repo_unmerged repo_delete_paths repo_commit
+        repo_checkout repo_fetch repo_status repo_test repo_format repo_exec repo_diff repo_file_at_revision repo_unmerged repo_delete_paths repo_commit
         repo_merge repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push"""),
 })
 _READABLE_REPOSITORY = _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
@@ -1136,16 +1137,16 @@ _READ_BACKEND = _names("""pr_metadata pr_spec pr_list pr_files pr_diff pr_file_c
 _HEARTBEAT = _names("""worklink_run pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
     pr_comment pr_edit_body pr_mark_ready pr_rerequest_review unsupported_operation package_compare repo_checkout repo_cleanup
-    repo_fetch repo_status repo_test repo_format repo_diff repo_file_at_revision repo_restore_file repo_delete_paths repo_unmerged repo_stage repo_commit repo_merge
+    repo_fetch repo_status repo_test repo_format repo_exec repo_diff repo_file_at_revision repo_restore_file repo_delete_paths repo_unmerged repo_stage repo_commit repo_merge
     repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push""")
 _WRITES = _names("""spawn_open_code worklink_run worklink_resume repo_checkout repo_cleanup
-    repo_fetch repo_test repo_format repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase
+    repo_fetch repo_test repo_format repo_exec repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase
     repo_rebase_abort repo_revert repo_revert_abort repo_push pr_submit_review
     pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment pr_rerequest_review
     tracker_file_work tracker_comment tracker_set_state""")
 _MEMBERSHIPS = MappingProxyType({
     "write_resource_operations": frozenset(_BUILDS),
-    "tainted_writes": _names("repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_rebase repo_revert repo_push repo_test repo_format"),
+    "tainted_writes": _names("repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_rebase repo_revert repo_push repo_test repo_format repo_exec"),
     "standing_review": _names("""pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
         pr_comment pr_edit_body pr_mark_ready pr_rerequest_review repo_checkout repo_cleanup repo_fetch
@@ -1162,7 +1163,7 @@ _ACTIONS = MappingProxyType({
         repo_status repo_diff repo_file_at_revision repo_unmerged unsupported_operation package_compare""")},
     **{name: RepoPRAction.CHECKOUT for name in _names("repo_checkout repo_cleanup repo_fetch")},
     "repo_test": RepoPRAction.TEST,
-    **{name: RepoPRAction.WRITE for name in _names("repo_restore_file repo_stage repo_merge_abort repo_rebase_abort repo_revert_abort")},
+    **{name: RepoPRAction.WRITE for name in _names("repo_restore_file repo_stage repo_merge_abort repo_rebase_abort repo_revert_abort repo_exec")},
     **{name: RepoPRAction.COMMIT for name in _names("repo_delete_paths repo_commit repo_format repo_merge repo_rebase repo_revert")},
     "repo_push": RepoPRAction.PUSH,
     "pr_submit_review": RepoPRAction.PR_REVIEW,

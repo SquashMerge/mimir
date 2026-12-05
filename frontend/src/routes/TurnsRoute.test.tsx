@@ -52,10 +52,14 @@ describe("TurnsRoute", () => {
       ok: true, version: "v1", data: { turns, ...(degraded ? { degraded: true } : {}), error: "secret-canary" }
     });
     renderTurns();
-    await waitFor(() => expect(screen.queryByText("Loading turns")).toBeNull());
-    expect(Boolean(screen.queryByRole("list", { name: "Turns" }))).toBe(turns.length > 0);
-    expect(Boolean(screen.queryByText("No turns match the current filter"))).toBe(!degraded && !turns.length);
-    expect(Boolean(screen.queryByRole("alert"))).toBe(degraded);
+    // Query loading settles before useTurnPages applies the page in its effect.
+    // Wait for the complete state, not that intermediate render.
+    await waitFor(() => {
+      expect(screen.queryByText("Loading turns")).toBeNull();
+      expect(Boolean(screen.queryByRole("list", { name: "Turns" }))).toBe(turns.length > 0);
+      expect(Boolean(screen.queryByText("No turns match the current filter"))).toBe(!degraded && !turns.length);
+      expect(Boolean(screen.queryByRole("alert"))).toBe(degraded);
+    });
     if (degraded) {
       expect(screen.getByRole("alert").textContent).toContain("Turns log could not be read");
       expect(screen.queryByText("live")).toBeNull();
