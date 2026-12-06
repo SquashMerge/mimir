@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc23] — 2026-12-06
+
+- Fix Worklink project sandboxes denying Git and shell access to `/dev/null`, while keeping other device paths and external files write-protected.
+
+- Retry transient and malformed Worklink CI reads with capped backoff within the CI-wait deadline, reporting the failure count and last error only when observation cannot recover.
+
+- Worklink reclaims ignored build outputs from ended retained attempts independently of checkout TTL, supports per-repository output directories, and reports retained disk usage in `worklink config-describe`.
+
+- Fix GitHub remediation events becoming untrusted based on poll order: cache live base refs, reserve the attestation cap for failed or slow reads, and defer unavailable attestations for retry instead of delivering tainted turns.
+
 ## [1.0.0rc22] — 2026-12-06
 
 - Make `repo_exec` a trusted PR-lease shell with light-by-default execution, optional shared heavy admission for builds/tests, output digest auditing, and read-only merge-stage inspection.
