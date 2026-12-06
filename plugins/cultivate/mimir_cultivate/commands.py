@@ -103,7 +103,10 @@ def add_argparse(
     clear_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
     for action in ("release-session", "resume-session", "rearm-session"):
-        recovery_p = worklink_sub.add_parser(action, help="Recover a quiescent retained epic driver.")
+        recovery_p = worklink_sub.add_parser(
+            action, help=("Release a quiescent retained leaf or epic session." if action == "release-session"
+                          else "Recover a quiescent retained epic driver."),
+        )
         recovery_p.add_argument("issue_id", type=int)
         recovery_p.add_argument("--attempt", type=int, required=True)
         recovery_p.add_argument("--confirm-quiescent", action="store_true", required=True)
@@ -601,7 +604,7 @@ def _require_no_active_claim(issue_id: int, run: Runner, chainlink_bin: str) -> 
 def _recover_session(args: argparse.Namespace) -> int:
     import asyncio
     from .worklink.autonomy import chainlink_bin
-    from .worklink.control import _claim_mutex, _runner
+    from .worklink.control import _claim_mutex, _runner, release_worklink_leaf_session
     from .worklink.dispatch_failures import (
         clear_operator_incident, current_failure_record, dispatch_failure_state_dir,
     )
@@ -615,6 +618,11 @@ def _recover_session(args: argparse.Namespace) -> int:
     try:
         if not args.confirm_quiescent:
             raise ValueError("operator_confirmation_required")
+        if args.worklink_action == "release-session" and release_worklink_leaf_session(
+            home, args.issue_id, args.attempt, runner=run, chainlink_bin=binary,
+        ):
+            print(f"worklink #{args.issue_id}: release-session succeeded")
+            return 0
         with _claim_mutex(home):
             _require_no_active_claim(args.issue_id, run, binary)
             records = load_factory_records_for_issue(home, args.issue_id)
