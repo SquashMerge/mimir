@@ -1270,12 +1270,12 @@ def test_tool_attested_resume_renews_lease(tmp_path, monkeypatch):
     assert state.checkout_lease.expires_at.isoformat() == after["expires_at"]
 
 
-@pytest.mark.parametrize("foreign", [False, True])
+@pytest.mark.parametrize("mode", ["same_scope", "rebind", "clean_handoff"])
 @pytest.mark.parametrize("expired", [False, True])
 @pytest.mark.parametrize("accepted", [False, True])
 @pytest.mark.parametrize("pre_turn", [False, True])
 def test_checkout_resume_attests_before_any_persistence(
-    tmp_path, monkeypatch, selected_repo_policy, foreign, expired, accepted, pre_turn,
+    tmp_path, monkeypatch, selected_repo_policy, mode, expired, accepted, pre_turn,
 ):
     import json
     from datetime import UTC, datetime, timedelta
@@ -1291,7 +1291,10 @@ def test_checkout_resume_attests_before_any_persistence(
         raw["expires_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         metadata.write_text(json.dumps(raw))
     before = metadata.read_bytes()
-    scope = replace(old_scope, event_type="pr_ci_failure") if foreign else old_scope
+    scope = old_scope if mode == "same_scope" else replace(old_scope, event_type="pr_ci_failure")
+    if mode == "rebind":
+        # Exercise legacy rebind independently of the clean-retirement path.
+        monkeypatch.setattr(repository, "_reclaim_clean_retained_candidate", lambda *_a, **_kw: False)
     state = RepoReviewState(scope)
     auth = replace(_auth(scope), repo_pr_scope_registry=RepoPRScopeRegistry((state,)), repo_review_state=state)
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
@@ -1302,6 +1305,7 @@ def test_checkout_resume_attests_before_any_persistence(
 
     def attest(context, target, candidate):
         assert metadata.read_bytes() == before
+        assert not (lease.lease_root / repository._RECOVERY_DIRECTORY).exists()
         assert candidate.is_active
         assert candidate.scope_id == scope.scope_id
         assert state.checkout_lease is candidate
@@ -1318,11 +1322,19 @@ def test_checkout_resume_attests_before_any_persistence(
         assert result["status"] == ("checked_out" if accepted else "attestation_refused")
     assert observed
     if accepted:
-        after = json.loads(metadata.read_text())
+        current = state.checkout_lease
+        after = json.loads((current.path / repository._METADATA).read_text())
         assert after["expires_at"] > raw["expires_at"]
         assert after["recovery_id"] != raw["recovery_id"]
         assert after["scope_id"] == scope.scope_id
         assert state.checkout_lease.is_active
+        if mode == "clean_handoff":
+            assert current.path != lease.path and not lease.path.exists()
+            assert not current.recovered
+            assert all(candidate.revoked for candidate in observed)
+            assert state.checkout_recovery_notices == []
+        else:
+            assert current.path == lease.path
     else:
         assert metadata.read_bytes() == before
         assert state.checkout_lease is None
@@ -1351,6 +1363,9 @@ def test_resume_persistence_failure_revokes_tentative_authority(
     monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
     monkeypatch.setattr(forge, "_client", lambda *_: SimpleNamespace())
     monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    # These failures target persistence of the existing lease during resume,
+    # not retirement and creation of a new clean-handoff checkout.
+    monkeypatch.setattr(repository, "_reclaim_clean_retained_candidate", lambda *_a, **_kw: False)
     candidates = []
     published = []
     failures = []

@@ -1009,6 +1009,9 @@ class PolicyRegistry:
                 if (category == SinkCategory.SPAWN and destination == "worklink"
                         and self._selected_first_party(tool.owner)):
                     expected = "worklink_repo"
+                if (name == "scratch_exec" and category == SinkCategory.SHELL_PROCESS
+                        and self._selected_first_party(tool.owner)):
+                    expected = "worklink_scratch"
                 if tool.service_sink_adapter is not None and tool.service_sink_adapter != expected:
                     raise PolicyRegistrationError(f"{tool.owner}: tool {name}: invalid service sink adapter {tool.service_sink_adapter!r}")
                 if tool.profiles and expected is not None and tool.service_sink_adapter is None:
@@ -1094,6 +1097,7 @@ class PolicyRegistry:
                         "shell_profile": self._shell_profiles.get(profile, "scheduler_read_only"),
                         "spawn_workspace": "MIMIR_HOME/MIMIR_FILE_TOOL_ROOTS",
                         "worklink_repo": "WORKLINK_REPO/MIMIR_WORKLINK_REPO",
+                        "worklink_scratch": "worklink:turn-scratch",
                     }[adapter]
                     policies.append(ServiceSinkPolicy(capability, adapter, bound))
                 tier_order = (
@@ -1153,6 +1157,38 @@ class PolicyRegistrar:
         if profile not in self._registry._profiles or self._registry._profiles[profile].owner != self.plugin:
             raise PolicyRegistrationError(f"{self.plugin}: cannot map foreign profile {profile}")
         self._registry.register_shell_profile_mapping(profile, shell_profile, owner=self.plugin)
+
+    def add_service_capability(self, trigger: str, tool: str) -> None:
+        """Let a selected first-party provider expose its tool to a core service."""
+        registry = self._registry
+        registry._writable()
+        registered = registry._tools.get(tool)
+        if (not registry._selected_first_party(self.plugin)
+                or registered is None or registered.owner != self.plugin
+                or registry._principal_owners.get(trigger) != "core"):
+            raise PolicyRegistrationError(f"{self.plugin}: cannot extend service {trigger} with {tool}")
+        principal = registry._principals[trigger]
+        destinations = principal.sink_destinations
+        policies = principal.sink_policies
+        if registered.descriptor.sink_category is not None:
+            from .core import ServiceSinkPolicy
+            from mimir.tool_descriptors import SinkCategory
+
+            # Extending a core service must also install the executable sink
+            # binding. Do not mint arbitrary plugin destinations or adapters.
+            if (tool != "scratch_exec"
+                    or registered.service_sink_adapter != "worklink_scratch"
+                    or registered.descriptor.sink_category != SinkCategory.SHELL_PROCESS
+                    or registered.descriptor.sink_destination != "shell_process"):
+                raise PolicyRegistrationError(f"{self.plugin}: cannot extend service sink {tool}")
+            destinations = tuple(dict.fromkeys((*destinations, "shell_process")))
+            policies = tuple(p for p in policies if p.operation != tool) + (
+                ServiceSinkPolicy(tool, "worklink_scratch", "worklink:turn-scratch"),
+            )
+        registry._principals[trigger] = replace(
+            principal, capabilities=tuple(dict.fromkeys((*principal.capabilities, tool))),
+            sink_destinations=destinations, sink_policies=policies,
+        )
 
     def register_service_principal(self, principal: Any) -> None:
         self._registry.register_service_principal(principal, owner=self.plugin)

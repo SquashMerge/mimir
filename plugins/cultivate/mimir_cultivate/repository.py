@@ -66,6 +66,7 @@ class RepositoryConfig:
     quick_gate_command: str | None = None
     format_command: str | None = None
     format_env: tuple[tuple[str, str], ...] = ()
+    test_timeout_s: int | None = None
 
 
 @dataclass(frozen=True)
@@ -368,6 +369,11 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         test_command = item.get("test_command")
         if test_command is not None and not isinstance(test_command, str):
             raise ValueError(f"{label}.test_command must be a string or null")
+        test_timeout_s = item.get("test_timeout_s")
+        if "test_timeout_s" in item and (
+            type(test_timeout_s) is not int or not 60 <= test_timeout_s <= 10800
+        ):
+            raise ValueError(f"{label}.test_timeout_s must be an integer between 60 and 10800")
         format_command = item.get("format_command")
         if format_command is not None:
             import shlex
@@ -402,7 +408,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
             _parse_absolute_root(item["worklink_base"], f"{label}.worklink_base")
             if "worklink_base" in item else None
         )
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env"}:
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -418,6 +424,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 origin=origin.strip(),
                 base_branch=base_branch.strip(),
                 test_command=test_command,
+                test_timeout_s=test_timeout_s,
                 test_suites=test_suites,
                 worklink_base=worklink_base,
                 review_tests=review_tests,
@@ -3282,6 +3289,106 @@ def _attest_resume_candidate(
             review_state.revoke_checkout_lease(lease)
 
 
+def _reclaim_clean_retained_candidate(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+    review_state: RepoReviewState | None = None,
+    attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    ttl: timedelta = timedelta(hours=2),
+) -> bool:
+    """Retire published-only work, never transfer the prior scope's authority.
+
+    The acquisition caller holds the root lock and has found just one retained
+    lease for this PR. Equality with the recorded head also proves there are no
+    local commits beyond it; the freshly fetched PR head is the publication proof.
+    """
+    from .scheduler import active_pr_checkout_lease_paths
+
+    def active() -> set[Path]:
+        return {p.resolve(strict=False) for p in active_pr_checkout_lease_paths()}
+
+    if (
+        lease.scope_id == scope.scope_id
+        or lease.canonical_repo != scope.canonical_repo
+        or lease.canonical_origin != scope.canonical_origin
+        or lease.source_root.resolve(strict=True) != Path(scope.canonical_root).resolve(strict=True)
+        or lease.owner != scope.principal
+        or lease.pr_number != scope.pr_number
+        or lease.destination_ref != scope.destination_ref
+    ):
+        return False
+    _safe_lease_path(lease.lease_root, lease.path, must_exist=True)
+    _assert_self_contained_checkout(lease.path, runner=runner)
+
+    def clean() -> bool:
+        git_dir = lease.path / ".git"
+        if any((git_dir / name).exists() for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply")):
+            return False
+        head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
+                    "retained PR checkout has no HEAD").lower()
+        published = _run(
+            runner, ["git", "-C", str(lease.path), "rev-parse", "--verify",
+                     f"{PUBLISHED_HEAD_REF}^{{commit}}"],
+            "retained PR checkout has no publication proof",
+        ).lower()
+        if not (head == lease.head_sha.lower() == published == scope.observed_head_sha.lower()):
+            return False
+        return not _run(
+            runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1",
+                     "--untracked-files=all", "--ignored"],
+            "retained PR checkout status inspection failed",
+        )
+
+    if lease.path.resolve() in active() or _pending_pr_checkout_job(lease) or not clean():
+        return False
+    # An interrupted rebase normally detaches HEAD. Leave it to the existing
+    # abort-only recovery path before requiring an ordinary attached PR branch.
+    if (
+        _retained_branch(lease.path, runner) != scope.head_ref
+        or _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
+                "retained PR checkout has no origin") != scope.canonical_origin
+    ):
+        return False
+    _run(runner, ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
+                  scope.checkout_ref or scope.destination_ref],
+         "PR head fetch failed before clean lease reclamation")
+    remote_head = _run(
+        runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        "PR head unavailable before clean lease reclamation",
+    ).lower()
+    if remote_head != scope.observed_head_sha.lower():
+        return False
+    if attest_resume is not None:
+        # Reclamation must not bypass the caller's trust/admission check.
+        # Verify against the untouched prior metadata, without persisting a
+        # rebind or carrying this tentative authority into the fresh checkout.
+        candidate = replace(
+            lease, scope_id=scope.scope_id, scope_base_sha=scope.observed_base_sha.lower(),
+            expires_at=datetime.now(UTC) + ttl, action_scope=replace(scope),
+        )
+        try:
+            _attest_resume_candidate(
+                candidate, scope, remote_head, review_state, attest_resume, prior=lease,
+            )
+        finally:
+            candidate.revoke()
+    bundle = _preserve_checkout_head(lease, remote_head, runner)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    # This verified snapshot contains no work to restore. Keep the bundle and
+    # old scope for inspection, but do not strand it or schedule a recovery wake.
+    record = _read_recovery_record(bundle, lease.lease_root)
+    _write_recovery_record(bundle.with_suffix(".json"), {
+        **record, "consumed": True, "wake_pending": False,
+    })
+    if not clean():
+        raise RuntimeError("retained PR checkout changed during clean lease reclamation")
+    try:
+        _reclaim_tombstone(lease, active, lambda _step: None)
+    except _LeaseBecameActive as exc:
+        raise RuntimeError("live PR checkout lease cannot be reclaimed") from exc
+    lease.revoke()
+    return True
+
+
 def _reclaim_changed_base_candidate(
     lease: PRCheckoutLease, scope: RepoPRActionScope, head: str, *, runner: Runner,
     notices: list[dict[str, str]] | None,
@@ -3686,6 +3793,7 @@ def acquire_pr_checkout_lease(
         prefix = f"{scope.scope_id[:16]}-"
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
+        retained_pr_paths: list[Path] = []
         for path in sorted(root.iterdir()):
             if path.name.startswith(".") or not path.is_dir() or path.is_symlink():
                 continue
@@ -3699,9 +3807,8 @@ def acquire_pr_checkout_lease(
                 if path.name.startswith(prefix):
                     raise RuntimeError("PR checkout lease recovery metadata is invalid")
                 continue
-            same_pr = (
+            same_pr_identity = (
                 raw.get("canonical_repo") == scope.canonical_repo
-                and raw.get("owner") == owner
                 and (
                     raw.get("pr_number") == scope.pr_number
                     or (
@@ -3710,6 +3817,9 @@ def acquire_pr_checkout_lease(
                     )
                 )
             )
+            if same_pr_identity:
+                retained_pr_paths.append(path)
+            same_pr = same_pr_identity and raw.get("owner") == owner
             # Inspect before any recovery, rebind, expiry renewal or divergent
             # cleanup can turn another turn's draft into this turn's authority.
             if (path / _RECLAMATION_METADATA).exists():
@@ -3726,10 +3836,6 @@ def acquire_pr_checkout_lease(
                         "pr_checkout_lease_retained", scope, [(path, "<unverifiable>")],
                     )
                     continue
-                _dispose_prior_turn_draft(
-                    _lease_from_recorded_metadata(path, root), scope, runner,
-                    review_state.checkout_recovery_notices if review_state else None,
-                )
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
@@ -3737,6 +3843,21 @@ def acquire_pr_checkout_lease(
                 raise RuntimeError(f"PR checkout lease recovery scope mismatch at {path}")
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
+        # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
+        # before draft disposition or rebind can change the evidence.
+        if (
+            len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
+            and _reclaim_clean_retained_candidate(
+                foreign_leases[0], scope, runner=runner, review_state=review_state,
+                attest_resume=attest_resume, ttl=ttl,
+            )
+        ):
+            foreign_leases = []
+        for path in [*paths, *(lease.path for lease in foreign_leases)]:
+            _dispose_prior_turn_draft(
+                _lease_from_recorded_metadata(path, root), scope, runner,
+                review_state.checkout_recovery_notices if review_state else None,
+            )
         candidates = [
             (path, _retained_candidate_head(
                 path, scope, root=root, owner=owner, runner=runner,
@@ -6482,7 +6603,11 @@ def _configured_command(
         suites = record.test_suites if record is not None else ()
         legacy = not suites
         if legacy or (record.test_command is not None and not any(s.default for s in suites)):
-            suites = (RepositoryTestSuite("default", command, default=True), *suites)
+            timeout_s = record.test_timeout_s if record is not None else None
+            suites = (RepositoryTestSuite(
+                "default", command, default=True,
+                timeout_s=timeout_s if timeout_s is not None else 1800,
+            ), *suites)
         default = next((s for s in suites if s.default), None)
         if suite is not None:
             matches = [s for s in suites if s.name == suite]
@@ -9457,7 +9582,10 @@ async def _exec_in_lease(
     record = RepositoryInventory.load(Path(home) / "repositories.yaml").repository(state.repo)
     if record is None or (not review and record.mode != "rw"):
         raise GitRefusal("exec_not_configured", "repo_exec requires a configured repository (writable for live execution)")
-    limit = min(timeout_s, max((suite.timeout_s for suite in record.test_suites), default=_TIMEOUT_SECONDS))
+    suite_timeouts = [suite.timeout_s for suite in record.test_suites]
+    if record.test_timeout_s is not None:
+        suite_timeouts.append(record.test_timeout_s)
+    limit = min(timeout_s, max(suite_timeouts, default=_TIMEOUT_SECONDS))
     config = WorklinkConfig.load(Path(home) / "worklink.yaml")
     toolchain = dict(config.backend_settings.get("opencode", {}).get("test_env", {}))
     from .worklink.backends.opencode import validate_test_env
@@ -9668,7 +9796,7 @@ async def _format_in_lease(
         environment["UV_OFFLINE"] = "1"
         scrubber = SensitiveMaterialScrubber(checkout=root, source_paths=(home, temporary))
         command = _remap_command(root, leg.command)
-        timeout = _TIMEOUT_SECONDS
+        timeout = record.test_timeout_s if record.test_timeout_s is not None else _TIMEOUT_SECONDS
         if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
             raise GitRefusal("format_config_invalid", "formatter command or environment contains a controller path")
         capability = _PRFormatterCheckout(state)

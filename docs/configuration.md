@@ -695,6 +695,7 @@ repositories:
     origin: https://github.com/owner/service.git
     base_branch: trunk
     test_command: npm test
+    test_timeout_s: 5400  # Optional; implicit default suite otherwise uses 1800s.
 allowed_roots:
   - root: /benchmark
     mode: rw
@@ -766,6 +767,14 @@ lint suite). `repo_review` shell access remains read-only and `repo_test`
 continues to use disposable snapshots.
 
 #### Repository Test Suites
+
+Set repository-level `test_timeout_s` next to `test_command` to change the
+implicit `default` suite's timeout. It must be an integer from 60 to 10800
+seconds inclusive; booleans, strings, fractional values and null are rejected.
+It also sets `repo_format`'s run timeout and participates in `repo_exec`'s
+maximum configured suite cap. Declared suites keep their own `timeout_s`.
+Omitting it leaves existing timeout behavior unchanged. Cultivate setup preserves
+this operator-maintained key, including reruns with `--test-command` or `--force`.
 
 Each repository can declare `test_suites` (default `[]`) in
 `repositories.yaml`. Each entry uses the `RepositoryTestSuite` fields:

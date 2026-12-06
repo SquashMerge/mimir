@@ -280,7 +280,8 @@ def test_selected_provider_registers_its_coding_resources() -> None:
         core_runtime_names("coding")
     coding = {"spawn_open_code", "worklink_run", "worklink_resume"} | repository | forge | packages
     assert len(coding) == 47
-    owned = coding | TRACKER_TOOL_NAMES
+    # Scratch execution is provider-owned but does not require a coding workspace.
+    owned = coding | TRACKER_TOOL_NAMES | {"scratch_exec"}
     assert len(TRACKER_TOOL_NAMES) == 3
     assert {name for name, tool in manager.policy.tools.items() if tool.owner == "cultivate"} == owned
     assert owned.isdisjoint(core_policy_registry().tools)

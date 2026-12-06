@@ -34,7 +34,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v27-review-exec"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v28-scratch-shell"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -577,6 +577,35 @@ class WorkerClient:
             self._launch_op = "launch_repo_exec"
         if getattr(checkout, "_pr_review_exec", False):
             self._launch_op = "launch_review_exec"
+
+    @classmethod
+    def for_scratch(cls, identifier: str) -> WorkerClient:
+        from .scratch_worker import scratch_path
+
+        # Reuse the path-launch wire shape; these fixed coordinates are not a
+        # PR identity or a grant. Only the UUID scratch path selects a workspace.
+        client = cls.for_path_checkout(
+            scratch_path(identifier), issue_id=1, attempt=1,
+            run_uid=identities.get_identities().worklink_uid,
+        )
+        client._launch_op = "launch_scratch"
+        return client
+
+    def delete_scratch(self) -> None:
+        if self._launch_op != "launch_scratch":
+            raise ValueError("scratch deletion requires a scratch client")
+        request = {
+            "version": 1, "op": "delete_scratch", "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "path": str(self.path_checkout),
+        }
+        sock = self._connect(120)
+        try:
+            sock.send(json.dumps(request).encode())
+            response = json.loads(sock.recv(4096))
+        finally:
+            sock.close()
+        if response != {"status": "deleted", "path": str(self.path_checkout)}:
+            raise RuntimeError("scratch deletion failed")
 
     @classmethod
     def for_path_checkout(
