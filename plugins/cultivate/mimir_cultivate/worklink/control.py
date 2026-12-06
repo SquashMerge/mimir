@@ -544,6 +544,65 @@ def clear_worklink_leaf_state(
         run_state_path(home, issue_id).unlink()
 
 
+def release_worklink_leaf_session(
+    home: Path, issue_id: int, attempt: int, *, runner: Runner, chainlink_bin: str,
+) -> bool:
+    """Release a retained daemon leaf, or return False for the epic path.
+
+    Runs and reattachments hold the per-issue kernel lease for their entire
+    lifetime, including before claim publication. Acquiring it proves no owning
+    controller remains and fences a replacement until session AND claim cleanup
+    finish. This is also the liveness fence used by orphan-claim reconciliation.
+    Unknown/unsafe lease state fails closed; heartbeat expiry is an extra guard,
+    not a substitute for this process-lifetime proof.
+    """
+    from .claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
+    from .run_state import run_state_path
+    from .worker_client import WorkerClient
+    from .identities import get_identities
+
+    with factory_issue_resource_lock(home, issue_id) as acquired:
+        if not acquired:
+            raise ValueError("issue has a live run (or owner liveness is unknown)")
+        with _claim_mutex(home):
+            path = run_state_path(home, issue_id)
+            try:
+                payload = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return False
+            state = WorklinkRunState.from_json(json.loads(payload))
+            if (state.issue_id != issue_id or state.attempt != attempt
+                    or state.backend == "feature_factory" or state.compute_name != "opencode_daemon"
+                    or state.handle_substrate != "opencode_daemon"
+                    or not state.checkout or load_factory_records_for_issue(home, issue_id)):
+                raise ValueError("retained leaf attempt or session binding invalid")
+            claims = ChainlinkClaims(
+                agent_id="operator", chainlink_bin=chainlink_bin, runner=runner, home_path=home,
+            )
+            token = _CLAIM_CRITICAL_SECTION.set(True)
+            try:
+                claim = claims.claim_for_session_release(issue_id, attempt)
+                client = WorkerClient.for_path_checkout(
+                    Path(state.checkout), issue_id=issue_id, attempt=attempt,
+                    run_uid=get_identities().worklink_uid,
+                )
+                handle = LaunchHandle(
+                    "opencode_daemon", state.opencode_session_id,
+                    opencode_session_id=state.opencode_session_id,
+                    launch_generation=state.launch_generation,
+                )
+                # The executor must still verify session/descendant retirement.
+                # Its durable retirement witness makes partial cleanup retryable.
+                asyncio.run(client.session_release(handle))
+                if claim is not None and not claims.release_issue(issue_id):
+                    raise RuntimeError("session released but claim release failed; retry release-session")
+                path.unlink()
+            finally:
+                _CLAIM_CRITICAL_SECTION.reset(token)
+    # Keep the checkout, preserved refs, evidence and operator incident untouched.
+    return True
+
+
 def stop_worklink(
     home: Path,
     issue_id: int,

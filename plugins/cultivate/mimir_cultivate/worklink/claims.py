@@ -981,6 +981,29 @@ class ChainlinkClaims:
         result = self._run("locks", "release", str(issue_id), check=False)
         return result.returncode == 0
 
+    def claim_for_session_release(self, issue_id: int, attempt: int) -> ClaimRecord | None:
+        """Validate a retained claim under the issue lease AND claim mutex.
+
+        The caller must first exclude a live controller with the same kernel
+        lease used by orphan-lock reconciliation. A stopped heartbeat alone is
+        never proof of a dead owner. Do not steal locks or re-arm labels here.
+        """
+        locks = self._reconciliation_locks(self._run("locks", "list", "--json"))
+        lock = locks.get(issue_id)
+        if lock is None:
+            return None
+        if lock.get("agent_id") != WORKLINK_LOCK_CLAIMANT:
+            raise ValueError("retained claim has another or unknown claimant")
+        latest = None
+        for candidate in claim_records_from_comments(self._issue_comments(issue_id, strict=True)):
+            if candidate.issue_id == issue_id and (latest is None or _claim_is_newer(candidate, latest)):
+                latest = candidate
+        if latest is None or latest.attempt != attempt:
+            raise ValueError("retained claim attempt mismatch or missing")
+        if not latest.is_stale(self.clock(), timedelta(seconds=self.duplicate_freshness_s)):
+            raise ValueError("retained claim heartbeat is fresh")
+        return latest
+
     def _earlier_ci_slot_waiter(self, issue_id: int) -> bool:
         """Use the ready poller's ascending issue-id order for pending repairs."""
         if self.home_path is None:
