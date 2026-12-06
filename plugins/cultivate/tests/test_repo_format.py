@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -27,7 +28,7 @@ from mimir_cultivate import repository
 from mimir_cultivate.contained_execution import CollectedExecutionResult
 from mimir_cultivate.policy import RepoPRAction
 from mimir_cultivate.worklink import format_worker, worker_client, worker_exec
-from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
+from tests.test_repo_tools import _fixture_git_env, _git, _history_runtime, _repo_scope_and_state
 
 
 @pytest.fixture(autouse=True)
@@ -297,7 +298,65 @@ def test_repo_format_configuration_accepts_cargo_and_leg_environment(tmp_path, m
     assert dict(record.format_env)["MIMIR_PLUGINS"] == "cultivate"
 
 
-@pytest.mark.parametrize("bad", ["parent", "inode", "issue", "git_directory", "metadata", "expiry"])
+@pytest.mark.parametrize("transition", ["resume", "rebind"])
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
+def test_repo_format_worker_accepts_resumed_or_rebound_lease(
+    tmp_path, monkeypatch, transition, operation,
+):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    original = state.checkout_lease
+    identity = (original.path.stat().st_dev, original.path.stat().st_ino)
+    runner = lambda args: subprocess.run(
+        args, capture_output=True, text=True, env=_fixture_git_env(),
+    )
+    if transition == "resume":
+        lease = repository.recover_pr_checkout_lease(
+            original.path, scope, owner=scope.principal, lease_root=original.lease_root,
+            review_state=state, runner=runner,
+        )
+        assert lease.scope_id == original.scope_id
+    else:
+        scope = replace(scope, event_type="pr_ci_failure")
+        assert scope.scope_id != original.scope_id
+        monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+        lease, _ = repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=original.lease_root,
+            review_state=repository.RepoReviewState(scope), runner=runner,
+        )
+        assert lease.scope_id == scope.scope_id
+    assert lease.path == original.path
+    assert lease.recovery_id != original.recovery_id
+    assert (lease.path.stat().st_dev, lease.path.stat().st_ino) == identity
+    record = json.loads((lease.path / repository._METADATA).read_text())
+    assert record["scope_id"] == lease.scope_id
+    assert record["recovery_id"] == lease.recovery_id
+    assert lease.path.name != f'{record["scope_id"][:16]}-{record["recovery_id"]}'
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    (lease.path / ".git").chmod(0o700)
+    (lease.path / repository._METADATA).chmod(0o600)
+    fd = os.open(lease.path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert format_worker.validate_format_checkout(fd, dict(
+            device=identity[0], inode=identity[1], issue=7, attempt=1, op=operation,
+        )) == lease.lease_root
+        assert stat.S_IMODE((lease.path / ".git").stat().st_mode) == (
+            0o755 if operation == "launch_repo_exec" else 0o700
+        )
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("bad", [
+    "root_missing", "root_relative", "directory_type", "device", "inode", "directory_owner",
+    "parent", "name", "attempt", "issue_type", "issue_zero", "issue",
+    "git_owner", "git_group_writable", "git_world_writable",
+    "metadata_type", "metadata_size", "metadata_owner",
+    "metadata_group_writable", "metadata_world_writable",
+    "path", "lease_root", "expiry",
+])
 @pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
 def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad, operation):
     _, _, scope, state = _repo_scope_and_state(tmp_path)
@@ -306,31 +365,87 @@ def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad, o
     monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
         mimir_uid=os.getuid(), worklink_gid=os.getgid(),
     ))
-    capability = repository._PRFormatterCheckout(state)
-    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1, op=operation)
     (lease.path / ".git").chmod(0o700)
     (lease.path / repository._METADATA).chmod(0o600)
-    if bad == "parent":
+    path = lease.path
+    record = json.loads((path / repository._METADATA).read_text())
+    expected = "formatter checkout is not the exact PR lease"
+    if bad.startswith("root_"):
+        # Without the configuration guard, either value resolves to the valid
+        # root: later path checks must not mask removal of this guard.
+        if bad == "root_missing":
+            monkeypatch.chdir(lease.lease_root)
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", (
+            "" if bad == "root_missing" else os.path.relpath(lease.lease_root)
+        ))
+        expected = "formatter PR lease root is not configured"
+    elif bad == "parent":
         monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(tmp_path))
-    elif bad == "inode":
-        request["inode"] += 1
-    elif bad == "issue":
-        request["issue"] += 1
-    elif bad == "metadata":
-        (lease.path / repository._METADATA).chmod(0o666)
-    elif bad == "git_directory":
-        (lease.path / ".git").chmod(0o777)
+        record["lease_root"] = str(tmp_path)
+    elif bad == "name":
+        path = lease.path.with_name("not-a-lease")
+        lease.path.rename(path)
+        record["path"] = str(path)
+    elif bad in {"path", "lease_root"}:
+        record[bad] = str(tmp_path / "other")
+        expected = "formatter lease identity is mismatched"
     elif bad == "expiry":
-        path = lease.path / repository._METADATA
-        record = json.loads(path.read_text())
         record["expires_at"] = "2000-01-01T00:00:00+00:00"
-        path.write_text(json.dumps(record))
+        expected = "formatter lease expired at 2000-01-01T00:00:00\\+00:00"
+    (path / repository._METADATA).write_text(json.dumps(record))
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        expected = "lease expired at 2000-01-01T00:00:00\\+00:00" if bad == "expiry" else None
+        observed = os.fstat(fd)
+        request = dict(device=observed.st_dev, inode=observed.st_ino, issue=7, attempt=1, op=operation)
+        if bad in {"device", "inode", "attempt", "issue"}:
+            request[bad] += 1
+            if bad == "issue":
+                expected = "formatter lease identity is mismatched"
+        elif bad == "issue_type":
+            # bool compares equal to int: keep the metadata equal so that only
+            # the request's strict type guard rejects this otherwise-valid pair.
+            request["issue"] = True
+            record["pr_number"] = True
+            (path / repository._METADATA).write_text(json.dumps(record))
+        elif bad == "issue_zero":
+            request["issue"] = 0
+            record["pr_number"] = 0
+            (path / repository._METADATA).write_text(json.dumps(record))
+        if bad.startswith("git_"):
+            expected = "formatter Git directory is not controller-owned"
+        elif bad.startswith("metadata_"):
+            expected = "formatter lease metadata is not controller-owned"
+        if bad.endswith("_writable"):
+            target = path / (".git" if bad.startswith("git_") else repository._METADATA)
+            target.chmod(target.stat().st_mode | (0o020 if "_group_" in bad else 0o002))
+        if bad in {"directory_type", "directory_owner", "git_owner",
+                   "metadata_type", "metadata_size", "metadata_owner"}:
+            target = path if bad.startswith("directory_") else path / (
+                ".git" if bad.startswith("git_") else repository._METADATA
+            )
+            target_stat = target.stat()
+            original_fstat = os.fstat
+
+            def altered_fstat(received_fd):
+                result = original_fstat(received_fd)
+                if (result.st_dev, result.st_ino) != (target_stat.st_dev, target_stat.st_ino):
+                    return result
+                fields = {name: getattr(result, name) for name in dir(result) if name.startswith("st_")}
+                if bad.endswith("_owner"):
+                    fields["st_uid"] += 1
+                elif bad.endswith("_type"):
+                    fields["st_mode"] = (
+                        stat.S_IFREG if bad == "directory_type" else stat.S_IFDIR
+                    ) | stat.S_IMODE(result.st_mode)
+                else:
+                    fields["st_size"] = 65537
+                return SimpleNamespace(**fields)
+
+            monkeypatch.setattr(format_worker.os, "fstat", altered_fstat)
         with pytest.raises(RuntimeError, match=expected):
-            format_worker.validate_format_checkout(capability._fd, request)
+            format_worker.validate_format_checkout(fd, request)
     finally:
-        capability.close()
+        os.close(fd)
 
 
 @pytest.mark.parametrize("denied", ["outside", "metadata", "git_directory", "ipv4", "ipv6", "unix"])
