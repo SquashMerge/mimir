@@ -316,6 +316,9 @@ def test_repo_format_worker_accepts_resumed_or_rebound_lease(
         )
         assert lease.scope_id == original.scope_id
     else:
+        # Clean retained leases are reclaimed into a fresh directory. Preserve
+        # an unpublished repair so this exercises the actual in-place rebind.
+        _git(original.path, "commit", "--allow-empty", "-qm", "unpublished repair")
         scope = replace(scope, event_type="pr_ci_failure")
         assert scope.scope_id != original.scope_id
         monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
