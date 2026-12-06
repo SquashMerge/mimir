@@ -3282,6 +3282,87 @@ def _attest_resume_candidate(
             review_state.revoke_checkout_lease(lease)
 
 
+def _reclaim_clean_retained_candidate(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+) -> bool:
+    """Retire published-only work, never transfer the prior scope's authority.
+
+    The acquisition caller holds the root lock and has found just one retained
+    lease for this PR. Equality with the recorded head also proves there are no
+    local commits beyond it; the freshly fetched PR head is the publication proof.
+    """
+    from .scheduler import active_pr_checkout_lease_paths
+
+    def active() -> set[Path]:
+        return {p.resolve(strict=False) for p in active_pr_checkout_lease_paths()}
+
+    if (
+        lease.scope_id == scope.scope_id
+        or lease.canonical_repo != scope.canonical_repo
+        or lease.canonical_origin != scope.canonical_origin
+        or lease.source_root.resolve(strict=True) != Path(scope.canonical_root).resolve(strict=True)
+        or lease.owner != scope.principal
+        or lease.pr_number != scope.pr_number
+        or lease.destination_ref != scope.destination_ref
+    ):
+        return False
+    _safe_lease_path(lease.lease_root, lease.path, must_exist=True)
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    if (
+        _retained_branch(lease.path, runner) != scope.head_ref
+        or _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
+                "retained PR checkout has no origin") != scope.canonical_origin
+    ):
+        return False
+
+    def clean() -> bool:
+        git_dir = lease.path / ".git"
+        if any((git_dir / name).exists() for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply")):
+            return False
+        head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
+                    "retained PR checkout has no HEAD").lower()
+        published = _run(
+            runner, ["git", "-C", str(lease.path), "rev-parse", "--verify",
+                     f"{PUBLISHED_HEAD_REF}^{{commit}}"],
+            "retained PR checkout has no publication proof",
+        ).lower()
+        if not (head == lease.head_sha.lower() == published == scope.observed_head_sha.lower()):
+            return False
+        return not _run(
+            runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1",
+                     "--untracked-files=all", "--ignored"],
+            "retained PR checkout status inspection failed",
+        )
+
+    if lease.path.resolve() in active() or _pending_pr_checkout_job(lease) or not clean():
+        return False
+    _run(runner, ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
+                  scope.checkout_ref or scope.destination_ref],
+         "PR head fetch failed before clean lease reclamation")
+    remote_head = _run(
+        runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        "PR head unavailable before clean lease reclamation",
+    ).lower()
+    if remote_head != scope.observed_head_sha.lower():
+        return False
+    bundle = _preserve_checkout_head(lease, remote_head, runner)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    # This verified snapshot contains no work to restore. Keep the bundle and
+    # old scope for inspection, but do not strand it or schedule a recovery wake.
+    record = _read_recovery_record(bundle, lease.lease_root)
+    _write_recovery_record(bundle.with_suffix(".json"), {
+        **record, "consumed": True, "wake_pending": False,
+    })
+    if not clean():
+        raise RuntimeError("retained PR checkout changed during clean lease reclamation")
+    try:
+        _reclaim_tombstone(lease, active, lambda _step: None)
+    except _LeaseBecameActive as exc:
+        raise RuntimeError("live PR checkout lease cannot be reclaimed") from exc
+    lease.revoke()
+    return True
+
+
 def _reclaim_changed_base_candidate(
     lease: PRCheckoutLease, scope: RepoPRActionScope, head: str, *, runner: Runner,
     notices: list[dict[str, str]] | None,
@@ -3686,6 +3767,7 @@ def acquire_pr_checkout_lease(
         prefix = f"{scope.scope_id[:16]}-"
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
+        retained_pr_paths: list[Path] = []
         for path in sorted(root.iterdir()):
             if path.name.startswith(".") or not path.is_dir() or path.is_symlink():
                 continue
@@ -3699,9 +3781,8 @@ def acquire_pr_checkout_lease(
                 if path.name.startswith(prefix):
                     raise RuntimeError("PR checkout lease recovery metadata is invalid")
                 continue
-            same_pr = (
+            same_pr_identity = (
                 raw.get("canonical_repo") == scope.canonical_repo
-                and raw.get("owner") == owner
                 and (
                     raw.get("pr_number") == scope.pr_number
                     or (
@@ -3710,6 +3791,9 @@ def acquire_pr_checkout_lease(
                     )
                 )
             )
+            if same_pr_identity:
+                retained_pr_paths.append(path)
+            same_pr = same_pr_identity and raw.get("owner") == owner
             # Inspect before any recovery, rebind, expiry renewal or divergent
             # cleanup can turn another turn's draft into this turn's authority.
             if (path / _RECLAMATION_METADATA).exists():
@@ -3726,10 +3810,6 @@ def acquire_pr_checkout_lease(
                         "pr_checkout_lease_retained", scope, [(path, "<unverifiable>")],
                     )
                     continue
-                _dispose_prior_turn_draft(
-                    _lease_from_recorded_metadata(path, root), scope, runner,
-                    review_state.checkout_recovery_notices if review_state else None,
-                )
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
@@ -3737,6 +3817,18 @@ def acquire_pr_checkout_lease(
                 raise RuntimeError(f"PR checkout lease recovery scope mismatch at {path}")
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
+        # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
+        # before draft disposition or rebind can change the evidence.
+        if (
+            len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
+            and _reclaim_clean_retained_candidate(foreign_leases[0], scope, runner=runner)
+        ):
+            foreign_leases = []
+        for path in [*paths, *(lease.path for lease in foreign_leases)]:
+            _dispose_prior_turn_draft(
+                _lease_from_recorded_metadata(path, root), scope, runner,
+                review_state.checkout_recovery_notices if review_state else None,
+            )
         candidates = [
             (path, _retained_candidate_head(
                 path, scope, root=root, owner=owner, runner=runner,

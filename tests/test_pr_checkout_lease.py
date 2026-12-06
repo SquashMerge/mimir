@@ -2700,7 +2700,7 @@ def test_acquire_refuses_second_live_scope_for_same_target(
     assert len([path for path in lease_root.iterdir() if path.is_dir()]) == 1
 
 
-def test_acquire_reuses_ended_scope_for_same_target(
+def test_acquire_reclaims_clean_ended_scope_for_same_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2724,14 +2724,16 @@ def test_acquire_reuses_ended_scope_for_same_target(
         scope, owner=scope.principal, lease_root=lease_root,
     )
 
-    assert resumed.path == first.path
+    assert resumed.path != first.path and not first.path.exists()
     assert candidates == ()
     assert resumed.scope_id == scope.scope_id
-    assert len([path for path in lease_root.iterdir() if path.is_dir()]) == 1
+    assert len([
+        path for path in lease_root.iterdir() if path.is_dir() and not path.name.startswith(".")
+    ]) == 1
 
 
 @pytest.mark.parametrize("failure", ["network failure", "unknown pull request", "ambiguous response"])
-def test_acquire_keeps_foreign_lease_when_live_head_cannot_be_observed(
+def test_acquire_keeps_unpublished_foreign_lease_when_live_head_cannot_be_observed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
@@ -2743,6 +2745,7 @@ def test_acquire_keeps_foreign_lease_when_live_head_cannot_be_observed(
     first = create_pr_checkout_lease(
         first_scope, owner=first_scope.principal, lease_root=lease_root,
     )
+    _git(first.path, "commit", "--allow-empty", "-qm", "unpublished repair")
 
     class UnobservableForge:
         def get_pull_request_snapshot(self, _repository: str, _number: int):
@@ -2760,7 +2763,7 @@ def test_acquire_keeps_foreign_lease_when_live_head_cannot_be_observed(
         lambda _repository: UnobservableForge(),
     )
 
-    with pytest.raises(RuntimeError, match="include another scope"):
+    with pytest.raises(RuntimeError, match="unpublished_own_commits"):
         acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=lease_root)
 
     assert first.path.is_dir()

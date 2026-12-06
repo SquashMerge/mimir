@@ -1,0 +1,1 @@
+- Reclaim a sole, inactive PR checkout lease immediately for a new scope when its recorded, local, and published heads match and it has no edits or interrupted Git operation, preserving a recovery bundle without raising an operator alert.
