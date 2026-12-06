@@ -275,11 +275,18 @@ async def test_repo_review_exec_refuses_untrusted_or_expired_authority(review_ex
     assert list(live.snapshots.iterdir()) == []
 
 
+@pytest.mark.parametrize("configured_timeout", [None, 60, 5400])
 @pytest.mark.asyncio
-async def test_repo_review_exec_policy_and_readonly_repository(review_exec, monkeypatch):
+async def test_repo_review_exec_policy_and_readonly_repository(review_exec, monkeypatch, configured_timeout):
     live = review_exec
     config = live.home / "repositories.yaml"
-    config.write_text(config.read_text().replace("mode: rw", "mode: ro"))
+    inventory = yaml.safe_load(config.read_text())
+    record = inventory["repositories"][0]
+    record.update(mode="ro", test_command="true", test_suites=[])
+    if configured_timeout is not None:
+        record["test_timeout_s"] = configured_timeout
+    config.write_text(yaml.safe_dump(inventory))
+    expected_timeout = 1800 if configured_timeout is None else configured_timeout
     decision = access_control.ToolRegistry().authorize_tool(
         "repo_exec", live.runtime.context, enforce=True,
         arguments={"repository": "owner/repo", "pull_request": 7, "argv": ["true"]},
@@ -293,10 +300,12 @@ async def test_repo_review_exec_policy_and_readonly_repository(review_exec, monk
         assert not denied.allowed, (tool, denied)
 
     async def transport(*args, **kwargs):
+        assert kwargs["timeout_s"] == expected_timeout
         return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0, True)
 
     monkeypatch.setattr(repository, "execute_contained", transport)
-    assert (await invoke(live))["ok"]
+    result = await invoke(live, timeout_s=10000)
+    assert result["ok"] and result["timeout_s"] == expected_timeout
 
 
 @pytest.mark.parametrize("bad", ["live_lease", "other_root", "inode"])
@@ -450,6 +459,46 @@ def lease_job(live_exec, monkeypatch, request):
         patch_admission=patch_admission,
         action=RepoPRAction.WRITE if request.param.startswith("repo_exec") else RepoPRAction.COMMIT,
     )
+
+
+@pytest.mark.parametrize("configured_timeout", [None, 60, 5400])
+@pytest.mark.parametrize("declared_suite", [False, True])
+@pytest.mark.parametrize("requested_timeout", [300, 100000])
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_default_test_timeout(
+    lease_job, monkeypatch, configured_timeout, declared_suite, requested_timeout,
+):
+    job = lease_job
+    path = job.live.home / "repositories.yaml"
+    config = yaml.safe_load(path.read_text())
+    record = config["repositories"][0]
+    record["test_command"] = "true"
+    record["test_suites"] = (
+        [{"name": "lint", "command": "true", "timeout_s": 120}] if declared_suite else []
+    )
+    if configured_timeout is not None:
+        record["test_timeout_s"] = configured_timeout
+    path.write_text(yaml.safe_dump(config))
+    if job.tool.startswith("repo_exec"):
+        limits = ([120] if declared_suite else []) + (
+            [configured_timeout] if configured_timeout is not None else []
+        )
+        expected = min(requested_timeout, max(limits, default=1800))
+    else:
+        expected = 1800 if configured_timeout is None else configured_timeout
+    budgets = []
+
+    async def transport(argv, capability, env, projections, **options):
+        capability.verify(capability.path)
+        budgets.append(options["timeout_s"])
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    result = await job.call(timeout_s=requested_timeout)
+    assert result["ok"]
+    assert budgets == [expected]
+    if job.tool.startswith("repo_exec"):
+        assert result["timeout_s"] == expected
 
 
 @pytest.mark.asyncio

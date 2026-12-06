@@ -1377,6 +1377,48 @@ def test_setup_env_renders_factory_identity_from_bot_login(setup_environment):
     assert "compose.env" in compose["services"]["agent"]["env_file"]
 
 
+def test_setup_test_command_preserves_operator_test_timeout(setup_environment, tmp_path):
+    deploy, args, state, calls, invoke = setup_environment
+    parser = argparse.ArgumentParser()
+    installer.add_argparse(parser.add_subparsers())
+    parsed = parser.parse_args(["cultivate", "setup", "--test-command", "./tools/verify"])
+    args.test_command = parsed.test_command
+    home = tmp_path / "agent-home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+
+    def provision_inventory():
+        invoke()  # Generate the actual manifest/program; Docker is fixture-mocked.
+        manifest = json.loads((deploy / "manifest.json").read_text())
+        assert manifest["test"] == args.test_command
+        program = (deploy / "provision.py").read_text()
+        # Execute the real inventory merge without the unrelated live provisioning.
+        merge = program[program.index("inventory = home / 'repositories.yaml'"):
+                        program.index("changed = _provision_worklink(home, entry")]
+        exec(compile(merge, "provision-inventory.py", "exec"), {
+            "home": home, "repo": repo, "m": manifest, "changed": False,
+            "origin": "https://github.com/org/repo.git", "Path": Path, "yaml": yaml,
+        })
+
+    provision_inventory()
+    path = home / "repositories.yaml"
+    inventory = yaml.safe_load(path.read_text())
+    inventory["repositories"][0]["test_timeout_s"] = 5400
+    path.write_text(yaml.safe_dump(inventory, sort_keys=False))
+    for _ in range(2):
+        provision_inventory()
+        assert yaml.safe_load(path.read_text()) == inventory
+    # Forced reconciliation may change the setup-owned command, not the timeout.
+    args.force = True
+    args.test_command = "npm run verify"
+    provision_inventory()
+    inventory["repositories"][0]["test_command"] = args.test_command
+    assert yaml.safe_load(path.read_text()) == inventory
+    args.force = False
+    provision_inventory()
+    assert yaml.safe_load(path.read_text()) == inventory
+
+
 def test_setup_env_upgrade_adds_factory_identity_without_force(setup_environment, monkeypatch):
     deploy, args, state, calls, invoke = setup_environment
     plan_env = installer._plan_env

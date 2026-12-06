@@ -3590,6 +3590,84 @@ def test_repo_test_suite_timeout_and_ci_defaults():
     assert suite.ci_gated is False
 
 
+@pytest.mark.parametrize("timeout_s", [59, 10801, 0, -1, True, False, 60.0, "5400", None, [], {}])
+def test_inventory_default_test_timeout_fails_closed(tmp_path, timeout_s):
+    with pytest.raises(ValueError, match=r"repositories\[0\]\.test_timeout_s must be an integer between 60 and 10800"):
+        repository._parse_repositories([{
+            "slug": "owner/repo", "root": str(tmp_path), "mode": "rw",
+            "origin": "https://github.com/owner/repo.git", "base_branch": "main",
+            "test_command": "./tools/verify", "test_timeout_s": timeout_s,
+        }])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_s", [None, 60, 5400, 10800])
+@pytest.mark.parametrize("declared_suite", [False, True])
+@pytest.mark.parametrize("leased", [False, True])
+async def test_repo_test_default_timeout_honored(
+    tmp_path, monkeypatch, timeout_s, declared_suite, leased,
+):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    options = {} if timeout_s is None else {"test_timeout_s": timeout_s}
+    _configure_test_suites(
+        tmp_path / "home", state, test_command="/usr/bin/true",
+        test_suites=[{"name": "lint", "command": "/usr/bin/true", "timeout_s": 120}]
+        if declared_suite else [],
+        **options,
+    )
+    if not leased:
+        monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
+    budgets, waits = [], []
+
+    async def runner(argv, *args, **kwargs):
+        waits.append(kwargs["timeout_s"])
+        budgets.append(float(argv[5].removesuffix("s")) if leased else kwargs["timeout_s"])
+        return CollectedExecutionResult(
+            0, b"", _lease_start(kwargs["identifier"], repository.time.monotonic()) if leased else b"",
+            False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(suite="default" if declared_suite else None)
+    limit = 1800 if timeout_s is None else timeout_s
+    assert result.ok and result.suite == "default" and result.timeout_s == limit
+    assert budgets == [limit]
+    extra = repository._LEASE_TIMEOUT_SECONDS + 2 * repository._LEASE_KILL_GRACE_SECONDS if leased else 0
+    assert waits == [limit + extra]
+    if declared_suite:
+        commands, _, _, name, is_default = repository._configured_command(
+            state.repo, suite="lint",
+        )
+        assert name == "lint" and not is_default
+        assert commands[0].timeout_s == 120
+
+
+@pytest.mark.asyncio
+async def test_repo_test_default_timeout_ignored_mutation_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "_configured_command", _compile_repo_test_mutant(
+        repository._configured_command,
+        "record.test_timeout_s if record is not None else None", "None",
+    ))
+    with pytest.raises(AssertionError):
+        await test_repo_test_default_timeout_honored(tmp_path, monkeypatch, 5400, False, False)
+
+
+@pytest.mark.parametrize("before,after,value", [
+    ("type(test_timeout_s) is not int", "False", 60.0),
+    ("not 60 <= test_timeout_s <= 10800", "False", 10801),
+])
+def test_inventory_default_test_timeout_guard_mutations_killed(tmp_path, monkeypatch, before, after, value):
+    monkeypatch.setattr(repository, "_parse_repositories", _compile_repo_test_mutant(
+        repository._parse_repositories, before, after,
+    ))
+    with pytest.raises(pytest.fail.Exception):
+        test_inventory_default_test_timeout_fails_closed(tmp_path, value)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout_s", [None, 60, 5400, 10800])
 @pytest.mark.parametrize("multi_leg", [False, True])
