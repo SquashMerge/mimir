@@ -6,6 +6,7 @@ import ast
 from dataclasses import replace
 import inspect
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -76,6 +77,83 @@ def _ahead(attested, monkeypatch):
     monkeypatch.setattr(ac, "_observed_checkout_state", lambda _: (scope.head_ref, head))
     monkeypatch.setattr(ac, "_lease_has_clean_lineage", lambda *args: True)
     return head
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["commit", "merge"])
+@pytest.mark.parametrize("identity,reason", [
+    ("configured", "ok"),
+    ("legacy", "ok"),
+    ("third_committer", "commit_identity_mismatch"),
+    ("mixed_committer", "commit_identity_mismatch"),
+    ("third_author", "author_refused"),
+    ("invalid_config", "commit_identity_mismatch"),
+])
+def test_real_controller_identity_attestation(attested, tmp_path, monkeypatch, merge, identity, reason):
+    auth, scope, lease = attested
+    source = tmp_path / "source"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    configured = ("linked bot", "linked@example.test")
+    legacy = (DEFAULT_USER_NAME, DEFAULT_USER_EMAIL)
+
+    def git(path, *args, author=None, committer=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        if author:
+            env.update(GIT_AUTHOR_NAME=author[0], GIT_AUTHOR_EMAIL=author[1])
+        if committer:
+            env.update(GIT_COMMITTER_NAME=committer[0], GIT_COMMITTER_EMAIL=committer[1])
+        return subprocess.run(
+            ["git", "-C", str(path), *args], env=env,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    source.mkdir()
+    git(source, "init", "-q")
+    git(source, "config", "user.name", configured[0])
+    git(source, "config", "user.email", configured[1])
+    object.__setattr__(scope, "canonical_root", str(source))
+    git(lease.path, "config", "user.name", "hostile lease")
+    git(lease.path, "config", "user.email", "hostile@example.test")
+    controller = legacy if identity == "legacy" else configured
+    author = ("third", "third@example.test") if identity == "third_author" else controller
+    committer = (
+        ("third", "third@example.test") if identity == "third_committer" else
+        (configured[0], legacy[1]) if identity == "mixed_committer" else controller
+    )
+    if merge:
+        git(lease.path, "checkout", "-qb", "main")
+        (lease.path / "base.txt").write_text("base advancement\n")
+        git(lease.path, "add", "base.txt")
+        git(lease.path, "commit", "-qm", "advance base", author=configured, committer=configured)
+        base = git(lease.path, "rev-parse", "HEAD")
+        object.__setattr__(scope, "observed_base_sha", base)
+        lease.base_sha = base
+        git(lease.path, "checkout", "-q", scope.head_ref)
+        (lease.path / "local.txt").write_text("local fix\n")
+        git(lease.path, "add", "local.txt")
+        git(lease.path, "commit", "-qm", "local fix", author=configured, committer=configured)
+        local = git(lease.path, "rev-parse", "HEAD")
+        git(lease.path, "merge", "--no-edit", "main", author=author, committer=committer)
+    else:
+        (lease.path / "work.py").write_text("controller fix\n")
+        git(lease.path, "add", "work.py")
+        git(lease.path, "commit", "-qm", "controller fix", author=author, committer=committer)
+        local = None
+    head = git(lease.path, "rev-parse", "HEAD")
+    if identity == "invalid_config":
+        git(source, "config", "user.email", "linked@example.test\n")
+    lease.head_sha = head
+    auth.repo_review_state.record_git_head(scope.scope_id, head)
+    metadata = lease.path / ".git" / "mimir-pr-checkout-lease.json"
+    record = json.loads(metadata.read_text())
+    record.update(head_sha=head, base_sha=lease.base_sha, lineage={head: True})
+    if local:
+        record["lineage"][local] = True
+    metadata.write_text(json.dumps(record))
+    if reason == "author_refused":
+        reason = "merge_identity_mismatch" if merge else "ancestry_failure"
+    assert ac.pr_checkout_lease_attestation(auth, scope, lease) == ac.LeaseAttestation(reason == "ok", reason)
 
 
 @pytest.mark.parametrize("case,reason", [

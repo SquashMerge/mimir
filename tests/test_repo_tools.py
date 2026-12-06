@@ -456,6 +456,72 @@ def _history_runtime(scope, state, *, tainted=False):
     ))
 
 
+@pytest.mark.parametrize("identity_source", ["source", "environment", "default"])
+def test_repo_commit_uses_controller_identity_not_lease_config(tmp_path, monkeypatch, identity_source):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir_cultivate.repository import repo_commit
+
+    _, source, scope, state = _repo_scope_and_state(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+    monkeypatch.delenv("GH_USER_NAME", raising=False)
+    monkeypatch.delenv("GH_USER_EMAIL", raising=False)
+    expected = ("linked bot", "linked@example.test")
+    if identity_source == "source":
+        _git(source, "config", "user.name", expected[0])
+        _git(source, "config", "user.email", expected[1])
+        monkeypatch.setenv("GH_USER_NAME", "lower priority")
+        monkeypatch.setenv("GH_USER_EMAIL", "lower@example.test")
+    else:
+        _git(source, "config", "--unset", "user.name")
+        _git(source, "config", "--unset", "user.email")
+        if identity_source == "environment":
+            monkeypatch.setenv("GH_USER_NAME", expected[0])
+            monkeypatch.setenv("GH_USER_EMAIL", expected[1])
+        else:
+            expected = (DEFAULT_USER_NAME, DEFAULT_USER_EMAIL)
+    root = state.checkout_lease.path
+    _git(root, "config", "user.name", "hostile lease")
+    _git(root, "config", "user.email", "hostile@example.test")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "hostile environment")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "hostile-env@example.test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "hostile-env@example.test")
+    (root / "tracked.txt").write_text("controller fix\n")
+    assert repo_commit.func(
+        "owner/repo", 7, ("tracked.txt",), "controller fix",
+        runtime=_history_runtime(scope, state),
+    )["ok"]
+    assert _git(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce").split("\x00") == [
+        *expected, *expected,
+    ]
+
+
+def test_repo_merge_uses_source_controller_identity(tmp_path):
+    _, source, scope, state = _repo_scope_and_state(tmp_path, advance_base=True)
+    _git(source, "config", "user.name", "linked bot")
+    _git(source, "config", "user.email", "linked@example.test")
+    root = state.checkout_lease.path
+    _git(root, "config", "user.name", "hostile lease")
+    _git(root, "config", "user.email", "hostile@example.test")
+    assert RepoGitTools(state, auth_context=_lineage_turn(scope, state)).execute(GitMerge()).ok
+    assert len(_git(root, "show", "-s", "--format=%P").split()) == 2
+    assert _git(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce").split("\x00") == [
+        "linked bot", "linked@example.test", "linked bot", "linked@example.test",
+    ]
+
+
+def test_repo_commit_refuses_invalid_controller_identity(tmp_path):
+    _, source, scope, state = _repo_scope_and_state(tmp_path)
+    _git(source, "config", "user.email", "linked@example.test\n")
+    (state.checkout_lease.path / "tracked.txt").write_text("fix\n")
+    with pytest.raises(GitRefusal) as error:
+        RepoGitTools(state, auth_context=_lineage_turn(scope, state)).execute(
+            GitCommit(("tracked.txt",), "fix"),
+        )
+    assert error.value.code == "invalid_commit_identity"
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
 def test_delete_paths_and_repo_commit_record_deletions(tmp_path):
     from mimir_cultivate.repository import repo_delete_paths, repo_commit
 

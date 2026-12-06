@@ -1,0 +1,1 @@
+- Resolve PR-lease commit identities from source Git config or `GH_USER_*`, keeping lease-local overrides blocked and attestation compatible with legacy controller commits.

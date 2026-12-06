@@ -4289,7 +4289,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from mimir.access_control import ToolFlowDirection, authorize_repo_pr_tool
-from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+from mimir.git_identity import resolve_controller_git_identity
 from .policy import RetainedFactoryScope, RepoPRAction, RepoPRActionScope, RepoReviewState
 
 from mimir.redaction import redact_text
@@ -5089,9 +5089,16 @@ class RepoGitTools:
         local_overrides = self._config_overrides() if overrides is None else overrides
         prefix = local_overrides
         if identity:
+            source = None if self._retained else Path(self._scope.canonical_root)
+            try:
+                name, email = resolve_controller_git_identity(source)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                raise GitRefusal(
+                    "invalid_commit_identity", "controller Git identity could not be resolved safely",
+                ) from exc
             prefix += (
-                "-c", f"user.name={DEFAULT_USER_NAME}",
-                "-c", f"user.email={DEFAULT_USER_EMAIL}",
+                "-c", f"user.name={name}",
+                "-c", f"user.email={email}",
             )
         suffix = ("--no-ext-diff", "--no-textconv") if diff else ()
         return self._checked(

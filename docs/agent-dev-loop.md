@@ -297,6 +297,22 @@ selection; the agent home's Compose files hold other settings:
   MIMIR_PR_CHECKOUT_LEASE_ROOT=/workspace/.pr-leases   # same filesystem as the repo root
   ```
 
+  **PR-lease commit identity:** `repo_commit`, `repo_merge`, rebase and revert
+  resolve each of `user.name` and `user.email` from the source repository's Git
+  configuration (including the controller's global config), then fall back to
+  `GH_USER_NAME` / `GH_USER_EMAIL`. Lease-local config cannot override this
+  identity. Unset fields finally use `mimir` / `noreply@mimir-agent.local`;
+  that default email is not GitHub-linked and poller updates may be withheld.
+  Use an email linked to the bot's GitHub account, such as its GitHub-provided
+  noreply address. Setup renders `GH_USER_EMAIL` when available; otherwise set
+  both `GH_USER_*` values in `compose.env` and restart the container. Source
+  Git config takes precedence, so replace any stale `user.*` settings there.
+  Values must be at most 256 characters and contain no control characters,
+  line breaks or angle brackets. Invalid configured values refuse the operation.
+  Lease attestation accepts this same resolved identity and the exact legacy
+  default pair for retained unpublished commits; it does not grant other
+  identities controller authority.
+
 - **Build versus runtime.** The operator-exported `MIMIR_ENABLE_OPENCODE=1`
   installs the pinned OpenCode runtime at image build time; rebuilding is
   required after changing it. The operator-exported `MIMIR_PLUGINS=cultivate`

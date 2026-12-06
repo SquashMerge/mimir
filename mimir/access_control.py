@@ -12089,6 +12089,7 @@ def _lease_head_is_author_attested(
     from collections import Counter
 
     from .git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from .git_identity import resolve_controller_git_identity
     hooks = selected_policy_registry().policy_consumer_hooks
     if hooks is None:
         return False
@@ -12130,6 +12131,15 @@ def _lease_head_is_author_attested(
             return _lease_refuse(LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
         if current_head.lower() == expected_head.lower():
             return True
+        try:
+            controller_identity = resolve_controller_git_identity(
+                Path(scope.canonical_root) if scope is not None else None,
+            )
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return _lease_refuse(LeaseAttestationReason.COMMIT_IDENTITY_MISMATCH)
+        controller_identities = {
+            controller_identity, (DEFAULT_USER_NAME, DEFAULT_USER_EMAIL),
+        }
         base = getattr(scope, "observed_base_sha", "").lower()
         verified_base = (
             len(base) == 40 and all(c in "0123456789abcdef" for c in base)
@@ -12169,12 +12179,12 @@ def _lease_head_is_author_attested(
         original_patches: Counter[str] | None = None
         for index in range(0, len(fields), 6):
             commit, parents, author, email, committer, committer_email = fields[index:index + 6]
-            if [committer, committer_email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+            if (committer, committer_email) not in controller_identities:
                 return _lease_refuse(LeaseAttestationReason.COMMIT_IDENTITY_MISMATCH)
             if len(parents.split()) > 1:
                 # Only a server-authored merge of the exact verified base may
                 # introduce another ancestry. Never accept arbitrary side merges.
-                if not base_ancestor or [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+                if not base_ancestor or (author, email) not in controller_identities:
                     return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
                 if any(parent != base and not _lease_ancestor_ok(run("merge-base", "--is-ancestor", expected_head, parent))
                        for parent in parents.split()):
@@ -12184,7 +12194,7 @@ def _lease_head_is_author_attested(
                         return False
                     return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
                 continue
-            if [author, email] == [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+            if (author, email) in controller_identities:
                 continue
             if not base_ancestor:
                 return _lease_refuse(LeaseAttestationReason.ANCESTRY_FAILURE)
