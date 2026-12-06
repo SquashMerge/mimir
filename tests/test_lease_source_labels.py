@@ -2863,11 +2863,15 @@ def test_replayed_patch_consumes_one_original_match(tmp_path, _self_login, origi
 
 @pytest.mark.parametrize("count, trusted", [(500, True), (501, False)])
 @pytest.mark.usefixtures("selected_repository_policy")
-def test_original_patch_range_budget_fails_before_patch_subprocesses(monkeypatch, _self_login, count, trusted):
+def test_original_patch_range_budget_fails_before_patch_subprocesses(
+    tmp_path, monkeypatch, _self_login, count, trusted,
+):
     from mimir_cultivate import repository as repo_tools
     from mimir.plugins.core import selected_policy_registry
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
 
+    monkeypatch.setenv("GH_USER_NAME", DEFAULT_USER_NAME)
+    monkeypatch.setenv("GH_USER_EMAIL", DEFAULT_USER_EMAIL)
     head, base, replay, original = (c * 40 for c in "abcd")
     calls = []
 
@@ -2901,7 +2905,11 @@ def test_original_patch_range_budget_fails_before_patch_subprocesses(monkeypatch
         git_command=lambda *args, **kwargs: repo_tools.hardened_git_command(*args, **kwargs),
     ))
     monkeypatch.setattr(access_control_module.subprocess, "run", patch_run)
-    scope = SimpleNamespace(observed_base_sha=base, destination_ref="refs/heads/main")
+    scope = SimpleNamespace(
+        # No source checkout: avoid real config reads in this subprocess-budget test.
+        canonical_root=str(tmp_path / "source"),
+        observed_base_sha=base, destination_ref="refs/heads/main",
+    )
     lease = SimpleNamespace(base_sha=base)
     assert _self_login(Path("/unused"), "main", head, replay, observed_state=("main", replay),
                        scope=scope, lease=lease) is trusted
