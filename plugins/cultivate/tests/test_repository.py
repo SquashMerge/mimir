@@ -2193,6 +2193,8 @@ def test_divergent_probe_errors_preserve_lease(tmp_path: Path, gate: str) -> Non
 @pytest.mark.parametrize("probe_error", [False, True])
 def test_foreign_rebind_ancestry_gate_does_not_renew(tmp_path: Path, probe_error: bool) -> None:
     _source, _original, scope, lease = _rebased_divergent_lease(tmp_path)
+    # Keep the event within the recorded base bracket to isolate HEAD ancestry.
+    scope = replace(scope, observed_base_sha=_original.observed_base_sha)
     before = (lease.path / repository._METADATA).read_bytes()
     head = _git(lease.path, "rev-parse", "HEAD")
     reached = []

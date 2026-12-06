@@ -2151,7 +2151,12 @@ def test_acquire_refuses_scope_without_current_checkout_authority(tmp_path: Path
         )
 
 
-def test_acquire_refuses_scope_mismatch_in_matching_lease_slot(tmp_path: Path) -> None:
+@pytest.mark.parametrize("field,value", [
+    ("canonical_repo", "other/repo"), ("pr_number", 8), ("owner", "other-bot"),
+])
+def test_acquire_refuses_scope_mismatch_in_matching_lease_slot(
+    tmp_path: Path, field: str, value: object,
+) -> None:
     _repo, scope = _repo_and_scope(tmp_path)
     lease_root = tmp_path / "leases"
     lease_root.mkdir()
@@ -2159,6 +2164,7 @@ def test_acquire_refuses_scope_mismatch_in_matching_lease_slot(tmp_path: Path) -
     metadata_path = lease.path / ".git" / "mimir-pr-checkout-lease.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     metadata["scope_id"] = "f" * 64
+    metadata[field] = value
     metadata_path.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="scope mismatch"):
