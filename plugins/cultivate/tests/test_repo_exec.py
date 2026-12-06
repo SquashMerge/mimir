@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -43,6 +44,11 @@ def live_exec(tmp_path, monkeypatch, request):
             "untouched.txt": b"untouched\n", "merged.txt": b"original base\n",
             ".gitignore": b"/target/\n",
         })
+        if getattr(request, "param", None) == "poller":
+            scope = replace(scope, principal="poller:github-activity")
+            leases = state.checkout_lease.lease_root
+            state = RepoReviewState(scope)
+            repository.create_pr_checkout_lease(scope, owner=scope.principal, lease_root=leases, review_state=state)
         if getattr(request, "param", None) == "merge":
             _git(source, "checkout", "-q", "main")
             (source / "tracked.txt").write_text("advanced base\n")
@@ -85,13 +91,13 @@ def live_exec(tmp_path, monkeypatch, request):
         yield SimpleNamespace(scope=scope, state=state, runtime=runtime, source=source, home=home)
 
 
-async def invoke(live, argv=("true",), timeout_s=300):
+async def invoke(live, argv=("true",), timeout_s=300, heavy=False):
     return await repository.repo_exec.coroutine(
-        "owner/repo", 7, argv, timeout_s, runtime=live.runtime,
+        "owner/repo", 7, argv, timeout_s, heavy, runtime=live.runtime,
     )
 
 
-@pytest.fixture(params=["repo_exec", "repo_format"])
+@pytest.fixture(params=["repo_exec", "repo_exec_light", "repo_format"])
 def lease_job(live_exec, monkeypatch, request):
     live = live_exec
     path = live.home / "repositories.yaml"
@@ -113,13 +119,27 @@ def lease_job(live_exec, monkeypatch, request):
     ))
 
     async def call(timeout_s=300):
-        if request.param == "repo_exec":
-            return await invoke(live, timeout_s=timeout_s)
+        if request.param.startswith("repo_exec"):
+            return await invoke(live, timeout_s=timeout_s, heavy=request.param == "repo_exec")
         return await repository.repo_format.coroutine("owner/repo", 7, runtime=live.runtime)
+
+    def patch_admission(admission):
+        if request.param == "repo_exec_light":
+            serialize = repository._serialize_exec_lease
+
+            @asynccontextmanager
+            async def queued_serialization(capability):
+                async with serialize(capability), admission({}):
+                    yield
+
+            monkeypatch.setattr(repository, "_serialize_exec_lease", queued_serialization)
+        else:
+            monkeypatch.setattr(jobs, "repository_job_admission", admission)
 
     return SimpleNamespace(
         live=live, call=call, now=now, tool=request.param,
-        action=RepoPRAction.WRITE if request.param == "repo_exec" else RepoPRAction.COMMIT,
+        patch_admission=patch_admission,
+        action=RepoPRAction.WRITE if request.param.startswith("repo_exec") else RepoPRAction.COMMIT,
     )
 
 
@@ -146,7 +166,8 @@ async def test_repo_exec_and_repo_format_renew_after_admission_outlasts_lease_tt
         yield
 
     async def transport(argv, capability, env, projections, **options):
-        assert env["MIMIR_HEAVY_LOCK_HELD"] == "1"
+        assert ("MIMIR_HEAVY_LOCK_HELD" in env) is (job.tool != "repo_exec_light")
+        assert job.now[0] > original_expiry
         assert (lease.path, lease.recovery_id, lease.scope_id) == identity
         capability.verify(lease.path)
         assert format_worker.validate_format_checkout(capability._fd, {
@@ -164,7 +185,7 @@ async def test_repo_exec_and_repo_format_renew_after_admission_outlasts_lease_tt
             completed.returncode, completed.stdout, completed.stderr, False, False, 0, 0, True,
         )
 
-    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    job.patch_admission(admission)
     monkeypatch.setattr(repository, "execute_contained", transport)
     assert (await job.call(timeout_s=execution_bound))["ok"]
     assert launched == [identity[0]]
@@ -197,7 +218,7 @@ async def test_repo_exec_and_repo_format_cancelled_queue_does_not_renew(lease_jo
     async def forbidden(*args, **kwargs):
         pytest.fail("cancelled queue reached worker")
 
-    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    job.patch_admission(admission)
     monkeypatch.setattr(repository, "execute_contained", forbidden)
     with pytest.raises(asyncio.CancelledError):
         await job.call()
@@ -211,7 +232,7 @@ async def test_repo_exec_and_repo_format_cancelled_queue_does_not_renew(lease_jo
 
 @pytest.mark.parametrize("change", [
     "removed", "replaced", "expired", "nonce", "context_grants", "scope", "lease",
-    "revoked", "metadata", "expiry", "taint", "superseded",
+    "revoked", "metadata", "metadata_symlink", "git_symlink", "expiry", "taint", "superseded",
 ])
 @pytest.mark.asyncio
 async def test_repo_exec_and_repo_format_admission_renewal_requires_live_authority(
@@ -255,6 +276,16 @@ async def test_repo_exec_and_repo_format_admission_renewal_requires_live_authori
             record = json.loads(path.read_text())
             record["recovery_id"] = "0" * 32
             path.write_text(json.dumps(record))
+        elif change == "metadata_symlink":
+            path = lease.path / repository._METADATA
+            saved = path.with_name("saved-lease.json")
+            path.rename(saved)
+            path.symlink_to(saved)
+        elif change == "git_symlink":
+            path = lease.path / ".git"
+            saved = lease.path.with_name(lease.path.name + "-git-saved")
+            path.rename(saved)
+            path.symlink_to(saved, target_is_directory=True)
         elif change == "expiry":
             object.__setattr__(lease, "expires_at", original_expiry + timedelta(hours=1))
         elif change == "taint":
@@ -269,7 +300,7 @@ async def test_repo_exec_and_repo_format_admission_renewal_requires_live_authori
         pytest.fail("invalid admission authority reached worker")
 
     monkeypatch.setattr(repository, "_renew_pr_checkout_handoff", observe_renewal)
-    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    job.patch_admission(admission)
     monkeypatch.setattr(repository, "execute_contained", forbidden)
     with pytest.raises(ToolPolicyRefusal):
         await job.call()
@@ -293,7 +324,7 @@ async def test_repo_exec_and_repo_format_require_grant_before_admission(lease_jo
         pytest.fail("missing grant reached job admission")
         yield
 
-    monkeypatch.setattr(jobs, "repository_job_admission", forbidden_admission)
+    lease_job.patch_admission(forbidden_admission)
     with pytest.raises(ToolPolicyRefusal, match="scope_action_denied"):
         await lease_job.call()
 
@@ -319,7 +350,7 @@ async def test_repo_exec_and_repo_format_retirement_restores_normal_ttl(lease_jo
             raise RuntimeError("executor unavailable")
         return contained_execution.CollectedExecutionResult(1, b"", b"", False, False, 0, 0, True)
 
-    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    job.patch_admission(admission)
     monkeypatch.setattr(repository, "execute_contained", transport)
     if outcome == "failure":
         assert not (await job.call())["ok"]
@@ -345,6 +376,7 @@ def reclaiming_exec(live_exec, monkeypatch):
         mode = root.stat().st_mode
         format_worker.validate_format_checkout(capability._fd, {
             "device": capability.device, "inode": capability.inode, "issue": 7, "attempt": 1,
+            "op": "launch_repo_exec",
         })
         timed_out = False
         try:
@@ -470,9 +502,10 @@ async def test_repo_exec_prepares_lease_root_and_reclaims_ignored_target(live_ex
         assert mode & 0o7777 == 0o755
         format_worker.validate_format_checkout(capability._fd, {
             "device": capability.device, "inode": capability.inode, "issue": 7, "attempt": 1,
+            "op": "launch_repo_exec",
         })
         assert root.stat().st_uid == controller_uid
-        assert (root / ".git").stat().st_mode & 0o7777 == 0o700
+        assert (root / ".git").stat().st_mode & 0o7777 == 0o755
         try:
             completed = await asyncio.to_thread(
                 subprocess.run, argv, cwd=root, env=env, capture_output=True,
@@ -647,7 +680,7 @@ async def test_repo_exec_generator_rewrites_and_creates_then_status_diff_commit(
         "Path('generated/new.json').write_text('{}\\n'); "
         "Path('generated/new.json').chmod(0o600)"
     )
-    result = await invoke(live, ("python3", "-c", code))
+    result = await invoke(live, ("python3", "-c", code), heavy=True)
     assert result["ok"]
     assert (live.source / "tracked.txt").read_text() == "pull request\n"
     status = repository.repo_status.func("owner/repo", 7, runtime=live.runtime)
@@ -732,7 +765,7 @@ async def test_repo_exec_refuses_before_launch(live_exec, monkeypatch, guard):
     monkeypatch.setattr(jobs, "repository_job_admission", forbidden_admission)
     monkeypatch.setattr(repository, "execute_contained", forbidden)
     with pytest.raises(ToolPolicyRefusal, match=expected):
-        await invoke(live, argv)
+        await invoke(live, argv, heavy=True)
 
 
 @pytest.mark.parametrize("argv,timeout", [
@@ -779,6 +812,9 @@ def test_repo_exec_policy_registration():
     assert not {"standing_review", "retained_repo_tools"} & declaration.memberships
     assert declaration.writes_code_or_state and declaration.tier == "code-execution"
     assert "repo_exec" in {tool.name for tool in repository.REPO_TOOLS}
+    assert repository.repo_exec.args["heavy"]["default"] is False
+    for guidance in ('["bash", "-lc", "<script>"]', "heavy=True", "repo_commit/repo_push", "merge"):
+        assert guidance in repository.repo_exec.description
     for skill in ("github-poller", "github-ci-watch"):
         path = Path(repository.__file__).parent / "defaults/skills" / skill / "pollers.json"
         assert "repo_exec" in json.loads(path.read_text())["pollers"][0]["authority"]["capabilities"]
@@ -840,7 +876,7 @@ async def test_repo_exec_rechecks_authority_after_queue(live_exec, monkeypatch, 
     monkeypatch.setattr(jobs, "repository_job_admission", admission)
     monkeypatch.setattr(repository, "execute_contained", forbidden)
     with pytest.raises(ToolPolicyRefusal, match="scope_action_denied"):
-        await invoke(live)
+        await invoke(live, heavy=True)
 
 
 @pytest.mark.asyncio
@@ -867,6 +903,259 @@ async def test_repo_exec_toolchain_and_sccache_environment(live_exec, monkeypatc
     monkeypatch.setattr(repository, "execute_contained", run)
     result = await invoke(live, ("tools/generator",))
     assert not result["ok"] and result["returncode"] == 1
+
+
+@pytest.mark.parametrize("heavy", [False, True])
+@pytest.mark.asyncio
+async def test_repo_exec_light_and_heavy_admission(live_exec, monkeypatch, heavy):
+    import fcntl
+
+    admitted = []
+
+    @asynccontextmanager
+    async def admission(env):
+        admitted.append("enter")
+        env["MIMIR_HEAVY_LOCK_HELD"] = "1"
+        yield
+        admitted.append("exit")
+
+    async def run(argv, capability, env, projections, **kwargs):
+        assert ("MIMIR_HEAVY_LOCK_HELD" in env) is heavy
+        assert admitted == (["enter"] if heavy else [])
+        assert kwargs["timeout_s"] == 60
+        competing = repository._PRExecCheckout(live_exec.state)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            competing.close()
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0, True)
+
+    monkeypatch.setattr(jobs, "repository_job_admission", admission)
+    monkeypatch.setattr(repository, "execute_contained", run)
+    assert (await invoke(live_exec, heavy=heavy))["ok"]
+    assert admitted == (["enter", "exit"] if heavy else [])
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_serializes_only_matching_lease(live_exec, tmp_path):
+    import fcntl
+
+    first = repository._PRExecCheckout(live_exec.state)
+    same = repository._PRExecCheckout(live_exec.state)
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    other = repository._PRExecCheckout(SimpleNamespace(checkout_lease=SimpleNamespace(path=other_root), pr_number=8))
+    try:
+        async with repository._serialize_exec_lease(first):
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(same._fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(same._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            async with repository._serialize_exec_lease(other):
+                pass
+        async with repository._serialize_exec_lease(same):
+            pass
+    finally:
+        for capability in (first, same, other):
+            capability.close()
+
+
+@pytest.mark.parametrize("exit_code,timed_out", [(0, False), (101, False), (-9, True)])
+@pytest.mark.asyncio
+async def test_repo_exec_audit_digests_not_output(live_exec, monkeypatch, exit_code, timed_out):
+    stdout, stderr = b"private stdout\xff\n", b"private stderr\x00\n"
+    events = []
+
+    async def event(name, **fields):
+        events.append((name, fields))
+
+    async def run(*args, **kwargs):
+        return contained_execution.CollectedExecutionResult(
+            exit_code, stdout, stderr, timed_out, False, 0, 0, True,
+        )
+
+    monkeypatch.setattr(repository, "safe_log_event", event)
+    monkeypatch.setattr(repository, "execute_contained", run)
+    await invoke(live_exec, heavy=True)
+    name, fields = events.pop()
+    assert name == "repo_exec"
+    assert fields["argv"] == ["true"] and fields["exit_code"] == exit_code
+    assert fields["duration_s"] >= 0 and fields["heavy"] is True
+    for stream, data in (("stdout", stdout), ("stderr", stderr)):
+        assert fields[f"{stream}_sha256"] == hashlib.sha256(data).hexdigest()
+        assert fields[f"{stream}_bytes"] == len(data)
+        assert stream not in fields
+        assert data.decode(errors="replace") not in json.dumps(fields)
+
+
+@pytest.mark.asyncio
+async def test_repo_exec_refusal_is_audited(live_exec, monkeypatch):
+    events = []
+
+    async def event(name, **fields):
+        events.append((name, fields))
+
+    monkeypatch.setattr(repository, "safe_log_event", event)
+    live_exec.runtime.context = replace(live_exec.runtime.context, trigger="saga_session_end")
+    with pytest.raises(ToolPolicyRefusal, match="synthesis"):
+        await invoke(live_exec)
+    assert len(events) == 1 and events[0][0] == "repo_exec"
+    assert events[0][1]["exit_code"] is None and events[0][1]["heavy"] is False
+    assert events[0][1]["stdout_bytes"] == events[0][1]["stderr_bytes"] == 0
+
+
+@pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
+@pytest.mark.asyncio
+async def test_repo_exec_shell_reads_merge_stages_and_bulk_edits(live_exec, reclaiming_exec):
+    with pytest.raises(ToolException, match="merge_conflict"):
+        repository.repo_merge.func("owner/repo", 7, runtime=live_exec.runtime)
+    script = (
+        "set -e; git show :1:tracked.txt; git show :2:tracked.txt; git show :3:tracked.txt; "
+        "grep -n '<<<<<<<' tracked.txt; "
+        "printf 'resolved\\n' > tracked.txt; printf 'bulk edit\\n' > generated.txt"
+    )
+    result = await invoke(live_exec, ("bash", "-lc", script))
+    assert result["ok"], result
+    assert all(text in result["stdout"] for text in ("base", "pull request", "advanced base", "<<<<<<<"))
+    root = Path(live_exec.state.root)
+    assert (root / "tracked.txt").read_text() == "resolved\n"
+    assert (root / "generated.txt").read_text() == "bulk edit\n"
+    assert (root / ".git").stat().st_mode & 0o777 == 0o700
+    assert repository.repo_commit.func(
+        "owner/repo", 7, ("tracked.txt",), "resolve merge", runtime=live_exec.runtime,
+    )["ok"]
+
+
+@pytest.mark.parametrize("unsafe", ["symlink", "special", "owner"])
+def test_repo_exec_readonly_git_fails_closed(tmp_path, monkeypatch, unsafe):
+    root = tmp_path / "git"
+    root.mkdir()
+    entry = root / "entry"
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(mimir_uid=os.getuid()))
+    if unsafe == "symlink":
+        target = tmp_path / "target"
+        target.write_text("not Git")
+        entry.symlink_to(target)
+    elif unsafe == "special":
+        os.mkfifo(entry)
+    else:
+        entry.write_text("metadata")
+        entry.chmod(0o644)
+        if unsafe == "owner":
+            monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(mimir_uid=os.getuid() + 1))
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises((RuntimeError, OSError)):
+            format_worker._prepare_readonly_git(fd)
+    finally:
+        os.close(fd)
+
+
+def test_repo_exec_git_is_readable_but_never_worker_writable(tmp_path, monkeypatch):
+    root = tmp_path / "git"
+    root.mkdir()
+    (root / "refs").mkdir()
+    (root / "refs").chmod(0o775)
+    (root / "refs/head").write_text("head")
+    (root / "refs/head").chmod(0o664)
+    (root / "index").write_text("index")
+    (root / "index").chmod(0o600)
+    (root / "mimir-pr-checkout-lease.json").write_text("private")
+    (root / "mimir-pr-checkout-lease.json").chmod(0o600)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(mimir_uid=os.getuid()))
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        format_worker._prepare_readonly_git(fd)
+    finally:
+        os.close(fd)
+    for path in (root / "refs", root / "refs/head", root / "index"):
+        mode = path.stat().st_mode
+        assert not mode & 0o022
+        assert mode & 0o444 == 0o444
+        if path.is_dir():
+            assert mode & 0o111 == 0o111
+    assert (root / "mimir-pr-checkout-lease.json").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("operation", ["commit", "reset"])
+@pytest.mark.parametrize("publish", ["repo_commit", "repo_push"])
+@pytest.mark.asyncio
+async def test_repo_exec_local_head_move_refuses_typed_publish(live_exec, reclaiming_exec, operation, publish):
+    # The test transport deliberately runs as the controller, bypassing the
+    # worker's read-only Git DAC boundary to exercise attestation independently.
+    command = (
+        "git -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false "
+        "commit --allow-empty -qm unauthorized"
+        if operation == "commit" else "git reset --hard HEAD~1"
+    )
+    with pytest.raises(ToolPolicyRefusal, match="cross_pr_checkout"):
+        await invoke(live_exec, ("bash", "-lc", command))
+    assert _git(Path(live_exec.state.root), "rev-parse", "HEAD") != live_exec.state.git_expected_head
+    attestation = access_control.pr_checkout_lease_attestation(
+        live_exec.runtime.context, live_exec.scope, live_exec.state.checkout_lease,
+    )
+    assert not attestation.ok
+    arguments = (("tracked.txt",), "typed publish") if publish == "repo_commit" else ()
+    with pytest.raises(ToolException, match="cross_pr_checkout"):
+        getattr(repository, publish).func("owner/repo", 7, *arguments, runtime=live_exec.runtime)
+
+
+@pytest.mark.parametrize("live_exec", ["poller"], indirect=True)
+@pytest.mark.parametrize("trusted", [True, False, None])
+@pytest.mark.asyncio
+async def test_repo_exec_attested_forge_enforcement(live_exec, monkeypatch, trusted):
+    from mimir.models import InformationFlowLabels, InformationFlowState, SourceLabel
+    from mimir.access_control import CapabilityTier, build_trigger_service_principal
+    from tests.test_access_control import _service_auth
+
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_exec",), creation_path="test",
+    )
+    principal = "service:poller:github-activity"
+    labels = InformationFlowLabels().with_channel("poller:github-activity").with_source(SourceLabel(
+        principal=principal, domain="channel", resource_id="poller:github-activity",
+        bridge_instance="poller", sensitivity="internal", authorized_principals=frozenset({principal}),
+        source_kind="service", integrity="trusted", integrity_effect="active_ingest",
+    )).with_source(SourceLabel(
+        principal=principal, domain="repository",
+        resource_id=f"owner/repo#pull/7@{live_exec.scope.observed_head_sha}",
+        bridge_instance="forge", sensitivity="internal", authorized_principals=frozenset({principal}),
+        source_kind="protected_tool", integrity="trusted" if trusted is True else "untrusted",
+        integrity_effect="active_ingest",
+    ))
+    old = live_exec.runtime.context
+    ifc = InformationFlowState(labels=labels)
+    ifc.pr_checkout_author_trust[live_exec.scope.scope_id] = True
+    context = replace(
+        _service_auth(service, labels), ifc_state=ifc, repo_review_state=live_exec.state,
+        repo_pr_scope_registry=old.repo_pr_scope_registry, scoped_pr_grants=old.scoped_pr_grants,
+        _plugin_slot_policy=old._plugin_slot_policy, enforcement_enabled=True,
+        channel_id="poller:github-activity",
+    )
+    live_exec.runtime.context = context
+    tier_allowed, _ = access_control.SinkGate._service_tier_allows(
+        "repo_exec", labels, context, service, repo_pr_action_scope=live_exec.scope,
+    )
+    assert tier_allowed is (trusted is True)
+    decision = access_control.ToolRegistry().authorize_tool(
+        "repo_exec", context, enforce=True,
+        arguments={"repository": "owner/repo", "pull_request": 7, "argv": ["true"]},
+    )
+    assert decision.allowed is (trusted is True), decision
+    assert decision.would_block is (trusted is not True), decision
+
+    async def run(*args, **kwargs):
+        assert trusted is True
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0, True)
+
+    monkeypatch.setattr(repository, "execute_contained", run)
+    if trusted is True:
+        assert (await invoke(live_exec))["ok"]
+    else:
+        with pytest.raises(ToolPolicyRefusal):
+            await invoke(live_exec)
 
 
 def test_repo_exec_executor_drops_uid_before_restriction(tmp_path, monkeypatch):

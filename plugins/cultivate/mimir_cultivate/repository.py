@@ -12,7 +12,7 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, AsyncIterator
 
 import yaml
 
@@ -9292,10 +9292,26 @@ class _PRExecCheckout(_PRFormatterCheckout):
 
 
 @asynccontextmanager
+async def _serialize_exec_lease(capability: _PRExecCheckout) -> AsyncIterator[None]:
+    """Serialize shells on this lease inode, without a host-wide heavy slot."""
+    try:
+        while True:
+            try:
+                fcntl.flock(capability._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        fcntl.flock(capability._fd, fcntl.LOCK_UN)
+
+
+@asynccontextmanager
 async def _pr_checkout_job_admission(
     state: RepoReviewState, auth_context: Any, tool_name: str,
     action: RepoPRAction, environment: dict[str, str], timeout_s: float,
-):
+    *, heavy: bool = True, capability: _PRExecCheckout | None = None,
+) -> AsyncIterator[None]:
     """Renew only a continuously held checkout and its original live turn grant.
 
     The shared root lock prevents reclamation during admission, but does not
@@ -9318,7 +9334,11 @@ async def _pr_checkout_job_admission(
     with hold_pr_checkout_lease(lease):
         original_metadata = (lease.path / _METADATA).read_text(encoding="utf-8")
         original_expiry = lease.expires_at
-        async with repository_job_admission(environment):
+        # Snapshot before either queue, and keep renewal/retirement inside the
+        # per-lease lock. Light shells never enter host-wide heavy admission.
+        async with (
+            _serialize_exec_lease(capability) if capability is not None else nullcontext()
+        ), (repository_job_admission(environment) if heavy else nullcontext()):
             if (
                 auth_context.scoped_pr_grants is not grants
                 or grants.get("cultivate", scope, action.value, checkout=False) is not grant
@@ -9369,6 +9389,7 @@ def _refresh_exec_index(git: RepoGitTools) -> None:
 
 async def _exec_in_lease(
     state: RepoReviewState, argv: tuple[str, ...], timeout_s: float, *, auth_context: Any,
+    audit: dict[str, Any], heavy: bool = False,
 ) -> dict[str, Any]:
     from mimir.access_control import _valid_scoped_pr_grant
     from mimir.plugins.core import selected_policy_registry
@@ -9401,6 +9422,8 @@ async def _exec_in_lease(
     if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
             or not math.isfinite(timeout_s) or timeout_s <= 0):
         raise GitRefusal("exec_invalid_timeout", "timeout_s must be positive and finite")
+    if type(heavy) is not bool:
+        raise GitRefusal("exec_invalid_heavy", "heavy must be a boolean")
     home = os.environ.get("MIMIR_HOME", "").strip()
     if not home:
         raise GitRefusal("exec_not_configured", "MIMIR_HOME is required")
@@ -9425,12 +9448,17 @@ async def _exec_in_lease(
             scrubber.add_scalar(os.environ[key])
     if any(scrubber.contains_sensitive(value) for value in (*argv, *environment.values())):
         raise GitRefusal("exec_config_invalid", "command or environment contains controller material")
+    # Generated from the validated lease, not caller-controlled config. A lease
+    # can live beneath HOME in tests; it is not controller credential material.
+    environment.update({
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(root),
+    })
     capability = _PRExecCheckout(state)
-    started = time.monotonic()
     result = None
     try:
         async with _pr_checkout_job_admission(
             state, auth_context, "repo_exec", RepoPRAction.WRITE, environment, limit,
+            heavy=heavy, capability=capability,
         ):
             # Admission can queue. Recheck authority and the pinned lease before
             # handing its FD to the privileged executor.
@@ -9456,10 +9484,9 @@ async def _exec_in_lease(
                 except Exception as refresh_error:
                     raise execution_error from refresh_error
                 raise
-        git.validated_checkout_root()
-        # The executor reclaims ownership before returning, even on failure or
-        # timeout. Its chown/chmod invalidates cached stats of untouched files.
-        _refresh_exec_index(git)
+            git.validated_checkout_root()
+            # Keep refresh inside serialization, after executor ownership reclaim.
+            _refresh_exec_index(git)
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
@@ -9469,44 +9496,76 @@ async def _exec_in_lease(
         }
     finally:
         capability.close()
-        await safe_log_event(
-            "repo_exec", repository=state.repo, pull_request=state.pr_number,
-            argv=[_safe_output(arg.encode(), scrubber, 1024)[0] for arg in argv],
+        # Digest collected bytes before redaction; dropped counts retain the
+        # existing bounded-capture semantics without ever logging output text.
+        audit.update(
             exit_code=result.exit_code if result is not None else None,
-            duration_s=time.monotonic() - started,
+            stdout_sha256=hashlib.sha256(result.stdout if result is not None else b"").hexdigest(),
+            stderr_sha256=hashlib.sha256(result.stderr if result is not None else b"").hexdigest(),
+            stdout_bytes=len(result.stdout) if result is not None else 0,
+            stderr_bytes=len(result.stderr) if result is not None else 0,
+            stdout_dropped_bytes=result.stdout_dropped_bytes if result is not None else 0,
+            stderr_dropped_bytes=result.stderr_dropped_bytes if result is not None else 0,
         )
 
 
 @tool
 async def repo_exec(
     repository: str, pull_request: int, argv: tuple[str, ...], timeout_s: float = 300,
+    heavy: bool = False,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Run project argv in this turn's PR lease as credential-free worklink.
+    """Run any argv in this turn's PR lease as credential-free worklink.
 
-    Requires repo.write and a trusted remediation turn. No shell-string parsing,
-    snapshot, staging, commit, push or forge client. Edits (including partial
-    output on failure) stay in place: inspect repo_status/repo_diff, then use
-    repo_commit. Timeout is capped by configured repository suite limits.
+    Requires repo.write and a trusted, non-synthesis turn without untrusted ingest.
+    Use ["bash", "-lc", "<script>"] for shell reading, searching, inspecting merge
+    stages (git show :3:<path>), and bulk edits. No staging, commit, push or forge
+    access: use repo_commit/repo_push to publish. Default calls serialize only on
+    this PR lease; pass heavy=True for builds and tests to take the shared heavy
+    lease. Edits, including partial output on failure, stay in place. Both tiers'
+    timeout is capped by configured repository suite limits.
     """
-    if _retained_scope(runtime, repository, pull_request) is not None:
-        raise _retained_refusal("repo_exec")
-    state = _state(runtime, repository, pull_request)
-    context = getattr(runtime, "context", None)
     from mimir.access_control import pr_checkout_lease_attestation
 
+    started = time.monotonic()
+    audit: dict[str, Any] = {
+        "exit_code": None,
+        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        "stdout_bytes": 0, "stderr_bytes": 0,
+        "stdout_dropped_bytes": 0, "stderr_dropped_bytes": 0,
+    }
+    state = None
     try:
+        if _retained_scope(runtime, repository, pull_request) is not None:
+            raise _retained_refusal("repo_exec")
+        state = _state(runtime, repository, pull_request)
+        context = getattr(runtime, "context", None)
         with hold_pr_checkout_lease(state.checkout_lease):
             attestation = pr_checkout_lease_attestation(context, state.action_scope, state.checkout_lease)
             if not attestation.ok:
                 raise LeaseAttestationRefusal(attestation.reason)
-            result = await _exec_in_lease(state, argv, timeout_s, auth_context=context)
+            result = await _exec_in_lease(
+                state, argv, timeout_s, auth_context=context, heavy=heavy, audit=audit,
+            )
             _publish_attested_lease_result(runtime, state)
             return result
     except (GitRefusal, ProjectTestRefusal, OSError, RuntimeError, ValueError) as exc:
-        _publish_attested_lease_result(runtime, state)
+        if state is not None:
+            _publish_attested_lease_result(runtime, state)
         code = getattr(exc, "code", "exec_unavailable")
         raise ToolPolicyRefusal(f"repository exec rejected ({code}): {_redact_git_output(str(exc))}") from None
+    finally:
+        scrubber = SensitiveMaterialScrubber(source_paths=(os.environ.get("MIMIR_HOME", ""),))
+        for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+            if os.environ.get(key):
+                scrubber.add_scalar(os.environ[key])
+        await safe_log_event(
+            "repo_exec", repository=repository, pull_request=pull_request,
+            argv=[_safe_output(arg.encode(), scrubber, 32768)[0]
+                  for arg in argv[:1024] if isinstance(arg, str)] if isinstance(argv, (tuple, list)) else [],
+            heavy=heavy, duration_s=time.monotonic() - started, **audit,
+        )
 
 
 async def _format_in_lease(
