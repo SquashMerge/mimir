@@ -967,6 +967,12 @@ def _github_framework_trigger_is_trusted(
             # Cache live input, not the verdict: every item's claimed head/base
             # must still match. Unavailable reads remain retryable.
             fire.framework_cache[cache_key] = attestation
+    # Client rejection is definitive, except 429 and ambiguous 403: this
+    # reader does not retain rate-limit headers, so permission and throttling
+    # 403s cannot be reliably distinguished. Retry those without granting trust.
+    if (attestation is not None and 400 <= attestation[0] < 500
+            and attestation[0] not in {403, 429}):
+        return False
     if attestation is None or attestation[0] != 200 or not isinstance(attestation[1], dict):
         unavailable(
             (_github_attestation_failure.get() or "transport") if attestation is None
@@ -1014,6 +1020,12 @@ def _github_framework_trigger_is_trusted(
         if (fire is not None and base_attestation is not None
                 and base_attestation[0] == 200 and isinstance(base_attestation[1], dict)):
             fire.base_ref_cache[base_key] = base_attestation
+    # Client rejection is definitive, except 429 and ambiguous 403: this
+    # reader does not retain rate-limit headers, so permission and throttling
+    # 403s cannot be reliably distinguished. Retry those without granting trust.
+    if (base_attestation is not None and 400 <= base_attestation[0] < 500
+            and base_attestation[0] not in {403, 429}):
+        return False
     if (
         base_attestation is None or base_attestation[0] != 200
         or not isinstance(base_attestation[1], dict)

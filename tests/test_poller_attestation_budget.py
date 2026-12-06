@@ -118,28 +118,50 @@ def test_framework_base_cache_is_scoped_by_repo_and_exact_ref_and_fire(monkeypat
         ) is False
 
 
-@pytest.mark.parametrize("mismatch", ["closed", "author", "base", "head"])
-def test_framework_genuine_untrusted_verdict_is_not_unavailable(monkeypatch, mismatch):
+@pytest.mark.parametrize("mismatch,stage,status", [
+    (mismatch, None, None) for mismatch in ("closed", "author", "base", "head")
+] + [
+    ("http", stage, status)
+    for stage in ("pull", "base") for status in (400, 401, 404, 410, 422)
+])
+def test_framework_genuine_untrusted_verdict_is_not_unavailable(
+    monkeypatch, mismatch, stage, status,
+):
     item = _item()
     live = _live(item)
+    notices = []
+    calls = []
+    monkeypatch.setattr(pollers, "get_logger", lambda: SimpleNamespace(
+        log_sync=lambda *args, **kwargs: notices.append((args, kwargs)),
+    ))
     if mismatch == "closed":
         live["state"] = "closed"
     elif mismatch == "author":
         live["user"]["login"] = "outsider"
     elif mismatch == "base":
         item["base_sha"] = "d" * 40
-    else:
+    elif mismatch == "head":
         item["head_sha"] = "d" * 40
-    monkeypatch.setattr(
-        pollers, "_github_api_attestation",
-        lambda endpoint, token: (200, live if "/pulls/" in endpoint else _base()),
-    )
+
+    def urlopen(request, *, timeout):
+        is_pull = "/pulls/" in request.full_url
+        calls.append("pull" if is_pull else "base")
+        if mismatch == "http" and is_pull == (stage == "pull"):
+            raise pollers.urllib.error.HTTPError(
+                request.full_url, status, "client rejection", {}, io.BytesIO(b"{}"),
+            )
+        return _response(live if is_pull else _base())
+
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
     assert pollers._github_framework_trigger_is_trusted(
         item["repo"], item, "", "mimir-bot",
     ) is False
+    assert notices == []
+    if mismatch == "http":
+        assert calls == (["pull"] if stage == "pull" else ["pull", "base"])
 
 
-@pytest.mark.parametrize("failure", ["budget", "transport", "http", "malformed"])
+@pytest.mark.parametrize("failure", ["budget", "transport", "http", "rate_limit", "forbidden", "malformed"])
 @pytest.mark.parametrize("stage", ["pull", "base"])
 @pytest.mark.parametrize("batch_size", [1, 2])
 async def test_framework_unavailable_defers_without_receipt_then_retries(
@@ -163,9 +185,10 @@ async def test_framework_unavailable_defers_without_receipt_then_retries(
         if unavailable and (is_pull == (stage == "pull")) and failure != "budget":
             if failure == "transport":
                 raise OSError("private error text")
-            if failure == "http":
+            if failure in {"http", "rate_limit", "forbidden"}:
                 raise pollers.urllib.error.HTTPError(
-                    request.full_url, 503, "private error text", {}, io.BytesIO(b"{}"),
+                    request.full_url, {"http": 503, "rate_limit": 429, "forbidden": 403}[failure],
+                    "private error text", {}, io.BytesIO(b"{}"),
                 )
             return nullcontext(SimpleNamespace(status=200, read=lambda: b"bad json"))
         return _response(_live(_item(int(endpoint.rsplit("/", 1)[1]))) if is_pull else _base())
@@ -205,7 +228,8 @@ async def test_framework_unavailable_defers_without_receipt_then_retries(
     assert notices
     expected_cause = {
         "budget": "budget", "transport": "transport",
-        "http": "unexpected_status", "malformed": "malformed_payload",
+        "http": "unexpected_status", "rate_limit": "unexpected_status",
+        "forbidden": "unexpected_status", "malformed": "malformed_payload",
     }[failure]
     assert {notice["cause"] for notice in notices} == {expected_cause}
     assert "private error text" not in json.dumps(notices)
