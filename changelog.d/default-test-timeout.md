@@ -1,1 +1,0 @@
-- Allow repository inventories to set `test_timeout_s` (60–10800 seconds) for implicit default tests, repository execution caps and formatting, preserving the operator setting across Cultivate setup reruns.

@@ -8,6 +8,22 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc22] — 2026-12-06
+
+- Make `repo_exec` a trusted PR-lease shell with light-by-default execution, optional shared heavy admission for builds/tests, output digest auditing, and read-only merge-stage inspection.
+
+- Allow untainted PR reviews to use `repo_exec` in disposable, credential-free Worklink snapshots, preserving the reviewed checkout and removing copies on success, failure, timeout and cancellation.
+
+- Add credential-free, per-turn Worklink scratch execution for untainted, non-synthesis turns without a PR workspace, with turn-end cleanup outside agent home.
+
+- Fix PR-lease project execution with private per-call temporary storage and mutable Cargo/Node build-output contents while retaining Git and external-write confinement.
+
+- Reclaim a sole, inactive PR checkout lease immediately for a new scope when its recorded, local, and published heads match and it has no edits or interrupted Git operation, preserving a recovery bundle without raising an operator alert.
+
+- Fix `repo_exec` and `repo_format` refusing every resumed or rebound PR lease ("formatter lease identity is mismatched"): validation binds the lease by its recorded path instead of a name derived from rotating scope and recovery IDs.
+
+- Allow repository inventories to set `test_timeout_s` (60–10800 seconds) for implicit default tests, repository execution caps and formatting, preserving the operator setting across Cultivate setup reruns.
+
 ## [1.0.0rc21] — 2026-12-05
 
 - Add real-lease regression coverage for `repo_exec` root group-write/setgid preparation, top-level build output reclaim, and ignored outputs remaining unstaged on success and failure.
