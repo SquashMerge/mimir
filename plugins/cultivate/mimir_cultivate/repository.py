@@ -5517,6 +5517,7 @@ class RepoGitTools:
         if refusals:
             raise GitRefusal("invalid_delete_paths", "; ".join(refusals))
         pathspecs = tuple(_validate_path(path) for path in paths)
+        _refresh_lease_index(self)
         self._command(("rm", "--dry-run", "-f", "--", *pathspecs))
         result = self._command(("rm", "-f", "--", *pathspecs))
         status = self._command(("status", "--porcelain=v2", "-z", "--untracked-files=all"))
@@ -5796,6 +5797,7 @@ class RepoGitTools:
                 object.__setattr__(self._state, "interrupted_operation", None)
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+            _refresh_lease_index(self)
             bound_base = self._fetch_bound_base()
             previous = self._expected_head
             conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
@@ -5864,6 +5866,7 @@ class RepoGitTools:
                 self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
         elif isinstance(operation, GitMergeAbort):
             self._require("repo_merge_abort", RepoPRAction.WRITE)
+            _refresh_lease_index(self)
             result = self._command(("merge", "--abort"))
             self._finish_recovery(recovery)
             object.__setattr__(self._state, "interrupted_operation", None)
@@ -9533,13 +9536,15 @@ async def _pr_checkout_job_admission(
                 _renew_pr_checkout_handoff(lease, last_turn_id=lease.last_turn_id)
 
 
-def _refresh_exec_index(git: RepoGitTools) -> None:
-    """Repair reclaim's stat-only changes as the lease owner, without staging."""
+def _refresh_lease_index(
+    git: RepoGitTools, *, refusal_code: str = "index_refresh_failed",
+) -> None:
+    """Repair stat-only changes as the lease owner, without staging content."""
     result = git._raw(("update-index", "-q", "--refresh"))
     # Modified and unmerged entries legitimately return 1. Git still refreshes
     # clean entries, which reset --merge needs to recognize as up to date.
     if result.timed_out or result.output_limited or result.returncode not in {0, 1}:
-        raise GitRefusal("exec_index_refresh_failed", "could not refresh lease index after ownership reclaim")
+        raise GitRefusal(refusal_code, "could not refresh lease index")
 
 
 async def _exec_in_lease(
@@ -9662,14 +9667,14 @@ async def _exec_in_lease(
                 # escape. Repair its stat changes without masking the original error.
                 try:
                     git.validated_checkout_root()
-                    _refresh_exec_index(git)
+                    _refresh_lease_index(git, refusal_code="exec_index_refresh_failed")
                 except Exception as refresh_error:
                     raise execution_error from refresh_error
                 raise
             git.validated_checkout_root()
             # Keep refresh inside serialization, after executor ownership reclaim.
             if not review:
-                _refresh_exec_index(git)
+                _refresh_lease_index(git, refusal_code="exec_index_refresh_failed")
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
@@ -10087,6 +10092,11 @@ def repo_restore_file(
     """
     with _history_file(runtime, repository, pull_request, revision, source_path, write=True) as (state, content, mode):
         destination = _restore_bytes(state, destination_path, content, mode)
+        # Atomic replacement changes inode/stat data even for identical bytes.
+        # Refresh before result attestation reads the index, without staging.
+        git = RepoGitTools(state, auth_context=getattr(runtime, "context", None), enforce=True)
+        git.validated_checkout_root()
+        _refresh_lease_index(git)
         _publish_attested_lease_result(runtime, state)
         return {
             "destination": destination, "bytes": len(content),
@@ -10229,7 +10239,12 @@ def repo_merge_abort(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Abort an in-progress merge in the bound checkout."""
+    """Abort a merge with Git's native preservation of local work.
+
+    Refreshes stat-only changes without staging. Uncommitted conflict resolutions
+    may be discarded by Git; real edits to other merge-touched paths can refuse
+    the abort and are reported without a forced reset. Unrelated work is preserved.
+    """
     return _execute(runtime, repository, pull_request, GitMergeAbort())
 
 
