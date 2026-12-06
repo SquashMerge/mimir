@@ -3308,12 +3308,6 @@ def _reclaim_clean_retained_candidate(
         return False
     _safe_lease_path(lease.lease_root, lease.path, must_exist=True)
     _assert_self_contained_checkout(lease.path, runner=runner)
-    if (
-        _retained_branch(lease.path, runner) != scope.head_ref
-        or _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
-                "retained PR checkout has no origin") != scope.canonical_origin
-    ):
-        return False
 
     def clean() -> bool:
         git_dir = lease.path / ".git"
@@ -3335,6 +3329,14 @@ def _reclaim_clean_retained_candidate(
         )
 
     if lease.path.resolve() in active() or _pending_pr_checkout_job(lease) or not clean():
+        return False
+    # An interrupted rebase normally detaches HEAD. Leave it to the existing
+    # abort-only recovery path before requiring an ordinary attached PR branch.
+    if (
+        _retained_branch(lease.path, runner) != scope.head_ref
+        or _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
+                "retained PR checkout has no origin") != scope.canonical_origin
+    ):
         return False
     _run(runner, ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
                   scope.checkout_ref or scope.destination_ref],

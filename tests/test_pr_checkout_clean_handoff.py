@@ -89,6 +89,33 @@ def test_clean_retained_handoff_requires_sole_candidate(tmp_path, monkeypatch, o
     assert not (root / repository._RECOVERY_DIRECTORY).exists()
 
 
+@pytest.mark.parametrize("kind", ["rebase", "merge"])
+def test_clean_retained_handoff_defers_interrupted_checkout(tmp_path, monkeypatch, kind):
+    from tests.test_repo_tools import _interrupted_lease
+
+    old, scope, _, _ = _interrupted_lease(tmp_path, monkeypatch, kind=kind)
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: set())
+    monkeypatch.setattr(repository, "_pending_pr_checkout_job", lambda _: False)
+    metadata = (old.path / repository._METADATA).read_bytes()
+    head = _git(old.path, "rev-parse", "HEAD")
+    status = _git(old.path, "status", "--porcelain=v1")
+    if kind == "rebase":
+        assert subprocess.run(
+            ["git", "-C", str(old.path), "symbolic-ref", "--quiet", "HEAD"],
+            capture_output=True,
+        ).returncode == 1
+
+    assert not repository._reclaim_clean_retained_candidate(
+        old, scope, runner=repository._default_runner,
+    )
+
+    assert old.path.exists()
+    assert (old.path / repository._METADATA).read_bytes() == metadata
+    assert _git(old.path, "rev-parse", "HEAD") == head
+    assert _git(old.path, "status", "--porcelain=v1") == status
+    assert not (old.lease_root / repository._RECOVERY_DIRECTORY).exists()
+
+
 def _make_unsafe(old, variant):
     if variant in {"commit", "recorded_commit"}:
         _git(old.path, "commit", "--allow-empty", "-qm", "unpublished")
