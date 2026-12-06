@@ -691,7 +691,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *a: issue)
         reclaims = []
         monkeypatch.setattr(ci_recovery, "reattach_publication",
-            lambda *a: SimpleNamespace(initial_head=A, close=lambda: None,
+            lambda *a: SimpleNamespace(initial_head=A, close=lambda: None, recovery_state=lambda: {},
                 reclaim_checkout=lambda: reclaims.append(True) or [],
                 run=lambda *args, **kw: forge(["git", "-C", str(tmp_path), *args])))
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
@@ -1582,6 +1582,16 @@ async def test_forge_read_failure_publication_and_comment(
 
 @pytest.mark.asyncio
 async def test_forge_read_deadline_blocks_once(tmp_path, monkeypatch, propagation_clock) -> None:
+    # The controller now subtracts checkpoint IO from its absolute deadline.
+    # Own both clocks so the synthetic monotonic endpoint remains exact.
+    now = datetime.now(UTC)
+
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(orchestrator, "datetime", WallClock)
     await test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch, False, deadline=True)
     assert propagation_clock[0] == 1025
 

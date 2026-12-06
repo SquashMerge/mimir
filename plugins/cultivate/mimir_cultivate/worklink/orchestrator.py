@@ -9,7 +9,7 @@ PR only after the evidence gate passes, then clean up and release the lock.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -2034,6 +2034,7 @@ class WorklinkRunner:
         on_session_state: Callable[[LaunchHandle | None, bool], None] | None = None,
         ci_resume: WorklinkEvidence | None = None,
         ci_publication_error: str | None = None,
+        ci_deadline_at: str | None = None,
     ) -> WorklinkRunResult:
         """Post-launch pipeline: interpret the worker result, observe evidence,
         open the PR on a passing gate, then transition + clean up.
@@ -2409,7 +2410,13 @@ class WorklinkRunner:
                     rerun_heads.add(sha)
                 previous_sha: str | None = None
                 while True:
-                    save_run_state(self.home, WorklinkRunState(
+                    from .ci_recovery import save_checkpoint
+
+                    if ci_deadline_at is None:
+                        ci_deadline_at = (datetime.now(UTC) + timedelta(
+                            seconds=config.defaults.ci_wait_timeout_s,
+                        )).isoformat()
+                    ci_state = WorklinkRunState(
                         issue_id=issue.issue_id, attempt=attempt, backend=selected_name,
                         compute_name="local_subprocess", handle_substrate="controller",
                         handle_identifier=str(os.getpid()), process_start_ticks=process_start_ticks(os.getpid()),
@@ -2419,10 +2426,19 @@ class WorklinkRunner:
                         test_env=spec.backend_config.get("test_env", {}),
                         opencode_session_id=current_session_handle.opencode_session_id if current_session_handle else None,
                         launch_generation=current_session_handle.launch_generation if current_session_handle else None,
-                    ))
+                        ci_deadline_at=ci_deadline_at,
+                    )
+                    # Bind the original publication before exposing a resumable
+                    # phase. Never recapture the builder checkout on restart.
+                    save_checkpoint(self.home, ci_state, claim_record, replace(
+                        validation.evidence, status="ci_waiting", head_sha=sha,
+                        pr_url=pr_url, ci_repair_rounds=ci_rounds,
+                    ), publication=publication)
+                    save_run_state(self.home, ci_state)
+                    terminal_release.retain_for_recovery = True
                     ci_result = await wait_for_ci(
                         runner, repo_slug, pr_url, sha,
-                        timeout_s=config.defaults.ci_wait_timeout_s,
+                        timeout_s=max(0.0, (datetime.fromisoformat(ci_deadline_at) - datetime.now(UTC)).total_seconds()),
                         stopped=lambda: operator_stop_requested(self.home, issue.issue_id, attempt),
                         previous_sha=previous_sha,
                         ci_starved_reruns=0 if ci_resume is not None and sha == ci_resume.head_sha else config.defaults.ci_starved_reruns,
@@ -2639,6 +2655,7 @@ class WorklinkRunner:
                         validation = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
                         previous_sha = sha
                         sha = validation.evidence.head_sha
+                        ci_deadline_at = None  # Only a newly published head gets a new wait.
                         if not sha:
                             ci_reason = "repair pushed head could not be resolved"
                             break
@@ -2764,11 +2781,9 @@ class WorklinkRunner:
                 quota_pool = _backend_quota_pool(backend)
                 quota_failure = quota_pool is not None and raw.backend_status == "quota_exhausted"
                 if quota_failure and type(raw.retry_after_ms) is int and 0 <= raw.retry_after_ms <= 8 * 86400 * 1000:
-                    from datetime import timedelta
                     reset_at = datetime.now(UTC) + timedelta(milliseconds=raw.retry_after_ms)
                     reset_source = "provider.retryAfterMs"
                 elif quota_failure and quota_pool == "claude_code":
-                    from datetime import timedelta
                     reset_at, reset_source = datetime.now(UTC) + timedelta(hours=1), "fallback.hour"
                 else:
                     reset_at, reset_source = _worklink_quota_reset(self.home, raw.error or "") if quota_failure else (None, "")
@@ -2872,6 +2887,13 @@ class WorklinkRunner:
                 reason="terminal recovery incomplete: Chainlink lock release failed",
                 incident_recorded=incident_recorded,
             )
+        if (gate_mode == "ci" and transition_applied and terminal_release.confirmed
+                and validation.status not in {"ci_runner_starved", "ci_waiting"}):
+            from .ci_recovery import checkpoint_path
+            run_bookkeeping("CI checkpoint clear",
+                lambda: checkpoint_path(self.home, issue.issue_id).unlink(missing_ok=True))
+            if publication is not None:
+                publication.preserve_metadata = False
         if transition_status == "blocked":
             from .dispatch_failures import record_leaf_transition_best_effort
 
@@ -2915,7 +2937,9 @@ class WorklinkRunner:
             incident_recorded=incident_recorded,
         )
 
-    async def resume_starved_ci(self, issue_id: int) -> WorklinkRunResult:
+    async def resume_starved_ci(
+        self, issue_id: int, *, _restart_state: WorklinkRunState | None = None,
+    ) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
         from .ci_recovery import checkpoint_path, load_checkpoint, merged_checkpoint_commit, reattach_publication
         from .ci_gate import _snapshot, _PR
@@ -2925,7 +2949,9 @@ class WorklinkRunner:
         def refused(reason: str) -> WorklinkRunResult:
             return WorklinkRunResult(issue_id, None, "refused", reason=reason)
 
-        with factory_issue_resource_lock(self.home, issue_id) as acquired:
+        # The private restart entry is called by reattach under this same lease.
+        with (nullcontext(True) if _restart_state is not None
+              else factory_issue_resource_lock(self.home, issue_id)) as acquired:
             if not acquired:
                 return refused(
                     "CI continuation already owned or resource lock unsafe; next reaper tick retries contention; "
@@ -2945,10 +2971,17 @@ class WorklinkRunner:
                 if candidate.issue_id == issue_id and (latest is None or _claim_is_newer(candidate, latest)):
                     latest = candidate
             labels = claims._issue_labels(issue_id, strict=True)
+            if _restart_state is not None:
+                if (state != _restart_state or state.phase != "ci_wait"
+                        or state.handle_substrate != "controller" or state.ci_deadline_at is None):
+                    return refused("CI restart checkpoint does not match the retained wait")
+            waiting_labels = {"worklink:ci-runner-starved", "worklink:ci-waiting"}
+            if _restart_state is not None:
+                waiting_labels.add("worklink:in-progress")
             if (
                 latest is None or latest.attempt != claim.attempt or latest.agent_id != claim.agent_id
                 or latest.claimed_at != claim.claimed_at or Path(state.repo).resolve() != self.repo.resolve()
-                or not labels.intersection({"worklink:ci-runner-starved", "worklink:ci-waiting"})
+                or not labels.intersection(waiting_labels)
                 or labels.intersection({"worklink:blocked", "worklink:ready", "worklink:review"})
                 or operator_stop_requested(self.home, issue_id, claim.attempt)
                 or publication_is_released(self.home,
@@ -2957,23 +2990,29 @@ class WorklinkRunner:
             ):
                 return refused("CI continuation revoked; operator action required: reconcile exact claim and publication ownership")
             retained = load_run_state(self.home, issue_id)
-            if retained is not None and _state_session_handle(retained) is not None:
+            if _restart_state is None and retained is not None and _state_session_handle(retained) is not None:
                 return refused("CI repair session recovery retained; operator action required: verify cancellation through Worklink reattach")
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
-            merged_sha = await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo)
+            # Restart recovery requires an OPEN PR, unlike parked/merged recovery.
+            merged_sha = (None if _restart_state is not None else
+                await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo))
             if merged_sha is None:
                 live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)
-                if live.outcome in {"pending", "runner_starved", "infrastructure"}:
+                if _restart_state is not None and live.outcome == "moved":
+                    return refused("CI restart PR head moved by another actor")
+                if _restart_state is None and live.outcome in {"pending", "runner_starved", "infrastructure"}:
                     return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
                         reason=live.reason + "; next reaper tick rechecks live CI")
             # Do not steal an active controller's issue reservation.
-            if claims._lock_still_held_by(claim):
-                return refused("CI issue lock is held; next reaper tick retries")
-            reserved = claims._run("locks", "claim", str(issue_id), check=False)
-            if reserved.returncode != 0:
-                return refused("CI issue reservation unavailable; next reaper tick retries")
+            if _restart_state is None:
+                if claims._lock_still_held_by(claim):
+                    return refused("CI issue lock is held; next reaper tick retries")
+                reserved = claims._run("locks", "claim", str(issue_id), check=False)
+                if reserved.returncode != 0:
+                    return refused("CI issue reservation unavailable; next reaper tick retries")
             terminal_release = _TerminalClaimRelease(
                 claims, home=self.home, issue_id=issue_id, attempt=claim.attempt,
+                retain_for_recovery=_restart_state is not None,
             )
             publication = None
             publication_error = None
@@ -3045,9 +3084,12 @@ class WorklinkRunner:
                         + redact_text(str(exc))[:500]
                         + "; operator action required: restore the original publication and its CI checkpoint"
                     )
-                    if live.outcome in {"red", "conflicting"}:
+                    if _restart_state is not None or live.outcome in {"red", "conflicting"}:
                         return refused(publication_error)
-                if publication is not None and live.outcome in {"red", "conflicting"} and (
+                if (_restart_state is not None and publication is not None
+                        and str(publication.repo_slug).casefold() != repo_slug.casefold()):
+                    return refused("CI restart publication repository changed")
+                if publication is not None and (_restart_state is not None or live.outcome in {"red", "conflicting"}) and (
                     publication.run("rev-parse", "HEAD", check=True).stdout.strip() != evidence.head_sha
                 ):
                     return refused("CI repair checkout head changed; operator action required: restore authorized checkout")
@@ -3076,6 +3118,9 @@ class WorklinkRunner:
                     root_dirty_before=_dirty_paths(self.repo, runner=runner), runner=runner, publication=publication,
                     terminal_release=terminal_release, gate_mode="ci", ci_resume=evidence,
                     ci_publication_error=publication_error,
+                    # Parked checkpoints are live one-shot probes; only an
+                    # interrupted, still-owned wait inherits its old deadline.
+                    ci_deadline_at=state.ci_deadline_at if _restart_state is not None else None,
                     on_session_state=remember_session,
                 ), claims=claims, record=claim)
                 if (result.status not in {"ci_runner_starved", "ci_waiting", "refused"}
@@ -3120,7 +3165,8 @@ class WorklinkRunner:
         except KeyError:
             execution = None
         if (execution is not None and execution.home_projection_profile != "none"
-                and execution.retained_state == "none"):
+                and execution.retained_state == "none"
+                and not (state.handle_substrate == "controller" and state.phase == "ci_wait")):
             reason = ("contained worker is still live; fresh attempt refused" if process_is_alive(state)
                       else "nonpersistent backend requires a fresh attempt after quiescence verification")
             return WorklinkRunResult(issue_id, state.attempt, "failed", reason=f"reattach: {reason}")
@@ -3187,7 +3233,8 @@ class WorklinkRunner:
             except OSError as write_exc:
                 incident_owner.bind(write_exc)
                 raise
-        if state.phase in {"ci_wait", "ci_slot_wait", "ci_repair"} and session_handle is not None:
+        if (state.phase in {"ci_wait", "ci_slot_wait", "ci_repair"} and session_handle is not None
+                or state.phase == "ci_wait" and state.handle_substrate == "controller"):
             if process_is_alive(state):
                 from .control import _mark_operator_stop
 
@@ -3196,10 +3243,22 @@ class WorklinkRunner:
                 evidence = _write_session_failure(self.home, issue_id, state.attempt, state.backend,
                                                   state.branch, state.checkout, session_handle, RuntimeError(reason))
                 return WorklinkRunResult(issue_id, state.attempt, "failed", reason=reason, evidence_path=evidence)
-            recovery_failure = await reconcile_current_session()
-            if recovery_failure is not None:
-                return recovery_failure
+            if session_handle is not None:
+                recovery_failure = await reconcile_current_session()
+                if recovery_failure is not None:
+                    return recovery_failure
             reason = "CI wait interrupted by controller restart; session cancellation verified"
+            if state.phase == "ci_wait":
+                try:
+                    resumed = await self.resume_starved_ci(issue_id, _restart_state=state)
+                    if resumed.status != "refused":
+                        return resumed
+                    reason += ": " + (resumed.reason or "CI continuation refused")
+                except (_TransientForgeReadError, _CIStateChanged) as exc:
+                    return WorklinkRunResult(issue_id, state.attempt, "ci_waiting",
+                        reason=f"{exc}; next reaper tick retries live CI")
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                    reason += ": " + redact_text(str(exc))[:500]
             evidence = _write_session_failure(self.home, issue_id, state.attempt, state.backend,
                                               state.branch, state.checkout, session_handle, RuntimeError(reason))
             if evidence is None:
@@ -3211,6 +3270,9 @@ class WorklinkRunner:
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = False
             terminal_release()
+            if terminal_release.confirmed:
+                from .ci_recovery import checkpoint_path
+                checkpoint_path(self.home, issue_id).unlink(missing_ok=True)
             return WorklinkRunResult(issue_id, state.attempt, "failed", reason=reason, evidence_path=evidence)
 
         if state.shim_pid is not None:

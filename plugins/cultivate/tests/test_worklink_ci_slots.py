@@ -168,8 +168,9 @@ def test_crashed_ci_wait_slot_retains_claim_and_ttl_recovery(tmp_path, slots):
     assert recovered.reap_home(ttl=timedelta(seconds=120)).reaped == []
     assert 10 in tracker.locks
     reaped = recovered.reap_home(ttl=timedelta(seconds=60))
-    assert reaped.reaped == [claim]
-    assert 10 not in tracker.locks and "worklink:ready" in tracker.labels[10]
+    assert reaped.reaped == []
+    assert reaped.skipped["ci_wait_recovery_required"] == 1
+    assert 10 in tracker.locks and "worklink:in-progress" in tracker.labels[10]
     assert recovered.reap_home(ttl=timedelta(seconds=60)).reaped == []
     assert load_run_state(tmp_path, 10) is not None  # Recovery/evidence pointer retained.
     assert check_concurrency(tmp_path, claims=recovered).active == 0

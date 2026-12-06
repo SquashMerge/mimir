@@ -184,7 +184,7 @@ def reattach_inflight_worklink_runs(
     from .worklink.factory_state import (
         factory_process_is_verified_dead, list_factory_records, report_retained_factory_records,
     )
-    from .worklink.run_state import reattach_dispatch_argv
+    from .worklink.run_state import process_is_alive, reattach_dispatch_argv
     from .worklink.dispatch_failures import dispatch_failure_state_dir, record_failure
     from .worklink.detached_dispatch import launch_detached_worklink
 
@@ -234,13 +234,16 @@ def reattach_inflight_worklink_runs(
     from .worklink.execution_policy import execution_for_backend
     registry = BackendRegistry()
     for state in states:
+        if (state.handle_substrate == "controller" and state.phase == "ci_wait"
+                and state.ci_deadline_at is not None and process_is_alive(state)):
+            continue  # A server restart need not have killed detached waiters.
         try:
             policy = execution_for_backend(registry.get(state.backend))
         except KeyError:
             # Preserve extension-owned recovery. Its reattach handler still has
             # to prove liveness and resumability before admitting any work.
             policy = None
-        if policy is not None:
+        if policy is not None and not (state.handle_substrate == "controller" and state.phase == "ci_wait"):
             if policy.retained_state == "none":
                 continue
             if (policy.retained_state == "opencode_session" and state.opencode_session_id is None

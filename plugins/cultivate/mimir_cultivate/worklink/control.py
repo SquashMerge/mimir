@@ -840,7 +840,8 @@ def reconcile_run_states(
                     reason="unparseable run state",
                 )
     for state in known_paths.values():
-        if state.opencode_session_id is not None or state.compute_name != "local_subprocess" or process_is_alive(state):
+        if (state.opencode_session_id is not None or state.compute_name != "local_subprocess" or process_is_alive(state)
+                or state.handle_substrate == "controller" and state.phase == "ci_wait"):
             # Correlated gates and CI waiters need session-aware terminal
             # evidence/routing, not the historical process-only orphan reaper.
             alive.append(state)
