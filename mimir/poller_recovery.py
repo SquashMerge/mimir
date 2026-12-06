@@ -305,7 +305,8 @@ async def stash_enqueued_event(
     should be captured immediately before the accepted enqueue so an empty
     reconciliation watermark has a safe lower scan bound.
 
-    ``pending_enqueue`` records a fresh event rejected by scheduler headroom.
+    ``pending_enqueue`` records a fresh event held by scheduler headroom or
+    unavailable remediation attestation. Neither consumes a delivery receipt.
     Existing entries belong to reconciliation and must not be overwritten by
     its budget callback. Pending delivery is independent of failed-turn opt-in.
 
@@ -597,6 +598,10 @@ async def _reattest_tracker_event(
     return True
 
 
+class _AttestationUnavailable(Exception):
+    """Retry live remediation attestation without consuming the recovery entry."""
+
+
 async def _restore_event(
     entry: dict,
     *,
@@ -607,6 +612,7 @@ async def _restore_event(
     trust_source: str,
     github_token: str,
     github_self_login: str,
+    github_fire: Any = None,
     trust_attestor: TrustAttestor | None = None,
     attestor_env: Mapping[str, str] | None = None,
     attestation_redact: Callable[[str], str] | None = None,
@@ -637,10 +643,20 @@ async def _restore_event(
         from .pollers import (
             _GITHUB_ACTOR_EVENT_TYPES,
             _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES,
+            _GithubFireAttestation,
+            _github_attest_in_fire,
             _github_author_is_trusted,
             _github_content_author,
             _github_framework_trigger_is_trusted,
         )
+
+        if github_fire is None:
+            github_fire = _GithubFireAttestation()
+
+        async def attest(function, *args):
+            return await asyncio.to_thread(
+                _github_attest_in_fire, github_fire, function, *args,
+            )
 
         items = event.extra.get("items") if isinstance(event.extra, dict) else None
         trusted = isinstance(items, list) and bool(items)
@@ -652,7 +668,7 @@ async def _restore_event(
                     event_type = item.get("event_type")
                     try:
                         if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
-                            item_trusted = await asyncio.to_thread(
+                            item_trusted = await attest(
                                 _github_framework_trigger_is_trusted,
                                 repo, item, github_token, github_self_login,
                             )
@@ -660,10 +676,10 @@ async def _restore_event(
                             # Clear stashed claims even if the live lookup raises.
                             item["actor"] = None
                             item["author_is_trusted"] = False
-                            author = await asyncio.to_thread(
+                            author = await attest(
                                 _github_content_author, repo, item, github_token,
                             )
-                            item_trusted = await asyncio.to_thread(
+                            item_trusted = await attest(
                                 _github_author_is_trusted, repo, author, github_token,
                             ) is True
                             # Poller-writable actor and verdict claims are not authority.
@@ -674,6 +690,10 @@ async def _restore_event(
                             "poller recovery: GitHub attestation failed (%s)",
                             type(exc).__name__,
                         )
+                        if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
+                            item_trusted = None
+                    if item_trusted is None:
+                        raise _AttestationUnavailable
                 trusted = trusted and item_trusted
     if service_authority is not None and service_principal:
         source_principal = f"service:{service_principal}"
@@ -802,6 +822,7 @@ async def reconcile_failed_turns(
     trust_source: str = "external",
     github_token: str = "",
     github_self_login: str = "",
+    github_fire: Any = None,
     trust_attestor: TrustAttestor | None = None,
     attestor_env: Mapping[str, str] | None = None,
     attestation_redact: Callable[[str], str] | None = None,
@@ -852,6 +873,10 @@ async def reconcile_failed_turns(
     stale_dropped}`` summary (for the ``poller_recovery`` log event + tests).
     Best-effort throughout — any I/O hiccup is logged and the poll cycle continues.
     """
+    if trust_source == "github" and github_fire is None:
+        from .pollers import _GithubFireAttestation
+
+        github_fire = _GithubFireAttestation()
     summary = {
         "reenqueued": 0, "completed": 0, "gave_up": 0,
         "deferred": 0, "expired": 0, "dropped": 0,
@@ -1051,19 +1076,24 @@ async def reconcile_failed_turns(
                         watermark = max(watermark, ts)
                     continue
                 attempts = int(entry.get("attempts", 0)) + 1
-                event = await _restore_event(
-                    entry,
-                    poller_name=poller_name,
-                    channel_id=channel_id,
-                    service_principal=service_principal,
-                    service_authority=service_authority,
-                    trust_source=trust_source,
-                    github_token=github_token,
-                    github_self_login=github_self_login,
-                    trust_attestor=trust_attestor,
-                    attestor_env=attestor_env,
-                    attestation_redact=attestation_redact,
-                )
+                try:
+                    event = await _restore_event(
+                        entry,
+                        poller_name=poller_name,
+                        channel_id=channel_id,
+                        service_principal=service_principal,
+                        service_authority=service_authority,
+                        trust_source=trust_source,
+                        github_token=github_token,
+                        github_self_login=github_self_login,
+                        github_fire=github_fire,
+                        trust_attestor=trust_attestor,
+                        attestor_env=attestor_env,
+                        attestation_redact=attestation_redact,
+                    )
+                except _AttestationUnavailable:
+                    summary["deferred"] += 1
+                    break  # Leave this outcome before the recovery watermark.
                 if event is not None and await _is_stale(event, relevance_check):
                     del inflight[source_id]
                     summary["stale_dropped"] += 1
@@ -1167,14 +1197,18 @@ async def reconcile_failed_turns(
         due_at = _parse_iso(entry.get("transient_due_at"))
         if due_at is None or due_at.tzinfo is None or due_at > now_dt:
             continue
-        event = await _restore_event(
-            entry, poller_name=poller_name, channel_id=channel_id,
-            service_principal=service_principal, service_authority=service_authority,
-            trust_source=trust_source, github_token=github_token,
-            github_self_login=github_self_login,
-            trust_attestor=trust_attestor, attestor_env=attestor_env,
-            attestation_redact=attestation_redact,
-        )
+        try:
+            event = await _restore_event(
+                entry, poller_name=poller_name, channel_id=channel_id,
+                service_principal=service_principal, service_authority=service_authority,
+                trust_source=trust_source, github_token=github_token,
+                github_self_login=github_self_login, github_fire=github_fire,
+                trust_attestor=trust_attestor, attestor_env=attestor_env,
+                attestation_redact=attestation_redact,
+            )
+        except _AttestationUnavailable:
+            summary["deferred"] += 1
+            continue
         if event is None or await _is_stale(event, relevance_check):
             del inflight[source_id]
             summary["dropped" if event is None else "stale_dropped"] += 1
@@ -1241,19 +1275,24 @@ async def reconcile_failed_turns(
             ):
                 continue
             attempts = int(entry.get("attempts", 0)) + 1
-            event = await _restore_event(
-                entry,
-                poller_name=poller_name,
-                channel_id=channel_id,
-                service_principal=service_principal,
-                service_authority=service_authority,
-                trust_source=trust_source,
-                github_token=github_token,
-                github_self_login=github_self_login,
-                trust_attestor=trust_attestor,
-                attestor_env=attestor_env,
-                attestation_redact=attestation_redact,
-            )
+            try:
+                event = await _restore_event(
+                    entry,
+                    poller_name=poller_name,
+                    channel_id=channel_id,
+                    service_principal=service_principal,
+                    service_authority=service_authority,
+                    trust_source=trust_source,
+                    github_token=github_token,
+                    github_self_login=github_self_login,
+                    github_fire=github_fire,
+                    trust_attestor=trust_attestor,
+                    attestor_env=attestor_env,
+                    attestation_redact=attestation_redact,
+                )
+            except _AttestationUnavailable:
+                summary["deferred"] += 1
+                break  # Pending entry and retry attempts are unchanged.
             if event is not None and await _is_stale(event, relevance_check):
                 del inflight[source_id]
                 summary["stale_dropped"] += 1
