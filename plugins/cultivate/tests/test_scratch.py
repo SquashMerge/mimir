@@ -918,7 +918,8 @@ def test_scratch_ownership_mutants_are_killed(executor, monkeypatch, before):
 @pytest.mark.parametrize("guard,before,after", [
     ("projection", "(formatting or scratch) and", "formatting and"),
     ("retirement", "(formatting or scratch) and", "formatting and"),
-    ("credentials", 'in {"launch_repo_exec", "launch_scratch"} and', 'in {"launch_repo_exec"} and'),
+    ("credentials", 'in {"launch_repo_exec", "launch_review_exec", "launch_scratch"} and',
+     'in {"launch_repo_exec", "launch_review_exec"} and'),
     ("timeout", "scratch and timeout_s > 300", "False"),
     ("identity", 'request["run_uid"] != get_identities().worklink_uid', "False"),
 ])
@@ -931,7 +932,8 @@ def test_scratch_executor_mutants_are_killed(executor, monkeypatch, guard, befor
 def test_scratch_restriction_mutant_is_killed(tmp_path, monkeypatch):
     _mutate_function(
         monkeypatch, worker_exec, "_drop_launch_worker",
-        '{"launch_repo_exec", "launch_scratch"}', '{"launch_repo_exec"}',
+        '{"launch_repo_exec", "launch_review_exec", "launch_scratch"}',
+        '{"launch_repo_exec", "launch_review_exec"}',
     )
     with pytest.raises(AssertionError):
         test_scratch_policy_and_uid_drop_order(tmp_path, monkeypatch)
