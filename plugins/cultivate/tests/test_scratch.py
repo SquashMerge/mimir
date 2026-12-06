@@ -488,6 +488,129 @@ def test_scratch_policy_and_uid_drop_order(tmp_path, monkeypatch):
     assert calls == ["drop", "restrict"]
 
 
+def test_scratch_selected_policy_passes_enforced_startup():
+    from mimir import access_control
+    from mimir.plugins.core import policy_scope
+    from mimir.tool_descriptors import SinkCategory
+
+    selected = load_plugins(enable="cultivate").policy
+    declaration = selected.tools["scratch_exec"]
+    assert declaration.flow == "both"
+    assert declaration.result_domain == "shell"
+    assert declaration.descriptor.sink_category is SinkCategory.SHELL_PROCESS
+    assert declaration.descriptor.sink_target_extractor(
+        "scratch_exec", {"cwd": "/home/mimir", "target": "/elsewhere"}, None,
+    ) == ("worklink:turn-scratch",)
+    with policy_scope(selected):
+        access_control.assert_capability_matrix_complete()
+        access_control.assert_model_tool_inventory_cataloged(model_spec="openai:test", policy=selected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+@pytest.mark.parametrize("service_turn", [False, True])
+async def test_scratch_native_tool_surface_executes(executor, enforced, service_turn):
+    from langchain.agents.middleware import ToolCallRequest
+    from langchain_core.messages import ToolMessage
+    from langgraph.runtime import Runtime
+    from mimir.plugins.core import policy_scope
+    from mimir.tools.budget_gate import BudgetGateMiddleware
+
+    selected = load_plugins(enable="cultivate").policy
+    context = auth(enforcement_enabled=enforced)
+    if service_turn:
+        service = selected.service_principals["scheduled_tick"]
+        context = replace(
+            context, principal=service.canonical, canonical_principal=service.canonical,
+            trigger=service.trigger, service_authority=service, is_service=True,
+            event_ingress=None,
+        )
+    ctx = turn(context)
+    request = ToolCallRequest(
+        tool_call={"name": "scratch_exec", "args": {"argv": ["sh", "-c", "printf native"]},
+                   "id": "scratch-native", "type": "tool_call"},
+        tool=scratch.scratch_exec, state=None, runtime=Runtime(context=context),
+    )
+
+    async def handler(call):
+        result = await scratch.scratch_exec.coroutine(
+            tuple(call.tool_call["args"]["argv"]), runtime=SimpleNamespace(context=context),
+        )
+        return ToolMessage(content=json.dumps(result), tool_call_id=call.tool_call["id"])
+
+    token = _context.set_current_turn(ctx)
+    try:
+        with policy_scope(selected):
+            result = await BudgetGateMiddleware().awrap_tool_call(request, handler)
+        assert result.status != "error", result
+        assert json.loads(result.content)["stdout"] == "native"
+    finally:
+        await scratch.cleanup_scratch(ctx)
+        _context.reset_current_turn(token)
+    assert list(executor.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("service_kind", ["scheduled_tick", "upgrade", "research", "github", "custom", "heartbeat"])
+@pytest.mark.parametrize("tainted", [False, True])
+def test_scratch_service_sink_authorization(service_kind, tainted):
+    from mimir import access_control
+    from mimir.plugins.core import policy_scope
+
+    selected = load_plugins(enable="cultivate").policy
+    if service_kind in {"scheduled_tick", "upgrade"}:
+        service = selected.service_principals[service_kind]
+    else:
+        service = access_control.build_trigger_service_principal(
+            canonical="test-scratch-job", trigger="scheduled_tick", profile=service_kind,
+            tier=access_control.CapabilityTier.CODE_EXECUTION,
+            capabilities=("scratch_exec",), creation_path="test", policy=selected,
+        )
+    context = auth(
+        principal=service.canonical, canonical_principal=service.canonical,
+        trigger=service.trigger, service_authority=service, is_service=True,
+        event_ingress=None,
+    )
+    if tainted:
+        context.ifc_state.merge(InformationFlowLabels(sources=(SourceLabel(
+            principal="outside", domain="web", resource_id="page", bridge_instance=None,
+            sensitivity="public",
+        ),)))
+    with policy_scope(selected):
+        tier_allowed, _ = access_control.SinkGate._service_tier_allows(
+            "scratch_exec", context.ifc_state.current(context.ifc_labels), context, service,
+            "worklink:turn-scratch",
+        )
+        assert tier_allowed is not tainted
+        decision = access_control.SinkGate.check_sink_flow(
+            "scratch_exec", "worklink:turn-scratch", context.ifc_state.current(context.ifc_labels),
+            context, enforce=True,
+        )
+        assert decision.allowed is not tainted, decision.reason
+        # A scratch grant never doubles as a controller-host shell grant.
+        denied = access_control.SinkGate.check_sink_flow(
+            "scratch_exec", "/home/mimir", InformationFlowLabels(), auth(
+                principal=service.canonical, canonical_principal=service.canonical,
+                trigger=service.trigger, service_authority=service, is_service=True,
+                event_ingress=None,
+            ), enforce=True,
+        )
+        assert not denied.allowed
+
+
+@pytest.mark.parametrize("target,destination", [
+    ("worklink:turn-scratch", "worklink:turn-scratch"),
+    ("/home/mimir", "worklink:turn-scratch"),
+    ("worklink:turn-scratch", "/home/mimir"),
+    ("/home/mimir", "/home/mimir"),
+])
+def test_scratch_sink_adapter_is_fixed(target, destination):
+    from mimir import access_control
+
+    assert access_control._target_matches_worklink_scratch(target, destination) is (
+        target == destination == "worklink:turn-scratch"
+    )
+
+
 @pytest.mark.parametrize("guard", [
     "projection", "retirement", "credentials", "timeout", "identity", "path", "contract",
 ])
@@ -554,7 +677,8 @@ def test_scratch_service_extension_is_owner_bound(guard):
     registry.select_plugin_candidates(selected.selected_plugin_candidates)
     register_core_tools(registry)
     registrar = registry.registrar("example" if guard == "unselected" else "cultivate")
-    tool = "shell_exec"
+    # A source-only foreign tool isolates ownership from sink-binding checks.
+    tool = "fetch_channel_history"
     if guard != "foreign_tool":
         registrar.register_tool(
             name="scratch_test", factory=lambda: None, flow="both", tier="code-execution",
@@ -566,6 +690,55 @@ def test_scratch_service_extension_is_owner_bound(guard):
         tool = "scratch_test"
     with pytest.raises(PolicyRegistrationError):
         registrar.add_service_capability("missing" if guard == "unknown_service" else "scheduled_tick", tool)
+
+
+@pytest.mark.parametrize("guard", ["name", "adapter", "category", "destination"])
+def test_scratch_service_extension_rejects_other_sinks(guard):
+    from mimir.plugins.core import register_core_tools
+    from mimir.plugins.registry import PolicyRegistrationError, PolicyRegistry
+    from mimir.tool_descriptors import SinkCategory
+
+    selected = load_plugins(enable="cultivate").policy
+    registry = PolicyRegistry()
+    registry.select_plugin_candidates(selected.selected_plugin_candidates)
+    register_core_tools(registry)
+    declaration = selected.tools["scratch_exec"]
+    if guard == "name":
+        declaration = replace(declaration, name="other_shell")
+    elif guard == "adapter":
+        declaration = replace(declaration, service_sink_adapter="shell_profile")
+    else:
+        descriptor = replace(declaration.descriptor, **{
+            "sink_category" if guard == "category" else "sink_destination":
+                SinkCategory.FILE if guard == "category" else "filesystem",
+        })
+        declaration = replace(declaration, descriptor=descriptor)
+    registry._tools[declaration.name] = declaration
+    with pytest.raises(PolicyRegistrationError, match="cannot extend service sink"):
+        registry.registrar("cultivate").add_service_capability("scheduled_tick", declaration.name)
+
+
+@pytest.mark.parametrize("guard", ["name", "category", "owner"])
+def test_scratch_sink_adapter_registration_is_restricted(guard):
+    from mimir.plugins.registry import PolicyRegistrationError
+    from mimir.tool_descriptors import SinkCategory
+
+    selected = load_plugins(enable="cultivate").policy
+    # This test owns its registry; change one declaration before revalidating.
+    selected._frozen = False
+    declaration = selected.tools["scratch_exec"]
+    if guard == "name":
+        declaration = replace(declaration, name="other_shell", profiles=frozenset())
+    elif guard == "category":
+        declaration = replace(declaration, descriptor=replace(
+            declaration.descriptor, sink_category=SinkCategory.FILE,
+            sink_destination="filesystem",
+        ))
+    else:
+        declaration = replace(declaration, owner="example")
+    selected._tools[declaration.name] = declaration
+    with pytest.raises(PolicyRegistrationError, match="invalid service sink adapter"):
+        selected.freeze()
 
 
 def _mutate_function(monkeypatch, module, name, before, after):
@@ -584,6 +757,63 @@ def _mutate_function(monkeypatch, module, name, before, after):
     else:
         namespace[name] = previous
     monkeypatch.setattr(module, name, mutant)
+
+
+@pytest.mark.parametrize("before,after,target,destination", [
+    ('target == destination == "worklink:turn-scratch"', "True", "/home/mimir", "/home/mimir"),
+    ('target == destination == "worklink:turn-scratch"', 'destination == "worklink:turn-scratch"',
+     "/home/mimir", "worklink:turn-scratch"),
+    ('target == destination == "worklink:turn-scratch"', "target == destination",
+     "/home/mimir", "/home/mimir"),
+])
+def test_scratch_sink_adapter_mutants_are_killed(monkeypatch, before, after, target, destination):
+    from mimir import access_control
+
+    _mutate_function(monkeypatch, access_control, "_target_matches_worklink_scratch", before, after)
+    with pytest.raises(AssertionError):
+        test_scratch_sink_adapter_is_fixed(target, destination)
+
+
+def test_scratch_service_taint_mutant_is_killed(monkeypatch):
+    from mimir import access_control
+
+    _mutate_function(
+        monkeypatch, access_control.SinkGate, "_service_tier_allows",
+        "and not has_untrusted_active_ingest", "and True",
+    )
+    with pytest.raises(AssertionError):
+        test_scratch_service_sink_authorization("research", True)
+
+
+@pytest.mark.parametrize("guard,before,after", [
+    ("name", 'name == "scratch_exec" and category', "True and category"),
+    ("category", 'name == "scratch_exec" and category == SinkCategory.SHELL_PROCESS',
+     'name == "scratch_exec"'),
+    ("owner", 'name == "scratch_exec" and category == SinkCategory.SHELL_PROCESS\n'
+     '                    and self._selected_first_party(tool.owner)',
+     'name == "scratch_exec" and category == SinkCategory.SHELL_PROCESS'),
+])
+def test_scratch_sink_registration_mutants_are_killed(monkeypatch, guard, before, after):
+    from mimir.plugins.registry import PolicyRegistry
+
+    _mutate_function(monkeypatch, PolicyRegistry, "freeze", before, after)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_scratch_sink_adapter_registration_is_restricted(guard)
+
+
+@pytest.mark.parametrize("guard,before", [
+    ("name", "registered.descriptor.sink_category is not None"),
+    ("name", 'tool != "scratch_exec"'),
+    ("adapter", 'registered.service_sink_adapter != "worklink_scratch"'),
+    ("category", "registered.descriptor.sink_category != SinkCategory.SHELL_PROCESS"),
+    ("destination", 'registered.descriptor.sink_destination != "shell_process"'),
+])
+def test_scratch_service_sink_extension_mutants_are_killed(monkeypatch, guard, before):
+    from mimir.plugins.registry import PolicyRegistrar
+
+    _mutate_function(monkeypatch, PolicyRegistrar, "add_service_capability", before, "False")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_scratch_service_extension_rejects_other_sinks(guard)
 
 
 def _mutate_tool(monkeypatch, before, after):

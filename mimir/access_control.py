@@ -443,6 +443,8 @@ def build_trigger_service_principal(
                 bound = "MIMIR_HOME/MIMIR_FILE_TOOL_ROOTS"
             elif adapter == "worklink_repo":
                 bound = "WORKLINK_REPO/MIMIR_WORKLINK_REPO"
+            elif adapter == "worklink_scratch":
+                bound = "worklink:turn-scratch"
             else:
                 raise ValueError(f"unsupported service sink adapter for {operation}: {adapter}")
             policies.append(ServiceSinkPolicy(operation, adapter, bound))
@@ -6288,6 +6290,12 @@ def _sink_adapter_admits(
     return bool(adapter(target, destination))
 
 
+def _target_matches_worklink_scratch(target: str, destination: str) -> bool:
+    # The shell tool accepts argv, not a caller-selected workspace. The executor
+    # resolves the live turn's UUID to scratch outside the controller home.
+    return target == destination == "worklink:turn-scratch"
+
+
 _SERVICE_SINK_ADAPTERS: dict[str, Callable[[str, str], bool]] = {
     "configured_file_roots": _target_within_configured_write_roots,
     "configured_repo_write_roots": _target_within_configured_repo_write_roots,
@@ -6297,6 +6305,7 @@ _SERVICE_SINK_ADAPTERS: dict[str, Callable[[str, str], bool]] = {
     "shell_profile": _target_matches_shell_profile,
     "spawn_workspace": _target_within_configured_write_roots,
     "worklink_repo": _target_matches_worklink_repo,
+    "worklink_scratch": _target_matches_worklink_scratch,
     "trigger_service_write_roots": _target_within_trigger_service_write_roots,
     "poller_proposal": _target_matches_poller_proposal,
     "operator_alert": _target_matches_operator_alert,
@@ -7390,7 +7399,7 @@ class SinkGate:
                     None,
                 )
             return (
-                tool_name in _WORKLINK_BUILD_TOOLS | {"repo_exec"}
+                tool_name in _WORKLINK_BUILD_TOOLS | {"repo_exec", "scratch_exec"}
                 and not has_untrusted_active_ingest,
                 None,
             )

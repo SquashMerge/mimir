@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from mimir.tool_descriptors import (
-    ResultOriginKind, SinkCategory, ToolDescriptor, _argument_payload, _generic_target,
+    ResultOriginKind, SinkCategory, ToolDescriptor, _argument_payload, _fixed_target, _generic_target,
 )
 from mimir.plugins.registry import TrustedScopeConstructors
 
@@ -1089,9 +1089,12 @@ _DESCRIPTORS = MappingProxyType({
     "repo_format": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_exec": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_unmerged": _D(result_origin=_R, git_operation_result=True),
-    # Not the controller-host shell sink: the implementation always enforces
-    # taint/lifecycle checks and the credential-free executor's scratch boundary.
-    "scratch_exec": _D(result_origin=_E),
+    # An executable sink, but never the controller-host shell: its destination
+    # is fixed and its implementation enforces the credential-free boundary.
+    "scratch_exec": _D(
+        SinkCategory.SHELL_PROCESS, _fixed_target("worklink:turn-scratch"),
+        "shell_process", result_origin=_E, sink_payload_extractor=None,
+    ),
     "spawn_open_code": _D(SinkCategory.SPAWN, _spawn_target, "spawn_process", ifc_delegation=True),
     "tracker_comment": _D(SinkCategory.FORGE, _tracker_target, "bound_tracker_issue", result_origin=_N, sink_payload_extractor=_argument_payload("body")),
     "tracker_file_work": _D(SinkCategory.FORGE, _tracker_target, "bound_tracker_issue", result_origin=_N, sink_payload_extractor=_argument_payload("description")),
@@ -1122,6 +1125,7 @@ _TIER = MappingProxyType({
         repo_revert repo_revert_abort repo_push tracker_file_work tracker_comment tracker_set_state package_compare"""),
 })
 _RESULT_DOMAIN = MappingProxyType({
+    "shell": frozenset({"scratch_exec"}),
     "worklink": frozenset(_BUILDS), "coding_worker": _names("spawn_open_code"),
     # Only the three bound, fixed-shape tracker status writers have this label.
     "tracker_status": TRACKER_TOOL_NAMES,
@@ -1335,6 +1339,7 @@ def register_tools(registrar: PolicyRegistrar) -> None:
         )
         action = declaration.typed_action
         adapter = (
+            "worklink_scratch" if name == "scratch_exec" else
             "worklink_repo" if name in _BUILDS else
             "spawn_workspace" if descriptor.sink_category == SinkCategory.SPAWN else
             None
