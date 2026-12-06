@@ -1966,5 +1966,10 @@
       "tests/test_ci_watch_attention.py": "941aada8f3b8f02187dd54ef3369b32f89be260f8734e9dc926263fee03b7a1d",
       "tests/test_github_ci_watch.py": "aa1d9cba4f82e4c72c84a511c94bb51d031a348b77057624f7390856f366e43d"
     }
+  },
+  "2332-review-shell": {
+    "review": {
+      "SKILL.md": "1bc31c1bd8dab3599f6d120a159eb9d391e26653397650c8752c5cfc6eeabf7f"
+    }
   }
 }

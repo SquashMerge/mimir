@@ -1137,10 +1137,10 @@ _RESULT_DOMAIN = MappingProxyType({
 })
 _READABLE_REPOSITORY = _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments
-    pr_review_requests repo_checkout repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_unmerged""")
+    pr_review_requests repo_checkout repo_fetch repo_status repo_test repo_exec repo_diff repo_file_at_revision repo_unmerged""")
 _READ_BACKEND = _names("""pr_metadata pr_spec pr_list pr_files pr_diff pr_file_content pr_checks
     pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
-    repo_checkout repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_unmerged""")
+    repo_checkout repo_fetch repo_status repo_test repo_exec repo_diff repo_file_at_revision repo_unmerged""")
 _HEARTBEAT = _names("""worklink_run scratch_exec pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
     pr_comment pr_edit_body pr_mark_ready pr_rerequest_review unsupported_operation package_compare repo_checkout repo_cleanup
@@ -1157,7 +1157,7 @@ _MEMBERSHIPS = MappingProxyType({
     "standing_review": _names("""pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
         pr_comment pr_edit_body pr_mark_ready pr_rerequest_review repo_checkout repo_cleanup repo_fetch
-        repo_status repo_test repo_diff repo_file_at_revision repo_unmerged package_compare"""),
+        repo_status repo_test repo_exec repo_diff repo_file_at_revision repo_unmerged package_compare"""),
     "remediation_effect": _names("""repo_commit repo_push pr_comment pr_edit_body pr_mark_ready
         pr_inline_review_comment pr_rerequest_review worklink_resume"""),
     "typed_error_signal": _names("worklink_run"),
@@ -1169,8 +1169,11 @@ _ACTIONS = MappingProxyType({
         pr_diff pr_file_content pr_checks pr_job_log pr_reviews pr_comments pr_review_requests
         repo_status repo_diff repo_file_at_revision repo_unmerged unsupported_operation package_compare""")},
     **{name: RepoPRAction.CHECKOUT for name in _names("repo_checkout repo_cleanup repo_fetch")},
+    # Disposable review execution needs no authority to mutate the reviewed lease.
+    # The implementation additionally requires WRITE before live-lease execution.
     "repo_test": RepoPRAction.TEST,
-    **{name: RepoPRAction.WRITE for name in _names("repo_restore_file repo_stage repo_merge_abort repo_rebase_abort repo_revert_abort repo_exec")},
+    "repo_exec": RepoPRAction.TEST,
+    **{name: RepoPRAction.WRITE for name in _names("repo_restore_file repo_stage repo_merge_abort repo_rebase_abort repo_revert_abort")},
     **{name: RepoPRAction.COMMIT for name in _names("repo_delete_paths repo_commit repo_format repo_merge repo_rebase repo_revert")},
     "repo_push": RepoPRAction.PUSH,
     "pr_submit_review": RepoPRAction.PR_REVIEW,

@@ -16,6 +16,29 @@ from .checkout import _normalize_directory_fd, _preflight_directory_fd
 from .identities import get_identities
 
 
+# Landlock cannot grant REMOVE_DIR to future children without also allowing
+# removal of .git at the lease root. Seed these build-output anchors before
+# restriction instead; their contents (but not the anchors) are fully mutable.
+_PROJECT_BUILD_DIRECTORIES = ("target", "node_modules")
+
+
+def _prepare_project_directories(checkout_fd: int, home: Path) -> None:
+    # HOME is fresh, executor-owned and retired with the entire process tree.
+    # Never follow a repository-supplied path when preparing writable anchors.
+    (home / "tmp").mkdir(mode=0o700)
+    for name in _PROJECT_BUILD_DIRECTORIES:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=checkout_fd)
+        except FileExistsError:
+            pass
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
+        try:
+            if os.fstat(fd).st_mode & 0o002:
+                raise RuntimeError("project build directory is world-writable")
+        finally:
+            os.close(fd)
+
+
 def _prepare_readonly_git(fd: int) -> None:
     """Expose controller Git objects/stages, never writable metadata or aliases."""
     for name in os.listdir(fd):
@@ -104,9 +127,40 @@ def reclaim_format_checkout(fd: int, mode: int) -> None:
             fresh, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
             reclaim_special=True,
         )
+        os.fchown(fresh, get_identities().mimir_uid, get_identities().worklink_gid)
         os.fchmod(fresh, stat.S_IMODE(mode))
     finally:
         os.close(fresh)
+
+
+def prepare_review_exec_checkout(fd: int) -> None:
+    """Transfer only an executor-validated disposable snapshot, never its Git."""
+    identities = get_identities()
+    _preflight_directory_fd(fd)
+    git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        _prepare_readonly_git(git_fd)
+        os.fchmod(git_fd, 0o755)
+    finally:
+        os.close(git_fd)
+    _normalize_directory_fd(fd, identities.worklink_uid, identities.worklink_gid, excluded=(".git",))
+    os.fchown(fd, identities.worklink_uid, identities.worklink_gid)
+    os.fchmod(fd, 0o2770)
+    # Commands may resolve cwd absolutely (uv, Git, compilers). Permit traversal,
+    # never listing or writing, through this copy's controller-owned parents.
+    # Review calls use unique scope directories so another snapshot cannot reset
+    # these modes while this worker is running.
+    boundary = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        scope = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=boundary)
+        try:
+            os.fchown(scope, identities.mimir_uid, identities.worklink_gid)
+            os.fchmod(scope, 0o710)
+        finally:
+            os.close(scope)
+        os.fchmod(boundary, 0o710)
+    finally:
+        os.close(boundary)
 
 
 def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]) -> None:
@@ -122,7 +176,12 @@ def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]
 
 
 def restrict_pr_execution(checkout_fd: int, home: Path, environment: dict[str, str]) -> None:
-    """Live project commands keep Git protection but may use network/tool caches."""
+    """Keep Git protection, with network, caches and declared build outputs.
+
+    New top-level outputs are supported via the fixed anchors declared above.
+    Arbitrary new root directories still cannot remove nested directories; use
+    an existing directory or a declared anchor for build scratch space.
+    """
     _restrict_live_checkout(checkout_fd, home, environment, project=True)
 
 
@@ -156,10 +215,18 @@ def _restrict_live_checkout(
             os.close(fd)
 
     try:
+        if project:
+            _prepare_project_directories(checkout_fd, home)
         # File writes/atomic replacement and creation at the checkout root.
-        # REMOVE_DIR is intentionally absent; .git is controller-owned mode 700.
+        # REMOVE_DIR is intentionally absent; .git stays controller-owned and
+        # non-writable to the worker, even when shells may read Git stages.
         allow(checkout_fd, sum(1 << bit for bit in (1, 5, 7, 8, 12, 13, 14)))
-        for name in os.listdir(checkout_fd):
+        names = os.listdir(checkout_fd)
+        if project:
+            # FD-addressed listings on shared/FUSE filesystems may retain the
+            # pre-creation entry cache. Always grant the pinned anchors directly.
+            names = sorted(set(names).union(_PROJECT_BUILD_DIRECTORIES))
+        for name in names:
             if name == ".git":
                 continue
             fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=checkout_fd)
