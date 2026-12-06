@@ -1189,10 +1189,24 @@ class WorklinkRunner:
         with factory_issue_resource_lock(self.home, issue_id) as acquired:
             if not acquired:
                 return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
-            return await self._run_under_issue_lock(
+            result = await self._run_under_issue_lock(
                 issue_id, backend_name=backend_name, dry_run=dry_run,
                 test_command=test_command, base_branch=base_branch, autonomous=autonomous,
             )
+        if not dry_run:
+            await self._reclaim_build_outputs(issue_id)
+        return result
+
+    async def _reclaim_build_outputs(self, issue_id: int) -> None:
+        from .build_outputs import retained_build_outputs
+
+        try:
+            await asyncio.to_thread(
+                retained_build_outputs, self.home, self.repo, remove=True, issue_id=issue_id,
+                runner=_list_runner(self.runner) if self.runner else None,
+            )
+        except Exception as exc:
+            _log_event("worklink_build_outputs_cleanup_failed", issue_id=issue_id, reason=str(exc))
 
     async def _run_under_issue_lock(
         self,
@@ -3649,9 +3663,12 @@ class WorklinkRunner:
         expected_recovery: FactoryRecoveryIdentity | None = None,
     ) -> WorklinkRunResult:
         self._begin_incident_invocation(autonomous)
-        return await self._run_factory_070(
+        result = await self._run_factory_070(
             issue_id, autonomous=autonomous, expected_recovery=expected_recovery,
         )
+        if not self._factory_lease_held:
+            await self._reclaim_build_outputs(issue_id)
+        return result
 
     async def _run_factory_070(
         self,
@@ -7208,7 +7225,16 @@ def run_worklink_epic(
             )
             if expected_recovery is not None:
                 kwargs["expected_recovery"] = expected_recovery
-            return _run_worklink_epic_under_lease(**kwargs)
+            result = _run_worklink_epic_under_lease(**kwargs)
+    # Production factory entrypoints hold the leases outside WorklinkRunner.
+    # Reclamation must run only after those leases have been released.
+    try:
+        from .build_outputs import retained_build_outputs
+
+        retained_build_outputs(home, repo, remove=True, issue_id=issue_id)
+    except Exception as exc:
+        _log_event("worklink_build_outputs_cleanup_failed", issue_id=issue_id, reason=str(exc))
+    return result
 
 
 def _run_worklink_epic_under_lease(

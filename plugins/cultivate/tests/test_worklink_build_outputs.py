@@ -1,0 +1,942 @@
+"""Retained output reclamation and discriminating safety-guard mutations."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import textwrap
+import threading
+from types import FunctionType, SimpleNamespace
+
+import pytest
+
+from mimir_cultivate import commands
+from mimir_cultivate.repository import RepositoryInventory
+from mimir_cultivate.worklink import (
+    autonomy, build_outputs as outputs, checkout, factory_state, publication_checkout,
+    orchestrator, run_state, safe_git, worker_client, worker_exec,
+)
+
+
+def git(path, *args):
+    return subprocess.run(
+        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True,
+    ).stdout
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    # The real executor containment check must list its ancestors. Deployment
+    # TMPDIR can have search-only parents; don't weaken the production check.
+    with tempfile.TemporaryDirectory(prefix="build-output-test-", dir="/tmp") as directory:
+        tmp_path = Path(directory)
+        monkeypatch.delenv("WORKLINK_REPO", raising=False)
+        monkeypatch.delenv("MIMIR_WORKLINK_REPO", raising=False)
+        monkeypatch.setattr(checkout, "_cultivate_selected", lambda: False)
+        monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(tmp_path / "worker-checkouts"))
+        home = tmp_path / "home"
+        home.mkdir()
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.test")
+        git(repo, "remote", "add", "origin", str(repo))
+        (repo / ".gitignore").write_text("target/\nnode_modules/\ncustom-build/\nevidence/\n")
+        (repo / "source.py").write_text("source\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "base")
+        attempt = tmp_path / ".worklink" / "repo" / "7-1"
+        attempt.parent.mkdir(parents=True)
+        git(repo, "clone", "-q", str(repo), str(attempt))
+        git(attempt, "checkout", "-qb", "issue/7-a1")
+        for name in ("target", "node_modules", "custom-build", "evidence"):
+            (attempt / name).mkdir()
+            (attempt / name / "keep-or-delete").write_bytes(b"x" * 8192)
+        (attempt / "untracked.txt").write_text("preserve me")
+        evidence = home / "state/worklink/evidence/7-1.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": "blocked"}))
+        events = []
+        monkeypatch.setattr(autonomy, "_log_best_effort", lambda event, **fields: events.append((event, fields)))
+        yield SimpleNamespace(home=home, repo=repo, attempt=attempt, evidence=evidence, events=events)
+
+
+def sweep(rig, *, remove=True, runner=None):
+    return outputs.retained_build_outputs(rig.home, rig.repo, remove=remove, runner=runner)
+
+
+def assert_outputs_kept(rig):
+    assert (rig.attempt / "target/keep-or-delete").exists()
+    assert (rig.attempt / "node_modules/keep-or-delete").exists()
+
+
+def inventory(rig, names):
+    (rig.home / "repositories.yaml").write_text(
+        json.dumps({"repositories": [{
+            "slug": "test/repo", "root": str(rig.repo), "mode": "rw",
+            "origin": "https://github.com/test/repo.git", "base_branch": "main",
+            "build_output_dirs": names,
+        }]}),
+    )
+
+
+@pytest.mark.parametrize("status", ["completed", "merged", "closed", "blocked", "failed", "stopped"])
+def test_terminal_outputs_removed_source_git_evidence_preservation_kept(rig, status):
+    rig.evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": status}))
+    before = sweep(rig, remove=False)
+    assert before["retained_bytes"] >= before["build_output_bytes"] > 0, (before, rig.events)
+    assert before["attempts"] == 1
+    assert_outputs_kept(rig)
+    result = sweep(rig)
+    assert result["unavailable"] == 0, rig.events
+    assert not (rig.attempt / "target").exists()
+    assert not (rig.attempt / "node_modules").exists()
+    assert (rig.attempt / ".git/HEAD").exists()
+    assert (rig.attempt / "source.py").read_text() == "source\n"
+    assert (rig.attempt / "untracked.txt").read_text() == "preserve me"
+    assert (rig.attempt / "evidence/keep-or-delete").exists()
+    assert rig.evidence.exists()
+    event, fields = rig.events[-1]
+    assert event == "worklink_build_outputs_removed"
+    assert fields["attempt"] == 1
+    assert fields["directories"] == ["target", "node_modules"]
+    assert fields["bytes_freed"] == before["build_output_bytes"]
+    after = sweep(rig, remove=False)
+    assert before["retained_bytes"] - after["retained_bytes"] >= fields["bytes_freed"]
+    sweep(rig)
+    assert len(rig.events) == 1
+    assert "untracked.txt" in git(rig.attempt, "ls-files", "--others", "--exclude-standard")
+
+
+def test_existing_backlog_swept_before_ttl(rig):
+    assert autonomy.prune_stale_attempt_checkouts_for_home(rig.home, repo=rig.repo) == []
+    assert rig.attempt.exists()
+    assert not (rig.attempt / "target").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["leaf", "factory"])
+async def test_ended_run_triggers_cleanup_without_waiting_for_reaper(rig, monkeypatch, kind):
+    async def ended(*args, **kwargs):
+        return orchestrator.WorklinkRunResult(7, 1, "blocked")
+
+    runner = orchestrator.WorklinkRunner(rig.home, rig.repo)
+    monkeypatch.setattr(orchestrator.WorklinkRunner,
+                        "_run_under_issue_lock" if kind == "leaf" else "_run_factory_070", ended)
+    result = await (runner.run(7) if kind == "leaf" else runner.run_epic(7))
+    assert result.status == "blocked"
+    assert not (rig.attempt / "target").exists()
+
+
+def state(rig, *, checkout_path=None):
+    return run_state.WorklinkRunState(
+        issue_id=7, attempt=2, backend="opencode", compute_name="local",
+        handle_substrate="controller", handle_identifier=str(os.getpid()), branch="issue/7-a2",
+        base_ref="main", local_base="main", repo=str(rig.repo), repo_url="",
+        test_command=None, started_at="2026-12-06T00:00:00+00:00",
+        checkout=str(checkout_path or rig.attempt),
+    )
+
+
+@pytest.mark.parametrize("kind", ["running", "reused", "no-checkout", "malformed", "ci-hold"])
+def test_running_or_resumable_checkout_untouched(rig, monkeypatch, kind):
+    if kind == "malformed":
+        directory = run_state.runs_dir(rig.home)
+        directory.mkdir(parents=True)
+        (directory / "7.json").write_text("{")
+    elif kind == "ci-hold":
+        from mimir_cultivate.worklink import ci_recovery
+        monkeypatch.setattr(ci_recovery, "retained_checkouts", lambda home: {rig.attempt})
+    else:
+        from dataclasses import replace
+        record = state(rig)
+        if kind == "reused":
+            record = replace(record, issue_id=8, checkout=str(rig.attempt / "nested"))
+        if kind == "no-checkout":
+            record = replace(record, checkout="")
+        run_state.save_run_state(rig.home, record)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("kind", ["nonignored", "symlink", "tracked", "staged", "head-deleted"])
+def test_unsafe_target_refused(rig, kind):
+    if kind == "nonignored":
+        (rig.attempt / ".gitignore").write_text("node_modules/\n")
+    elif kind == "symlink":
+        outside = rig.attempt.parent / "outside"
+        (rig.attempt / "target").rename(outside)
+        (rig.attempt / "target").symlink_to(outside, target_is_directory=True)
+    else:
+        git(rig.attempt, "add", "-f", "target/keep-or-delete")
+        if kind != "staged":
+            git(rig.attempt, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-qm", "track output")
+        if kind == "head-deleted":
+            git(rig.attempt, "rm", "--cached", "target/keep-or-delete")
+    sweep(rig)
+    assert (rig.attempt / "target/keep-or-delete").exists()
+    if kind == "symlink":
+        assert (outside / "keep-or-delete").exists()
+    assert not (rig.attempt / "node_modules").exists()
+
+
+def test_custom_directory_and_empty_opt_out(rig):
+    inventory(rig, ["custom-build"])
+    sweep(rig)
+    assert not (rig.attempt / "custom-build").exists()
+    assert_outputs_kept(rig)
+    inventory(rig, [])
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def test_hidden_custom_output_directory(rig):
+    (rig.attempt / ".generated").mkdir()
+    (rig.attempt / ".generated/artifact").write_text("rebuildable")
+    with (rig.attempt / ".gitignore").open("a") as ignore:
+        ignore.write(".generated/\n")
+    inventory(rig, [".generated"])
+    sweep(rig)
+    assert not (rig.attempt / ".generated").exists()
+    assert_outputs_kept(rig)
+
+
+def test_nested_symlink_and_external_hardlink_do_not_free_or_change_peer(rig):
+    outside = rig.repo / "outside-data"
+    outside.write_bytes(b"peer" * 4096)
+    peer_size = outside.stat().st_blocks * 512
+    (rig.attempt / "target/link").symlink_to(outside)
+    os.link(outside, rig.attempt / "target/hardlink")
+    usage = sweep(rig, remove=False)
+    sweep(rig)
+    assert outside.read_bytes() == b"peer" * 4096
+    assert rig.events[-1][1]["bytes_freed"] == usage["build_output_bytes"] - peer_size
+
+
+def test_checkout_symlink_to_base_is_refused(rig):
+    for name in ("target", "node_modules"):
+        (rig.repo / name).mkdir()
+        (rig.repo / name / "keep-or-delete").write_text("base output")
+    (rig.attempt / "checkout").symlink_to(rig.repo, target_is_directory=True)
+    sweep(rig)
+    assert (rig.repo / "target/keep-or-delete").exists()
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_untrusted_index_type_is_refused(rig, kind):
+    index = rig.attempt / ".git/index"
+    data = index.read_bytes()
+    index.rename(index.with_suffix(".original"))
+    fd = None
+    if kind == "symlink":
+        index.symlink_to(index.with_suffix(".original"))
+    else:
+        os.mkfifo(index)
+        fd = os.open(index, os.O_RDWR | os.O_NONBLOCK)
+        os.write(fd, data)
+    try:
+        sweep(rig)
+        assert_outputs_kept(rig)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("command", ["ls-tree", "ls-files", "check-ignore"])
+def test_git_query_failure_is_fail_closed(rig, monkeypatch, command):
+    original = safe_git.ControllerGitPublication.run
+
+    def run(self, *args, **kwargs):
+        if args[0] == command:
+            return subprocess.CompletedProcess(args, 128, "", "unreadable")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "run", run)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("name", [
+    ".", "..", "../target", "/target", "nested/target", "target/*", "target?",
+    ".git", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout", "", None,
+])
+def test_inventory_refuses_unsafe_output_names(rig, name):
+    inventory(rig, [name])
+    with pytest.raises(ValueError, match="build_output_dirs"):
+        RepositoryInventory.load(rig.home / "repositories.yaml")
+    assert_outputs_kept(rig)
+
+
+def test_default_output_anchors_match_project_formatting():
+    from mimir_cultivate.worklink.format_worker import _PROJECT_BUILD_DIRECTORIES
+    assert outputs.DEFAULT_BUILD_OUTPUT_DIRS == _PROJECT_BUILD_DIRECTORIES
+
+
+def test_config_describe_reports_retained_disk_usage(rig, capsys):
+    inventory(rig, ["target", "node_modules"])
+    assert commands._config_describe(SimpleNamespace(
+        home=rig.home, deployment=None, github_token_file=None,
+    )) == 0
+    output = capsys.readouterr().out
+    expected = sweep(rig, remove=False)
+    assert f"{expected['retained_bytes']} bytes" in output
+    assert f"build output: {expected['build_output_bytes']} bytes" in output
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("status", ["running", "ci_waiting", "ci_runner_starved", "unknown"])
+def test_nonterminal_evidence_never_authorizes_cleanup(rig, status):
+    rig.evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": status}))
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("kind", ["issue", "attempt", "corrupt"])
+def test_invalid_terminal_evidence_never_authorizes_cleanup(rig, kind):
+    evidence = {"issue": 7, "attempt": 1, "status": "blocked"}
+    if kind != "corrupt":
+        evidence[kind] += 1
+    rig.evidence.write_text("{" if kind == "corrupt" else json.dumps(evidence))
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("outcome", ["closed", "blocked", "failed", "stopped", "merged", "ready", "error"])
+def test_legacy_attempt_needs_terminal_issue_outcome(rig, outcome):
+    rig.evidence.unlink()
+
+    def runner(args):
+        return subprocess.CompletedProcess(args, 1 if outcome == "error" else 0, json.dumps({
+            "status": "closed" if outcome == "closed" else "open",
+            "labels": [f"worklink:{outcome}"],
+        }), "")
+
+    sweep(rig, runner=runner)
+    if outcome in {"ready", "error"}:
+        assert_outputs_kept(rig)
+    else:
+        assert not (rig.attempt / "target").exists()
+
+
+@pytest.mark.parametrize("marker", ["exact", "different-attempt", "corrupt"])
+def test_operator_stopped_attempt_cleanup(rig, marker):
+    from mimir_cultivate.worklink import control
+    rig.evidence.unlink()
+    control._mark_operator_stop(rig.home, 7, 1 if marker == "exact" else 2)
+    if marker == "corrupt":
+        control._operator_stop_path(rig.home, 7).write_text("{")
+    sweep(rig, runner=lambda args: subprocess.CompletedProcess(
+        args, 0, '{"status":"open","labels":["worklink:ready"]}', "",
+    ))
+    if marker == "exact":
+        assert not (rig.attempt / "target").exists()
+    else:
+        assert_outputs_kept(rig)
+
+
+def factory_record(rig, monkeypatch, **changes):
+    record = SimpleNamespace(
+        sandbox=str(rig.attempt), children_reaped=True, controller_phase="terminal",
+        status=SimpleNamespace(is_terminal=True),
+    )
+    for name, value in changes.items():
+        setattr(record, name, value)
+    monkeypatch.setattr(factory_state, "factory_process_is_verified_dead", lambda record: True)
+    monkeypatch.setattr(factory_state, "list_factory_records", lambda *a, **kw: SimpleNamespace(
+        failures=[], records=[] if kw.get("archived") else [record],
+    ))
+    return record
+
+
+@pytest.mark.parametrize("phase", ["terminal", "failed", "stopped"])
+def test_quiescent_retained_factory_authorizes_cleanup(rig, monkeypatch, phase):
+    rig.evidence.unlink()
+    factory_record(rig, monkeypatch, controller_phase=phase, status=SimpleNamespace(is_terminal=phase == "terminal"))
+    sweep(rig, runner=lambda args: pytest.fail("terminal factory must not require a Chainlink lookup"))
+    assert not (rig.attempt / "target").exists()
+
+
+@pytest.mark.parametrize("kind", ["global-lock", "issue-lock", "factory-record", "ci-record"])
+def test_unreadable_or_locked_ownership_is_fail_closed(rig, monkeypatch, kind):
+    from contextlib import contextmanager
+    from mimir_cultivate.worklink import ci_recovery
+
+    @contextmanager
+    def unavailable(*args, **kwargs):
+        yield False
+
+    if kind in {"global-lock", "issue-lock"}:
+        monkeypatch.setattr(factory_state, "factory_checkout_interlock" if kind == "global-lock"
+                            else "factory_issue_resource_lock", unavailable)
+    elif kind == "factory-record":
+        monkeypatch.setattr(factory_state, "list_factory_records", lambda *a, **kw: SimpleNamespace(
+            records=[], failures=["unreadable"],
+        ))
+    else:
+        def corrupt(home):
+            raise ValueError("bad checkpoint")
+        monkeypatch.setattr(ci_recovery, "retained_checkouts", corrupt)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("proof", ["live", "children", "phase", "status"])
+def test_factory_quiescence_required(rig, monkeypatch, proof):
+    factory_record(rig, monkeypatch, children_reaped=proof != "children",
+                   controller_phase="running" if proof == "phase" else "terminal",
+                   status=SimpleNamespace(is_terminal=proof != "status"))
+    monkeypatch.setattr(factory_state, "factory_process_is_verified_dead", lambda record: proof != "live")
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def worker_rig(rig, monkeypatch):
+    root = Path(os.environ["WORKLINK_CHECKOUT_ROOT"])
+    destination = root / "repo/7-1"
+    destination.parent.mkdir(parents=True)
+    destination.parent.chmod(0o750)
+    root.chmod(0o750)
+    rig.attempt.rename(destination)
+    rig.attempt = destination
+    monkeypatch.setattr(publication_checkout, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_uid=65534, worklink_gid=os.getgid(),
+    ))
+    calls = []
+
+    class Socket:
+        response = None
+
+        def sendmsg(self, payload, ancillary):
+            request = json.loads(payload[0])
+            fds = list(ancillary[0][2])
+            calls.append(request)
+            worker_exec._handle_build_outputs(self, request, fds)
+
+        def recv(self, size):
+            return self.response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(worker_client.WorkerClient, "_connect", lambda *a: Socket())
+    monkeypatch.setattr(worker_exec, "_send", lambda connection, response: (
+        setattr(connection, "response", json.dumps(response).encode()) if connection is not None else None
+    ))
+    return calls
+
+
+@pytest.mark.parametrize("distinct_uid", [
+    False, pytest.param(True, marks=pytest.mark.skipif(os.geteuid() != 0, reason="requires root for chown")),
+])
+def test_worker_owned_outputs_removed_through_executor(rig, monkeypatch, distinct_uid):
+    calls = worker_rig(rig, monkeypatch)
+    if distinct_uid:
+        for name in ("target", "node_modules"):
+            os.chown(rig.attempt / name / "keep-or-delete", 65534, 65534)
+            os.chown(rig.attempt / name, 65534, 65534)
+            (rig.attempt / name).chmod(0o700)
+    result = sweep(rig)
+    assert result["unavailable"] == 0, rig.events
+    assert calls and calls[0]["op"] == "build_outputs"
+    assert calls[0]["remove"] is True
+    assert not (rig.attempt / "target").exists()
+    assert (rig.attempt / ".git/HEAD").exists()
+
+
+@pytest.mark.parametrize("case", ["outside", "inode", "symlink", "contract", "stale", "fd", "extra-fd", "type"])
+def test_executor_refuses_unsafe_removal(rig, monkeypatch, case):
+    worker_rig(rig, monkeypatch)
+    path = rig.repo if case == "outside" else rig.attempt
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    target = path / "target"
+    if case == "outside":
+        target.mkdir()
+        (target / "keep-or-delete").write_text("base output")
+    identity = target.stat()
+    selected = {"name": "target", "device": identity.st_dev, "inode": identity.st_ino}
+    request = {
+        "version": 1, "op": "build_outputs",
+        "executor_identity": worker_client.EXECUTOR_PROTOCOL_IDENTITY,
+        "issue": 7, "attempt": 1, "device": os.fstat(fd).st_dev, "inode": os.fstat(fd).st_ino,
+        "directories": [selected], "remove": True,
+    }
+    if case == "inode":
+        selected["inode"] += 1
+    elif case == "symlink":
+        target.rename(target.with_name("outside"))
+        target.symlink_to(target.with_name("outside"), target_is_directory=True)
+    elif case == "contract":
+        request["extra"] = True
+    elif case == "stale":
+        request["executor_identity"] = "old"
+    elif case == "type":
+        request["remove"] = 1
+    try:
+        with pytest.raises((RuntimeError, OSError)):
+            worker_exec._handle_build_outputs(
+                None, request, [] if case == "fd" else [fd, fd] if case == "extra-fd" else [fd],
+            )
+    finally:
+        os.close(fd)
+    assert (target / "keep-or-delete").exists()
+
+
+def test_symlink_safe_rmtree_required(rig, monkeypatch):
+    monkeypatch.setattr(outputs.shutil.rmtree, "avoids_symlink_attacks", False)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def test_foreign_legacy_checkout_requires_executor(rig, monkeypatch):
+    original = os.fstat
+
+    def foreign(fd):
+        value = original(fd)
+        if Path(os.readlink(f"/proc/self/fd/{fd}")) == rig.attempt:
+            fields = list(value)
+            fields[4] += 1
+            return os.stat_result(fields)
+        return value
+
+    monkeypatch.setattr(outputs.os, "fstat", foreign)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def mutate(monkeypatch, module, function, old, new):
+    original = getattr(module, function)
+    source = textwrap.dedent(inspect.getsource(original))
+    assert old in source
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(old, new, 1), "<unsafe-build-output-mutant>", "exec"), namespace)
+    compiled = namespace[function]
+    mutant = FunctionType(compiled.__code__, original.__globals__, argdefs=compiled.__defaults__)
+    mutant.__kwdefaults__ = compiled.__kwdefaults__
+    monkeypatch.setattr(module, function, mutant)
+
+
+@pytest.mark.parametrize("guard", ["ignored", "index", "head"])
+def test_git_guard_mutations_are_killed(rig, monkeypatch, guard):
+    if guard == "ignored":
+        mutate(monkeypatch, outputs, "_selected_outputs", "ignored.returncode != 0 or ", "")
+    elif guard == "index":
+        mutate(monkeypatch, outputs, "_operate_checkout", "git.use_checkout_index()", "pass")
+    else:
+        mutate(monkeypatch, outputs, "_operate_checkout",
+               'path == name or path.startswith(name + "/")', "False")
+    with pytest.raises(AssertionError):
+        test_unsafe_target_refused(
+            rig, {"ignored": "nonignored", "index": "staged", "head": "head-deleted"}[guard],
+        )
+
+
+@pytest.mark.parametrize("kind", ["running", "reused", "no-checkout", "malformed", "ci-hold"])
+def test_running_guard_mutations_are_killed(rig, monkeypatch, kind):
+    if kind == "malformed":
+        old, new = 'if len(list(runs_dir(home).glob("*.json"))) != len(states):', "if False:"
+    else:
+        old = ('if (any(state.issue_id == issue for state in states)\n'
+               '                            or any(_overlaps(child.resolve(), path) for path in protected)):')
+        new = "if False:"
+    mutate(monkeypatch, outputs, "retained_build_outputs", old, new)
+    with pytest.raises(AssertionError):
+        test_running_or_resumable_checkout_untouched(rig, monkeypatch, kind)
+
+
+@pytest.mark.parametrize("proof,old,new", [
+    ("live", "not factory_process_is_verified_dead(record)", "False"),
+    ("children", "or not record.children_reaped", ""),
+    ("phase", "or record.controller_phase not in", "or False and record.controller_phase not in"),
+    ("status", 'if record.controller_phase == "terminal" and (', "if False and ("),
+])
+def test_factory_guard_mutations_are_killed(rig, monkeypatch, proof, old, new):
+    mutate(monkeypatch, outputs, "_terminal", old, new)
+    with pytest.raises(AssertionError):
+        test_factory_quiescence_required(rig, monkeypatch, proof)
+
+
+@pytest.mark.parametrize("kind,old,new", [
+    ("global-lock", "if not acquired:", "if False:"),
+    ("issue-lock", "if not locked:", "if False:"),
+    ("factory-record", "if any(listing.failures for listing in listings):", "if False:"),
+    ("ci-record", "protected.update(retained_checkouts(home))", "pass"),
+])
+def test_ownership_guard_mutations_are_killed(rig, monkeypatch, kind, old, new):
+    mutate(monkeypatch, outputs, "retained_build_outputs", old, new)
+    with pytest.raises(AssertionError):
+        test_unreadable_or_locked_ownership_is_fail_closed(rig, monkeypatch, kind)
+
+
+@pytest.mark.parametrize("field,old", [
+    ("issue", 'evidence.get("issue") == issue and '),
+    ("attempt", 'evidence.get("attempt") == attempt\n                and '),
+])
+def test_evidence_identity_mutations_are_killed(rig, monkeypatch, field, old):
+    mutate(monkeypatch, outputs, "_terminal", old, "")
+    with pytest.raises(AssertionError):
+        test_invalid_terminal_evidence_never_authorizes_cleanup(rig, field)
+
+
+def test_terminal_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "retained_build_outputs",
+           "if not _terminal(home, child, records, run):", "if False:")
+    with pytest.raises(AssertionError):
+        test_nonterminal_evidence_never_authorizes_cleanup(rig, "ci_waiting")
+
+
+def test_foreign_owner_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_operate_checkout", "if os.fstat(fd).st_uid != os.geteuid():", "if False:")
+    with pytest.raises(AssertionError):
+        test_foreign_legacy_checkout_requires_executor(rig, monkeypatch)
+
+
+def test_symlink_safe_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "operate_outputs",
+           "if remove and not shutil.rmtree.avoids_symlink_attacks:", "if False:")
+    with pytest.raises(AssertionError):
+        test_symlink_safe_rmtree_required(rig, monkeypatch)
+
+
+@pytest.mark.parametrize("case,old,new", [
+    ("outside", "validate_reclaim_checkout(fds[0], request)", "pass"),
+    ("stale", "_validate_executor_identity(request)", "pass"),
+    ("contract", "set(request) != _IDENTITY_FIELDS | {", "False and set(request) != _IDENTITY_FIELDS | {"),
+    ("type", 'or type(request["remove"]) is not bool', ""),
+    ("extra-fd", "or len(fds) != 1", ""),
+])
+def test_executor_boundary_mutations_are_killed(rig, monkeypatch, case, old, new):
+    mutate(monkeypatch, worker_exec, "_handle_build_outputs", old, new)
+    with pytest.raises(pytest.fail.Exception):
+        test_executor_refuses_unsafe_removal(rig, monkeypatch, case)
+
+
+def test_production_factory_wrapper_reclaims_after_releasing_leases(rig, monkeypatch):
+    monkeypatch.setattr(orchestrator, "_run_worklink_epic_under_lease",
+                        lambda **kwargs: orchestrator.WorklinkRunResult(7, 1, "blocked"))
+    result = orchestrator.run_worklink_epic(home=rig.home, repo=rig.repo, issue_id=7)
+    assert result.status == "blocked"
+    assert not (rig.attempt / "target").exists()
+
+
+def test_base_repository_and_pr_lease_are_not_candidates(rig):
+    lease = rig.attempt.parent / "pr-lease-7"
+    lease.mkdir()
+    for path in (lease, rig.repo):
+        (path / "target").mkdir()
+        (path / "target/keep").write_text("not an attempt")
+    sweep(rig)
+    assert (lease / "target/keep").exists()
+    assert (rig.repo / "target/keep").exists()
+    assert not (rig.attempt / "target").exists()
+
+
+@pytest.mark.parametrize("kind", ["selection", "opened"])
+def test_output_identity_change_is_refused(rig, monkeypatch, kind):
+    target = rig.attempt / "target"
+    selected = {"name": "target", "device": target.stat().st_dev, "inode": target.stat().st_ino}
+    if kind == "selection":
+        selected["inode"] += 1
+    else:
+        original = os.open
+        replaced = False
+
+        def changed(path, flags, *args, **kwargs):
+            nonlocal replaced
+            if path == "target" and not replaced:
+                replaced = True
+                target.rename(rig.attempt / "original-target")
+                target.mkdir()
+                (target / "keep").write_text("different output")
+            return original(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(outputs.os, "open", changed)
+    fd = os.open(rig.attempt, outputs._FLAGS)
+    try:
+        with pytest.raises(RuntimeError, match="identity changed"):
+            outputs.operate_outputs(fd, [selected], remove=True)
+    finally:
+        os.close(fd)
+    assert target.is_dir()
+
+
+def test_opened_identity_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "operate_outputs",
+           'if (opened.st_dev, opened.st_ino) != (item["device"], item["inode"]):', "if False:")
+    with pytest.raises(pytest.fail.Exception):
+        test_output_identity_change_is_refused(rig, monkeypatch, "opened")
+
+
+def test_checkout_ancestor_nofollow_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_open_path",
+           'walk_flags = _FLAGS | getattr(os, "O_PATH", 0)',
+           'walk_flags = (_FLAGS & ~os.O_NOFOLLOW) | getattr(os, "O_PATH", 0)')
+    with pytest.raises(AssertionError):
+        test_checkout_symlink_to_base_is_refused(rig)
+
+
+@pytest.mark.parametrize("kind,old,new", [
+    ("symlink", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_RDONLY | os.O_NONBLOCK"),
+    ("fifo", "if not stat.S_ISREG(os.fstat(fd).st_mode):", "if False:"),
+])
+def test_index_type_mutations_are_killed(rig, monkeypatch, kind, old, new):
+    mutate(monkeypatch, safe_git.ControllerGitPublication, "use_checkout_index", old, new)
+    with pytest.raises(AssertionError):
+        test_untrusted_index_type_is_refused(rig, kind)
+
+
+@pytest.mark.parametrize("guard,old,new", [
+    ("head", "if head_paths.returncode != 0:", "if False:"),
+    ("tracked", "tracked.returncode != 0 or ", ""),
+    ("ignored", "ignored.returncode != 0 or ", ""),
+])
+def test_git_error_guard_mutations_are_killed(rig, monkeypatch, guard, old, new):
+    mutate(monkeypatch, outputs, "_operate_checkout" if guard == "head" else "_selected_outputs", old, new)
+    with pytest.raises(AssertionError):
+        test_git_query_failure_is_fail_closed(
+            rig, monkeypatch, {"head": "ls-tree", "tracked": "ls-files", "ignored": "check-ignore"}[guard],
+        )
+
+
+def test_evidence_status_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_terminal",
+           'and evidence.get("status") in {"completed", "blocked", "failed", "stopped", "merged", "closed"}',
+           "and True")
+    with pytest.raises(AssertionError):
+        test_nonterminal_evidence_never_authorizes_cleanup(rig, "running")
+
+
+@pytest.mark.parametrize("name,old", [
+    ("nested/target", 'or re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None'),
+    (".", 'or name == "."'),
+    ("..", 'or ".." in name'),
+    (".git", "or name in _PROTECTED_DIRECTORIES"),
+])
+def test_inventory_guard_mutations_are_killed(rig, monkeypatch, name, old):
+    mutate(monkeypatch, outputs, "validate_build_output_dirs", old, "")
+    with pytest.raises(pytest.fail.Exception):
+        test_inventory_refuses_unsafe_output_names(rig, name)
+
+
+@pytest.mark.parametrize("value", ["target", ["target"] * 129])
+def test_inventory_requires_bounded_list(value):
+    with pytest.raises(ValueError):
+        outputs.validate_build_output_dirs(value)
+
+
+@pytest.mark.parametrize("value,old", [
+    ("target", "not isinstance(value, (list, tuple)) or "),
+    (["target"] * 129, "len(value) > 128 or "),
+])
+def test_inventory_contract_mutations_are_killed(monkeypatch, value, old):
+    mutate(monkeypatch, outputs, "validate_build_output_dirs", old, "")
+    with pytest.raises(pytest.fail.Exception):
+        test_inventory_requires_bounded_list(value)
+
+
+def test_worker_operation_real_fd_wire_roundtrip(rig, monkeypatch):
+    send = worker_exec._send
+    worker_rig(rig, monkeypatch)
+    monkeypatch.setattr(worker_exec, "_send", send)
+    threads = []
+
+    def connect(*args):
+        client, executor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        client.settimeout(5)
+        thread = threading.Thread(target=worker_exec.handle_connection, args=(executor,))
+        thread.start()
+        threads.append(thread)
+        return client
+
+    monkeypatch.setattr(worker_client.WorkerClient, "_connect", connect)
+    try:
+        usage = sweep(rig, remove=False)
+        assert usage["retained_bytes"] >= usage["build_output_bytes"] > 0, rig.events
+        result = sweep(rig)
+        assert result["unavailable"] == 0, rig.events
+        assert not (rig.attempt / "target").exists()
+    finally:
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+
+def test_hardlinks_between_outputs_counted_once(rig):
+    before = sweep(rig, remove=False)
+    os.link(rig.attempt / "target/keep-or-delete", rig.attempt / "node_modules/peer")
+    usage = sweep(rig, remove=False)
+    assert usage["build_output_bytes"] == before["build_output_bytes"]
+    sweep(rig)
+    assert rig.events[-1][1]["bytes_freed"] == usage["build_output_bytes"]
+
+
+def test_failed_issue_lookup_does_not_authorize_with_partial_terminal_output(rig):
+    rig.evidence.unlink()
+    sweep(rig, runner=lambda args: subprocess.CompletedProcess(args, 1, '{"status":"closed"}', "failed"))
+    assert_outputs_kept(rig)
+
+
+def test_failed_lookup_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_terminal", "if shown.returncode != 0:", "if False:")
+    with pytest.raises(AssertionError):
+        test_failed_issue_lookup_does_not_authorize_with_partial_terminal_output(rig)
+
+
+def test_custom_directory_resolves_inventory_worklink_base(rig):
+    inventory(rig, ["custom-build"])
+    path = rig.home / "repositories.yaml"
+    data = json.loads(path.read_text())
+    entry = data["repositories"][0]
+    entry["worklink_base"] = str(rig.repo)
+    entry["root"] = str(rig.repo.parent / "source-repo")
+    path.write_text(json.dumps(data))
+    sweep(rig)
+    assert not (rig.attempt / "custom-build").exists()
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("name", ["../outside-target", ".git"])
+def test_executor_output_names_are_independently_validated(rig, name):
+    target = rig.attempt / name
+    if name != ".git":
+        target.mkdir()
+        (target / "keep").write_text("outside checkout")
+    value = target.stat()
+    fd = os.open(rig.attempt, outputs._FLAGS)
+    try:
+        with pytest.raises(ValueError):
+            outputs.operate_outputs(fd, [{"name": name, "device": value.st_dev, "inode": value.st_ino}], remove=True)
+    finally:
+        os.close(fd)
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("name", ["../outside-target", ".git"])
+def test_executor_output_name_guard_mutations_are_killed(rig, monkeypatch, name):
+    mutate(monkeypatch, outputs, "operate_outputs", 'validate_build_output_dirs([item["name"]])', "pass")
+    with pytest.raises(pytest.fail.Exception):
+        test_executor_output_names_are_independently_validated(rig, name)
+
+
+def test_worker_routing_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_operate_checkout",
+           "if checkout.is_relative_to(worklink_checkout_root()):", "if False:")
+    with pytest.raises(AssertionError):
+        test_worker_owned_outputs_removed_through_executor(rig, monkeypatch, False)
+
+
+def published_observation(kind):
+    evidence = {"pr_url": "https://github.com/test/repo/pull/7", "head_sha": "a" * 40}
+    data = {"state": "OPEN", "headRefOid": "a" * 40, "statusCheckRollup": [{
+        "__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS",
+    }]}
+    if kind in {"queued", "in_progress"}:
+        data["statusCheckRollup"][0]["status"] = kind.upper()
+    elif kind == "context_pending":
+        data["statusCheckRollup"] = [{"__typename": "StatusContext", "state": "PENDING"}]
+    elif kind == "context_done":
+        data["statusCheckRollup"] = [{"__typename": "StatusContext", "state": "SUCCESS"}]
+    elif kind == "failed":
+        data["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+    elif kind == "unknown_conclusion":
+        data["statusCheckRollup"][0]["conclusion"] = "UNKNOWN"
+    elif kind == "empty":
+        data["statusCheckRollup"] = []
+    elif kind == "malformed":
+        data["statusCheckRollup"] = ["success"]
+    elif kind == "head":
+        data["headRefOid"] = "b" * 40
+    elif kind == "sha":
+        evidence["head_sha"] = data["headRefOid"] = "invalid"
+    elif kind == "url":
+        evidence["pr_url"] = "https://example.test/repo/pull/7"
+    elif kind == "state":
+        data["state"] = "UNKNOWN"
+    elif kind in {"MERGED", "CLOSED"}:
+        data["state"] = kind
+    return evidence, data
+
+
+@pytest.mark.parametrize("kind", [
+    "green", "failed", "context_done", "MERGED", "CLOSED", "queued", "in_progress",
+    "context_pending", "unknown_conclusion", "empty", "malformed", "head", "sha", "url", "state", "error",
+])
+def test_published_cleanup_requires_finished_head_bound_ci(rig, kind):
+    evidence, data = published_observation(kind)
+    rig.evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": "completed", **evidence}))
+
+    def runner(args):
+        if args[0] == "gh":
+            return subprocess.CompletedProcess(args, int(kind == "error"), json.dumps(data), "")
+        return subprocess.CompletedProcess(args, 0, '{"status":"open","labels":[]}', "")
+
+    sweep(rig, runner=runner)
+    if kind in {"green", "failed", "context_done", "MERGED", "CLOSED"}:
+        assert not (rig.attempt / "target").exists()
+    else:
+        assert_outputs_kept(rig)
+
+
+def test_controller_ci_completion_does_not_require_live_forge_read(rig):
+    rig.evidence.write_text(json.dumps({
+        "issue": 7, "attempt": 1, "status": "completed",
+        "pr_url": "https://github.com/test/repo/pull/7",
+        "gate_mode": "ci", "head_sha": "a" * 40, "ci_checks": [["test", "success"]],
+    }))
+    sweep(rig, runner=lambda args: pytest.fail("recorded CI completion must not need a forge read"))
+    assert not (rig.attempt / "target").exists()
+
+
+@pytest.mark.parametrize("kind,old,new", [
+    ("url", "if not isinstance(pr, str) or re.fullmatch(", "if False and re.fullmatch("),
+    ("head", 'or data.get("headRefOid") != sha', ""),
+    ("sha", "or not valid_sha", ""),
+    ("state", 'data.get("state") != "OPEN" or ', ""),
+    ("empty", " or not checks:", ":"),
+    ("in_progress", 'and row.get("status") == "COMPLETED"', ""),
+    ("unknown_conclusion", '"STARTUP_FAILURE", "STALE",', '"STARTUP_FAILURE", "STALE", "UNKNOWN",'),
+    ("context_pending", '{"SUCCESS", "FAILURE", "ERROR"}', '{"SUCCESS", "FAILURE", "ERROR", "PENDING"}'),
+    ("error", "if shown.returncode != 0:", "if False:"),
+])
+def test_publication_ci_guard_mutations_are_killed(rig, monkeypatch, kind, old, new):
+    mutate(monkeypatch, outputs, "_published_finished", old, new)
+    with pytest.raises(AssertionError):
+        test_published_cleanup_requires_finished_head_bound_ci(rig, kind)
+
+
+@pytest.mark.parametrize("kind", ["pending", "empty", "head"])
+def test_incomplete_controller_ci_evidence_cannot_retire_publication(rig, kind):
+    evidence, data = published_observation("queued")
+    evidence.update(gate_mode="ci", ci_checks=[["test", "queued"]])
+    if kind == "empty":
+        evidence["ci_checks"] = []
+    elif kind == "head":
+        evidence["ci_checks"] = [["test", "success"]]
+        evidence.pop("head_sha")
+    rig.evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": "completed", **evidence}))
+
+    def runner(args):
+        return subprocess.CompletedProcess(args, 0, json.dumps(
+            data if args[0] == "gh" else {"status": "open", "labels": []},
+        ), "")
+
+    sweep(rig, runner=runner)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("kind,old,new", [
+    ("pending", 'row[1] in {"success", "neutral", "skipped"}', "True"),
+    ("empty", "and checks and all(", "and all("),
+    ("head", "if valid_sha and ", "if "),
+])
+def test_recorded_ci_guard_mutations_are_killed(rig, monkeypatch, kind, old, new):
+    mutate(monkeypatch, outputs, "_published_finished", old, new)
+    with pytest.raises(AssertionError):
+        test_incomplete_controller_ci_evidence_cannot_retire_publication(rig, kind)

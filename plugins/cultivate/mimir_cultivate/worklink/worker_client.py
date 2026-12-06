@@ -34,7 +34,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v28-scratch-shell"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v29-build-outputs"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -712,6 +712,40 @@ class WorkerClient:
                 or not all(isinstance(path, str) for path in response["failed_paths"])):
             raise RuntimeError(f"worker executor publication reclaim failed: {response}")
         return response["failed_paths"]
+
+    def build_outputs(
+        self, fd: int, *, issue: int, attempt: int,
+        directories: list[dict], remove: bool,
+    ) -> dict:
+        observed = os.fstat(fd)
+        request = {
+            "version": 1, "op": "build_outputs",
+            "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": issue, "attempt": attempt,
+            "device": observed.st_dev, "inode": observed.st_ino,
+            "directories": directories, "remove": remove,
+        }
+        sock = self._connect(600)
+        try:
+            sock.sendmsg(
+                [json.dumps(request).encode()],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+            )
+            response = json.loads(sock.recv(MAX_REQUEST_BYTES))
+        finally:
+            sock.close()
+        if (not isinstance(response, dict) or response.get("status") != "build_outputs"
+                or not isinstance(response.get("result"), dict)):
+            raise RuntimeError(f"worker executor build outputs failed: {response}")
+        result = response["result"]
+        if (not isinstance(result.get("directories"), list)
+                or any(name not in {item["name"] for item in directories} for name in result["directories"])
+                or type(result.get("build_output_bytes")) is not int
+                or result["build_output_bytes"] < 0
+                or (result.get("retained_bytes") is not None
+                    and (type(result["retained_bytes"]) is not int or result["retained_bytes"] < 0))):
+            raise RuntimeError("invalid build output result")
+        return result
 
     def factory_file_operation(
         self,
