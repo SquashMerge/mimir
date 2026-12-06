@@ -3456,6 +3456,9 @@ def test_github_author_transport_unavailability(monkeypatch, failure, stage):
 
     if failure == "budget":
         fire.attempts = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL - (stage == "membership")
+        if stage == "membership":
+            # A definitive 404 is free unless it is slow.
+            monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 0)
     monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
     token = pollers._github_fire_attestation.set(fire)
     try:
@@ -3528,6 +3531,8 @@ def test_github_author_unavailable_diagnostic_mutation(
     ceiling = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
     initial = ceiling - (stage == "membership") if failure == "budget" else 0
     fire = pollers._GithubFireAttestation(attempts=initial)
+    if failure == "budget" and stage == "membership":
+        monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 0)
     context = pollers._github_fire_attestation.set(fire)
     reason = pollers._github_attestation_failure.set(None)
     try:
@@ -3539,7 +3544,9 @@ def test_github_author_unavailable_diagnostic_mutation(
         pollers._github_attestation_failure.reset(reason)
     expected_calls = (stage == "membership") + (failure != "budget")
     assert len(calls) == expected_calls
-    assert fire.attempts == initial + expected_calls
+    assert fire.attempts == initial + expected_calls - (
+        stage == "membership" and failure != "budget"
+    )
     assert events == [("github_author_attestation_unavailable", {
         "repository": "acme/widget", "author": "alice", "request": stage,
         "failure_class": failure_class,
@@ -4357,13 +4364,14 @@ def test_framework_trigger_attests_case_insensitive_repository_and_exact_pr(
 
 @pytest.mark.parametrize("mode", ["distinct", "same", "changed", "framework-first", "actor-first"])
 @pytest.mark.asyncio
-async def test_github_fire_attestation_network_budget(
+async def test_github_fire_attestation_healthy_reads_and_base_cache(
     tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     from mimir import pollers
     from unittest.mock import MagicMock
 
     ceiling = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
+    monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 3600)
     count = ceiling + 4
     items = []
     for index in range(count):
@@ -4373,7 +4381,9 @@ async def test_github_fire_attestation_network_budget(
         )
         items.append({
             "poller": "x", "prompt": f"trigger {index}",
-            "event_type": "issue_opened" if actor else "pr_changes_requested_stale",
+            "event_type": "issue_opened" if actor else (
+                tuple(sorted(_GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES))[index % 4]
+            ),
             "repo": "acme/widget", "number": number,
             "url": f"https://github.com/acme/widget/pull/{number}",
             "author": "mimir-bot", "head_repo": "acme/widget",
@@ -4421,11 +4431,13 @@ async def test_github_fire_attestation_network_budget(
         calls.clear()
         enq = _CapturingEnqueue()
         await run_poller(cfg, enqueue=enq)
-        expected_calls = 2 if mode == "changed" else ceiling
+        expected_calls = {
+            "same": 2, "changed": 2, "distinct": count + 1,
+            "actor-first": count + 3, "framework-first": 2 * count - 1,
+        }[mode]
         assert len(calls) == expected_calls
-        # Each admitted remediation now independently reads its live base tip.
-        trusted_count = {"same": ceiling - 1, "changed": 1, "distinct": ceiling // 2,
-                         "actor-first": 3, "framework-first": 3}[mode]
+        assert calls.count("repos/acme/widget/git/ref/heads/main") == 1
+        trusted_count = 1 if mode == "changed" else count
         assert len(enq.events) == count
         assert [event.ifc_labels.has_untrusted_active_ingest for event in enq.events] == (
             [False] * trusted_count + [True] * (count - trusted_count)

@@ -95,9 +95,9 @@ class _FakeEnqueue:
         ("a" * 40, "mimir-bot", "b" * 40, "untrusted", "trusted"),
         ("c" * 40, "mimir-bot", "b" * 40, "trusted", "untrusted"),
         ("a" * 40, "other-user", "b" * 40, "trusted", "untrusted"),
-        (None, "mimir-bot", "b" * 40, "trusted", "untrusted"),
+        (None, "mimir-bot", "b" * 40, "trusted", "deferred"),
         ("a" * 40, "mimir-bot", "c" * 40, "trusted", "untrusted"),
-        ("a" * 40, "mimir-bot", None, "trusted", "untrusted"),
+        ("a" * 40, "mimir-bot", None, "trusted", "deferred"),
     ],
 )
 async def test_unclean_replay_reattests_live_pr_and_ignores_stashed_integrity(
@@ -162,11 +162,18 @@ async def test_unclean_replay_reattests_live_pr_and_ignores_stashed_integrity(
         github_self_login="mimir-bot", recover_failed_turns=False,
     )
 
-    assert summary["unclean_reenqueued"] == 1
+    assert summary["unclean_reenqueued"] == int(expected != "deferred")
     expected_calls = ["repos/acme/widget/pulls/11"]
     if live_head == item["head_sha"] and live_author == item["author"]:
         expected_calls.append("repos/acme/widget/git/ref/heads/main")
     assert calls == expected_calls
+    if expected == "deferred":
+        assert summary["deferred"] == 1
+        assert enqueue.calls == []
+        saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-pr"]
+        assert saved["attempts"] == 0
+        assert "unclean_replayed_at" not in saved
+        return
     [replayed] = enqueue.calls
     [source] = replayed.ifc_labels.sources
     assert source.integrity == expected
@@ -317,6 +324,12 @@ async def test_recovery_attestation_exception_fails_closed_and_clears_actor_clai
         trust_source="github", github_token="server-token",
     )
     assert calls == [raising_helper]
+    if framework:
+        assert enqueue.calls == []
+        saved = poller_recovery._load_state(tmp_path)["inflight"]["sid-exception"]
+        assert saved["pending_enqueue"] is True
+        assert saved["attempts"] == 0
+        return
     [replayed] = enqueue.calls
     assert replayed.ifc_labels.sources[0].integrity == "untrusted"
     if not framework:
