@@ -937,6 +937,19 @@ async def test_preauth_cancellation_resistance_is_post_abort_bounded(
     runner_completed = asyncio.Event()
     unrelated_completed = asyncio.Event()
     ordering_violations: list[str] = []
+    observed_timeouts: list[float | None] = []
+    real_wait = asyncio.wait
+
+    async def observe_wait(
+        tasks: set[asyncio.Task[None]],
+        *,
+        timeout: float | None = None,
+        return_when: str = asyncio.ALL_COMPLETED,
+    ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        # Observe only waits on this daemon's runner, not unrelated loop work.
+        if daemon._connection_runners.intersection(tasks):
+            observed_timeouts.append(timeout)
+        return await real_wait(tasks, timeout=timeout, return_when=return_when)
 
     class AbortTransport(_Transport):
         def abort(self) -> None:
@@ -965,17 +978,17 @@ async def test_preauth_cancellation_resistance_is_post_abort_bounded(
     monkeypatch.setattr("mimir.acp.daemon.ACP_AUTH_TIMEOUT", 0.01)
     monkeypatch.setattr("mimir.acp.daemon.ACP_PEER_CANCEL_TIMEOUT", 0.01)
     monkeypatch.setattr("mimir.acp.daemon.ACP_PEER_ABORT_TIMEOUT", 0.02)
+    monkeypatch.setattr("mimir.acp.daemon.asyncio.wait", observe_wait)
     turn = asyncio.create_task(unrelated_turn())
-    # The daemon retains its short auth/cancel/abort budgets above. This outer
-    # timeout is only a deadlock guard, not a 100ms CI scheduling SLA; ordered
-    # events below prove the resistant runner is cancelled, aborted, and drained.
+    # Observe the configured budgets directly instead of requiring CI scheduling
+    # to finish within 0.5s. Ordered events still prove cancellation, then abort,
+    # then draining; the outer timeout is only a deadlock guard.
     with pytest.raises(AcpDaemonError, match="authentication timed out"):
         await asyncio.wait_for(
-            # Below the unpatched 1s abort and 2s cancel budgets; setup
-            # does no disk/network IO and all configured budgets are <=0.02s.
-            daemon._run_peer(asyncio.StreamReader(), writer), 0.5
+            daemon._run_peer(asyncio.StreamReader(), writer), HANG_GUARD_SECONDS
         )
     await turn
+    assert observed_timeouts == [0.01, 0.01, 0.02]
     assert cancelled.is_set()
     assert aborted.is_set()
     assert runner_completed.is_set()
