@@ -134,6 +134,49 @@ async def test_ended_run_triggers_cleanup_without_waiting_for_reaper(rig, monkey
     assert not (rig.attempt / "target").exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["leaf", "factory"])
+@pytest.mark.parametrize("status", ["refused", "blocked", "failed"])
+async def test_no_attempt_admitted_does_not_start_cleanup(rig, monkeypatch, kind, status):
+    from mimir_cultivate.worklink.control import _claim_mutex
+
+    async def not_admitted(*args, **kwargs):
+        return orchestrator.WorklinkRunResult(7, None, status)
+
+    def unexpected_sweep(*args, **kwargs):
+        pytest.fail("admission without an attempt must not acquire the claim lock again")
+
+    monkeypatch.setattr(orchestrator.WorklinkRunner,
+                        "_run_under_issue_lock" if kind == "leaf" else "_run_factory_070", not_admitted)
+    monkeypatch.setattr(outputs, "retained_build_outputs", unexpected_sweep)
+    runner = orchestrator.WorklinkRunner(rig.home, rig.repo)
+    # Reconciliation can attempt admission while holding this lock. Keep
+    # the sweep tripwire above so a regression fails instead of deadlocking.
+    with _claim_mutex(rig.home):
+        result = await (runner.run(7) if kind == "leaf" else runner.run_epic(7))
+    assert result.attempt is None
+    assert result.status == status
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("status", ["refused", "blocked", "failed"])
+def test_factory_wrapper_without_admitted_attempt_does_not_sweep(rig, monkeypatch, status):
+    from mimir_cultivate.worklink.control import _claim_mutex
+
+    monkeypatch.setattr(orchestrator, "_run_worklink_epic_under_lease",
+                        lambda **kwargs: orchestrator.WorklinkRunResult(7, None, status))
+
+    def unexpected_sweep(*args, **kwargs):
+        pytest.fail("factory admission without an attempt must not sweep")
+
+    monkeypatch.setattr(outputs, "retained_build_outputs", unexpected_sweep)
+    with _claim_mutex(rig.home):
+        result = orchestrator.run_worklink_epic(home=rig.home, repo=rig.repo, issue_id=7)
+    assert result.attempt is None
+    assert result.status == status
+    assert_outputs_kept(rig)
+
+
 def state(rig, *, checkout_path=None):
     return run_state.WorklinkRunState(
         issue_id=7, attempt=2, backend="opencode", compute_name="local",
@@ -521,6 +564,21 @@ def mutate(monkeypatch, module, function, old, new):
     mutant = FunctionType(compiled.__code__, original.__globals__, argdefs=compiled.__defaults__)
     mutant.__kwdefaults__ = compiled.__kwdefaults__
     monkeypatch.setattr(module, function, mutant)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["leaf", "factory"])
+async def test_no_admitted_attempt_cleanup_guard_mutations_are_killed(rig, monkeypatch, kind):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "run" if kind == "leaf" else "run_epic",
+           " and result.attempt is not None", "")
+    with pytest.raises(pytest.fail.Exception):
+        await test_no_attempt_admitted_does_not_start_cleanup(rig, monkeypatch, kind, "refused")
+
+
+def test_factory_wrapper_admission_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, orchestrator, "run_worklink_epic", "if result.attempt is None:", "if False:")
+    with pytest.raises(pytest.fail.Exception):
+        test_factory_wrapper_without_admitted_attempt_does_not_sweep(rig, monkeypatch, "refused")
 
 
 @pytest.mark.parametrize("guard", ["ignored", "index", "head"])

@@ -1193,7 +1193,9 @@ class WorklinkRunner:
                 issue_id, backend_name=backend_name, dry_run=dry_run,
                 test_command=test_command, base_branch=base_branch, autonomous=autonomous,
             )
-        if not dry_run:
+        # Admission can run under reconciliation's claim lock. No attempt
+        # ended on refusal; sweeping here would wait on that same lock.
+        if not dry_run and result.attempt is not None:
             await self._reclaim_build_outputs(issue_id)
         return result
 
@@ -3666,7 +3668,7 @@ class WorklinkRunner:
         result = await self._run_factory_070(
             issue_id, autonomous=autonomous, expected_recovery=expected_recovery,
         )
-        if not self._factory_lease_held:
+        if not self._factory_lease_held and result.attempt is not None:
             await self._reclaim_build_outputs(issue_id)
         return result
 
@@ -7227,7 +7229,10 @@ def run_worklink_epic(
                 kwargs["expected_recovery"] = expected_recovery
             result = _run_worklink_epic_under_lease(**kwargs)
     # Production factory entrypoints hold the leases outside WorklinkRunner.
-    # Reclamation must run only after those leases have been released.
+    # Reclamation must run only after those leases have been released, and only
+    # if admission actually reached an attempt.
+    if result.attempt is None:
+        return result
     try:
         from .build_outputs import retained_build_outputs
 
