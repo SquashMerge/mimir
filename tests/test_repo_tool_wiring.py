@@ -226,7 +226,9 @@ def test_repo_exec_wiring_exposes_argv_but_no_execution_authority(selected_repo_
     assert schema["properties"]["heavy"]["type"] == "boolean"
     assert schema["properties"]["heavy"]["default"] is False
     assert "heavy" not in schema["required"]
-    assert selected_repo_policy.tools["repo_exec"].typed_action == RepoPRAction.WRITE
+    # Review shells need TEST authority for a disposable copy; live-lease
+    # execution additionally requires WRITE inside the implementation.
+    assert selected_repo_policy.tools["repo_exec"].typed_action == RepoPRAction.TEST
 
 
 @pytest.mark.asyncio
