@@ -154,6 +154,46 @@ def lease_job(live_exec, monkeypatch, request):
     )
 
 
+@pytest.mark.parametrize("configured_timeout", [None, 60, 5400])
+@pytest.mark.parametrize("declared_suite", [False, True])
+@pytest.mark.parametrize("requested_timeout", [300, 100000])
+@pytest.mark.asyncio
+async def test_repo_exec_and_repo_format_default_test_timeout(
+    lease_job, monkeypatch, configured_timeout, declared_suite, requested_timeout,
+):
+    job = lease_job
+    path = job.live.home / "repositories.yaml"
+    config = yaml.safe_load(path.read_text())
+    record = config["repositories"][0]
+    record["test_command"] = "true"
+    record["test_suites"] = (
+        [{"name": "lint", "command": "true", "timeout_s": 120}] if declared_suite else []
+    )
+    if configured_timeout is not None:
+        record["test_timeout_s"] = configured_timeout
+    path.write_text(yaml.safe_dump(config))
+    if job.tool.startswith("repo_exec"):
+        limits = ([120] if declared_suite else []) + (
+            [configured_timeout] if configured_timeout is not None else []
+        )
+        expected = min(requested_timeout, max(limits, default=1800))
+    else:
+        expected = 1800 if configured_timeout is None else configured_timeout
+    budgets = []
+
+    async def transport(argv, capability, env, projections, **options):
+        capability.verify(capability.path)
+        budgets.append(options["timeout_s"])
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    result = await job.call(timeout_s=requested_timeout)
+    assert result["ok"]
+    assert budgets == [expected]
+    if job.tool.startswith("repo_exec"):
+        assert result["timeout_s"] == expected
+
+
 @pytest.mark.asyncio
 async def test_repo_exec_and_repo_format_renew_after_admission_outlasts_lease_ttl(lease_job, monkeypatch):
     job = lease_job
