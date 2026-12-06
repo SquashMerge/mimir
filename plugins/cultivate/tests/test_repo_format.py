@@ -318,7 +318,12 @@ def test_repo_format_worker_accepts_resumed_or_rebound_lease(
     else:
         # Clean retained leases are reclaimed into a fresh directory. Preserve
         # an unpublished repair so this exercises the actual in-place rebind.
+        # Clone-local config does not inherit the source repository's identity.
+        _git(original.path, "config", "user.name", "test")
+        _git(original.path, "config", "user.email", "test@example.com")
         _git(original.path, "commit", "--allow-empty", "-qm", "unpublished repair")
+        repair_head = _git(original.path, "rev-parse", "HEAD")
+        assert repair_head != scope.observed_head_sha
         scope = replace(scope, event_type="pr_ci_failure")
         assert scope.scope_id != original.scope_id
         monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
@@ -327,6 +332,7 @@ def test_repo_format_worker_accepts_resumed_or_rebound_lease(
             review_state=repository.RepoReviewState(scope), runner=runner,
         )
         assert lease.scope_id == scope.scope_id
+        assert _git(lease.path, "rev-parse", "HEAD") == repair_head
     assert lease.path == original.path
     assert lease.recovery_id != original.recovery_id
     assert (lease.path.stat().st_dev, lease.path.stat().st_ino) == identity
