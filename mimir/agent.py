@@ -3072,6 +3072,13 @@ class Agent:
             if ctx_token is not None:
                 reset_current_turn(ctx_token)
             if ctx is not None:
+                for cleanup in _selected_turn_hooks(
+                    self._config.plugin_manager.policy, "turn_cleanup",
+                ):
+                    try:
+                        await cleanup(ctx)
+                    except Exception:  # noqa: BLE001 — cleanup must not mask turn failure
+                        log.exception("turn_cleanup_failed")
                 if ctx.auth_context is not None:
                     for cleanup in _selected_turn_hooks(
                         self._config.plugin_manager.policy, "pr_checkout_cleanup",

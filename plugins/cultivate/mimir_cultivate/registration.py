@@ -251,6 +251,11 @@ class CultivateProvider:
             registrar, validate_scoped_pr_action, checkout_tool="repo_checkout",
         )
         register_tools(registrar)
+        for trigger in ("scheduled_tick", "upgrade"):
+            registrar.add_service_capability(trigger, "scratch_exec")
+        from .scratch import cleanup_scratch
+
+        registrar.register_turn_hook("turn_cleanup", cleanup_scratch)
         from .prompts import register_prompt_provider
 
         register_prompt_provider(registrar)

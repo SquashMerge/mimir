@@ -987,7 +987,7 @@ _REPO = _names("""repo_checkout repo_cleanup repo_fetch repo_status repo_test re
     repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push""")
 CODING_TOOLS = _FORGE | _REPO | frozenset(_BUILDS) | {"spawn_open_code"}
 TRACKER_TOOL_NAMES = _names("tracker_file_work tracker_comment tracker_set_state")
-CULTIVATE_TOOL_NAMES = CODING_TOOLS | TRACKER_TOOL_NAMES
+CULTIVATE_TOOL_NAMES = CODING_TOOLS | TRACKER_TOOL_NAMES | {"scratch_exec"}
 
 
 def _spawn_target(_name: str, arguments: dict, _context: object) -> tuple[str | None, ...]:
@@ -1089,6 +1089,9 @@ _DESCRIPTORS = MappingProxyType({
     "repo_format": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_exec": _D(SinkCategory.FORGE, _repo_pr_target, "bound_pull_request", result_origin=_R, sink_payload_extractor=None),
     "repo_unmerged": _D(result_origin=_R, git_operation_result=True),
+    # Not the controller-host shell sink: the implementation always enforces
+    # taint/lifecycle checks and the credential-free executor's scratch boundary.
+    "scratch_exec": _D(result_origin=_E),
     "spawn_open_code": _D(SinkCategory.SPAWN, _spawn_target, "spawn_process", ifc_delegation=True),
     "tracker_comment": _D(SinkCategory.FORGE, _tracker_target, "bound_tracker_issue", result_origin=_N, sink_payload_extractor=_argument_payload("body")),
     "tracker_file_work": _D(SinkCategory.FORGE, _tracker_target, "bound_tracker_issue", result_origin=_N, sink_payload_extractor=_argument_payload("description")),
@@ -1102,7 +1105,7 @@ _FLOW = MappingProxyType({
     "source": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content pr_checks
         pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
         repo_status repo_diff repo_file_at_revision repo_unmerged"""),
-    "both": _names("worklink_run worklink_resume spawn_open_code repo_checkout repo_fetch repo_test repo_format repo_exec"),
+    "both": _names("worklink_run worklink_resume spawn_open_code repo_checkout repo_fetch repo_test repo_format repo_exec scratch_exec"),
     "sink": _names("""pr_submit_review pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment
         pr_rerequest_review unsupported_operation repo_cleanup repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge
         repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push
@@ -1112,7 +1115,7 @@ _TIER = MappingProxyType({
     "scope-contained": _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
         pr_checks pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments
         pr_review_requests repo_status repo_diff repo_file_at_revision repo_unmerged"""),
-    "code-execution": _names("worklink_run worklink_resume spawn_open_code repo_test repo_format repo_exec"),
+    "code-execution": _names("worklink_run worklink_resume spawn_open_code repo_test repo_format repo_exec scratch_exec"),
     "scoped-with-provenance": _names("""pr_submit_review pr_inline_review_comment pr_comment
         pr_edit_body pr_mark_ready issue_comment pr_rerequest_review unsupported_operation repo_checkout repo_cleanup
         repo_fetch repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase repo_rebase_abort
@@ -1134,12 +1137,12 @@ _READABLE_REPOSITORY = _names("""pr_list pr_metadata pr_spec pr_files pr_diff pr
 _READ_BACKEND = _names("""pr_metadata pr_spec pr_list pr_files pr_diff pr_file_content pr_checks
     pr_job_log ci_run_jobs ci_run ci_recent_runs pr_reviews pr_comments pr_review_requests
     repo_checkout repo_fetch repo_status repo_test repo_diff repo_file_at_revision repo_unmerged""")
-_HEARTBEAT = _names("""worklink_run pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
+_HEARTBEAT = _names("""worklink_run scratch_exec pr_list pr_metadata pr_spec pr_files pr_diff pr_file_content
     pr_checks pr_reviews pr_comments pr_review_requests pr_submit_review pr_inline_review_comment
     pr_comment pr_edit_body pr_mark_ready pr_rerequest_review unsupported_operation package_compare repo_checkout repo_cleanup
     repo_fetch repo_status repo_test repo_format repo_exec repo_diff repo_file_at_revision repo_restore_file repo_delete_paths repo_unmerged repo_stage repo_commit repo_merge
     repo_merge_abort repo_rebase repo_rebase_abort repo_revert repo_revert_abort repo_push""")
-_WRITES = _names("""spawn_open_code worklink_run worklink_resume repo_checkout repo_cleanup
+_WRITES = _names("""spawn_open_code scratch_exec worklink_run worklink_resume repo_checkout repo_cleanup
     repo_fetch repo_test repo_format repo_exec repo_restore_file repo_delete_paths repo_stage repo_commit repo_merge repo_merge_abort repo_rebase
     repo_rebase_abort repo_revert repo_revert_abort repo_push pr_submit_review
     pr_inline_review_comment pr_comment pr_edit_body pr_mark_ready issue_comment pr_rerequest_review
@@ -1199,8 +1202,9 @@ def _declaration(name: str, descriptor: ToolDescriptor) -> _ToolDeclaration:
         result_domain=next((domain for domain, names in _RESULT_DOMAIN.items() if name in names), None),
         readable_domain="repository" if name in _READABLE_REPOSITORY else None,
         profiles=frozenset(profile for profile, names in {
+            "research": frozenset({"scratch_exec"}),
             "github": CULTIVATE_TOOL_NAMES - {"spawn_open_code"},
-            "custom": CODING_TOOLS - {"issue_comment"},
+            "custom": (CODING_TOOLS - {"issue_comment"}) | {"scratch_exec"},
             "heartbeat": _HEARTBEAT,
         }.items() if name in names),
         memberships=frozenset(category for category, names in _MEMBERSHIPS.items() if name in names),
@@ -1225,6 +1229,8 @@ def _factory(module: str, name: str) -> Callable[[], object]:
         from importlib import import_module
 
         source = import_module(module)
+        if name == "scratch_exec":
+            return source.scratch_exec
         if module.endswith("repository") and name == "repo_test":
             return source.build_repo_test_tool()
         if name in {"spawn_open_code", "spawn_claude_code"}:
@@ -1317,6 +1323,7 @@ def register_tools(registrar: PolicyRegistrar) -> None:
             name = "spawn_claude_code"
         descriptor = declaration.descriptor
         module = (
+            "mimir_cultivate.scratch" if name == "scratch_exec" else
             "mimir_cultivate.package_compare" if name == "package_compare" else
             "mimir_cultivate.forge" if name.startswith(("pr_", "ci_", "issue_"))
             or name == "unsupported_operation" else

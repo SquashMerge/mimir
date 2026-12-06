@@ -1154,6 +1154,20 @@ class PolicyRegistrar:
             raise PolicyRegistrationError(f"{self.plugin}: cannot map foreign profile {profile}")
         self._registry.register_shell_profile_mapping(profile, shell_profile, owner=self.plugin)
 
+    def add_service_capability(self, trigger: str, tool: str) -> None:
+        """Let a selected first-party provider expose its tool to a core service."""
+        registry = self._registry
+        registry._writable()
+        registered = registry._tools.get(tool)
+        if (not registry._selected_first_party(self.plugin)
+                or registered is None or registered.owner != self.plugin
+                or registry._principal_owners.get(trigger) != "core"):
+            raise PolicyRegistrationError(f"{self.plugin}: cannot extend service {trigger} with {tool}")
+        principal = registry._principals[trigger]
+        registry._principals[trigger] = replace(
+            principal, capabilities=tuple(dict.fromkeys((*principal.capabilities, tool))),
+        )
+
     def register_service_principal(self, principal: Any) -> None:
         self._registry.register_service_principal(principal, owner=self.plugin)
 
