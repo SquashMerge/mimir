@@ -78,6 +78,53 @@ def _ahead(attested, monkeypatch):
     return head
 
 
+@pytest.mark.parametrize("forward,reverse,ok,reason", [
+    (GitProcessResult(0), None, True, None),
+    (GitProcessResult(1), GitProcessResult(0), True, None),
+    (GitProcessResult(1), GitProcessResult(1), False, "git_nonzero_exit"),
+    (GitProcessResult(128), GitProcessResult(0), False, "git_nonzero_exit"),
+    (GitProcessResult(0, timed_out=True), None, False, "git_timeout"),
+    (GitProcessResult(1, timed_out=True), GitProcessResult(0), False, "git_timeout"),
+    (GitProcessResult(0, output_limited=True), None, False, "git_output_limit"),
+    (GitProcessResult(1, output_limited=True), GitProcessResult(0), False, "git_output_limit"),
+    (GitProcessResult(1), GitProcessResult(0, timed_out=True), False, "git_timeout"),
+    (GitProcessResult(1), GitProcessResult(0, output_limited=True), False, "git_output_limit"),
+    (GitProcessResult(1), GitProcessResult(128), False, "git_nonzero_exit"),
+])
+def test_verified_lease_base_relation_fail_closed(
+    tmp_path, monkeypatch, forward, reverse, ok, reason,
+):
+    calls = []
+    base, observed = "a" * 40, "b" * 40
+
+    def git(path, args, **kwargs):
+        assert path == tmp_path
+        assert kwargs == {"timeout": ac._LEASE_GIT_TIMEOUT_S}
+        calls.append(args)
+        return forward if len(calls) == 1 else reverse
+
+    monkeypatch.setattr(repo_tools, "hardened_git_command", git)
+    token = ac._lease_refusal_reason.set(None)
+    try:
+        assert ac._lease_verified_base_related(tmp_path, base, observed) is ok
+        refusal = ac._lease_refusal_reason.get()
+        assert (refusal.value if refusal else None) == reason
+    finally:
+        ac._lease_refusal_reason.reset(token)
+    fallback = forward.returncode == 1 and not forward.timed_out and not forward.output_limited
+    assert calls == [
+        ("merge-base", "--is-ancestor", observed, base),
+        *((("merge-base", "--is-ancestor", base, observed),) if fallback else ()),
+    ]
+
+
+def test_verified_lease_base_relation_requires_policy(tmp_path, monkeypatch):
+    from mimir.plugins.core import selected_policy_registry
+
+    monkeypatch.setattr(selected_policy_registry(), "_policy_consumer_hooks", None)
+    assert not ac._lease_verified_base_related(tmp_path, "a" * 40, "b" * 40)
+
+
 @pytest.mark.parametrize("case,reason", [
     ("trust", "no_author_trust"),
     ("lease", "scope_lease_mismatch"),
@@ -242,7 +289,7 @@ def test_advanced_head_refusal_branch(attested, monkeypatch, case, reason):
 
     def git(_path, args, **_kwargs):
         if args[0] == "merge-base" and "--is-ancestor" in args:
-            if case == "ancestry" or case == "merge_parent" and args[-1] == "e" * 40:
+            if case == "ancestry" or case == "merge_parent" and "e" * 40 in args[-2:]:
                 return GitProcessResult(1)
             return GitProcessResult(0)
         if args[0] == "merge-base":
