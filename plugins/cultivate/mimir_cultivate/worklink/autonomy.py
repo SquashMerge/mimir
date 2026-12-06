@@ -377,6 +377,13 @@ def prune_stale_attempt_checkouts_for_home(
     if not repo_raw:
         return []
     run = runner or _home_runner(home)
+    # Output reclamation is independent of checkout TTL/preservation holds.
+    from .build_outputs import retained_build_outputs
+
+    try:
+        retained_build_outputs(home, Path(repo_raw), remove=True, runner=run)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _log_best_effort("worklink_build_outputs_cleanup_failed", reason=str(exc))
     with factory_checkout_interlock(home, pruning=True) as acquired, _claim_mutex(home):
         if not acquired:
             return []

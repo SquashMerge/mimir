@@ -44,7 +44,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v28-scratch-shell"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v29-build-outputs"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -1190,6 +1190,22 @@ def _handle_reclaim_checkout(
     _send(connection, {"status": "reclaimed", "failed_paths": sample})
 
 
+def _handle_build_outputs(
+    connection: socket.socket, request: dict[str, Any], fds: list[int],
+) -> None:
+    from .build_outputs import operate_outputs
+    from .publication_checkout import validate_reclaim_checkout
+
+    if (set(request) != _IDENTITY_FIELDS | {
+        "issue", "attempt", "device", "inode", "directories", "remove",
+    } or len(fds) != 1 or type(request["remove"]) is not bool):
+        raise RuntimeError("build outputs requires the exact contract and one FD")
+    _validate_executor_identity(request)
+    validate_reclaim_checkout(fds[0], request)
+    result = operate_outputs(fds[0], request["directories"], remove=request["remove"])
+    _send(connection, {"status": "build_outputs", "result": result})
+
+
 def _handle_cancel(connection: socket.socket, request: dict[str, Any], fds: list[int]) -> None:
     if fds or set(request) != _CANCEL_FIELDS:
         raise RuntimeError("invalid cancel request")
@@ -1950,6 +1966,8 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_delete_attempt(connection, request, fds)
         elif request.get("op") == "reclaim_checkout":
             _handle_reclaim_checkout(connection, request, fds)
+        elif request.get("op") == "build_outputs":
+            _handle_build_outputs(connection, request, fds)
         elif request.get("op") in {"write_file", "edit_file", "replace_file"}:
             _handle_factory_file(connection, request, fds)
         else:

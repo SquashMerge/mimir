@@ -67,6 +67,7 @@ class RepositoryConfig:
     format_command: str | None = None
     format_env: tuple[tuple[str, str], ...] = ()
     test_timeout_s: int | None = None
+    build_output_dirs: tuple[str, ...] = ("target", "node_modules")
 
 
 @dataclass(frozen=True)
@@ -408,7 +409,10 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
             _parse_absolute_root(item["worklink_base"], f"{label}.worklink_base")
             if "worklink_base" in item else None
         )
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env"}:
+        from .worklink.build_outputs import validate_build_output_dirs
+
+        build_output_dirs = validate_build_output_dirs(item.get("build_output_dirs", ["target", "node_modules"]))
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -433,6 +437,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 quick_gate_command=quick_gate_command,
                 format_command=format_command,
                 format_env=format_env,
+                build_output_dirs=build_output_dirs,
             )
         )
     return tuple(repositories)

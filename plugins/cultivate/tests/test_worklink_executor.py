@@ -228,7 +228,7 @@ def test_contained_ingress_drops_sensitive_endpoint_without_safe_override(name: 
 
 
 def test_worker_protocol_matches_executor_image_contract() -> None:
-    expected_protocol = "worklink-executor-v28-scratch-shell"
+    expected_protocol = "worklink-executor-v29-build-outputs"
     assert worker_client.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_exec.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_client.MAX_REQUEST_BYTES == worker_exec.MAX_REQUEST_BYTES == 256 * 1024
@@ -243,7 +243,7 @@ def test_worker_protocol_matches_executor_image_contract() -> None:
 def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
     operation: str, stale_side: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current_identity = "worklink-executor-v28-scratch-shell"
+    current_identity = "worklink-executor-v29-build-outputs"
     old_identity = "worklink-executor-v27-review-exec"
     request = {
         "version": 1, "op": operation, "executor_identity": current_identity,
