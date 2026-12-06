@@ -109,6 +109,36 @@ async def test_resume_merged_finalizes_authorized_head(terminal_rig, status):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    subprocess.CompletedProcess([], 1, "", "GraphQL: Something went wrong while executing your query"),
+    subprocess.CompletedProcess([], 0, "<html>Bad Gateway</html>", ""),
+])
+async def test_ci_waiting_reconcile_read_failure_retains_checkpoint(terminal_rig, monkeypatch, response):
+    (home, claim, state, evidence, forge, _), _, _, events = terminal_rig
+    forge.labels = {"worklink:ci-waiting"}
+    ci_recovery.save_checkpoint(home, state, claim, replace(evidence, status="ci_waiting"))
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    run = orchestrator._runner_for_home(home, "chainlink")
+    failures = [response]
+
+    def flaky(args, **kwargs):
+        if failures and args[:3] == ["gh", "pr", "view"]:
+            return failures.pop()
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: flaky)
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "ci_waiting" and "next reaper tick" in result.reason
+    assert path.read_bytes() == checkpoint
+    assert forge.labels == {"worklink:ci-waiting"}
+    assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "completed"
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("history", ["descendant", "unrelated", "fetch_failed", "ancestry_error"])
 async def test_resume_merged_checks_publication_ancestry(terminal_rig, monkeypatch, history):
     from mimir_cultivate.worklink.run_state import load_run_state
