@@ -9302,6 +9302,26 @@ class _PRExecCheckout(_PRFormatterCheckout):
     _pr_exec = True
 
 
+class _PRReviewExecCheckout:
+    """Issued snapshot capability routed through the lease-shell restrictions."""
+
+    _pr_review_exec = True
+
+    def __init__(self, checkout: ContainedCheckout) -> None:
+        self._authorization = checkout.capability
+        self.path = checkout.path
+        self.issue_id = self._authorization.issue_id
+        self.attempt = self._authorization.attempt
+        self.device = self._authorization.device
+        self.inode = self._authorization.inode
+
+    def verify(self, local_checkout: Path | None) -> None:
+        self._authorization.verify(local_checkout)
+
+    def duplicate_fd(self) -> int:
+        return self._authorization.duplicate_fd()
+
+
 @asynccontextmanager
 async def _serialize_exec_lease(capability: _PRExecCheckout) -> AsyncIterator[None]:
     """Serialize shells on this lease inode, without a host-wide heavy slot."""
@@ -9366,6 +9386,11 @@ async def _pr_checkout_job_admission(
                     or metadata.read_text(encoding="utf-8") != original_metadata
                     or lease.expires_at != original_expiry):
                 raise GitRefusal("inactive_checkout", "checkout lease changed while queued")
+            if tool_name == "repo_exec" and _review_only_scope(scope):
+                # Review execution owns a disposable copy, not this lease.
+                # Even its controller metadata must remain byte-identical.
+                yield
+                return
             # No await between tentative renewal and the full existing authority
             # check. Roll it back if any other scope/lease guard no longer holds.
             _renew_pr_checkout_handoff(
@@ -9407,7 +9432,9 @@ async def _exec_in_lease(
     from .policy import _valid_interrupted_operation
 
     git = RepoGitTools(state, auth_context=auth_context, enforce=True)
-    git._require("repo_exec", RepoPRAction.WRITE)
+    review = _review_only_scope(state.action_scope)
+    action = RepoPRAction.TEST if review else RepoPRAction.WRITE
+    git._require("repo_exec", action)
     if (getattr(auth_context, "trigger", None) == "saga_session_end"
             or getattr(getattr(auth_context, "service_authority", None), "canonical", None) == "synthesis"):
         raise GitRefusal("scope_action_denied", "repo_exec is unavailable to synthesis turns")
@@ -9416,7 +9443,7 @@ async def _exec_in_lease(
     scope = state.action_scope
     protocol = selected_policy_registry().scoped_actions.get("cultivate")
     if not _valid_scoped_pr_grant(
-        auth_context, "cultivate", RepoPRAction.WRITE, protocol, scope, state, tool_name="repo_exec",
+        auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
     ):
         raise GitRefusal("scope_action_denied", "repo_exec requires this turn's matching lease grant")
     root = git.validated_checkout_root()
@@ -9439,8 +9466,8 @@ async def _exec_in_lease(
     if not home:
         raise GitRefusal("exec_not_configured", "MIMIR_HOME is required")
     record = RepositoryInventory.load(Path(home) / "repositories.yaml").repository(state.repo)
-    if record is None or record.mode != "rw":
-        raise GitRefusal("exec_not_configured", "repo_exec requires a configured writable repository")
+    if record is None or (not review and record.mode != "rw"):
+        raise GitRefusal("exec_not_configured", "repo_exec requires a configured repository (writable for live execution)")
     suite_timeouts = [suite.timeout_s for suite in record.test_suites]
     if record.test_timeout_s is not None:
         suite_timeouts.append(record.test_timeout_s)
@@ -9472,28 +9499,46 @@ async def _exec_in_lease(
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(root),
     })
     capability = _PRExecCheckout(state)
+    disposable = None
     result = None
     try:
         async with _pr_checkout_job_admission(
-            state, auth_context, "repo_exec", RepoPRAction.WRITE, environment, limit,
+            state, auth_context, "repo_exec", action, environment, limit,
             heavy=heavy, capability=capability,
         ):
             # Admission can queue. Recheck authority and the pinned lease before
             # handing its FD to the privileged executor.
             if not _valid_scoped_pr_grant(
-                auth_context, "cultivate", RepoPRAction.WRITE, protocol, scope, state, tool_name="repo_exec",
+                auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
             ):
                 raise GitRefusal("scope_action_denied", "repo_exec lease grant expired while queued")
             if auth_context.ifc_state.has_untrusted_active_ingest():
                 raise GitRefusal("scope_action_denied", "repo_exec blocked by untrusted active ingest")
             git.validated_checkout_root()
+            execution_capability = capability
+            if review:
+                disposable = await _checkout_io(
+                    lambda: create_repo_test_checkout(
+                        root, scope_id=f"{scope.scope_id}:{identifier}", pr_number=state.pr_number,
+                    ),
+                    discard=lambda created: created.close(),
+                )
+                execution_capability = _PRReviewExecCheckout(disposable)
+                environment["GIT_CONFIG_VALUE_0"] = str(disposable.path)
+                # Snapshot IO yields; authority and taint may have changed meanwhile.
+                if not _valid_scoped_pr_grant(
+                    auth_context, "cultivate", action, protocol, scope, state, tool_name="repo_exec",
+                ) or auth_context.ifc_state.has_untrusted_active_ingest():
+                    raise GitRefusal("scope_action_denied", "repo_exec authority changed during snapshot creation")
             try:
                 result = await execute_contained(
-                    argv, capability, environment, (), identifier=identifier,
+                    argv, execution_capability, environment, (), identifier=identifier,
                     timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
                     scrubber=scrubber, retirement="contained_process_tree",
                 )
             except BaseException as execution_error:
+                if review:
+                    raise
                 # Reclaim also runs before executor/protocol errors and cancellation
                 # escape. Repair its stat changes without masking the original error.
                 try:
@@ -9504,7 +9549,8 @@ async def _exec_in_lease(
                 raise
             git.validated_checkout_root()
             # Keep refresh inside serialization, after executor ownership reclaim.
-            _refresh_exec_index(git)
+            if not review:
+                _refresh_exec_index(git)
         return {
             "ok": result.exit_code == 0 and not result.timed_out and not result.output_overflow,
             "code": "executed", "returncode": result.exit_code, "timed_out": result.timed_out,
@@ -9525,6 +9571,11 @@ async def _exec_in_lease(
             stdout_dropped_bytes=result.stdout_dropped_bytes if result is not None else 0,
             stderr_dropped_bytes=result.stderr_dropped_bytes if result is not None else 0,
         )
+        # Retire the copy on every exit, including cancellation and failed launch.
+        # Per-call disposal is stronger than retaining mutable review data until
+        # turn teardown: no copy can escape the tool invocation's lifetime.
+        if disposable is not None:
+            await _checkout_io(disposable.close)
 
 
 @tool
@@ -9533,14 +9584,17 @@ async def repo_exec(
     heavy: bool = False,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Run any argv in this turn's PR lease as credential-free worklink.
+    """Run any argv as credential-free worklink in this turn's PR workspace.
 
-    Requires repo.write and a trusted, non-synthesis turn without untrusted ingest.
+    Requires a trusted, non-synthesis turn without untrusted ingest. Review scopes
+    use repo.test authority and a disposable snapshot, removed after every call,
+    even on failure; writes never reach the reviewed checkout. Other scopes need
+    repo.write and execute in the live PR lease.
     Use ["bash", "-lc", "<script>"] for shell reading, searching, inspecting merge
     stages (git show :3:<path>), and bulk edits. No staging, commit, push or forge
     access: use repo_commit/repo_push to publish. Default calls serialize only on
     this PR lease; pass heavy=True for builds and tests to take the shared heavy
-    lease. Edits, including partial output on failure, stay in place. Both tiers'
+    lease. Live-lease edits, including partial output on failure, stay in place. Both tiers'
     timeout is capped by configured repository suite limits.
     """
     from mimir.access_control import pr_checkout_lease_attestation

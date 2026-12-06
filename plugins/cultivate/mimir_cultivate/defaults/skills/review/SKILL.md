@@ -27,6 +27,14 @@ issue context use `chainlink_issue_show(issue_id)`; for local changes use
 `repo_diff` rather than passing arbitrary revision ranges to `git diff` on a
 `repo_review` service turn.
 
+On an untainted review turn, use `repo_exec` with argv
+`["bash", "-lc", "<script>"]` for shell inspection or experiments. It runs as
+credential-free `worklink` in a disposable copy of the reviewed snapshot; every
+call starts fresh and removes its copy even on failure. Writes never change the
+reviewed checkout. Pass `heavy=True` for builds/tests and obey `review_tests`
+below. Tainted and synthesis turns are refused. No shell staging, commit, push
+or forge access; deliver requested changes as review comments.
+
 For published npm package provenance, use `package_compare`, **not `fetch_url`**
 or `npm pack`. Pass up to four exact `name@version` specs (scoped names and exact
 prerelease versions are supported; ranges and tags are refused). Optional `pairs`
