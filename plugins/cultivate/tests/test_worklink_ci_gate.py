@@ -1334,6 +1334,60 @@ async def test_malformed_forge_read_recovers_to_green(response) -> None:
     assert result.outcome == "green" and forge.polls == 2
 
 
+@pytest.mark.parametrize("partial_data", [False, True])
+@pytest.mark.asyncio
+async def test_graphql_errors_exit_zero_retries_to_green(monkeypatch, partial_data) -> None:
+    # gh pr view performs a GraphQL read. Exit zero alone does not establish
+    # success, even if an errors payload also contains usable partial fields.
+    partial = {"state": "OPEN", "isDraft": True, "headRefOid": A,
+               "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+    payload = {"data": {"repository": {"pullRequest": partial}} if partial_data else None,
+               "errors": [{"message": "GraphQL query failed"}]}
+    if partial_data:
+        payload.update(partial)
+    forge = ReadFailureForge([
+        subprocess.CompletedProcess([], 0, json.dumps(payload), ""),
+    ], pr_read=True)
+    observed = []
+    real_result = ci_gate.CIResult
+
+    def record_result(*args, **kwargs):
+        result = real_result(*args, **kwargs)
+        observed.append(result)
+        return result
+
+    # Observe real pending results without replacing the read or retry logic.
+    monkeypatch.setattr(ci_gate, "CIResult", record_result)
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
+    )
+    assert result.outcome == "green"
+    assert forge.polls == 3  # Failed GraphQL read, then two fresh head reads.
+    pending_errors = [row for row in observed if "GraphQL" in row.reason]
+    assert len(pending_errors) == 1
+    assert pending_errors[0].outcome == "pending"
+    assert "CI GraphQL response contains errors" in pending_errors[0].reason
+    assert "GraphQL query failed" in pending_errors[0].reason
+    assert "1 consecutive transient forge read failures" in pending_errors[0].reason
+    assert not any(row.outcome == "error" for row in observed)
+    assert not forge.comments and forge.ready_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_graphql_errors_exit_zero_retries_are_bounded() -> None:
+    payload = {"data": None, "errors": [{"message": "GraphQL query failed"}]}
+    response = subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+    forge = ReadFailureForge([response] * 10, pr_read=True)
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
+    )
+    assert result.outcome == "error" and forge.polls == 10
+    assert "10 consecutive transient forge read failures" in result.reason
+    assert "CI GraphQL response contains errors" in result.reason
+    assert "GraphQL query failed" in result.reason
+    assert not forge.comments and forge.ready_calls == 0
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("state", None), ("state", []), ("isDraft", None), ("headRefOid", None),
     ("mergeable", None), ("mergeable", []), ("mergeStateStatus", None), ("mergeStateStatus", {}),
