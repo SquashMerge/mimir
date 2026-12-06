@@ -23,14 +23,7 @@ _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 _MAX_TRANSIENT_FAILURES = 10
-# Only forge transport diagnostics qualify; malformed data and integrity failures
-# must not become retryable merely because their message contains a network word.
-_TRANSIENT_FORGE_READ = re.compile(
-    r"error connecting to api\.github\.com\b|could not resolve host\b"
-    r"|\bconnection reset\b|\btimed out\b"
-    r"|\bHTTP(?:/[0-9.]+)?[ :]+5[0-9]{2}\b|\b(?:502|503|504)\b",
-    re.IGNORECASE,
-)
+# Classify forge diagnostics only at the read boundary, never integrity errors.
 _PERMANENT_FORGE_READ = re.compile(
     r"\b(?:401|403|404)\b|\bnot found\b|\bbad credentials\b"
     r"|\b(?:requires?|required) authentication\b|\bauthentication required\b"
@@ -40,11 +33,15 @@ _PERMANENT_FORGE_READ = re.compile(
 
 
 class _TransientForgeReadError(RuntimeError):
-    """A failed forge read with a recognized transport diagnostic."""
+    """A failed or malformed forge read, not a verified integrity violation."""
 
 
 class _CIStateChanged(RuntimeError):
     """Consumed CI changed during a read; the next ordinary poll retries."""
+
+
+class _CIWaitExpired(RuntimeError):
+    """The budget elapsed between reads, without a failed forge request."""
 
 
 @dataclass(frozen=True)
@@ -88,13 +85,23 @@ def _json(run: Runner, args: list[str]) -> object:
         result = run(args, timeout=30)
     except subprocess.TimeoutExpired as exc:
         raise _TransientForgeReadError("CI forge read timed out") from exc
+    except (TimeoutError, ConnectionError) as exc:
+        raise _TransientForgeReadError("CI forge read failed: " + redact_text(str(exc))[:500]) from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout)[:500]
         error = "CI forge read failed: " + redact_text(detail)
-        if not _PERMANENT_FORGE_READ.search(detail) and _TRANSIENT_FORGE_READ.search(detail):
+        # An unsuccessful read is not a CI conclusion. Retry even unknown forge
+        # diagnostics, but preserve explicit authentication/access refusals.
+        if not _PERMANENT_FORGE_READ.search(detail):
             raise _TransientForgeReadError(error)
         raise RuntimeError(error)
-    return json.loads(result.stdout)
+    try:
+        data = json.loads(result.stdout)
+    except (ValueError, TypeError) as exc:
+        raise _TransientForgeReadError("CI forge response is malformed: " + str(exc)[:200]) from exc
+    if isinstance(data, Mapping) and data.get("errors"):
+        raise _TransientForgeReadError("CI GraphQL response contains errors: " + redact_text(str(data["errors"]))[:500])
+    return data
 
 
 def _ready_actor(run: Runner, pr_url: str) -> str:
@@ -125,14 +132,16 @@ def _ready_actor(run: Runner, pr_url: str) -> str:
 def _pr_state_data(run: Runner, pr_url: str) -> Mapping:
     fields = "headRefOid,state,isDraft,mergeable,mergeStateStatus,baseRefName"
     data = _json(run, ["gh", "pr", "view", pr_url, "--json", fields])
-    if not isinstance(data, dict) or data.get("state") != "OPEN":
+    if not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED", "MERGED"):
+        raise _TransientForgeReadError("CI PR state is unavailable")
+    if data["state"] != "OPEN":
         raise RuntimeError("CI PR is closed or merged")
     draft = data.get("isDraft")
     if not isinstance(draft, bool):
-        raise RuntimeError("CI PR draft state is unavailable")
+        raise _TransientForgeReadError("CI PR draft state is unavailable")
     sha = data.get("headRefOid")
     if not isinstance(sha, str) or not _SHA.fullmatch(sha):
-        raise RuntimeError("CI PR head is unavailable")
+        raise _TransientForgeReadError("CI PR head is unavailable")
     if not draft:
         _ready_actor(run, pr_url)
         # The attestation and the head must describe the same live PR state.
@@ -242,10 +251,10 @@ def _snapshot(
         if head == sha:
             # Mergeability is consumed live, but only for our authorized head.
             mergeable, state = data.get("mergeable"), data.get("mergeStateStatus")
-            if mergeable not in {"MERGEABLE", "CONFLICTING", "UNKNOWN"} or state not in {
+            if mergeable not in ("MERGEABLE", "CONFLICTING", "UNKNOWN") or state not in (
                 "BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE",
-            }:
-                raise RuntimeError("CI PR mergeability is unavailable")
+            ):
+                raise _TransientForgeReadError("CI PR mergeability is unavailable")
             if mergeable == "CONFLICTING":
                 return CIResult("conflicting", "PR conflicts with its live base; base integration required")
             if mergeable == "UNKNOWN" or state == "UNKNOWN":
@@ -264,24 +273,24 @@ def _snapshot(
     pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
     status_pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/statuses?per_page=100"])
     if not isinstance(pages, list) or not pages or not isinstance(status_pages, list) or not status_pages:
-        raise RuntimeError("CI checks could not be read completely")
+        raise _TransientForgeReadError("CI checks could not be read completely")
     checks: list[object] = []
     for page in pages:
         if not isinstance(page, Mapping) or not isinstance(page.get("check_runs"), list) or type(page.get("total_count")) is not int:
-            raise RuntimeError("CI check response is malformed")
+            raise _TransientForgeReadError("CI check response is malformed")
         checks.extend(page["check_runs"])
         if page["total_count"] != pages[0]["total_count"]:
             raise _CIStateChanged("CI check count changed while reading; next CI poll retries live state")
     if len(checks) != pages[0]["total_count"]:
-        raise RuntimeError("CI checks could not be read completely")
+        raise _TransientForgeReadError("CI checks could not be read completely")
     statuses: list[object] = []
     seen: set[str] = set()
     for page in status_pages:
         if not isinstance(page, list):
-            raise RuntimeError("CI status response is malformed")
+            raise _TransientForgeReadError("CI status response is malformed")
         for row in page:
             if not isinstance(row, Mapping) or not isinstance(row.get("context"), str):
-                raise RuntimeError("CI status response is malformed")
+                raise _TransientForgeReadError("CI status response is malformed")
             if row["context"] not in seen:
                 statuses.append(row)
                 seen.add(row["context"])
@@ -291,6 +300,11 @@ def _snapshot(
         {"check_runs": checks, "total_count": len(checks)}, {"statuses": statuses}, expected_head=sha,
     )
     if blocker and not blocker.startswith("CI checks not green:") and blocker != "no CI checks or commit statuses exist on this head":
+        if blocker in {
+            "CI checks could not be read completely", "CI check response is malformed",
+            "CI status response is malformed",
+        }:
+            raise _TransientForgeReadError(blocker)
         raise RuntimeError(blocker)
     names = tuple(
         (str(row["name"]), str(row.get("conclusion") if row.get("status") == "completed" else row.get("status")))
@@ -392,14 +406,31 @@ async def wait_for_ci(
     no_checks_since: float | None = None
     retries = starved_reruns if starved_reruns is not None else StarvedReruns()
     unobserved = f"CI was not observed for {pr_url} at head {sha}: "
+
+    def bounded_run(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _CIWaitExpired
+        return run(args, **{**kwargs, "timeout": min(kwargs.get("timeout", 30), remaining)})
+
+    def timed_out() -> CIResult:
+        if latest.starved:
+            return CIResult("runner_starved", "CI wait timed out: " + _starved_reason(latest.starved),
+                latest.checks, starved=latest.starved)
+        return CIResult("timeout", "CI wait timed out: " + latest.reason, latest.checks)
+
     while True:
         if stopped():
             return CIResult("stopped", "stopped by operator", latest.checks)
+        if time.monotonic() >= deadline:
+            return timed_out()
         try:
             latest = await asyncio.to_thread(
-                _snapshot, run, repo, pr_url, sha,
+                _snapshot, bounded_run, repo, pr_url, sha,
                 previous_sha=previous_sha, settle_deadline=settle_deadline,
             )
+        except _CIWaitExpired:
+            return timed_out()
         except _CIStateChanged as exc:
             transient_failures = 0
             latest = CIResult("pending", str(exc))
@@ -409,9 +440,19 @@ async def wait_for_ci(
                 unobserved + f"{transient_failures} consecutive transient forge read failures: "
                 + redact_text(str(exc))[:500]
             )
-            if transient_failures >= _MAX_TRANSIENT_FAILURES:
+            remaining = deadline - time.monotonic()
+            if transient_failures >= _MAX_TRANSIENT_FAILURES or remaining <= 0:
                 return CIResult("error", reason + "; operator action required: restore forge access and retry CI", latest.checks)
             latest = CIResult("pending", reason, latest.checks)
+            no_checks_since = None
+            # Keep ownership while backing off; neither retries nor individual
+            # request timeouts may restart this wait's absolute deadline.
+            await asyncio.sleep(min(poll_s * 2 ** (transient_failures - 1), 60, remaining))
+            if stopped():
+                return CIResult("stopped", "stopped by operator", latest.checks)
+            if time.monotonic() >= deadline:
+                return CIResult("error", reason + "; CI wait deadline expired; operator action required: restore forge access and retry CI", latest.checks)
+            continue
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
             return CIResult("error", unobserved + redact_text(str(exc))[:500]
                 + "; operator action required: restore valid CI evidence and retry", latest.checks)
@@ -465,11 +506,7 @@ async def wait_for_ci(
             return latest
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if latest.starved:
-                items = latest.starved
-                return CIResult("runner_starved", "CI wait timed out: " + _starved_reason(items),
-                    latest.checks, starved=items)
-            return CIResult("timeout", "CI wait timed out: " + latest.reason, latest.checks)
+            return timed_out()
         await asyncio.sleep(min(poll_s, remaining))
 
 
