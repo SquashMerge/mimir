@@ -87,10 +87,11 @@ def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
                     or metadata.st_uid != get_identities().mimir_uid or metadata.st_mode & 0o022):
                 raise RuntimeError("formatter lease metadata is not controller-owned")
             record = json.load(stream)
+        # The controller-owned record binds this directory by its exact path.
+        # Scope/recovery IDs rotate on resume and rebind; its name stays fixed.
         if (
             record["path"] != str(path) or record["lease_root"] != str(root)
             or record["pr_number"] != request["issue"]
-            or path.name != f'{record["scope_id"][:16]}-{record["recovery_id"]}'
         ):
             raise RuntimeError("formatter lease identity is mismatched")
         expires_at = datetime.fromisoformat(record["expires_at"])
