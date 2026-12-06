@@ -344,6 +344,9 @@ root, home, outside = map(Path, sys.argv[1:4])
 assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
 restrict_formatter(fd, home, {})
+assert not (root / 'target').exists()
+assert not (root / 'node_modules').exists()
+assert not (home / 'tmp').exists()
 (root / 'formatted').write_text('formatted')
 (home / 'cache').write_text('cache')
 actions = {
@@ -488,6 +491,11 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
     monkeypatch.setattr(worker_exec, "_project_home", lambda *args: None)
     monkeypatch.setattr(worker_exec.os, "chown", lambda *args: None)
     def launch(*args, **kwargs):
+        if operation in {"launch_repo_exec", "launch_review_exec"}:
+            home = Path(kwargs["env"]["HOME"])
+            format_worker._prepare_project_directories(kwargs["pass_fds"][0], home)
+            assert kwargs["env"]["TMPDIR"] == kwargs["env"]["TMP"] == kwargs["env"]["TEMP"] == str(home / "tmp")
+            (home / "tmp/linker-scratch").write_text("removed with HOME after retirement")
         if failure == "launch":
             raise RuntimeError("fixture launch failed")
         return SimpleNamespace(pid=1234)
@@ -515,6 +523,9 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
                    stdout_limit=1024, stderr_limit=1024,
                    executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
                    home_projection_profile="none", retirement="contained_process_tree")
+    if operation in {"launch_repo_exec", "launch_review_exec"}:
+        temporary = str(homes / identifier / "tmp")
+        request["env"].update(TMPDIR=temporary, TMP=temporary, TEMP=temporary)
     fds = [os.open(root, os.O_RDONLY | os.O_DIRECTORY),
            os.open(tmp_path / "stdout", os.O_RDWR | os.O_CREAT, 0o600),
            os.open(tmp_path / "stderr", os.O_RDWR | os.O_CREAT, 0o600)]

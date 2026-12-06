@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -28,6 +30,15 @@ from mimir_cultivate.policy import RepoPRAction, RepoReviewState
 from mimir_cultivate.worklink import checkout as worker_checkout
 from mimir_cultivate.worklink import format_worker, jobs, worker_client, worker_exec
 from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
+
+
+@pytest.fixture
+def real_landlock():
+    if sys.platform != "linux":
+        pytest.skip("project sandbox regression requires Linux Landlock")
+    abi = ctypes.CDLL(None, use_errno=True).syscall(444, 0, 0, 1)
+    if abi < 3:
+        pytest.skip(f"project sandbox regression requires Landlock ABI 3+ (reported {abi})")
 
 
 @pytest.fixture(autouse=True)
@@ -1203,6 +1214,153 @@ async def test_repo_exec_toolchain_and_sccache_environment(live_exec, monkeypatc
     assert not result["ok"] and result["returncode"] == 1
 
 
+@pytest.mark.asyncio
+async def test_repo_exec_temp_environment_is_private_per_call(attested_exec, monkeypatch):
+    live_exec = attested_exec
+    monkeypatch.setenv("TMPDIR", "/controller/tmp")
+    monkeypatch.setenv("TMP", "/controller/tmp")
+    monkeypatch.setenv("TEMP", "/controller/tmp")
+    homes = []
+
+    async def run(argv, capability, env, projections, **kwargs):
+        home = Path(env["XDG_CONFIG_HOME"]).parent
+        assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == str(home / "tmp")
+        assert home == contained_execution._RUNTIME_HOME_ROOT / kwargs["identifier"]
+        homes.append(home)
+        return contained_execution.CollectedExecutionResult(0, b"", b"", False, False, 0, 0, True)
+
+    monkeypatch.setattr(repository, "execute_contained", run)
+    assert (await invoke(live_exec))["ok"]
+    assert (await invoke(live_exec))["ok"]
+    assert len(set(homes)) == 2
+
+
+@pytest.mark.parametrize("name", ["target", "node_modules"])
+@pytest.mark.parametrize("unsafe", ["git_symlink", "outside_symlink", "file", "world_writable"])
+def test_repo_exec_build_anchors_refuse_unsafe_existing_entries(tmp_path, name, unsafe):
+    root, home, outside = (tmp_path / part for part in ("lease", "home", "outside"))
+    for path in (root, home, outside, root / ".git"):
+        path.mkdir()
+    anchor = root / name
+    if unsafe.endswith("symlink"):
+        anchor.symlink_to(root / ".git" if unsafe == "git_symlink" else outside, target_is_directory=True)
+    elif unsafe == "file":
+        anchor.write_text("not a directory")
+    else:
+        anchor.mkdir()
+        anchor.chmod(0o777)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises((OSError, RuntimeError)):
+            format_worker._prepare_project_directories(fd, home)
+    finally:
+        os.close(fd)
+    assert list(outside.iterdir()) == []
+    assert list((root / ".git").iterdir()) == []
+
+
+@pytest.mark.parametrize("action", [
+    "target", "node_modules", "temp", "git_rename", "git_replace", "git_remove",
+    "git_write", "git_unlink", "git_rmdir", "system_tmp",
+])
+def test_repo_exec_real_landlock_build_outputs_and_temp(tmp_path, real_landlock, action):
+    if action in {"git_write", "git_unlink"} and os.getuid() == 0:
+        pytest.skip("controller-only Git DAC protection requires a non-root worker identity")
+    root, home = tmp_path / "lease", tmp_path / "home"
+    root.mkdir()
+    home.mkdir(mode=0o700)
+    git = root / ".git"
+    # Directory removal/rename must be denied by Landlock even with writable
+    # DAC permissions. Git file writes/unlinks additionally rely on production's
+    # controller-owned, worker-non-writable modes; mode 000 models that write
+    # denial for a same-uid test worker.
+    git.mkdir(mode=0o700)
+    if action in {"git_write", "git_unlink"}:
+        (git / "HEAD").write_text("protected")
+        git.chmod(0o000)
+    if action == "git_rmdir":
+        (git / "empty").mkdir()
+    (root / "tracked.txt").write_text("original")
+    assert not (root / "target").exists()
+    assert not (root / "node_modules").exists()
+    code = """
+import ctypes, os, subprocess, sys, tempfile
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_pr_execution
+root, home = map(Path, sys.argv[1:3])
+action = sys.argv[3]
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+os.umask(0)
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+if action == 'target':
+    # Model the stale FD-addressed listing seen on shared/FUSE leases.
+    listdir = os.listdir
+    os.listdir = lambda path: [] if path == fd else listdir(path)
+restrict_pr_execution(fd, home, {})
+os.close(fd)
+os.umask(0o007)
+os.chdir(root)
+Path('tracked.txt').write_text('edited')
+Path('replacement.txt').write_text('atomic edit')
+os.replace('replacement.txt', 'tracked.txt')
+if action in ('target', 'node_modules'):
+    anchor = Path(action)
+    subprocess.run(['mkdir', '-p', str(anchor / 'a/b')], check=True)
+    (anchor / 'a/b/object').write_text('object')
+    subprocess.run(['rm', '-rf', str(anchor / 'a')], check=True)
+    assert not (anchor / 'a').exists()
+    (anchor / 'source').mkdir()
+    (anchor / 'source/object').write_text('object')
+    (anchor / 'source').rename(anchor / 'renamed')
+    (anchor / 'renamed/object').rename(anchor / 'renamed/archive')
+    (anchor / 'renamed/archive').unlink()
+    (anchor / 'renamed').rmdir()
+elif action == 'temp':
+    assert os.environ['TMPDIR'] == os.environ['TMP'] == os.environ['TEMP'] == str(home / 'tmp')
+    with tempfile.NamedTemporaryFile(dir=os.environ['TMPDIR']) as output:
+        output.write(b'linker scratch')
+        output.flush()
+        assert Path(output.name).read_bytes() == b'linker scratch'
+    assert tempfile.gettempdir() == str(home / 'tmp')
+else:
+    def system_tmp():
+        fd, path = tempfile.mkstemp(prefix='repo-exec-landlock-', dir='/tmp')
+        os.close(fd)
+        os.unlink(path)
+    Path('git-replacement').mkdir(mode=0o700)
+    actions = {
+        'git_rename': lambda: Path('.git').rename('.git-x'),
+        'git_replace': lambda: os.replace('git-replacement', '.git'),
+        'git_remove': lambda: Path('.git').rmdir(),
+        'git_write': lambda: Path('.git/HEAD').write_text('escaped'),
+        'git_unlink': lambda: Path('.git/HEAD').unlink(),
+        'git_rmdir': lambda: Path('.git/empty').rmdir(),
+        'system_tmp': system_tmp,
+    }
+    try:
+        actions[action]()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('project sandbox allowed forbidden operation: ' + action)
+"""
+    environment = dict(os.environ, TMPDIR=str(home / "tmp"), TMP=str(home / "tmp"), TEMP=str(home / "tmp"))
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(root), str(home), action],
+            env=environment, capture_output=True, text=True,
+        )
+    finally:
+        if action in {"git_write", "git_unlink"}:
+            git.chmod(0o700)
+    assert result.returncode == 0, result.stderr
+    assert (root / "tracked.txt").read_text() == "atomic edit"
+    assert git.is_dir()
+    assert not (root / ".git-x").exists()
+    for path in (root / "target", root / "node_modules", home / "tmp"):
+        assert not path.stat().st_mode & 0o002
+
+
 @pytest.mark.parametrize("heavy", [False, True])
 @pytest.mark.asyncio
 async def test_repo_exec_light_and_heavy_admission(live_exec, monkeypatch, heavy):
@@ -1549,7 +1707,9 @@ async def test_repo_exec_admission_refuses_without_shared_lease_receipt(monkeypa
 
 
 @pytest.mark.parametrize("denied", ["outside", "git_directory"])
-def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writes(tmp_path, denied):
+def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writes(
+    tmp_path, real_landlock, denied,
+):
     import sys
     root, home, cache = (tmp_path / name for name in ("lease", "home", "cache"))
     for path in (root, home, cache):
