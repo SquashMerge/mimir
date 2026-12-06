@@ -3284,6 +3284,9 @@ def _attest_resume_candidate(
 
 def _reclaim_clean_retained_candidate(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+    review_state: RepoReviewState | None = None,
+    attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    ttl: timedelta = timedelta(hours=2),
 ) -> bool:
     """Retire published-only work, never transfer the prior scope's authority.
 
@@ -3347,6 +3350,20 @@ def _reclaim_clean_retained_candidate(
     ).lower()
     if remote_head != scope.observed_head_sha.lower():
         return False
+    if attest_resume is not None:
+        # Reclamation must not bypass the caller's trust/admission check.
+        # Verify against the untouched prior metadata, without persisting a
+        # rebind or carrying this tentative authority into the fresh checkout.
+        candidate = replace(
+            lease, scope_id=scope.scope_id, scope_base_sha=scope.observed_base_sha.lower(),
+            expires_at=datetime.now(UTC) + ttl, action_scope=replace(scope),
+        )
+        try:
+            _attest_resume_candidate(
+                candidate, scope, remote_head, review_state, attest_resume, prior=lease,
+            )
+        finally:
+            candidate.revoke()
     bundle = _preserve_checkout_head(lease, remote_head, runner)
     _record_reclaimed_bundle(lease, bundle, runner)
     # This verified snapshot contains no work to restore. Keep the bundle and
@@ -3823,7 +3840,10 @@ def acquire_pr_checkout_lease(
         # before draft disposition or rebind can change the evidence.
         if (
             len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
-            and _reclaim_clean_retained_candidate(foreign_leases[0], scope, runner=runner)
+            and _reclaim_clean_retained_candidate(
+                foreign_leases[0], scope, runner=runner, review_state=review_state,
+                attest_resume=attest_resume, ttl=ttl,
+            )
         ):
             foreign_leases = []
         for path in [*paths, *(lease.path for lease in foreign_leases)]:

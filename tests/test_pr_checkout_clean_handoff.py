@@ -5,7 +5,7 @@ import inspect
 import json
 import subprocess
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -44,16 +44,22 @@ def test_clean_retained_lease_new_scope_reclaims_without_notice(
                             lambda _: scope.observed_head_sha)
     state = RepoReviewState(scope)
 
-    def refuse_old_authority(_):
-        pytest.fail("a clean handoff must create fresh authority, not attest the old lease")
+    attested = []
+
+    def attest_candidate(candidate):
+        assert candidate.scope_id == scope.scope_id
+        assert candidate.path == old.path and candidate is not old
+        assert state.checkout_lease is candidate and candidate.is_active
+        attested.append(candidate)
 
     fresh, restored = repository.acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=root, review_state=state,
-        attest_resume=refuse_old_authority,
+        attest_resume=attest_candidate,
     )
 
     assert fresh.path != old.path and not old.path.exists()
     assert fresh.scope_id == scope.scope_id and not fresh.recovered
+    assert len(attested) == 1 and attested[0].revoked
     assert fresh.expires_at > old.expires_at
     assert state.checkout_lease is fresh
     assert restored == () and state.checkout_recovery_notices == []
@@ -63,6 +69,43 @@ def test_clean_retained_lease_new_scope_reclaims_without_notice(
     record = repository._read_recovery_record(bundle, root)
     assert record["lease"]["scope_id"] == old.scope_id
     assert record["consumed"] is True and record["wake_pending"] is False
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("failure", ["refusal", "error"])
+def test_clean_retained_attestation_failure_preserves_checkout(
+    tmp_path, monkeypatch, expired, failure,
+):
+    _, old, scope, root = _handoff(tmp_path, monkeypatch)
+    metadata = old.path / repository._METADATA
+    if expired:
+        raw = json.loads(metadata.read_text())
+        raw["expires_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        metadata.write_text(json.dumps(raw))
+    before = metadata.read_bytes()
+    state = RepoReviewState(scope)
+    candidates = []
+
+    def refuse(candidate):
+        assert metadata.read_bytes() == before
+        assert state.checkout_lease is candidate and candidate.is_active
+        assert not (root / repository._RECOVERY_DIRECTORY).exists()
+        candidates.append(candidate)
+        if failure == "refusal":
+            raise repository.LeaseAttestationRefusal("no_author_trust", existing=True)
+        raise RuntimeError("attestation interrupted")
+
+    expected = repository.LeaseAttestationRefusal if failure == "refusal" else RuntimeError
+    with pytest.raises(expected, match="no_author_trust|attestation interrupted"):
+        repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=root, review_state=state,
+            attest_resume=refuse,
+        )
+
+    assert len(candidates) == 1 and candidates[0].revoked
+    assert state.checkout_lease is None and state.git_expected_head is None
+    assert metadata.read_bytes() == before
+    assert not (root / repository._RECOVERY_DIRECTORY).exists()
 
 
 @pytest.mark.parametrize("other_kind", ["foreign", "current", "other_owner", "invalid_current"])
@@ -270,6 +313,7 @@ def test_clean_retained_reclaim_fails_closed(tmp_path, monkeypatch, boundary):
 
 # Mutate only in memory, restoring the production function after each case.
 _GUARD_MUTATIONS = [
+    ("if attest_resume is not None:", "if False:", "refusal", "attestation"),
     ("return not _run(", "return True or _run(", "edit", "unsafe"),
     ('if any((git_dir / name).exists() for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply")):',
      "if False:", "MERGE_HEAD", "unsafe"),
@@ -316,6 +360,10 @@ def test_clean_retained_guard_mutant_is_killed(tmp_path, monkeypatch, before, af
     with pytest.raises((AssertionError, pytest.fail.Exception)):
         if kind == "unsafe":
             test_unsafe_retained_lease_keeps_refusal_and_notice(tmp_path, monkeypatch, variant)
+        elif kind == "attestation":
+            test_clean_retained_attestation_failure_preserves_checkout(
+                tmp_path, monkeypatch, expired=False, failure=variant,
+            )
         else:
             test_clean_retained_reclaim_fails_closed(tmp_path, monkeypatch, variant)
 
