@@ -95,6 +95,7 @@ async def test_repo_format_applies_in_lease_without_staging_or_committing(
     tmp_path, monkeypatch, interpreter_under_home,
 ):
     _, source, scope, state = _repo_scope_and_state(tmp_path)
+    interpreter = None
     if interpreter_under_home:
         # CI installs the controller's venv under HOME. Its absolute executable
         # is private controller material, not a valid worker formatter command.
@@ -103,9 +104,16 @@ async def test_repo_format_applies_in_lease_without_staging_or_committing(
         interpreter = home / "controller-python"
         shutil.copy2(Path(sys.executable).resolve(), interpreter)
         monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setattr(sys, "executable", str(interpreter))
-    configure(tmp_path, monkeypatch, scope, command=python_command(
-        "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')"))
+    # Only command construction observes the synthetic controller executable.
+    # The real admission broker must retain the installed interpreter/venv:
+    # copying its binary alone does not copy the installed mimir_cultivate.
+    with monkeypatch.context() as command_context:
+        if interpreter is not None:
+            command_context.setattr(sys, "executable", str(interpreter))
+        command = python_command(
+            "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')")
+    assert shlex.split(command)[0] == "python3"
+    configure(tmp_path, monkeypatch, scope, command=command)
     runtime = format_runtime(scope, state, monkeypatch)
     monkeypatch.setattr(repository, "execute_contained", local_runner)
     before_index = _git(state.root, "write-tree")
