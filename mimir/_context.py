@@ -203,6 +203,15 @@ def get_turn_by_session_id(session_id: str | None) -> "TurnContext | None":
     return _active_turns.get(session_id)
 
 
+def get_turn_by_auth_carrier(carrier: Any) -> "TurnContext | None":
+    """Resolve only an exact server carrier, including detached tool tasks."""
+    current = get_current_turn()
+    if is_same_turn_auth_carrier(current, carrier):
+        return current
+    return next((turn for turn in tuple(_active_turns.values())
+                 if is_same_turn_auth_carrier(turn, carrier)), None)
+
+
 def get_turn_by_saga_session_id(saga_session_id: str | None) -> "TurnContext | None":
     """Look up an active turn by its ``saga_session_id``. Used by MCP
     tool handlers whose args carry a ``saga_session_id`` (currently

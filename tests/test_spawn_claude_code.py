@@ -25,7 +25,7 @@ def test_claude_spawn_surface_is_route_exclusive(monkeypatch):
 @pytest.mark.parametrize("model", ["claude-code:sonnet", "codex-plus:test", "openai:test", "anthropic:test"])
 def test_route_projection_preserves_closed_policy(monkeypatch, model):
     from mimir.tools.registry import all_mimir_tools
-    from mimir_cultivate.policy import CULTIVATE_TOOL_NAMES, CODING_TOOLS
+    from mimir_cultivate.policy import CULTIVATE_TOOL_NAMES
 
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "codex-plus:test")
     original = load_plugins(enable="cultivate").policy
@@ -50,7 +50,8 @@ def test_route_projection_preserves_closed_policy(monkeypatch, model):
     )}
     assert name in surface
     assert ("spawn_open_code" if claude else "spawn_claude_code") not in surface
-    assert len((surface & expected) - {"tracker_file_work", "tracker_comment", "tracker_set_state"}) == len(CODING_TOOLS)
+    # Preserve all provider tools, including non-coding tracker and scratch tools.
+    assert surface & expected == expected
 
 
 def test_claude_spawn_keeps_delegated_ifc_boundary(monkeypatch):
