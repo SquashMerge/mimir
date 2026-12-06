@@ -218,9 +218,14 @@ def test_repo_exec_wiring_exposes_argv_but_no_execution_authority(selected_repo_
 
     tool = next(tool for tool in REPO_TOOLS if tool.name == "repo_exec")
     schema = convert_to_openai_tool(tool)["function"]["parameters"]
-    assert set(schema["properties"]) == {"repository", "pull_request", "argv", "timeout_s"}
+    assert set(schema["properties"]) == {
+        "repository", "pull_request", "argv", "timeout_s", "heavy",
+    }
     assert schema["properties"]["argv"]["type"] == "array"
     assert schema["properties"]["argv"]["items"]["type"] == "string"
+    assert schema["properties"]["heavy"]["type"] == "boolean"
+    assert schema["properties"]["heavy"]["default"] is False
+    assert "heavy" not in schema["required"]
     assert selected_repo_policy.tools["repo_exec"].typed_action == RepoPRAction.WRITE
 
 

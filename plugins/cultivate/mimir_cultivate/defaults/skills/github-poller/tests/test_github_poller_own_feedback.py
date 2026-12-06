@@ -130,6 +130,10 @@ def test_emitted_remediation_prompt_has_clean_turn_guidance(
         monkeypatch, tmp_path, capsys, [_feedback(kind)],
     ) if "prompt" in item]
     _assert_clean_turn_guidance(event["prompt"])
+    assert '["bash", "-lc", "<script>"]' in event["prompt"]
+    assert "heavy=True" in event["prompt"]
+    assert "repo_commit`/`repo_push" in event["prompt"]
+    assert "git show :3:<path>" in event["prompt"]
 
 
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])

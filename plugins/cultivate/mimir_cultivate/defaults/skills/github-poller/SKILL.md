@@ -40,6 +40,12 @@ acquisition discards uncommitted review edits; they are not a repair to resume.
 
 ## Start PR remediation and test continuations
 
+Use `repo_exec` with argv `["bash", "-lc", "<script>"]` in the PR lease for
+reading, searching, inspecting merge stages (`git show :3:<path>`), and bulk
+edits. Pass `heavy=True` for builds and tests; ordinary calls serialize only on
+the PR lease without waiting for the shared heavy lease. Publish with
+`repo_commit`/`repo_push`, never shell staging, commits, pushes, or forge calls.
+
 For remediation events and their `repo_test_complete` continuations:
 
 An active Worklink leaf owns its published PR through CI and repair rounds.

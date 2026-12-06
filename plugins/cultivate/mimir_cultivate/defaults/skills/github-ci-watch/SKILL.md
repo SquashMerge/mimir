@@ -74,6 +74,12 @@ insufficient evidence if the relevant error is outside the excerpt.
 A failed download reports the job and HTTP status when available, otherwise an
 explicit timeout/transport/state-write limitation. Failures still emit normally.
 
+For trusted PR remediation, use `repo_exec` with argv
+`["bash", "-lc", "<script>"]` for reading, searching, inspecting merge stages
+(`git show :3:<path>`), and bulk edits in the PR lease. Pass `heavy=True` for
+builds and tests. Use `repo_commit`/`repo_push` to publish, never shell staging,
+commits, pushes, or forge calls.
+
 For PR CI remediation, classify before editing with
 `repo_diff(mode='base', failing_test=<test path>,
 imported_modules=<repo-relative module paths imported by that test>,

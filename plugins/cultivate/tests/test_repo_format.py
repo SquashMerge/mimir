@@ -290,7 +290,8 @@ def test_repo_format_configuration_accepts_cargo_and_leg_environment(tmp_path, m
 
 
 @pytest.mark.parametrize("bad", ["parent", "inode", "issue", "git_directory", "metadata", "expiry"])
-def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
+def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad, operation):
     _, _, scope, state = _repo_scope_and_state(tmp_path)
     lease = state.checkout_lease
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
@@ -298,7 +299,7 @@ def test_repo_format_worker_rejects_wrong_lease_fd(tmp_path, monkeypatch, bad):
         mimir_uid=os.getuid(), worklink_gid=os.getgid(),
     ))
     capability = repository._PRFormatterCheckout(state)
-    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1)
+    request = dict(device=capability.device, inode=capability.inode, issue=7, attempt=1, op=operation)
     (lease.path / ".git").chmod(0o700)
     (lease.path / repository._METADATA).chmod(0o600)
     if bad == "parent":
