@@ -1,4 +1,4 @@
-"""Formatter edits stay in the attested lease and inside published PR paths."""
+"""Formatter edits stay inside published PR paths and the attested lease's drafts."""
 
 from __future__ import annotations
 
@@ -129,20 +129,126 @@ async def test_repo_format_applies_in_lease_without_staging_or_committing(
     assert _git(state.root, "status", "--porcelain") == "M tracked.txt"
 
 
+@pytest.mark.parametrize("draft", ["unstaged", "staged", "committed", "committed_then_merge"])
+@pytest.mark.parametrize("added", [True, False], ids=["added", "modified"])
+@pytest.mark.asyncio
+async def test_repo_format_admits_local_paths_outside_published_diff(
+    tmp_path, monkeypatch, draft, added,
+):
+    path = "tests/regression\ncase.txt"
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={} if added else {path: b"existing\n"},
+        advance_base=draft == "committed_then_merge",
+    )
+    root = Path(state.root)
+    target = root / path
+    target.parent.mkdir(exist_ok=True)
+    target.write_text("agent draft\n")
+    if draft != "unstaged":
+        _git(root, "add", "--", path)
+    if draft.startswith("committed"):
+        _git(root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "local regression")
+    if draft == "committed_then_merge":
+        _git(root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgsign=false", "merge", "--no-ff", "-m", "merge base",
+             scope.observed_base_sha)
+    head = _git(root, "rev-parse", "HEAD")
+    state.record_git_head(scope.scope_id, head)
+    before_index = _git(root, "write-tree")
+    published_paths = _git(
+        root, "diff", "--name-only", "-z",
+        f"{scope.observed_base_sha}...{scope.observed_head_sha}",
+    ).split("\x00")
+    assert path not in published_paths
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        f"from pathlib import Path; Path({path!r}).write_text('formatted\\n')"))
+
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+
+    assert result["ok"] and result["code"] == "formatted"
+    assert result["changed_paths"] == [path]
+    assert target.read_text() == "formatted\n"
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.asyncio
+async def test_repo_format_admits_index_draft_even_when_worktree_matches_head(tmp_path, monkeypatch):
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files={"existing.txt": b"original\n"})
+    root = Path(state.root)
+    (root / "existing.txt").write_text("staged draft\n")
+    _git(root, "add", "existing.txt")
+    (root / "existing.txt").write_text("original\n")
+    assert _git(root, "diff", "--name-only", "HEAD") == ""
+    before_index = _git(root, "write-tree")
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('existing.txt').write_text('formatted\\n')"))
+
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+
+    assert result["ok"] and result["changed_paths"] == ["existing.txt"]
+    assert (root / "existing.txt").read_text() == "formatted\n"
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.parametrize("agent_change", [None, "unstaged", "staged", "committed"])
+@pytest.mark.asyncio
+async def test_repo_format_excludes_base_merge_paths_unless_agent_modified(
+    tmp_path, monkeypatch, agent_change,
+):
+    _, _, scope, state = _repo_scope_and_state(tmp_path, advance_base=True)
+    root = Path(state.root)
+    _git(root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "-c", "commit.gpgsign=false", "merge", "--no-ff", "-m", "merge base",
+         scope.observed_base_sha)
+    assert (root / "main.txt").read_text() == "new main work\n"
+    if agent_change is not None:
+        (root / "main.txt").write_text("agent draft\n")
+        if agent_change != "unstaged":
+            _git(root, "add", "main.txt")
+        if agent_change == "committed":
+            _git(root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "local edit after merge")
+    head = _git(root, "rev-parse", "HEAD")
+    state.record_git_head(scope.scope_id, head)
+    before_index = _git(root, "write-tree")
+    before = repository._format_tree(root)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('tracked.txt').write_text('formatted\\n'); "
+        "Path('main.txt').write_text('formatted\\n')"))
+
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+
+    if agent_change is None:
+        assert not result["ok"] and result["code"] == "format_outside_pr_paths"
+        assert result["offending_paths"] == ["main.txt"]
+        assert result["reverted"] and result["changed_paths"] == []
+        assert repository._format_tree(root) == before
+    else:
+        assert result["ok"] and result["code"] == "formatted"
+        assert result["changed_paths"] == ["main.txt", "tracked.txt"]
+        assert (root / "main.txt").read_text() == "formatted\n"
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == head
+
+
 @pytest.mark.parametrize("outside", ["unrelated.txt", "new.txt", "ignored.txt", "link", "fifo"])
 @pytest.mark.asyncio
 async def test_repo_format_outside_paths_rolls_back_every_edit_and_preserves_drafts(
     tmp_path, monkeypatch, outside,
 ):
     _, _, scope, state = _repo_scope_and_state(
-        tmp_path, base_files={"unrelated.txt": b"old\n", ".gitignore": b"ignored.txt\n"},
+        tmp_path, base_files={
+            "unrelated.txt": b"old\n", ".gitignore": b"ignored.txt\n", "link": b"untouched\n",
+        },
     )
     root = Path(state.root)
     (root / "tracked.txt").write_bytes(b"staged\0draft")
     _git(root, "add", "tracked.txt")
     (root / "tracked.txt").write_bytes(b"unstaged\0draft")
     (root / "ignored.txt").write_text("ignored draft\n")
-    (root / "link").symlink_to("unrelated.txt")
     before_index = _git(root, "write-tree")
     before = repository._format_tree(root)
     configure(tmp_path, monkeypatch, scope, command=python_command(
