@@ -441,7 +441,7 @@ async def test_resume_exact_authority_refusal(recovery_rig, field):
     ("agent_id", "latest.agent_id != claim.agent_id"),
     ("claimed_at", "latest.claimed_at != claim.claimed_at"),
     ("repo", "Path(state.repo).resolve() != self.repo.resolve()"),
-    ("labels", 'not labels.intersection({"worklink:ci-runner-starved", "worklink:ci-waiting"})'),
+    ("labels", "not labels.intersection(waiting_labels)"),
 ])
 async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, expression):
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci", expression, "False")
@@ -768,7 +768,7 @@ async def test_private_publication_head_mutants(tmp_path, monkeypatch, method, o
 @pytest.mark.asyncio
 async def test_private_publication_no_fallback_mutant(tmp_path, monkeypatch):
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
-           'if live.outcome in {"red", "conflicting"}:', "if False:")
+           'if _restart_state is not None or live.outcome in {"red", "conflicting"}:', "if False:")
     with pytest.raises(AssertionError):
         await private_publication_cycle(tmp_path, monkeypatch, "missing")
 

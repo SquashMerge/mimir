@@ -392,7 +392,7 @@ def _snapshot(
 
 
 async def wait_for_ci(
-    run: Runner, repo: str, pr_url: str, sha: str, *, timeout_s: int,
+    run: Runner, repo: str, pr_url: str, sha: str, *, timeout_s: float,
     stopped: Callable[[], bool], poll_s: float = 10, previous_sha: str | None = None,
     ci_starved_reruns: int = 2, event_logger: Callable[..., None] | None = None,
     starved_reruns: StarvedReruns | None = None,
