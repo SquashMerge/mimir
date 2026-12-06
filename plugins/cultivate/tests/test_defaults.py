@@ -30,6 +30,7 @@ GITHUB_POLLER_RELEASE = "2331-lease-shell"
 CI_WATCH_RELEASE = "2331-lease-shell"
 TRACKER_POLLER_RELEASE = "2248-factory-epics-default-on"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
+REVIEW_RELEASE = "2332-review-shell"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
@@ -58,7 +59,7 @@ def test_current_repository_skill_release_hash(name):
     releases = json.loads((SKILLS.parent / "skill_releases.json").read_text())
     version = {
         "github-poller": GITHUB_POLLER_RELEASE,
-        "review": "2189-caller-selected-paths",
+        "review": REVIEW_RELEASE,
         "tracker-poller": TRACKER_POLLER_RELEASE,
         "github-ci-watch": CI_WATCH_RELEASE,
     }.get(name, "0.9.10-2025")
