@@ -1473,6 +1473,12 @@ class ChainlinkClaims:
             if not record.is_stale(now, ttl):
                 continue
             examined += 1
+            waiting = ci_wait_states(self.home_path, {record.issue_id}).get(record.issue_id)
+            if waiting is not None and waiting.phase == "ci_wait":
+                # CI recovery verifies publication/ownership and retains the
+                # original attempt even after an outage longer than the TTL.
+                record_skip("ci_wait_recovery_required", record.issue_id)
+                continue
             try:
                 lock_held = self._lock_still_held_by(record)
             except RuntimeError:

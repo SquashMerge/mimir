@@ -7,6 +7,7 @@ it cannot reset a spent rerun allowance.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -272,6 +273,16 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
 
     path = checkpoint_path(home, issue_id)
     try:
+        from .run_state import load_run_state, process_is_alive
+        retained = load_run_state(home, issue_id)
+        if (retained is not None and retained.handle_substrate == "controller"
+                and retained.phase == "ci_wait" and retained.ci_deadline_at is not None):
+            if process_is_alive(retained):
+                return WorklinkRunResult(issue_id, retained.attempt, "ci_waiting",
+                    reason="CI controller still owns the wait")
+            return await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
+                issue_id, autonomous=True,
+            )
         state, claim, _ = load_checkpoint(path)
         result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
             state.issue_id,
@@ -296,6 +307,13 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
 
 
 async def resume_for_home(home: Path) -> None:
+    from .run_state import list_run_states
+
+    issue_ids = set()
+    for state in list_run_states(home):
+        if (state.handle_substrate == "controller" and state.phase == "ci_wait"
+                and state.ci_deadline_at is not None):
+            issue_ids.add(state.issue_id)
     for path in sorted((home / "state" / "worklink" / "ci-starved").glob("*.json")):
         try:
             issue_id = int(path.stem)
@@ -304,4 +322,7 @@ async def resume_for_home(home: Path) -> None:
         except ValueError:
             _log_refusal(home, path, "CI checkpoint filename is not a canonical positive issue id")
             continue
-        await reconcile_checkpoint(home, issue_id)
+        issue_ids.add(issue_id)
+    # An in-flight resume can observe CI for hours. Admit every retained waiter
+    # on this tick, not only the first leaf whose CI happens to finish.
+    await asyncio.gather(*(reconcile_checkpoint(home, issue_id) for issue_id in sorted(issue_ids)))

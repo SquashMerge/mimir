@@ -77,6 +77,7 @@ class WorklinkRunState:
     executor_instance_id: str | None = None
     executor_process_epoch: str | None = None
     children_reaped: bool = False
+    ci_deadline_at: str | None = None  # Absolute deadline for this published head.
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +97,10 @@ class WorklinkRunState:
         instance = data.get("executor_instance_id")
         epoch = data.get("executor_process_epoch")
         reaped = data.get("children_reaped", False)
+        ci_deadline = data.get("ci_deadline_at")
+        if ci_deadline is not None:
+            if not isinstance(ci_deadline, str) or datetime.fromisoformat(ci_deadline).tzinfo is None:
+                raise ValueError("invalid absolute CI deadline")
         if type(reaped) is not bool:
             raise ValueError("invalid leaf retirement proof")
         if instance is not None:
@@ -166,6 +171,7 @@ class WorklinkRunState:
             executor_instance_id=instance,
             executor_process_epoch=epoch,
             children_reaped=reaped,
+            ci_deadline_at=ci_deadline,
         )
 
 

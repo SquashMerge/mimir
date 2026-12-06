@@ -9819,13 +9819,27 @@ async def _format_in_lease(
         (), False, "repository format_command",
     )
     scope = state.action_scope
+    diff_paths = ("--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv")
     pr_paths = set(filter(None, git._command((
-        "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "diff", *diff_paths,
         f"{scope.observed_base_sha}...{scope.observed_head_sha}", "--",
     )).stdout.split("\x00")))
     if git._has_in_progress_merge_or_rebase() or git._unmerged_paths():
         raise GitRefusal("format_git_operation_pending", "finish or abort the Git operation before formatting")
     excluded = _format_excluded_paths(git, record.build_output_dirs, pr_paths)
+    admitted_paths = pr_paths.copy()
+    # Snapshot this lease's drafts before execution. Inspect index and worktree
+    # separately: their changes can cancel out relative to HEAD.
+    for arguments in (
+        ("diff", *diff_paths, "--"),
+        ("diff", "--cached", *diff_paths, "--"),
+        ("ls-files", "--others", "--exclude-standard", "-z", "--"),
+        # Follow only our branch, excluding both merge diffs and the non-merge
+        # base commits reachable through their second parents.
+        ("log", "--first-parent", "--no-merges", "--format=", *diff_paths,
+         f"{scope.observed_head_sha}..HEAD", "--"),
+    ):
+        admitted_paths.update(filter(None, git._command(arguments).stdout.split("\x00")))
     import tempfile
 
     # Controller-private storage, outside the worker's writable lease.
@@ -9877,7 +9891,7 @@ async def _format_in_lease(
             await _checkout_io(lambda: _restore_format_modes(root, backup, {**before, **observed}))
             after = await _checkout_io(lambda: _format_tree(root, inventory_special=True, excluded=excluded))
             changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-            outside = sorted(set(changed) - pr_paths)
+            outside = sorted(set(changed) - admitted_paths)
             if outside:
                 await _checkout_io(restore)
                 return {"ok": False, "code": "format_outside_pr_paths", "offending_paths": outside,
@@ -9912,12 +9926,13 @@ async def repo_format(
     """Run repositories.yaml format_command in the active PR lease, without network.
 
     Requires repo.commit for this PR; review-only scopes cannot format. Only
-    published PR changed paths may change; otherwise managed edits are reverted
-    with format_outside_pr_paths. Untracked build_output_dirs and Git-ignored
-    untracked outputs are not formatter-managed: never snapshotted, restored or
-    admitted as PR changes. Never stages or commits. After lint
-    reports formatting, run this tool, review repo_diff, repo_commit, then rerun
-    the lint suite with repo_test. Missing declaration: format_not_configured.
+    published PR paths and this lease's uncommitted or local non-merge commit
+    paths may change; base-merge-only paths remain excluded. Other formatter
+    managed edits are reverted with format_outside_pr_paths. Untracked
+    build_output_dirs and Git-ignored untracked outputs are not formatter-managed:
+    never snapshotted, restored or admitted as PR changes. Never stages or commits.
+    After lint reports formatting, run this tool, review repo_diff, repo_commit,
+    then rerun the lint suite with repo_test. Missing declaration: format_not_configured.
     """
     if _retained_scope(runtime, repository, pull_request) is not None:
         raise _retained_refusal("repo_format")
