@@ -186,6 +186,22 @@ def restrict_pr_execution(checkout_fd: int, home: Path, environment: dict[str, s
     _restrict_live_checkout(checkout_fd, home, environment, project=True)
 
 
+def _open_null_device() -> int:
+    """Pin the exact null device; the caller owns the validated descriptor."""
+    fd = os.open("/dev/null", os.O_PATH | os.O_NOFOLLOW)
+    try:
+        observed = os.fstat(fd)
+        if (
+            not stat.S_ISCHR(observed.st_mode)
+            or (os.major(observed.st_rdev), os.minor(observed.st_rdev)) != (1, 3)
+        ):
+            raise RuntimeError("project sandbox requires /dev/null character device 1:3")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _restrict_live_checkout(
     checkout_fd: int, home: Path, environment: dict[str, str], *, project: bool,
 ) -> None:
@@ -218,6 +234,14 @@ def _restrict_live_checkout(
     try:
         if project:
             _prepare_project_directories(checkout_fd, home)
+            # Git opens /dev/null read-write; shells also truncate it during
+            # redirection. Reads are unhandled (already allowed). Grant only
+            # file rights on the validated inode, never rights beneath /dev.
+            null_fd = _open_null_device()
+            try:
+                allow(null_fd, (1 << 1) | (1 << 14))  # WRITE_FILE, TRUNCATE
+            finally:
+                os.close(null_fd)
         # File writes/atomic replacement and creation at the checkout root.
         # REMOVE_DIR is intentionally absent; .git stays controller-owned and
         # non-writable to the worker, even when shells may read Git stages.

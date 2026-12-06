@@ -10,8 +10,10 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -1306,6 +1308,115 @@ def test_repo_exec_build_anchors_refuse_unsafe_existing_entries(tmp_path, name, 
         os.close(fd)
     assert list(outside.iterdir()) == []
     assert list((root / ".git").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="null device pinning requires Linux O_PATH")
+@pytest.mark.parametrize("replacement", ["file", "symlink", "not_character", "major", "minor"])
+def test_repo_exec_null_device_refuses_substitutes(tmp_path, monkeypatch, replacement):
+    substitute = tmp_path / "null"
+    if replacement == "symlink":
+        substitute.symlink_to("/dev/null")
+    else:
+        substitute.touch()
+    real_open, real_fstat = os.open, os.fstat
+    opened = []
+
+    def open_substitute(path, flags):
+        assert path == "/dev/null"
+        assert flags == os.O_PATH | os.O_NOFOLLOW
+        fd = real_open(substitute, flags)
+        opened.append(fd)
+        return fd
+
+    def substituted_stat(fd):
+        if replacement in {"file", "symlink"}:
+            return real_fstat(fd)
+        # Keep every other boundary condition valid so each check discriminates.
+        return SimpleNamespace(
+            st_mode=stat.S_IFREG if replacement == "not_character" else stat.S_IFCHR,
+            st_rdev=os.makedev(2 if replacement == "major" else 1, 5 if replacement == "minor" else 3),
+        )
+
+    monkeypatch.setattr(format_worker, "os", SimpleNamespace(
+        open=open_substitute, fstat=substituted_stat, close=os.close,
+        O_PATH=os.O_PATH, O_NOFOLLOW=os.O_NOFOLLOW, major=os.major, minor=os.minor,
+    ))
+    with pytest.raises(RuntimeError, match="/dev/null character device 1:3"):
+        format_worker._open_null_device()
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        real_fstat(opened[0])
+
+
+@pytest.mark.parametrize("action", [
+    "null_read", "null_write", "null_readwrite", "git_status", "shell", "dev_shm", "external",
+])
+def test_repo_exec_real_landlock_null_device_is_file_scoped(tmp_path, real_landlock, action):
+    root, home = tmp_path / "lease", tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+    outside = tmp_path / "outside"
+    outside.write_text("unchanged")
+    # Own a DAC-writable location under /dev, without needing mknod or root.
+    shared = None
+    if action == "dev_shm":
+        try:
+            shared = tempfile.TemporaryDirectory(prefix="repo-exec-null-", dir="/dev/shm")
+        except OSError as exc:
+            pytest.skip(f"requires writable /dev/shm for negative control: {exc}")
+        denied = Path(shared.name) / "forbidden"
+        (denied.parent / "existing").write_text("unchanged")
+    else:
+        denied = outside
+    code = """
+import ctypes, os, subprocess, sys
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_pr_execution
+root, home, denied = map(Path, sys.argv[1:4])
+action = sys.argv[4]
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+restrict_pr_execution(fd, home, {})
+os.close(fd)
+os.chdir(root)
+if action.startswith('null_'):
+    flags = {'null_read': os.O_RDONLY, 'null_write': os.O_WRONLY, 'null_readwrite': os.O_RDWR}[action]
+    fd = os.open('/dev/null', flags)
+    try:
+        if action != 'null_write':
+            assert os.read(fd, 1) == b''
+        if action != 'null_read':
+            assert os.write(fd, b'x') == 1
+    finally:
+        os.close(fd)
+elif action == 'git_status':
+    subprocess.run(['git', 'status', '--short'], check=True)
+elif action == 'shell':
+    subprocess.run(['sh', '-c', 'echo x >/dev/null'], check=True)
+else:
+    paths = [denied, denied.parent / 'existing'] if action == 'dev_shm' else [denied]
+    for path in paths:
+        try:
+            path.write_text('escaped')
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('project sandbox allowed external write: ' + str(path))
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(root), str(home), str(denied), action],
+            env=dict(os.environ, HOME=str(home)), capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert outside.read_text() == "unchanged"
+        if action == "dev_shm":
+            assert not denied.exists()
+            assert (denied.parent / "existing").read_text() == "unchanged"
+    finally:
+        if shared is not None:
+            shared.cleanup()
 
 
 @pytest.mark.parametrize("action", [
