@@ -12,7 +12,7 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator
+from typing import Annotated, Any, AsyncIterator, Iterable
 
 import yaml
 
@@ -9247,13 +9247,33 @@ _FORMAT_MAX_ENTRIES = 50_000
 _FORMAT_MAX_BYTES = 256 * 1024 * 1024
 
 
+def _format_excluded_paths(
+    git: RepoGitTools, build_output_dirs: tuple[str, ...], protected: Iterable[str] = (),
+) -> set[str]:
+    """Outputs are unmanaged, but never hide tracked or already inventoried source."""
+    tracked = git._command(("ls-files", "--cached", "-z", "--")).stdout
+    head = git._command(("ls-tree", "-r", "--name-only", "-z", "HEAD", "--")).stdout
+    preserved = set(protected) | set(filter(None, (tracked + head).split("\0")))
+    ancestors = {
+        parent.as_posix()
+        for path in preserved for parent in (PurePosixPath(path), *PurePosixPath(path).parents)
+    }
+    ignored = git._command((
+        "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--",
+    )).stdout
+    candidates = set(build_output_dirs) | {path.rstrip("/") for path in ignored.split("\0") if path}
+    return candidates - ancestors
+
+
 def _format_tree(
     root: Path, backup: Path | None = None, *, inventory_special: bool = False,
+    excluded: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, tuple[str, int, str]]:
-    """Inventory every worktree entry, including ignored files, without following links.
+    """Inventory managed worktree entries without following links.
 
     A bounded private byte copy preserves pre-existing staged/unstaged drafts.
     Git metadata is never handed to the formatter and is not part of rollback.
+    Excluded outputs are neither copied, counted, nor formatter-managed.
     """
     entries: dict[str, tuple[str, int, str]] = {}
     total = 0
@@ -9261,6 +9281,10 @@ def _format_tree(
         if Path(directory) == root:
             dirs[:] = [name for name in dirs if name != ".git"]
             files = [name for name in files if name != ".git"]
+        dirs[:] = [name for name in dirs
+                   if (Path(directory) / name).relative_to(root).as_posix() not in excluded]
+        files = [name for name in files
+                 if (Path(directory) / name).relative_to(root).as_posix() not in excluded]
         for name in [*dirs, *files]:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
@@ -9312,15 +9336,29 @@ def _format_tree(
     return entries
 
 
-def _restore_format_tree(root: Path, backup: Path) -> None:
+def _restore_format_tree(
+    root: Path, backup: Path, *, excluded: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Restore source, leaving outputs and their real parent directories in place."""
     mode = stat.S_IMODE(root.stat().st_mode)
-    for path in root.iterdir():
-        if path.name == ".git":
-            continue
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+    ancestors = {
+        parent.as_posix() for path in excluded for parent in PurePosixPath(path).parents
+    }
+
+    def remove_managed(directory: Path) -> None:
+        for path in directory.iterdir():
+            relative = path.relative_to(root).as_posix()
+            if relative == ".git" or relative in excluded:
+                continue
+            if stat.S_ISDIR(path.lstat().st_mode):
+                if relative in ancestors:
+                    remove_managed(path)
+                else:
+                    shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    remove_managed(root)
     shutil.copytree(backup, root, symlinks=True, dirs_exist_ok=True)
     root.chmod(mode)
 
@@ -9787,13 +9825,26 @@ async def _format_in_lease(
     )).stdout.split("\x00")))
     if git._has_in_progress_merge_or_rebase() or git._unmerged_paths():
         raise GitRefusal("format_git_operation_pending", "finish or abort the Git operation before formatting")
+    excluded = _format_excluded_paths(git, record.build_output_dirs, pr_paths)
     import tempfile
 
     # Controller-private storage, outside the worker's writable lease.
     with tempfile.TemporaryDirectory(prefix="repo-format-", dir=home) as temporary:
         backup = Path(temporary) / "before"
         backup.mkdir(mode=0o700)
-        before = await _checkout_io(lambda: _format_tree(root, backup))
+        before = await _checkout_io(lambda: _format_tree(root, backup, excluded=excluded))
+
+        def refresh_excluded() -> None:
+            # New ignored outputs are unmanaged too. A formatter changing ignore
+            # rules must not hide any source that was included in the backup.
+            excluded.update(_format_excluded_paths(git, record.build_output_dirs, before.keys() | pr_paths))
+
+        def restore() -> None:
+            try:
+                refresh_excluded()
+            finally:
+                _restore_format_tree(root, backup, excluded=excluded)
+
         identifier = str(uuid.uuid4())
         environment = base_worker_environment(identifier)
         environment.update(leg.env)
@@ -9821,19 +9872,20 @@ async def _format_in_lease(
                 ):
                     git.validated_checkout_root()
                     result = await execute()
-            observed = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
+            await _checkout_io(refresh_excluded)
+            observed = await _checkout_io(lambda: _format_tree(root, inventory_special=True, excluded=excluded))
             await _checkout_io(lambda: _restore_format_modes(root, backup, {**before, **observed}))
-            after = await _checkout_io(lambda: _format_tree(root, inventory_special=True))
+            after = await _checkout_io(lambda: _format_tree(root, inventory_special=True, excluded=excluded))
             changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
             outside = sorted(set(changed) - pr_paths)
             if outside:
-                await _checkout_io(lambda: _restore_format_tree(root, backup))
+                await _checkout_io(restore)
                 return {"ok": False, "code": "format_outside_pr_paths", "offending_paths": outside,
                         "changed_paths": [], "diff_stat": "", "reverted": True}
             if any(entry[0] == "special" for entry in after.values()):
                 raise GitRefusal("format_tree_unsafe", "formatter worktree contains a special file")
             if result.exit_code != 0 or result.timed_out or result.output_overflow:
-                await _checkout_io(lambda: _restore_format_tree(root, backup))
+                await _checkout_io(restore)
                 return {"ok": False, "code": "format_failed", "changed_paths": [], "diff_stat": "",
                         "reverted": True, "returncode": result.exit_code,
                         "timed_out": result.timed_out,
@@ -9846,7 +9898,7 @@ async def _format_in_lease(
         except BaseException:
             # Includes cancellation: execute_contained retires the entire worker
             # tree before returning, and rollback settles before releasing the lease.
-            await _checkout_io(lambda: _restore_format_tree(root, backup))
+            await _checkout_io(restore)
             raise
         finally:
             capability.close()
@@ -9860,8 +9912,10 @@ async def repo_format(
     """Run repositories.yaml format_command in the active PR lease, without network.
 
     Requires repo.commit for this PR; review-only scopes cannot format. Only
-    published PR changed paths may change; otherwise every formatter edit is
-    reverted with format_outside_pr_paths. Never stages or commits. After lint
+    published PR changed paths may change; otherwise managed edits are reverted
+    with format_outside_pr_paths. Untracked build_output_dirs and Git-ignored
+    untracked outputs are not formatter-managed: never snapshotted, restored or
+    admitted as PR changes. Never stages or commits. After lint
     reports formatting, run this tool, review repo_diff, repo_commit, then rerun
     the lint suite with repo_test. Missing declaration: format_not_configured.
     """
