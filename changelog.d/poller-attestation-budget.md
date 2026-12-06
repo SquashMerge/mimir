@@ -1,0 +1,1 @@
+- Fix GitHub remediation events becoming untrusted based on poll order: cache live base refs, reserve the attestation cap for failed or slow reads, and defer unavailable attestations for retry instead of delivering tainted turns.

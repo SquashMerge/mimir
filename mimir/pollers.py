@@ -202,11 +202,13 @@ POLLER_TIMEOUT_SECONDS = 120
 GITHUB_TRUST_ATTEMPTS_PER_FIRE = 2
 TRACKER_ATTESTATIONS_PER_FIRE = 10
 TRACKER_ATTESTATION_SECONDS_PER_FIRE = 60.0
-# Shared phase-3 network budget, including actor lookup and both trust endpoints.
-# 6 x 10s = 60s nominal attestation wait, chosen to avoid multi-minute slot
-# starvation. This is not a hard wall-clock deadline: urlopen's timeout bounds
-# socket operations, not the whole response, and phase 3 also logs/enqueues.
+# Shared failure/slow-request budget, including recovery and actor lookups.
+# Fast successful reads (including definitive 404s) do not spend it. Six failed
+# or >=1s reads bound outage/slow-server amplification without making healthy
+# batch volume change trust. 6 x 10s = 60s nominal socket wait, not a hard
+# deadline: urlopen's timeout bounds socket operations, not the whole response.
 GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL = 6
+GITHUB_TRUST_SLOW_REQUEST_SECONDS = 1.0
 # Cap stderr text recorded in events.jsonl so a chatty poller doesn't
 # blow the algedonic stream's storage budget.
 POLLER_STDERR_LOG_CHARS = 2000
@@ -582,8 +584,12 @@ def _redact_poller_payload(
 
 @dataclasses.dataclass
 class _GithubFireAttestation:
+    # Counts failing or slow reads, not healthy traffic or cache hits.
     attempts: int = 0
-    framework_cache: dict[tuple[str, int], tuple[int, Any] | None] = dataclasses.field(
+    framework_cache: dict[tuple[str, int], tuple[int, Any]] = dataclasses.field(
+        default_factory=dict,
+    )
+    base_ref_cache: dict[tuple[str, str], tuple[int, Any]] = dataclasses.field(
         default_factory=dict,
     )
 
@@ -591,6 +597,17 @@ class _GithubFireAttestation:
 _github_fire_attestation: contextvars.ContextVar[_GithubFireAttestation | None] = (
     contextvars.ContextVar("github_fire_attestation", default=None)
 )
+
+
+def _github_attest_in_fire(fire: _GithubFireAttestation, function, *args):
+    """Share only this fire's budget/cache across sequential executor calls."""
+    token = _github_fire_attestation.set(fire)
+    try:
+        return function(*args)
+    finally:
+        _github_fire_attestation.reset(token)
+
+
 _github_attestation_failure: contextvars.ContextVar[str | None] = (
     contextvars.ContextVar("github_attestation_failure", default=None)
 )
@@ -641,12 +658,14 @@ def _github_api_attestation(
     timeout: float = 10.0,
 ) -> tuple[int, Any] | None:
     """Read one GitHub API endpoint from the server process, failing closed."""
+    _github_attestation_failure.set(None)
     fire = _github_fire_attestation.get()
     if fire is not None:
         if fire.attempts >= GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL:
             _github_attestation_failure.set("budget")
             return None
-        fire.attempts += 1
+    started = time.monotonic()
+    failed = True
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "mimir-integrity-attestation",
@@ -661,6 +680,7 @@ def _github_api_attestation(
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             raw = response.read()
             payload = json.loads(raw) if raw else None
+            failed = response.status not in {200, 204, 404}
             return response.status, payload
     except urllib.error.HTTPError as exc:
         try:
@@ -668,6 +688,7 @@ def _github_api_attestation(
             payload = json.loads(raw) if raw else None
         except (OSError, json.JSONDecodeError):
             payload = None
+        failed = exc.code != 404
         return exc.code, payload
     except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
         if isinstance(exc, json.JSONDecodeError):
@@ -680,6 +701,11 @@ def _github_api_attestation(
             reason = "transport"
         _github_attestation_failure.set(reason)
         return None
+    finally:
+        if fire is not None and (
+            failed or time.monotonic() - started >= GITHUB_TRUST_SLOW_REQUEST_SECONDS
+        ):
+            fire.attempts += 1
 
 
 def _github_author_is_trusted(
@@ -892,8 +918,8 @@ def _github_framework_trigger_is_trusted(
     extras: Any,
     token: str,
     self_login: str,
-) -> bool:
-    """Attest one framework-authored remediation trigger against live PR state."""
+) -> bool | None:
+    """Attest live remediation input; None means defer, never untrusted delivery."""
     if (
         not isinstance(repo, str)
         or not isinstance(extras, dict)
@@ -916,20 +942,37 @@ def _github_framework_trigger_is_trusted(
     if any(set(value) - allowed for value in (*parts, self_login)):
         return False
     escaped_repo = "/".join(urllib.parse.quote(value, safe="") for value in parts)
+
+    def unavailable(cause: str) -> None:
+        try:
+            get_logger().log_sync(
+                "github_framework_attestation_unavailable",
+                repository=repo, number=number, github_event_type=extras["event_type"],
+                cause=cause,
+            )
+        except Exception:
+            pass  # Diagnostics must not affect deferral.
+
     fire = _github_fire_attestation.get()
-    cache_key = (repo, number)
+    cache_key = (repo.casefold(), number)
     if fire is not None and cache_key in fire.framework_cache:
         attestation = fire.framework_cache[cache_key]
     else:
+        _github_attestation_failure.set(None)
         attestation = _github_api_attestation(
             f"repos/{escaped_repo}/pulls/{number}", token,
         )
-        if fire is not None:
+        if (fire is not None and attestation is not None
+                and attestation[0] == 200 and isinstance(attestation[1], dict)):
             # Cache live input, not the verdict: every item's claimed head/base
-            # must still match. Failures are also cached for this fire only.
+            # must still match. Unavailable reads remain retryable.
             fire.framework_cache[cache_key] = attestation
     if attestation is None or attestation[0] != 200 or not isinstance(attestation[1], dict):
-        return False
+        unavailable(
+            (_github_attestation_failure.get() or "transport") if attestation is None
+            else "unexpected_status" if attestation[0] != 200 else "malformed_payload"
+        )
+        return None
     pull_request = attestation[1]
     user = pull_request.get("user")
     head = pull_request.get("head")
@@ -960,14 +1003,26 @@ def _github_framework_trigger_is_trusted(
     base_ref = base.get("ref")
     if not isinstance(base_ref, str) or not base_ref:
         return False
-    base_attestation = _github_api_attestation(
-        f"repos/{escaped_repo}/git/ref/heads/{urllib.parse.quote(base_ref, safe='')}", token,
-    )
+    base_key = (repo.casefold(), base_ref)
+    if fire is not None and base_key in fire.base_ref_cache:
+        base_attestation = fire.base_ref_cache[base_key]
+    else:
+        _github_attestation_failure.set(None)
+        base_attestation = _github_api_attestation(
+            f"repos/{escaped_repo}/git/ref/heads/{urllib.parse.quote(base_ref, safe='')}", token,
+        )
+        if (fire is not None and base_attestation is not None
+                and base_attestation[0] == 200 and isinstance(base_attestation[1], dict)):
+            fire.base_ref_cache[base_key] = base_attestation
     if (
         base_attestation is None or base_attestation[0] != 200
         or not isinstance(base_attestation[1], dict)
     ):
-        return False
+        unavailable(
+            (_github_attestation_failure.get() or "transport") if base_attestation is None
+            else "unexpected_status" if base_attestation[0] != 200 else "malformed_payload"
+        )
+        return None
     base_tip = base_attestation[1]
     base_object = base_tip.get("object")
     return bool(
@@ -3075,6 +3130,8 @@ async def run_poller(
     )
     env = filter_otlp_env(env)
 
+    github_fire = _GithubFireAttestation()
+
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
     # Share the assembled fire environment so attestation credentials obey
@@ -3095,6 +3152,7 @@ async def run_poller(
                 trust_source=poller.trust_source,
                 github_token=env.get("GITHUB_TOKEN", ""),
                 github_self_login=env.get("MIMIR_GITHUB_SELF_LOGIN", ""),
+                github_fire=github_fire,
                 trust_attestor=poller.hooks.trust_attestor if poller.hooks else None,
                 attestor_env=env,
                 attestation_redact=lambda text: _redact_poller_env_values(
@@ -3744,16 +3802,9 @@ async def run_poller(
     # (repo, author) per fire keeps the #1441 requirement -- a later event does
     # re-resolve -- while capping the amplification at a constant.
     github_trust_attempts: dict[tuple[str, str], int] = {}
-    github_fire = _GithubFireAttestation()
 
     def attest_in_fire(function, *args):
-        # Only these sequential worker calls share the budget. Reset even on
-        # failure so neither other fires nor later executor work inherit it.
-        token = _github_fire_attestation.set(github_fire)
-        try:
-            return function(*args)
-        finally:
-            _github_fire_attestation.reset(token)
+        return _github_attest_in_fire(github_fire, function, *args)
 
     # Phase 3: assemble + dispatch each batch as one AgentEvent.
     event_count = 0
@@ -3813,6 +3864,7 @@ async def run_poller(
             extra["deliver"] = poller.deliver
         channel_id = poller.channel_id()
         item_labels = InformationFlowLabels()
+        attestation_deferred = False
         for item in batch:
             item_extras = item["extras"]
             trusted = poller.trust_source == "trusted_system"
@@ -3835,6 +3887,8 @@ async def run_poller(
                         env.get("GITHUB_TOKEN", ""),
                         env.get("MIMIR_GITHUB_SELF_LOGIN", ""),
                     )
+                    if trusted is None:
+                        attestation_deferred = True
                 elif event_type in _GITHUB_ACTOR_EVENT_TYPES:
                     author = await run_in_pool(
                         _ATTESTATION_POOL,
@@ -3905,6 +3959,13 @@ async def run_poller(
             ifc_labels=item_labels,
         )
         enqueued_at = datetime.now(tz=timezone.utc).isoformat()
+        if attestation_deferred:
+            # Hold the entire batch, including mixed batches. No receipt or
+            # delivery/turn attempt is consumed until live re-attestation works.
+            await poller_recovery.stash_enqueued_event(
+                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+            )
+            continue
         try:
             accepted = await enqueue_for_delivery(event)
         except Exception as exc:  # noqa: BLE001
