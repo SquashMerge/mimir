@@ -46,7 +46,7 @@ def add_argparse(
     status_p.add_argument("--json", action="store_true", dest="status_json",
                           help="Emit a JSON list of issue_id/classification objects, without annotations.")
 
-    describe_p = worklink_sub.add_parser("config-describe", help="Show effective operator overrides.")
+    describe_p = worklink_sub.add_parser("config-describe", help="Show overrides and retained attempt disk usage.")
     describe_p.add_argument("--home", type=Path, default=None, help="Agent home.")
     describe_p.add_argument(
         "--deployment", type=Path, default=None,
@@ -393,6 +393,22 @@ def _config_describe(args: argparse.Namespace) -> int:
         print("No worklink.local.yaml overrides.")
     for key, value in sorted(config.operator_overrides.items()):
         print(f"{key} = {json.dumps(value)} (from worklink.local.yaml)")
+    from .repository import RepositoryInventory
+    from .worklink.build_outputs import retained_build_outputs
+
+    try:
+        inventory = RepositoryInventory.load(home / "repositories.yaml")
+        repos = {item.worklink_base or item.root for item in inventory.repositories}
+        repo_raw = os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
+        if repo_raw:
+            repos.add(Path(repo_raw))
+        for repo in sorted(repos):
+            usage = retained_build_outputs(home, repo, remove=False)
+            print(f"Retained attempts ({repo.name}): {usage['retained_bytes']} bytes; "
+                  f"build output: {usage['build_output_bytes']} bytes; "
+                  f"unavailable: {usage['unavailable']}")
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Retained attempt disk usage unavailable: {exc}")
     if deployment is not None:
         from .project_tools import (
             ProjectToolsError, describe_project_tools_drift, read_project_tools_token,

@@ -300,6 +300,20 @@ class ControllerGitPublication:
         self.refresh_index()
         return failed
 
+    def use_checkout_index(self) -> None:
+        """Read the retained index without trusting worker Git configuration."""
+        with self._lock:
+            self._require_open()
+            self._validate_identities()
+            fd = os.open("index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._git_fd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise SafeGitError("checkout index is not a regular file")
+                with os.fdopen(os.dup(fd), "rb") as source, self._index_path.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            finally:
+                os.close(fd)
+
     def refresh_index(self) -> None:
         """Refresh stat-only changes without staging worker content."""
         refreshed = self.run("update-index", "-q", "--refresh", timeout=120)

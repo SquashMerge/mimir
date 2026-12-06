@@ -696,6 +696,7 @@ repositories:
     base_branch: trunk
     test_command: npm test
     test_timeout_s: 5400  # Optional; implicit default suite otherwise uses 1800s.
+    build_output_dirs: [target, node_modules]  # Optional; these are the defaults.
 allowed_roots:
   - root: /benchmark
     mode: rw
@@ -723,6 +724,13 @@ that is absent from the neutral inventory is also fatal. Run
 `MIMIR_HOME=/path/to/home mimir run` after editing either file; the preflight
 runs before application construction or socket binding and names the repository,
 expected origin, and observed origin on failure.
+
+`build_output_dirs` lists rebuildable top-level directory names to reclaim from
+ended Worklink attempts, independently of checkout TTL holds. Only ignored,
+untracked real directories are removed; source and preservation inputs stay.
+Use `[]` to opt out. `mimir worklink config-describe` reports retained-attempt
+and build-output allocated bytes. See [build-output retention](worklink-build-output-retention.md)
+for safety, executor-image requirements, and operator verification.
 
 #### Repository Formatting
 
