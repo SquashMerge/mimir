@@ -407,14 +407,17 @@ def test_repo_format_worker_validates_and_reclaims_live_tree(tmp_path, monkeypat
         capability.close()
 
 
-@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
-@pytest.mark.parametrize("profile,retirement", [("claude_leaf", "contained_process_tree"), ("none", "process")])
-def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, monkeypatch, profile, retirement, operation):
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec", "launch_review_exec"])
+@pytest.mark.parametrize("profile,retirement,projections", [
+    ("claude_leaf", "contained_process_tree", []), ("none", "process", []),
+    ("none", "contained_process_tree", [{"target": "credential"}]),
+])
+def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, monkeypatch, profile, retirement, projections, operation):
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     request = {name: None for name in worker_exec._LAUNCH_FIELDS}
     request.update(op=operation, id="00000000-0000-4000-8000-000000000001",
                    executor_identity=worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
-                   home_projection_profile=profile, projections=[], retirement=retirement,
+                   home_projection_profile=profile, projections=projections, retirement=retirement,
                    issue=7, attempt=1, device=os.fstat(fd).st_dev, inode=os.fstat(fd).st_ino)
     monkeypatch.setattr(worker_exec, "_validate_executor_identity", lambda _: None)
     admitted = []
@@ -424,6 +427,7 @@ def test_repo_format_executor_refuses_credential_or_unretired_launch(tmp_path, m
         raise AssertionError("unsafe formatter launch reached checkout admission")
 
     monkeypatch.setattr(format_worker, "validate_format_checkout", unsafe_boundary)
+    monkeypatch.setattr(worker_exec, "_validate_checkout", unsafe_boundary)
     try:
         with pytest.raises(RuntimeError, match="credential-free process-tree containment"):
             worker_exec._handle_launch(Mock(), request, [fd, -1, -1])
@@ -457,9 +461,12 @@ def test_repo_format_new_replacements_do_not_retain_worker_write_permissions(tmp
     assert (root / "new").stat().st_mode & 0o777 == 0o644
 
 
-@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec"])
+@pytest.mark.parametrize("operation", ["launch_format", "launch_repo_exec", "launch_review_exec"])
 @pytest.mark.parametrize("credentials", [None, "GH_TOKEN", "GITHUB_TOKEN", "MIMIR_HOME", "WORKLINK_LEASE_AUTH"])
-def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, monkeypatch, operation, credentials):
+@pytest.mark.parametrize("failure", [None, "prepare", "launch", "wait"])
+def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, monkeypatch, operation, credentials, failure):
+    if failure == "prepare" and operation != "launch_review_exec":
+        failure = None
     root = tmp_path / "checkout"
     root.mkdir()
     homes = tmp_path / "homes"
@@ -469,18 +476,34 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
     monkeypatch.setattr(worker_exec, "_validate_executor_identity", lambda _: None)
     monkeypatch.setattr(format_worker, "validate_format_checkout",
                         lambda fd, request: calls.append("validate") or root.parent)
+    monkeypatch.setattr(worker_exec, "_validate_checkout",
+                        lambda fd, request: calls.append("validate") or worker_exec.REPO_TEST_CHECKOUT_ROOT)
+    def prepare(fd):
+        calls.append("prepare")
+        if failure == "prepare":
+            raise RuntimeError("fixture prepare failed")
+    monkeypatch.setattr(format_worker, "prepare_review_exec_checkout", prepare)
     monkeypatch.setattr(format_worker, "reclaim_format_checkout", lambda *args: calls.append("reclaim"))
     monkeypatch.setattr(worker_exec, "_execution_checkout_fd", Mock(side_effect=AssertionError("snapshot")))
     monkeypatch.setattr(worker_exec, "_project_home", lambda *args: None)
     monkeypatch.setattr(worker_exec.os, "chown", lambda *args: None)
-    monkeypatch.setattr(worker_exec.subprocess, "Popen", lambda *args, **kwargs: SimpleNamespace(pid=1234))
+    def launch(*args, **kwargs):
+        if failure == "launch":
+            raise RuntimeError("fixture launch failed")
+        return SimpleNamespace(pid=1234)
+    monkeypatch.setattr(worker_exec.subprocess, "Popen", launch)
     class Supervisor:
         def __init__(self, *args, **kwargs):
             self.pid = 1234
             self.done = threading.Event()
+            self.done.set()
 
     monkeypatch.setattr(worker_exec, "_FactoryProcess", Supervisor)
-    monkeypatch.setattr(worker_exec, "_wait_with_output_limits", lambda *args: (0, False, False, 0, 0))
+    def wait(*args):
+        if failure == "wait":
+            raise RuntimeError("fixture wait failed")
+        return (0, False, False, 0, 0)
+    monkeypatch.setattr(worker_exec, "_wait_with_output_limits", wait)
     monkeypatch.setattr(worker_exec, "process_start_ticks", lambda _: "123")
     monkeypatch.setattr(worker_exec, "_executor_process_epoch", lambda: "fixture")
     monkeypatch.setattr(worker_exec, "_send", lambda *args, **kwargs: None)
@@ -496,17 +519,24 @@ def test_repo_format_executor_never_uses_execution_copy_even_for_uv(tmp_path, mo
            os.open(tmp_path / "stdout", os.O_RDWR | os.O_CREAT, 0o600),
            os.open(tmp_path / "stderr", os.O_RDWR | os.O_CREAT, 0o600)]
     try:
-        if credentials is not None and operation == "launch_repo_exec":
+        if credentials is not None and operation in {"launch_repo_exec", "launch_review_exec"}:
             request["env"][credentials] = "fixture-secret"
             with pytest.raises(RuntimeError, match="refuses controller credentials"):
+                worker_exec._handle_launch(Mock(), request, fds)
+        elif failure is not None:
+            with pytest.raises(RuntimeError, match=f"fixture {failure} failed"):
                 worker_exec._handle_launch(Mock(), request, fds)
         else:
             worker_exec._handle_launch(Mock(), request, fds)
     finally:
         for fd in fds:
             os.close(fd)
-    assert calls == (["validate"] if credentials is not None and operation == "launch_repo_exec"
-                     else ["validate", "reclaim"])
+    expected = ["validate"]
+    if credentials is None or operation == "launch_format":
+        if operation == "launch_review_exec":
+            expected.append("prepare")
+        expected.append("reclaim")
+    assert calls == expected
     assert not (homes / identifier).exists()
 
 

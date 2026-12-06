@@ -44,7 +44,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v26-publication-reclaim"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v27-review-exec"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -253,7 +253,7 @@ def _drop_launch_worker(checkout_fd: int, home: Path, operation: str, environmen
         from .format_worker import restrict_formatter
 
         restrict_formatter(checkout_fd, home, environment)
-    if operation == "launch_repo_exec":
+    if operation in {"launch_repo_exec", "launch_review_exec"}:
         from .format_worker import restrict_pr_execution
 
         restrict_pr_execution(checkout_fd, home, environment)
@@ -1536,7 +1536,8 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     retirement = request["retirement"]
     if not isinstance(retirement, str) or retirement not in {"process", "contained_process_tree"}:
         raise RuntimeError("unknown worker retirement policy")
-    formatting = request.get("op") in {"launch_format", "launch_repo_exec"}
+    review_exec = request.get("op") == "launch_review_exec"
+    formatting = request.get("op") in {"launch_format", "launch_repo_exec", "launch_review_exec"}
     if formatting and (request["home_projection_profile"] != "none" or request["projections"]
                        or retirement != "contained_process_tree"):
         raise RuntimeError("formatter requires credential-free process-tree containment")
@@ -1550,7 +1551,12 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
         for field in ("device", "inode"):
             _identity_integer(request, field)
         format_mode = os.fstat(fds[0]).st_mode
-        checkout_root = validate_format_checkout(fds[0], request)
+        if review_exec:
+            checkout_root = _validate_checkout(fds[0], request)
+            if checkout_root != REPO_TEST_CHECKOUT_ROOT:
+                raise RuntimeError("review execution requires a disposable repository snapshot")
+        else:
+            checkout_root = validate_format_checkout(fds[0], request)
     else:
         checkout_root = None if path_addressed else _validate_checkout(fds[0], request)
     for fd in fds[0 if path_addressed else 1:]:
@@ -1559,7 +1565,7 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             raise RuntimeError("worker output FD must be a regular file")
     command = _validate_command(request)
     environment = _validate_environment(request["env"])
-    if request.get("op") == "launch_repo_exec" and {
+    if request.get("op") in {"launch_repo_exec", "launch_review_exec"} and {
         "GH_TOKEN", "GITHUB_TOKEN", "MIMIR_HOME", "OPENCODE_CONFIG", "CLAUDE_CONFIG_DIR",
         "WORKLINK_JOB_AUTH", "WORKLINK_JOB_SOCKET", "WORKLINK_LEASE_AUTH", "WORKLINK_LEASE_SOCKET",
     }.intersection(environment):
@@ -1588,8 +1594,14 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     proc: subprocess.Popen[bytes] | _FactoryProcess | None = None
     supervisor_parent = supervisor_child = None
     control_pipes = []
-    reclaim_pending = formatting
+    reclaim_pending = formatting and not review_exec
     try:
+        if review_exec:
+            from .format_worker import prepare_review_exec_checkout
+
+            # Set before transfer so even a partial preparation is reclaimed.
+            reclaim_pending = True
+            prepare_review_exec_checkout(fds[0])
         if path_addressed:
             fds.insert(0, _open_factory_checkout(request, for_launch=True) if factory else _open_path_checkout(request))
             if not factory:
@@ -1903,7 +1915,7 @@ def handle_connection(connection: socket.socket) -> None:
         if request.get("op") in {"session_create", "session_observe", "session_cancel", "session_release", "session_tree_activity",
                                  "session_rearm", "session_release_quiescent", "session_resume"}:
             _handle_session(connection, request, fds)
-        elif request.get("op") in {"launch", "launch_path", "launch_format", "launch_repo_exec"}:
+        elif request.get("op") in {"launch", "launch_path", "launch_format", "launch_repo_exec", "launch_review_exec"}:
             _handle_launch(connection, request, fds)
         elif request.get("op") in {"launch_factory", "launch_factory_control"}:
             _handle_launch_factory(connection, request, fds)
