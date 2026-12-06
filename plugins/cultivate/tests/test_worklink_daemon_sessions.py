@@ -1721,6 +1721,242 @@ async def release_session(tmp_path, monkeypatch):
         )
 
 
+@pytest.fixture
+async def retained_leaf_release(release_session, tmp_path, monkeypatch):
+    import argparse
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, control
+    from mimir_cultivate.worklink.claims import ClaimRecord, WORKLINK_LOCK_CLAIMANT
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+    from mimir_cultivate.worklink.dispatch_failures import (
+        current_failure_record, dispatch_failure_state_dir, record_failure,
+    )
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, run_state_path, save_run_state
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    session = release_session
+    args = argparse.Namespace(home=tmp_path, issue_id=2266, attempt=1,
+                              confirm_quiescent=True, worklink_action="release-session")
+    state = WorklinkRunState(
+        issue_id=2266, attempt=1, backend="opencode", compute_name="opencode_daemon",
+        handle_substrate="opencode_daemon", handle_identifier=session.request["opencode_session_id"],
+        opencode_session_id=session.request["opencode_session_id"], launch_generation="generation-1",
+        branch="issue/2266-a1", base_ref="main", local_base="main", repo=str(tmp_path / "repo"),
+        repo_url="repo", test_command=None, started_at=datetime.now(UTC).isoformat(),
+        checkout=str(session.checkout),
+    )
+    save_run_state(tmp_path, state)
+    # Reproduce the retained session witness left by ComputeCleanupError.
+    payload = json.loads(session.controller.read_text())
+    payload.update(stop_requested=True, cancellation_state="unverified",
+                   cleanup_error="session cleanup incomplete: TimeoutError")
+    session.controller.write_text(json.dumps(payload))
+    incident = record_failure(
+        dispatch_failure_state_dir(tmp_path), issue_id=2266, attempt=1, exit_status=1,
+        error="ComputeCleanupError: daemon session quiescence unverified", log_path=None,
+        work_path=str(session.checkout), preserved_ref=state.branch,
+    )
+    claim = ClaimRecord(
+        issue_id=2266, attempt=1, agent_id="mimir-worklink:dead-owner",
+        claimed_at=datetime.now(UTC) - timedelta(hours=1),
+        heartbeat_at=datetime.now(UTC) - timedelta(minutes=11),
+    )
+    fixture = SimpleNamespace(
+        session=session, args=args, claim=claim, claimant=WORKLINK_LOCK_CLAIMANT,
+        lock_present=True, release_failures=0, calls=[], rpc_calls=[], incident=incident,
+        state_path=run_state_path(tmp_path, 2266), comments_available=True, factory_records=[],
+    )
+
+    def run(argv):
+        fixture.calls.append(argv)
+        if argv[1:3] == ["locks", "list"]:
+            body = {"locks": [{"issue_id": 2266, "agent_id": fixture.claimant}]
+                    if fixture.lock_present else []}
+        elif argv[1:3] == ["issue", "show"]:
+            if not fixture.comments_available:
+                return subprocess.CompletedProcess(argv, 1, "", "unavailable")
+            body = {"comments": [fixture.claim.to_comment()] if fixture.claim else []}
+        elif argv[1:3] == ["locks", "release"]:
+            if fixture.release_failures:
+                fixture.release_failures -= 1
+                return subprocess.CompletedProcess(argv, 1, "", "unavailable")
+            fixture.lock_present = False
+            body = {}
+        else:
+            pytest.fail(f"unexpected label/claim mutation: {argv}")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    async def rpc(self, operation, payload):
+        fixture.rpc_calls.append(operation)
+        info = self.path_checkout.stat()
+        return await _executor_operation({
+            "op": operation, "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
+            "device": info.st_dev, "inode": info.st_ino, **payload,
+        })
+
+    monkeypatch.setattr(control, "_runner", lambda home: run)
+    monkeypatch.setattr(control, "load_factory_records_for_issue", lambda *args: fixture.factory_records)
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "fixture-chainlink")
+    monkeypatch.setattr(WorkerClient, "_session_rpc", rpc)
+
+    async def invoke():
+        return await asyncio.to_thread(commands.dispatch, args, argparse.ArgumentParser())
+    fixture.invoke = invoke
+    fixture.current_incident = lambda: current_failure_record(dispatch_failure_state_dir(tmp_path), 2266)
+    return fixture
+
+
+@pytest.mark.parametrize("condition", [
+    "dead-owner", "live-owner", "another-attempt", "another-issue", "fresh-heartbeat", "future-heartbeat",
+    "other-claimant", "unknown-claimant", "missing-claim", "comments-unavailable",
+    "wrong-retained-attempt", "wrong-retained-attempt-no-lock", "unconfirmed", "no-lock", "wrong-state-issue",
+    "factory-backend", "other-compute", "other-substrate", "missing-checkout", "factory-record",
+    "unsafe-owner-lock", "malformed-run-state",
+])
+async def test_release_session_retained_leaf_claim(retained_leaf_release, condition, tmp_path, capsys):
+    import subprocess
+    import sys
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    fixture = retained_leaf_release
+    # A real process owns the exact stable kernel lease held by worklink run.
+    # Explicit EOF + wait proves death, without sleeps or fabricated PID probes.
+    owner = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, pathlib, sys; "
+         "p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); "
+         "f = os.open(p, os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(f, fcntl.LOCK_EX); "
+         "print('owned', flush=True); sys.stdin.read()",
+         str(tmp_path / "state/worklink/factory-issue-2266.lock")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert owner.stdout.readline() == "owned\n"
+        if condition != "live-owner":
+            owner.stdin.close()
+            assert owner.wait(timeout=10) == 0
+        if condition == "another-attempt":
+            fixture.claim = replace(fixture.claim, attempt=2)
+        elif condition == "another-issue":
+            fixture.claim = replace(fixture.claim, issue_id=9999)
+        elif condition in {"fresh-heartbeat", "future-heartbeat"}:
+            from datetime import timedelta
+            fixture.claim = replace(
+                fixture.claim, heartbeat_at=datetime.now(UTC) + timedelta(
+                    seconds=60 if condition == "future-heartbeat" else -60))
+        elif condition == "other-claimant":
+            fixture.claimant = "another-agent"
+        elif condition == "unknown-claimant":
+            fixture.claimant = None
+        elif condition == "missing-claim":
+            fixture.claim = None
+        elif condition == "comments-unavailable":
+            fixture.comments_available = False
+        elif condition in {"wrong-retained-attempt", "wrong-retained-attempt-no-lock"}:
+            fixture.args.attempt = 2
+            if condition == "wrong-retained-attempt-no-lock":
+                fixture.lock_present = False
+        elif condition == "unconfirmed":
+            fixture.args.confirm_quiescent = False
+        elif condition == "no-lock":
+            fixture.lock_present = False
+        elif condition == "factory-record":
+            fixture.factory_records = [object()]
+        elif condition == "unsafe-owner-lock":
+            (tmp_path / "state/worklink/factory-issue-2266.lock").chmod(0o666)
+        elif condition == "malformed-run-state":
+            fixture.state_path.write_text("{")
+        else:
+            changes = {
+                "wrong-state-issue": {"issue_id": 9999},
+                "factory-backend": {"backend": "feature_factory"},
+                "other-compute": {"compute_name": "another-compute"},
+                "other-substrate": {"handle_substrate": "controller"},
+                "missing-checkout": {"checkout": ""},
+            }.get(condition)
+            if changes:
+                payload = json.loads(fixture.state_path.read_text())
+                fixture.state_path.write_text(json.dumps({**payload, **changes}))
+        before = fixture.session.controller.read_bytes()
+        state_before = fixture.state_path.read_bytes()
+        lock_before = fixture.lock_present
+        success = condition in {"dead-owner", "no-lock"}
+        assert await fixture.invoke() == (0 if success else 1), capsys.readouterr().err
+        assert fixture.lock_present == (False if success else lock_before)
+        assert fixture.state_path.exists() == (not success)
+        assert fixture.session.controller.exists() == (not success)
+        assert fixture.session.retired.exists() == success
+        assert fixture.rpc_calls == (["session_release"] if success else [])
+        assert (fixture.session.checkout / "work").read_text() == "preserve checkout"
+        assert fixture.current_incident() == fixture.incident
+        if success:
+            retired = json.loads(fixture.session.retired.read_text())
+            assert retired["cancellation_state"] == "verified"
+        else:
+            assert fixture.session.controller.read_bytes() == before
+            assert fixture.state_path.read_bytes() == state_before
+            assert not any(argv[1:3] == ["locks", "release"] for argv in fixture.calls)
+    finally:
+        if not owner.stdin.closed:
+            owner.stdin.close()
+        owner.wait(timeout=10)
+        owner.stdout.close()
+
+
+async def test_release_session_claim_failure_is_retryable(retained_leaf_release):
+    fixture = retained_leaf_release
+    fixture.release_failures = 1
+    assert await fixture.invoke() == 1
+    assert fixture.lock_present and fixture.state_path.exists()
+    assert fixture.session.retired.exists()
+    assert await fixture.invoke() == 0
+    assert not fixture.lock_present and not fixture.state_path.exists()
+    assert fixture.current_incident() == fixture.incident
+
+
+async def test_release_session_failure_retains_claim(retained_leaf_release, monkeypatch):
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    async def fail(self, handle):
+        raise RuntimeError("session cancellation unverified")
+    monkeypatch.setattr(WorkerClient, "session_release", fail)
+    fixture = retained_leaf_release
+    assert await fixture.invoke() == 1
+    assert fixture.lock_present and fixture.state_path.exists()
+    assert fixture.session.controller.exists()
+    assert not fixture.session.retired.exists()
+    assert fixture.current_incident() == fixture.incident
+
+
+async def test_release_session_preserves_refs_and_evidence(retained_leaf_release, tmp_path):
+    import subprocess
+
+    fixture = retained_leaf_release
+    checkout = fixture.session.checkout
+    def git(*args):
+        return subprocess.run(["git", "-C", str(checkout), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("add", "work")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "retained work")
+    ref = "refs/worklink/preserved/2266-a1"
+    git("update-ref", ref, "HEAD")
+    before = git("rev-parse", ref)
+    evidence = tmp_path / "state/worklink/evidence/2266-1.json"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps({"status": "failed", "attempt": 1, "preserved_ref": ref}))
+    evidence_before = evidence.read_bytes()
+    assert await fixture.invoke() == 0
+    assert git("rev-parse", ref) == before
+    assert (checkout / "work").read_text() == "preserve checkout"
+    assert evidence.read_bytes() == evidence_before
+    assert fixture.current_incident() == fixture.incident
+
+
 async def test_session_release_removes_readonly_home(release_session, readonly_tree, monkeypatch):
     import fcntl
     from mimir import _rmtree
