@@ -1225,18 +1225,23 @@ def test_log_failure_has_explicit_limitation(monkeypatch) -> None:
 class ReadFailureForge(Forge):
     """Inject read failures, then recover, without counting partial reads as polls."""
 
-    def __init__(self, failures, *, rows=None):
+    def __init__(self, failures, *, rows=None, pr_read=False):
         super().__init__({A: rows or [check("success")]})
         self.failures = iter(failures)
         self.polls = 0
         self.comments = []
+        self.pr_read = pr_read
 
     def __call__(self, args, **kwargs):
-        if args[:2] == ["gh", "api"] and "check-runs?" in args[-1]:
+        if (self.pr_read and args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1]) or (
+            not self.pr_read and args[:2] == ["gh", "api"] and "check-runs?" in args[-1]
+        ):
             self.polls += 1
             failure = next(self.failures, None)
             if isinstance(failure, Exception):
                 raise failure
+            if isinstance(failure, subprocess.CompletedProcess):
+                return failure
             if failure is not None:
                 return subprocess.CompletedProcess(args, 1, "", failure)
         if args[1:3] == ["issue", "comment"]:
@@ -1254,7 +1259,12 @@ class ReadFailureForge(Forge):
     "502 Bad Gateway",
     "503 Service Unavailable",
     "504 Gateway Timeout",
+    "gh: HTTP 429 Too Many Requests",
+    "GraphQL: Something went wrong while executing your query (DADD:1085FD)",
+    "gh: unknown API failure",
     subprocess.TimeoutExpired(["gh", "api"], 30),
+    TimeoutError("read timeout"),
+    ConnectionResetError("connection reset by peer"),
 ])
 @pytest.mark.asyncio
 async def test_transient_forge_read_recovers_to_green(failure) -> None:
@@ -1274,7 +1284,6 @@ async def test_transient_forge_read_recovers_to_green(failure) -> None:
     "gh: Not Found (HTTP 404)",
     "gh: Forbidden (HTTP 403); upstream connection timed out (503)",
     "gh: Not Found; error connecting to api.github.com",
-    "gh: unknown API failure",
     RuntimeError("PR head moved; connection timed out"),
     ValueError("invalid JSON: 502"),
 ])
@@ -1292,7 +1301,7 @@ async def test_permanent_forge_read_fails_immediately(failure) -> None:
 
 
 @pytest.mark.asyncio
-async def test_invalid_forge_json_is_not_retried() -> None:
+async def test_invalid_forge_json_retries_are_bounded() -> None:
     reads = []
 
     def invalid_json(args, **kwargs):
@@ -1303,7 +1312,57 @@ async def test_invalid_forge_json_is_not_retried() -> None:
         invalid_json, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
     )
     assert result.outcome == "error"
-    assert len(reads) == 1
+    assert len(reads) == 10
+    assert "10 consecutive transient forge read failures" in result.reason
+    assert "malformed" in result.reason
+
+
+@pytest.mark.parametrize("response", [
+    "not JSON",
+    json.dumps({"errors": [{"message": "GraphQL query failed"}], "data": None}),
+    json.dumps({}),
+    json.dumps([{"total_count": 1, "check_runs": "truncated"}]),
+    json.dumps([{"total_count": 2, "check_runs": [check("success")]}]),
+    json.dumps([{"total_count": 1, "check_runs": [{**check("success"), "name": None}]}]),
+])
+@pytest.mark.asyncio
+async def test_malformed_forge_read_recovers_to_green(response) -> None:
+    forge = ReadFailureForge([subprocess.CompletedProcess([], 0, response, "")])
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
+    )
+    assert result.outcome == "green" and forge.polls == 2
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("state", None), ("state", []), ("isDraft", None), ("headRefOid", None),
+    ("mergeable", None), ("mergeable", []), ("mergeStateStatus", None), ("mergeStateStatus", {}),
+])
+@pytest.mark.asyncio
+async def test_malformed_pr_read_recovers_to_green(field, value) -> None:
+    data = {"state": "OPEN", "isDraft": True, "headRefOid": A,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
+    data[field] = value
+    forge = ReadFailureForge([subprocess.CompletedProcess([], 0, json.dumps(data), "")], pr_read=True)
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
+    )
+    assert result.outcome == "green"
+    assert forge.polls == 3  # One bad read, then two fresh head-bound reads.
+
+
+@pytest.mark.parametrize(("conclusion", "outcome"), [
+    ("failure", "red"), ("cancelled", "infrastructure"),
+])
+@pytest.mark.asyncio
+async def test_read_retry_preserves_real_ci_failure(conclusion, outcome) -> None:
+    forge = ReadFailureForge(["GraphQL: unavailable"], rows=[check(conclusion)])
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=60, stopped=lambda: False, poll_s=0,
+    )
+    assert result.outcome == outcome
+    assert result.checks == (("candidate (linux)", conclusion),)
+    assert forge.polls == 2 and forge.ready_calls == 0
 
 
 @pytest.mark.asyncio
@@ -1357,19 +1416,42 @@ async def test_transient_forge_failure_respects_deadline_and_stop(monkeypatch, s
         forge, "acme/widget", PR, A, timeout_s=25,
         stopped=lambda: stop and bool(sleeps), poll_s=10,
     )
-    assert result.outcome == ("stopped" if stop else "timeout")
-    assert sleeps == ([10] if stop else [10, 10, 5])
-    assert forge.polls < 10
+    assert result.outcome == ("stopped" if stop else "error")
+    assert sleeps == ([10] if stop else [10, 15])
+    assert forge.polls == (1 if stop else 2)
     if not stop:
+        assert "2 consecutive transient forge read failures" in result.reason
+        assert "HTTP 503" in result.reason
+        assert clock.now == 25
         assert "CI was not observed" in result.reason
         assert PR in result.reason and A in result.reason
 
 
 @pytest.mark.parametrize("recover", [True, False])
 @pytest.mark.asyncio
-async def test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch, recover) -> None:
+async def test_forge_read_failure_publication_and_comment(
+    tmp_path, monkeypatch, recover, deadline=False,
+) -> None:
+    from types import SimpleNamespace
+    from mimir_cultivate.worklink import dispatch_failures
+
     started = datetime.now(UTC)
-    forge = ReadFailureForge(["Could not resolve host: api.github.com"] * (1 if recover else 10))
+    last_error = "GraphQL: Something went wrong while executing your query (DADD:1085FD)"
+    forge = ReadFailureForge([last_error] * (1 if recover else 10), pr_read=True)
+    notices = []
+    monkeypatch.setattr(dispatch_failures, "record_leaf_transition_best_effort",
+        lambda *args, **kwargs: notices.append(kwargs))
+    sleep = ci_gate.asyncio.sleep
+
+    async def owned_wait(delay):
+        assert load_run_state(tmp_path, 2050).phase == "ci_wait"
+        assert forge.labels == {"worklink:in-progress"}
+        assert "2050" in forge.locks
+        assert not notices
+        await sleep(delay)
+
+    monkeypatch.setattr(ci_gate, "asyncio",
+        SimpleNamespace(to_thread=ci_gate.asyncio.to_thread, sleep=owned_wait))
     claim = ClaimRecord(2050, 1, "agent", started)
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=forge)
     lease = CheckoutLease(2050, 1, tmp_path, tmp_path, "issue/2050-a1", "main")
@@ -1399,7 +1481,8 @@ async def test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch,
     # Exercise the real wait and finalization, but neither wait ten seconds in
     # tests nor run an actual builder, git publication, or tracker CLI.
     async def wait_without_delay(*args, **kwargs):
-        return await ci_gate.wait_for_ci(*args, **kwargs, poll_s=0)
+        assert load_run_state(tmp_path, 2050).phase == "ci_wait"
+        return await ci_gate.wait_for_ci(*args, **kwargs, poll_s=10 if deadline else 0)
 
     opened = []
     monkeypatch.setattr(orchestrator, "wait_for_ci", wait_without_delay)
@@ -1415,7 +1498,7 @@ async def test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch,
     result = await worker._finalize(
         issue=orchestrator.IssueContext(2050, "Fix", "body", set()),
         claims=claims, claim_record=claim, attempt=1,
-        config=WorklinkConfig(defaults=WorklinkDefaults(ci_wait_timeout_s=60)),
+        config=WorklinkConfig(defaults=WorklinkDefaults(ci_wait_timeout_s=25 if deadline else 60)),
         backend=Backend(), compute=None, compute_result=ComputeResult(0, "", ""),
         order=WorkOrder(issue_id=2050, checkout=tmp_path, prompt="fix", rules=None, timeout_s=5),
         lease=lease, spec=Spec(backend_config={"test_env": {}}), started=started,
@@ -1429,14 +1512,85 @@ async def test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch,
     assert opened == [True]
     assert forge.ready is recover
     assert forge.ready_calls == (1 if recover else 0)
+    assert len(notices) == (0 if recover else 1)
     evidence = json.loads(result.evidence_path.read_text())
     assert evidence["pr_url"] == PR and evidence["head_sha"] == A
     if not recover:
+        assert notices[0]["kind"] == "leaf_blocked"
+        assert last_error in notices[0]["reason"]
+        assert f"{2 if deadline else 10} consecutive transient forge read failures" in notices[0]["reason"]
         assert "CI was not observed" in evidence["blocked_reason"]
         assert PR in evidence["blocked_reason"] and A in evidence["blocked_reason"]
         comment = next(text for text in forge.comments if text.startswith("WORKLINK_EVIDENCE"))
         assert "CI was not observed" in comment
         assert PR in comment and A in comment
+
+
+@pytest.mark.asyncio
+async def test_forge_read_deadline_blocks_once(tmp_path, monkeypatch, propagation_clock) -> None:
+    await test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch, False, deadline=True)
+    assert propagation_clock[0] == 1025
+
+
+@pytest.mark.asyncio
+async def test_graphql_retry_removal_mutation_fails(tmp_path, monkeypatch) -> None:
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "wait_for_ci",
+        "transient_failures >= _MAX_TRANSIENT_FAILURES", "transient_failures >= 1")
+    with pytest.raises(AssertionError):
+        await test_forge_read_failure_publication_and_comment(tmp_path, monkeypatch, True)
+
+
+@pytest.mark.asyncio
+async def test_permanent_forge_guard_mutation_fails(monkeypatch) -> None:
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "_json", "if not _PERMANENT_FORGE_READ.search(detail):", "if True:")
+    with pytest.raises(AssertionError):
+        await test_permanent_forge_read_fails_immediately("gh: Forbidden (HTTP 403)")
+
+
+@pytest.mark.asyncio
+async def test_forge_read_backoff_is_capped_and_resets(monkeypatch) -> None:
+    from types import SimpleNamespace
+    import asyncio
+
+    now, sleeps = [0], []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(ci_gate, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
+    pending = {**check("success"), "status": "in_progress", "conclusion": None}
+    forge = ReadFailureForge(["HTTP 429"] * 5 + [None, "GraphQL: unavailable", None],
+        rows=[pending, check("success")])
+    result = await ci_gate.wait_for_ci(
+        forge, "acme/widget", PR, A, timeout_s=1000, stopped=lambda: False, poll_s=10,
+    )
+    assert result.outcome == "green"
+    assert sleeps == [10, 20, 40, 60, 60, 10, 10]
+
+
+@pytest.mark.asyncio
+async def test_forge_read_timeouts_use_remaining_wait_budget(propagation_clock) -> None:
+    timeouts = []
+
+    def run(args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        propagation_clock[0] += kwargs["timeout"]
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    result = await ci_gate.wait_for_ci(
+        run, "acme/widget", PR, A, timeout_s=5, stopped=lambda: False,
+    )
+    assert result.outcome == "error"
+    assert timeouts == [5]
+    assert propagation_clock[0] == 1005
+    assert "1 consecutive transient forge read failures" in result.reason
+    assert "timed out" in result.reason
 
 
 @pytest.fixture
@@ -1774,7 +1928,7 @@ async def test_conflicting_at_entry_never_spends_ci_wait(propagation_clock) -> N
     forge = Forge({})
     forge.mergeable, forge.merge_state = "CONFLICTING", "DIRTY"
     result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
-        timeout_s=0, stopped=lambda: False)
+        timeout_s=1, stopped=lambda: False)
     assert result.outcome == "conflicting"
     assert propagation_clock[0] == 1000 and forge.reads == 1
 
@@ -1791,7 +1945,7 @@ def test_conflict_mergeability_cannot_authorize_another_head(propagation_clock, 
 
 @pytest.mark.parametrize("bad_field", ["mergeable", "mergeStateStatus"])
 @pytest.mark.asyncio
-async def test_mergeability_missing_fails_closed(bad_field) -> None:
+async def test_mergeability_missing_fails_closed(bad_field, propagation_clock) -> None:
     forge = Forge({A: [check("success")]})
 
     def run(args, **kwargs):
@@ -2225,14 +2379,14 @@ async def test_mergeability_head_binding_mutation_fails(monkeypatch, propagation
 
 @pytest.mark.parametrize("bad_field", ["mergeable", "mergeStateStatus"])
 @pytest.mark.asyncio
-async def test_missing_mergeability_trusted_mutation_fails(monkeypatch, bad_field) -> None:
+async def test_missing_mergeability_trusted_mutation_fails(monkeypatch, bad_field, propagation_clock) -> None:
     import inspect
 
     source = inspect.getsource(ci_gate._snapshot)
-    needle = 'raise RuntimeError("CI PR mergeability is unavailable")'
+    needle = 'raise _TransientForgeReadError("CI PR mergeability is unavailable")'
     assert needle in source
     namespace = dict(vars(ci_gate))
     exec(compile(source.replace(needle, "pass", 1), "<trusted-missing-mergeability>", "exec"), namespace)
     monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
     with pytest.raises(AssertionError):
-        await test_mergeability_missing_fails_closed(bad_field)
+        await test_mergeability_missing_fails_closed(bad_field, propagation_clock)
