@@ -16,6 +16,29 @@ from .checkout import _normalize_directory_fd, _preflight_directory_fd
 from .identities import get_identities
 
 
+# Landlock cannot grant REMOVE_DIR to future children without also allowing
+# removal of .git at the lease root. Seed these build-output anchors before
+# restriction instead; their contents (but not the anchors) are fully mutable.
+_PROJECT_BUILD_DIRECTORIES = ("target", "node_modules")
+
+
+def _prepare_project_directories(checkout_fd: int, home: Path) -> None:
+    # HOME is fresh, executor-owned and retired with the entire process tree.
+    # Never follow a repository-supplied path when preparing writable anchors.
+    (home / "tmp").mkdir(mode=0o700)
+    for name in _PROJECT_BUILD_DIRECTORIES:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=checkout_fd)
+        except FileExistsError:
+            pass
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
+        try:
+            if os.fstat(fd).st_mode & 0o002:
+                raise RuntimeError("project build directory is world-writable")
+        finally:
+            os.close(fd)
+
+
 def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
     """Only the controller's configured PR root, never arbitrary received FDs."""
     raw_root = os.environ.get("MIMIR_PR_CHECKOUT_LEASE_ROOT", "")
@@ -97,7 +120,12 @@ def restrict_formatter(checkout_fd: int, home: Path, environment: dict[str, str]
 
 
 def restrict_pr_execution(checkout_fd: int, home: Path, environment: dict[str, str]) -> None:
-    """Live project commands keep Git protection but may use network/tool caches."""
+    """Keep Git protection, with network, caches and declared build outputs.
+
+    New top-level outputs are supported via the fixed anchors declared above.
+    Arbitrary new root directories still cannot remove nested directories; use
+    an existing directory or a declared anchor for build scratch space.
+    """
     _restrict_live_checkout(checkout_fd, home, environment, project=True)
 
 
@@ -131,10 +159,17 @@ def _restrict_live_checkout(
             os.close(fd)
 
     try:
+        if project:
+            _prepare_project_directories(checkout_fd, home)
         # File writes/atomic replacement and creation at the checkout root.
         # REMOVE_DIR is intentionally absent; .git is controller-owned mode 700.
         allow(checkout_fd, sum(1 << bit for bit in (1, 5, 7, 8, 12, 13, 14)))
-        for name in os.listdir(checkout_fd):
+        names = os.listdir(checkout_fd)
+        if project:
+            # FD-addressed listings on shared/FUSE filesystems may retain the
+            # pre-creation entry cache. Always grant the pinned anchors directly.
+            names = sorted(set(names).union(_PROJECT_BUILD_DIRECTORIES))
+        for name in names:
             if name == ".git":
                 continue
             fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=checkout_fd)

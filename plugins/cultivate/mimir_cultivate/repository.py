@@ -9419,6 +9419,10 @@ async def _exec_in_lease(
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
         **_deployment_sccache_env(), **toolchain,
     }
+    # The executor assigns this same fresh HOME and removes it after retirement.
+    # project=True prepares tmp before applying Landlock; /tmp remains denied.
+    temporary = str(Path(environment["XDG_CONFIG_HOME"]).parent / "tmp")
+    environment.update(TMPDIR=temporary, TMP=temporary, TEMP=temporary)
     scrubber = SensitiveMaterialScrubber(source_paths=(home,))
     for key in ("GH_TOKEN", "GITHUB_TOKEN"):
         if os.environ.get(key):
