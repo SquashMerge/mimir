@@ -846,7 +846,10 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
                 timeout=10,
             )
             return ancestor.returncode == 0 and not ancestor.timed_out and not ancestor.output_limited
-        if evidence.target != lease.base_sha.lower():
+        # A restored/resumed lease retains the producing history's lineage
+        # base. The typed merge instead targets the current immutable scope
+        # base; those may legitimately differ until the merge is committed.
+        if evidence.target != evidence.observed_base:
             return False
         if any((git_dir / marker).exists() for marker in ("rebase-merge", "rebase-apply")):
             return False

@@ -5170,6 +5170,27 @@ class RepoGitTools:
             self._scope.base_ref, target.lower(), self._expected_head, kind,
         )
 
+    def _persist_interruption(self) -> None:
+        """Durable diagnostics only; recovery authority remains turn-local."""
+        receipt = self._state.interrupted_operation
+        conflict = self._state.conflict_merge
+        record = {
+            **_metadata(self._state.checkout_lease),
+            "interrupted_operation": asdict(receipt) if receipt is not None else None,
+            "conflict_merge": {
+                "original_head": conflict.original_head,
+                "base": conflict.base,
+                "pr_paths": sorted(conflict.pr_paths),
+                "conflicted_paths": sorted(conflict.conflicted_paths),
+            } if conflict is not None else None,
+        }
+        try:
+            _write_recovery_record(self._state.checkout_lease.path / _METADATA, record)
+        except OSError as exc:
+            raise GitRefusal(
+                "interruption_record_failed", "Git interruption diagnostics could not be persisted",
+            ) from exc
+
     def _assert_checkout_identity(self, *, allow_in_progress: bool = False) -> None:
         top = self._command(("rev-parse", "--show-toplevel")).stdout.strip()
         if Path(top).resolve(strict=False) != self._root:
@@ -5824,9 +5845,13 @@ class RepoGitTools:
                     "include them in `paths`, or unstage them",
                 )
             previous = self._expected_head
+            receipt = self._state.interrupted_operation if self._state is not None else None
+            # Only an admitted same-turn base merge can advance the lineage
+            # exemption, and only after its resolution commits successfully.
+            verified_base = receipt.target if receipt is not None and receipt.kind == "merge" else None
             result = self._command(("commit", "-m", message), identity=True)
             self._refresh_expected_head()
-            self._record_local_head(previous)
+            self._record_local_head(previous, verified_base=verified_base)
             if conflict_resolution:
                 self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
             if self._state is not None:
@@ -5872,17 +5897,19 @@ class RepoGitTools:
             except GitRefusal as exc:
                 if receipt is not None and self._has_in_progress_merge_or_rebase():
                     object.__setattr__(self._state, "interrupted_operation", receipt)
-                if exc.code != "git_failed":
-                    raise
-                unmerged = self._unmerged_paths()
-                if not unmerged:
-                    raise
-                if self._command((
+                unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
+                if unmerged and self._command((
                     "rev-parse", "--verify", "MERGE_HEAD",
                 )).stdout.strip() == bound_base:
                     object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
                         previous, bound_base, pr_paths, frozenset(unmerged),
                     ))
+                if self._state.interrupted_operation is not None:
+                    # Persist the exact receipt and conflict paths before the
+                    # conflict result can be observed by the next tool call.
+                    self._persist_interruption()
+                if not unmerged:
+                    raise
                 paths = ", ".join(repr(path) for path in sorted(unmerged))
                 raise GitRefusal(
                     "merge_conflict",
@@ -5907,6 +5934,7 @@ class RepoGitTools:
             self._finish_recovery(recovery)
             object.__setattr__(self._state, "interrupted_operation", None)
             object.__setattr__(self._state, "conflict_merge", None)
+            self._persist_interruption()
         elif isinstance(operation, GitRebase):
             self._require("repo_rebase", RepoPRAction.WRITE, RepoPRAction.COMMIT)
             object.__setattr__(self._state, "_scoped_rebase", None)
