@@ -2502,6 +2502,7 @@ async def test_repo_test_checkout_io_keeps_event_loop_progressing(
             assert (await task).ok
     assert factory_arguments == [(lease.path, {
         "scope_id": scope.scope_id, "pr_number": scope.pr_number, "known_sensitive": (),
+        "build_output_dirs": (b"target", b"node_modules"),
     })]
     assert state.checkout_lease is lease
     assert lease.path.exists()

@@ -7403,14 +7403,16 @@ class _PreparedProjectTest:
     local_slot: Any = None
 
 
-def _repo_test_failure_detail(exc: BaseException) -> str:
+def _repo_test_failure_detail(exc: BaseException, *, snapshot: bool = False) -> str:
     """Only host-owned categories, never exception messages or paths."""
     from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
 
     if isinstance(exc, FileNotFoundError):
         return "checkout_missing"
+    # Raw permission errors also arise during worker execution, where the
+    # existing path_permission_denied diagnostics must remain distinct.
     if isinstance(exc, SnapshotUnreadableEntry) or (
-        isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
+        snapshot and isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
     ):
         return "snapshot_unreadable_entry"
     if isinstance(exc, SnapshotSourceChanged):
@@ -7660,7 +7662,7 @@ class RepoProjectTests:
             await safe_log_event(
                 "repo_test_containment_refused",
                 reason_code="snapshot_unavailable",
-                detail=_repo_test_failure_detail(exc),
+                detail=_repo_test_failure_detail(exc, snapshot=True),
                 repository=repository,
                 pull_request=issue,
             )
@@ -7669,7 +7671,7 @@ class RepoProjectTests:
                 "project test snapshot is unavailable",
                 execution_started=execution_started,
                 fixed_message=True,
-                detail=_repo_test_failure_detail(exc),
+                detail=_repo_test_failure_detail(exc, snapshot=True),
             ) from exc
 
         local_slot = None

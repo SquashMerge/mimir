@@ -1051,6 +1051,7 @@ async def test_retained_repo_test_excludes_only_factory_control_plane(
         "scope_id": scope.scope_id,
         "pr_number": scope.issue_id,
         "known_sensitive": (),
+        "build_output_dirs": (b"target", b"node_modules"),
         "excluded_prefixes": (b".factory",),
         "source_git_runner": project_tests.retained_factory_subprocess_runner,
         "bundle_provider": project_tests.retained_factory_snapshot_bundle,
