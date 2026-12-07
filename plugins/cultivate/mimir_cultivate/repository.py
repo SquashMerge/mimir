@@ -892,6 +892,7 @@ class InterruptedGitOperation:
     kind: str
     branch: str
     original_head: str
+    target: str | None = None
 
     @property
     def abort_tool(self) -> str:
@@ -1076,7 +1077,12 @@ def _dispose_prior_turn_draft(
     if origin != scope.canonical_origin or _retained_branch(lease.path, runner) != scope.head_ref:
         raise RuntimeError("prior-turn draft checkout identity mismatch")
     _assert_self_contained_checkout(lease.path, runner=runner)
-    if interrupted_pr_checkout(lease, scope, runner=runner) is not None:
+    interrupted = interrupted_pr_checkout(lease, scope, runner=runner)
+    if interrupted is not None and interrupted.kind == "merge":
+        # Preserve the index and resolutions for ordinary next-turn recovery.
+        # The shared observer has checked both heads and the exact PR identity.
+        return
+    if interrupted is not None:
         raise DirtyPRCheckoutLeaseRefusal(lease)
     _run(runner, ["git", "-C", str(lease.path), "fetch", "--no-tags", "origin",
                   scope.checkout_ref or scope.destination_ref], "prior-turn draft PR head fetch failed")
@@ -1389,6 +1395,32 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "review_only": lease.review_only,
         "action_scope": _scope_metadata(lease.action_scope),
     }
+
+
+def _resume_merge_metadata(lease: PRCheckoutLease) -> dict[str, object]:
+    """Carry bound conflict-path proof across renewal, never old turn grants."""
+    record = _metadata(lease)
+    interrupted = lease.interrupted_operation
+    if interrupted is not None and interrupted.kind == "merge":
+        raw = json.loads((lease.path / _METADATA).read_text(encoding="utf-8"))
+        proof = raw.get("conflict_merge")
+        if (isinstance(proof, dict)
+                and proof.get("original_head") == interrupted.original_head
+                and proof.get("base") == interrupted.target
+                and all(isinstance(proof.get(key), list)
+                        and all(isinstance(path, str) for path in proof[key])
+                        for key in ("pr_paths", "conflicted_paths"))):
+            record["conflict_merge"] = proof
+    return record
+
+
+def _restore_merge_proof(state: RepoReviewState, record: dict[str, object]) -> None:
+    proof = record.get("conflict_merge")
+    if isinstance(proof, dict):
+        object.__setattr__(state, "conflict_merge", _ConflictMerge(
+            proof["original_head"], proof["base"],
+            frozenset(proof["pr_paths"]), frozenset(proof["conflicted_paths"]),
+        ))
 
 
 def _scope_metadata(scope: RepoPRActionScope | None) -> dict[str, object] | None:
@@ -1835,8 +1867,9 @@ def _recover_pr_checkout_lease_unlocked(
     )
     _attest_resume_candidate(lease, scope, head, review_state, attest_resume, prior=prior)
     try:
+        record = _resume_merge_metadata(lease)
         (path / _METADATA).write_text(
-            json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",
+            json.dumps(record, sort_keys=True) + "\n", encoding="utf-8",
         )
     except BaseException:
         lease.revoke()
@@ -1846,6 +1879,7 @@ def _recover_pr_checkout_lease_unlocked(
     if review_state is not None:
         review_state.attach_checkout_lease(lease)
         review_state.record_git_head(scope.scope_id, head)
+        _restore_merge_proof(review_state, record)
     return lease
 
 
@@ -3268,6 +3302,7 @@ def interrupted_pr_checkout(
         raise InterruptedCheckoutRefusal("interrupted PR checkout origin mismatch")
     if len(rebases) + int(merge) != 1:
         raise InterruptedCheckoutRefusal("ambiguous interrupted Git operation")
+    target = None
     if rebases:
         directory = rebases[0]
         if directory.is_symlink() or not directory.is_dir():
@@ -3289,12 +3324,26 @@ def interrupted_pr_checkout(
             raise InterruptedCheckoutRefusal(f"interrupted merge belongs to {branch_ref}, not PR branch {scope.head_ref}")
         original_head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
                              "interrupted merge has no HEAD")
+        marker = git_dir / "MERGE_HEAD"
+        if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 1024:
+            raise InterruptedCheckoutRefusal("invalid interrupted merge metadata")
+        target = marker.read_text(encoding="utf-8").strip()
+        admitted = lease.interrupted_operation
+        allowed_targets = {
+            scope.observed_base_sha.lower(), lease.base_sha.lower(), lease.scope_base_sha.lower(),
+        }
+        if admitted is not None and admitted.kind == "merge":
+            allowed_targets.add(admitted.target)
+        if not re.fullmatch(r"[0-9a-f]{40}", target) or target not in allowed_targets:
+            raise InterruptedCheckoutRefusal("interrupted merge target differs from its bound base")
+        if original_head not in {lease.head_sha.lower(), scope.observed_head_sha.lower()}:
+            raise InterruptedCheckoutRefusal("interrupted merge HEAD differs from recorded or attested HEAD")
         kind = "merge"
     branch_head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify",
                                f"{branch_ref}^{{commit}}"], "interrupted operation branch is missing")
     if not re.fullmatch(r"[0-9a-f]{40}", original_head) or branch_head != original_head:
         raise InterruptedCheckoutRefusal("interrupted operation original HEAD differs from its PR branch")
-    return InterruptedGitOperation(kind, scope.head_ref, original_head)
+    return InterruptedGitOperation(kind, scope.head_ref, original_head, target)
 
 
 def recovery_checkout_state(lease: PRCheckoutLease, scope: RepoPRActionScope) -> tuple[str, str] | None:
@@ -3585,9 +3634,9 @@ def _rebind_foreign_candidate(
     ).lower()
     # The recorded base bounds the attested local history, not the latest
     # remote tip. Keep it only while both the event and live base bracket it.
-    # An admitted same-turn interruption grants diagnostics/abort only: its
-    # event may name the newer base that caused the conflict. Keep the original
-    # observed-to-live check for that path without replacing the recorded base.
+    # An admitted interruption may name the newer base that caused the conflict.
+    # Keep the observed-to-live check without replacing the lineage base until
+    # the merge is actually committed.
     for older, newer in (
         (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
         (lease.base_sha.lower(), actual_base),
@@ -3635,8 +3684,9 @@ def _rebind_foreign_candidate(
     staging = metadata_path.with_name(f".{metadata_path.name}.{uuid.uuid4().hex}.tmp")
     try:
         try:
+            record = _resume_merge_metadata(rebound)
             staging.write_text(
-                json.dumps(_metadata(rebound), sort_keys=True) + "\n", encoding="utf-8",
+                json.dumps(record, sort_keys=True) + "\n", encoding="utf-8",
             )
             os.replace(staging, metadata_path)
         finally:
@@ -3649,6 +3699,7 @@ def _rebind_foreign_candidate(
     if review_state is not None:
         review_state.attach_checkout_lease(rebound)
         review_state.record_git_head(scope.scope_id, head)
+        _restore_merge_proof(review_state, record)
     return rebound
 
 
@@ -5218,7 +5269,7 @@ class RepoGitTools:
         )
 
     def _persist_interruption(self) -> None:
-        """Durable diagnostics only; recovery authority remains turn-local."""
+        """Persist conflict-path evidence; old turn receipts grant no authority."""
         receipt = self._state.interrupted_operation
         conflict = self._state.conflict_merge
         record = {
@@ -5551,7 +5602,10 @@ class RepoGitTools:
         if unmerged and not set(paths).issubset(unmerged):
             raise GitRefusal(
                 "unproven_conflict_path",
-                "while conflicts exist, every staged path must be proven by the unmerged index",
+                "while conflicts exist, every staged path must be proven by the unmerged index; "
+                f"extra path(s): {_out_of_scope_paths_message(set(paths) - unmerged)}; "
+                "unstage other edits and commit the merge with only the resolved paths, "
+                "then commit other edits separately",
             )
         pathspecs = tuple(_validate_path(path) for path in paths)
         staged_deletions = set(filter(None, self._command((
@@ -5710,7 +5764,8 @@ class RepoGitTools:
         """Authorize one typed operation and execute only server-built argv."""
         recovery = self._state.checkout_lease.interrupted_operation if self._state is not None else None
         if recovery is not None:
-            if not isinstance(operation, (GitStatus, GitUnmerged, GitRebaseAbort, GitMergeAbort)):
+            completing_merge = recovery.kind == "merge" and isinstance(operation, GitCommit)
+            if not completing_merge and not isinstance(operation, (GitStatus, GitUnmerged, GitRebaseAbort, GitMergeAbort)):
                 _refuse_recovery(self._state.checkout_lease)
             try:
                 recovery_checkout_state(self._state.checkout_lease, self._scope)
@@ -5893,9 +5948,12 @@ class RepoGitTools:
                 )
             previous = self._expected_head
             receipt = self._state.interrupted_operation if self._state is not None else None
-            # Only an admitted same-turn base merge can advance the lineage
-            # exemption, and only after its resolution commits successfully.
-            verified_base = receipt.target if receipt is not None and receipt.kind == "merge" else None
+            # Only an admitted base merge (same-turn or recovered) can advance
+            # the lineage exemption, after its resolution commits successfully.
+            verified_base = (
+                recovery.target if recovery is not None and recovery.kind == "merge"
+                else receipt.target if receipt is not None and receipt.kind == "merge" else None
+            )
             result = self._command(("commit", "-m", message), identity=True)
             self._refresh_expected_head()
             self._record_local_head(previous, verified_base=verified_base)
@@ -5903,6 +5961,9 @@ class RepoGitTools:
                 self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
             if self._state is not None:
                 object.__setattr__(self._state, "interrupted_operation", None)
+                if recovery is not None:
+                    object.__setattr__(self._state.checkout_lease, "interrupted_operation", None)
+                    self._persist_interruption()
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
             _refresh_lease_index(self)
@@ -5951,7 +6012,7 @@ class RepoGitTools:
                     object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
                         previous, bound_base, pr_paths, frozenset(unmerged),
                     ))
-                if self._state.interrupted_operation is not None:
+                if self._state.interrupted_operation is not None or self._state.conflict_merge is not None:
                     # Persist the exact receipt and conflict paths before the
                     # conflict result can be observed by the next tool call.
                     self._persist_interruption()
@@ -8946,7 +9007,11 @@ def checkout_scoped_pr(
             "status": "recovery", "path": str(lease.path), "scope_id": lease.scope_id,
             "head_sha": lease.head_sha, "candidate_commits": candidates,
             "interrupted_operation": asdict(interrupted), "repo_unmerged": unmerged,
-            "message": f"Interrupted {interrupted.kind} on {interrupted.branch}; call {interrupted.abort_tool}.",
+            "message": (
+                f"Interrupted {interrupted.kind} on {interrupted.branch}; "
+                + ("commit the staged resolutions with repo_commit, or " if interrupted.kind == "merge" else "")
+                + f"call {interrupted.abort_tool}."
+            ),
         }
     return {
         "status": "resumed" if candidates else "checked_out",

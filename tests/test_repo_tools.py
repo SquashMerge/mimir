@@ -2196,8 +2196,7 @@ def test_rebase_conflict_has_separately_modeled_working_abort(tmp_path: Path) ->
 def _interrupted_lease(tmp_path, monkeypatch, *, kind="rebase", foreign=True):
     from mimir_cultivate import forge, repository
 
-    # Exercise same-turn abort-only recovery. Prior-turn dirty checkouts now
-    # require operator disposition before admission (#2193).
+    # Exercise abort recovery with an event bound to the conflicting base.
     monkeypatch.setattr(repository, "_lease_turn_id", lambda: "active-recovery-turn")
     _, source, scope, old_state = _repo_scope_and_state(tmp_path)
     lease = old_state.checkout_lease
@@ -2215,6 +2214,8 @@ def _interrupted_lease(tmp_path, monkeypatch, *, kind="rebase", foreign=True):
     assert "tracked.txt" in _git(lease.path, "ls-files", "--unmerged")
     if foreign:
         scope = replace(scope, event_type="pr_review_requested", observed_base_sha=base)
+    else:
+        scope = replace(scope, observed_base_sha=base)
     state = RepoReviewState(scope)
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
     monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
@@ -2238,6 +2239,7 @@ def test_interrupted_pr_lease_checkout_abort_and_diff(tmp_path, monkeypatch, kin
     assert result["path"] == str(old.path)
     assert result["interrupted_operation"] == {
         "kind": kind, "branch": scope.head_ref, "original_head": scope.observed_head_sha,
+        "target": scope.observed_base_sha if kind == "merge" else None,
     }
     assert "tracked.txt" in result["repo_unmerged"]["stdout"]
     assert f"repo_{kind}_abort" in result["message"]
@@ -2299,10 +2301,12 @@ def test_interrupted_pr_lease_refuses_unproven_branch(tmp_path, monkeypatch, for
     GitCommit(("tracked.txt",), "forbidden"), GitMerge(), GitRebase(), GitRevert("a" * 40), GitRevertAbort(),
 ])
 def test_interrupted_pr_lease_refuses_non_recovery_tools(tmp_path, monkeypatch, operation):
+    from mimir.access_control import _recovery_tool_refusal
     from mimir_cultivate import repository
 
     _, scope, state, runtime = _interrupted_lease(tmp_path, monkeypatch)
     repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert _recovery_tool_refusal(state, "repo_commit") is not None
     with pytest.raises(GitRefusal, match="repo_rebase_abort") as refusal:
         RepoGitTools(state).execute(operation)
     assert refusal.value.code == "checkout_recovery_required"

@@ -29,7 +29,7 @@ from tests.test_budget_gate_and_alias import (
 )
 from tests.test_repo_tools import (
     _configure_test_suites, _configure_worklink_test, _fixture_git_env,
-    _git, _lineage_turn, _repo_scope_and_state, _test_checkout_factory,
+    _git, _history_runtime, _lineage_turn, _repo_scope_and_state, _test_checkout_factory,
 )
 from tests.lease_attestation_helper import assert_lease_attested
 
@@ -474,7 +474,7 @@ def test_prior_turn_draft_disposal_success_control(draft_disposal):
 
 @pytest.mark.parametrize("blocker", [
     "live", "canonical_repo", "owner", "source_root", "destination_ref",
-    "canonical_origin", "origin", "branch", "stale_head", "merge", "rebase",
+    "canonical_origin", "origin", "branch", "stale_head", "rebase",
 ])
 def test_prior_turn_draft_disposition_refuses_before_reset(draft_disposal, monkeypatch, blocker):
     from mimir_cultivate import scheduler
@@ -995,7 +995,10 @@ def test_merge_deletion_stages_and_commits_with_two_parents(tmp_path: Path) -> N
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
 
 
-def _pending_base_merge(tmp_path: Path, *, path_count: int = 2):
+def _pending_base_merge(
+    tmp_path: Path, *, path_count: int = 2, local_commit: bool = False,
+    event_type: str = "pr_changes_requested_stale",
+):
     origin, source, scope, old_state = _repo_scope_and_state(
         tmp_path, base_files={"retired.txt": b"retired\n"},
     )
@@ -1009,14 +1012,18 @@ def _pending_base_merge(tmp_path: Path, *, path_count: int = 2):
     _git(source, "commit", "-qm", "advance base")
     base = _git(source, "rev-parse", "HEAD")
     _git(source, "push", "-q", "origin", "HEAD:main")
-    scope = replace(scope, observed_base_sha=base)
+    scope = replace(scope, observed_base_sha=base, event_type=event_type)
     state = RepoReviewState(scope)
+    assert repository.cleanup_pr_checkout_lease(old_state.checkout_lease, review_state=old_state)
     repository.create_pr_checkout_lease(
-        scope, owner=scope.principal, lease_root=old_state.checkout_lease.lease_root,
+        scope, owner=scope.principal, lease_root=tmp_path / "leases",
         review_state=state,
     )
     turn = _lineage_turn(scope, state)
     tools = repository.RepoGitTools(state, auth_context=turn)
+    if local_commit:
+        (state.checkout_lease.path / "repair.txt").write_text("prior turn repair\n")
+        assert tools.execute(repository.GitCommit(("repair.txt",), "local repair")).ok
     with pytest.raises(repository.GitRefusal) as conflict:
         tools.execute(repository.GitMerge())
     assert conflict.value.code == "merge_conflict"
@@ -1024,6 +1031,284 @@ def _pending_base_merge(tmp_path: Path, *, path_count: int = 2):
     (checkout / "tracked.txt").write_text("resolved base and head\n")
     assert tools.execute(repository.GitStage(("tracked.txt",))).ok
     return origin, scope, state, tools, turn
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("finish", ["commit", "abort"])
+@pytest.mark.parametrize("local_commit", [False, True])
+@pytest.mark.parametrize("new_scope", [False, True])
+def test_interrupted_merge_next_turn_checkout_and_finish(
+    tmp_path, monkeypatch, finish, local_commit, new_scope,
+):
+    from mimir import access_control as ac
+    from mimir.plugins.core import selected_policy_registry
+    from mimir_cultivate import forge
+    from mimir_cultivate.policy import _live_scoped_pr_lease
+
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior-merge-turn")
+    origin, prior_scope, prior, _, _ = _pending_base_merge(tmp_path, local_commit=local_commit)
+    old = prior.checkout_lease
+    head = _git(old.path, "rev-parse", "HEAD")
+    index = _git(old.path, "write-tree")
+    scope = replace(prior_scope, event_type="pr_ci_failure") if new_scope else prior_scope
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(old.lease_root))
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    monkeypatch.setattr(forge, "_client", lambda *_: SimpleNamespace())
+    monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+    # Two renewals prove the first checkout did not erase conflict diagnostics.
+    for turn_id in ("next-merge-turn", "another-merge-turn"):
+        monkeypatch.setattr(repository, "_lease_turn_id", lambda: turn_id)
+        state = RepoReviewState(scope)
+        runtime = _history_runtime(scope, state)
+        policy = selected_policy_registry()
+        runtime.context = replace(runtime.context, scoped_pr_grants=ac.ScopedPRGrants(
+            scope.principal, (scope,), protocols=policy.scoped_actions, _issuer=ac._SCOPED_PR_ISSUER,
+        ))
+        monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+        result = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+        assert result["status"] == "recovery", result
+        assert result["interrupted_operation"]["kind"] == "merge"
+        assert "repo_commit" in result["message"]
+        lease = state.checkout_lease
+        assert lease.path == old.path
+        assert state.conflict_merge is not None
+        assert _git(lease.path, "write-tree") == index
+        assert ac.pr_checkout_lease_attestation(runtime.context, scope, lease).ok
+        token = ac.consume_scoped_pr_checkout(runtime.context, scope, "cultivate")
+        assert ac.observe_scoped_pr_checkout(
+            runtime.context, scope, state, token, "cultivate", policy.scoped_actions["cultivate"],
+        )
+        for tool_name in ("repo_status", "repo_unmerged", "repo_commit", "repo_merge_abort"):
+            tool = policy.tools[tool_name]
+            assert ac._valid_scoped_pr_grant(
+                runtime.context, "cultivate", tool.typed_action,
+                policy.scoped_actions["cultivate"], scope, state, tool_name=tool_name,
+            ), tool_name
+        assert _live_scoped_pr_lease(scope, state, tool_name="repo_commit") is lease
+        assert ac._recovery_tool_refusal(state, "repo_commit") is None
+        assert ac._recovery_tool_refusal(state, "repo_push") is not None
+        assert repository.repo_status.func(scope.canonical_repo, scope.pr_number, runtime=runtime)["ok"]
+        assert repository.repo_unmerged.func(scope.canonical_repo, scope.pr_number, runtime=runtime)["ok"]
+    if finish == "commit":
+        result = repository.repo_commit.func(
+            scope.canonical_repo, scope.pr_number, ("tracked.txt",), "finish interrupted merge",
+            runtime=runtime,
+        )
+        assert result["ok"], result
+        assert _git(lease.path, "log", "-1", "--format=%P").split() == [head, scope.observed_base_sha]
+        assert _git(lease.path, "show", "HEAD:tracked.txt") == "resolved base and head"
+        assert lease.lineage[_git(lease.path, "rev-parse", "HEAD")] is True
+    else:
+        assert repository.repo_merge_abort.func(
+            scope.canonical_repo, scope.pr_number, runtime=runtime,
+        )["ok"]
+        assert _git(lease.path, "rev-parse", "HEAD") == head
+    assert lease.interrupted_operation is None
+    assert not (lease.path / ".git/MERGE_HEAD").exists()
+    assert not _git(lease.path, "status", "--porcelain")
+    assert ac.pr_checkout_lease_attestation(runtime.context, scope, lease).ok
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("tamper", ["head", "merge_head", "owner", "pr"])
+def test_interrupted_merge_next_turn_refuses_foreign_state(tmp_path, monkeypatch, tamper):
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, scope, prior, _, _ = _pending_base_merge(tmp_path)
+    lease = prior.checkout_lease
+    metadata = lease.path / repository._METADATA
+    if tamper == "head":
+        _git(lease.path, "update-ref", scope.destination_ref, scope.observed_base_sha)
+    elif tamper == "merge_head":
+        (lease.path / ".git/MERGE_HEAD").write_text(scope.observed_head_sha + "\n")
+    else:
+        raw = json.loads(metadata.read_text())
+        raw["owner" if tamper == "owner" else "pr_number"] = "foreign" if tamper == "owner" else 99
+        metadata.write_text(json.dumps(raw))
+    before = metadata.read_bytes()
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    next_state = RepoReviewState(scope)
+    with pytest.raises(RuntimeError):
+        repository.recover_pr_checkout_lease(
+            lease.path, scope, owner=scope.principal, lease_root=lease.lease_root,
+            review_state=next_state,
+        )
+    assert next_state.checkout_lease is None
+    assert metadata.read_bytes() == before
+    assert (lease.path / ".git/MERGE_HEAD").exists()
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_interrupted_merge_recovery_refuses_other_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, scope, prior, _, _ = _pending_base_merge(tmp_path)
+    old = prior.checkout_lease
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    state = RepoReviewState(scope)
+    repository.recover_pr_checkout_lease(
+        old.path, scope, owner=scope.principal, lease_root=old.lease_root, review_state=state,
+    )
+    with pytest.raises(repository.GitRefusal) as refused:
+        repository.RepoGitTools(state).execute(repository.GitStage(("tracked.txt",)))
+    assert refused.value.code == "checkout_recovery_required"
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_interrupted_merge_resume_still_requires_clean_lineage(tmp_path, monkeypatch):
+    from mimir.access_control import pr_checkout_lease_attestation
+
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, scope, prior, _, _ = _pending_base_merge(tmp_path, local_commit=True)
+    old = prior.checkout_lease
+    metadata = old.path / repository._METADATA
+    raw = json.loads(metadata.read_text())
+    raw["lineage"][old.head_sha] = False
+    metadata.write_text(json.dumps(raw))
+    before = metadata.read_bytes()
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    state = RepoReviewState(scope)
+    auth = _lineage_turn(scope, state)
+
+    def attest(candidate):
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        assert not verdict.ok
+        assert verdict.reason == "lineage_commit_mismatch"
+        raise repository.LeaseAttestationRefusal(verdict.reason)
+
+    with pytest.raises(repository.LeaseAttestationRefusal):
+        repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=old.lease_root,
+            review_state=state, attest_resume=attest,
+        )
+    assert state.checkout_lease is None
+    assert metadata.read_bytes() == before
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_interrupted_conflicting_merge_next_turn_preserves_evidence_rule(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, scope, prior, _, _ = _pending_base_merge(
+        tmp_path, event_type="pr_mergeability_conflicting",
+    )
+    old = prior.checkout_lease
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    state = RepoReviewState(scope)
+    lease = repository.recover_pr_checkout_lease(
+        old.path, scope, owner=scope.principal, lease_root=old.lease_root, review_state=state,
+    )
+    tools = repository.RepoGitTools(state, auth_context=_lineage_turn(scope, state))
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(("tracked.txt",), "resolve"))
+    assert refused.value.code == "conflict_evidence_required"
+    evidence = repository.ConflictResolutionEvidence(
+        "tracked.txt", "base retained", "base check", "head retained", "head check",
+    )
+    assert tools.execute(repository.GitCommit(("tracked.txt",), "resolve", (evidence,))).ok
+    assert state.conflict_evidence_head == _git(lease.path, "rev-parse", "HEAD")
+    assert lease.interrupted_operation is None
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("tamper", ["head", "merge_head", "malformed", "symlink", "oversized", "owner", "pr"])
+def test_interrupted_merge_observer_refuses_foreign_state(tmp_path, tamper):
+    _, scope, state, _, _ = _pending_base_merge(tmp_path)
+    lease = state.checkout_lease
+    marker = lease.path / ".git/MERGE_HEAD"
+    if tamper == "head":
+        _git(lease.path, "update-ref", scope.destination_ref, scope.observed_base_sha)
+    elif tamper == "merge_head":
+        marker.write_text(scope.observed_head_sha + "\n")
+    elif tamper == "malformed":
+        marker.write_text("not-a-commit\n")
+    elif tamper == "oversized":
+        marker.write_text(scope.observed_base_sha + "\n" * 1024)
+    elif tamper == "symlink":
+        target = tmp_path / "target"
+        target.write_bytes(marker.read_bytes())
+        marker.unlink()
+        marker.symlink_to(target)
+    else:
+        lease = replace(lease, **{"owner" if tamper == "owner" else "pr_number":
+                                 "foreign" if tamper == "owner" else 99})
+    with pytest.raises(repository.InterruptedCheckoutRefusal):
+        repository.interrupted_pr_checkout(lease, scope)
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("tamper", ["head", "base", "pr_paths", "conflicted_paths", "path_type"])
+def test_interrupted_merge_resume_proof_binding(tmp_path, tamper):
+    _, scope, state, _, _ = _pending_base_merge(tmp_path)
+    lease = state.checkout_lease
+    lease = replace(lease, interrupted_operation=repository.interrupted_pr_checkout(lease, scope))
+    path = lease.path / repository._METADATA
+    assert "conflict_merge" in repository._resume_merge_metadata(lease)
+    raw = json.loads(path.read_text())
+    proof = raw["conflict_merge"]
+    if tamper in {"head", "base"}:
+        proof["original_head" if tamper == "head" else "base"] = "0" * 40
+    elif tamper == "path_type":
+        proof["conflicted_paths"] = [1]
+    else:
+        proof[tamper] = "tracked.txt"
+    path.write_text(json.dumps(raw))
+    assert "conflict_merge" not in repository._resume_merge_metadata(lease)
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("tamper", ["head", "merge_head", "other_bound_base"])
+def test_interrupted_merge_attestation_rechecks_heads(tmp_path, monkeypatch, tamper):
+    from mimir.access_control import pr_checkout_lease_attestation
+
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
+    _, scope, prior, _, _ = _pending_base_merge(tmp_path)
+    old = prior.checkout_lease
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next")
+    state = RepoReviewState(scope)
+    auth = _lineage_turn(scope, state)
+    lease = repository.recover_pr_checkout_lease(
+        old.path, scope, owner=scope.principal, lease_root=old.lease_root, review_state=state,
+    )
+    assert pr_checkout_lease_attestation(auth, scope, lease).ok
+    if tamper == "head":
+        _git(lease.path, "update-ref", scope.destination_ref, scope.observed_base_sha)
+    elif tamper == "other_bound_base":
+        # Both tips are individually bound, but a recovered operation must keep
+        # its exact admitted target even on a cached author-attestation verdict.
+        ancestor = _git(lease.path, "rev-parse", f"{scope.observed_base_sha}^")
+        object.__setattr__(lease, "base_sha", ancestor)
+        (lease.path / ".git/MERGE_HEAD").write_text(ancestor + "\n")
+    else:
+        (lease.path / ".git/MERGE_HEAD").write_text(scope.observed_head_sha + "\n")
+    verdict = pr_checkout_lease_attestation(auth, scope, lease)
+    assert not verdict.ok
+    assert verdict.reason == "checkout_state_mismatch"
+
+
+@pytest.mark.usefixtures("repository_git_policy")
+def test_merge_commit_unproven_conflict_path_names_extra_edit(tmp_path):
+    _, source, scope, state = _repo_scope_and_state(tmp_path)
+    _git(source, "checkout", "main")
+    (source / "tracked.txt").write_text("base conflict\n")
+    _git(source, "commit", "-am", "advance")
+    _git(source, "push", "origin", "HEAD:main")
+    scope = replace(scope, observed_base_sha=_git(source, "rev-parse", "HEAD"))
+    next_state = RepoReviewState(scope)
+    repository.create_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=state.checkout_lease.lease_root,
+        review_state=next_state,
+    )
+    tools = repository.RepoGitTools(next_state)
+    with pytest.raises(repository.GitRefusal, match="merge conflict"):
+        tools.execute(repository.GitMerge())
+    checkout = next_state.checkout_lease.path
+    (checkout / "version.txt").write_text("next version\n")
+    _git(checkout, "add", "version.txt")
+    with pytest.raises(repository.GitRefusal) as refused:
+        tools.execute(repository.GitCommit(("tracked.txt", "version.txt"), "merge plus bump"))
+    assert refused.value.code == "unproven_conflict_path"
+    assert "'version.txt'" in str(refused.value)
+    assert "commit the merge with only the resolved paths" in str(refused.value)
+    assert "then commit other edits separately" in str(refused.value)
 
 
 @pytest.mark.usefixtures("repository_git_policy")
