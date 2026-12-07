@@ -8,6 +8,18 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc26] — 2026-12-07
+
+- Fit tracker-poller prompts within the host prompt cap: derive the thread budget from the rendered header, keep the issue body ahead of comments, raise the per-comment cap, and count omitted characters in truncation markers.
+
+- Report container-wide kernel OOM kills during repository tests, exec, formatting and Worklink heavy jobs; expose sccache compiler signal statuses without retrying and document focused-suite concurrency tiers.
+
+- Fix repo-test setup and build outputs disappearing between legs by retaining one runner-owned execution tree per call, with checkout-scoped cleanup and interrupted-call recovery.
+
+- Select CI job-log excerpts around Rust, nextest and Node test failures, `##[error]` lines and the failing step header, with counted omissions, so excerpts no longer return only passing output.
+
+- PR lease recovery now resumes the newest non-ancestor bundle automatically, retaining and reporting superseded alternatives for explicit operator restore.
+
 ## [1.0.0rc25] — 2026-12-07
 
 - Retain bounded, scrubbed full repo-test logs for failed legs and return readable home-relative paths; clean them up with their job or PR lease and expire stale logs after 24 hours.
