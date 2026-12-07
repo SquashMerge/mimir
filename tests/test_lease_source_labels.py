@@ -1016,8 +1016,12 @@ async def test_repo_test_red_run_remediation_sequence(
     if not include_output:
         assert set(result) == {
             "ok", "code", "exit_code", "suite", "selectors", "ci_gated",
-            "summary", "remediation_guidance",
+            "summary", "remediation_guidance", "stdout_path", "stderr_path", "legs",
         }
+        # The mocked executor has no retained logs; the summary still carries
+        # the new path metadata without exposing raw output.
+        assert result["stdout_path"] == result["stderr_path"] == ""
+        assert result["legs"] == ()
         assert result["summary"]["failing"] == ["tests/test_work.py::test_fix"]
         assert result["summary"]["head"] == scope.observed_head_sha
         assert "stdout" not in result and "stderr" not in result and "git_context" not in result
