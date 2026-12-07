@@ -997,11 +997,12 @@ async def test_repo_test_red_run_remediation_sequence(
     repo.remember_node_inventory(lease.path, scope.scope_id, repo.pytest_node_inventory(lease.path))
     monkeypatch.setattr(repo, "_state", lambda *_: state)
     output = b"FAILED tests/test_work.py::test_fix - AssertionError\n=== short test summary info ===\nFAILED tests/test_work.py::test_fix - AssertionError\n=== 1 failed, 2 passed in 0.1s ===\n"
+    diagnostics = "FAILED tests/test_work.py::test_fix - AssertionError\n"
 
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(False, "tests_failed", 1, stdout=output.decode(),
                                  stderr="untrusted stderr", git_context="git context",
-                                 ci_gated=ci_gated,
+                                 ci_gated=ci_gated, diagnostics=diagnostics,
                                  failure_summary=pytest_failure_summary(output, frozenset({"tests/test_work.py::test_fix"})))
 
     monkeypatch.setattr(repo.RepoProjectTests, "execute", execute)
@@ -1016,7 +1017,7 @@ async def test_repo_test_red_run_remediation_sequence(
     if not include_output:
         assert set(result) == {
             "ok", "code", "exit_code", "suite", "selectors", "ci_gated",
-            "summary", "remediation_guidance",
+            "summary", "remediation_guidance", "diagnostics",
         }
         assert result["summary"]["failing"] == ["tests/test_work.py::test_fix"]
         assert result["summary"]["head"] == scope.observed_head_sha
@@ -1024,6 +1025,7 @@ async def test_repo_test_red_run_remediation_sequence(
     else:
         assert result["stdout"] == output.decode()
         assert result["stderr"] == "untrusted stderr"
+    assert result["diagnostics"] == diagnostics
     assert result["ci_gated"] is ci_gated
     assert ("local run is advisory" in result["remediation_guidance"]) is ci_gated
     if ci_gated:
