@@ -9084,6 +9084,9 @@ async def _repo_test_unlocked(
         _publish_attested_lease_result(runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
+            # Compact summaries omit per-leg diagnostics and optional metadata.
+            # Keep the complete result when container-wide OOM evidence exists.
+            and not result.get("oom_killed")
             and failure_summary is not None
             and type(result["returncode"]) is int and result["returncode"] != 0
             and _SUMMARY_SUITE.fullmatch(result["suite"]) is not None

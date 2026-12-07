@@ -3995,8 +3995,9 @@ async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, co
 @pytest.mark.asyncio
 @pytest.mark.parametrize("diagnostic_kind", ["rendered", "text", "pytest", "generic"])
 @pytest.mark.parametrize("setup", [False, True])
+@pytest.mark.parametrize("include_output", [False, True])
 async def test_repo_test_oom_preserves_own_failure(
-    tmp_path, monkeypatch, memory_events, diagnostic_kind, setup,
+    tmp_path, monkeypatch, memory_events, diagnostic_kind, setup, include_output,
 ):
     from mimir_cultivate import oom
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -4035,7 +4036,9 @@ async def test_repo_test_oom_preserves_own_failure(
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     monkeypatch.setattr(repository, "_state", lambda *args: state)
-    result = await repository._repo_test_unlocked("owner/repo", 7, ("tests/core.rs",))
+    result = await repository._repo_test_unlocked(
+        "owner/repo", 7, ("tests/core.rs",), include_output=include_output,
+    )
     expected_code = "test_oom" if diagnostic_kind == "generic" else (
         "test_setup_failed" if setup else "tests_failed"
     )
