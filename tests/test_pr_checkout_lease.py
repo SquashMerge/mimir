@@ -1018,7 +1018,8 @@ def test_reaper_preserves_expired_lease_without_publication_proof(tmp_path: Path
 
 def _reclaimed_repair(
     tmp_path: Path, *, published: str | None = None, event_type: str | None = None,
-    partial_repair: bool = False, push_partial: bool = False,
+    partial_repair: bool = False, push_partial: bool = False, base_merge: bool = False,
+    reclaim: bool = True, foreign_repair: bool = False, side_merge: bool = False,
 ):
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
     from mimir_cultivate.repository import PUBLISHED_HEAD_REF, _metadata
@@ -1030,6 +1031,29 @@ def _reclaimed_repair(
     root.mkdir()
     lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
     lineage = {}
+    if base_merge:
+        _git(repo, "checkout", "main")
+        (repo / "base.txt").write_text("first base advance\n")
+        _git(repo, "add", "base.txt")
+        _git(repo, "commit", "-qm", "advance main")
+        base = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "origin", "main")
+        _git(lease.path, "fetch", "origin", "main")
+        _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
+             "-c", f"user.email={DEFAULT_USER_EMAIL}", "merge", "--no-ff", "--no-edit", base)
+        lineage[_git(lease.path, "rev-parse", "HEAD")] = True
+        lease = replace(lease, base_sha=base, verified_base_sha=base)
+    if side_merge:
+        _git(lease.path, "checkout", "-b", "side", scope.observed_base_sha)
+        (lease.path / "side.txt").write_text("not a base merge\n")
+        _git(lease.path, "add", "side.txt")
+        _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
+             "-c", f"user.email={DEFAULT_USER_EMAIL}", "commit", "-qm", "side commit")
+        lineage[_git(lease.path, "rev-parse", "HEAD")] = True
+        _git(lease.path, "checkout", scope.head_ref)
+        _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
+             "-c", f"user.email={DEFAULT_USER_EMAIL}", "merge", "--no-edit", "side")
+        lineage[_git(lease.path, "rev-parse", "HEAD")] = True
     if partial_repair:
         (lease.path / "partial.txt").write_text("publishable part of repair\n")
         _git(lease.path, "add", "partial.txt")
@@ -1041,14 +1065,17 @@ def _reclaimed_repair(
             _git(lease.path, "update-ref", PUBLISHED_HEAD_REF, _git(lease.path, "rev-parse", "HEAD"))
     (lease.path / "repair.txt").write_text("finished repair\n")
     _git(lease.path, "add", "repair.txt")
-    _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
-         "-c", f"user.email={DEFAULT_USER_EMAIL}", "commit", "-qm", "repair")
+    _git(lease.path, "-c", f"user.name={'outsider' if foreign_repair else DEFAULT_USER_NAME}",
+         "-c", f"user.email={'outside@example.com' if foreign_repair else DEFAULT_USER_EMAIL}",
+         "commit", "-qm", "repair")
     head = _git(lease.path, "rev-parse", "HEAD")
     lease = replace(lease, head_sha=head, lineage={**lineage, head: True})
     (lease.path / ".git/mimir-pr-checkout-lease.json").write_text(json.dumps(_metadata(lease)))
     if published is not None:
         _git(lease.path, "update-ref", PUBLISHED_HEAD_REF,
              scope.observed_base_sha if published == "main" else published)
+    if not reclaim:
+        return repo, scope, root, lease, head
     expired = _expire_lease(lease)
     result, = reclaim_expired_pr_checkout_leases(
         root, now=expired + timedelta(seconds=1), event_logger=lambda *_a, **_k: None,
@@ -1479,6 +1506,277 @@ def test_recovery_bundle_from_another_valid_scope_names_operator_recovery(tmp_pa
     assert "operator action required:" in state.checkout_recovery_notices[0]["recovery"]
     assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("boundary", [
+    None, "owner", "branch", "repository", "pr_number", "origin", "source_root",
+    "head_repo", "head_remote", "unverified", "missing_scope", "scope_owner",
+    "scope_branch", "scope_repository", "scope_pr_number", "scope_origin",
+    "scope_source_root", "scope_head_repo", "scope_head_remote",
+    "lease_owner", "bundle_branch", "missing_lineage", "malformed_lineage", "dirty_lineage",
+    "missing_commit", "author", "unverified_base", "base_mismatch",
+    "base_diverged", "no_attestation", "published_rewrite", "published_sibling",
+    "published_contained", "foreign_repair", "side_merge",
+])
+def test_recovery_bundle_later_comment_attested_base_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str | None,
+) -> None:
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir_cultivate.repository import (
+        GitMerge, RepoGitTools, LeaseAttestationRefusal, assert_live_pr_checkout_lease,
+    )
+
+    # #1543 shape: published P -> merge(P, B1) -> server repair W.
+    # Main subsequently advances to B2, not contained in W.
+    repo, prior, root, bundle, head = _reclaimed_repair(
+        tmp_path, event_type="pr_ci_failure", base_merge=True,
+        foreign_repair=boundary == "foreign_repair", side_merge=boundary == "side_merge",
+    )
+    (repo / "base.txt").write_text("second base advance\n")
+    _git(repo, "commit", "-qam", "advance main again")
+    _git(repo, "push", "origin", "main")
+    scope = replace(prior, event_type="issue_comment",
+                    observed_base_sha=_git(repo, "rev-parse", "HEAD"))
+    manifest = bundle.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    fields = {
+        "owner": ("principal", "another-bot"),
+        "branch": ("destination_ref", "refs/heads/other"),
+        "repository": ("canonical_repo", "other/repo"),
+        "pr_number": ("pr_number", 99),
+        "origin": ("canonical_origin", str(tmp_path / "other.git")),
+        "source_root": ("canonical_root", str(root)),
+        "head_repo": ("head_repo", "other/repo"),
+        "head_remote": ("head_remote", "other"),
+    }
+    binding = boundary.removeprefix("scope_") if boundary else None
+    if binding in fields:
+        field, value = fields[binding]
+        # Alter bundle bindings, not the live checkout's remote (which must
+        # remain usable). The producing scope is changed consistently too.
+        raw_key = {"principal": "owner", "canonical_root": "source_root"}.get(field, field)
+        if not boundary.startswith("scope_"):
+            record["lease"][raw_key] = value
+        recorded_scope = replace(prior, **{field: value})
+        from mimir_cultivate.repository import _scope_metadata
+        record["lease"]["action_scope"] = _scope_metadata(recorded_scope)
+        record["lease"]["scope_id"] = recorded_scope.scope_id
+        if boundary == "branch":
+            record["branch"] = "other"
+    elif boundary == "lease_owner":
+        record["lease"]["owner"] = "another-bot"
+    elif boundary == "bundle_branch":
+        record["branch"] = "other"
+    elif boundary == "missing_scope":
+        record["lease"].pop("action_scope")
+    elif boundary == "missing_lineage":
+        record["lease"].pop("lineage")
+    elif boundary == "malformed_lineage":
+        record["lease"]["lineage"] = {head: "trusted"}
+    elif boundary == "dirty_lineage":
+        record["lease"]["lineage"][head] = False
+    elif boundary == "missing_commit":
+        record["lease"]["lineage"].pop(head)
+    elif boundary == "unverified_base":
+        record["lease"]["verified_base_sha"] = None
+    elif boundary == "base_mismatch":
+        record["lease"]["base_sha"] = prior.observed_base_sha
+    elif boundary == "base_diverged":
+        _git(repo, "checkout", "-B", "replacement-main", prior.observed_base_sha)
+        (repo / "unrelated.txt").write_text("replacement base\n")
+        _git(repo, "add", "unrelated.txt")
+        _git(repo, "commit", "-qm", "replace main")
+        _git(repo, "push", "--force", "origin", "HEAD:main")
+        scope = replace(scope, observed_base_sha=_git(repo, "rev-parse", "HEAD"))
+    elif boundary in {"published_rewrite", "published_sibling"}:
+        start = prior.observed_base_sha if boundary == "published_rewrite" else prior.observed_head_sha
+        _git(repo, "checkout", "-B", "replacement-pr", start)
+        (repo / "elsewhere.txt").write_text("published elsewhere\n")
+        _git(repo, "add", "elsewhere.txt")
+        _git(repo, "commit", "-qm", "different published history")
+        _git(repo, "push", "--force", "origin", f"HEAD:{scope.destination_ref}")
+        scope = replace(scope, observed_head_sha=_git(repo, "rev-parse", "HEAD"))
+    elif boundary == "published_contained":
+        _git(repo, "fetch", str(bundle), scope.destination_ref)
+        published = _git(repo, "rev-parse", f"{head}^")
+        _git(repo, "push", "origin", f"{published}:{scope.destination_ref}")
+        scope = replace(scope, observed_head_sha=published)
+    manifest.write_text(json.dumps(record))
+    if boundary == "unverified":
+        manifest.unlink()
+
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync",
+                        lambda kind, **fields: events.append((kind, fields)))
+    state = RepoReviewState(scope)
+    auth = replace(_recovery_auth(scope, state), ifc_labels=InformationFlowLabels())
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = boundary != "author"
+    verdicts = []
+
+    def attest(candidate):
+        if boundary == "base_diverged":
+            from mimir.access_control import _lease_has_clean_lineage, _lease_head_is_author_attested
+
+            # Isolate both base-exemption guards so neither can mask a mutation
+            # of the other in the combined attestation predicate.
+            assert not _lease_has_clean_lineage(
+                candidate.path, candidate, scope, scope.observed_head_sha, head,
+            )
+            assert not _lease_head_is_author_attested(
+                candidate.path, scope.head_ref, scope.observed_head_sha, head,
+                scope=scope, lease=candidate,
+            )
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        verdicts.append(verdict)
+        if not verdict.ok:
+            raise LeaseAttestationRefusal(verdict.reason)
+
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+        attest_resume=None if boundary == "no_attestation" else attest,
+    )
+    if boundary is not None:
+        assert candidates == ()
+        assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+        if manifest.exists():
+            assert not json.loads(manifest.read_text())["consumed"]
+        assert not any(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events)
+        if boundary in {
+            "missing_lineage", "malformed_lineage", "dirty_lineage",
+            "missing_commit", "author", "base_diverged",
+            "foreign_repair", "side_merge",
+        }:
+            assert verdicts and not verdicts[-1].ok
+            assert state.checkout_recovery_notices[-1]["detail"] == "lineage_attestation_failed"
+        assert_live_pr_checkout_lease(lease)
+        return
+
+    assert candidates == (head,)
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+    assert (lease.path / "repair.txt").read_text() == "finished repair\n"
+    assert (lease.path / "base.txt").read_text() == "first base advance\n"
+    assert lease.action_scope == scope
+    assert lease.base_sha == record["lease"]["base_sha"] != scope.observed_base_sha
+    assert lease.lineage == record["lease"]["lineage"]
+    assert json.loads(manifest.read_text())["consumed"]
+    assert any(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events)
+    assert pr_checkout_lease_attestation(auth, scope, lease).ok
+    # Exercise the actual typed tool, including its persisted lineage/base
+    # update and attestation of both the old and the new base merge.
+    assert RepoGitTools(state, auth_context=auth).execute(GitMerge()).ok
+    assert (lease.path / "base.txt").read_text() == "second base advance\n"
+    assert (lease.path / "repair.txt").is_file()
+    assert lease.base_sha == scope.observed_base_sha
+    assert pr_checkout_lease_attestation(auth, scope, lease).ok
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("shape", [
+    "event_only", "changed_base", "stale_scope_base", "narrow_authority", "duplicate_bundle",
+])
+def test_recovery_bundle_ordinary_scope_restore_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str,
+) -> None:
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir_cultivate.repository import LeaseAttestationRefusal
+
+    repo, prior, root, artifact, head = _reclaimed_repair(
+        tmp_path, base_merge=shape in {"changed_base", "stale_scope_base"},
+        reclaim=shape != "changed_base",
+    )
+    scope = replace(prior, event_type="issue_comment")
+    if shape == "narrow_authority":
+        scope = replace(scope, provenance="server_discovered",
+                        allowed_operations=frozenset({RepoPRAction.CHECKOUT.value}))
+    if shape == "stale_scope_base":
+        # Some ordinary events still carry the forge's older recorded PR base,
+        # even though checkout fetches a newer live main.
+        (repo / "base.txt").write_text("second base advance\n")
+        _git(repo, "commit", "-qam", "advance main again")
+        _git(repo, "push", "origin", "main")
+    if shape == "changed_base":
+        scope = replace(scope, observed_base_sha=_git(repo, "rev-parse", "main"))
+        assert artifact.path.exists()
+        monkeypatch.setattr("mimir_cultivate.repository._observe_current_pr_head",
+                            lambda _: scope.observed_head_sha)
+    elif shape == "duplicate_bundle":
+        # Even two identical tips require explicit operator selection.
+        duplicate = artifact.with_name("duplicate.bundle")
+        duplicate.write_bytes(artifact.read_bytes())
+        record = json.loads(artifact.with_suffix(".json").read_text())
+        duplicate.with_suffix(".json").write_text(json.dumps({
+            **record, "bundle_id": duplicate.stem,
+        }))
+    state = RepoReviewState(scope)
+    auth = _recovery_auth(scope, state)
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
+
+    def attest(candidate):
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        if not verdict.ok:
+            raise LeaseAttestationRefusal(verdict.reason)
+
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state, attest_resume=attest,
+    )
+    if shape == "duplicate_bundle":
+        assert candidates == ()
+        assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+        assert len(state.checkout_recovery_notices) == 2
+        assert all(n["detail"] == "multiple_candidates" for n in state.checkout_recovery_notices)
+        assert all(not json.loads(p.with_suffix(".json").read_text())["consumed"]
+                   for p in (artifact, duplicate))
+    else:
+        assert candidates == (head,)
+        assert _git(lease.path, "rev-parse", "HEAD") == head
+        assert lease.action_scope == scope
+        assert pr_checkout_lease_attestation(auth, scope, lease).ok
+        records = list((root / ".recovery").glob("*.json"))
+        assert records and all(json.loads(p.read_text())["consumed"] for p in records)
+        if shape == "changed_base":
+            assert not artifact.path.exists()
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+def test_recovery_bundle_lineage_cannot_be_overridden_by_target(tmp_path: Path) -> None:
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir_cultivate.repository import (
+        LeaseAttestationRefusal, _default_runner, _metadata, _restore_reclaimed_bundles,
+    )
+
+    _repo, scope, root, bundle, head = _reclaimed_repair(tmp_path, partial_repair=True)
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    _git(lease.path, "fetch", str(bundle), scope.destination_ref)
+    partial = _git(lease.path, "rev-parse", f"{head}^")
+    _git(lease.path, "merge", "--ff-only", partial)
+    lease = replace(lease, head_sha=partial, lineage={partial: True})
+    metadata = lease.path / ".git/mimir-pr-checkout-lease.json"
+    metadata.write_text(json.dumps(_metadata(lease)))
+    manifest = bundle.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    record["lease"]["lineage"][partial] = False
+    manifest.write_text(json.dumps(record))
+    state = RepoReviewState(scope)
+    state.attach_checkout_lease(lease)
+    state.record_git_head(scope.scope_id, partial)
+    auth = _recovery_auth(scope, state)
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
+    assert pr_checkout_lease_attestation(auth, scope, lease).ok
+
+    def attest(candidate):
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        if not verdict.ok:
+            raise LeaseAttestationRefusal(verdict.reason)
+
+    unchanged, candidates = _restore_reclaimed_bundles(
+        lease, scope, review_state=state, runner=_default_runner, attest_resume=attest,
+    )
+    assert unchanged is lease and candidates == ()
+    assert _git(lease.path, "rev-parse", "HEAD") == partial
+    assert state.checkout_lease is lease and state.git_expected_head == partial
+    assert not json.loads(manifest.read_text())["consumed"]
+    assert state.checkout_recovery_notices[-1]["detail"] == "lineage_attestation_failed"
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")

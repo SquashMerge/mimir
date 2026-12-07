@@ -2450,6 +2450,20 @@ def _restore_reclaimed_bundles(
         if not same_identity:
             continue
         scope_matches = _recovery_scope_matches(record["lease"], scope)
+        # A later ordinary turn may recover its own work without inheriting the
+        # producing event's authority. Bind both recorded identities, require the
+        # same publication anchor, and attest under the NEW scope below.
+        prior = _recorded_action_scope(record["lease"])
+        attested_restore = (
+            attest_resume is not None
+            and record.get("published_head") == published
+            and prior is not None
+            and all(getattr(prior, key) == getattr(scope, key) for key in (
+                "principal", "canonical_repo", "canonical_origin", "canonical_root",
+                "pr_number", "destination_ref", "head_repo", "head_remote",
+            ))
+        )
+        scope_matches = scope_matches or attested_restore
         if not scope_matches and record.get("published_head") == published:
             stranded(bundle, record, "scope_authority_mismatch")
             continue
@@ -2499,7 +2513,7 @@ def _restore_reclaimed_bundles(
             for ref in ("work", "published"):
                 _run(runner, ["git", "-C", str(lease.path), "update-ref", "-d", f"{prefix}/{ref}"],
                      "recovery temporary ref cleanup failed")
-    if len({record["head"] for _, record in eligible}) > 1:
+    if len(eligible) > 1:
         for bundle, record in eligible:
             stranded(bundle, record, "multiple_candidates")
         return lease, ()
@@ -2527,8 +2541,17 @@ def _restore_reclaimed_bundles(
         return lease, ()
     candidate = replace(
         lease, head_sha=record["head"], recovered=True,
-        lineage={**(_recorded_lineage(record["lease"]) or {}), **(lease.lineage or {})},
+        lineage=_recorded_lineage(record["lease"]),
     )
+    if record["lease"].get("base_sha") != lease.base_sha:
+        # Keep the base whose commits were excluded from producing-turn lineage.
+        # Substituting today's base would either reject legitimate old base
+        # merges or misclassify their history. Attestation verifies its ancestry.
+        base = _recorded_verified_base(record["lease"])
+        if base is None or base != record["lease"].get("base_sha"):
+            stranded(bundle, record, "unverified_bundle_base")
+            return lease, ()
+        candidate = replace(candidate, base_sha=base, verified_base_sha=base)
     metadata = lease.path / _METADATA
     before = metadata.read_text(encoding="utf-8")
     try:
@@ -2543,13 +2566,17 @@ def _restore_reclaimed_bundles(
             **record, "consumed": True, "restored_into": str(lease.path),
             "commit_range": f"{published}..{record['head']}",
         })
-    except BaseException:
+    except BaseException as exc:
         _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", current],
              "recovery rollback failed")
         metadata.write_text(before, encoding="utf-8")
         if review_state is not None:
             review_state.attach_checkout_lease(lease)
             review_state.record_git_head(scope.scope_id, current)
+        if isinstance(exc, LeaseAttestationRefusal):
+            stranded(bundle, record, "lineage_attestation_failed")
+            if bundle_id is None:
+                return lease, ()
         raise
     if review_state is not None:
         review_state.attach_checkout_lease(candidate)

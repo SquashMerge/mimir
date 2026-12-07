@@ -11980,6 +11980,31 @@ def _pr_checkout_lease_attestation(
 _LEASE_GIT_TIMEOUT_S = 10
 
 
+def _lease_verified_base_related(path: Path, base: str, observed_base: str) -> bool:
+    """A recorded verified base may precede or follow the current forge base."""
+    return _lease_ancestry_matches(path, ((observed_base, base), (base, observed_base)))
+
+
+def _lease_ancestry_matches(path: Path, relations: tuple[tuple[str, str], ...]) -> bool:
+    """Try alternative ancestry proofs, never falling through inspection errors."""
+    hooks = selected_policy_registry().policy_consumer_hooks
+    if hooks is None:
+        return False
+    for older, newer in relations:
+        result = hooks.git_command(
+            path, ("merge-base", "--is-ancestor", older, newer),
+            timeout=_LEASE_GIT_TIMEOUT_S,
+        )
+        if result.returncode == 0:
+            return _lease_git_ok(result)
+        if result.returncode != 1 or getattr(result, "timed_out", False) or getattr(
+            result, "output_limited", False,
+        ):
+            _lease_git_ok(result)
+            return False
+    return _lease_refuse(LeaseAttestationReason.GIT_NONZERO_EXIT)
+
+
 def _lease_has_clean_lineage(
     path: Path, lease: Any, scope: Any, expected_head: str, current_head: str,
 ) -> bool:
@@ -12013,11 +12038,7 @@ def _lease_has_clean_lineage(
         observed_base = getattr(scope, "observed_base_sha", "").lower()
         verified = base == observed_base or base == verified_base
         if verified and base != observed_base:
-            ancestor = hardened_git_command(
-                path, ("merge-base", "--is-ancestor", scope.observed_base_sha, base),
-                timeout=_LEASE_GIT_TIMEOUT_S,
-            )
-            if not _lease_git_ok(ancestor):
+            if not _lease_verified_base_related(path, base, observed_base):
                 return False
         result = hardened_git_command(
             path, ("rev-list", "--max-count=501", current_head, "--not", expected_head,
@@ -12138,7 +12159,7 @@ def _lease_head_is_author_attested(
                 or (
                     base == getattr(lease, "scope_base_sha", "").lower()
                     and getattr(lease, "verified_base_sha", None) == getattr(lease, "base_sha", None)
-                    and _lease_ancestor_ok(run("merge-base", "--is-ancestor", base, lease.base_sha))
+                    and _lease_verified_base_related(path, lease.base_sha, base)
                 )
             )
         )
@@ -12172,11 +12193,14 @@ def _lease_head_is_author_attested(
             if [committer, committer_email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
                 return _lease_refuse(LeaseAttestationReason.COMMIT_IDENTITY_MISMATCH)
             if len(parents.split()) > 1:
-                # Only a server-authored merge of the exact verified base may
-                # introduce another ancestry. Never accept arbitrary side merges.
+                # Only server-authored base merges may introduce ancestry.
+                # An earlier merged base may be an ancestor of today's verified
+                # base after recovery and a subsequent repo_merge.
                 if not base_ancestor or [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
                     return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
-                if any(parent != base and not _lease_ancestor_ok(run("merge-base", "--is-ancestor", expected_head, parent))
+                if any(parent != base and not _lease_ancestry_matches(
+                           path, ((expected_head, parent), (parent, base)),
+                       )
                        for parent in parents.split()):
                     if _lease_refusal_reason.get() in {
                         LeaseAttestationReason.GIT_TIMEOUT, LeaseAttestationReason.GIT_OUTPUT_LIMIT,

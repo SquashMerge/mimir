@@ -16,9 +16,11 @@ from mimir_cultivate import repository
 
 _MUTATIONS = [
     # A consumed composite scope must not revert to a reclaim-time snapshot.
+    # Advance publication AFTER reclaim: an unchanged bundle publication can
+    # now legitimately use the independently attested ordinary-scope path.
     ("_recovery_scope_matches",
      "replace(prior, observed_head_sha=scope.observed_head_sha).scope_id",
-     "prior.scope_id", "own_push", None),
+     "prior.scope_id", "advanced", None),
     # Reverting the current publication observation to the artifact snapshot
     # strands a descendant after the ordinary publication has advanced.
     ("_restore_reclaimed_bundles", "published = scope.observed_head_sha.lower()",
@@ -34,9 +36,12 @@ _MUTATIONS = [
      "elif False:", "divergence", "advanced_sibling"),
     ("_restore_reclaimed_bundles", "if actual != sha:", "if False:",
      "artifact", "head"),
-    ("_restore_reclaimed_bundles",
-     'if len({record["head"] for _, record in eligible}) > 1:',
+    ("_restore_reclaimed_bundles", "if len(eligible) > 1:",
      "if False:", "multiple", None),
+    # Distinct artifacts remain ambiguous even when they advertise one tip.
+    ("_restore_reclaimed_bundles", "if len(eligible) > 1:",
+     'if len({record["head"] for _, record in eligible}) > 1:',
+     "duplicate", None),
     ("_recovery_scope_matches", 'scope.event_type in {"pr_ci_failure", "pr_changes_requested_stale"}',
      "True", "review_head", None),
     ("_assert_unverified_recovery_operator", "os.getuid() != 0 or ", "",
@@ -124,9 +129,7 @@ def test_recovery_guard_mutant_is_killed(
     if regression == "identity_pair":
         monkeypatch.setattr(repository, "_recovery_scope_matches", lambda *_: True)
     with pytest.raises((AssertionError, pytest.fail.Exception)):
-        if regression == "own_push":
-            cases.test_lease_resume_own_push_then_reclaim_finds_recovery_candidate(tmp_path)
-        elif regression == "advanced":
+        if regression == "advanced":
             # capsys is only used by the CLI arm, not this acquisition arm.
             cases.test_recovery_bundle_advanced_publication_rederives_consumed_scope(
                 tmp_path, monkeypatch, None, "acquire",
@@ -141,6 +144,10 @@ def test_recovery_guard_mutant_is_killed(
             cases.test_recovery_bundle_does_not_replace_another_local_candidate(tmp_path)
         elif regression == "multiple":
             cases.test_recovery_bundle_multiple_candidates_require_operator_selection(tmp_path)
+        elif regression == "duplicate":
+            cases.test_recovery_bundle_ordinary_scope_restore_shapes(
+                tmp_path, monkeypatch, "duplicate_bundle",
+            )
         elif regression == "artifact":
             cases.test_recovery_bundle_fail_closed_artifacts(tmp_path, boundary)
         elif regression == "operator":
