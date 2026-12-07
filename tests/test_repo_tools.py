@@ -5230,7 +5230,14 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
             for tool in ("read_file", "grep"):
                 args = {"file_path" if tool == "read_file" else "path": str(forbidden)}
                 assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
-            assert backend.grep("another", path=str(forbidden)).error
+            # Grep deliberately returns an empty result when path resolution
+            # refuses a read; refusal is not necessarily an error field.
+            # Use the real home-relative spelling so absence is not the guard.
+            virtual_forbidden = "/" + str(forbidden.relative_to(home))
+            assert forbidden.exists()
+            assert backend.read(virtual_forbidden).error
+            refused = backend.grep("another", path=virtual_forbidden)
+            assert not refused.matches
         # Replacing the bytes invalidates a controller receipt, even when
         # the filename and content are identical.
         physical = home / report.stdout_path
