@@ -2729,13 +2729,28 @@ def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
             return
         assert not lease.path.exists()
         assert state.checkout_lease.path != lease.path
-        assert state.checkout_lease.base_sha == live_base
-        assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == prior.observed_head_sha
+        restored = boundary is None
+        # Attested work now survives reclaim + ordinary owner-comment checkout.
+        # Its old verified base remains the lineage boundary until repo_merge;
+        # an unattested bundle still leaves a fresh checkout at published HEAD.
+        assert state.checkout_lease.base_sha == (old_base if restored else live_base)
+        assert state.checkout_lease.verified_base_sha == (old_base if restored else live_base)
+        assert state.checkout_lease.action_scope == scope
+        assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == (
+            local_head if restored else prior.observed_head_sha
+        )
+        assert access_control.pr_checkout_lease_attestation(
+            auth, scope, state.checkout_lease,
+        ).ok
         bundles = list((root / repository._RECOVERY_DIRECTORY).glob("*.bundle"))
         assert len(bundles) == 1
         assert local_head in _git(repo, "bundle", "list-heads", str(bundles[0]))
         record = repository._read_recovery_record(bundles[0], root)
-        assert record["wake_pending"] is True and record["consumed"] is False
+        assert record["wake_pending"] is True
+        assert record["consumed"] is restored
+        if restored:
+            assert record["restored_into"] == str(state.checkout_lease.path)
+            assert state.checkout_lease.lineage == lease.lineage
         assert record["lease"]["lineage"][local_head] is (boundary != "unattested")
         assert bundles[0].with_suffix(".checkout.tar.gz").is_file()
         assert state.checkout_recovery_notices
