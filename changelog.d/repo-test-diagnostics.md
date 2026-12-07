@@ -1,0 +1,1 @@
+- Preserve scrubbed compiler and test diagnostics from failed `repo_test` legs, and clip giant output lines so linker commands cannot fill returned excerpts.

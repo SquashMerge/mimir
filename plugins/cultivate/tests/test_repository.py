@@ -2895,7 +2895,8 @@ async def test_repo_test_setup_failure_never_runs_legs(
     async def runner(argv, *args, **kwargs):
         calls.append(argv)
         return CollectedExecutionResult(
-            exit_code, b"1 passed in 0.01s\n" + b"x" * 9000, b"error " * 1000,
+            exit_code, b"1 passed in 0.01s\n" + (b"x" * 99 + b"\n") * 90,
+            b"error context\n" * 500,
             timed_out, overflow, 0, 0,
         )
 
