@@ -2509,6 +2509,76 @@ async def test_repo_test_checkout_io_keeps_event_loop_progressing(
     assert lease.path.exists()
 
 
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 7])
+async def test_repo_test_cleanup_rpc_failure_preserves_result_and_sweep_reclaims_tree(
+    tmp_path, monkeypatch, caplog, exit_code,
+):
+    from mimir_cultivate import contained_checkout
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from mimir_cultivate.worklink import checkout, worker_exec
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+    from tests.test_contained_checkout import _roots
+
+    _origin, _source, _scope, state = _repo_scope_and_state(tmp_path)
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    root, _ = _roots(tmp_path, monkeypatch)
+    homes = tmp_path / "worker-homes"
+    homes.mkdir()
+    ids = SimpleNamespace(mimir_uid=os.getuid(), worklink_uid=os.getuid(), worklink_gid=os.getgid())
+    for module in (contained_checkout, checkout, worker_exec):
+        monkeypatch.setattr(module, "get_identities", lambda: ids)
+    monkeypatch.setattr(worker_exec, "REPO_TEST_CHECKOUT_ROOT", root)
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", homes)
+    issued, trees, close_calls = [], [], []
+
+    def factory(source, **kwargs):
+        result = contained_checkout.create_repo_test_checkout(source, **kwargs)
+        issued.append(result)
+        return result
+
+    def fail_close(_client, fd, **kwargs):
+        close_calls.append(True)
+        assert issued[0].path.exists()
+        independent = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        try:
+            fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(independent)
+        raise RuntimeError("executor cleanup unavailable")
+
+    monkeypatch.setattr(WorkerClient, "close_repo_test", fail_close)
+
+    async def runner(argv, capability, *args, **kwargs):
+        fd = capability.duplicate_fd()
+        try:
+            execution = worker_exec._execution_checkout_fd(
+                list(argv), fd, homes / "unused", checkout_root=root,
+            )
+            os.close(execution)
+            trees.append(worker_exec._repo_test_execution_boundary(fd))
+        finally:
+            os.close(fd)
+        return CollectedExecutionResult(exit_code, b"actual test output", b"actual diagnostics", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(state, runner=runner, checkout_factory=factory).execute()
+    assert result.returncode == exit_code
+    assert result.ok is (exit_code == 0)
+    assert "actual test output" in result.stdout
+    assert "actual diagnostics" in result.stderr
+    assert close_calls == [True]
+    assert not issued[0].path.parent.exists()
+    with pytest.raises(ValueError, match="closed"):
+        issued[0].authorization.duplicate_fd()
+    assert "execution-tree cleanup deferred to sweeper" in caplog.text
+    assert trees and all(tree.exists() for tree in trees)
+    worker_exec._sweep_repo_test_execution_trees()
+    assert all(not tree.exists() for tree in trees)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["factory", "runner", "cleanup"])
 async def test_repo_test_cancellation_settles_checkout_and_removes_it(

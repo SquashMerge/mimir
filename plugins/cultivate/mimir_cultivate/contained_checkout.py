@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -28,6 +29,8 @@ from .worklink.checkout import (
 )
 from .worklink.identities import get_identities
 
+logger = logging.getLogger(__name__)
+
 REPO_TEST_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/repo-test-checkouts")
 OPENCODE_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/opencode-checkouts")
 
@@ -45,12 +48,22 @@ class ContainedCheckout:
         return self.authorization
 
     def close(self, *, retain: bool = False) -> None:
-        if not retain and self.close_execution is not None:
-            self.close_execution()
-            self.close_execution = None
-        self.authorization.close()
-        if not retain:
-            _remove_boundary(self.path.parent)
+        try:
+            if not retain and self.close_execution is not None:
+                close_execution, self.close_execution = self.close_execution, None
+                try:
+                    close_execution()
+                except Exception:
+                    # A live leg or unavailable executor must not mask the test
+                    # result. Once the controller/snapshot is gone, the executor's
+                    # periodic sweep retries reclamation after launch retirement.
+                    logger.warning("Repo-test execution-tree cleanup deferred to sweeper", exc_info=True)
+        finally:
+            try:
+                self.authorization.close()
+            finally:
+                if not retain:
+                    _remove_boundary(self.path.parent)
 
     def __enter__(self) -> ContainedCheckout:
         return self

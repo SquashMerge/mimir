@@ -1990,6 +1990,56 @@ def test_repo_test_execution_tree_sweep_waits_for_controller_and_launch(repo_tes
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_running_launch_activity_survives_controller_snapshot_removal(
+    repo_test_execution_tree, tmp_path, monkeypatch,
+):
+    import shlex
+
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    controller = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(controller, fcntl.LOCK_SH)
+    boundary = worker_exec._repo_test_execution_boundary(controller)
+    release = tmp_path / "release-launch"
+    real_wait = worker_exec._wait_with_output_limits
+    swept = []
+
+    def wait(proc, *args):
+        nonlocal controller
+        try:
+            assert proc.poll() is None
+            assert (boundary / "project/tracked").exists()
+            os.close(controller)
+            controller = -1
+            # Model checkout cleanup after controller loss. The source-inode
+            # launch lease can no longer protect the tree: only the activity
+            # lock acquired by the real _handle_launch path can stop this sweep.
+            shutil.rmtree(source.parent)
+            worker_exec._sweep_repo_test_execution_trees()
+            assert (boundary / "project/tracked").exists()
+            assert proc.poll() is None
+            swept.append(True)
+        finally:
+            release.touch()
+        return real_wait(proc, *args)
+
+    monkeypatch.setattr(worker_exec, "_wait_with_output_limits", wait)
+    try:
+        terminal, _ = fixture.launch(source, (
+            f"while test ! -f {shlex.quote(str(release))}; do sleep 0.01; done; test -f tracked"
+        ))
+        assert swept == [True]
+        assert terminal["exit_code"] == 0
+        assert not terminal["timed_out"]
+        assert boundary.exists()
+        worker_exec._sweep_repo_test_execution_trees()
+        assert not boundary.exists()
+    finally:
+        if controller >= 0:
+            os.close(controller)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
 def test_repo_test_execution_tree_close_refuses_other_checkout_root(repo_test_execution_tree, monkeypatch):
     fixture = repo_test_execution_tree
     source = fixture.issue(1)

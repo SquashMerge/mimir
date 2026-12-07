@@ -131,12 +131,15 @@ def test_repo_test_shared_execution_lifetime_and_close_hook(tmp_path, monkeypatc
     assert not issued.path.parent.exists()
 
 
-def test_repo_test_shared_execution_cleanup_failure_retains_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("launch is still active"), OSError("executor unavailable")])
+def test_repo_test_shared_execution_cleanup_failure_releases_snapshot(tmp_path, monkeypatch, caplog, error):
     _roots(tmp_path, monkeypatch)
     source = _repo(tmp_path)
+    calls = []
 
     def fail(*_args, **_kwargs):
-        raise RuntimeError("launch is still active")
+        calls.append(True)
+        raise error
 
     monkeypatch.setattr(
         "mimir_cultivate.worklink.worker_client.WorkerClient.close_repo_test", fail,
@@ -144,15 +147,13 @@ def test_repo_test_shared_execution_cleanup_failure_retains_snapshot(tmp_path, m
     issued = create_repo_test_checkout(
         source, scope_id="owner/repo", pr_number=41, shared_execution=True,
     )
-    with pytest.raises(RuntimeError, match="still active"):
-        issued.close()
-    assert issued.path.exists()
-    monkeypatch.setattr(
-        "mimir_cultivate.worklink.worker_client.WorkerClient.close_repo_test",
-        lambda *_args, **_kwargs: None,
-    )
     issued.close()
     assert not issued.path.parent.exists()
+    with pytest.raises(ValueError, match="closed"):
+        issued.authorization.duplicate_fd()
+    assert "execution-tree cleanup deferred to sweeper" in caplog.text
+    issued.close()
+    assert calls == [True]
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
