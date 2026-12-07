@@ -7735,18 +7735,32 @@ async def test_fetch_url_max_age_validation_is_returned_error():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ok", [False, True])
-async def test_real_repo_test_payload_error_detection(monkeypatch, ok):
+@pytest.mark.parametrize("oom_killed", [None, 0, 2])
+async def test_real_repo_test_payload_error_detection(monkeypatch, ok, oom_killed):
     repo_module = _selected_repository_types()
+    from mimir_cultivate.oom import OOM_DIAGNOSTIC, OOM_REMEDIATION
     from mimir.tools.budget_gate import _result_is_error
     from unittest.mock import AsyncMock
 
-    producer = repo_module.ProjectTestResult(ok, "tests_passed" if ok else "tests_failed", 0 if ok else 1)
+    producer = repo_module.ProjectTestResult(
+        ok, "tests_passed" if ok else "tests_failed", 0 if ok else 1,
+        oom_killed=oom_killed,
+    )
     monkeypatch.setattr(repo_module, "_state", lambda *_args: object())
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", AsyncMock(return_value=producer))
     payload = await repo_module.repo_test.coroutine(repository="owner/repo", pull_request=1)
-    assert {field.name for field in fields(producer)} - {"failure_summary", "pytest_summary"} < payload.keys()
+    # These fields are conditional public metadata, not required payload keys.
+    assert {field.name for field in fields(producer)} - {
+        "failure_summary", "pytest_summary", "oom_killed",
+    } < payload.keys()
     assert "failure_summary" not in payload
     assert "pytest_summary" not in payload
+    if oom_killed:
+        assert payload["oom_killed"] == oom_killed
+        assert payload["diagnostics"] == payload["summary"] == OOM_DIAGNOSTIC
+        assert OOM_REMEDIATION in payload["remediation_guidance"]
+    else:
+        assert "oom_killed" not in payload
     assert payload["remediation_guidance"]
     message = ToolMessage(content=json.dumps(payload), tool_call_id="real-repo-test", status="success")
     assert _result_is_error("repo_test", message) is (not ok)
