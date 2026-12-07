@@ -116,6 +116,28 @@ def test_excerpt_earliest_causes_win_over_error_summaries_and_tail():
     assert len(excerpt) <= 2048
 
 
+def test_excerpt_keeps_non_pytest_final_summary_when_budget_allows():
+    failure = timestamped(FAILURES["rustc"])
+    final_lines = timestamped(
+        "Build summary: catalog compilation did not complete\n"
+        "Build wrapper exited with status 101"
+    )
+    # Keep these plain final lines far from every causal/error anchor so only
+    # tail selection can retain them, not diagnostic-context expansion.
+    log = (
+        STEP + PASSING * 20 + failure + PASSING * 1800 + EXIT
+        + PASSING * 1800 + final_lines
+    )
+    assert len(log) > ci.LOG_EXCERPT_BYTES
+    excerpt = ci._select_excerpt(BytesIO(log), 2048, "")
+    assert failure in excerpt
+    assert STEP in excerpt
+    assert EXIT in excerpt
+    assert final_lines in excerpt
+    assert len(excerpt) <= 2048
+    assert ci.TRUNCATION_MARKER in excerpt
+
+
 def test_excerpt_names_all_omitted_regions_with_exact_byte_counts():
     failure = timestamped(FAILURES["rustc"])
     log = STEP + PASSING * 1800 + failure + PASSING * 1800 + EXIT + PASSING * 1800
