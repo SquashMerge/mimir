@@ -995,7 +995,7 @@ async def test_repo_exec_reclaim_reports_only_content_changes(live_exec, reclaim
 
 @pytest.mark.parametrize("exit_code", [0, 101])
 @pytest.mark.asyncio
-async def test_repo_exec_prepares_lease_root_and_reclaims_ignored_target(live_exec, monkeypatch, exit_code):
+async def test_repo_exec_prepares_lease_root_and_preserves_ignored_target(live_exec, monkeypatch, exit_code):
     live = live_exec
     root = Path(live.state.root)
     root.chmod(0o755)  # The deployed lease layout, not an already writable build checkout.
@@ -1062,7 +1062,7 @@ raise SystemExit({exit_code})
     assert root.stat().st_mode & 0o7777 == 0o755
     assert (root.stat().st_uid, root.stat().st_gid) == (controller_uid, worker_gid)
     assert (root / "target/x").read_text() == "compiled"
-    for path, mode in ((root / "target", 0o2770), (root / "target/x", 0o660)):
+    for path, mode in ((root / "target", 0o2700), (root / "target/x", 0o600)):
         observed = path.stat()
         assert (observed.st_uid, observed.st_gid) == (controller_uid, worker_gid)
         assert observed.st_mode & 0o7777 == mode
@@ -1083,6 +1083,145 @@ raise SystemExit({exit_code})
         path: (path.stat().st_uid, path.stat().st_gid, path.stat().st_mode, path.read_bytes())
         for path in live.home.iterdir()
     } == home_before
+
+
+@pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
+def test_repo_exec_consecutive_sandboxed_copies_preserve_build_ownership(
+    live_exec, tmp_path, monkeypatch, real_landlock, anchor,
+):
+    root = Path(live_exec.state.root)
+    identities = SimpleNamespace(mimir_uid=os.getuid(), worklink_gid=os.getgid())
+    monkeypatch.setattr(format_worker, "get_identities", lambda: identities)
+    # Exercise real normalization and Landlock on unprivileged hosts too. Record
+    # ownership transfers so equal synthetic controller/worker uids cannot hide
+    # an accidental reclaim of the outputs.
+    transferred = []
+    fchown = os.fchown
+
+    def record_chown(fd, uid, gid):
+        transferred.append((os.fstat(fd).st_ino, uid, gid))
+        fchown(fd, uid, gid)
+
+    monkeypatch.setattr(format_worker.os, "fchown", record_chown)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    observed = os.fstat(fd)
+    request = dict(device=observed.st_dev, inode=observed.st_ino, issue=7, attempt=1, op="launch_repo_exec")
+    code = """
+import ctypes, os, shutil, sys
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_pr_execution
+root, home = map(Path, sys.argv[1:3])
+anchor, run = sys.argv[3:5]
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+restrict_pr_execution(fd, home, {})
+os.close(fd)
+os.chdir(root)
+os.umask(0o007)
+output = Path(anchor) / 'out/include/header.h'
+output.parent.mkdir(parents=True, exist_ok=True)
+assert output.exists() is (run == '2')
+Path('tracked.txt').write_text('run ' + run)
+Path('tracked.txt').chmod(0o644)
+shutil.copy('tracked.txt', output)
+assert output.read_text() == 'run ' + run
+"""
+    try:
+        for run in (1, 2):
+            transferred.clear()
+            format_worker.validate_format_checkout(fd, request)
+            home = tmp_path / f"copy-home-{run}"
+            home.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-c", code, str(root), str(home), anchor, str(run)],
+                capture_output=True, text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            output = root / anchor / "out/include/header.h"
+            inode = output.stat().st_ino
+            format_worker.reclaim_format_checkout(fd, observed.st_mode)
+            # Includes the pre-launch normalization on run 2, not just reclaim.
+            output_inodes = {path.stat().st_ino for path in (root / anchor).rglob("*")}
+            output_inodes.add((root / anchor).stat().st_ino)
+            assert not output_inodes.intersection(item[0] for item in transferred)
+            assert output.stat().st_ino == inode
+            assert stat.S_IMODE(output.stat().st_mode) == 0o644
+            assert output.read_text() == f"run {run}"
+            source = (root / "tracked.txt").stat()
+            assert (source.st_ino, identities.mimir_uid, identities.worklink_gid) in transferred
+            assert source.st_uid == identities.mimir_uid
+            assert stat.S_IMODE(source.st_mode) == 0o660
+            assert stat.S_IMODE((root / ".git").stat().st_mode) == 0o700
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("stage", ["validate", "reclaim"])
+@pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
+@pytest.mark.parametrize("unsafe", ["git_symlink", "outside_symlink", "dangling_symlink", "file", "fifo"])
+def test_repo_exec_normalization_refuses_unsafe_build_anchor(
+    live_exec, tmp_path, monkeypatch, stage, anchor, unsafe,
+):
+    root = Path(live_exec.state.root)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("unchanged")
+    sentinel.chmod(0o644)
+    before = sentinel.stat()
+    path = root / anchor
+    if unsafe.endswith("symlink"):
+        target = {
+            "git_symlink": root / ".git",
+            "outside_symlink": outside,
+            "dangling_symlink": outside / "missing",
+        }[unsafe]
+        path.symlink_to(target, target_is_directory=True)
+    elif unsafe == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_text("not a directory")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        observed = os.fstat(fd)
+        with pytest.raises((OSError, RuntimeError)):
+            if stage == "validate":
+                format_worker.validate_format_checkout(fd, dict(
+                    device=observed.st_dev, inode=observed.st_ino, issue=7, attempt=1,
+                ))
+            else:
+                format_worker.reclaim_format_checkout(fd, observed.st_mode)
+        assert sentinel.read_text() == "unchanged"
+        after = sentinel.stat()
+        assert (after.st_ino, after.st_uid, after.st_gid, after.st_mode) == (
+            before.st_ino, before.st_uid, before.st_gid, before.st_mode,
+        )
+    finally:
+        os.close(fd)
+
+
+def test_repo_exec_normalization_exempts_only_top_level_anchors(live_exec, monkeypatch):
+    root = Path(live_exec.state.root)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    nested = root / "src/target"
+    nested.mkdir(parents=True)
+    (nested / "source").write_text("not a build output")
+    (nested / "source").chmod(0o600)
+    target = root / "target"
+    target.mkdir()
+    (target / "outside-link").symlink_to(nested / "source")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        format_worker.reclaim_format_checkout(fd, os.fstat(fd).st_mode)
+        assert stat.S_IMODE((nested / "source").stat().st_mode) == 0o660
+        assert (target / "outside-link").is_symlink()
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("failure", ["exit", "timeout", "output_limit"])

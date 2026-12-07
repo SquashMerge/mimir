@@ -22,6 +22,18 @@ from .identities import get_identities
 _PROJECT_BUILD_DIRECTORIES = ("target", "node_modules")
 
 
+def _live_checkout_exclusions(checkout_fd: int) -> tuple[str, ...]:
+    """Keep build outputs worker-owned, but never exempt a path alias."""
+    for name in _PROJECT_BUILD_DIRECTORIES:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
+        except FileNotFoundError:
+            continue
+        else:
+            os.close(fd)
+    return (".git", *_PROJECT_BUILD_DIRECTORIES)
+
+
 def _prepare_project_directories(checkout_fd: int, home: Path) -> None:
     # HOME is fresh, executor-owned and retired with the entire process tree.
     # Never follow a repository-supplied path when preparing writable anchors.
@@ -105,8 +117,11 @@ def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
     finally:
         os.close(git_fd)
     _preflight_directory_fd(fd)
+    # Do not undo the previous run's worker ownership: group write permits
+    # truncation, but mode-setting copies (fs::copy/shutil.copy) require ownership.
     _normalize_directory_fd(
-        fd, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
+        fd, get_identities().mimir_uid, get_identities().worklink_gid,
+        excluded=_live_checkout_exclusions(fd),
     )
     os.fchown(fd, get_identities().mimir_uid, get_identities().worklink_gid)
     os.fchmod(fd, 0o2770)
@@ -114,7 +129,7 @@ def validate_format_checkout(fd: int, request: dict[str, Any]) -> Path:
 
 
 def reclaim_format_checkout(fd: int, mode: int) -> None:
-    """Reclaim worker-created replacements before returning the live lease."""
+    """Reclaim source replacements, leaving rebuildable anchors worker-owned."""
     # Reopen the pinned directory, not its pathname: fd-addressed listings on
     # shared/FUSE filesystems can retain the pre-launch directory entry cache.
     fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -125,7 +140,8 @@ def reclaim_format_checkout(fd: int, mode: int) -> None:
         finally:
             os.close(git_fd)
         _normalize_directory_fd(
-            fresh, get_identities().mimir_uid, get_identities().worklink_gid, excluded=(".git",),
+            fresh, get_identities().mimir_uid, get_identities().worklink_gid,
+            excluded=_live_checkout_exclusions(fresh),
             reclaim_special=True,
         )
         os.fchown(fresh, get_identities().mimir_uid, get_identities().worklink_gid)
