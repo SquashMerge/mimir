@@ -8,11 +8,13 @@ from datetime import timedelta
 
 import pytest
 
+from mimir.pollers import POLLER_PROMPT_CHARS
+from mimir_cultivate.tracker import attest
 from mimir_cultivate.tracker.evidence import evidence_transaction
-from mimir_cultivate.tracker.thread import Activity
+from mimir_cultivate.tracker.thread import Activity, Comment
 
 from tracker_poller_test_support import (
-    ENTRY, REF, T0, Rig, event, issue, items, poller, signals,
+    ENTRY, REF, T0, Rig, event, external_description, issue, items, poller, signals,
 )
 
 MALLORY_AT = T0 + timedelta(hours=3)
@@ -35,6 +37,35 @@ def test_factory_epics_triage_uses_the_poller_environment(rig: Rig, monkeypatch,
     [item] = items(rig.fire(env=env))
     assert ('kind "epic"' in item["prompt"]) is epics_enabled
     assert ("Factory epics are disabled" in item["prompt"]) is not epics_enabled
+
+
+@pytest.mark.parametrize("kind", ["triage", "update"])
+@pytest.mark.parametrize("factory_epics", ["0", "1"])
+@pytest.mark.parametrize("body_length", [7756, 65_536])
+def test_budgeted_poller_and_attestor_prompts_are_byte_identical(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, kind: str, factory_epics: str, body_length: int,
+) -> None:
+    comments = tuple(
+        Comment(f"c{n}", "alice", T0 + timedelta(minutes=n), "é漢" * 3000)
+        for n in range(1, 21)
+    )
+    full = issue(body="b" * body_length, comments=comments)
+    rig.adapter.put(full)
+    if kind == "update":
+        rig.chainlink.add(external_description())
+    env = {"MIMIR_HOME": str(rig.home), "MIMIR_FACTORY_EPICS_ENABLED": factory_epics}
+    (rig.home / "worklink.yaml").write_text(
+        "tracker:\n  adapters:\n    github_issues:\n      repos: [acme/widgets]\n"
+    )
+    monkeypatch.setattr(attest, "build_adapter", lambda *args: rig.adapter)
+    [item] = items(rig.fire(env=env))
+
+    result = attest.attest_item(item, env)
+
+    assert item["kind"] == kind
+    assert result.trusted is True and result.prompt is not None
+    assert result.prompt.encode("utf-8") == item["prompt"].encode("utf-8")
+    assert len(item["prompt"]) <= POLLER_PROMPT_CHARS
 
 
 def test_untrusted_latest_activity_emits_only_a_withheld_signal(rig: Rig) -> None:
