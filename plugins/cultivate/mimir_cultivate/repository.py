@@ -6241,7 +6241,8 @@ _RETURN_DIAGNOSTIC_BYTES = 8 * 1024
 _RETURN_DIAGNOSTIC_MATCHES = 20
 _DIAGNOSTIC_MARKER = re.compile(
     r"^error|^\s+= note:|undefined reference|\bld:|linker|panicked at"
-    r"|^E\s|FAILED|not ok|Error:",
+    r"|^E\s|FAILED|not ok|Error:|process didn't exit successfully"
+    r"|exit status: [1-9]|signal: |Caused by:|\b[\w./-]+: error:",
 )
 _LIVE_OUTPUT_ROOT = Path("state/worklink/transcripts")
 _MAX_SELECTORS = 32
@@ -7239,18 +7240,59 @@ def _clip_output_lines(
 def _failure_diagnostics(
     stdout: bytes, stderr: bytes, scrubber: SensitiveMaterialScrubber,
 ) -> str:
-    """Select early errors and two following lines from the full captured streams."""
+    """Prefer rendered Cargo errors, then text errors with two context lines."""
     selected: list[str] = []
     remaining = _RETURN_DIAGNOSTIC_BYTES
     matches = 0
+    text_streams: list[list[str]] = []
+    compiler_errors: list[str] = []
+    compiler_warnings: list[str] = []
     # Scrub whole streams before selecting or clipping, so a secret crossing a
     # line/selection boundary cannot survive as an unrecognizable fragment.
     for stream in (stderr, stdout):
         scrubbed = redact_text(scrubber.scrub_text(stream))
         scrubbed = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", scrubbed)
-        context = 0
+        lines: list[str] = []
         for line in scrubbed.splitlines():
-            if matches < _RETURN_DIAGNOSTIC_MATCHES and _DIAGNOSTIC_MARKER.search(line):
+            record = None
+            if line.lstrip().startswith("{"):
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    pass
+            if isinstance(record, dict) and record.get("reason") == "compiler-message":
+                message = record.get("message")
+                if isinstance(message, dict) and isinstance(message.get("rendered"), str):
+                    if message.get("level") == "error":
+                        compiler_errors.append(message["rendered"])
+                    elif message.get("level") == "warning":
+                        compiler_warnings.append(message["rendered"])
+                continue
+            lines.append(line)
+        text_streams.append(lines)
+
+    # Cargo/nextest summaries on stderr must not consume the budget ahead of
+    # causal compiler messages on stdout. One rendered message is one match.
+    sources: list[tuple[list[str], bool]] = []
+    for rendered in compiler_errors or compiler_warnings:
+        # JSON decoding can reveal escaped newlines, Unicode and secrets which
+        # were not recognizable in the serialized stream. Scrub before clipping.
+        rendered = redact_text(scrubber.scrub_text(rendered))
+        rendered = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", rendered)
+        sources.append((rendered.splitlines(), True))
+    sources.extend((lines, False) for lines in text_streams)
+    for lines, is_rendered in sources:
+        context = 0
+        if is_rendered:
+            if matches >= _RETURN_DIAGNOSTIC_MATCHES:
+                continue
+            matches += 1
+            context = len(lines)
+        for line in lines:
+            if (
+                not is_rendered and matches < _RETURN_DIAGNOSTIC_MATCHES
+                and _DIAGNOSTIC_MARKER.search(line)
+            ):
                 matches += 1
                 context = 3
             if not context:
