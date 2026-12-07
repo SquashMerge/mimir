@@ -981,9 +981,24 @@ async def test_retained_repo_test_runs_source_git_through_owner_control(
     monkeypatch.setattr(contained_checkout.os, "fchown", lambda *_a, **_k: None)
     monkeypatch.setattr(contained_checkout, "_normalize_checkout_fd", lambda *_a, **_k: None)
 
+    launched = []
+    closed = []
+
+    def close_repo_test(_client, fd, *, issue, attempt):
+        capability = launched[0]
+        assert (issue, attempt) == (capability.issue_id, capability.attempt)
+        assert os.path.samestat(os.fstat(fd), capability.path.stat())
+        assert capability.path.parent.exists()
+        closed.append(capability.path)
+
+    # No executor is involved in this source-Git test: pair the fake launch
+    # with a fake close RPC, but keep the real snapshot cleanup and its ordering.
+    monkeypatch.setattr(worker_client.WorkerClient, "close_repo_test", close_repo_test)
+
     async def runner(*args, **kwargs):
         capability = args[1]
         assert stat.S_IMODE(capability.path.parent.stat().st_mode) == 0o700
+        launched.append(capability)
         return CollectedExecutionResult(0, b"passed", b"", False, False, 0, 0)
 
     from mimir_cultivate.repository import RepoProjectTests
@@ -991,6 +1006,8 @@ async def test_retained_repo_test_runs_source_git_through_owner_control(
     result = await RepoProjectTests(retained_scope=scope, runner=runner).execute()
 
     assert result.ok is True
+    assert closed == [capability.path for capability in launched]
+    assert not closed[0].parent.exists()
     assert not marker.exists()
     source_calls = [argv for argv in calls if argv[:3] == ("git", "-C", str(case.sandbox))]
     assert any("ls-files" in argv for argv in source_calls)
@@ -1051,6 +1068,7 @@ async def test_retained_repo_test_excludes_only_factory_control_plane(
         "scope_id": scope.scope_id,
         "pr_number": scope.issue_id,
         "known_sensitive": (),
+        "shared_execution": True,
         "build_output_dirs": (b"target", b"node_modules"),
         "excluded_prefixes": (b".factory",),
         "source_git_runner": project_tests.retained_factory_subprocess_runner,
