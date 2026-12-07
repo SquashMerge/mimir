@@ -2182,13 +2182,13 @@ def test_recovery_bundle_cli_reports_divergent_current_scope(tmp_path: Path) -> 
     assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
 
 
-def _reclaimed_candidates(tmp_path: Path, shape: str):
+def _reclaimed_candidates(tmp_path: Path, shape: str, *, count: int = 3):
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
     from mimir_cultivate.repository import _metadata
 
     _repo, scope, root, first, _head = _reclaimed_repair(tmp_path)
     bundles = [first]
-    for index in range(2):
+    for index in range(count - 1):
         lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
         lineage = {}
         if shape == "linear":
@@ -2267,6 +2267,56 @@ def test_recovery_bundle_multiple_candidates_restore_newest_tip(
     ]
     assert sum(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events) == 1
     assert all(bundle.is_file() for bundle in bundles)
+
+
+@pytest.mark.parametrize("ordering", ["newer", "older", "tie_wins", "tie_loses"])
+def test_recovery_bundle_legacy_created_at_uses_mtime(
+    tmp_path: Path, ordering: str,
+) -> None:
+    import os
+    from mimir_cultivate.repository import list_pr_lease_recovery
+
+    scope, root, bundles = _reclaimed_candidates(tmp_path, "divergent", count=2)
+    # Exercise both tie outcomes independently of the randomly generated IDs.
+    bundles.sort(key=lambda bundle: bundle.stem)
+    legacy = bundles[1] if ordering == "tie_wins" else bundles[0]
+    modern, = [bundle for bundle in bundles if bundle != legacy]
+    timestamp = datetime(2026, 12, 7, 11, tzinfo=UTC)
+    offset = {"newer": 60, "older": -60, "tie_wins": 0, "tie_loses": 0}[ordering]
+    legacy_time = timestamp + timedelta(seconds=offset)
+    records = {}
+    for bundle in bundles:
+        manifest = bundle.with_suffix(".json")
+        record = json.loads(manifest.read_text())
+        if bundle == legacy:
+            record.pop("created_at")
+            mtime = legacy_time.timestamp()
+        else:
+            record["created_at"] = timestamp.isoformat()
+            # Modern metadata must win over a conflicting artifact mtime.
+            mtime = (timestamp + timedelta(days=1)).timestamp()
+        manifest.write_text(json.dumps(record))
+        os.utime(bundle, (mtime, mtime))
+        records[bundle] = record
+
+    inventory = {entry["bundle_id"]: entry for entry in list_pr_lease_recovery(root)}
+    assert inventory[legacy.stem]["created_at"] == legacy_time.isoformat()
+    assert inventory[modern.stem]["created_at"] == timestamp.isoformat()
+    selected = legacy if ordering in {"newer", "tie_wins"} else modern
+    other = modern if selected == legacy else legacy
+    state = RepoReviewState(scope)
+    fresh, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+    )
+    assert candidates == (records[selected]["head"],)
+    assert _git(fresh.path, "rev-parse", "HEAD") == records[selected]["head"]
+    assert fresh.head_sha == state.git_expected_head == records[selected]["head"]
+    notice, = state.checkout_recovery_notices
+    assert notice["reason"] == "recovery_bundle_superseded"
+    assert notice["bundle_id"] == other.stem
+    assert notice["superseded_by"] == selected.stem
+    assert json.loads(selected.with_suffix(".json").read_text())["consumed"]
+    assert json.loads(other.with_suffix(".json").read_text())["superseded_by"] == selected.stem
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
