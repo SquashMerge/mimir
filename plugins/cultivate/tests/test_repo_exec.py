@@ -1062,7 +1062,7 @@ raise SystemExit({exit_code})
     assert root.stat().st_mode & 0o7777 == 0o755
     assert (root.stat().st_uid, root.stat().st_gid) == (controller_uid, worker_gid)
     assert (root / "target/x").read_text() == "compiled"
-    for path, mode in ((root / "target", 0o2700), (root / "target/x", 0o600)):
+    for path, mode in ((root / "target", 0o2770), (root / "target/x", 0o600)):
         observed = path.stat()
         assert (observed.st_uid, observed.st_gid) == (controller_uid, worker_gid)
         assert observed.st_mode & 0o7777 == mode
@@ -1154,6 +1154,95 @@ assert output.read_text() == 'run ' + run
             assert stat.S_IMODE((root / ".git").stat().st_mode) == 0o700
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
+def test_repo_exec_validate_heals_private_anchor_without_touching_contents(live_exec, monkeypatch, anchor):
+    root = Path(live_exec.state.root)
+    identities = SimpleNamespace(mimir_uid=os.getuid(), worklink_gid=os.getgid())
+    monkeypatch.setattr(format_worker, "get_identities", lambda: identities)
+    output = root / anchor
+    output.mkdir()
+    output.chmod(0o2700)
+    child = output / "worker-owned"
+    child.write_text("compiled\n")
+    child.chmod(0o600)
+    before = child.stat()
+    owner = output.stat().st_uid
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        observed = os.fstat(fd)
+        format_worker.validate_format_checkout(fd, dict(
+            device=observed.st_dev, inode=observed.st_ino, issue=7, attempt=1, op="launch_repo_exec",
+        ))
+    finally:
+        os.close(fd)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o2770
+    assert (output.stat().st_uid, output.stat().st_gid) == (owner, identities.worklink_gid)
+    assert child.stat() == before
+
+
+@pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
+@pytest.mark.asyncio
+async def test_repo_test_snapshot_after_sandboxed_in_lease_build(
+    live_exec, tmp_path, monkeypatch, real_landlock, anchor,
+):
+    live = live_exec
+    root = Path(live.state.root)
+    (root / ".gitignore").write_text("/target/\n/node_modules/\n")
+    identities = SimpleNamespace(mimir_uid=os.getuid(), worklink_gid=os.getgid())
+    monkeypatch.setattr(format_worker, "get_identities", lambda: identities)
+    home = tmp_path / "build-home"
+    home.mkdir()
+    code = """
+import ctypes, os, sys
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_pr_execution
+root, home = map(Path, sys.argv[1:3])
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+os.umask(0o002)
+restrict_pr_execution(fd, home, {})
+os.close(fd)
+os.chdir(root)
+anchor = Path(sys.argv[3])
+assert anchor.stat().st_mode & 0o7777 == 0o2770
+(anchor / 'x').write_text('SERVICE_TOKEN=cargo-build-artifact\\n')
+"""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        observed = os.fstat(fd)
+        format_worker.validate_format_checkout(fd, dict(
+            device=observed.st_dev, inode=observed.st_ino, issue=7, attempt=1, op="launch_repo_exec",
+        ))
+        completed = subprocess.run(
+            [sys.executable, "-c", code, str(root), str(home), anchor],
+            capture_output=True, text=True,
+        )
+        assert completed.returncode == 0, completed.stderr
+        format_worker.reclaim_format_checkout(fd, observed.st_mode)
+    finally:
+        os.close(fd)
+    assert stat.S_IMODE((root / anchor).stat().st_mode) == 0o2770
+    assert (root / anchor / "x").read_text().startswith("SERVICE_TOKEN=")
+
+    # Run the real snapshot through RepoProjectTests; only the privileged
+    # capability issuance/transport is replaced on unprivileged test hosts.
+    from mimir.contained_snapshot import create_git_snapshot
+    destination = tmp_path / "test-snapshot"
+
+    def checkout(source, **kwargs):
+        kwargs.pop("scope_id")
+        kwargs.pop("pr_number")
+        create_git_snapshot(source, destination, scan_tracked_credentials=False, **kwargs)
+        return SimpleNamespace(path=destination, close=lambda: None)
+
+    prepared = await repository.RepoProjectTests(live.state, checkout_factory=checkout).prepare()
+    try:
+        assert (prepared.checkout.path / "tracked.txt").exists()
+        assert not (prepared.checkout.path / anchor).exists()
+    finally:
+        prepared.checkout.close()
 
 
 @pytest.mark.parametrize("stage", ["validate", "reclaim"])

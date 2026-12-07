@@ -95,6 +95,21 @@ def test_repo_test_checkout_snapshots_without_mutating_source(
     assert list(root.iterdir()) == []
 
 
+@pytest.mark.parametrize("anchor", ["target", "node_modules", "dist"])
+def test_repo_test_checkout_excludes_ignored_build_outputs(tmp_path, monkeypatch, anchor):
+    _roots(tmp_path, monkeypatch)
+    source = _repo(tmp_path)
+    (source / ".gitignore").write_text(f"/{anchor}/\n")
+    output = source / anchor
+    output.mkdir()
+    (output / "credentials.json").write_text("SERVICE_TOKEN=compiled-artifact\n")
+    kwargs = {"build_output_dirs": (b"dist",)} if anchor == "dist" else {}
+    with create_repo_test_checkout(source, scope_id="owner/repo", pr_number=41, **kwargs) as issued:
+        assert not (issued.path / anchor).exists()
+        assert (issued.path / "tracked.txt").read_text() == "base\n"
+    assert (output / "credentials.json").exists()
+
+
 def test_prepare_boundary_refuses_collision_without_deleting_incumbent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

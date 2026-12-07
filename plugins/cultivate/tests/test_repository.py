@@ -19,7 +19,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 
 from mimir_cultivate import repository
-from mimir.contained_snapshot import SnapshotSourceChanged
+from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
 from mimir._context import reset_current_turn, set_current_turn
 from mimir_cultivate.policy import RepoPRAction, RepoPRScopeRegistry, RepoReviewState, _REVIEW_ACTIONS
 from mimir.plugins.manager import load_plugins
@@ -5585,6 +5585,11 @@ async def test_repo_test_retained_freezes_under_effect_lease(tmp_path, monkeypat
      "test_snapshot_unavailable"),
     (SnapshotSourceChanged("/private/checkout"), "tree_changed_during_copy",
      "test_snapshot_unavailable"),
+    (SnapshotUnreadableEntry(), "snapshot_unreadable_entry", "test_snapshot_unavailable"),
+    (PermissionError(13, "denied", "/private/checkout"), "snapshot_unreadable_entry",
+     "test_snapshot_unavailable"),
+    (PermissionError(1, "denied", "/private/checkout"), "snapshot_unreadable_entry",
+     "test_snapshot_unavailable"),
     (repository.SnapshotCredentialsRefused(), "other:SnapshotCredentialsRefused",
      "test_snapshot_credentials_refused"),
     (repository.SnapshotEmbeddedRepository(), "other:SnapshotEmbeddedRepository",
@@ -5623,6 +5628,39 @@ async def test_repo_test_queue_snapshot_refusal_is_immediate(
     assert events.call_args.kwargs["detail"] == detail
     assert "/private" not in str(events.call_args)
     assert "/private" not in str(refusal.value)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_snapshot_uses_configured_build_output_dirs(tmp_path, monkeypatch):
+    import yaml
+    from mimir.contained_snapshot import create_git_snapshot
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    root = state.checkout_lease.path
+    inventory_path = tmp_path / "home" / "repositories.yaml"
+    inventory = yaml.safe_load(inventory_path.read_text())
+    inventory["repositories"][0]["build_output_dirs"] = ["dist"]
+    inventory_path.write_text(yaml.safe_dump(inventory))
+    (root / ".gitignore").write_text("/dist/\n")
+    (root / "dist").mkdir()
+    (root / "dist/credentials.json").write_text("SERVICE_TOKEN=compiled-artifact\n")
+    destination = tmp_path / "snapshot"
+
+    def checkout(source, **kwargs):
+        assert kwargs.pop("build_output_dirs") == (b"dist",)
+        kwargs.pop("scope_id")
+        kwargs.pop("pr_number")
+        create_git_snapshot(
+            source, destination, build_output_dirs=(b"dist",), scan_tracked_credentials=False, **kwargs,
+        )
+        return SimpleNamespace(path=destination, close=lambda: None)
+
+    prepared = await repository.RepoProjectTests(state, checkout_factory=checkout).prepare()
+    try:
+        assert not (prepared.checkout.path / "dist").exists()
+        assert (prepared.checkout.path / "tracked.txt").exists()
+    finally:
+        prepared.checkout.close()
 
 
 @pytest.mark.asyncio
