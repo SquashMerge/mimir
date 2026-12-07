@@ -6208,6 +6208,13 @@ _LEASE_RUN_START = (
 _CAPTURE_BYTES = 16 * 1024 * 1024
 _RETURN_STDOUT_CHARS = 8_000
 _RETURN_STDERR_CHARS = 4_000
+_RETURN_LINE_CHARS = 1_000
+_RETURN_DIAGNOSTIC_BYTES = 8 * 1024
+_RETURN_DIAGNOSTIC_MATCHES = 20
+_DIAGNOSTIC_MARKER = re.compile(
+    r"^error|^\s+= note:|undefined reference|\bld:|linker|panicked at"
+    r"|^E\s|FAILED|not ok|Error:",
+)
 _LIVE_OUTPUT_ROOT = Path("state/worklink/transcripts")
 _MAX_SELECTORS = 32
 _MAX_SELECTOR_LENGTH = 256
@@ -6443,6 +6450,7 @@ class ProjectTestResult:
     returncode: int | None
     pytest_summary: dict[str, int | str] | None = field(default=None, kw_only=True)
     failing_node_ids: list[str] = field(default_factory=list, kw_only=True)
+    diagnostics: str = field(default="", kw_only=True)
     stdout: str = ""
     stderr: str = ""
     command: tuple[str, ...] = ()
@@ -7163,9 +7171,78 @@ def _safe_output(
     return _bounded_scrubbed_output(scrubbed, limit)
 
 
+def _clip_output_lines(
+    text: str, *, omission: tuple[int, int, int] | None = None,
+) -> tuple[str, int]:
+    """Elide line middles without changing line endings or the tail policy.
+
+    ``omission`` describes an inserted positional marker: start, end, byte count.
+    """
+    dropped = 0
+
+    def clip(match: re.Match[str]) -> str:
+        nonlocal dropped
+        line = match[0]
+        head_size = _RETURN_LINE_CHARS // 2
+        max_omitted = len(line.encode("utf-8")) + (omission[2] if omission is not None else 0)
+        marker_budget = len(f"…[{max_omitted} bytes omitted]…")
+        tail_size = _RETURN_LINE_CHARS - head_size - marker_budget
+        tail_start = len(line) - tail_size
+        prior_dropped = marker_bytes = 0
+        if omission is not None:
+            start, end, amount = omission
+            start -= match.start()
+            end -= match.start()
+            if start < tail_start and end > head_size:
+                # The positional marker is synthetic, not captured output.
+                # Fold it into the new marker without counting its bytes as
+                # newly dropped, or leaving a partial marker in the excerpt.
+                head_size = min(head_size, start)
+                tail_start = max(tail_start, end)
+                marker_bytes = len(line[start:end].encode("utf-8"))
+                prior_dropped = amount
+        omitted = len(line[head_size:tail_start].encode("utf-8")) - marker_bytes
+        dropped += omitted
+        return line[:head_size] + f"…[{omitted + prior_dropped} bytes omitted]…" + line[tail_start:]
+
+    return re.sub(rf"[^\r\n]{{{_RETURN_LINE_CHARS + 1},}}", clip, text), dropped
+
+
+def _failure_diagnostics(
+    stdout: bytes, stderr: bytes, scrubber: SensitiveMaterialScrubber,
+) -> str:
+    """Select early errors and two following lines from the full captured streams."""
+    selected: list[str] = []
+    remaining = _RETURN_DIAGNOSTIC_BYTES
+    matches = 0
+    # Scrub whole streams before selecting or clipping, so a secret crossing a
+    # line/selection boundary cannot survive as an unrecognizable fragment.
+    for stream in (stderr, stdout):
+        scrubbed = redact_text(scrubber.scrub_text(stream))
+        scrubbed = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", scrubbed)
+        context = 0
+        for line in scrubbed.splitlines():
+            if matches < _RETURN_DIAGNOSTIC_MATCHES and _DIAGNOSTIC_MARKER.search(line):
+                matches += 1
+                context = 3
+            if not context:
+                continue
+            context -= 1
+            clipped, _ = _clip_output_lines(line)
+            encoded = (clipped + "\n").encode("utf-8")
+            if len(encoded) > remaining:
+                selected.append(encoded[:remaining].decode("utf-8", errors="ignore"))
+                return "".join(selected)
+            selected.append(clipped + "\n")
+            remaining -= len(encoded)
+            if remaining == 0:
+                return "".join(selected)
+    return "".join(selected)
+
+
 def _bounded_scrubbed_output(scrubbed: str, limit: int) -> tuple[str, int]:
     if len(scrubbed) <= limit:
-        return scrubbed, 0
+        return _clip_output_lines(scrubbed)
     suffix = scrubbed
     # Reserve a short opening for context and keep the terminal diagnostics.
     # Count UTF-8 bytes in the *scrubbed* text that the returned excerpt omits.
@@ -7177,7 +7254,12 @@ def _bounded_scrubbed_output(scrubbed: str, limit: int) -> tuple[str, int]:
     tail_size = min(max(0, limit - head_size - marker_budget), len(suffix) - head_size)
     tail = suffix[-tail_size:] if tail_size else ""
     dropped = len(suffix[head_size:len(suffix) - tail_size].encode("utf-8"))
-    return prefix + f"…[{dropped} bytes omitted]…" + tail, dropped
+    marker = f"…[{dropped} bytes omitted]…"
+    clipped, line_dropped = _clip_output_lines(
+        prefix + marker + tail,
+        omission=(len(prefix), len(prefix) + len(marker), dropped),
+    )
+    return clipped, dropped + line_dropped
 
 
 def _safe_stderr_output(
@@ -7197,8 +7279,11 @@ def _safe_stderr_output(
         dump = scrubbed[start:]
         kept_chars = max(0, limit - len(prefix))
         dropped = omitted_prefix + len(dump[kept_chars:].encode("utf-8"))
-        return prefix + dump[:kept_chars], dropped
-    return _bounded_scrubbed_output(scrubbed, limit)
+        excerpt = prefix + dump[:kept_chars]
+    else:
+        return _bounded_scrubbed_output(scrubbed, limit)
+    clipped, line_dropped = _clip_output_lines(excerpt)
+    return clipped, dropped + line_dropped
 
 
 def _live_output_paths(home: str, identifier: str) -> tuple[Path, Path, str, str]:
@@ -7824,6 +7909,10 @@ class RepoProjectTests:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
                     killed_signal = _test_killed_signal(result)
+                    diagnostics = (
+                        _failure_diagnostics(result.stdout, result.stderr, scrubber)
+                        if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
+                    )
                     summaries = setup_summaries if leg.is_setup else leg_summaries
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -7836,6 +7925,7 @@ class RepoProjectTests:
                         ).get("failing", [])[:_RETURN_FAILING_NODES],
                         "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
                         "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
+                        "diagnostics": diagnostics,
                         "signal": killed_signal,
                     })
                     if result.exit_code != 0 or result.timed_out or result.output_overflow:
@@ -7861,6 +7951,7 @@ class RepoProjectTests:
             "suite": suite_name,
             "timeout_s": limit,
             "ci_gated": leg.ci_gated,
+            "diagnostics": diagnostics,
             "output_limited": result.output_overflow or bool(stdout_return_dropped or stderr_return_dropped),
             "stdout_dropped_bytes": result.stdout_dropped_bytes,
             "stderr_dropped_bytes": result.stderr_dropped_bytes,
@@ -8826,6 +8917,7 @@ async def _repo_test_unlocked(
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
                 "ci_gated": result["ci_gated"],
+                "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
                     "The summary lists failing node ids. Prefer reading the lease's test source "

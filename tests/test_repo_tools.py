@@ -63,6 +63,7 @@ from mimir_cultivate.repository import (
     RepoProjectTests,
     _safe_output,
     _safe_stderr_output,
+    _failure_diagnostics,
     _validated_selectors,
     _configured_command,
 )
@@ -4273,7 +4274,10 @@ async def test_frontend_result_preserves_bounded_failure_reporting(
     monkeypatch.setattr("mimir_cultivate.repository.shutil.which", lambda *a, **k: "/usr/bin/true")
 
     async def runner(*args, **kwargs):
-        return CollectedExecutionResult(exit_code, b"x" * 9000, b"e" * 5000, timed_out, overflow, 0, 0)
+        return CollectedExecutionResult(
+            exit_code, (b"x" * 99 + b"\n") * 90, (b"e" * 49 + b"\n") * 100,
+            timed_out, overflow, 0, 0,
+        )
 
     result = await RepoProjectTests(state, runner=runner, checkout_factory=_test_checkout_factory).execute(suite="frontend")
     assert not result.ok and result.code == code and result.suite == "frontend"
@@ -4307,7 +4311,7 @@ async def test_project_test_output_overflow_verdict_and_accounting(
 
     async def runner(*args, **kwargs):
         return CollectedExecutionResult(
-            exit_code, b"x" * 9000, b"e" * 5000, timed_out, overflow,
+            exit_code, (b"x" * 99 + b"\n") * 90, (b"e" * 49 + b"\n") * 100, timed_out, overflow,
             stdout_dropped, stderr_dropped,
         )
 
@@ -4348,8 +4352,8 @@ async def test_project_test_long_pytest_output_keeps_footer_and_validated_failur
         "FAILED tests/test_results.py::test_other - AssertionError\n"
         "2 failed, 21 passed in 19.42s\n"
     )
-    stdout = ("pytest session\n" + "." * 25_000 + "\n" + footer).encode()
-    stderr = ("stderr opening\n" + "e" * 7_000 + "\nstderr ending\n").encode()
+    stdout = ("pytest session\n" + ("." * 99 + "\n") * 250 + footer).encode()
+    stderr = ("stderr opening\n" + ("e" * 99 + "\n") * 70 + "\nstderr ending\n").encode()
 
     async def runner(*args, **kwargs):
         return CollectedExecutionResult(1, stdout, stderr, False, False, 0, 0)
@@ -4365,6 +4369,9 @@ async def test_project_test_long_pytest_output_keeps_footer_and_validated_failur
     assert result.failing_node_ids == [
         "tests/test_results.py::test_broken", "tests/test_results.py::test_other",
     ]
+    assert "FAILED tests/test_results.py::test_broken" in result.diagnostics
+    assert result.legs[0]["failing_node_ids"] == result.failing_node_ids
+    assert result.legs[0]["diagnostics"] == result.diagnostics
     assert result.pytest_summary == {
         "passed": 21, "failed": 2, "errors": 0, "skipped": 0, "duration": "19.42s",
     }
@@ -4377,6 +4384,148 @@ async def test_project_test_long_pytest_output_keeps_footer_and_validated_failur
         assert f"…[{dropped} bytes omitted]…" in excerpt
     assert result.stderr.startswith("stderr opening\n")
     assert result.stderr.endswith("\nstderr ending\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
+    repo_tools, tmp_path, monkeypatch, stream,
+):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    diagnostic = "error: linking with `cc` failed: exit status: 1"
+    secret = "private-diagnostic-value"
+    output = (
+        "compiling dependency\n" * 200
+        + diagnostic + "\n  = note: undefined reference to `missing_symbol`\n"
+        + f"  context {secret} {state.checkout_lease.path}\n"
+        + '  linker command: "cc" ' + " -L native=target/debug/build/dependency/out" * 500
+        + " (exit status: 2)\nerror: could not compile example\n"
+    ).encode()
+    assert len(output) > 20_000
+
+    async def runner(*args, **kwargs):
+        kwargs["scrubber"].add_scalar(secret)
+        return CollectedExecutionResult(
+            101, output if stream == "stdout" else b"",
+            output if stream == "stderr" else b"", False, False, 0, 0,
+        )
+
+    from mimir_cultivate import repository as repo_module
+
+    real = RepoProjectTests
+    monkeypatch.setattr(repo_module, "_state", lambda *args: state)
+    monkeypatch.setattr(repo_module, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    report = await repo_module.repo_test.coroutine(
+        "owner/repo", 7, ("tracked.txt",), include_output=True,
+    )
+    assert report["code"] == "tests_failed"
+    assert diagnostic in report["diagnostics"]
+    assert "= note: undefined reference" in report["diagnostics"]
+    assert "<redacted>" in report["diagnostics"]
+    assert len(report["diagnostics"].encode()) <= 8192
+    assert report["legs"][0]["diagnostics"] == report["diagnostics"]
+    assert secret not in json.dumps(report)
+    assert str(state.checkout_lease.path) not in json.dumps(report)
+    excerpt = report[stream]
+    assert diagnostic not in excerpt  # Outside the positional head/tail excerpt.
+    assert "bytes omitted" in excerpt
+    assert "(exit status: 2)" in excerpt
+    assert max(map(len, excerpt.splitlines())) <= 1000
+    assert report["legs"][0][stream] == excerpt
+    assert report["output_limited"]
+    assert report[f"{stream}_return_dropped_bytes"] > 0
+    assert report["stdout_dropped_bytes"] == report["stderr_dropped_bytes"] == 0
+    assert report["stdout_path"] == report["stderr_path"] == ""
+
+
+@pytest.mark.asyncio
+async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, monkeypatch):
+    from mimir_cultivate import repository as repo_module
+
+    state = repo_tools[-2]
+    monkeypatch.setattr(repo_module, "_state", lambda *args: state)
+    diagnostic = "E   AssertionError: expected green\n"
+
+    async def execute(self, selectors, *, suite):
+        return ProjectTestResult(
+            False, "tests_failed", 1, diagnostics=diagnostic,
+            failure_summary={"failing": ["tests/test_case.py::test_case"]},
+        )
+
+    monkeypatch.setattr(repo_module.RepoProjectTests, "execute", execute)
+    result = await repo_module.repo_test.coroutine("owner/repo", 7)
+    assert result["summary"]["failing"] == ["tests/test_case.py::test_case"]
+    assert result["diagnostics"] == diagnostic
+
+
+@pytest.mark.parametrize("marker", [
+    "error: linking with `cc` failed", "error[E0425]: missing value",
+    "  = note: details", "undefined reference to symbol", "/usr/bin/ld: missing",
+    "linker failed", "thread 'main' panicked at file.rs:1",
+    "E   AssertionError", "FAILED tests/test_example.py::test_case",
+    "not ok 1 - example", "TypeError: example",
+])
+def test_repo_test_diagnostics_markers_and_context(marker):
+    scrubber = SensitiveMaterialScrubber(home=None)
+    output = ("noise\n" * 2000 + marker + "\ncontext one\ncontext two\nunrelated\n").encode()
+    diagnostics = _failure_diagnostics(output, b"", scrubber)
+    assert diagnostics == marker + "\ncontext one\ncontext two\n"
+
+
+def test_repo_test_diagnostics_are_bounded_and_scrub_before_selection():
+    scrubber = SensitiveMaterialScrubber(home=None)
+    secret = "first-secret-line\nsecond-secret-line"
+    scrubber.add_scalar(secret)
+    diagnostics = _failure_diagnostics(
+        b"", ("Error: " + secret + "\n" + ("Error: " + "ø" * 2000 + "\n") * 100).encode(),
+        scrubber,
+    )
+    assert "first-secret" not in diagnostics and "second-secret" not in diagnostics
+    assert "<redacted>" in diagnostics
+    assert len(diagnostics.encode()) <= 8192
+    assert max(map(len, diagnostics.splitlines())) <= 1000
+    assert diagnostics.count("Error:") < 100
+    assert _failure_diagnostics(b"ordinary output\n", b"", scrubber) == ""
+
+
+def test_repo_test_diagnostics_redact_token_shapes():
+    token = "ghp_diagnosticFixture123456789"
+    diagnostics = _failure_diagnostics(
+        f"Error: authentication failed for {token}\n".encode(), b"",
+        SensitiveMaterialScrubber(home=None),
+    )
+    assert token not in diagnostics
+    assert "[REDACTED]" in diagnostics
+
+
+def test_repo_test_diagnostics_match_limit_and_ansi():
+    output = "".join(f"\x1b[31merror[E0425]: missing {index}\x1b[0m\n" for index in range(50))
+    diagnostics = _failure_diagnostics(output.encode(), b"", SensitiveMaterialScrubber(home=None))
+    # Twenty matches and the last match's two following context lines.
+    assert diagnostics.count("error[E0425]") == 22
+    assert "\x1b" not in diagnostics
+    assert "missing 22\n" not in diagnostics
+
+
+@pytest.mark.parametrize("safe_output", [_safe_output, _safe_stderr_output])
+@pytest.mark.parametrize("length", [1000, 1001, 2000, 20000])
+def test_repo_test_output_clips_lines_and_counts_utf8_bytes(safe_output, length):
+    scrubber = SensitiveMaterialScrubber(home=None)
+    source = ("opening\r\n" + "ø" * length + "\nend\n").encode()
+    excerpt, dropped = safe_output(source, scrubber, 8000)
+    assert excerpt.startswith("opening\r\n") and excerpt.endswith("\nend\n")
+    assert max(map(len, excerpt.splitlines())) <= 1000
+    if length == 1000:
+        assert excerpt == source.decode() and dropped == 0
+        return
+    marker = f"…[{dropped} bytes omitted]…"
+    assert marker in excerpt
+    assert dropped == len(source) - len(excerpt.encode()) + len(marker.encode())
 
 
 @pytest.mark.asyncio
@@ -4405,6 +4554,8 @@ async def test_project_test_short_output_and_missing_summary(
     assert result.output_limited is False
     assert result.stdout_return_dropped_bytes == result.stderr_return_dropped_bytes == 0
     assert result.pytest_summary == expected
+    if result.ok:
+        assert result.diagnostics == result.legs[0]["diagnostics"] == ""
 
 
 @pytest.mark.asyncio
@@ -4800,7 +4951,7 @@ def test_bounded_output_counts_scrubbed_utf8_bytes_and_keeps_both_ends() -> None
     scrubber = SensitiveMaterialScrubber(home=None)
     secret = "https://user:password@example.invalid/path"
     scrubber.add_scalar(secret)
-    payload = ("opening " + secret + "\n" + "ø" * 9_000 + "\nlast line\n").encode()
+    payload = ("opening " + secret + "\n" + ("ø" * 99 + "\n") * 90 + "\nlast line\n").encode()
     excerpt, dropped = _safe_output(payload, scrubber, 8_000)
     assert len(excerpt) <= 8_000
     assert excerpt.startswith("opening <redacted>\n")
