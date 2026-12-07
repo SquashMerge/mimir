@@ -15,6 +15,143 @@ from mimir.models import AgentEvent, AuthContext, InformationFlowLabels, SourceL
 from mimir.repo_test_jobs import RepoTestJobRegistry
 
 
+def _live_logs(home, *, owner=None, worker=None):
+    import uuid
+    from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT
+
+    worker = worker or str(uuid.uuid4())
+    root = home / LIVE_OUTPUT_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    paths = tuple(
+        root / f"repo-test-{owner + '-' if owner else ''}{worker}.{stream}.log"
+        for stream in ("stdout", "stderr")
+    )
+    for path in paths:
+        path.write_text("retained output")
+    return worker, paths
+
+
+def test_repo_test_output_sweep_removes_old_logs_only(tmp_path, monkeypatch):
+    import os
+    from mimir import repo_test_jobs
+
+    now = 2_000_000_000
+    monkeypatch.setattr(repo_test_jobs.time, "time", lambda: now)
+    _, old = _live_logs(tmp_path)
+    _, recent = _live_logs(tmp_path, owner="a" * 32)
+    unrelated = old[0].parent / "other-transcript.log"
+    malformed = old[0].parent / "repo-test-not-a-worker.stdout.log"
+    for path in (*old, unrelated, malformed):
+        if path in (unrelated, malformed):
+            path.write_text("unrelated")
+        os.utime(path, (now - 86401, now - 86401))
+    for path in recent:
+        os.utime(path, (now - 86399, now - 86399))
+    # Registry startup sweeps orphaned logs even with no job records.
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    RepoTestJobRegistry(tmp_path / "jobs", AsyncMock())
+    assert all(not path.exists() for path in old)
+    assert all(path.exists() for path in (*recent, unrelated, malformed))
+    monkeypatch.setattr(repo_test_jobs.time, "time", lambda: now + 2)
+    repo_test_jobs.sweep_repo_test_outputs(tmp_path)
+    assert all(not path.exists() for path in recent)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_job_prune_removes_exact_worker_logs(tmp_path, monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    worker, logs = _live_logs(tmp_path, owner="a" * 32)
+    _, other = _live_logs(tmp_path, owner="a" * 32)
+
+    async def run(job):
+        registry.save(job, workers=[worker])
+        return {"ok": False}
+
+    queued = enqueue(registry, run)
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    record_path = registry.directory / f"{job.job_id}.json"
+    old = time.time() - 8 * 86400
+    os.utime(record_path, (old, old))
+    registry.prune()
+    assert job.job_id not in registry.jobs
+    assert not record_path.exists()
+    # Fresh logs are reclaimed by job pruning, not by the age sweep.
+    assert all(not path.exists() for path in logs)
+    assert all(path.exists() for path in other)
+
+
+@pytest.mark.parametrize("component", ["state", "worklink", "transcripts"])
+def test_repo_test_output_cleanup_refuses_linked_root(tmp_path, component):
+    from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT, sweep_repo_test_outputs
+    import os
+
+    outside = tmp_path / "outside"
+    _, logs = _live_logs(outside)
+    for path in logs:
+        os.utime(path, (1, 1))
+    home = tmp_path / "home"
+    parts = LIVE_OUTPUT_ROOT.parts
+    index = parts.index(component)
+    parent = home.joinpath(*parts[:index])
+    parent.mkdir(parents=True, exist_ok=True)
+    (parent / component).symlink_to(outside.joinpath(*parts[:index + 1]), target_is_directory=True)
+    sweep_repo_test_outputs(home)
+    assert all(path.exists() for path in logs)
+
+
+def test_repo_test_output_cleanup_selects_exact_owner_or_worker(tmp_path):
+    from mimir.repo_test_jobs import remove_repo_test_outputs
+
+    _, first = _live_logs(tmp_path, owner="a" * 32)
+    worker, second = _live_logs(tmp_path, owner="b" * 32)
+    _, legacy = _live_logs(tmp_path)
+    remove_repo_test_outputs(tmp_path, owner="c" * 32)
+    remove_repo_test_outputs(tmp_path)
+    assert all(path.exists() for path in (*first, *second, *legacy))
+    remove_repo_test_outputs(tmp_path, owner="a" * 32)
+    assert all(not path.exists() for path in first)
+    assert all(path.exists() for path in (*second, *legacy))
+    remove_repo_test_outputs(tmp_path, workers=(worker,))
+    assert all(not path.exists() for path in second)
+    assert all(path.exists() for path in legacy)
+
+
+@pytest.mark.parametrize("guard", ["owner", "missing_owner", "worker", "filename", "linked_root"])
+def test_repo_test_output_cleanup_guard_mutations_are_killed(tmp_path, monkeypatch, guard):
+    import inspect
+    from mimir import repo_test_jobs
+
+    function = (
+        "remove_repo_test_outputs" if guard in {"owner", "missing_owner", "worker"}
+        else "_remove_live_outputs"
+    )
+    before, after = {
+        "owner": ('match["owner"] == owner', "True"),
+        "missing_owner": ("owner is not None and ", ""),
+        "worker": ('match["worker"] in workers', "True"),
+        "filename": ("if match is not None:", "if True:"),
+        "linked_root": (" | os.O_NOFOLLOW", ""),
+    }[guard]
+    source = inspect.getsource(getattr(repo_test_jobs, function))
+    assert before in source
+    namespace = dict(vars(repo_test_jobs))
+    exec(source.replace(before, after), namespace)
+    monkeypatch.setattr(repo_test_jobs, function, namespace[function])
+    # Each permissive mutant must fail an ordinary behavioral assertion.
+    with pytest.raises(AssertionError):
+        if guard == "filename":
+            test_repo_test_output_sweep_removes_old_logs_only(tmp_path, monkeypatch)
+        elif guard == "linked_root":
+            test_repo_test_output_cleanup_refuses_linked_root(tmp_path, "transcripts")
+        else:
+            test_repo_test_output_cleanup_selects_exact_owner_or_worker(tmp_path)
+
+
 def auth_context(channel_id="repo-test-channel"):
     return AuthContext(
         channel_id=channel_id, principal="alice", canonical_principal="alice",

@@ -4440,7 +4440,19 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
     assert report["output_limited"]
     assert report[f"{stream}_return_dropped_bytes"] > 0
     assert report["stdout_dropped_bytes"] == report["stderr_dropped_bytes"] == 0
-    assert report["stdout_path"] == report["stderr_path"] == ""
+    for name in ("stdout", "stderr"):
+        path = home / report[f"{name}_path"]
+        assert path.is_file()
+        assert report["legs"][0][f"{name}_path"] == report[f"{name}_path"]
+        content = path.read_text()
+        if name == stream:
+            assert diagnostic in content
+            assert "missing_symbol" in content
+            assert len(content) > 20_000  # Not the clipped tool excerpt.
+            assert "<redacted>" in content
+        assert secret not in content
+        assert str(state.checkout_lease.path) not in content
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.asyncio
@@ -4454,6 +4466,9 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(
             False, "tests_failed", 1, diagnostics=diagnostic,
+            stdout_path="state/worklink/transcripts/output.stdout.log",
+            stderr_path="state/worklink/transcripts/output.stderr.log",
+            legs=({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},),
             failure_summary={"failing": ["tests/test_case.py::test_case"]},
         )
 
@@ -4461,6 +4476,9 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     result = await repo_module.repo_test.coroutine("owner/repo", 7)
     assert result["summary"]["failing"] == ["tests/test_case.py::test_case"]
     assert result["diagnostics"] == diagnostic
+    assert result["stdout_path"] == "state/worklink/transcripts/output.stdout.log"
+    assert result["stderr_path"] == "state/worklink/transcripts/output.stderr.log"
+    assert result["legs"] == ({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},)
 
 
 @pytest.mark.parametrize("marker", [
@@ -5076,7 +5094,196 @@ async def test_project_test_fast_run_removes_live_output_files(
     assert result.ok is True
     assert result.stdout == "one passed"
     assert result.stdout_path == result.stderr_path == ""
+    assert result.legs[0]["stdout_path"] == result.legs[0]["stderr_path"] == ""
     assert written and all(not path.exists() for path in written)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "timeout", "overflow", "killed", "setup"])
+async def test_repo_test_failed_leg_retains_full_scrubbed_output(
+    repo_tools, tmp_path, monkeypatch, outcome,
+):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    if outcome == "setup":
+        _configure_test_suites(home, state, test_suites=[{
+            "name": "unit", "command": "/usr/bin/true", "default": True,
+            "setup": [{"name": "prepare", "command": "/usr/bin/true"}],
+        }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    secret = "retained-private-value"
+    token = "ghp_" + "A" * 36
+    payload = (
+        f"error: early failure {secret} {token}\n" + "later output\n" * 2000
+    ).encode()
+    observed = []
+
+    async def runner(*args, **kwargs):
+        kwargs["scrubber"].add_scalar(secret)
+        # Simulate a sink containing raw output: retention must replace it.
+        for stream in ("stdout", "stderr"):
+            path = kwargs[f"{stream}_path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            observed.append(path)
+        return CollectedExecutionResult(
+            None if outcome == "timeout" else (0 if outcome == "overflow" else
+                                               -signal.SIGKILL if outcome == "killed" else 1),
+            payload, payload, outcome == "timeout", outcome == "overflow", 0, 0,
+        )
+
+    report = await RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(() if outcome == "setup" else ("tracked.txt",))
+    assert not report.ok
+    summaries = report.setup if outcome == "setup" else report.legs
+    from mimir.readonly_backend import WriteGuardBackend
+
+    backend = WriteGuardBackend(home, writable_dirs=["state"], guard_outside_root=True)
+    for stream in ("stdout", "stderr"):
+        relative = getattr(report, f"{stream}_path")
+        assert relative and not Path(relative).is_absolute()
+        assert summaries[0][f"{stream}_path"] == relative
+        content = (home / relative).read_text()
+        assert content.startswith("error: early failure ")
+        assert content.endswith("later output\n")
+        assert len(content) > 20_000
+        assert secret not in content and token not in content
+        assert "<redacted>" in content and "[REDACTED]" in content
+        virtual = "/" + relative
+        read = backend.read(virtual, limit=1)
+        assert read.error is None
+        assert "error: early failure" in read.file_data["content"]
+        assert backend.grep("early failure", path=virtual).matches
+    assert all(path.exists() for path in observed)
+    # Actual owning-lease cleanup removes these logs, but not another lease's.
+    from mimir_cultivate import repository as repo_module
+    other = repo_module._live_output_paths(str(home), str(uuid.uuid4()), uuid.uuid4().hex)[0]
+    other.write_text("another lease")
+    original = state.checkout_lease
+    renewed = recover_pr_checkout_lease(
+        original.path, state.action_scope, owner=original.owner,
+        lease_root=original.lease_root, review_state=state,
+    )
+    assert renewed.recovery_id != original.recovery_id
+    cleanup_pr_checkout_lease(renewed, review_state=state)
+    assert all(not path.exists() for path in observed)
+    assert other.read_text() == "another lease"
+
+
+@pytest.mark.parametrize("dropped,limit,size", [(0, 128, 500), (20, 128, 10), (20, 10, 500)])
+def test_repo_test_retained_output_is_bounded(tmp_path, dropped, limit, size):
+    from mimir_cultivate.repository import _retain_live_output
+
+    path = tmp_path / "logs" / "output.log"
+    _retain_live_output(
+        path, ("early error\n" + "é" * size).encode(),
+        SensitiveMaterialScrubber(home=None), limit, dropped,
+    )
+    value = path.read_bytes()
+    assert len(value) <= limit
+    value.decode("utf-8")
+    assert b"[output truncated" in value or limit < 20
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_repo_test_retention_refuses_linked_parent_and_replaces_linked_file(tmp_path):
+    from mimir_cultivate.repository import _retain_live_output
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(outside, target_is_directory=True)
+    scrubber = SensitiveMaterialScrubber(home=None)
+    with pytest.raises(OSError):
+        _retain_live_output(linked / "output.log", b"safe", scrubber, 128, 0)
+    assert not (outside / "output.log").exists()
+    target = outside / "target"
+    target.write_bytes(b"untouched")
+    destination = tmp_path / "output.log"
+    destination.symlink_to(target)
+    _retain_live_output(destination, b"safe", scrubber, 128, 0)
+    assert not destination.is_symlink()
+    assert destination.read_bytes() == b"safe"
+    assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.asyncio
+async def test_repo_test_passing_leg_removed_before_failed_leg_is_retained(
+    repo_tools, tmp_path, monkeypatch,
+):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "unit", "default": True,
+        "legs": [{"name": name, "command": "/usr/bin/true"} for name in ("first", "second")],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    calls = []
+
+    async def runner(*args, **kwargs):
+        paths = (kwargs["stdout_path"], kwargs["stderr_path"])
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"early error\n")
+        calls.append(paths)
+        return CollectedExecutionResult(len(calls) - 1, b"early error\n", b"", False, False, 0, 0)
+
+    result = await RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert result.failed_leg == "second"
+    assert all(not path.exists() for path in calls[0])
+    assert all(path.exists() for path in calls[1])
+    assert result.legs[0]["stdout_path"] == result.legs[0]["stderr_path"] == ""
+    assert result.legs[1]["stdout_path"] == result.stdout_path
+    assert (home / result.stdout_path).read_text() == "early error\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", [
+    "delete_failure", "scalar_scrub", "token_scrub", "linked_parent", "capture_bound", "dropped",
+])
+async def test_repo_test_output_retention_mutations_are_killed(
+    repo_tools, tmp_path, monkeypatch, guard,
+):
+    import inspect
+    import textwrap
+    from mimir_cultivate import repository as repo_module
+
+    if guard == "delete_failure":
+        owner = repo_module.RepoProjectTests
+        function = "_execute_prepared"
+        before, after = "if not keep_output:", "if True:"
+    else:
+        owner = repo_module
+        function = "_retain_live_output"
+        before, after = {
+            "scalar_scrub": ("scrubber.scrub_text(value)", 'value.decode("utf-8")'),
+            "token_scrub": ("redact_text(scrubber.scrub_text(value))", "scrubber.scrub_text(value)"),
+            "linked_parent": (" | os.O_NOFOLLOW)", ")"),
+            "capture_bound": ("if dropped or len(scrubbed) > limit:", "if False:"),
+            "dropped": ("if dropped or len(scrubbed) > limit:", "if len(scrubbed) > limit:"),
+        }[guard]
+    source = textwrap.dedent(inspect.getsource(getattr(owner, function)))
+    assert before in source
+    namespace = dict(vars(repo_module))
+    exec(source.replace(before, after), namespace)
+    monkeypatch.setattr(owner, function, namespace[function])
+    if guard == "linked_parent":
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            test_repo_test_retention_refuses_linked_parent_and_replaces_linked_file(tmp_path)
+    elif guard in {"capture_bound", "dropped"}:
+        with pytest.raises(AssertionError):
+            test_repo_test_retained_output_is_bounded(
+                tmp_path, 20, 128, 500 if guard == "capture_bound" else 10,
+            )
+    else:
+        with pytest.raises((AssertionError, FileNotFoundError)):
+            await test_repo_test_failed_leg_retains_full_scrubbed_output(
+                repo_tools, tmp_path, monkeypatch, "failure",
+            )
 
 
 @pytest.mark.asyncio
