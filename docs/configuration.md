@@ -794,6 +794,7 @@ Each repository can declare `test_suites` (default `[]`) in
 | `legs` | list[leg] | one of `command` or `legs` required | Ordered list of 1–4 named legs; stops at the first failed leg. Each leg's `command` is shell-free. |
 | `setup` | list[step] | `[]` | Up to four named shell-free commands run before the legs, without selectors. Each has its own 1800-second bound, separate from the test budget. |
 | `timeout_s` | int | `1800` | Shared run-only budget for this suite's legs, 60–10800 seconds inclusive. Booleans, strings and fractional values are rejected. Lease waiting and kill grace add on top. |
+| `tier` | str | `medium` | Local compile scheduler weight: `medium` takes 1 of 2 slots; `large` takes both. Focused Rust runs hold these slots across setup and all test legs. |
 | `ci_gated` | bool | `false` | Operator assertion that hosted CI covers the same lane; labels the local run advisory. Not a publication authorization or a test pass. |
 | `default` | bool | `false` | Select this suite when neither a suite name nor selectors are supplied. At most one suite may set `default: true`. |
 | `selector_prefixes` | list[str] | `[]` | Non-empty literal prefixes used to route selector paths to this suite. |
@@ -868,6 +869,27 @@ is incomplete validation, not a test failure or permission to publish.
 More than four legs is a
 `test_config_invalid` refusal before execution. The single-`command` form
 retains its existing behavior.
+
+For large Rust crates with memory-intensive compiles, set `tier: large` on the
+focused suite to serialize it against other local builder/focused jobs:
+
+```yaml
+test_suites:
+  - name: focused
+    command: cargo test
+    selector_suffixes: [.rs]
+    tier: large
+```
+
+This is a concurrency knob, not a memory reservation. The local scheduler and
+host heavy lease are independent; other builds can still overlap. Repository
+tools and Worklink heavy jobs report `oom_killed` when the controller-visible
+cgroup v2 `memory.events` counter increases during execution. This is
+container-wide evidence of memory exhaustion, not attribution to that job.
+Missing/unreadable counters are unknown and add no field. Re-run once capacity
+frees or reduce parallelism. The sccache wrapper reports signal statuses (254 or
+negative signals without compiler JSON diagnostics) as
+`worklink_sccache_compiler_signal`, without retrying the compile.
 
 For a slow lint lane, for example:
 

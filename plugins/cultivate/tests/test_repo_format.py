@@ -132,6 +132,30 @@ async def test_repo_format_applies_in_lease_without_staging_or_committing(
     assert _git(state.root, "status", "--porcelain") == "M tracked.txt"
 
 
+@pytest.mark.parametrize("delta", [0, 2])
+async def test_repo_format_oom(tmp_path, monkeypatch, memory_events, delta):
+    from mimir_cultivate import oom
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    configure(tmp_path, monkeypatch, scope)
+    before = (Path(state.root) / "tracked.txt").read_bytes()
+
+    async def runner(*args, **kwargs):
+        (Path(state.root) / "tracked.txt").write_text("partial formatting")
+        memory_events.write_text(f"oom_kill {3 + delta}\n")
+        return CollectedExecutionResult(101, b"", b"exit status: 254", False, False, 0, 0)
+
+    result = await repository._format_in_lease(state, auth_context=None, runner=runner)
+    assert not result["ok"] and result["reverted"]
+    assert (Path(state.root) / "tracked.txt").read_bytes() == before
+    if delta:
+        assert result["oom_killed"] == delta
+        assert result["diagnostics"] == result["summary"] == oom.OOM_DIAGNOSTIC
+        assert result["remediation_guidance"] == oom.OOM_REMEDIATION
+    else:
+        assert "oom_killed" not in result
+
+
 @pytest.mark.parametrize("draft", ["unstaged", "staged", "committed", "committed_then_merge"])
 @pytest.mark.parametrize("added", [True, False], ids=["added", "modified"])
 @pytest.mark.asyncio

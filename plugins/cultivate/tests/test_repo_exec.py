@@ -116,6 +116,29 @@ async def invoke(live, argv=("true",), timeout_s=300, heavy=False):
     )
 
 
+@pytest.mark.parametrize("delta", [0, 2])
+@pytest.mark.parametrize("exit_code", [0, 101])
+async def test_repo_exec_oom(live_exec, monkeypatch, memory_events, delta, exit_code):
+    from mimir_cultivate import oom
+
+    async def transport(*args, **kwargs):
+        memory_events.write_text(f"oom_kill {3 + delta}\n")
+        return contained_execution.CollectedExecutionResult(
+            exit_code, b"", b"exit status: 254", False, False, 0, 0,
+        )
+
+    monkeypatch.setattr(repository, "execute_contained", transport)
+    result = await invoke(live_exec)
+    assert result["ok"] is (exit_code == 0)
+    assert result["returncode"] == exit_code
+    if delta:
+        assert result["oom_killed"] == delta
+        assert result["diagnostics"] == result["summary"] == oom.OOM_DIAGNOSTIC
+        assert result["remediation_guidance"] == oom.OOM_REMEDIATION
+    else:
+        assert "oom_killed" not in result
+
+
 @pytest.fixture
 def review_exec(live_exec, tmp_path, monkeypatch):
     live = live_exec

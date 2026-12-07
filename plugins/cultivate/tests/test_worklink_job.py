@@ -950,6 +950,38 @@ async def check_cleanup_guard(tmp_path, monkeypatch):
         await service.close_jobs()
 
 
+@pytest.mark.parametrize("delta", [0, 2])
+async def test_worklink_job_failed_build_oom(tmp_path, monkeypatch, memory_events, delta):
+    from mimir_cultivate import oom
+
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path,
+                              environment={}, token="own")
+    output = asyncio.StreamReader()
+    output.feed_eof()
+    process = SimpleNamespace(returncode=101, stdout=output, wait=AsyncMock(return_value=101))
+
+    async def spawn(*args, **kwargs):
+        memory_events.write_text(f"oom_kill {3 + delta}\n")
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(jobs, "LocalJobSlot", lambda *args: SimpleNamespace(
+        acquire=AsyncMock(), close=Mock()))
+    monkeypatch.setattr(jobs, "terminate_descendants", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "command_descendants", lambda: [])
+    monkeypatch.setattr(os, "waitpid", lambda *_: (0, 0))
+    job = jobs.Job("unit", ["cargo", "build"], tmp_path, "medium")
+    await service.run(job)
+    result = service.result(job)
+    assert result["state"] == "done" and result["exit_code"] == 101
+    if delta:
+        assert job.oom_killed == result["oom_killed"] == delta
+        assert result["summary"] == result["diagnostics"] == oom.OOM_DIAGNOSTIC
+        assert result["remediation_guidance"] == oom.OOM_REMEDIATION
+    else:
+        assert "oom_killed" not in result
+
+
 async def test_worklink_job_unverified_cleanup_retains_lease(tmp_path, monkeypatch):
     await check_cleanup_guard(tmp_path, monkeypatch)
 
