@@ -2459,7 +2459,7 @@ def test_executor_requires_positive_integer_issue_and_attempt(
 
 
 def test_executor_authenticates_mimir_peer_before_dispatch(monkeypatch, tmp_path: Path) -> None:
-    dispatched: list[object] = []
+    threads = Mock()
     responses: list[dict[str, object]] = []
 
     class Connection:
@@ -2477,6 +2477,8 @@ def test_executor_authenticates_mimir_peer_before_dispatch(monkeypatch, tmp_path
     connection = Connection()
 
     class Listener:
+        accepted = False
+
         def bind(self, path: str) -> None:
             pass
 
@@ -2484,7 +2486,8 @@ def test_executor_authenticates_mimir_peer_before_dispatch(monkeypatch, tmp_path
             pass
 
         def accept(self) -> tuple[Connection, None]:
-            if not connection.closed:
+            if not self.accepted:
+                self.accepted = True
                 return connection, None
             raise RuntimeError("stop")
 
@@ -2498,11 +2501,16 @@ def test_executor_authenticates_mimir_peer_before_dispatch(monkeypatch, tmp_path
     monkeypatch.setattr(worker_exec, "HOME_ROOT", tmp_path / "homes")
     monkeypatch.setattr(worker_exec.os, "chown", lambda *args: None)
     monkeypatch.setattr(worker_exec.os, "chmod", lambda *args: None)
-    monkeypatch.setattr(worker_exec.threading, "Thread", lambda *args, **kwargs: dispatched.append((args, kwargs)))
+    monkeypatch.setattr(worker_exec.threading, "Thread", threads)
     with pytest.raises(RuntimeError, match="stop"):
         worker_exec.serve(tmp_path / "socket")
     assert connection.closed
-    assert dispatched == []
+    # The maintenance thread starts independently of peer authentication, but
+    # an unauthorized connection must never get a dispatch thread.
+    assert threads.call_args_list == [
+        call(target=worker_exec._repo_test_execution_sweeper, daemon=True),
+    ]
+    threads.return_value.start.assert_called_once_with()
     assert responses == [{
         "id": None,
         "error": "worker executor refused peer uid 999; required mimir uid is 1001",
