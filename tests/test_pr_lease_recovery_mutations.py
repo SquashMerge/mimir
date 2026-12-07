@@ -1,4 +1,4 @@
-"""Discriminating fail-closed mutations, in memory; never edit installed sources.
+"""Discriminating recovery-policy and fail-closed mutations, in memory.
 
 Each mutant must make its ordinary regression test fail. monkeypatch restores
 the original function after each case, including when the mutation survives.
@@ -36,12 +36,21 @@ _MUTATIONS = [
      "elif False:", "divergence", "advanced_sibling"),
     ("_restore_reclaimed_bundles", "if actual != sha:", "if False:",
      "artifact", "head"),
-    ("_restore_reclaimed_bundles", "if len(eligible) > 1:",
-     "if False:", "multiple", None),
-    # Distinct artifacts remain ambiguous even when they advertise one tip.
-    ("_restore_reclaimed_bundles", "if len(eligible) > 1:",
-     'if len({record["head"] for _, record in eligible}) > 1:',
+    ("_restore_reclaimed_bundles",
+     'record["head"] != other_head and ancestor(record["head"], other_head)',
+     "False", "multiple", "linear"),
+    ("_restore_reclaimed_bundles", "reverse=True", "reverse=False", "multiple", "divergent"),
+    ("_restore_reclaimed_bundles", '**other_record, "superseded_by": bundle.stem,',
+     "**other_record,", "multiple", "divergent"),
+    ("_restore_reclaimed_bundles", "if not eligible:",
+     "if not eligible or len(eligible) > 1:",
      "duplicate", None),
+    ("_restore_reclaimed_bundles", 'if bundle_id is None and record.get("superseded_by"):',
+     "if False:", "superseded", None),
+    ("_restore_reclaimed_bundles", 'if bundle_id is None and record.get("superseded_by"):',
+     'if record.get("superseded_by"):', "superseded", None),
+    ("_restore_reclaimed_bundles", "if result.returncode not in {0, 1}:",
+     "if False:", "target", "ancestry_error"),
     ("_recovery_scope_matches", 'scope.event_type in {"pr_ci_failure", "pr_changes_requested_stale"}',
      "True", "review_head", None),
     ("_assert_unverified_recovery_operator", "os.getuid() != 0 or ", "",
@@ -143,11 +152,19 @@ def test_recovery_guard_mutant_is_killed(
         elif regression == "local_candidate":
             cases.test_recovery_bundle_does_not_replace_another_local_candidate(tmp_path)
         elif regression == "multiple":
-            cases.test_recovery_bundle_multiple_candidates_require_operator_selection(tmp_path)
+            cases.test_recovery_bundle_multiple_candidates_restore_newest_tip(
+                tmp_path, monkeypatch, boundary,
+            )
         elif regression == "duplicate":
             cases.test_recovery_bundle_ordinary_scope_restore_shapes(
                 tmp_path, monkeypatch, "duplicate_bundle",
             )
+        elif regression == "superseded":
+            cases.test_recovery_bundle_superseded_skipped_but_operator_can_restore(
+                tmp_path, monkeypatch, capsys,
+            )
+        elif regression == "target":
+            cases.test_recovery_bundle_target_refusals(tmp_path, monkeypatch, boundary)
         elif regression == "artifact":
             cases.test_recovery_bundle_fail_closed_artifacts(tmp_path, boundary)
         elif regression == "operator":

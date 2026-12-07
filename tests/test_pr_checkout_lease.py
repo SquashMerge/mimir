@@ -1701,7 +1701,7 @@ def test_recovery_bundle_ordinary_scope_restore_shapes(
         monkeypatch.setattr("mimir_cultivate.repository._observe_current_pr_head",
                             lambda _: scope.observed_head_sha)
     elif shape == "duplicate_bundle":
-        # Even two identical tips require explicit operator selection.
+        # Identical tips restore once, retaining the other artifact.
         duplicate = artifact.with_name("duplicate.bundle")
         duplicate.write_bytes(artifact.read_bytes())
         record = json.loads(artifact.with_suffix(".json").read_text())
@@ -1711,8 +1711,10 @@ def test_recovery_bundle_ordinary_scope_restore_shapes(
     state = RepoReviewState(scope)
     auth = _recovery_auth(scope, state)
     auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
+    attested = []
 
     def attest(candidate):
+        attested.append(candidate.head_sha)
         verdict = pr_checkout_lease_attestation(auth, scope, candidate)
         if not verdict.ok:
             raise LeaseAttestationRefusal(verdict.reason)
@@ -1721,12 +1723,15 @@ def test_recovery_bundle_ordinary_scope_restore_shapes(
         scope, owner=scope.principal, lease_root=root, review_state=state, attest_resume=attest,
     )
     if shape == "duplicate_bundle":
-        assert candidates == ()
-        assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
-        assert len(state.checkout_recovery_notices) == 2
-        assert all(n["detail"] == "multiple_candidates" for n in state.checkout_recovery_notices)
-        assert all(not json.loads(p.with_suffix(".json").read_text())["consumed"]
-                   for p in (artifact, duplicate))
+        assert candidates == (head,)
+        assert _git(lease.path, "rev-parse", "HEAD") == head
+        assert attested == [head]
+        selected, other = sorted((artifact, duplicate), key=lambda p: p.stem, reverse=True)
+        notice, = state.checkout_recovery_notices
+        assert notice["reason"] == "recovery_bundle_superseded"
+        assert notice["bundle_id"] == other.stem and notice["superseded_by"] == selected.stem
+        assert json.loads(selected.with_suffix(".json").read_text())["consumed"]
+        assert json.loads(other.with_suffix(".json").read_text())["superseded_by"] == selected.stem
     else:
         assert candidates == (head,)
         assert _git(lease.path, "rev-parse", "HEAD") == head
@@ -2177,26 +2182,248 @@ def test_recovery_bundle_cli_reports_divergent_current_scope(tmp_path: Path) -> 
     assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
 
 
-def test_recovery_bundle_multiple_candidates_require_operator_selection(tmp_path: Path) -> None:
-    _repo, scope, root, first, head = _reclaimed_repair(tmp_path)
-    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
-    (lease.path / "other.txt").write_text("other candidate\n")
-    _git(lease.path, "add", "other.txt")
-    _git(lease.path, "commit", "-qm", "other candidate")
-    expired = _expire_lease(lease)
-    result, = reclaim_expired_pr_checkout_leases(
-        root, now=expired + timedelta(seconds=1), event_logger=lambda *_a, **_k: None,
-    )
+def _reclaimed_candidates(tmp_path: Path, shape: str, *, count: int = 3):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir_cultivate.repository import _metadata
+
+    _repo, scope, root, first, _head = _reclaimed_repair(tmp_path)
+    bundles = [first]
+    for index in range(count - 1):
+        lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+        lineage = {}
+        if shape == "linear":
+            previous = json.loads(bundles[-1].with_suffix(".json").read_text())
+            _git(lease.path, "fetch", str(bundles[-1]), scope.destination_ref)
+            _git(lease.path, "merge", "--ff-only", previous["head"])
+            lineage = previous["lease"]["lineage"]
+        (lease.path / f"other-{index}.txt").write_text(f"candidate {index}\n")
+        _git(lease.path, "add", f"other-{index}.txt")
+        _git(lease.path, "-c", f"user.name={DEFAULT_USER_NAME}",
+             "-c", f"user.email={DEFAULT_USER_EMAIL}", "commit", "-qm", f"candidate {index}")
+        head = _git(lease.path, "rev-parse", "HEAD")
+        lease = replace(lease, head_sha=head, lineage={**lineage, head: True})
+        (lease.path / ".git/mimir-pr-checkout-lease.json").write_text(json.dumps(_metadata(lease)))
+        expired = _expire_lease(lease)
+        result, = reclaim_expired_pr_checkout_leases(
+            root, now=expired + timedelta(seconds=1), event_logger=lambda *_a, **_k: None,
+        )
+        bundles.append(result.recovery_bundle)
+    # Deliberately disagree with artifact mtimes and creation order. Include an
+    # offset so lexicographic timestamp sorting would select the wrong bundle.
+    times = (["2026-12-07T12:00:00+00:00", "2026-12-07T11:00:00+00:00",
+              "2026-12-07T10:00:00+00:00"] if shape == "linear" else
+             ["2026-12-07T12:00:00+02:00", "2026-12-07T11:00:00+00:00",
+              "2026-12-07T10:30:00+00:00"])
+    for bundle, created_at in zip(bundles, times):
+        manifest = bundle.with_suffix(".json")
+        record = json.loads(manifest.read_text())
+        manifest.write_text(json.dumps({**record, "created_at": created_at}))
+    return scope, root, bundles
+
+
+@pytest.mark.parametrize("shape", ["linear", "divergent", "tie"])
+def test_recovery_bundle_multiple_candidates_restore_newest_tip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str,
+) -> None:
+    from mimir_cultivate.repository import list_pr_lease_recovery
+
+    scope, root, bundles = _reclaimed_candidates(tmp_path, shape)
+    selected = bundles[-1] if shape == "linear" else bundles[1]
+    if shape == "tie":
+        for bundle in bundles:
+            manifest = bundle.with_suffix(".json")
+            record = json.loads(manifest.read_text())
+            manifest.write_text(json.dumps({**record, "created_at": "2026-12-07T11:00:00+00:00"}))
+        selected = max(bundles, key=lambda p: p.stem)
+    records = {b.stem: json.loads(b.with_suffix(".json").read_text()) for b in bundles}
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync",
+                        lambda kind, **fields: events.append((kind, fields)))
     state = RepoReviewState(scope)
     fresh, candidates = acquire_pr_checkout_lease(
         scope, owner=scope.principal, lease_root=root, review_state=state,
     )
-    assert candidates == ()
-    assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
-    assert {notice["bundle_id"] for notice in state.checkout_recovery_notices} == {
-        first.stem, result.recovery_bundle.stem,
-    }
-    assert all(notice["detail"] == "multiple_candidates" for notice in state.checkout_recovery_notices)
+    head = records[selected.stem]["head"]
+    assert candidates == (head,)
+    assert _git(fresh.path, "rev-parse", "HEAD") == head
+    assert fresh.head_sha == state.git_expected_head == head
+    inventory = {entry["bundle_id"]: entry for entry in list_pr_lease_recovery(root)}
+    assert inventory[selected.stem]["status"] == "consumed"
+    notices = state.checkout_recovery_notices
+    assert len(notices) == 2
+    assert {n["bundle_id"] for n in notices} == {b.stem for b in bundles if b != selected}
+    for notice in notices:
+        other_id = notice["bundle_id"]
+        assert notice["reason"] == "recovery_bundle_superseded"
+        assert notice["head"] == records[other_id]["head"]
+        assert notice["superseded_by"] == selected.stem
+        assert f"mimir cultivate pr-lease recovery restore {other_id}" in notice["recovery"]
+        assert inventory[other_id]["status"] == "superseded"
+        assert inventory[other_id]["superseded_by"] == selected.stem
+        assert not json.loads((root / ".recovery" / f"{other_id}.json").read_text())["consumed"]
+    assert [fields for kind, fields in events if kind == "recovery_bundle_superseded"] == [
+        {"repository": scope.canonical_repo, "pull_request": scope.pr_number,
+         "scope_id": scope.scope_id, "candidates": [], **notice} for notice in notices
+    ]
+    assert sum(kind == "pr_checkout_lease_recovery_restored" for kind, _ in events) == 1
+    assert all(bundle.is_file() for bundle in bundles)
+
+
+@pytest.mark.parametrize("ordering", ["newer", "older", "tie_wins", "tie_loses"])
+def test_recovery_bundle_legacy_created_at_uses_mtime(
+    tmp_path: Path, ordering: str,
+) -> None:
+    import os
+    from mimir_cultivate.repository import list_pr_lease_recovery
+
+    scope, root, bundles = _reclaimed_candidates(tmp_path, "divergent", count=2)
+    # Exercise both tie outcomes independently of the randomly generated IDs.
+    bundles.sort(key=lambda bundle: bundle.stem)
+    legacy = bundles[1] if ordering == "tie_wins" else bundles[0]
+    modern, = [bundle for bundle in bundles if bundle != legacy]
+    timestamp = datetime(2026, 12, 7, 11, tzinfo=UTC)
+    offset = {"newer": 60, "older": -60, "tie_wins": 0, "tie_loses": 0}[ordering]
+    legacy_time = timestamp + timedelta(seconds=offset)
+    records = {}
+    for bundle in bundles:
+        manifest = bundle.with_suffix(".json")
+        record = json.loads(manifest.read_text())
+        if bundle == legacy:
+            record.pop("created_at")
+            mtime = legacy_time.timestamp()
+        else:
+            record["created_at"] = timestamp.isoformat()
+            # Modern metadata must win over a conflicting artifact mtime.
+            mtime = (timestamp + timedelta(days=1)).timestamp()
+        manifest.write_text(json.dumps(record))
+        os.utime(bundle, (mtime, mtime))
+        records[bundle] = record
+
+    inventory = {entry["bundle_id"]: entry for entry in list_pr_lease_recovery(root)}
+    assert inventory[legacy.stem]["created_at"] == legacy_time.isoformat()
+    assert inventory[modern.stem]["created_at"] == timestamp.isoformat()
+    selected = legacy if ordering in {"newer", "tie_wins"} else modern
+    other = modern if selected == legacy else legacy
+    state = RepoReviewState(scope)
+    fresh, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+    )
+    assert candidates == (records[selected]["head"],)
+    assert _git(fresh.path, "rev-parse", "HEAD") == records[selected]["head"]
+    assert fresh.head_sha == state.git_expected_head == records[selected]["head"]
+    notice, = state.checkout_recovery_notices
+    assert notice["reason"] == "recovery_bundle_superseded"
+    assert notice["bundle_id"] == other.stem
+    assert notice["superseded_by"] == selected.stem
+    assert json.loads(selected.with_suffix(".json").read_text())["consumed"]
+    assert json.loads(other.with_suffix(".json").read_text())["superseded_by"] == selected.stem
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+def test_recovery_bundle_superseded_skipped_but_operator_can_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    import argparse
+    from mimir_cultivate.repository import _metadata
+    from mimir_cultivate.setup import add_argparse, dispatch
+
+    scope, root, bundles = _reclaimed_candidates(tmp_path, "divergent")
+    lease, _ = acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    # Discard the selected work so ancestry cannot itself hide the alternatives.
+    _git(lease.path, "reset", "--hard", scope.observed_head_sha)
+    lease = replace(lease, head_sha=scope.observed_head_sha, lineage={})
+    (lease.path / ".git/mimir-pr-checkout-lease.json").write_text(json.dumps(_metadata(lease)))
+    state = RepoReviewState(scope)
+    resumed, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+    )
+    assert candidates == () and not state.checkout_recovery_notices
+    assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: object())
+    monkeypatch.setattr("mimir_cultivate.forge.pr_trust_verdict", lambda *_: True)
+    parser = argparse.ArgumentParser()
+    add_argparse(parser.add_subparsers())
+
+    def command(*args):
+        return dispatch(parser.parse_args(["cultivate", "pr-lease", "recovery", *args]))
+
+    assert command("list") == 0
+    inventory = {entry["bundle_id"]: entry for entry in json.loads(capsys.readouterr().out)}
+    alternative = bundles[0]
+    assert inventory[alternative.stem]["status"] == "superseded"
+    assert command("restore", alternative.stem) == 0
+    restored = json.loads(capsys.readouterr().out)
+    assert restored["status"] == "restored"
+    assert restored["candidate_commits"] == [inventory[alternative.stem]["head"]]
+    assert _git(lease.path, "rev-parse", "HEAD") == inventory[alternative.stem]["head"]
+    assert json.loads(alternative.with_suffix(".json").read_text())["consumed"]
+    # Explicit selection does not supersede or rewrite other alternatives.
+    assert inventory[bundles[2].stem]["status"] == "superseded"
+    assert json.loads(bundles[2].with_suffix(".json").read_text())["superseded_by"] == bundles[1].stem
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("failure", ["attestation", "restore"])
+def test_recovery_bundle_chosen_failure_preserves_alternatives(
+    tmp_path: Path, failure: str,
+) -> None:
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir_cultivate.repository import (
+        LeaseAttestationRefusal, _default_runner, _restore_reclaimed_bundles, list_pr_lease_recovery,
+    )
+
+    scope, root, bundles = _reclaimed_candidates(tmp_path, "divergent")
+    selected = bundles[1]
+    manifest = selected.with_suffix(".json")
+    record = json.loads(manifest.read_text())
+    if failure == "attestation":
+        record["lease"]["lineage"][record["head"]] = False
+        manifest.write_text(json.dumps(record))
+    before = {b: b.with_suffix(".json").read_text() for b in bundles}
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    metadata = lease.path / ".git/mimir-pr-checkout-lease.json"
+    original_metadata = metadata.read_text()
+    state = RepoReviewState(scope)
+    state.attach_checkout_lease(lease)
+    state.record_git_head(scope.scope_id, scope.observed_head_sha)
+    auth = _recovery_auth(scope, state)
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
+    attempts = []
+
+    def runner(args):
+        if "merge" in args:
+            attempts.append(args[-1])
+            if failure == "restore":
+                return subprocess.CompletedProcess(args, 1, "", "restore failed")
+        return _default_runner(args)
+
+    def attest(candidate):
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        if not verdict.ok:
+            raise LeaseAttestationRefusal(verdict.reason)
+
+    def restore():
+        return _restore_reclaimed_bundles(
+            lease, scope, review_state=state, runner=runner, attest_resume=attest,
+        )
+
+    if failure == "restore":
+        with pytest.raises(RuntimeError, match="restore failed"):
+            restore()
+        assert not state.checkout_recovery_notices
+    else:
+        unchanged, candidates = restore()
+        assert unchanged is lease and candidates == ()
+        notice, = state.checkout_recovery_notices
+        assert notice["detail"] == "lineage_attestation_failed"
+        assert notice["bundle_id"] == selected.stem
+    assert attempts == [record["head"]]
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert metadata.read_text() == original_metadata
+    assert state.checkout_lease is lease and state.git_expected_head == scope.observed_head_sha
+    assert {b: b.with_suffix(".json").read_text() for b in bundles} == before
+    assert all(entry["status"] == "available" for entry in list_pr_lease_recovery(root))
 
 
 def test_recovery_bundle_no_unpublished_commits_remains_unconsumed(tmp_path: Path) -> None:

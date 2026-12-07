@@ -1,0 +1,1 @@
+- PR lease recovery now resumes the newest non-ancestor bundle automatically, retaining and reporting superseded alternatives for explicit operator restore.
