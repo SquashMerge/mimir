@@ -4466,8 +4466,8 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(
             False, "tests_failed", 1, diagnostics=diagnostic,
-            stdout_path="state/worklink/transcripts/output.stdout.log",
-            stderr_path="state/worklink/transcripts/output.stderr.log",
+            stdout_path="state/repo-test-logs/output.stdout.log",
+            stderr_path="state/repo-test-logs/output.stderr.log",
             legs=({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},),
             failure_summary={"failing": ["tests/test_case.py::test_case"]},
         )
@@ -4476,8 +4476,8 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     result = await repo_module.repo_test.coroutine("owner/repo", 7)
     assert result["summary"]["failing"] == ["tests/test_case.py::test_case"]
     assert result["diagnostics"] == diagnostic
-    assert result["stdout_path"] == "state/worklink/transcripts/output.stdout.log"
-    assert result["stderr_path"] == "state/worklink/transcripts/output.stderr.log"
+    assert result["stdout_path"] == "state/repo-test-logs/output.stdout.log"
+    assert result["stderr_path"] == "state/repo-test-logs/output.stderr.log"
     assert result["legs"] == ({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},)
 
 
@@ -5009,8 +5009,8 @@ async def test_project_test_timeout_returns_captured_hang_diagnostic(
     assert result.stdout == "partial stdout"
     assert re.match(r"^…\[\d+ bytes omitted\]…Timeout \(0:05:00\)!", result.stderr)
     assert "test_hang.py" in result.stderr
-    assert result.stdout_path.startswith("state/worklink/transcripts/repo-test-")
-    assert result.stderr_path.startswith("state/worklink/transcripts/repo-test-")
+    assert result.stdout_path.startswith("state/repo-test-logs/repo-test-")
+    assert result.stderr_path.startswith("state/repo-test-logs/repo-test-")
     assert (home / result.stdout_path).read_bytes() == b"partial stdout"
     assert b"test_hang.py" in (home / result.stderr_path).read_bytes()
 
@@ -5157,6 +5157,85 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
         assert "error: early failure" in read.file_data["content"]
         assert backend.grep("early failure", path=virtual).matches
     assert all(path.exists() for path in observed)
+    # Exercise the real service read gate and backend provenance, not just a
+    # directly instantiated backend with no active remediation turn.
+    from mimir import access_control as ac
+    from mimir._context import set_current_turn, reset_current_turn
+    from mimir.models import InformationFlowLabels, InformationFlowState
+    from mimir.plugins.core import selected_policy_registry
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+
+    policy = selected_policy_registry()
+    service = ac.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=ac.CapabilityTier.CODE_EXECUTION,
+        capabilities=("read_file", "grep", "edit_file"), creation_path="test",
+    )
+    scope = state.action_scope
+    auth = replace(
+        _lineage_turn(scope, state), principal="service:poller:github-activity",
+        canonical_principal=service.canonical, roles=("service",), is_service=True,
+        service_authority=service, channel_id=service.canonical,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), _plugin_slot_policy=policy,
+        scoped_pr_grants=ac.ScopedPRGrants(
+            service.canonical, (scope,), protocols=policy.scoped_actions,
+            _issuer=ac._SCOPED_PR_ISSUER,
+        ),
+    )
+    # Git origin transport is local in this fixture. Keep real lease binding
+    # and live grant validation; isolate only collaborator/head attestation.
+    monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: True)
+    checkout_token = ac.consume_scoped_pr_checkout(auth, scope, "cultivate")
+    assert ac.observe_scoped_pr_checkout(
+        auth, scope, state, checkout_token, "cultivate", policy.scoped_actions["cultivate"],
+    )
+    registry = ac.ToolRegistry()
+    token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="retained-logs"))
+    try:
+        for stream in ("stdout", "stderr"):
+            physical = home / getattr(report, f"{stream}_path")
+            virtual = "/" + getattr(report, f"{stream}_path")
+            for tool, args, call in (
+                ("read_file", {"file_path": virtual}, lambda: backend.read(virtual)),
+                ("grep", {"path": virtual, "pattern": "early failure"},
+                 lambda: backend.grep("early failure", path=virtual)),
+            ):
+                authorization = registry.authorize_tool(tool, auth, enforce=True, arguments=args)
+                assert authorization.allowed, authorization.reason
+                capture = ac.begin_protected_result_capture()
+                try:
+                    result = call()
+                finally:
+                    provenance = ac.end_protected_result_capture(capture)
+                assert result.error is None
+                labels = ac.classify_protected_result(tool, args, auth, authorization,
+                                                      result=result, provenance=provenance)
+                assert labels and labels.sources
+                assert not labels.has_untrusted_active_ingest
+                auth.ifc_state.merge(labels)
+        target = str(state.checkout_lease.path / "tracked.txt")
+        edit = registry.authorize_tool("edit_file", auth, enforce=True,
+                                       target_channel=target, arguments={"file_path": target})
+        assert edit.allowed, edit.reason
+        other = home / "state/worklink/transcripts/builder.log"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("another builder session")
+        sibling = home / Path(report.stdout_path).parent / "sibling.stdout.log"
+        sibling.write_text("another lease")
+        for forbidden in (other, sibling, sibling.parent):
+            for tool in ("read_file", "grep"):
+                args = {"file_path" if tool == "read_file" else "path": str(forbidden)}
+                assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
+            assert backend.grep("another", path=str(forbidden)).error
+        # Filename copies, symlinks, replaced files and revoked grants cannot
+        # turn a controller receipt into broader read authority.
+        physical = home / report.stdout_path
+        original = physical.read_bytes()
+        physical.write_bytes(original)
+        assert not registry.authorize_tool("read_file", auth, enforce=True,
+                                           arguments={"file_path": str(physical)}).allowed
+    finally:
+        reset_current_turn(token)
     # Actual owning-lease cleanup removes these logs, but not another lease's.
     from mimir_cultivate import repository as repo_module
     other = repo_module._live_output_paths(str(home), str(uuid.uuid4()), uuid.uuid4().hex)[0]

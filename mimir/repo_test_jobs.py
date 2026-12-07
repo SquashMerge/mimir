@@ -21,7 +21,7 @@ from .models import AgentEvent, AuthContext, InformationFlowLabels
 _TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
 _MAX_DELIVERED_RECORDS = 1000
-LIVE_OUTPUT_ROOT = Path("state/worklink/transcripts")
+LIVE_OUTPUT_ROOT = Path("state/repo-test-logs")
 _LIVE_OUTPUT_TTL_SECONDS = 24 * 60 * 60
 _LIVE_OUTPUT_NAME = re.compile(
     r"repo-test-(?:(?P<owner>[0-9a-f]{32})-)?"
@@ -32,6 +32,88 @@ _REQUIRED_FIELDS = {
     "job_id", "key", "status", "repository", "pull_request", "head_sha", "suite",
     "selectors", "channel_id", "starting_turn_id", "workers", "snapshot", "delivered",
 }
+
+
+
+# Only controller-published files are readable; names alone are not authority.
+# This process-local receipt deliberately fails closed across service restarts.
+_output_receipts: dict[Path, tuple[str, str, tuple[int, ...]]] = {}
+
+
+def _output_identity(path: Path) -> tuple[int, ...]:
+    import stat
+
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or path.resolve(strict=True) != path:
+        raise ValueError("repo-test log is not a direct regular file")
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def register_repo_test_output(path: Path, scope_id: str, lease_path: Path) -> None:
+    """Record an atomic, scrubbed publication, never a worker-supplied filename."""
+    _output_receipts[path] = (scope_id, str(lease_path), _output_identity(path))
+
+
+def repo_test_output_lease(path: Path, auth: Any) -> Any:
+    """Resolve one unchanged publication to this turn's live scoped PR lease."""
+    from .access_control import (
+        _target_within_active_pr_checkout_lease, _valid_scoped_pr_grant,
+        pr_checkout_lease_attestation,
+    )
+    from .plugins.core import selected_policy_registry
+
+    receipt = _output_receipts.get(path)
+    if receipt is None:
+        return None
+    try:
+        if _output_identity(path) != receipt[2]:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    registry = getattr(auth, "repo_pr_scope_registry", None)
+    states = list(registry.review_states) if registry is not None else [
+        getattr(auth, "repo_review_state", None)
+    ]
+    discovered = getattr(auth, "server_discovered_pr_states", None)
+    if discovered is not None:
+        states = [*discovered.review_states, *states]
+    policy = selected_policy_registry()
+    for state in states:
+        scope = getattr(state, "action_scope", None)
+        lease = getattr(state, "checkout_lease", None)
+        if (scope is None or lease is None or scope.scope_id != receipt[0]
+                or str(lease.path) != receipt[1]):
+            continue
+        protocol = policy.scoped_actions.get(scope.owner)
+        if (protocol is not None
+                and _target_within_active_pr_checkout_lease(str(lease.path), state)
+                and _valid_scoped_pr_grant(auth, scope.owner, protocol.action_type("repo.inspect"), protocol,
+                                          scope, state, tool_name="read_file")
+                and pr_checkout_lease_attestation(auth, scope, lease).ok):
+            return lease
+    return None
+
+
+def service_repo_test_log_access(path: Path, auth: Any) -> bool | None:
+    """Exact log exception; backend transcripts never become remediation input."""
+    service = getattr(auth, "service_authority", None)
+    if not getattr(auth, "is_service", False) or getattr(service, "authority_profile", None) != "github":
+        return None
+    home = os.environ.get("MIMIR_HOME")
+    if not home:
+        return None
+    root = Path(home).resolve()
+    try:
+        candidates = (path, path.resolve(strict=False))
+    except (OSError, RuntimeError):
+        return False
+    for candidate in candidates:
+        if candidate.is_relative_to(root / "state/worklink/transcripts"):
+            return False
+        if candidate.is_relative_to(root / LIVE_OUTPUT_ROOT):
+            return repo_test_output_lease(path, auth) is not None
+    return None
 
 
 def _remove_live_outputs(home: Path, select: Callable[[re.Match[str], os.stat_result], bool]) -> None:
@@ -51,6 +133,7 @@ def _remove_live_outputs(home: Path, select: Callable[[re.Match[str], os.stat_re
                     metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if select(match, metadata):
                         os.unlink(name, dir_fd=directory_fd)
+                        _output_receipts.pop(home.resolve() / LIVE_OUTPUT_ROOT / name, None)
                 except OSError:
                     pass
     finally:

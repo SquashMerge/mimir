@@ -998,8 +998,8 @@ async def test_repo_test_red_run_remediation_sequence(
     monkeypatch.setattr(repo, "_state", lambda *_: state)
     output = b"FAILED tests/test_work.py::test_fix - AssertionError\n=== short test summary info ===\nFAILED tests/test_work.py::test_fix - AssertionError\n=== 1 failed, 2 passed in 0.1s ===\n"
     diagnostics = "FAILED tests/test_work.py::test_fix - AssertionError\n"
-    stdout_path = "state/worklink/transcripts/repo-test-unit.stdout.log"
-    stderr_path = "state/worklink/transcripts/repo-test-unit.stderr.log"
+    stdout_path = "state/repo-test-logs/repo-test-unit.stdout.log"
+    stderr_path = "state/repo-test-logs/repo-test-unit.stderr.log"
     leg_paths = {"name": "unit", "stdout_path": stdout_path, "stderr_path": stderr_path}
 
     async def execute(self, selectors, *, suite):

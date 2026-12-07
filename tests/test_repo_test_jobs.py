@@ -85,7 +85,7 @@ async def test_repo_test_job_prune_removes_exact_worker_logs(tmp_path, monkeypat
     assert all(path.exists() for path in other)
 
 
-@pytest.mark.parametrize("component", ["state", "worklink", "transcripts"])
+@pytest.mark.parametrize("component", ["state", "repo-test-logs"])
 def test_repo_test_output_cleanup_refuses_linked_root(tmp_path, component):
     from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT, sweep_repo_test_outputs
     import os
@@ -147,7 +147,7 @@ def test_repo_test_output_cleanup_guard_mutations_are_killed(tmp_path, monkeypat
         if guard == "filename":
             test_repo_test_output_sweep_removes_old_logs_only(tmp_path, monkeypatch)
         elif guard == "linked_root":
-            test_repo_test_output_cleanup_refuses_linked_root(tmp_path, "transcripts")
+            test_repo_test_output_cleanup_refuses_linked_root(tmp_path, "repo-test-logs")
         else:
             test_repo_test_output_cleanup_selects_exact_owner_or_worker(tmp_path)
 

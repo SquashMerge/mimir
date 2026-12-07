@@ -6169,7 +6169,7 @@ from mimir.event_logger import safe_log_event
 from .policy import RepoPRAction, RepoReviewState, RetainedFactoryScope
 from mimir.redaction import redact_text
 from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT as _LIVE_OUTPUT_ROOT
-from mimir.repo_test_jobs import sweep_repo_test_outputs
+from mimir.repo_test_jobs import sweep_repo_test_outputs, register_repo_test_output
 
 
 from .worklink.backends.registry import WorklinkConfig
@@ -7967,6 +7967,9 @@ class RepoProjectTests:
                             stderr_path, result.stderr, scrubber, capture_limit,
                             result.stderr_dropped_bytes,
                         )
+                        if isinstance(lease, PRCheckoutLease):
+                            for output_path in (stdout_path, stderr_path):
+                                register_repo_test_output(output_path, self._state.action_scope.scope_id, lease.path)
                         keep_output = True
                     diagnostics = (
                         _failure_diagnostics(result.stdout, result.stderr, scrubber)
@@ -9318,7 +9321,9 @@ async def repo_test(
     then end the turn; do not poll or queue another run.
     Failed legs retain bounded, scrubbed stdout_path/stderr_path logs relative
     to $MIMIR_HOME. Read or grep them using the home-rooted virtual path
-    /state/worklink/transcripts/<filename>; include_output is not required.
+    /state/repo-test-logs/<filename>; include_output is not required. Only
+    unchanged controller-published files for the active scoped PR lease are
+    authorized for remediation reads, not the directory or builder transcripts.
     Passing logs are deleted. Logs are removed on job pruning or owning PR
     lease cleanup, and a 24h age sweep runs at registry startup/pruning and
     before each test run.

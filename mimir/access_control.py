@@ -5626,6 +5626,11 @@ def _trigger_service_read_target_is_allowed(
             candidate = home_candidate
     if not candidate.is_absolute():
         return False
+    from .repo_test_jobs import service_repo_test_log_access
+
+    log_access = service_repo_test_log_access(candidate, auth_context)
+    if log_access is not None:
+        return log_access and not shell_roots and tool_name in {"read_file", "aread", "grep", "agrep"}
     try:
         lexical_root, lexical_relative = max(
             (
@@ -11694,7 +11699,7 @@ _SELF_AUTHORED_FILE_ROOTS = frozenset({
     "skills",
     "state",
 })
-_UNTRUSTED_REFERENCE_SUBTREES = frozenset({("state", "pollers")})
+_UNTRUSTED_REFERENCE_SUBTREES = frozenset({("state", "pollers"), ("state", "repo-test-logs")})
 _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 
 
@@ -12359,6 +12364,16 @@ def protected_result_source(
         else:
             active_pr_checkout_lease_for_path = lambda _path: None
 
+        from .repo_test_jobs import repo_test_output_lease
+
+        output_lease = repo_test_output_lease(Path(resource_id), auth_context)
+        if output_lease is not None:
+            return replace(_protected_resource_result_source(
+                auth_context, principal=principal, domain="repository",
+                resource_id=(f"{output_lease.canonical_repo}#pull/{output_lease.pr_number}"
+                             f"@{output_lease.head_sha}"), bridge_instance="forge",
+                sensitivity=sensitivity,
+            ), integrity="trusted", integrity_effect="informational")
         lease = active_pr_checkout_lease_for_path(resource_id)
         # Repository tools prefer the turn-local server-discovered state over
         # the original event registry (which may hold an older checkout).
