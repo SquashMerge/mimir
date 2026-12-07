@@ -1,0 +1,60 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode2-feature-factory@0.14.3",
+      "options": {
+        "profiles": {
+          "feature-factory": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "xhigh"
+          },
+          "story-reader": {
+            "model": "openai/gpt-6-luna",
+            "variant": "medium"
+          },
+          "story-writer": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "high"
+          },
+          "codebase-researcher": {
+            "model": "openai/gpt-6.1-terra",
+            "variant": "high"
+          },
+          "design-interpreter": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "high"
+          },
+          "spec-writer": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "xhigh"
+          },
+          "work-decomposer": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "xhigh"
+          },
+          "backend-builder": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "high"
+          },
+          "frontend-builder": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "high"
+          },
+          "test-verifier": {
+            "model": "openai/gpt-6.1-terra",
+            "variant": "high"
+          },
+          "work-reviewer": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "high"
+          },
+          "implementation-validator": {
+            "model": "openai/gpt-6.2-sol",
+            "variant": "xhigh"
+          }
+        }
+      }
+    }
+  ]
+}
