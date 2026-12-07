@@ -196,6 +196,59 @@ def test_sccache_healthy_cache_preserves_compiler_failure_once(launcher):
     assert "worklink_sccache_fallback" not in result.stderr
 
 
+@pytest.mark.parametrize("status", [254, -9, -15])
+@pytest.mark.parametrize("cache_error", [False, True])
+def test_sccache_compiler_signal_not_retried(launcher, tmp_path, status, cache_error):
+    _, raw, _, env, cache, _ = launcher
+    executable(raw, f"""
+import os, pathlib, signal, sys
+path = pathlib.Path(os.environ['SCCACHE_DIR']) / 'cache-calls'
+with path.open('a') as calls:
+    calls.write('request\\n')
+print({'sccache: error: compiler disconnected' if cache_error else 'compiler stopped'!r},
+      file=sys.stderr, end='', flush=True)
+if {status} < 0:
+    os.kill(os.getpid(), -{status})
+sys.exit({status})
+""")
+    command, artifact = compile_command(launcher, tmp_path)
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert result.returncode == (status if status >= 0 else 128 - status)
+    signals = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+    assert signals == [{
+        "event": "worklink_sccache_compiler_signal", "level": "warning",
+        "status": status, "message": "Compiler signal status; compile not retried",
+    }]
+    assert "worklink_sccache_fallback" not in result.stderr
+    assert (cache / "cache-calls").read_text().splitlines() == ["request"]
+    assert not (cache / "compiler-calls").exists()
+    assert not artifact.exists()
+
+
+@pytest.mark.parametrize("status", [1, 254, -9])
+def test_sccache_compiler_json_diagnostic_unchanged(launcher, tmp_path, status):
+    _, raw, _, env, cache, _ = launcher
+    diagnostic = json.dumps({
+        "$message_type": "diagnostic", "message": "fixture code error " + "x" * 65536,
+        "level": "error", "spans": [],
+    }) + "\n"
+    # Split a real JSON diagnostic across scan chunks; it must not be missed.
+    executable(raw, f"""
+import os, sys
+sys.stderr.write({diagnostic!r})
+sys.stderr.flush()
+if {status} < 0:
+    os.kill(os.getpid(), -{status})
+sys.exit({status})
+""")
+    command, artifact = compile_command(launcher, tmp_path)
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert result.returncode == (status if status >= 0 else 128 - status)
+    assert result.stderr == diagnostic
+    assert not artifact.exists()
+    assert not (cache / "compiler-calls").exists()
+
+
 def test_sccache_fallback_preserves_compiler_failure(launcher, tmp_path):
     _, raw, compiler, env, _, _ = launcher
     raw.unlink()

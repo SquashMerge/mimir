@@ -18,6 +18,7 @@ import yaml
 
 from mimir._paths import live_loader_path_allowed
 from mimir._provider_errors import TransientTransportError
+from .oom import OOM_DIAGNOSTIC, OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
 
 
 @dataclass(frozen=True)
@@ -6513,6 +6514,7 @@ class ProjectTestResult:
     timeout_phase: str | None = None
     timeout_s: float = _TIMEOUT_SECONDS
     ci_gated: bool = False
+    oom_killed: int | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -7935,6 +7937,7 @@ class RepoProjectTests:
             prepared_legs.append((command, environment, identifier, stdout_path, stderr_path,
                                   stdout_relative, stderr_relative))
         result: CollectedExecutionResult | None = None
+        total_oom_killed = 0
         leg_summaries: list[dict[str, object]] = []
         setup_summaries: list[dict[str, object]] = []
         deadline: float | None = None
@@ -7949,6 +7952,7 @@ class RepoProjectTests:
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative) = prepared_leg
                 keep_output = False
+                leg_oom_killed = 0
                 try:
                     try:
                         # Each setup step has its own bound. Test legs share the
@@ -7978,12 +7982,15 @@ class RepoProjectTests:
                             launched = time.monotonic()
                             if job_checkpoint is not None:
                                 job_checkpoint(worker=identifier)
+                            oom_before = read_oom_kill()
                             result = await self._runner(
                                 argv, checkout.capability, environment, (),
                                 identifier=identifier, timeout_s=wait_timeout,
                                 stdout_limit=self._output_limit, stderr_limit=self._output_limit,
                                 scrubber=scrubber, stdout_path=stdout_path, stderr_path=stderr_path,
                             )
+                            leg_oom_killed = oom_kill_delta(oom_before)
+                            total_oom_killed += leg_oom_killed
                             if leased:
                                 result, queued = _lease_test_result(
                                     result, identifier, launched, time.monotonic(),
@@ -8059,6 +8066,8 @@ class RepoProjectTests:
                         _failure_diagnostics(result.stdout, result.stderr, scrubber)
                         if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
                     )
+                    if leg_oom_killed:
+                        diagnostics = OOM_DIAGNOSTIC
                     summaries = setup_summaries if leg.is_setup else leg_summaries
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -8075,6 +8084,7 @@ class RepoProjectTests:
                         "signal": killed_signal,
                         "stdout_path": stdout_relative if keep_output else "",
                         "stderr_path": stderr_relative if keep_output else "",
+                        **oom_report(leg_oom_killed),
                     })
                     if result.exit_code != 0 or result.timed_out or result.output_overflow:
                         break
@@ -8099,6 +8109,7 @@ class RepoProjectTests:
             "suite": suite_name,
             "timeout_s": limit,
             "ci_gated": leg.ci_gated,
+            "oom_killed": total_oom_killed or None,
             "diagnostics": diagnostics,
             "output_limited": result.output_overflow or bool(stdout_return_dropped or stderr_return_dropped),
             "stdout_dropped_bytes": result.stdout_dropped_bytes,
@@ -8117,6 +8128,17 @@ class RepoProjectTests:
             "setup": tuple(setup_summaries),
             "failed_setup": leg.name if leg.is_setup else None,
         }
+        if total_oom_killed:
+            truncation["diagnostics"] = OOM_DIAGNOSTIC
+            if result.exit_code != 0 or result.timed_out or result.output_overflow:
+                return ProjectTestResult(
+                    False, "test_oom", result.exit_code, stdout, stderr,
+                    command, command_source, **truncation, **setup_report,
+                    legs=tuple(leg_summaries),
+                    failed_leg=None if leg.is_setup else leg.name,
+                    failure_summary={"message": OOM_DIAGNOSTIC},
+                    hint=OOM_REMEDIATION, git_context=_git_execution_context(),
+                )
         if leg.is_setup:
             # Setup is never test evidence, even if its output resembles a test footer.
             return ProjectTestResult(
@@ -9030,7 +9052,7 @@ async def _repo_test_unlocked(
             with lease_context as lease:
                 if not host_held and lease.scope is None:
                     raise ToolPolicyRefusal(f"project test rejected: {lease.refusal_reason}")
-                result = asdict(
+                result = _project_test_payload(
                     await RepoProjectTests(retained_scope=retained).execute(
                         selectors, suite=suite,
                     )
@@ -9042,7 +9064,7 @@ async def _repo_test_unlocked(
                 result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
                 return result
         state = _state(runtime, repository, pull_request)
-        result = asdict(
+        result = _project_test_payload(
             await RepoProjectTests(state).execute(selectors, suite=suite)
         )
         failure_summary = result.pop("failure_summary", None)
@@ -9250,7 +9272,7 @@ async def _queue_repo_test_locked(
         # Use the frozen scoped carrier, not whatever channel is currently active.
         # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
         try:
-            result = asdict(await executor.execute_prepared(
+            result = _project_test_payload(await executor.execute_prepared(
                 prepared, record_evidence=False, job_checkpoint=checkpoint,
                 close_checkout=False,
             ))
@@ -9466,13 +9488,24 @@ def _advisory_test_guidance(result: dict[str, Any]) -> str:
 
 
 def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> str:
-    if result["code"] == "test_timeout" and result.get("timeout_phase"):
+    if result.get("oom_killed"):
+        guidance = OOM_REMEDIATION
+        if scoped and not result["ok"]:
+            guidance += " Hold publication: scoped tests must pass before pushing."
+    elif result["code"] == "test_timeout" and result.get("timeout_phase"):
         guidance = result["hint"]
         if scoped:
             guidance += " Hold publication: scoped tests must pass before pushing."
     else:
         guidance = _remediation_test_guidance(result["code"], scoped=scoped)
     return guidance + _advisory_test_guidance(result)
+
+
+def _project_test_payload(result: ProjectTestResult) -> dict[str, Any]:
+    payload = asdict(result)
+    count = payload.pop("oom_killed")
+    payload.update(oom_report(count or 0))
+    return payload
 
 
 def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool = False) -> str:
@@ -9979,11 +10012,13 @@ async def _exec_in_lease(
                 ) or auth_context.ifc_state.has_untrusted_active_ingest():
                     raise GitRefusal("scope_action_denied", "repo_exec authority changed during snapshot creation")
             try:
+                oom_before = read_oom_kill()
                 result = await execute_contained(
                     argv, execution_capability, environment, (), identifier=identifier,
                     timeout_s=limit, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
                     scrubber=scrubber, retirement="contained_process_tree",
                 )
+                oom_killed = oom_kill_delta(oom_before)
             except BaseException as execution_error:
                 if review:
                     raise
@@ -10005,6 +10040,7 @@ async def _exec_in_lease(
             "output_overflow": result.output_overflow, "timeout_s": limit,
             "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
             "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
+            **oom_report(oom_killed),
         }
     finally:
         capability.close()
@@ -10161,13 +10197,18 @@ async def _format_in_lease(
         if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
             raise GitRefusal("format_config_invalid", "formatter command or environment contains a controller path")
         capability = _PRFormatterCheckout(state)
+        oom_killed = 0
         try:
             async def execute():
-                return await (runner or execute_contained)(
+                nonlocal oom_killed
+                oom_before = read_oom_kill()
+                result = await (runner or execute_contained)(
                     command, capability, environment, (), identifier=identifier,
                     timeout_s=timeout, stdout_limit=_CAPTURE_BYTES, stderr_limit=_CAPTURE_BYTES,
                     scrubber=scrubber, retirement="contained_process_tree",
                 )
+                oom_killed = oom_kill_delta(oom_before)
+                return result
 
             if runner is not None:
                 result = await execute()
@@ -10186,7 +10227,8 @@ async def _format_in_lease(
             if outside:
                 await _checkout_io(restore)
                 return {"ok": False, "code": "format_outside_pr_paths", "offending_paths": outside,
-                        "changed_paths": [], "diff_stat": "", "reverted": True}
+                        "changed_paths": [], "diff_stat": "", "reverted": True,
+                        **oom_report(oom_killed)}
             if any(entry[0] == "special" for entry in after.values()):
                 raise GitRefusal("format_tree_unsafe", "formatter worktree contains a special file")
             if result.exit_code != 0 or result.timed_out or result.output_overflow:
@@ -10194,12 +10236,13 @@ async def _format_in_lease(
                 return {"ok": False, "code": "format_failed", "changed_paths": [], "diff_stat": "",
                         "reverted": True, "returncode": result.exit_code,
                         "timed_out": result.timed_out,
-                        "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0]}
+                        "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
+                        **oom_report(oom_killed)}
             git.validated_checkout_root()
             diff_stat = await _checkout_io(lambda: _format_diff_stat(git, root, backup, changed))
             return {"ok": True, "code": "formatted", "changed_paths": changed,
                     "diff_stat": _safe_output(diff_stat.encode(), scrubber, 4096)[0],
-                    "returncode": result.exit_code}
+                    "returncode": result.exit_code, **oom_report(oom_killed)}
         except BaseException:
             # Includes cancellation: execute_contained retires the entire worker
             # tree before returning, and rollback settles before releasing the lease.

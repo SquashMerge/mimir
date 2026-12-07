@@ -15,7 +15,19 @@ SCCACHE = "/usr/local/libexec/sccache"
 SCCACHE_TMPDIR = "/var/tmp/mimir-sccache"
 
 
-def run_cache(args: list[str]) -> tuple[int, str, bool]:
+def compiler_diagnostic(line: bytes) -> bool:
+    try:
+        value = json.loads(line)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    return isinstance(value, dict) and (
+        value.get("$message_type") == "diagnostic"
+        or (isinstance(value.get("message"), str) and "level" in value)
+        or value.get("reason") == "compiler-message"
+    )
+
+
+def run_cache(args: list[str]) -> tuple[int, str, bool, bool]:
     # sccache 0.20.1 creates <TMPDIR>/sccacheXXXXXX/sock even when its
     # *server* listens on TCP or SCCACHE_SERVER_UDS. Never use the long worker
     # home here. Setup provisions this short, uid-private directory separately
@@ -35,6 +47,8 @@ def run_cache(args: list[str]) -> tuple[int, str, bool]:
         marker = b"\nsccache: error:"
         overlap = b"\n"
         cache_failed = False
+        has_diagnostic = False
+        pending = b""
         tail = b""
         while chunk := errors.read(65536):
             sys.stderr.buffer.write(chunk)
@@ -42,9 +56,17 @@ def run_cache(args: list[str]) -> tuple[int, str, bool]:
             cache_failed |= marker in window
             overlap = window[-(len(marker) - 1):]
             tail = (tail + chunk)[-1024:]
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            has_diagnostic |= any(compiler_diagnostic(line) for line in lines)
+            if len(pending) > 1024 * 1024:
+                # An oversized line is unknown, not proof of absent diagnostics.
+                has_diagnostic = True
+                pending = b""
+        has_diagnostic |= compiler_diagnostic(pending)
         sys.stderr.flush()
         cause = tail.decode("utf-8", errors="replace").strip()
-    return result.returncode, cause, cache_failed
+    return result.returncode, cause, cache_failed, has_diagnostic
 
 
 def main() -> int:
@@ -53,7 +75,17 @@ def main() -> int:
     # to execute an option as a compiler (and never pretend --version worked).
     compile_request = bool(args) and not args[0].startswith("-")
     try:
-        status, diagnostics, cache_failed = run_cache(args)
+        status, diagnostics, cache_failed, has_diagnostic = run_cache(args)
+        if compile_request and (status == 254 or status < 0):
+            if not has_diagnostic:
+                print("\n" + json.dumps({
+                    "event": "worklink_sccache_compiler_signal",
+                    "level": "warning",
+                    "status": status,
+                    "message": "Compiler signal status; compile not retried",
+                }), file=sys.stderr, flush=True)
+            # A cache error prefix must not cause a retry under memory pressure.
+            return status if status >= 0 else 128 - status
         if status == 0 or (compile_request and not cache_failed):
             return status if status >= 0 else 128 - status
         cause = f"sccache exited with status {status}"

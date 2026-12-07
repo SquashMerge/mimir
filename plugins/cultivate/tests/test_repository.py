@@ -3938,6 +3938,148 @@ def test_repo_test_lane_guidance_mutations_killed(monkeypatch, mutation):
         check()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counter", ["increased", "unchanged", "missing", "unreadable"])
+@pytest.mark.parametrize("exit_code", [0, 101])
+async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, counter, exit_code):
+    from pathlib import Path
+    from mimir_cultivate import oom
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+
+    async def runner(*args, **kwargs):
+        if counter == "increased":
+            memory_events.write_text("oom_kill 5\n")
+        return CollectedExecutionResult(exit_code, b"", b"sccache rustc (exit status: 254)",
+                                        False, False, 0, 0)
+
+    if counter == "missing":
+        memory_events.unlink()
+    elif counter == "unreadable":
+        original = Path.read_text
+
+        def unreadable(path, *args, **kwargs):
+            if path == memory_events:
+                raise PermissionError("fixture")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    result = await repository._repo_test_unlocked("owner/repo", 7, ("tests/core.rs",))
+    assert result["ok"] is (exit_code == 0)
+    assert state.full_tested_head is None
+    if counter == "increased":
+        assert result["oom_killed"] == 2
+        assert result["diagnostics"] == result["summary"] == oom.OOM_DIAGNOSTIC
+        assert oom.OOM_REMEDIATION in result["remediation_guidance"]
+        leg, *later = result["legs"]
+        assert leg["oom_killed"] == 2
+        assert leg["diagnostics"] == oom.OOM_DIAGNOSTIC
+        assert all("oom_killed" not in item for item in later)
+        assert result["code"] == ("tests_passed" if exit_code == 0 else "test_oom")
+    else:
+        assert "oom_killed" not in result
+        assert all("oom_killed" not in leg for leg in result["legs"])
+        assert result["code"] == ("tests_passed" if exit_code == 0 else "tests_failed")
+
+
+@pytest.mark.asyncio
+async def test_repo_test_oom_delta_mutation_killed(tmp_path, monkeypatch, memory_events):
+    # Delete the observation: the public regression must fail, not just the parser.
+    monkeypatch.setattr(repository.RepoProjectTests, "_execute_prepared", _compile_repo_test_mutant(
+        repository.RepoProjectTests._execute_prepared,
+        "leg_oom_killed = oom_kill_delta(oom_before)", "leg_oom_killed = 0",
+    ))
+    with pytest.raises(KeyError, match="oom_killed"):
+        await test_repo_test_oom_diagnostic(
+            tmp_path, monkeypatch, memory_events, "increased", 101,
+        )
+
+
+@pytest.mark.asyncio
+async def test_repo_test_oom_cannot_become_pass_mutation(tmp_path, monkeypatch, memory_events):
+    monkeypatch.setattr(repository.RepoProjectTests, "_execute_prepared", _compile_repo_test_mutant(
+        repository.RepoProjectTests._execute_prepared,
+        'False, "test_oom"', 'True, "test_oom"',
+    ))
+    with pytest.raises(AssertionError):
+        await test_repo_test_oom_diagnostic(
+            tmp_path, monkeypatch, memory_events, "increased", 101,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_step", ["setup", "second"])
+async def test_repo_test_oom_background_result(tmp_path, monkeypatch, memory_events, failed_step):
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge, oom
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    scope = state.action_scope
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "focused", "default": True, "selector_suffixes": [".rs"],
+        "setup": [{"name": "setup", "command": "/usr/bin/true"}],
+        "legs": [{"name": name, "command": "/usr/bin/true"} for name in ("first", "second")],
+    }])
+    events = []
+
+    async def complete(event):
+        events.append(event)
+        return True
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
+    calls = []
+
+    async def runner(*args, **kwargs):
+        step = ("setup", "first", "second")[len(calls)]
+        calls.append(step)
+        if step == failed_step:
+            memory_events.write_text("oom_kill 6\n")
+        return CollectedExecutionResult(
+            101 if step == failed_step else 0, b"",
+            _lease_start(kwargs["identifier"], repository.time.monotonic()),
+            False, False, 0, 0,
+        )
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    runtime = SimpleNamespace(context=replace(
+        _untainted_ifc_auth(), principal=scope.principal, channel_id="oom-background",
+        repo_review_state=state,
+    ))
+    queued = await repository.repo_test.coroutine(
+        scope.canonical_repo, scope.pr_number, ("tests/core.rs",), runtime=runtime,
+    )
+    assert queued["status"] == "queued"
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    [event] = events
+    result = json.loads(event.content)["result"]
+    assert result["oom_killed"] == job.record["result"]["oom_killed"] == 3
+    assert result["diagnostics"] == result["summary"] == oom.OOM_DIAGNOSTIC
+    assert result["code"] == "test_oom" and not result["ok"]
+    assert not result["full_suite_evidence"] and state.full_tested_head is None
+    assert oom.OOM_REMEDIATION in result["remediation_guidance"]
+    assert result["failed_setup" if failed_step == "setup" else "failed_leg"] == failed_step
+    assert (result["setup"] if failed_step == "setup" else result["legs"])[-1]["oom_killed"] == 3
+    assert calls == (["setup"] if failed_step == "setup" else ["setup", "first", "second"])
+
+
 def _deployment_sccache_fixture(tmp_path, monkeypatch):
     """Stand in for setup's fixed image path, not a PATH-discovered executable."""
     wrapper = tmp_path / "setup-bin" / "sccache"

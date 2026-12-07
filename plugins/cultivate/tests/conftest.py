@@ -32,6 +32,16 @@ from tests.isolation_fixtures import (  # noqa: F401  (autouse fixtures)
 
 
 @pytest.fixture
+def memory_events(tmp_path, monkeypatch):
+    from mimir_cultivate import oom
+
+    path = tmp_path / "memory.events"
+    path.write_text("oom 7\noom_kill 3\noom_group_kill 0\n")
+    monkeypatch.setattr(oom, "MEMORY_EVENTS", path)
+    return path
+
+
+@pytest.fixture
 def short_socket_dir() -> Iterator[Path]:
     """A private directory short enough for AF_UNIX socket paths.
 

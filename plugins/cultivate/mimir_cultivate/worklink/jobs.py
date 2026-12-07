@@ -28,6 +28,7 @@ import sys
 import time
 
 from .daemon_processes import _alive, _process, snapshot_descendants, terminate_descendants
+from ..oom import oom_kill_delta, oom_report, read_oom_kill
 
 SOCKET_ENV = "WORKLINK_JOB_SOCKET"
 AUTH_ENV = "WORKLINK_JOB_AUTH"
@@ -342,6 +343,7 @@ class Job:
     task: asyncio.Task | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     queue_position: int = 0
+    oom_killed: int = 0
 
 
 class JobService:
@@ -404,6 +406,7 @@ class JobService:
         pump = None
         slot = None
         stage = "job admission"
+        oom_before = None
         try:
             async with self.execution:
                 # Previously admitted jobs may have been waiting when another
@@ -435,6 +438,7 @@ class JobService:
                     # the shared lock or the relay. Cultivate's installed .sh does.
                     environment["MIMIR_HEAVY_LOCK_HELD"] = "1"
                     environment["MIMIR_HEAVY_TIER"] = job.tier
+                    oom_before = read_oom_kill()
                     launch = asyncio.create_task(asyncio.create_subprocess_exec(
                         *job.argv, cwd=job.cwd, env=environment,
                         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -498,12 +502,15 @@ class JobService:
                             slot.close()
 
                     retirement = asyncio.create_task(retire())
-                    while True:
-                        try:
-                            await asyncio.shield(retirement)
-                            break
-                        except asyncio.CancelledError:
-                            continue
+                    try:
+                        while True:
+                            try:
+                                await asyncio.shield(retirement)
+                                break
+                            except asyncio.CancelledError:
+                                continue
+                    finally:
+                        job.oom_killed = oom_kill_delta(oom_before)
         except asyncio.CancelledError:
             job.exit_code = 130
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
@@ -527,7 +534,7 @@ class JobService:
         text = bytes(job.log[-TAIL_BYTES:]).decode("utf-8", "replace")
         return {"id": job.identifier, "state": job.state, "exit_code": job.exit_code,
                 "log": "\n".join(text.splitlines()[-tail:]) if tail else "",
-                "queue_position": job.queue_position}
+                "queue_position": job.queue_position, **oom_report(job.oom_killed)}
 
     async def dispatch(self, request: dict) -> dict:
         if (not isinstance(request, dict) or not isinstance(request.get("auth"), str)
