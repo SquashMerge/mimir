@@ -613,8 +613,13 @@ async def test_repo_format_rollback_nofollow_mutation_is_killed(tmp_path, monkey
     mutate_format_function(
         monkeypatch, "_restore_format_tree", "if stat.S_ISDIR(path.lstat().st_mode):", "if path.is_dir():",
     )
-    with pytest.raises(OSError, match="symbolic link"):
+    # shutil.rmtree refuses the symlink, but its OSError wording varies by
+    # Python version (3.12 can report only the path, without a strerror).
+    with pytest.raises(OSError):
         await test_repo_format_does_not_follow_formatter_parent_symlink_during_rollback(tmp_path, monkeypatch)
+    outside = tmp_path / "outside/file"
+    assert outside.read_text() == "outside"
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("query", ["index", "head", "ignored"])
