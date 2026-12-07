@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import replace
 import json
 import os
@@ -40,7 +41,7 @@ def selected_policy(monkeypatch):
         yield
 
 
-def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None):
+def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None, build_output_dirs=None):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     declaration = {
@@ -50,6 +51,8 @@ def configure(tmp_path, monkeypatch, scope, *, command="/usr/bin/true", env=None
     }
     if env is not None:
         declaration["format_env"] = env
+    if build_output_dirs is not None:
+        declaration["build_output_dirs"] = build_output_dirs
     (home / "repositories.yaml").write_text(yaml.safe_dump({"repositories": [declaration]}))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     return home
@@ -234,7 +237,7 @@ async def test_repo_format_excludes_base_merge_paths_unless_agent_modified(
     assert _git(root, "rev-parse", "HEAD") == head
 
 
-@pytest.mark.parametrize("outside", ["unrelated.txt", "new.txt", "ignored.txt", "link", "fifo"])
+@pytest.mark.parametrize("outside", ["unrelated.txt", "new.txt", "link", "fifo"])
 @pytest.mark.asyncio
 async def test_repo_format_outside_paths_rolls_back_every_edit_and_preserves_drafts(
     tmp_path, monkeypatch, outside,
@@ -357,6 +360,287 @@ async def test_repo_format_refuses_before_execution(tmp_path, monkeypatch, guard
     with pytest.raises(ToolPolicyRefusal, match=expected):
         await repository.repo_format.coroutine("owner/repo", 7, runtime=runtime)
     assert invoked == []
+
+
+@pytest.mark.parametrize("output,configured,ignored", [
+    ("target", None, True),
+    ("node_modules", None, False),
+    ("dist", ["dist"], False),
+    ("nested/cache", None, True),
+])
+@pytest.mark.asyncio
+async def test_repo_format_large_outputs_do_not_count_or_enter_backup(
+    tmp_path, monkeypatch, output, configured, ignored,
+):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={".gitignore": f"/{output}/\n".encode() if ignored else b""},
+    )
+    root = Path(state.root)
+    artifact = root / output / "large"
+    artifact.parent.mkdir(parents=True)
+    with artifact.open("wb") as stream:
+        stream.truncate(256 * 1024 * 1024 + 1)
+    configure(tmp_path, monkeypatch, scope, build_output_dirs=configured,
+              command=python_command("from pathlib import Path; Path('tracked.txt').write_text('formatted\\n')"))
+    original = repository._format_tree
+    snapshots = []
+
+    def snapshot(root, backup=None, **kwargs):
+        entries = original(root, backup, **kwargs)
+        assert not any(path == output or path.startswith(output + "/") for path in entries)
+        if backup is not None:
+            assert not (backup / output).exists()
+        snapshots.append(entries)
+        return entries
+
+    monkeypatch.setattr(repository, "_format_tree", snapshot)
+    before_index = _git(root, "write-tree")
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+    assert result["ok"] and result["changed_paths"] == ["tracked.txt"]
+    assert len(snapshots) == 3
+    assert artifact.stat().st_size == 256 * 1024 * 1024 + 1
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.parametrize("source", ["tracked.txt", "source.txt", "target/source.txt"])
+@pytest.mark.asyncio
+async def test_repo_format_oversized_source_still_refused(tmp_path, monkeypatch, source):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={"target/source.txt": b"tracked source", ".gitignore": b""},
+    )
+    root = Path(state.root)
+    (root / ".gitignore").write_text("/target/\n")
+    with (root / source).open("wb") as stream:
+        stream.truncate(256 * 1024 * 1024 + 1)
+    configure(tmp_path, monkeypatch, scope)
+    runner = Mock(side_effect=AssertionError("oversized source reached formatter"))
+    with pytest.raises(repository.GitRefusal) as refused:
+        await repository._format_in_lease(state, auth_context=None, runner=runner)
+    assert refused.value.code == "format_tree_limit"
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "outside", "cancel"])
+@pytest.mark.asyncio
+async def test_repo_format_excluded_writes_are_unmanaged_even_on_rollback(tmp_path, monkeypatch, outcome):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={
+            ".gitignore": b"/nested/cache/\n/ignored*.txt\n",
+            "nested/source": b"source draft",
+        },
+    )
+    root = Path(state.root)
+    (root / "nested/cache").mkdir(parents=True)
+    (root / "nested/cache/old").write_text("old output")
+    (root / "ignored-old.txt").write_text("old ignored output")
+    (root / "nested/source").write_text("source draft")
+    configure(tmp_path, monkeypatch, scope)
+    before_index = _git(root, "write-tree")
+
+    async def runner(*args, **kwargs):
+        (root / "tracked.txt").write_text("formatted")
+        (root / "nested/cache/old").write_text("new output")
+        (root / "nested/cache/new").write_text("new output")
+        (root / "ignored-old.txt").unlink()
+        (root / "ignored-new.txt").write_text("new ignored output")
+        (root / "target").mkdir()
+        (root / "target/new").write_text("new build output")
+        if outcome == "outside":
+            (root / "nested/source").write_text("outside")
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return CollectedExecutionResult(1 if outcome == "failure" else 0, b"", b"", False, False, 0, 0)
+
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await repository._format_in_lease(state, auth_context=None, runner=runner)
+    else:
+        result = await repository._format_in_lease(state, auth_context=None, runner=runner)
+        assert result["code"] == {
+            "success": "formatted", "failure": "format_failed", "outside": "format_outside_pr_paths",
+        }[outcome]
+        assert result["changed_paths"] == (["tracked.txt"] if outcome == "success" else [])
+        if outcome == "outside":
+            assert result["offending_paths"] == ["nested/source"]
+    assert (root / "tracked.txt").read_text() == ("formatted" if outcome == "success" else "pull request\n")
+    assert (root / "nested/source").read_text() == "source draft"
+    assert (root / "nested/cache/old").read_text() == "new output"
+    assert (root / "nested/cache/new").read_text() == "new output"
+    assert not (root / "ignored-old.txt").exists()
+    assert (root / "ignored-new.txt").read_text() == "new ignored output"
+    assert (root / "target/new").read_text() == "new build output"
+    assert _git(root, "write-tree") == before_index
+    assert _git(root, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.asyncio
+async def test_repo_format_symlinked_build_output_never_followed(tmp_path, monkeypatch):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    root = Path(state.root)
+    outside = tmp_path / "outside-output"
+    outside.mkdir()
+    artifact = outside / "large"
+    with artifact.open("wb") as stream:
+        stream.truncate(256 * 1024 * 1024 + 1)
+    artifact.chmod(0o600)
+    (root / "target").symlink_to(outside, target_is_directory=True)
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('tracked.txt').write_text('formatted'); Path('new.txt').write_text('outside')"))
+    before = artifact.stat()
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+    assert result["code"] == "format_outside_pr_paths"
+    assert result["offending_paths"] == ["new.txt"]
+    assert (root / "target").is_symlink() and (root / "target").readlink() == outside
+    assert artifact.stat() == before
+
+
+@pytest.mark.parametrize("edit_draft", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "outside"])
+@pytest.mark.asyncio
+async def test_repo_format_changed_ignore_rules_cannot_hide_managed_draft(
+    tmp_path, monkeypatch, edit_draft, outcome,
+):
+    _, _, scope, state = _repo_scope_and_state(tmp_path, base_files={".gitignore": b""})
+    root = Path(state.root)
+    (root / "draft").write_text("source draft")
+    if outcome == "success":
+        # A pre-existing local draft admits .gitignore under the expanded scope.
+        (root / ".gitignore").write_text("# local draft\n")
+    configure(tmp_path, monkeypatch, scope, command=python_command(
+        "from pathlib import Path; Path('.gitignore').write_text('draft\\n')"
+        + ("; Path('draft').write_text('hidden')" if edit_draft else "")))
+    result = await repository._format_in_lease(state, auth_context=None, runner=local_runner)
+    if outcome == "success":
+        assert result["ok"] and result["code"] == "formatted"
+        assert result["changed_paths"] == ([".gitignore", "draft"] if edit_draft else [".gitignore"])
+        assert (root / "draft").read_text() == ("hidden" if edit_draft else "source draft")
+        assert (root / ".gitignore").read_text() == "draft\n"
+    else:
+        assert result["code"] == "format_outside_pr_paths"
+        assert result["offending_paths"] == [".gitignore"]
+        assert (root / "draft").read_text() == "source draft"
+        assert (root / ".gitignore").read_text() == ""
+
+
+@pytest.mark.parametrize("tracked_by", ["index", "head", "published_pr"])
+def test_repo_format_exclusions_preserve_tracked_build_paths(tmp_path, tracked_by):
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, base_files={"target/source": b"source"},
+    )
+    root = Path(state.root)
+    protected = ()
+    if tracked_by == "index":
+        (root / "node_modules").mkdir()
+        (root / "node_modules/source").write_text("staged source")
+        _git(root, "add", "node_modules/source")
+        output = "node_modules"
+    else:
+        _git(root, "rm", "-r", "--cached", "target")
+        output = "target"
+        if tracked_by == "published_pr":
+            # A published deletion can be absent from both HEAD and the index.
+            output = "deleted-output"
+            (root / output).mkdir()
+            (root / output / "source").write_text("recreated published deletion")
+            protected = (output + "/source",)
+    (root / ".gitignore").write_text(f"/{output}/\n")
+    excluded = repository._format_excluded_paths(
+        repository.RepoGitTools(state), ("target", "node_modules", "deleted-output"), protected,
+    )
+    assert output not in excluded
+    assert output + "/source" not in excluded
+
+
+def mutate_format_function(monkeypatch, name, old, new):
+    original = getattr(repository, name)
+    source = inspect.getsource(original)
+    assert old in source
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(old, new, 1), "<unsafe-format-mutant>", "exec"), namespace)
+    monkeypatch.setattr(repository, name, namespace[name])
+
+
+@pytest.mark.asyncio
+async def test_repo_format_removing_exclusion_fails_large_target_test(tmp_path, monkeypatch):
+    mutate_format_function(
+        monkeypatch, "_format_tree", "    entries: dict[str, tuple[str, int, str]] = {}",
+        "    excluded = frozenset()\n    entries: dict[str, tuple[str, int, str]] = {}",
+    )
+    with pytest.raises(repository.GitRefusal, match="256 MiB"):
+        await test_repo_format_large_outputs_do_not_count_or_enter_backup(
+            tmp_path, monkeypatch, "target", None, True,
+        )
+
+
+@pytest.mark.parametrize("tracked_by", ["index", "head", "published_pr"])
+def test_repo_format_tracked_protection_mutation_is_killed(tmp_path, monkeypatch, tracked_by):
+    mutate_format_function(
+        monkeypatch, "_format_excluded_paths", "return candidates - ancestors", "return candidates",
+    )
+    with pytest.raises(AssertionError):
+        test_repo_format_exclusions_preserve_tracked_build_paths(tmp_path, tracked_by)
+
+
+@pytest.mark.asyncio
+async def test_repo_format_managed_protection_mutation_is_killed(tmp_path, monkeypatch):
+    mutate_format_function(
+        monkeypatch, "_format_excluded_paths", "set(protected) | ", "",
+    )
+    with pytest.raises(AssertionError):
+        await test_repo_format_changed_ignore_rules_cannot_hide_managed_draft(
+            tmp_path, monkeypatch, False, "success",
+        )
+
+
+@pytest.mark.parametrize("old,new", [
+    ('if relative == ".git" or relative in excluded:', 'if relative == ".git":'),
+    ("if relative in ancestors:", "if False:"),
+])
+@pytest.mark.asyncio
+async def test_repo_format_rollback_exclusion_mutation_is_killed(tmp_path, monkeypatch, old, new):
+    mutate_format_function(
+        monkeypatch, "_restore_format_tree", old, new,
+    )
+    with pytest.raises((AssertionError, FileNotFoundError)):
+        await test_repo_format_excluded_writes_are_unmanaged_even_on_rollback(
+            tmp_path, monkeypatch, "outside",
+        )
+
+
+@pytest.mark.asyncio
+async def test_repo_format_rollback_nofollow_mutation_is_killed(tmp_path, monkeypatch):
+    mutate_format_function(
+        monkeypatch, "_restore_format_tree", "if stat.S_ISDIR(path.lstat().st_mode):", "if path.is_dir():",
+    )
+    # shutil.rmtree refuses the symlink, but its OSError wording varies by
+    # Python version (3.12 can report only the path, without a strerror).
+    with pytest.raises(OSError):
+        await test_repo_format_does_not_follow_formatter_parent_symlink_during_rollback(tmp_path, monkeypatch)
+    outside = tmp_path / "outside/file"
+    assert outside.read_text() == "outside"
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("query", ["index", "head", "ignored"])
+@pytest.mark.asyncio
+async def test_repo_format_exclusion_query_failure_is_fail_closed(tmp_path, monkeypatch, query):
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    configure(tmp_path, monkeypatch, scope)
+    original = repository.RepoGitTools._command
+
+    def command(self, arguments, **kwargs):
+        if ((query == "index" and "--cached" in arguments)
+                or (query == "head" and arguments[0] == "ls-tree")
+                or (query == "ignored" and "--ignored" in arguments)):
+            raise repository.GitRefusal("git_failed", "cannot inventory formatter exclusions")
+        return original(self, arguments, **kwargs)
+
+    monkeypatch.setattr(repository.RepoGitTools, "_command", command)
+    runner = Mock(side_effect=AssertionError("failed exclusion inventory reached formatter"))
+    with pytest.raises(repository.GitRefusal, match="cannot inventory formatter exclusions"):
+        await repository._format_in_lease(state, auth_context=None, runner=runner)
+    runner.assert_not_called()
 
 
 def test_repo_format_policy_does_not_expand_grants_or_read_only_shell():
