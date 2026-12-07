@@ -126,6 +126,7 @@ def _issue_checkout(
     known_sensitive: Iterable[bytes],
     scan_tracked_credentials: bool = True,
     excluded_prefixes: Iterable[bytes] = (),
+    build_output_dirs: Iterable[bytes] = (),
     source_git_runner: SnapshotGitRunner | None = None,
     clone_runner: SnapshotGitRunner | None = None,
     bundle_provider: SnapshotBundleProvider | None = None,
@@ -140,6 +141,7 @@ def _issue_checkout(
             known_sensitive=known_sensitive,
             scan_tracked_credentials=scan_tracked_credentials,
             excluded_prefixes=excluded_prefixes,
+            build_output_dirs=build_output_dirs,
             source_git_runner=source_git_runner,
             clone_runner=clone_runner,
             bundle_provider=bundle_provider,
@@ -171,6 +173,7 @@ def create_repo_test_checkout(
     pr_number: int,
     known_sensitive: Iterable[bytes] = (),
     excluded_prefixes: Iterable[bytes] = (),
+    build_output_dirs: Iterable[bytes] = (b"target", b"node_modules"),
     source_git_runner: SnapshotGitRunner | None = None,
     clone_runner: SnapshotGitRunner | None = None,
     bundle_provider: SnapshotBundleProvider | None = None,
@@ -179,11 +182,13 @@ def create_repo_test_checkout(
         raise ValueError("pull request number must be positive")
     source_path = Path(source).resolve(strict=True)
     sensitive = tuple(known_sensitive)
+    build_outputs = tuple(build_output_dirs)
     preflight_git_snapshot(
         source_path,
         known_sensitive=sensitive,
         scan_tracked_credentials=False,
         excluded_prefixes=excluded_prefixes,
+        build_output_dirs=build_outputs,
         git_runner=source_git_runner,
     )
     attempt = _positive_random()
@@ -197,6 +202,7 @@ def create_repo_test_checkout(
         known_sensitive=sensitive,
         scan_tracked_credentials=False,
         excluded_prefixes=excluded_prefixes,
+        build_output_dirs=build_outputs,
         source_git_runner=source_git_runner,
         clone_runner=clone_runner,
         bundle_provider=bundle_provider,

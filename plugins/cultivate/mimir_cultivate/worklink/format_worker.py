@@ -30,8 +30,25 @@ def _live_checkout_exclusions(checkout_fd: int) -> tuple[str, ...]:
         except FileNotFoundError:
             continue
         else:
-            os.close(fd)
+            try:
+                # Repair rc24's private anchors without reclaiming their owner
+                # or touching any build contents. The descriptor pins a real
+                # directory, never a repository-supplied symlink.
+                observed = os.fstat(fd)
+                if observed.st_gid != get_identities().worklink_gid:
+                    os.fchown(fd, -1, get_identities().worklink_gid)
+                _set_project_directory_mode(fd)
+            finally:
+                os.close(fd)
     return (".git", *_PROJECT_BUILD_DIRECTORIES)
+
+
+def _set_project_directory_mode(fd: int) -> None:
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    if mode & 0o002:
+        raise RuntimeError("project build directory is world-writable")
+    if mode != 0o2770:
+        os.fchmod(fd, 0o2770)
 
 
 def _prepare_project_directories(checkout_fd: int, home: Path) -> None:
@@ -40,13 +57,14 @@ def _prepare_project_directories(checkout_fd: int, home: Path) -> None:
     (home / "tmp").mkdir(mode=0o700)
     for name in _PROJECT_BUILD_DIRECTORIES:
         try:
-            os.mkdir(name, mode=0o700, dir_fd=checkout_fd)
+            os.mkdir(name, mode=0o2770, dir_fd=checkout_fd)
         except FileExistsError:
             pass
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
         try:
-            if os.fstat(fd).st_mode & 0o002:
-                raise RuntimeError("project build directory is world-writable")
+            # fchmod also defeats an inherited restrictive umask. The setgid
+            # lease root supplies worklink's group; children inherit it here.
+            _set_project_directory_mode(fd)
         finally:
             os.close(fd)
 

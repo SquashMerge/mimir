@@ -7516,12 +7516,18 @@ class _PreparedProjectTest:
     local_slot: Any = None
 
 
-def _repo_test_failure_detail(exc: BaseException) -> str:
+def _repo_test_failure_detail(exc: BaseException, *, snapshot: bool = False) -> str:
     """Only host-owned categories, never exception messages or paths."""
-    from mimir.contained_snapshot import SnapshotSourceChanged
+    from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
 
     if isinstance(exc, FileNotFoundError):
         return "checkout_missing"
+    # Raw permission errors also arise during worker execution, where the
+    # existing path_permission_denied diagnostics must remain distinct.
+    if isinstance(exc, SnapshotUnreadableEntry) or (
+        snapshot and isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM)
+    ):
+        return "snapshot_unreadable_entry"
     if isinstance(exc, SnapshotSourceChanged):
         return "tree_changed_during_copy"
     return "other:" + re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
@@ -7708,10 +7714,18 @@ class RepoProjectTests:
             source_paths=(os.environ.get("MIMIR_HOME", ""),),
         )
         try:
+            home = os.environ.get("MIMIR_HOME", "").strip()
+            record = (
+                RepositoryInventory.load(Path(home) / "repositories.yaml").repository(repository)
+                if home else None
+            )
             checkout_arguments = {
                 "scope_id": scope.scope_id,
                 "pr_number": issue,
                 "known_sensitive": (),
+                "build_output_dirs": tuple(os.fsencode(name) for name in (
+                    record.build_output_dirs if record else ("target", "node_modules")
+                )),
             }
             if retained:
                 checkout_arguments.update(
@@ -7761,7 +7775,7 @@ class RepoProjectTests:
             await safe_log_event(
                 "repo_test_containment_refused",
                 reason_code="snapshot_unavailable",
-                detail=_repo_test_failure_detail(exc),
+                detail=_repo_test_failure_detail(exc, snapshot=True),
                 repository=repository,
                 pull_request=issue,
             )
@@ -7770,7 +7784,7 @@ class RepoProjectTests:
                 "project test snapshot is unavailable",
                 execution_started=execution_started,
                 fixed_message=True,
-                detail=_repo_test_failure_detail(exc),
+                detail=_repo_test_failure_detail(exc, snapshot=True),
             ) from exc
 
         local_slot = None

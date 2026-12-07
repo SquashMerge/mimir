@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -53,6 +54,19 @@ class SnapshotEmbeddedRepository(SnapshotUnsafeEntry):
 
 class SnapshotSourceChanged(ContainedSnapshotError):
     reason_code = "snapshot_source_changed"
+
+
+class SnapshotUnreadableEntry(ContainedSnapshotError):
+    reason_code = "snapshot_unreadable_entry"
+
+    def __init__(self) -> None:
+        super().__init__("Snapshot source contains an unreadable entry")
+
+
+def _source_error(exc: OSError) -> ContainedSnapshotError:
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return SnapshotUnreadableEntry()
+    return SnapshotSourceChanged("Snapshot source changed")
 
 
 class SnapshotUnavailable(ContainedSnapshotError):
@@ -130,6 +144,7 @@ def _run_git(
     args: Sequence[bytes],
     *,
     git_runner: SnapshotGitRunner | None = None,
+    allow_no_match: bool = False,
 ) -> bytes:
     argv = (
         "git", "-C", os.fsdecode(source), *_SOURCE_GIT_CONFIG,
@@ -139,7 +154,9 @@ def _run_git(
         completed = (git_runner or _subprocess_git_runner)(argv)
     except OSError as exc:
         raise SnapshotUnavailable("Snapshot unavailable") from exc
-    if completed.returncode != 0:
+    if completed.returncode != 0 and not (
+        allow_no_match and completed.returncode == 1 and not completed.stdout
+    ):
         raise SnapshotUnavailable("Snapshot unavailable")
     return completed.stdout
 
@@ -285,7 +302,7 @@ def _open_regular(source_path: bytes, expected: SnapshotEntry | None = None) -> 
     except OSError as exc:
         if "fd" in locals():
             os.close(fd)
-        raise SnapshotSourceChanged("Snapshot source changed") from exc
+        raise _source_error(exc) from exc
     if not stat.S_ISREG(observed.st_mode):
         os.close(fd)
         raise SnapshotUnsafeEntry("Snapshot contains an unsafe entry")
@@ -310,7 +327,7 @@ def _scan_regular(
         )
         after = os.fstat(fd)
     except OSError as exc:
-        raise SnapshotSourceChanged("Snapshot source changed") from exc
+        raise _source_error(exc) from exc
     finally:
         os.close(fd)
     if _stat_signature(before) != _stat_signature(after):
@@ -362,7 +379,7 @@ def _inspect_entry(
             return SnapshotEntry(relative, kind, None, None, None, None, None, None)
         raise SnapshotSourceChanged("Snapshot source changed")
     except OSError as exc:
-        raise SnapshotSourceChanged("Snapshot source changed") from exc
+        raise _source_error(exc) from exc
     if stat.S_ISREG(observed.st_mode):
         return _scan_regular(
             source_path,
@@ -376,7 +393,7 @@ def _inspect_entry(
             target = os.readlink(source_path)
             after = os.lstat(source_path)
         except OSError as exc:
-            raise SnapshotSourceChanged("Snapshot source changed") from exc
+            raise _source_error(exc) from exc
         target_bytes = os.fsencode(target)
         if _stat_signature(observed) != _stat_signature(after):
             raise SnapshotSourceChanged("Snapshot source changed")
@@ -416,7 +433,7 @@ def _validated_excluded_prefixes(values: Iterable[bytes]) -> tuple[bytes, ...]:
 
 def _refuse_special_files(source: bytes, excluded_prefixes: tuple[bytes, ...]) -> None:
     def unavailable(_error: OSError) -> None:
-        raise SnapshotSourceChanged("Snapshot source changed")
+        raise _source_error(_error) from _error
 
     for directory, names, files in os.walk(source, topdown=True, followlinks=False, onerror=unavailable):
         if directory == source:
@@ -429,7 +446,7 @@ def _refuse_special_files(source: bytes, excluded_prefixes: tuple[bytes, ...]) -
             try:
                 observed = os.lstat(path)
             except OSError as exc:
-                raise SnapshotSourceChanged("Snapshot source changed") from exc
+                raise _source_error(exc) from exc
             if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode) or stat.S_ISLNK(observed.st_mode)):
                 raise SnapshotUnsafeEntry("Snapshot contains an unsafe entry")
 
@@ -440,16 +457,20 @@ def preflight_git_snapshot(
     known_sensitive: Iterable[bytes] = (),
     scan_tracked_credentials: bool = True,
     excluded_prefixes: Iterable[bytes] = (),
+    build_output_dirs: Iterable[bytes] = (),
     git_runner: SnapshotGitRunner | None = None,
 ) -> tuple[SnapshotEntry, ...]:
     source_bytes = os.fsencode(os.path.abspath(os.fspath(source)))
     excluded = _validated_excluded_prefixes(excluded_prefixes)
-    _refuse_special_files(source_bytes, excluded)
     sensitive = tuple(value for value in known_sensitive if value)
     inventories = {
         kind: _inventory(source_bytes, kind, git_runner=git_runner)
         for kind in ("tracked", "untracked", "ignored")
     }
+    excluded += _ignored_build_outputs(
+        source_bytes, build_output_dirs, inventories, git_runner=git_runner,
+    )
+    _refuse_special_files(source_bytes, excluded)
     seen: set[bytes] = set()
     result: list[SnapshotEntry] = []
     credential_count = 0
@@ -480,6 +501,48 @@ def preflight_git_snapshot(
     if credential_count:
         raise SnapshotCredentialsRefused(credential_count)
     return tuple(result)
+
+
+def _ignored_build_outputs(
+    source: bytes,
+    build_output_dirs: Iterable[bytes],
+    inventories: dict[str, tuple[bytes, ...]],
+    *,
+    git_runner: SnapshotGitRunner | None,
+) -> tuple[bytes, ...]:
+    """Exclude only wholly ignored anchors, never tracked or untracked source.
+
+    Check HEAD too: staged removals must not hide committed source.
+    Recomputed on each preflight so newly visible source changes the manifest.
+    """
+    candidates = _validated_excluded_prefixes(build_output_dirs)
+    if not candidates:
+        return ()
+    head = _run_git(source, (
+        b"ls-tree", b"-r", b"--name-only", b"-z", b"HEAD",
+    ), git_runner=git_runner)
+    if head and not head.endswith(b"\0"):
+        raise SnapshotUnavailable("Snapshot unavailable")
+    preserved = (*inventories["tracked"], *inventories["untracked"], *head.split(b"\0"))
+    excluded = []
+    for prefix in candidates:
+        if any(_excluded(path, (prefix,)) for path in preserved):
+            continue
+        try:
+            observed = os.lstat(os.path.join(source, prefix))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _source_error(exc) from exc
+        if not stat.S_ISDIR(observed.st_mode):
+            continue
+        # ls-files --directory can collapse a nonignored parent containing only
+        # ignored children. Check the anchor itself, not that collapsed inventory.
+        if _run_git(source, (
+            b"check-ignore", b"--no-index", b"--", prefix + b"/",
+        ), git_runner=git_runner, allow_no_match=True):
+            excluded.append(prefix)
+    return tuple(excluded)
 
 
 def _remove_destination_entry(path: bytes) -> None:
@@ -518,7 +581,7 @@ def _copy_regular(source_path: bytes, destination_path: bytes, entry: SnapshotEn
         os.chmod(temporary, 0o755 if executable else 0o644)
         os.replace(temporary, destination_path)
     except OSError as exc:
-        raise SnapshotSourceChanged("Snapshot source changed") from exc
+        raise _source_error(exc) from exc
     finally:
         os.close(fd)
         try:
@@ -547,7 +610,7 @@ def _overlay_entry(source: bytes, destination: bytes, entry: SnapshotEntry) -> N
             observed = os.lstat(source_path)
             target = os.fsencode(os.readlink(source_path))
         except OSError as exc:
-            raise SnapshotSourceChanged("Snapshot source changed") from exc
+            raise _source_error(exc) from exc
         if _stat_signature(observed) != _entry_signature(entry) or target != entry.symlink_target:
             raise SnapshotSourceChanged("Snapshot source changed")
         try:
@@ -565,6 +628,7 @@ def create_git_snapshot(
     known_sensitive: Iterable[bytes] = (),
     scan_tracked_credentials: bool = True,
     excluded_prefixes: Iterable[bytes] = (),
+    build_output_dirs: Iterable[bytes] = (),
     source_git_runner: SnapshotGitRunner | None = None,
     clone_runner: SnapshotGitRunner | None = None,
     bundle_provider: SnapshotBundleProvider | None = None,
@@ -585,11 +649,13 @@ def create_git_snapshot(
     destination_bytes = os.fsencode(destination_path)
     revision = _head_revision(source_bytes, git_runner=source_git_runner)
     excluded = _validated_excluded_prefixes(excluded_prefixes)
+    build_outputs = _validated_excluded_prefixes(build_output_dirs)
     entries = preflight_git_snapshot(
         source_path,
         known_sensitive=known_sensitive,
         scan_tracked_credentials=scan_tracked_credentials,
         excluded_prefixes=excluded,
+        build_output_dirs=build_outputs,
         git_runner=source_git_runner,
     )
     try:
@@ -661,6 +727,7 @@ def create_git_snapshot(
             known_sensitive=known_sensitive,
             scan_tracked_credentials=scan_tracked_credentials,
             excluded_prefixes=excluded,
+            build_output_dirs=build_outputs,
             git_runner=source_git_runner,
         )
         if (

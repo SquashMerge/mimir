@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -14,6 +15,8 @@ from mimir.contained_snapshot import (
     SnapshotEmbeddedRepository,
     SnapshotSourceChanged,
     SnapshotUnsafeEntry,
+    SnapshotUnavailable,
+    SnapshotUnreadableEntry,
     create_git_snapshot,
     preflight_git_snapshot,
 )
@@ -218,6 +221,184 @@ def test_refuses_source_change_between_preflight_and_copy(
     monkeypatch.setattr(snapshot, "_overlay_entry", mutate_then_overlay)
     with pytest.raises(SnapshotSourceChanged, match="^Snapshot source changed$"):
         create_git_snapshot(repository, tmp_path / "snapshot")
+    assert not (tmp_path / "snapshot").exists()
+
+
+@pytest.mark.parametrize("error_number", [errno.EACCES, errno.EPERM])
+@pytest.mark.parametrize("operation", ["open", "lstat", "read", "readlink", "walk", "copy_open", "copy_read"])
+def test_snapshot_permission_failures_are_distinct_and_path_free(
+    repository, tmp_path, monkeypatch, error_number, operation,
+):
+    import mimir.contained_snapshot as snapshot
+
+    (repository / "link").symlink_to("tracked.txt")
+    tracked = (repository / "tracked.txt").stat()
+    copying = False
+    original_overlay = snapshot._overlay_entry
+
+    def overlay(*args):
+        nonlocal copying
+        copying = True
+        return original_overlay(*args)
+
+    monkeypatch.setattr(snapshot, "_overlay_entry", overlay)
+    function = {"walk": "scandir", "copy_open": "open", "copy_read": "read"}.get(operation, operation)
+    original = getattr(os, function)
+
+    def denied(value, *args, **kwargs):
+        if function == "read":
+            observed = os.fstat(value)
+            path = (
+                str(repository / "tracked.txt")
+                if (observed.st_dev, observed.st_ino) == (tracked.st_dev, tracked.st_ino) else ""
+            )
+        else:
+            path = os.fsdecode(value) if not isinstance(value, int) else ""
+        selected = (
+            path == str(repository) if operation == "walk"
+            else path == str(repository / ("link" if operation == "readlink" else "tracked.txt"))
+        )
+        if selected and (not operation.startswith("copy_") or copying):
+            raise OSError(error_number, "denied", "/private/source-canary")
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot.os, function, denied)
+    destination = tmp_path / "snapshot"
+    with pytest.raises(SnapshotUnreadableEntry) as error:
+        create_git_snapshot(repository, destination)
+    assert error.value.reason_code == "snapshot_unreadable_entry"
+    assert not isinstance(error.value, SnapshotSourceChanged)
+    assert str(error.value) == "Snapshot source contains an unreadable entry"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("anchor", ["target", "node_modules", "dist"])
+def test_snapshot_ignored_build_outputs_are_neither_walked_nor_scanned(
+    repository, tmp_path, monkeypatch, anchor,
+):
+    import mimir.contained_snapshot as snapshot
+
+    (repository / ".gitignore").write_text(f"/{anchor}/\n")
+    output = repository / anchor
+    output.mkdir()
+    (output / "credentials.json").write_text("SERVICE_TOKEN=build-artifact\n")
+    os.mkfifo(output / "pipe")
+    (output / "outside").symlink_to("/private/never-read")
+    original = os.scandir
+
+    def no_build_walk(path):
+        assert os.fsdecode(path) != str(output), "build artifacts must not be traversed"
+        return original(path)
+
+    monkeypatch.setattr(snapshot.os, "scandir", no_build_walk)
+    destination = tmp_path / "snapshot"
+    result = create_git_snapshot(repository, destination, build_output_dirs=(os.fsencode(anchor),))
+    assert not (destination / anchor).exists()
+    assert result.ignored_count == 0
+    assert (destination / "tracked.txt").read_text() == "original\n"
+
+
+@pytest.mark.parametrize("source_kind", [
+    "tracked", "staged", "head_deleted", "untracked", "plain_directory", "file", "ignored_file", "ignored_symlink",
+])
+def test_snapshot_build_output_names_never_hide_source(repository, tmp_path, source_kind):
+    anchor = repository / "target"
+    if source_kind in {"file", "ignored_file"}:
+        anchor.write_text("source\n")
+        relative = "target"
+    elif source_kind == "ignored_symlink":
+        anchor.symlink_to("tracked.txt")
+        relative = "target"
+    else:
+        anchor.mkdir()
+        relative = "target/source.txt"
+        (repository / relative).write_text("source\n")
+    if source_kind in {"tracked", "staged", "head_deleted"}:
+        git(repository, "add", relative)
+        if source_kind != "staged":
+            git(repository, "commit", "-qm", "tracked source")
+        if source_kind == "head_deleted":
+            git(repository, "rm", "-q", "--cached", relative)
+        if source_kind in {"tracked", "head_deleted"}:
+            (repository / relative).write_text("working source\n")
+    if source_kind not in {"plain_directory", "file"}:
+        (repository / ".gitignore").write_text("/target/\n")
+        if source_kind == "untracked":
+            (repository / ".gitignore").write_text("/target/*\n!/target/source.txt\n")
+        elif source_kind in {"ignored_file", "ignored_symlink"}:
+            (repository / ".gitignore").write_text("/target\n")
+    destination = tmp_path / "snapshot"
+    create_git_snapshot(repository, destination, build_output_dirs=(b"target",))
+    expected = "working source\n" if source_kind in {"tracked", "head_deleted"} else "source\n"
+    if source_kind == "ignored_symlink":
+        assert (destination / relative).is_symlink()
+        expected = "original\n"
+    assert (destination / relative).read_text() == expected
+
+
+@pytest.mark.parametrize("source_kind", ["tracked", "untracked"])
+def test_snapshot_build_output_source_still_gets_credential_scanned(repository, tmp_path, source_kind):
+    output = repository / "target"
+    output.mkdir()
+    (output / "credentials.json").write_text("credential-shaped source\n")
+    if source_kind == "tracked":
+        git(repository, "add", "target/credentials.json")
+        (repository / ".gitignore").write_text("/target/\n")
+    with pytest.raises(SnapshotCredentialsRefused):
+        create_git_snapshot(repository, tmp_path / "snapshot", build_output_dirs=(b"target",))
+
+
+def test_snapshot_nonignored_anchor_with_ignored_children_is_not_excluded(repository, tmp_path):
+    (repository / ".gitignore").write_text("/target/cache/\n")
+    cache = repository / "target/cache"
+    cache.mkdir(parents=True)
+    (cache / "credentials.json").write_text("credential-shaped source\n")
+    with pytest.raises(SnapshotCredentialsRefused):
+        create_git_snapshot(repository, tmp_path / "snapshot", build_output_dirs=(b"target",))
+
+
+@pytest.mark.parametrize(("query", "failure"), [
+    ("check-ignore", "error"), ("check-ignore", "partial_error"),
+    ("ls-tree", "error"), ("ls-tree", "partial_error"), ("ls-tree", "unterminated"),
+    ("ls-tree", "no_match_error"),
+])
+def test_snapshot_build_output_queries_fail_closed(repository, tmp_path, query, failure):
+    import mimir.contained_snapshot as snapshot
+
+    (repository / ".gitignore").write_text("/target/\n")
+    (repository / "target").mkdir()
+    (repository / "target/x").write_text("build output\n")
+    def runner(argv):
+        if query in argv:
+            return subprocess.CompletedProcess(
+                argv, {"error": 2, "partial_error": 1, "unterminated": 0, "no_match_error": 1}[failure],
+                b"" if failure in {"error", "no_match_error"} else b"target/",
+            )
+        return snapshot._subprocess_git_runner(argv)
+
+    with pytest.raises(SnapshotUnavailable):
+        create_git_snapshot(
+            repository, tmp_path / "snapshot", build_output_dirs=(b"target",),
+            source_git_runner=runner,
+        )
+
+
+def test_snapshot_new_source_under_build_anchor_is_detected(repository, tmp_path, monkeypatch):
+    import mimir.contained_snapshot as snapshot
+
+    (repository / ".git" / "info" / "exclude").write_text("/target/\n")
+    (repository / "target").mkdir()
+    (repository / "target/x").write_text("artifact\n")
+    original = snapshot._overlay_entry
+
+    def add_source(*args):
+        (repository / ".git" / "info" / "exclude").write_text("/target/*\n!/target/source.txt\n")
+        (repository / "target/source.txt").write_text("new source\n")
+        return original(*args)
+
+    monkeypatch.setattr(snapshot, "_overlay_entry", add_source)
+    with pytest.raises(SnapshotSourceChanged):
+        create_git_snapshot(repository, tmp_path / "snapshot", build_output_dirs=(b"target",))
     assert not (tmp_path / "snapshot").exists()
 
 
