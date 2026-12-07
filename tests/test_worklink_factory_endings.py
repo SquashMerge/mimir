@@ -27,7 +27,7 @@ SITES = {
     ("orchestrator.py", "_reattach_under_issue_lock", "LocalSubprocessComputeBackend().cancel"): (1, "explicit leaf reattach stop under the issue controller lease"),
     ("orchestrator.py", "_reattach_under_issue_lock", "compute.cancel"): (1, "owned session must be quiescent after observation before release under the issue controller lease"),
     ("orchestrator.py", "reconcile_current_session", "session_compute.cancel"): (1, "early completed-evidence or failed-label recovery verifies the current session before releasing state"),
-    ("orchestrator.py", "_finalize", "compute.cancel"): (1, "CI repair session release requires owned-session quiescence"),
+    ("orchestrator.py", "_finalize", "compute.cancel"): (2, "builder continuation and CI repair session release require owned-session quiescence"),
     ("orchestrator.py", "_run_factory_070_locked", "_cancel_and_cleanup_factory_handle"): (1, "factory record save failed immediately after launch; containment refused"),
     ("orchestrator.py", "_recover_factory_070", "_cancel_and_cleanup_factory_handle"): (3, "terminal recovery, verified old-session retirement before fresh context, or failed launch record save"),
     ("orchestrator.py", "_supervise_factory_070", "_cancel_and_cleanup_factory_handle"): (1, "wait task cannot be created; containment refused"),
