@@ -5171,6 +5171,9 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
         capabilities=("read_file", "grep", "edit_file"), creation_path="test",
     )
     scope = state.action_scope
+    # Live checkout observation validates the configured controller lease root.
+    # Bind the fixture's real root instead of inheriting the runner's deployment.
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
     auth = replace(
         _lineage_turn(scope, state), principal="service:poller:github-activity",
         canonical_principal=service.canonical, roles=("service",), is_service=True,
@@ -5185,9 +5188,12 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
     # and live grant validation; isolate only collaborator/head attestation.
     monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: True)
     checkout_token = ac.consume_scoped_pr_checkout(auth, scope, "cultivate")
+    assert checkout_token is not None
+    checkout_diagnostics: list[str] = []
     assert ac.observe_scoped_pr_checkout(
         auth, scope, state, checkout_token, "cultivate", policy.scoped_actions["cultivate"],
-    )
+        diagnostics=checkout_diagnostics,
+    ), checkout_diagnostics
     registry = ac.ToolRegistry()
     token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="retained-logs"))
     try:
