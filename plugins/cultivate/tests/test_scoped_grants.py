@@ -322,14 +322,27 @@ def _auth(policy, state, enforce, *, discovered=False):
     )
 
 
-def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=False, behind_base=False, file_tools=False, event_type=None, pull_request_author=None, enforce=True, base_ref=None):
+def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=False, behind_base=False, file_tools=False, event_type=None, pull_request_author=None, enforce=True, base_ref=None, recovery=None):
     from mimir import access_control
     from mimir.plugins.manager import load_plugins
     from mimir.plugins.core import policy_scope
     from mimir_cultivate import repository
 
     assert not (conflicting and behind_base)
-    if conflicting:
+    if recovery is not None:
+        from tests.test_pr_checkout_lease import _reclaimed_repair
+
+        source, prior, root, bundle, recovered_head = _reclaimed_repair(tmp_path, base_merge=True)
+        # The bundle already merged an earlier main. Today's main conflicts
+        # with its unpublished repair; its lineage base must remain unchanged.
+        (source / "repair.txt").write_text("base repair\n")
+        _git(source, "add", "repair.txt")
+        _git(source, "commit", "-qm", "conflicting main advance")
+        _git(source, "push", "origin", "main")
+        scope = replace(prior, observed_base_sha=_git(source, "rev-parse", "HEAD"))
+        state = RepoReviewState(scope)
+        origin = scope.canonical_origin
+    elif conflicting:
         from tests.test_repo_tools import _two_sided_conflict_tools
         origin, scope, state, _ = _two_sided_conflict_tools(tmp_path)
         # Generic interrupted-operation tests exercise both merge and rebase.
@@ -358,7 +371,9 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
         create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, review_state=state)
     # This test's forge remote is a local bare Git repository.
     monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: scope.canonical_repo)
-    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(
+        root if recovery is not None else state.checkout_lease.lease_root,
+    ))
     policy = load_plugins(enable="cultivate").policy
     labels = InformationFlowLabels()
     auth = replace(
@@ -377,6 +392,24 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
     auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
     from mimir.access_control import pr_checkout_lease_attestation
     with policy_scope(policy):
+        if recovery is not None:
+            def attest(candidate):
+                verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+                assert verdict.ok, verdict.reason
+
+            lease, candidates = repository.acquire_pr_checkout_lease(
+                scope, owner=scope.principal, lease_root=root, review_state=state,
+                attest_resume=attest,
+            )
+            assert candidates == (recovered_head,)
+            assert json.loads(bundle.with_suffix(".json").read_text())["consumed"]
+            if recovery == "resume":
+                lease = repository.recover_pr_checkout_lease(
+                    lease.path, scope, owner=scope.principal, lease_root=root,
+                    review_state=state,
+                )
+            assert lease.base_sha != scope.observed_base_sha
+            assert state.git_expected_head == recovered_head
         assert pr_checkout_lease_attestation(auth, scope, state.checkout_lease).ok, pr_checkout_lease_attestation(auth, scope, state.checkout_lease)
     gate = BudgetGateMiddleware(policy)
     args = {"repository": scope.canonical_repo, "pull_request": scope.pr_number}
@@ -455,6 +488,178 @@ def _remediation_turn(tmp_path, monkeypatch, *, discovered=False, conflicting=Fa
     assert checked_out.status != "error", checked_out.content
     assert not auth.ifc_state.has_untrusted_active_ingest(), auth.ifc_state.labels.sources
     return origin, scope, state, auth, invoke
+
+
+@pytest.mark.parametrize("acquisition", ["fresh", "restore", "resume"])
+@pytest.mark.parametrize("finish", ["abort", "commit"])
+def test_merge_interruption_survives_bundle_restore(tmp_path, monkeypatch, acquisition, finish):
+    from dataclasses import asdict
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir.plugins.core import policy_scope
+    from mimir_cultivate import repository
+
+    _, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, file_tools=True,
+        recovery=None if acquisition == "fresh" else acquisition,
+    )
+    lease = state.checkout_lease
+    original_head = state.git_expected_head
+    original_base = lease.base_sha
+    conflict = invoke("repo_merge")
+    assert conflict.status == "error" and "merge_conflict" in conflict.content
+    receipt = state.interrupted_operation
+    assert receipt is not None
+    assert receipt.target == scope.observed_base_sha
+    assert receipt.original_head == original_head
+    assert lease.base_sha == original_base  # Do not relabel old producing history.
+    path = "tracked.txt" if acquisition == "fresh" else "repair.txt"
+    assert path in state.conflict_merge.conflicted_paths
+    metadata = lease.path / repository._METADATA
+    persisted = json.loads(metadata.read_text())
+    assert persisted.get("interrupted_operation") == json.loads(json.dumps(asdict(receipt)))
+    assert persisted["conflict_merge"]["base"] == scope.observed_base_sha
+    assert path in persisted["conflict_merge"]["conflicted_paths"]
+    for tool in ("repo_unmerged", "repo_status"):
+        result = invoke(tool)
+        assert result.status == "success", result.content
+        assert path in result.content
+    assert not _decision(auth, scope, "repo_push").allowed
+    if finish == "abort":
+        result = invoke("repo_merge_abort")
+        assert result.status == "success", result.content
+        assert state.git_expected_head == original_head
+        assert lease.base_sha == original_base
+    else:
+        target = lease.path / path
+        result = invoke("edit_file", file_path=str(target), old_string=target.read_text(),
+                        new_string="base and repair resolved\n")
+        assert result.status == "success", result.content
+        result = invoke("repo_stage", paths=(path,))
+        assert result.status == "success", result.content
+        # No conflict-event evidence contract in these ordinary maintenance turns.
+        result = invoke("repo_commit", paths=(path,), message="resolve restored merge")
+        assert result.status == "success", result.content
+        assert lease.base_sha == lease.verified_base_sha == scope.observed_base_sha
+        assert _git(lease.path, "rev-parse", "HEAD^1") == original_head
+        assert _git(lease.path, "rev-parse", "HEAD^2") == scope.observed_base_sha
+    assert state.interrupted_operation is None
+    assert not json.loads(metadata.read_text()).get("interrupted_operation")
+    assert not (lease.path / ".git/MERGE_HEAD").exists()
+    assert not auth.ifc_state.has_untrusted_active_ingest(), auth.ifc_state.labels.sources
+    with policy_scope(auth._plugin_slot_policy):
+        assert pr_checkout_lease_attestation(auth, scope, lease).ok
+
+
+def test_restored_merge_persisted_receipt_is_not_recovery_authority(tmp_path, monkeypatch):
+    from mimir_cultivate import repository
+
+    _, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, recovery="restore",
+    )
+    assert invoke("repo_merge").status == "error"
+    lease = state.checkout_lease
+    raw = json.loads((lease.path / repository._METADATA).read_text())
+    assert raw["interrupted_operation"] and raw["conflict_merge"]
+    # The disk copy is evidence for operators, not a way to mint same-turn
+    # authority after a restart, a metadata edit, or a different turn.
+    reconstructed = repository._lease_from_recorded_metadata(lease.path, lease.lease_root)
+    assert reconstructed.interrupted_operation is None
+    object.__setattr__(state, "interrupted_operation", None)
+    for tool in ("repo_unmerged", "repo_status", "repo_merge_abort", "repo_commit"):
+        assert not _decision(auth, scope, tool).allowed
+
+
+def test_restored_merge_recovery_refuses_lineage_base_as_target(tmp_path, monkeypatch):
+    from mimir_cultivate.policy import _valid_interrupted_operation
+
+    _, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, recovery="restore",
+    )
+    assert invoke("repo_merge").status == "error"
+    lease = state.checkout_lease
+    nonce = auth.scoped_pr_grants.nonce
+    assert _valid_interrupted_operation(scope, state, "repo_merge_abort", nonce)
+    # Even matching Git markers and a known verified lineage base cannot stand
+    # in for the immutable target bound to this operation's scope.
+    object.__setattr__(state, "interrupted_operation", replace(
+        state.interrupted_operation, target=lease.base_sha,
+    ))
+    (lease.path / ".git/MERGE_HEAD").write_text(lease.base_sha + "\n")
+    assert not _valid_interrupted_operation(scope, state, "repo_merge_abort", nonce)
+    assert not _decision(auth, scope, "repo_merge_abort").allowed
+
+
+def test_restored_merge_reports_receipt_persistence_failure(tmp_path, monkeypatch):
+    from mimir_cultivate import repository
+
+    _, _, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, conflicting=True, recovery="restore",
+    )
+    with monkeypatch.context() as failed_write:
+        def fail(path, record):
+            assert record["interrupted_operation"]["target"] == state.action_scope.observed_base_sha
+            assert record["conflict_merge"]["conflicted_paths"] == ["repair.txt"]
+            raise OSError("disk unavailable")
+
+        failed_write.setattr(repository, "_write_recovery_record", fail)
+        result = invoke("repo_merge")
+    assert result.status == "error" and "interruption_record_failed" in result.content
+    # Do not erase live recovery authority when durable diagnostics fail.
+    assert state.interrupted_operation is not None
+    assert invoke("repo_unmerged").status == "success"
+    assert invoke("repo_merge_abort").status == "success"
+    assert not auth.ifc_state.has_untrusted_active_ingest()
+
+
+@pytest.mark.parametrize("mutation", [
+    "allow_wrong_target", "old_lineage_target", "drop_restore_receipt",
+    "drop_persistence", "keep_old_commit_base",
+])
+def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, mutation):
+    """Mutate in memory, restoring every implementation with monkeypatch."""
+    import inspect
+    import textwrap
+    from mimir_cultivate import policy, repository
+
+    owner = repository.RepoGitTools
+    module = repository
+    function = "execute"
+    regression = test_merge_interruption_survives_bundle_restore
+    arguments = (tmp_path, monkeypatch, "restore", "abort")
+    if mutation in {"allow_wrong_target", "old_lineage_target"}:
+        owner = module = policy
+        function = "_valid_interrupted_operation"
+        before = "if evidence.target != evidence.observed_base:\n            return False"
+        after = (
+            "if evidence.target != evidence.observed_base:\n            return True"
+            if mutation == "allow_wrong_target" else
+            "if evidence.target != lease.base_sha.lower():\n            return False"
+        )
+        if mutation == "allow_wrong_target":
+            regression = test_restored_merge_recovery_refuses_lineage_base_as_target
+            arguments = (tmp_path, monkeypatch)
+    elif mutation == "drop_restore_receipt":
+        before = 'object.__setattr__(self._state, "interrupted_operation", receipt)'
+        after = (
+            'object.__setattr__(self._state, "interrupted_operation", '
+            'None if self._state.checkout_lease.recovered else receipt)'
+        )
+    elif mutation == "drop_persistence":
+        function = "_persist_interruption"
+        before = "_write_recovery_record(self._state.checkout_lease.path / _METADATA, record)"
+        after = "pass"
+    else:
+        before = "self._record_local_head(previous, verified_base=verified_base)"
+        after = "self._record_local_head(previous)"
+        arguments = (tmp_path, monkeypatch, "restore", "commit")
+    original = getattr(owner, function)
+    source = textwrap.dedent(inspect.getsource(original))
+    assert before in source
+    namespace = vars(module).copy()
+    exec("from __future__ import annotations\n" + source.replace(before, after, 1), namespace)
+    monkeypatch.setattr(owner, function, namespace[function])
+    with pytest.raises(AssertionError):
+        regression(*arguments)
 
 
 @pytest.mark.parametrize("enforce", [False, True])
