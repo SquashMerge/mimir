@@ -3990,6 +3990,64 @@ async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("diagnostic_kind", ["rendered", "text", "pytest", "generic"])
+@pytest.mark.parametrize("setup", [False, True])
+async def test_repo_test_oom_preserves_own_failure(
+    tmp_path, monkeypatch, memory_events, diagnostic_kind, setup,
+):
+    from mimir_cultivate import oom
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    if setup:
+        _configure_test_suites(tmp_path / "home", state, test_suites=[{
+            "name": "focused", "default": True, "selector_suffixes": [".rs"],
+            "setup": [{"name": "prepare", "command": "/usr/bin/true"}],
+            "command": "/usr/bin/true",
+        }])
+    own_error = "error[E0308]: mismatched types"
+    stdout = b""
+    stderr = b"error: could not compile `fixture` (lib)\n"
+    if diagnostic_kind == "rendered":
+        stdout = (json.dumps({
+            "reason": "compiler-message",
+            "message": {"level": "error", "rendered": own_error + "\n  expected u32, found &str\n"},
+        }) + "\n").encode()
+    elif diagnostic_kind == "text":
+        stderr = (own_error + "\n  expected u32, found &str\n").encode() + stderr
+    elif diagnostic_kind == "pytest":
+        own_error = "FAILED tests/test_unit.py::test_value - AssertionError: wrong value"
+        stdout = (own_error + "\n1 failed in 0.10s\n").encode()
+    else:
+        own_error = "could not compile"
+        stderr += b"Caused by:\n  process didn't exit successfully: rustc (exit status: 254)\n"
+
+    async def runner(*args, **kwargs):
+        memory_events.write_text("oom_kill 5\n")
+        return CollectedExecutionResult(101, stdout, stderr, False, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    result = await repository._repo_test_unlocked("owner/repo", 7, ("tests/core.rs",))
+    expected_code = "test_oom" if diagnostic_kind == "generic" else (
+        "test_setup_failed" if setup else "tests_failed"
+    )
+    assert result["code"] == expected_code
+    assert not result["ok"] and result["oom_killed"] == 2
+    assert result["diagnostics"].startswith(oom.OOM_DIAGNOSTIC)
+    assert own_error in result["diagnostics"]
+    leg = result["setup" if setup else "legs"][0]
+    assert leg["oom_killed"] == 2
+    assert leg["diagnostics"].startswith(oom.OOM_DIAGNOSTIC)
+    assert own_error in leg["diagnostics"]
+    assert "not a code failure" not in result["diagnostics"]
+
+
+@pytest.mark.asyncio
 async def test_repo_test_oom_delta_mutation_killed(tmp_path, monkeypatch, memory_events):
     # Delete the observation: the public regression must fail, not just the parser.
     monkeypatch.setattr(repository.RepoProjectTests, "_execute_prepared", _compile_repo_test_mutant(
