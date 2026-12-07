@@ -3511,8 +3511,11 @@ def _rebind_foreign_candidate(
     ).lower()
     # The recorded base bounds the attested local history, not the latest
     # remote tip. Keep it only while both the event and live base bracket it.
+    # An admitted same-turn interruption grants diagnostics/abort only: its
+    # event may name the newer base that caused the conflict. Keep the original
+    # observed-to-live check for that path without replacing the recorded base.
     for older, newer in (
-        (scope.observed_base_sha.lower(), lease.base_sha.lower()),
+        (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
         (lease.base_sha.lower(), actual_base),
     ):
         base_ancestry = runner([

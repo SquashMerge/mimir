@@ -18,7 +18,7 @@ from mimir.plugins.manager import load_plugins
 from mimir_cultivate import repository
 from mimir_cultivate.policy import RepoReviewState
 from tests.lease_attestation_helper import assert_lease_attested
-from tests.test_repo_tools import _git, _lineage_turn, _repo_scope_and_state
+from tests.test_repo_tools import _git, _interrupted_lease, _lineage_turn, _repo_scope_and_state
 
 
 @pytest.fixture(autouse=True)
@@ -190,6 +190,34 @@ def test_lease_rebind_accepts_observed_ancestor_of_recorded_base(tmp_path):
     assert_lease_attested(auth, scope, resumed)
 
 
+@pytest.mark.parametrize("kind", ["rebase", "merge"])
+@pytest.mark.parametrize("probe_error", [False, True])
+def test_lease_rebind_interrupted_observed_base_still_must_precede_live_base(
+    tmp_path, monkeypatch, kind, probe_error,
+):
+    lease, scope, _, _ = _interrupted_lease(tmp_path, monkeypatch, kind=kind)
+    # The published PR head is on a different branch from the conflicting base.
+    scope = replace(scope, observed_base_sha=scope.observed_head_sha)
+    metadata = lease.path / repository._METADATA
+    before = metadata.read_bytes()
+    probes = []
+
+    def runner(argv):
+        if argv[3:6] == ["merge-base", "--is-ancestor", scope.observed_base_sha]:
+            probes.append(argv)
+            if probe_error:
+                return subprocess.CompletedProcess(argv, 128, "", "probe failed")
+        return repository._default_runner(argv)
+
+    with pytest.raises(RuntimeError, match="base ancestry check failed|probe failed"):
+        repository._rebind_foreign_candidate(
+            lease, scope, head=lease.head_sha, ttl=timedelta(hours=2),
+            review_state=None, runner=runner,
+        )
+    assert probes
+    assert metadata.read_bytes() == before
+
+
 def test_lease_rebind_does_not_invent_missing_base_verification(tmp_path):
     _, _, scope, lease = _merged_repair(tmp_path)
     lease = replace(lease, verified_base_sha=None)
@@ -279,7 +307,7 @@ def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary,
 
 @pytest.mark.parametrize("guard", [
     "prefix", "prefix_deny_repo", "prefix_deny_pr", "prefix_deny_owner",
-    "live_tip", "observed_base", "live_base",
+    "live_tip", "observed_base", "live_base", "interrupted_only", "interrupted_observed_base",
 ])
 def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
     function = ("acquire_pr_checkout_lease" if guard.startswith("prefix")
@@ -294,8 +322,16 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
         "live_tip": ("scope_base_sha=scope.observed_base_sha.lower(),",
                      "scope_base_sha=scope.observed_base_sha.lower(),\n"
                      "        base_sha=actual_base, verified_base_sha=actual_base,"),
-        "observed_base": ("(scope.observed_base_sha.lower(), lease.base_sha.lower()),", ""),
+        "observed_base": (
+            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
+            "",
+        ),
         "live_base": ("(lease.base_sha.lower(), actual_base),", ""),
+        "interrupted_only": ("actual_base if interrupted else lease.base_sha.lower()", "actual_base"),
+        "interrupted_observed_base": (
+            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
+            "",
+        ),
     }[guard]
     assert source.count(before) == 1
     # Use the module globals so the regression's observation patches still apply.
@@ -314,8 +350,13 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
                     tmp_path, monkeypatch, guard.removeprefix("prefix_deny_"),
                 )
                 return
+            if guard == "interrupted_observed_base":
+                test_lease_rebind_interrupted_observed_base_still_must_precede_live_base(
+                    tmp_path, monkeypatch, "rebase", False,
+                )
+                return
             test_lease_rebind_base_bracket_refuses_without_renewal(
-                tmp_path, "observed_newer" if guard == "observed_base" else "live_rewritten",
+                tmp_path, "live_rewritten" if guard == "live_base" else "observed_newer",
                 False,
             )
 

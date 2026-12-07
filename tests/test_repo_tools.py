@@ -2241,6 +2241,8 @@ def test_interrupted_pr_lease_checkout_abort_and_diff(tmp_path, monkeypatch, kin
     assert "tracked.txt" in result["repo_unmerged"]["stdout"]
     assert f"repo_{kind}_abort" in result["message"]
     lease = state.checkout_lease
+    assert lease.base_sha == old.base_sha
+    assert lease.verified_base_sha == old.verified_base_sha
     assert _live_scoped_pr_lease(scope, state) is lease
     assert_lease_attested(runtime.context, scope, lease)
     label = protected_result_source(
