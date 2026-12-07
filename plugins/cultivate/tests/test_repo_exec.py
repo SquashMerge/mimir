@@ -31,6 +31,7 @@ from mimir_cultivate import policy as repository_policy
 from mimir_cultivate.policy import RepoPRAction, RepoReviewState
 from mimir_cultivate.worklink import checkout as worker_checkout
 from mimir_cultivate.worklink import format_worker, jobs, worker_client, worker_exec
+from tests.lease_attestation_helper import assert_lease_attested
 from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
 
 
@@ -72,7 +73,9 @@ def live_exec(tmp_path, monkeypatch, request):
             _git(source, "commit", "-qam", "advance base")
             _git(source, "push", "-q", "origin", "HEAD:main")
             scope = replace(scope, observed_base_sha=_git(source, "rev-parse", "HEAD"))
-            leases = state.checkout_lease.lease_root
+            # Do not leave a competing old-scope lease in the handoff fixture.
+            leases = tmp_path / "merge-leases"
+            leases.mkdir()
             state = RepoReviewState(scope)
             repository.create_pr_checkout_lease(scope, owner=scope.principal, lease_root=leases, review_state=state)
         (Path(state.root) / ".git").chmod(0o755)
@@ -816,6 +819,158 @@ async def test_repo_exec_reclaim_refresh_allows_merge_abort(live_exec, reclaimin
     assert (root / "tracked.txt").read_text() == "pull request\n"
     assert (root / "merged.txt").read_text() == "original base\n"
     assert not (root / ".git/MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
+def test_merge_abort_refresh_after_worker_identical_rewrite(live_exec, monkeypatch):
+    live = live_exec
+    root = Path(live.state.root)
+    with pytest.raises(ToolException, match="merge_conflict"):
+        repository.repo_merge.func("owner/repo", 7, runtime=live.runtime)
+    original_head = _git(root, "rev-parse", "ORIG_HEAD")
+    (root / "tracked.txt").write_text("preliminary resolution\n")
+    merged = root / "merged.txt"
+    content = merged.read_bytes()
+    before = merged.stat()
+    fd = os.open(merged, os.O_RDWR)
+    # Use a distinct worker uid where privileged tests permit it. Unprivileged
+    # hosts still exercise a real child write and deterministic stat invalidation.
+    worker_uid = 65534 if os.geteuid() == 0 else os.getuid()
+    try:
+        worker = subprocess.run(
+            (str(Path(sys.executable).resolve()), "-c",
+             "import os, sys; fd = int(sys.argv[1]); "
+             "data = os.read(fd, 4096); os.lseek(fd, 0, 0); "
+             "os.write(fd, data); os.ftruncate(fd, len(data)); print(os.getuid())",
+             str(fd)),
+            pass_fds=(fd,), cwd="/", user=worker_uid, capture_output=True, text=True,
+        )
+    finally:
+        os.close(fd)
+    assert worker.returncode == 0, worker.stderr
+    assert int(worker.stdout) == worker_uid
+    # Ownership normalization can invalidate stats after the exec-side refresh.
+    # Force an mtime difference without sleeps/coarse filesystem timestamp races.
+    os.utime(merged, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+    assert merged.read_bytes() == content
+    # No status/diff or repo_exec refresh between the rewrite and the abort.
+    assert repository.repo_merge_abort.func("owner/repo", 7, runtime=live.runtime)["ok"]
+    assert _git(root, "rev-parse", "HEAD") == original_head
+    assert _git(root, "status", "--porcelain") == ""
+    assert (root / "tracked.txt").read_text() == "pull request\n"
+    assert merged.read_text() == "original base\n"
+    assert not (root / ".git/MERGE_HEAD").exists()
+    assert live.state.interrupted_operation is None
+    assert live.state.conflict_merge is None
+    assert_lease_attested(live.runtime.context, live.scope, live.state.checkout_lease)
+    monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next-turn")
+    resumed, notices = repository.acquire_pr_checkout_lease(
+        live.scope, owner=live.scope.principal,
+        lease_root=live.state.checkout_lease.lease_root, review_state=RepoReviewState(live.scope),
+    )
+    assert resumed.path == root
+    assert resumed.interrupted_operation is None
+    assert not notices
+
+
+@pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
+@pytest.mark.parametrize("edited_path", ["merged.txt", "untouched.txt"])
+def test_merge_abort_refresh_preserves_real_edits(live_exec, edited_path):
+    live = live_exec
+    root = Path(live.state.root)
+    with pytest.raises(ToolException, match="merge_conflict"):
+        repository.repo_merge.func("owner/repo", 7, runtime=live.runtime)
+    receipt = live.state.interrupted_operation
+    (root / "tracked.txt").write_text("preliminary resolution\n")
+    (root / edited_path).write_text("real uncommitted work\n")
+    (root / "untracked.txt").write_text("unrelated untracked work\n")
+    staged = _git(root, "ls-files", "--stage", "-z")
+    if edited_path == "merged.txt":
+        with pytest.raises(ToolException, match="not uptodate"):
+            repository.repo_merge_abort.func("owner/repo", 7, runtime=live.runtime)
+        assert live.state.interrupted_operation is receipt
+        assert (root / ".git/MERGE_HEAD").exists()
+        assert (root / "tracked.txt").read_text() == "preliminary resolution\n"
+        # A failed refresh/abort must not stage the content edit.
+        assert _git(root, "ls-files", "--stage", "-z") == staged
+    else:
+        assert repository.repo_merge_abort.func("owner/repo", 7, runtime=live.runtime)["ok"]
+        assert not (root / ".git/MERGE_HEAD").exists()
+        assert (root / "tracked.txt").read_text() == "pull request\n"
+    assert (root / edited_path).read_text() == "real uncommitted work\n"
+    assert (root / "untracked.txt").read_text() == "unrelated untracked work\n"
+    assert _git(root, "rev-parse", "HEAD") == live.scope.observed_head_sha
+
+
+@pytest.mark.parametrize("operation", ["repo_merge", "repo_restore_file", "repo_delete_paths"])
+def test_controller_index_refresh_after_writes(live_exec, monkeypatch, operation):
+    live = live_exec
+    root = Path(live.state.root)
+    original = repository.RepoGitTools._raw
+    calls = []
+
+    def raw(self, arguments, **kwargs):
+        calls.append(arguments)
+        return original(self, arguments, **kwargs)
+
+    monkeypatch.setattr(repository.RepoGitTools, "_raw", raw)
+    if operation == "repo_restore_file":
+        result = repository.repo_restore_file.func(
+            "owner/repo", 7, live.scope.observed_head_sha, "tracked.txt", "tracked.txt",
+            runtime=live.runtime,
+        )
+        assert result["bytes"] == len(b"pull request\n")
+        # diff-files does not implicitly refresh, unlike porcelain status.
+        assert _git(root, "diff-files", "--name-only") == ""
+    elif operation == "repo_delete_paths":
+        assert repository.repo_delete_paths.func(
+            "owner/repo", 7, ("tracked.txt",), runtime=live.runtime,
+        )["ok"]
+        assert calls.index(("update-index", "-q", "--refresh")) < next(
+            i for i, args in enumerate(calls) if args[0] == "rm"
+        )
+    else:
+        assert repository.repo_merge.func("owner/repo", 7, runtime=live.runtime)["ok"]
+        assert calls.index(("update-index", "-q", "--refresh")) < next(
+            i for i, args in enumerate(calls) if "merge" in args
+        )
+    assert calls.count(("update-index", "-q", "--refresh")) == 1
+
+
+@pytest.mark.parametrize("live_exec", ["merge"], indirect=True)
+@pytest.mark.parametrize("operation", ["repo_merge_abort", "repo_merge", "repo_restore_file", "repo_delete_paths"])
+@pytest.mark.parametrize("failure", ["exit", "timeout", "output_limit"])
+def test_controller_index_refresh_fails_closed(live_exec, monkeypatch, operation, failure):
+    live = live_exec
+    root = Path(live.state.root)
+    if operation == "repo_merge_abort":
+        with pytest.raises(ToolException, match="merge_conflict"):
+            repository.repo_merge.func("owner/repo", 7, runtime=live.runtime)
+    original = repository.RepoGitTools._raw
+    mutations = []
+
+    def raw(self, arguments, **kwargs):
+        if arguments == ("update-index", "-q", "--refresh"):
+            return repository.GitProcessResult(
+                128 if failure == "exit" else 0, "", "",
+                timed_out=failure == "timeout", output_limited=failure == "output_limit",
+            )
+        if "merge" in arguments or arguments[0] == "rm":
+            mutations.append(arguments)
+        return original(self, arguments, **kwargs)
+
+    monkeypatch.setattr(repository.RepoGitTools, "_raw", raw)
+    args = {
+        "repo_merge_abort": (), "repo_merge": (),
+        "repo_restore_file": (live.scope.observed_head_sha, "tracked.txt", "tracked.txt"),
+        "repo_delete_paths": (("tracked.txt",),),
+    }[operation]
+    with pytest.raises(ToolException, match="index_refresh_failed"):
+        getattr(repository, operation).func("owner/repo", 7, *args, runtime=live.runtime)
+    assert not mutations
+    if operation == "repo_merge_abort":
+        assert (root / ".git/MERGE_HEAD").exists()
+        assert live.state.interrupted_operation is not None
 
 
 @pytest.mark.asyncio
