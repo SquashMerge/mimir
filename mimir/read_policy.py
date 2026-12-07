@@ -545,8 +545,11 @@ def is_current_service_scoped_read_path(path: Path) -> bool:
     from .access_control import service_filesystem_read_roots
 
     from .repo_test_jobs import service_repo_test_log_access
+    from .ci_job_logs import service_ci_job_log_access
 
-    log_access = service_repo_test_log_access(path, auth_context)
+    log_access = service_ci_job_log_access(path, auth_context)
+    if log_access is None:
+        log_access = service_repo_test_log_access(path, auth_context)
     if log_access is not None:
         return log_access
     if getattr(authority, "authority_profile", None) == "github":

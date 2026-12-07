@@ -122,6 +122,12 @@ class ReviewRequestProjection:
     kind: str
 
 
+@dataclass(frozen=True)
+class CIJobLog:
+    excerpt: str
+    full_log: bytes | None = None
+
+
 class ForgeClient(Protocol):
     """Narrow adapter contract; every target comes from an immutable scope."""
 
@@ -159,7 +165,7 @@ class ForgeClient(Protocol):
 
     def get_job_log(
         self, scope: RepoPRActionScope, job_id: int, run_id: int | None = None,
-    ) -> str: ...
+    ) -> CIJobLog | str: ...
 
     def list_run_jobs(self, repository: str, run_id: int) -> list[dict[str, Any]]: ...
 
@@ -645,6 +651,10 @@ class GitHubForgeClient:
         normalized_repo = str(base_repo.get("full_name", ""))
         head_repo = head.get("repo") if isinstance(head.get("repo"), Mapping) else {}
         normalized_head_repo = str(head_repo.get("full_name", ""))
+        if normalized_repo.casefold() == repository.casefold() and _SHA.fullmatch(str(head.get("sha", ""))):
+            from mimir.ci_job_logs import observe_ci_job_log_head
+
+            observe_ci_job_log_head(repository, number, head["sha"])
         return NormalizedPullRequestSnapshot(
             repo=normalized_repo,
             state=str(data.get("state", "")),
@@ -992,7 +1002,7 @@ class GitHubForgeClient:
 
     def get_job_log(
         self, scope: RepoPRActionScope, job_id: int, run_id: int | None = None,
-    ) -> str:
+    ) -> CIJobLog:
         """Read one failing job only after independently binding its run and head."""
         repository, _number = self._target(scope)
         for name, value in (("job_id", job_id), ("run_id", run_id)):
@@ -1047,7 +1057,18 @@ class GitHubForgeClient:
         )
         if error:
             raise ForgeError(error)
-        return text.decode("utf-8")
+        from .ci import capture_full_job_log
+
+        # Optional evidence must never hide a successfully captured excerpt.
+        full_log = None
+        if os.environ.get("MIMIR_HOME"):
+            try:
+                full_log = capture_full_job_log(
+                    repository, job_id, token=self._token, timeout=self._timeout,
+                )
+            except Exception:  # noqa: BLE001 - optional evidence fails closed, without raw diagnostics
+                pass
+        return CIJobLog(text.decode("utf-8"), full_log)
 
     def list_run_jobs(self, repository: str, run_id: int) -> list[dict[str, Any]]:
         """Return only bounded job and failed-step metadata for a named run."""
@@ -3021,8 +3042,13 @@ def pr_job_log(
     job_id: StrictInt,
     run_id: StrictInt | None = None,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
-) -> str:
-    """Read a redacted bounded CI job excerpt; trusted only for an attested PR."""
+) -> dict[str, str]:
+    """Read the scrubbed excerpt first, then grep the optional full log_path.
+
+    Search for ##[error], error[, FAIL [, panicked at, ✖, AssertionError.
+    Only the exact returned home-rooted file is readable, not its directory or
+    shell routes. Evidence is trusted only for this scoped, attested PR/head.
+    """
     _repository(repository)
     for name, value in (("pull_request", pull_request), ("job_id", job_id), ("run_id", run_id)):
         if name == "run_id" and value is None:
@@ -3052,10 +3078,24 @@ def pr_job_log(
     scope = state.action_scope
     client = _client(scope)
     # A job excerpt belongs to the scoped run, not to a head pushed since.
-    return _read_pr_content(
+    result = _read_pr_content(
         runtime, scope, client, "pr_job_log", lambda: client.get_job_log(scope, job_id, run_id),
         label_head=scope.observed_head_sha,
     )
+    response = {"excerpt": result.excerpt if isinstance(result, CIJobLog) else result}
+    home = os.environ.get("MIMIR_HOME")
+    if isinstance(result, CIJobLog) and result.full_log is not None and home:
+        from mimir.ci_job_logs import publish_ci_job_log
+        from .repository import was_superseded_by_own_push
+
+        # Excerpts keep their existing verified-own-push fallback. A retained
+        # file must not resurrect evidence for an already superseded scope.
+        log_path = None if was_superseded_by_own_push(
+            scope.canonical_repo, scope.pr_number, scope.observed_head_sha,
+        ) else publish_ci_job_log(Path(home), scope, result.full_log)
+        if log_path is not None:
+            response["log_path"] = log_path
+    return response
 
 
 def _attest_ci_runs(runtime: ToolRuntime[AuthContext] | None, repository: str,

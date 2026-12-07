@@ -15,6 +15,80 @@ if not cultivate_selected():
 from mimir_cultivate import ci as ci_logs
 
 
+def _full_capture(monkeypatch, tmp_path, payload, *, status=0, timeout=5):
+    import subprocess
+    import sys
+
+    raw = tmp_path / "download"
+    raw.write_bytes(payload)
+    original = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        assert argv == ["gh", "api", "--allow-escape-sequences", "repos/o/r/actions/jobs/101/logs"]
+        assert kwargs["env"]["GH_TOKEN"] == "literal-private-value"
+        return original([
+            sys.executable, "-c",
+            "import pathlib,sys; sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes()); "
+            "sys.exit(int(sys.argv[2]))", str(raw), str(status),
+        ], **kwargs)
+
+    monkeypatch.setattr(ci_logs.subprocess, "Popen", popen)
+    return ci_logs.capture_full_job_log("o/r", 101, token="literal-private-value", timeout=timeout)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_ci_job_log_full_capture_scrubbed_and_bounded(monkeypatch, tmp_path, bounded):
+    from mimir import ci_job_logs
+
+    monkeypatch.setattr(ci_job_logs, "MAX_LOG_BYTES", 2048)
+    payload = (
+        b"head \x1b[31mFAIL [ early\x1b[0m literal-private-value ghp_ABC123456\n"
+        + b"middle context\n" * (1000 if bounded else 5)
+        + b"tail AssertionError: password=hidden-value\n"
+    )
+    data = _full_capture(monkeypatch, tmp_path, payload)
+    assert data.startswith(b"head FAIL [ early [REDACTED] [REDACTED]")
+    assert b"tail AssertionError: password=[REDACTED]" in data
+    assert b"\x1b" not in data and b"hidden-value" not in data
+    assert b"literal-private-value" not in data
+    assert len(data) <= 2048
+    assert (b"[omitted " in data) == bounded
+    if not bounded:
+        assert data.count(b"middle context\n") == 5
+
+
+@pytest.mark.parametrize("failure", ["status", "empty", "overflow", "timeout", "spawn"])
+def test_ci_job_log_full_fetch_fails_closed(monkeypatch, tmp_path, failure):
+    if failure == "spawn":
+        def failed(*a, **kw):
+            raise OSError("private failure")
+        monkeypatch.setattr(ci_logs.subprocess, "Popen", failed)
+        assert ci_logs.capture_full_job_log("o/r", 101, token="", timeout=5) is None
+        return
+    if failure == "overflow":
+        monkeypatch.setattr(ci_logs, "MAX_FULL_DOWNLOAD_BYTES", 8)
+    assert _full_capture(
+        monkeypatch, tmp_path, b"" if failure == "empty" else b"raw secret log",
+        status=1 if failure == "status" else 0, timeout=0.000001 if failure == "timeout" else 5,
+    ) is None
+
+
+@pytest.mark.parametrize("guard,failure,before,after", [
+    ("download_bound", "overflow", "if total > MAX_FULL_DOWNLOAD_BYTES:", "if False:"),
+    ("download_status", "status", " != 0 or not total:", " != 0 and False or not total:"),
+])
+def test_ci_job_log_download_guard_mutations_fail(monkeypatch, tmp_path, guard, failure, before, after):
+    import inspect
+
+    source = inspect.getsource(ci_logs.capture_full_job_log)
+    assert before in source
+    namespace = dict(vars(ci_logs))
+    exec(source.replace(before, after), namespace)
+    monkeypatch.setattr(ci_logs, "capture_full_job_log", namespace["capture_full_job_log"])
+    with pytest.raises(AssertionError):
+        test_ci_job_log_full_fetch_fails_closed(monkeypatch, tmp_path, failure)
+
+
 def test_cultivate_helper_is_only_a_provider_import():
     if not cultivate_selected():
         pytest.skip("Cultivate is not selected")

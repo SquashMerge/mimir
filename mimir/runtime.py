@@ -726,6 +726,13 @@ def _install_runtime_globals(bundle: AgentRuntimeBundle) -> None:
     recovery = next((hook for (owner, name), hook in hooks.items()
                      if owner != "core" and name == "repo_test_job_recovery"), None)
     if recovery is not None:
+        from .ci_job_logs import maintain_ci_job_logs
+
+        log_sweeper = bundle.adapters.spawn_background_task(
+            maintain_ci_job_logs(bundle.config.home), "ci-job-log-retention",
+        )
+        bundle._runtime_background_tasks.add(log_sweeper)
+        log_sweeper.add_done_callback(bundle._runtime_background_tasks.discard)
         registry = RepoTestJobRegistry(
             bundle.config.home / "state" / "repo-test-jobs",
             bundle.agent._on_repo_test_complete,

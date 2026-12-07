@@ -474,6 +474,88 @@ def test_provider_transport_warning_distinguishes_ambiguous_writes(method, warni
     assert "private transport detail" not in str(error.value)
 
 
+@pytest.mark.parametrize("full", [b"complete scrubbed CI evidence\n", None])
+def test_pr_job_log_returns_optional_retained_path(monkeypatch, tmp_path, full):
+    from mimir import ci_job_logs
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    client = _Forge()
+    monkeypatch.setattr(client, "get_job_log", lambda *a: forge.CIJobLog("same excerpt", full))
+    runtime = _runtime()
+    forge.set_forge_client(client)
+    try:
+        result = forge.pr_job_log.func("owner/repo", 17, 12, runtime=runtime)
+        assert result["excerpt"] == "same excerpt"
+        if full is None:
+            assert "log_path" not in result
+        else:
+            assert result["log_path"].startswith("/state/ci-job-logs/")
+            physical = tmp_path / result["log_path"].lstrip("/")
+            assert physical.read_bytes() == full
+            assert physical in ci_job_logs._receipts
+    finally:
+        forge.set_forge_client(None)
+
+
+@pytest.mark.parametrize("boundary", ["untrusted", "head_move", "write_failure", "superseded"])
+def test_pr_job_log_retention_fails_closed(monkeypatch, tmp_path, boundary):
+    from mimir import ci_job_logs
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    client = _Forge()
+    fetched = []
+    monkeypatch.setattr(client, "get_job_log", lambda *a: fetched.append(a) or
+                        forge.CIJobLog("excerpt survives", b"full evidence"))
+    if boundary == "untrusted":
+        client.contributor_trusted = False
+    elif boundary == "head_move":
+        original = client.get_pull_request_identity
+        calls = []
+        def identity(*args):
+            calls.append(args)
+            result = original(*args)
+            return replace(result, head_sha="b" * 40) if len(calls) > 1 else result
+        monkeypatch.setattr(client, "get_pull_request_identity", identity)
+    elif boundary == "write_failure":
+        def failed(*a, **kw):
+            raise OSError("private state-write failure")
+        monkeypatch.setattr(ci_job_logs, "_directory", failed)
+    else:
+        from mimir_cultivate import repository
+
+        monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *a: True)
+    forge.set_forge_client(client)
+    try:
+        if boundary in {"write_failure", "superseded"}:
+            assert forge.pr_job_log.func("owner/repo", 17, 12, runtime=_runtime()) == {
+                "excerpt": "excerpt survives",
+            }
+        else:
+            with pytest.raises(ToolPolicyRefusal):
+                forge.pr_job_log.func("owner/repo", 17, 12, runtime=_runtime())
+        assert bool(fetched) == (boundary != "untrusted")
+        assert not (tmp_path / ci_job_logs.LOG_ROOT).exists()
+    finally:
+        forge.set_forge_client(None)
+
+
+def test_pr_job_log_superseded_publication_mutation_fails(monkeypatch, tmp_path):
+    import inspect
+
+    source = inspect.getsource(forge.pr_job_log.func)
+    before = (
+        "was_superseded_by_own_push(\n"
+        "            scope.canonical_repo, scope.pr_number, scope.observed_head_sha,\n"
+        "        )"
+    )
+    assert before in source
+    namespace = dict(vars(forge))
+    exec(source.replace(before, "False"), namespace)
+    monkeypatch.setattr(forge, "pr_job_log", namespace["pr_job_log"])
+    with pytest.raises(AssertionError):
+        test_pr_job_log_retention_fails_closed(monkeypatch, tmp_path, "superseded")
+
+
 @pytest.mark.parametrize("name,arguments,operation,expected", [
     ("pr_list", {"repository": "owner/repo"}, "list", "withheld"),
     ("pr_metadata", {"pull_request": 17}, "metadata", "Title"),
