@@ -111,8 +111,8 @@ def service_repo_test_log_access(path: Path, auth: Any) -> bool | None:
     for candidate in candidates:
         if candidate.is_relative_to(root / "state/worklink/transcripts"):
             return False
-        if candidate.is_relative_to(root / LIVE_OUTPUT_ROOT):
-            return repo_test_output_lease(path, auth) is not None
+    if any(candidate.is_relative_to(root / LIVE_OUTPUT_ROOT) for candidate in candidates):
+        return repo_test_output_lease(path, auth) is not None
     return None
 
 

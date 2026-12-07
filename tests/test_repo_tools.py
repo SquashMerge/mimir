@@ -5161,7 +5161,6 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
     # directly instantiated backend with no active remediation turn.
     from mimir import access_control as ac
     from mimir._context import set_current_turn, reset_current_turn
-    from mimir.models import InformationFlowLabels, InformationFlowState
     from mimir.plugins.core import selected_policy_registry
     from mimir_cultivate.policy import RepoPRScopeRegistry
 
@@ -5193,7 +5192,6 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
     token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="retained-logs"))
     try:
         for stream in ("stdout", "stderr"):
-            physical = home / getattr(report, f"{stream}_path")
             virtual = "/" + getattr(report, f"{stream}_path")
             for tool, args, call in (
                 ("read_file", {"file_path": virtual}, lambda: backend.read(virtual)),
@@ -5227,8 +5225,8 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
                 args = {"file_path" if tool == "read_file" else "path": str(forbidden)}
                 assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
             assert backend.grep("another", path=str(forbidden)).error
-        # Filename copies, symlinks, replaced files and revoked grants cannot
-        # turn a controller receipt into broader read authority.
+        # Replacing the bytes invalidates a controller receipt, even when
+        # the filename and content are identical.
         physical = home / report.stdout_path
         original = physical.read_bytes()
         physical.write_bytes(original)

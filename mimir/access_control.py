@@ -12368,7 +12368,7 @@ def protected_result_source(
 
         output_lease = repo_test_output_lease(Path(resource_id), auth_context)
         if output_lease is not None:
-            return replace(_protected_resource_result_source(
+            return replace(protected_result_source(
                 auth_context, principal=principal, domain="repository",
                 resource_id=(f"{output_lease.canonical_repo}#pull/{output_lease.pr_number}"
                              f"@{output_lease.head_sha}"), bridge_instance="forge",
