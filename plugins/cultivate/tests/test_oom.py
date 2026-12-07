@@ -17,7 +17,8 @@ def test_oom_delta(memory_events):
     assert report["oom_killed"] == 2
     assert report["diagnostics"] == report["summary"] == oom.OOM_DIAGNOSTIC
     assert "during this run" in report["diagnostics"]
-    assert "not a code failure" in report["diagnostics"]
+    assert "not a code failure" not in report["diagnostics"]
+    assert "If this run's own output shows no compiler or test error" in report["diagnostics"]
     assert report["remediation_guidance"] == oom.OOM_REMEDIATION
 
 
@@ -51,3 +52,10 @@ def test_oom_no_increase_or_unknown_baseline(memory_events):
     assert oom.oom_kill_delta(3) == 0
     assert oom.oom_kill_delta(5) == 0  # cgroup replaced/reset
     assert oom.oom_kill_delta(None) == 0
+
+
+def test_oom_report_preserves_diagnostics_without_duplicate_notice():
+    own = "error[E0308]: mismatched types\n"
+    report = oom.oom_report(2, diagnostics=own)
+    assert report["diagnostics"] == report["summary"] == oom.OOM_DIAGNOSTIC + "\n" + own
+    assert oom.oom_report(2, diagnostics=report["diagnostics"]) == report

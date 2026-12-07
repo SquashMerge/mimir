@@ -3976,11 +3976,14 @@ async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, co
     assert state.full_tested_head is None
     if counter == "increased":
         assert result["oom_killed"] == 2
-        assert result["diagnostics"] == result["summary"] == oom.OOM_DIAGNOSTIC
+        assert result["diagnostics"] == result["summary"]
+        assert result["diagnostics"].startswith(oom.OOM_DIAGNOSTIC)
+        if exit_code:
+            assert "exit status: 254" in result["diagnostics"]
         assert oom.OOM_REMEDIATION in result["remediation_guidance"]
         leg, *later = result["legs"]
         assert leg["oom_killed"] == 2
-        assert leg["diagnostics"] == oom.OOM_DIAGNOSTIC
+        assert leg["diagnostics"] == result["diagnostics"]
         assert all("oom_killed" not in item for item in later)
         assert result["code"] == ("tests_passed" if exit_code == 0 else "test_oom")
     else:

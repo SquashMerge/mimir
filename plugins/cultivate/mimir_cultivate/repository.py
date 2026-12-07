@@ -18,7 +18,7 @@ import yaml
 
 from mimir._paths import live_loader_path_allowed
 from mimir._provider_errors import TransientTransportError
-from .oom import OOM_DIAGNOSTIC, OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
+from .oom import OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
 
 
 @dataclass(frozen=True)
@@ -7321,6 +7321,16 @@ def _failure_diagnostics(
     return "".join(selected)
 
 
+def _has_causal_failure_diagnostic(diagnostics: str) -> bool:
+    """Generic Cargo process/compile summaries alone do not establish a code error."""
+    generic = re.compile(
+        r"^(?:error:\s+could not compile\b.*|(?:error:\s+)?process didn't exit successfully.*"
+        r"|Caused by:|(?:sccache\s+)?rustc\b.*(?:exit status: [1-9][0-9]*|signal: [0-9]+).*)$"
+    )
+    return any(line.strip() and not generic.fullmatch(line.strip())
+               for line in diagnostics.splitlines())
+
+
 def _bounded_scrubbed_output(scrubbed: str, limit: int) -> tuple[str, int]:
     if len(scrubbed) <= limit:
         return _clip_output_lines(scrubbed)
@@ -8066,8 +8076,6 @@ class RepoProjectTests:
                         _failure_diagnostics(result.stdout, result.stderr, scrubber)
                         if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
                     )
-                    if leg_oom_killed:
-                        diagnostics = OOM_DIAGNOSTIC
                     summaries = setup_summaries if leg.is_setup else leg_summaries
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -8084,7 +8092,7 @@ class RepoProjectTests:
                         "signal": killed_signal,
                         "stdout_path": stdout_relative if keep_output else "",
                         "stderr_path": stderr_relative if keep_output else "",
-                        **oom_report(leg_oom_killed),
+                        **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
                     if result.exit_code != 0 or result.timed_out or result.output_overflow:
                         break
@@ -8129,14 +8137,17 @@ class RepoProjectTests:
             "failed_setup": leg.name if leg.is_setup else None,
         }
         if total_oom_killed:
-            truncation["diagnostics"] = OOM_DIAGNOSTIC
-            if result.exit_code != 0 or result.timed_out or result.output_overflow:
+            truncation["diagnostics"] = oom_report(
+                total_oom_killed, diagnostics=diagnostics,
+            )["diagnostics"]
+            if (leg_oom_killed and not _has_causal_failure_diagnostic(diagnostics)
+                    and (result.exit_code != 0 or result.timed_out or result.output_overflow)):
                 return ProjectTestResult(
                     False, "test_oom", result.exit_code, stdout, stderr,
                     command, command_source, **truncation, **setup_report,
                     legs=tuple(leg_summaries),
                     failed_leg=None if leg.is_setup else leg.name,
-                    failure_summary={"message": OOM_DIAGNOSTIC},
+                    failure_summary={"message": truncation["diagnostics"]},
                     hint=OOM_REMEDIATION, git_context=_git_execution_context(),
                 )
         if leg.is_setup:
@@ -9504,7 +9515,7 @@ def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> st
 def _project_test_payload(result: ProjectTestResult) -> dict[str, Any]:
     payload = asdict(result)
     count = payload.pop("oom_killed")
-    payload.update(oom_report(count or 0))
+    payload.update(oom_report(count or 0, diagnostics=payload.get("diagnostics", "")))
     return payload
 
 
