@@ -3438,6 +3438,7 @@ def test_github_author_transport_unavailability(monkeypatch, failure, stage):
     from contextlib import nullcontext
     from mimir import pollers
 
+    _poller_clock(monkeypatch)
     fire = pollers._GithubFireAttestation()
     calls = []
 
@@ -3490,6 +3491,8 @@ def test_github_author_unavailable_diagnostic_mutation(
     from unittest.mock import MagicMock
     from mimir import pollers
 
+    # Definitive 404s stay free regardless of how long the host is descheduled.
+    _poller_clock(monkeypatch)
     events = []
     calls = []
 
@@ -3552,6 +3555,45 @@ def test_github_author_unavailable_diagnostic_mutation(
         "repository": "acme/widget", "author": "alice", "request": stage,
         "failure_class": failure_class,
     })]
+
+
+@pytest.mark.parametrize("elapsed_thresholds", [0, 1, 2], ids=["fast", "at-threshold", "slow"])
+@pytest.mark.parametrize("membership", ["active", "404-response", "404-error"])
+def test_github_author_membership_slow_reads_spend_fire_budget(
+    monkeypatch: pytest.MonkeyPatch, membership: str, elapsed_thresholds: int,
+) -> None:
+    from contextlib import nullcontext
+    from mimir import pollers
+
+    now = _poller_clock(monkeypatch)
+    fire = pollers._GithubFireAttestation()
+    calls = []
+
+    def urlopen(request, *, timeout):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            assert "/collaborators/" in request.full_url
+            return nullcontext(SimpleNamespace(status=404, read=lambda: b""))
+        assert "/memberships/" in request.full_url
+        assert fire.attempts == 0  # The preceding fast collaborator 404 is free.
+        now[0] += elapsed_thresholds * pollers.GITHUB_TRUST_SLOW_REQUEST_SECONDS
+        if membership == "404-error":
+            raise pollers.urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
+        return nullcontext(SimpleNamespace(
+            status=200 if membership == "active" else 404,
+            read=lambda: b'{"state": "active"}' if membership == "active" else b"",
+        ))
+
+    monkeypatch.setattr(pollers.urllib.request, "urlopen", urlopen)
+    context = pollers._github_fire_attestation.set(fire)
+    try:
+        assert _github_author_is_trusted("acme/widget", "alice", "token") is (
+            membership == "active"
+        )
+    finally:
+        pollers._github_fire_attestation.reset(context)
+    assert len(calls) == 2
+    assert fire.attempts == (elapsed_thresholds >= 1)
 
 
 @pytest.mark.parametrize("stage", ["collaborator", "membership"])
@@ -4372,7 +4414,7 @@ async def test_github_fire_attestation_healthy_reads_and_base_cache(
     from unittest.mock import MagicMock
 
     ceiling = pollers.GITHUB_TRUST_ATTEMPTS_PER_FIRE_TOTAL
-    monkeypatch.setattr(pollers, "GITHUB_TRUST_SLOW_REQUEST_SECONDS", 3600)
+    _poller_clock(monkeypatch)
     count = ceiling + 4
     items = []
     for index in range(count):
