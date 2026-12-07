@@ -97,6 +97,8 @@ class Forge:
                 sha = path.split("/commits/")[1].split("/")[0]
                 self.current[sha] += 1
                 result = [[]]
+            elif "/actions/runs?" in path:
+                result = [{"total_count": 0, "workflow_runs": []}]
             elif path == "repos/acme/widget/actions/jobs/34":
                 rows = self.heads[self.head]
                 row = rows[min(max(self.current[self.head] - 1, 0), len(rows) - 1)]
@@ -2046,6 +2048,187 @@ async def test_no_checks_grace_reports_workflow_recovery(propagation_clock) -> N
     assert "timeout" not in result.reason and "timed out" not in result.reason
     assert propagation_clock[0] == 1600
     assert not forge.ready_calls
+
+
+class WorkflowRunsForge(Forge):
+    """Actions runs exist before the first runner creates a check."""
+
+    def __init__(self, *, head=A, event="pull_request", status="queued", checks_at=float("inf"), clock):
+        super().__init__({A: [check("success")]})
+        self.workflow = {"id": 56, "head_sha": head, "event": event, "status": status}
+        self.checks_at = checks_at
+        self.clock = clock
+        self.run_reads = 0
+
+    def __call__(self, args, **kwargs):
+        if args[:2] == ["gh", "api"] and "/actions/runs?" in args[-1]:
+            assert args == ["gh", "api", "--paginate", "--slurp",
+                f"repos/acme/widget/actions/runs?head_sha={A}&per_page=100"]
+            self.run_reads += 1
+            return subprocess.CompletedProcess(args, 0, json.dumps([
+                {"total_count": 1, "workflow_runs": [self.workflow]},
+            ]), "")
+        result = super().__call__(args, **kwargs)
+        if "check-runs?" in args[-1] and self.clock[0] < self.checks_at:
+            result.stdout = json.dumps([{"total_count": 0, "check_runs": []}])
+        return result
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "pending", "requested", "in_progress", "completed"])
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+@pytest.mark.asyncio
+async def test_workflow_run_without_checks_waits_then_goes_green(propagation_clock, status, event) -> None:
+    forge = WorkflowRunsForge(status=status, event=event, checks_at=1720, clock=propagation_clock)
+    snapshot = ci_gate._snapshot(forge, "acme/widget", PR, A)
+    assert snapshot.outcome == "pending"
+    assert not snapshot.checks
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60)
+    assert result.outcome == "green"
+    assert result.checks == (("candidate (linux)", "success"),)
+    assert propagation_clock[0] == 1720  # Beyond the no-checks grace window.
+    assert forge.run_reads == 13
+    assert not forge.ready_calls
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_wait_keeps_absolute_deadline(propagation_clock) -> None:
+    forge = WorkflowRunsForge(clock=propagation_clock)
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=900, stopped=lambda: False, poll_s=60)
+    assert result.outcome == "timeout"
+    assert "workflow runs exist" in result.reason
+    assert propagation_clock[0] == 1900
+    assert not forge.reruns
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_then_cancelled_job_uses_runner_starved_path(propagation_clock) -> None:
+    queued = WorkflowRunsForge(clock=propagation_clock)
+    starved = StarvationForge({A: [check("cancelled")]})
+
+    def run(args, **kwargs):
+        return (queued if propagation_clock[0] < 1720 else starved)(args, **kwargs)
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60, ci_starved_reruns=0)
+    assert result.outcome == "runner_starved"
+    assert result.starved[0].run_id == 56
+    assert propagation_clock[0] == 1720
+    assert not starved.reruns
+
+
+@pytest.mark.parametrize(("head", "event"), [(B, "pull_request"), (A, "push"), (A, "workflow_dispatch")])
+@pytest.mark.asyncio
+async def test_unrelated_workflow_run_does_not_suppress_no_workflows(propagation_clock, head, event) -> None:
+    forge = WorkflowRunsForge(head=head, event=event, clock=propagation_clock)
+    assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == "no_checks"
+    result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60)
+    assert result.outcome == "no_workflows"
+    assert propagation_clock[0] == 1600
+
+
+def test_workflow_runs_pagination_and_live_head_binding(propagation_clock) -> None:
+    forge = WorkflowRunsForge(clock=propagation_clock)
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if "/actions/runs?" in args[-1]:
+            assert "--paginate" in args and "--slurp" in args
+            result.stdout = json.dumps([
+                {"total_count": 2, "workflow_runs": [{**forge.workflow, "head_sha": B}]},
+                {"total_count": 2, "workflow_runs": [forge.workflow]},
+            ])
+        return result
+
+    assert ci_gate._snapshot(run, "acme/widget", PR, A).outcome == "pending"
+    forge.head = A
+
+    def moving(args, **kwargs):
+        result = run(args, **kwargs)
+        if "/actions/runs?" in args[-1]:
+            forge.head = B
+        return result
+
+    assert ci_gate._snapshot(moving, "acme/widget", PR, A).outcome == "moved"
+
+
+@pytest.mark.parametrize("failure", [
+    "timeout", "http502", "json", "empty", "page", "row", "incomplete", "changing",
+])
+@pytest.mark.asyncio
+async def test_workflow_run_read_failure_retries_to_green(propagation_clock, failure) -> None:
+    forge = WorkflowRunsForge(checks_at=1720, clock=propagation_clock)
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if "/actions/runs?" in args[-1] and forge.run_reads == 1:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if failure == "http502":
+                return subprocess.CompletedProcess(args, 1, "", "HTTP 502 Bad Gateway")
+            result.stdout = {
+                "json": "{", "empty": "[]", "page": "[{}]",
+                "row": '[{"total_count":1,"workflow_runs":[{}]}]',
+                "incomplete": '[{"total_count":1,"workflow_runs":[]}]',
+                "changing": '[{"total_count":1,"workflow_runs":[]},{"total_count":2,"workflow_runs":[]}]',
+            }.get(failure, "")
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60, no_checks_grace_s=0)
+    assert result.outcome == "green"
+    assert propagation_clock[0] == 1720
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+@pytest.mark.asyncio
+async def test_workflow_run_read_failures_use_existing_retry_bound(propagation_clock, permanent) -> None:
+    forge = WorkflowRunsForge(clock=propagation_clock)
+
+    def run(args, **kwargs):
+        result = forge(args, **kwargs)
+        if "/actions/runs?" in args[-1]:
+            result.returncode, result.stderr = 1, "HTTP 403 Forbidden" if permanent else "HTTP 502 Bad Gateway"
+        return result
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
+        timeout_s=10800, stopped=lambda: False, poll_s=60)
+    assert result.outcome == "error"
+    assert forge.run_reads == (1 if permanent else 10)
+    assert "operator action required" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_workflow_runs_query_mutation_fails_liveness(monkeypatch, propagation_clock) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._snapshot)
+    needle = "_head_has_workflow_runs(run, repo, sha) if not checks and not statuses else False"
+    assert needle in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace(needle, "False", 1), "<dropped-workflow-runs>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    with pytest.raises(AssertionError):
+        await test_workflow_run_without_checks_waits_then_goes_green(propagation_clock, "queued", "pull_request")
+
+
+@pytest.mark.parametrize(("needle", "replacement", "head", "event"), [
+    ('row["head_sha"] == sha and ', "", B, "pull_request"),
+    ('and row["event"] in {"pull_request", "pull_request_target"}', "", A, "push"),
+])
+@pytest.mark.asyncio
+async def test_workflow_run_identity_mutations_fail(monkeypatch, propagation_clock, needle, replacement, head, event) -> None:
+    import inspect
+
+    source = inspect.getsource(ci_gate._head_has_workflow_runs)
+    assert needle in source
+    namespace = dict(vars(ci_gate))
+    exec(compile(source.replace(needle, replacement, 1), "<unbound-workflow-run>", "exec"), namespace)
+    monkeypatch.setattr(ci_gate, "_head_has_workflow_runs", namespace["_head_has_workflow_runs"])
+    with pytest.raises(AssertionError):
+        await test_unrelated_workflow_run_does_not_suppress_no_workflows(propagation_clock, head, event)
 
 
 @pytest.mark.parametrize("slot_full", [False, True])

@@ -235,6 +235,37 @@ def _queued_duration(check: Mapping, job: Mapping, workflow: Mapping) -> float |
         return None
 
 
+def _head_has_workflow_runs(run: Runner, repo: str, sha: str) -> bool:
+    """Runs can precede check creation while Actions waits for a runner."""
+    pages = _json(run, ["gh", "api", "--paginate", "--slurp",
+        f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"])
+    if not isinstance(pages, list) or not pages:
+        raise _TransientForgeReadError("CI workflow runs could not be read completely")
+    workflows: list[Mapping] = []
+    for page in pages:
+        if (
+            not isinstance(page, Mapping) or not isinstance(page.get("workflow_runs"), list)
+            or type(page.get("total_count")) is not int
+        ):
+            raise _TransientForgeReadError("CI workflow run response is malformed")
+        if page["total_count"] != pages[0]["total_count"]:
+            raise _CIStateChanged("CI workflow run count changed while reading; next CI poll retries live state")
+        for row in page["workflow_runs"]:
+            if (
+                not isinstance(row, Mapping) or not isinstance(row.get("head_sha"), str)
+                or not _SHA.fullmatch(row["head_sha"]) or not isinstance(row.get("event"), str)
+            ):
+                raise _TransientForgeReadError("CI workflow run response is malformed")
+            workflows.append(row)
+    if len(workflows) != pages[0]["total_count"]:
+        raise _TransientForgeReadError("CI workflow runs could not be read completely")
+    # Bind locally too: the server-side head filter is not identity evidence.
+    return any(
+        row["head_sha"] == sha and row["event"] in {"pull_request", "pull_request_target"}
+        for row in workflows
+    )
+
+
 def _snapshot(
     run: Runner, repo: str, pr_url: str, sha: str, *,
     previous_sha: str | None = None, settle_deadline: float = 0,
@@ -294,6 +325,7 @@ def _snapshot(
             if row["context"] not in seen:
                 statuses.append(row)
                 seen.add(row["context"])
+    has_workflows = _head_has_workflow_runs(run, repo, sha) if not checks and not statuses else False
     if changed := head_change():
         return changed
     blocker = approval_blocker(
@@ -355,6 +387,10 @@ def _snapshot(
     # queued jobs. Cancellations with execution evidence still wait as before.
     early_failure = any(row.get("conclusion") in ("failure", "timed_out", "startup_failure") for row in failed)
     if not names:
+        if has_workflows:
+            # Even a completed run proves a trigger existed, but cannot replace
+            # check/status evidence for a green verdict. The CI deadline applies.
+            return CIResult("pending", "CI workflow runs exist for this head; checks have not appeared")
         return CIResult("no_checks", blocker or "CI checks have not appeared")
     if pending and not early_failure:
         return CIResult("pending", blocker or "CI checks pending", names, starved=tuple(starved))
