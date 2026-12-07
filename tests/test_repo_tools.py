@@ -4469,12 +4469,122 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     "linker failed", "thread 'main' panicked at file.rs:1",
     "E   AssertionError", "FAILED tests/test_example.py::test_case",
     "not ok 1 - example", "TypeError: example",
+    "  process didn't exit successfully: rustc (exit status: 2)",
+    "  subprocess (exit status: 101)", "  subprocess (signal: 9, SIGKILL)",
+    "  Caused by: compiler failed", "  sccache: error: failed to execute compile",
+    "  /usr/local/bin/wrapper: error: compiler unavailable",
 ])
 def test_repo_test_diagnostics_markers_and_context(marker):
     scrubber = SensitiveMaterialScrubber(home=None)
     output = ("noise\n" * 2000 + marker + "\ncontext one\ncontext two\nunrelated\n").encode()
     diagnostics = _failure_diagnostics(output, b"", scrubber)
     assert diagnostics == marker + "\ncontext one\ncontext two\n"
+
+
+def test_repo_test_diagnostics_cargo_json_error_on_stdout():
+    rendered = (
+        "\x1b[31merror[E0308]: mismatched types\x1b[0m\n"
+        " --> src/lib.rs:4:5\n"
+        "  |\n"
+        '4 |     "wrong"\n'
+        "  |     ^^^^^^^ expected u32, found &str\n"
+    )
+    stdout = json.dumps({
+        "reason": "compiler-message",
+        "message": {"level": "error", "rendered": rendered},
+    }).encode()
+    # Enough generic stderr matches to exhaust the old match/byte budgets.
+    stderr = (
+        "error: could not compile `example` (lib test)\n"
+        "Caused by: error: command cargo test --no-run exited with code 101\n"
+    ).encode() * 100
+    diagnostics = _failure_diagnostics(stdout, stderr, SensitiveMaterialScrubber(home=None))
+    assert diagnostics.startswith("error[E0308]: mismatched types\n")
+    assert "expected u32, found &str\n" in diagnostics
+    assert '"reason":' not in diagnostics
+    assert "\x1b" not in diagnostics
+    assert len(diagnostics.encode()) <= 8192
+
+
+@pytest.mark.parametrize("with_error", [False, True])
+def test_repo_test_diagnostics_cargo_json_warning_fallback(with_error):
+    warning = json.dumps({
+        "reason": "compiler-message",
+        "message": {"level": "warning", "rendered": "warning: unused variable\n"},
+    }).encode()
+    error = json.dumps({
+        "reason": "compiler-message",
+        "message": {"level": "error", "rendered": "error[E0308]: mismatched types\n"},
+    }).encode() if with_error else b""
+    diagnostics = _failure_diagnostics(warning, error, SensitiveMaterialScrubber(home=None))
+    if with_error:
+        assert diagnostics == "error[E0308]: mismatched types\n"
+    else:
+        assert diagnostics == "warning: unused variable\n"
+
+
+def test_repo_test_diagnostics_wrapper_and_process_exit():
+    wrapper = "  sccache: error: failed to execute compile"
+    process = (
+        "  process didn't exit successfully: /usr/local/bin/sccache rustc"
+        + " -L native=dependency/out" * 500 + " (exit status: 2)"
+    )
+    diagnostics = _failure_diagnostics(
+        b"", f"compiling example\n{wrapper}\n{process}\n".encode(),
+        SensitiveMaterialScrubber(home=None),
+    )
+    assert diagnostics.startswith(wrapper + "\n")
+    assert "process didn't exit successfully:" in diagnostics
+    assert diagnostics.endswith("(exit status: 2)\n")
+    assert "bytes omitted" in diagnostics
+    assert max(map(len, diagnostics.splitlines())) <= 1000
+
+
+def test_repo_test_diagnostics_cargo_json_match_limit():
+    stdout = "\n".join(json.dumps({
+        "reason": "compiler-message",
+        "message": {"level": "error", "rendered": f"error[E0308]: mismatch {index}\n"},
+    }) for index in range(50)).encode()
+    diagnostics = _failure_diagnostics(stdout, b"", SensitiveMaterialScrubber(home=None))
+    assert diagnostics.count("error[E0308]") == 20
+    assert "mismatch 19\n" in diagnostics
+    assert "mismatch 20\n" not in diagnostics
+
+
+def test_repo_test_diagnostics_cargo_json_scrubs_decoded_text_before_clipping():
+    scrubber = SensitiveMaterialScrubber(home=None)
+    secret = 'private-ø-value\nsecond-"secret"-line'
+    scrubber.add_scalar(secret)
+    token = "ghp_diagnosticFixture123456789"
+    rendered = f"error[E0308]: {secret}\n{token}\n" + ("ø" * 20_000 + "\n") * 20
+    stdout = json.dumps({
+        "reason": "compiler-message",
+        "message": {"level": "error", "rendered": rendered},
+    }).replace("ghp_", r"\u0067hp_").encode()
+    diagnostics = _failure_diagnostics(stdout, b"", scrubber)
+    assert "private-ø-value" not in diagnostics
+    assert 'second-"secret"-line' not in diagnostics
+    assert token not in diagnostics
+    assert "<redacted>" in diagnostics
+    assert "[REDACTED]" in diagnostics
+    assert "bytes omitted" in diagnostics
+    assert len(diagnostics.encode()) <= 8192
+    assert max(map(len, diagnostics.splitlines())) <= 1000
+
+
+@pytest.mark.parametrize("record", [
+    "{malformed JSON",
+    '{"reason":"compiler-message","message":null}',
+    '{"reason":"compiler-message","message":{"level":"error","rendered":null}}',
+    '{"reason":"compiler-message","message":{"level":"error","rendered":[]}}',
+    '{"reason":"compiler-artifact","message":{"level":"error","rendered":"ignored"}}',
+])
+def test_repo_test_diagnostics_malformed_cargo_json_keeps_text_errors(record):
+    diagnostics = _failure_diagnostics(
+        (record + "\nerror: actual failure\n").encode(), b"",
+        SensitiveMaterialScrubber(home=None),
+    )
+    assert diagnostics == "error: actual failure\n"
 
 
 def test_repo_test_diagnostics_are_bounded_and_scrub_before_selection():
