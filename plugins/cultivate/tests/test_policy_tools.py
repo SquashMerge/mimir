@@ -248,9 +248,10 @@ def test_selected_ci_run_and_branch_grants_cannot_substitute_for_each_other(monk
         assert not branch.allowed and branch.reason == "ci_run_scope_denied"
 
 
-def test_forge_job_log_uses_provider_capture_only_after_head_binding(monkeypatch):
+def test_forge_job_log_uses_provider_capture_only_after_head_binding(monkeypatch, tmp_path):
     from mimir_cultivate import ci, forge
 
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     client = forge.GitHubForgeClient(token="secret")
     scope = SimpleNamespace(canonical_repo="owner/repo", pr_number=17, observed_head_sha="a" * 40)
     job = {"id": 42, "run_id": 19, "head_sha": scope.observed_head_sha,
@@ -263,12 +264,18 @@ def test_forge_job_log_uses_provider_capture_only_after_head_binding(monkeypatch
     calls = []
     monkeypatch.setattr(ci, "capture_job_log", lambda repo, job_id, **_kw:
                         (calls.append((repo, job_id)) or b"[REDACTED] failure", ""))
-    assert client.get_job_log(scope, 42) == "[REDACTED] failure"
+    full_calls = []
+    monkeypatch.setattr(ci, "capture_full_job_log", lambda repo, job_id, **_kw:
+                        full_calls.append((repo, job_id)) or b"[REDACTED] full failure")
+    result = client.get_job_log(scope, 42)
+    assert result == forge.CIJobLog("[REDACTED] failure", b"[REDACTED] full failure")
     assert calls == [("owner/repo", 42)]
+    assert full_calls == [("owner/repo", 42)]
     job["head_sha"] = "b" * 40
     with pytest.raises(forge.ForgeError, match="outside the scoped"):
         client.get_job_log(scope, 42)
     assert calls == [("owner/repo", 42)]
+    assert full_calls == [("owner/repo", 42)]
 
 
 def test_forge_unattested_thread_withholds_through_provider_trust(monkeypatch):
