@@ -108,7 +108,9 @@ def test_clean_retained_attestation_failure_preserves_checkout(
     assert not (root / repository._RECOVERY_DIRECTORY).exists()
 
 
-@pytest.mark.parametrize("other_kind", ["foreign", "current", "other_owner", "invalid_current"])
+@pytest.mark.parametrize("other_kind", [
+    "foreign", "current", "other_owner", "invalid_current", "invalid_rebound_current",
+])
 def test_clean_retained_handoff_requires_sole_candidate(tmp_path, monkeypatch, other_kind):
     _, old, scope, root = _handoff(tmp_path, monkeypatch)
     other_scope = scope if other_kind in {"current", "invalid_current"} else replace(
@@ -118,10 +120,16 @@ def test_clean_retained_handoff_requires_sole_candidate(tmp_path, monkeypatch, o
     other = repository.create_pr_checkout_lease(
         other_scope, owner=other_scope.principal, lease_root=root,
     )
-    if other_kind == "invalid_current":
+    if other_kind in {"invalid_current", "invalid_rebound_current"}:
         metadata = other.path / repository._METADATA
         raw = json.loads(metadata.read_text())
         raw["canonical_repo"] = "other/repo"
+        if other_kind == "invalid_rebound_current":
+            # A rebind retains its creating scope's directory. Avoid the
+            # prefix identity guard so current-scope selection must block
+            # reclamation before this candidate's metadata is validated.
+            assert not other.path.name.startswith(scope.scope_id[:16] + "-")
+            raw["scope_id"] = scope.scope_id
         metadata.write_text(json.dumps(raw))
     state = RepoReviewState(scope)
     with pytest.raises(RuntimeError):
@@ -384,7 +392,7 @@ def test_clean_retained_final_liveness_guard_mutant_is_killed(tmp_path, monkeypa
 
 @pytest.mark.parametrize("before,after,variant", [
     ("len(retained_pr_paths) == 1", "True", "other_owner"),
-    ("and not paths", "", "invalid_current"),
+    ("and not paths", "", "invalid_rebound_current"),
 ])
 def test_clean_retained_selection_guard_mutant_is_killed(
     tmp_path, monkeypatch, before, after, variant,
