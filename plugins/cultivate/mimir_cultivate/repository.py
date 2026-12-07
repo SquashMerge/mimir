@@ -3536,15 +3536,23 @@ def _rebind_foreign_candidate(
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
         "fetched PR base is missing during lease recovery",
     ).lower()
-    base_ancestry = runner([
-        "git", "-C", str(lease.path), "merge-base", "--is-ancestor",
-        scope.observed_base_sha.lower(), actual_base,
-    ])
-    if base_ancestry.returncode != 0:
-        raise RuntimeError(
-            (base_ancestry.stderr or base_ancestry.stdout).strip()
-            or "PR checkout lease current base ancestry check failed"
-        )
+    # The recorded base bounds the attested local history, not the latest
+    # remote tip. Keep it only while both the event and live base bracket it.
+    # An admitted same-turn interruption grants diagnostics/abort only: its
+    # event may name the newer base that caused the conflict. Keep the original
+    # observed-to-live check for that path without replacing the recorded base.
+    for older, newer in (
+        (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
+        (lease.base_sha.lower(), actual_base),
+    ):
+        base_ancestry = runner([
+            "git", "-C", str(lease.path), "merge-base", "--is-ancestor", older, newer,
+        ])
+        if base_ancestry.returncode != 0:
+            raise RuntimeError(
+                (base_ancestry.stderr or base_ancestry.stdout).strip()
+                or "PR checkout lease current base ancestry check failed"
+            )
     actual_head = interrupted.original_head if interrupted else _run(
         runner,
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
@@ -3564,14 +3572,12 @@ def _rebind_foreign_candidate(
         lease,
         recovery_id=uuid.uuid4().hex,
         scope_base_sha=scope.observed_base_sha.lower(),
-        base_sha=actual_base,
         head_sha=(head if lease.head_sha.lower() == head else scope.observed_head_sha.lower()),
         scope_id=scope.scope_id,
         expires_at=datetime.now(UTC) + ttl,
         recovered=True,
         pr_number=scope.pr_number,
         lineage=lease.lineage,
-        verified_base_sha=actual_base,
         interrupted_operation=interrupted,
         last_turn_id=_lease_turn_id(),
         review_only=_review_only_scope(scope),
@@ -3852,6 +3858,11 @@ def acquire_pr_checkout_lease(
             if same_pr_identity:
                 retained_pr_paths.append(path)
             same_pr = same_pr_identity and raw.get("owner") == owner
+            # A rebind changes scope_id but keeps the creating scope's directory.
+            # A prefix collision is suspicious only outside this PR/owner; all
+            # retained candidates still undergo identity and resume attestation.
+            if path.name.startswith(prefix) and not same_pr:
+                raise RuntimeError(f"PR checkout lease recovery scope mismatch at {path}")
             # Inspect before any recovery, rebind, expiry renewal or divergent
             # cleanup can turn another turn's draft into this turn's authority.
             if (path / _RECLAMATION_METADATA).exists():
@@ -3871,8 +3882,6 @@ def acquire_pr_checkout_lease(
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
-            if path.name.startswith(prefix):
-                raise RuntimeError(f"PR checkout lease recovery scope mismatch at {path}")
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
         # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
