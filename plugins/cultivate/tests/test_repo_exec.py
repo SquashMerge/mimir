@@ -1183,6 +1183,53 @@ def test_repo_exec_validate_heals_private_anchor_without_touching_contents(live_
 
 
 @pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
+@pytest.mark.parametrize("group_matches", [False, True], ids=["repair-group", "keep-group"])
+def test_repo_exec_private_anchor_group_repair_preserves_owner_and_contents(
+    tmp_path, monkeypatch, anchor, group_matches,
+):
+    output = tmp_path / anchor
+    output.mkdir()
+    output.chmod(0o2700)
+    child = output / "worker-owned"
+    child.write_bytes(b"compiled\n")
+    child.chmod(0o600)
+    child_before = child.stat()
+    anchor_before = output.stat()
+    worklink_gid = anchor_before.st_gid if group_matches else anchor_before.st_gid + 1
+    identities = SimpleNamespace(mimir_uid=os.getuid(), worklink_gid=worklink_gid)
+    monkeypatch.setattr(format_worker, "get_identities", lambda: identities)
+    anchor_fds = []
+
+    def record_fchown(fd, uid, gid):
+        observed = os.fstat(fd)
+        assert (observed.st_dev, observed.st_ino) == (
+            anchor_before.st_dev, anchor_before.st_ino,
+        )
+        anchor_fds.append(fd)
+
+    # Record rather than perform the ownership change: a synthetic mismatching
+    # group exercises the repair branch without requiring privileged chown.
+    fchown = Mock(side_effect=record_fchown)
+    monkeypatch.setattr(format_worker.os, "fchown", fchown)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        format_worker._live_checkout_exclusions(fd)
+    finally:
+        os.close(fd)
+
+    if group_matches:
+        fchown.assert_not_called()
+    else:
+        assert len(anchor_fds) == 1
+        fchown.assert_called_once_with(anchor_fds[0], -1, worklink_gid)
+    assert output.stat().st_uid == anchor_before.st_uid
+    assert stat.S_IMODE(output.stat().st_mode) == 0o2770
+    assert child.stat() == child_before
+    assert child.read_bytes() == b"compiled\n"
+    assert list(output.iterdir()) == [child]
+
+
+@pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)
 @pytest.mark.asyncio
 async def test_repo_test_snapshot_after_sandboxed_in_lease_build(
     live_exec, tmp_path, monkeypatch, real_landlock, anchor,
