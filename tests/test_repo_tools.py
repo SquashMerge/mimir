@@ -6160,6 +6160,7 @@ def test_project_test_real_executor_preserves_active_lease_for_later_commit(
     import mimir_cultivate.contained_checkout as contained_checkout
     import mimir_cultivate.contained_execution as contained_execution
     import mimir_cultivate.worklink.checkout as worklink_checkout
+    import mimir_cultivate.worklink.worker_client as worker_client
     import mimir_cultivate.worklink.worker_exec as worker_exec
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
@@ -6244,6 +6245,8 @@ def test_project_test_real_executor_preserves_active_lease_for_later_commit(
     listener.bind(str(socket_path))
     socket_path.chmod(0o666)
     listener.listen(1)
+    # Both launch and checkout-close clients must reach this private executor.
+    monkeypatch.setattr(worker_client, "DEFAULT_EXECUTOR_SOCKET", socket_path)
     result_read, result_write = os.pipe()
     ready_read, ready_write = os.pipe()
     unsafe_root = boundary / "unsafe-snapshots"
@@ -6278,9 +6281,7 @@ def test_project_test_real_executor_preserves_active_lease_for_later_commit(
             assert (config_home / "worklink.yaml").read_text(encoding="utf-8")
             os.write(ready_write, b"controller-ready")
             os.close(ready_write)
-            contained_execution.WorkerClient = lambda capability: WorkerClient(
-                capability, socket_path=socket_path
-            )
+            contained_execution.WorkerClient = WorkerClient
             result = asyncio.run(RepoProjectTests(state).execute(("test_payload.py",)))
             positive_canary = canary.read_text(encoding="utf-8")
             canary.write_text("protected", encoding="utf-8")
@@ -6399,6 +6400,22 @@ def test_project_test_real_executor_preserves_active_lease_for_later_commit(
         signal.alarm(30)
         try:
             worker_exec.handle_connection(connection)
+            execution_trees = list(home_root.glob("repo-test-*"))
+            assert len(execution_trees) == 1
+            assert (execution_trees[0] / "project").stat().st_uid == worker_uid
+            readable, _, _ = select.select([listener, result_read], [], [], 20)
+            if result_read in readable:
+                controller_failure("checkout cleanup connection")
+            if listener not in readable:
+                controller_failure("checkout cleanup connection deadline")
+            connection, _ = listener.accept()
+            _pid, uid, _gid = struct.unpack(
+                "3i",
+                connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")),
+            )
+            assert uid == controller_uid
+            worker_exec.handle_connection(connection)
+            assert not execution_trees[0].exists()
             _, status = os.waitpid(controller_pid, 0)
             controller_reaped = True
         finally:
