@@ -1281,6 +1281,7 @@ assert anchor.stat().st_mode & 0o7777 == 0o2770
     def checkout(source, **kwargs):
         kwargs.pop("scope_id")
         kwargs.pop("pr_number")
+        assert kwargs.pop("shared_execution") is True
         create_git_snapshot(source, destination, scan_tracked_credentials=False, **kwargs)
         return SimpleNamespace(path=destination, close=lambda: None)
 

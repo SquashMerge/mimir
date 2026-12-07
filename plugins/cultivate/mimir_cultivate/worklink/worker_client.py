@@ -34,7 +34,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v29-build-outputs"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v30-repo-test-tree"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -689,6 +689,26 @@ class WorkerClient:
             sock.close()
         if response != {"status": "deleted", "path": str(self.path_checkout)}:
             raise RuntimeError(f"worker executor attempt deletion failed: {response}")
+
+    def close_repo_test(self, fd: int, *, issue: int, attempt: int) -> None:
+        observed = os.fstat(fd)
+        request = {
+            "version": 1, "op": "close_repo_test",
+            "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": issue, "attempt": attempt,
+            "device": observed.st_dev, "inode": observed.st_ino,
+        }
+        sock = self._connect(120)
+        try:
+            sock.sendmsg(
+                [json.dumps(request, separators=(",", ":")).encode()],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+            )
+            response = json.loads(sock.recv(4096))
+        finally:
+            sock.close()
+        if response != {"status": "closed"}:
+            raise RuntimeError(f"worker executor repo test cleanup failed: {response}")
 
     def reclaim_checkout(self, fd: int, *, issue: int, attempt: int) -> list[str]:
         observed = os.fstat(fd)

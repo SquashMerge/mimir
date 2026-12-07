@@ -4,6 +4,7 @@ import array
 import ctypes
 import errno
 import fcntl
+import hashlib
 from dataclasses import dataclass, field
 import json
 import os
@@ -44,7 +45,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v29-build-outputs"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v30-repo-test-tree"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -98,6 +99,7 @@ _launching: set[str] = set()
 # Exit status still travels over the original launch connection.
 _exited: set[str] = set()
 _jobs_lock = threading.Lock()
+_repo_test_trees_lock = threading.Lock()
 _OUTPUT_LIMIT_POLL_S = 0.01
 _FACTORY_STOP_TIMEOUT_S = 5.0
 
@@ -815,7 +817,38 @@ def _execution_checkout_fd(
 ) -> int:
     if checkout_root != REPO_TEST_CHECKOUT_ROOT and Path(command[0]).name != "uv":
         return os.dup(checkout_fd)
-    project = home / "project"
+    if checkout_root == REPO_TEST_CHECKOUT_ROOT:
+        with _repo_test_trees_lock:
+            source = Path(os.readlink(f"/proc/self/fd/{checkout_fd}"))
+            if (source.parent / ".execution-closed").exists() or os.fstat(checkout_fd).st_nlink == 0:
+                raise RuntimeError("repo test checkout is closed")
+            boundary = _repo_test_execution_boundary(checkout_fd)
+            project = boundary / "project"
+            if boundary.exists():
+                return os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            boundary.mkdir(mode=0o710)
+            try:
+                os.chown(boundary, os.geteuid(), get_identities().worklink_gid)
+                observed = os.fstat(checkout_fd)
+                # Write recovery information before copying, including partial copies.
+                (boundary / "source.json").write_text(json.dumps({
+                    "path": str(source), "device": observed.st_dev, "inode": observed.st_ino,
+                }))
+                return _copy_execution_checkout(checkout_fd, project)
+            except BaseException:
+                rmtree_missing_ok(boundary)
+                raise
+    return _copy_execution_checkout(checkout_fd, home / "project")
+
+
+def _repo_test_execution_boundary(checkout_fd: int) -> Path:
+    observed = os.fstat(checkout_fd)
+    source = os.readlink(f"/proc/self/fd/{checkout_fd}")
+    key = hashlib.sha256(f"{source}:{observed.st_dev}:{observed.st_ino}".encode()).hexdigest()
+    return HOME_ROOT / f"repo-test-{key}"
+
+
+def _copy_execution_checkout(checkout_fd: int, project: Path) -> int:
     shutil.copytree(f"/proc/self/fd/{checkout_fd}", project, symlinks=True)
     project_fd = os.open(
         project,
@@ -832,9 +865,9 @@ def _execution_checkout_fd(
         # sets the executable bit on it, so ``npm ci`` dies with EPERM. A ``chmod +x``
         # of a tracked file in a Makefile or setup script fails identically.
         #
-        # Nothing reads this tree back. It is a private copy inside the worker's own
-        # HOME, it is never the issued checkout (which stays controller-owned), the
-        # command runs in it after the uid drop, and ``_cleanup_home`` destroys it.
+        # Nothing reads this tree back as source. Repo tests retain it across legs,
+        # outside per-leg HOME, until their issued checkout closes. Other uv
+        # launches keep their existing per-HOME copy and cleanup.
         # Runner ownership adds no reach: the runner could already write every path
         # here through the group bits.
         _normalize_checkout_fd(
@@ -846,6 +879,85 @@ def _execution_checkout_fd(
         os.close(project_fd)
         raise
     return project_fd
+
+
+def _handle_close_repo_test(
+    connection: socket.socket, request: dict[str, Any], fds: list[int],
+) -> None:
+    expected = _IDENTITY_FIELDS | {"issue", "attempt", "device", "inode"}
+    if set(request) != expected or len(fds) != 1:
+        raise RuntimeError("repo test close requires the exact contract and one FD")
+    _validate_executor_identity(request)
+    if _validate_checkout(fds[0], request) != REPO_TEST_CHECKOUT_ROOT:
+        raise RuntimeError("repo test close requires a disposable repository snapshot")
+    # Independent open description: never unlock the controller's received FD.
+    lease = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fds[0])
+    try:
+        with _repo_test_trees_lock:
+            # Fail closed if a launch still holds its lease. The periodic sweep
+            # retries after it retires; never delete underneath a running leg.
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            source = Path(os.readlink(f"/proc/self/fd/{lease}"))
+            (source.parent / ".execution-closed").touch(mode=0o600)
+            rmtree_missing_ok(_repo_test_execution_boundary(lease))
+    finally:
+        os.close(lease)
+    _send(connection, {"status": "closed"})
+
+
+def _sweep_repo_test_execution_trees() -> None:
+    """Reclaim copies whose controller and all launches have lost their leases."""
+    with _repo_test_trees_lock:
+        for boundary in HOME_ROOT.glob("repo-test-*"):
+            # Only executor-created metadata, never worker-owned project content.
+            if re.fullmatch(r"repo-test-[0-9a-f]{64}", boundary.name) is None:
+                continue
+            lease = -1
+            activity = -1
+            try:
+                metadata = boundary.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                    continue
+                activity = os.open(boundary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fcntl.flock(activity, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    record = json.loads((boundary / "source.json").read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    # Executor died before publishing recovery metadata. No
+                    # worker can have launched from this incomplete copy.
+                    rmtree_missing_ok(boundary)
+                    continue
+                source = Path(record["path"])
+                root, relative = _issued_checkout_relative(source)
+                if (root != REPO_TEST_CHECKOUT_ROOT or len(relative.parts) != 3
+                        or re.fullmatch(r"[0-9a-f]{64}", relative.parts[0]) is None
+                        or re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", relative.parts[1]) is None
+                        or relative.parts[2] != "checkout"):
+                    continue
+                try:
+                    lease = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    pass
+                else:
+                    observed = os.fstat(lease)
+                    if (observed.st_dev, observed.st_ino) == (record["device"], record["inode"]):
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rmtree_missing_ok(boundary)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                # A live controller/launch (EWOULDBLOCK), or unavailable recovery
+                # evidence, is not permission to delete. Retry on the next sweep.
+                continue
+            finally:
+                if lease >= 0:
+                    os.close(lease)
+                if activity >= 0:
+                    os.close(activity)
+
+
+def _repo_test_execution_sweeper() -> None:
+    while True:
+        _sweep_repo_test_execution_trees()
+        time.sleep(30)
 
 
 def _validate_environment(value: object) -> dict[str, str]:
@@ -1614,6 +1726,8 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
     supervisor_parent = supervisor_child = None
     control_pipes = []
     reclaim_pending = formatting and not review_exec
+    repo_test_lease = -1
+    repo_test_activity = -1
     try:
         if review_exec:
             from .format_worker import prepare_review_exec_checkout
@@ -1640,6 +1754,13 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=fds[0],
         )
+        if checkout_root == REPO_TEST_CHECKOUT_ROOT and not formatting:
+            # This independent description survives until worker retirement, but
+            # does not keep the controller's lifetime lock alive on disconnect.
+            # Acquire before closing the received description: controller death
+            # during this handoff must not expose an unleased execution tree.
+            fcntl.flock(anchored_fd, fcntl.LOCK_SH)
+            repo_test_lease = os.dup(anchored_fd)
         os.close(fds[0])
         fds[0] = anchored_fd
         candidate_home = HOME_ROOT / identifier
@@ -1659,6 +1780,9 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             home,
             checkout_root=checkout_root,
         )
+        if repo_test_lease >= 0:
+            repo_test_activity = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=execution_fd)
+            fcntl.flock(repo_test_activity, fcntl.LOCK_SH)
         os.close(anchored_fd)
         anchored_fd = execution_fd
         fds[0] = anchored_fd
@@ -1733,6 +1857,14 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             _jobs.pop(identifier, None)
         _cleanup_home(home)
         home = Path()
+        # Release before terminal delivery: the controller may close its issued
+        # checkout immediately upon receiving the terminal result.
+        if repo_test_activity >= 0:
+            os.close(repo_test_activity)
+            repo_test_activity = -1
+        if repo_test_lease >= 0:
+            os.close(repo_test_lease)
+            repo_test_lease = -1
         _send(connection, {
             "id": identifier,
             "status": "terminal",
@@ -1767,6 +1899,10 @@ def _handle_launch(connection: socket.socket, request: dict[str, Any], fds: list
             from .format_worker import reclaim_format_checkout
 
             reclaim_format_checkout(fds[0], format_mode)
+        if repo_test_lease >= 0:
+            os.close(repo_test_lease)
+        if repo_test_activity >= 0:
+            os.close(repo_test_activity)
         if home != Path():
             _cleanup_home(home)
 
@@ -1964,6 +2100,8 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_identity(connection, request, fds)
         elif request.get("op") == "delete_attempt":
             _handle_delete_attempt(connection, request, fds)
+        elif request.get("op") == "close_repo_test":
+            _handle_close_repo_test(connection, request, fds)
         elif request.get("op") == "reclaim_checkout":
             _handle_reclaim_checkout(connection, request, fds)
         elif request.get("op") == "build_outputs":
@@ -1997,6 +2135,7 @@ def serve(socket_path: Path = DEFAULT_EXECUTOR_SOCKET) -> None:
     HOME_ROOT.mkdir(mode=0o710, parents=True, exist_ok=True)
     os.chown(HOME_ROOT, 0, get_identities().worklink_gid)
     os.chmod(HOME_ROOT, 0o710)
+    threading.Thread(target=_repo_test_execution_sweeper, daemon=True).start()
     try:
         socket_path.unlink()
     except FileNotFoundError:

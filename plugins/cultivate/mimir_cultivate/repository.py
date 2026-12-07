@@ -7723,6 +7723,7 @@ class RepoProjectTests:
                 "scope_id": scope.scope_id,
                 "pr_number": issue,
                 "known_sensitive": (),
+                "shared_execution": True,
                 "build_output_dirs": tuple(os.fsencode(name) for name in (
                     record.build_output_dirs if record else ("target", "node_modules")
                 )),

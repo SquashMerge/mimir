@@ -3,6 +3,7 @@ from __future__ import annotations
 import array
 import asyncio
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -1712,50 +1713,34 @@ def test_cleanup_home_tolerates_entry_removed_concurrently(
     assert not home.exists()
 
 
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
 def test_repo_test_local_runner_selects_fd_sourced_execution_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    copied: list[tuple[str, Path, bool]] = []
-    normalized: list[int] = []
-    monkeypatch.setattr(
-        worker_exec.shutil,
-        "copytree",
-        lambda source, destination, *, symlinks: copied.append(
-            (source, destination, symlinks)
-        ),
-    )
-    monkeypatch.setattr(worker_exec.os, "open", lambda *_args, **_kwargs: 29)
-    monkeypatch.setattr(
-        worker_exec,
-        "_normalize_checkout_fd",
-        lambda fd, **_kwargs: normalized.append(fd),
-    )
-
-    result = worker_exec._execution_checkout_fd(
-        ["./.venv/bin/pytest", "-q"],
-        17,
-        tmp_path / "home",
-        checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
-    )
-
-    assert result == 29
-    assert copied == [("/proc/self/fd/17", tmp_path / "home" / "project", True)]
-    assert normalized == [29]
+    source = tmp_path / "checkout"
+    source.mkdir()
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", tmp_path)
+    monkeypatch.setattr(worker_exec.os, "chown", lambda *_args: None)
+    copied = Mock(return_value=29)
+    monkeypatch.setattr(worker_exec, "_copy_execution_checkout", copied)
+    source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        boundary = worker_exec._repo_test_execution_boundary(source_fd)
+        result = worker_exec._execution_checkout_fd(
+            ["./.venv/bin/pytest", "-q"], source_fd, tmp_path / "home",
+            checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+        )
+        assert result == 29
+        copied.assert_called_once_with(source_fd, boundary / "project")
+        assert not (tmp_path / "home").exists()
+    finally:
+        os.close(source_fd)
 
 
-@pytest.mark.parametrize(
-    ("command", "surface"),
-    [
-        (["npm", "run", "test:ci"], "repo_test"),
-        (["uv", "run", "pytest", "-q"], "worklink"),
-    ],
-)
 def test_execution_copy_is_owned_by_the_runner_not_the_controller(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     synthetic_worklink_identities,
-    command: list[str],
-    surface: str,
 ) -> None:
     """The ephemeral execution tree must be chowned to the uid that runs in it.
 
@@ -1779,14 +1764,7 @@ def test_execution_copy_is_owned_by_the_runner_not_the_controller(
         lambda _fd, *, owner_uid, group_gid: owners.append((owner_uid, group_gid)),
     )
 
-    checkout_root = (
-        worker_exec.REPO_TEST_CHECKOUT_ROOT
-        if surface == "repo_test"
-        else worker_exec.worklink_checkout_root()
-    )
-    result = worker_exec._execution_checkout_fd(
-        command, 17, tmp_path / "home", checkout_root=checkout_root
-    )
+    result = worker_exec._copy_execution_checkout(17, tmp_path / "project")
 
     assert result == 29
     assert owners == [(identities.worklink_uid, identities.worklink_gid)]
@@ -1807,6 +1785,7 @@ def test_repo_test_execution_copy_is_fd_sourced_for_checkout_local_runner(
     runner.chmod(0o770)
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", tmp_path)
     monkeypatch.setattr(
         worker_exec,
         "get_identities",
@@ -1817,6 +1796,7 @@ def test_repo_test_execution_copy_is_fd_sourced_for_checkout_local_runner(
 
     source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        project = worker_exec._repo_test_execution_boundary(source_fd) / "project"
         execution_fd = worker_exec._execution_checkout_fd(
             ["./.venv/bin/pytest", "-q"],
             source_fd,
@@ -1826,7 +1806,7 @@ def test_repo_test_execution_copy_is_fd_sourced_for_checkout_local_runner(
     finally:
         os.close(source_fd)
     try:
-        assert os.path.samefile(f"/proc/self/fd/{execution_fd}", home / "project")
+        assert os.path.samefile(f"/proc/self/fd/{execution_fd}", project)
         assert not os.path.samefile(f"/proc/self/fd/{execution_fd}", source)
         completed = subprocess.run(
             ["./.venv/bin/pytest", "-q"],
@@ -1843,12 +1823,393 @@ def test_repo_test_execution_copy_is_fd_sourced_for_checkout_local_runner(
     finally:
         os.close(execution_fd)
 
-    copied_venv = home / "project" / ".venv"
+    copied_venv = project / ".venv"
     copied_runner = copied_venv / "bin" / "pytest"
     assert stat.S_IMODE(copied_venv.stat().st_mode) == 0o2770
     assert stat.S_IMODE(copied_runner.stat().st_mode) == 0o770
     assert stat.S_IMODE(copied_venv.stat().st_mode) & 0o007 == 0
     assert stat.S_IMODE(copied_runner.stat().st_mode) & 0o007 == 0
+
+
+@pytest.fixture
+def repo_test_execution_tree(tmp_path, monkeypatch):
+    """Real issued-checkout validation and launches, without requiring root."""
+    roots = tmp_path / "repo-test-checkouts"
+    roots.mkdir()
+    homes = tmp_path / "homes"
+    homes.mkdir()
+    monkeypatch.setattr(worker_exec, "REPO_TEST_CHECKOUT_ROOT", roots)
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", homes)
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
+    monkeypatch.setattr(
+        worker_exec, "_drop_launch_worker",
+        lambda fd, *_args: (os.setsid(), os.fchdir(fd)),
+    )
+
+    def issue(attempt):
+        source = roots / ("a" * 64) / f"41-{attempt}" / "checkout"
+        source.mkdir(parents=True)
+        source.parent.chmod(0o700)
+        source.chmod(0o2770)
+        (source / "tracked").write_text("source\n")
+        return source
+
+    def request(source, operation="launch"):
+        observed = source.stat()
+        return {
+            "version": 1, "op": operation,
+            "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": 41, "attempt": int(source.parent.name.split("-")[1]),
+            "device": observed.st_dev, "inode": observed.st_ino,
+        }
+
+    def launch(source, command, *, timeout=5, connection=None):
+        identifier = str(uuid.uuid4())
+        payload = {
+            **request(source), "id": identifier,
+            "argv": ["/bin/sh", "-c", command],
+            "env": {"PATH": "/usr/bin:/bin"}, "projections": [],
+            "home_projection_profile": "none", "retirement": "process",
+            "timeout_s": timeout, "stdout_limit": 4096, "stderr_limit": 4096,
+        }
+        connection = connection or Mock()
+        with (tmp_path / f"{identifier}.out").open("w+b") as stdout, (
+            tmp_path / f"{identifier}.err"
+        ).open("w+b") as stderr:
+            fds = [os.open(source, os.O_RDONLY | os.O_DIRECTORY), stdout.fileno(), stderr.fileno()]
+            try:
+                worker_exec._handle_launch(connection, payload, fds)
+            finally:
+                os.close(fds[0])
+            stdout.seek(0)
+            output = stdout.read()
+        packets = [json.loads(call.args[0]) for call in connection.send.call_args_list]
+        assert packets[-1]["status"] == "terminal"
+        assert not (homes / identifier).exists()
+        return packets[-1], output
+
+    return SimpleNamespace(issue=issue, request=request, launch=launch, homes=homes)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_launches_share_one_execution_tree_and_isolate_calls(repo_test_execution_tree):
+    fixture = repo_test_execution_tree
+    source, other = fixture.issue(1), fixture.issue(2)
+    controller = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(controller, fcntl.LOCK_SH)
+        first, _ = fixture.launch(source, (
+            "mkdir -p tests/mcp/node_modules target; "
+            "echo installed > tests/mcp/node_modules/x; echo built > target/artifact; "
+            "chmod +x tracked; echo home-only > \"$HOME/private\""
+        ))
+        assert first["exit_code"] == 0
+        worker_exec._sweep_repo_test_execution_trees()
+        second, _ = fixture.launch(source, (
+            "test -f tests/mcp/node_modules/x && test -f target/artifact && "
+            "test -x tracked && test ! -e \"$HOME/private\""
+        ))
+        assert second["exit_code"] == 0
+        assert first["id"] != second["id"]
+        isolated, _ = fixture.launch(other, "test ! -e tests/mcp/node_modules/x && test ! -e target")
+        assert isolated["exit_code"] == 0
+        assert not (source / "tests").exists()
+        assert not (source / "target").exists()
+        assert source.stat().st_uid == os.getuid()
+        assert not (source / "tracked").stat().st_mode & stat.S_IXUSR
+        boundary = worker_exec._repo_test_execution_boundary(controller)
+        assert (boundary / "project").stat().st_uid == os.getuid()
+        fcntl.flock(controller, fcntl.LOCK_UN)
+        worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [controller])
+        assert not boundary.exists()
+        # Close is idempotent and late launches are denied, rather than creating
+        # a fresh tree after the controller has already cleaned up.
+        worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [controller])
+        with pytest.raises(RuntimeError, match="checkout is closed"):
+            fixture.launch(source, "exit 0")
+    finally:
+        os.close(controller)
+    worker_exec._sweep_repo_test_execution_trees()
+    assert not list(fixture.homes.iterdir())
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+@pytest.mark.parametrize("command,timeout", [("exit 0", 5), ("exit 7", 5), ("sleep 30", 0.05)])
+def test_repo_test_execution_tree_closes_after_terminal_results(repo_test_execution_tree, command, timeout):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        terminal, _ = fixture.launch(source, command, timeout=timeout)
+        assert terminal["timed_out"] == (timeout < 1)
+        boundary = worker_exec._repo_test_execution_boundary(fd)
+        assert boundary.exists()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [fd])
+        assert not boundary.exists()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_sweep_waits_for_controller_and_launch(repo_test_execution_tree, monkeypatch):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    controller = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    launch = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(controller, fcntl.LOCK_SH)
+        fcntl.flock(launch, fcntl.LOCK_SH)
+        project_fd = worker_exec._execution_checkout_fd(
+            ["npm"], launch, fixture.homes / "unused",
+            checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+        )
+        os.close(project_fd)
+        boundary = worker_exec._repo_test_execution_boundary(controller)
+        worker_exec._sweep_repo_test_execution_trees()
+        assert boundary.exists()
+        os.close(controller)  # abrupt controller loss, no cleanup hook
+        controller = -1
+        worker_exec._sweep_repo_test_execution_trees()
+        assert boundary.exists()
+        with pytest.raises(BlockingIOError):
+            worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [launch])
+        assert boundary.exists()
+        os.close(launch)
+        launch = -1
+        worker_exec._sweep_repo_test_execution_trees()
+        assert not boundary.exists()
+        worker_exec._sweep_repo_test_execution_trees()
+    finally:
+        for fd in (controller, launch):
+            if fd >= 0:
+                os.close(fd)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_close_refuses_other_checkout_root(repo_test_execution_tree, monkeypatch):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(worker_exec, "_validate_checkout", lambda *_args: worker_exec.OPENCODE_CHECKOUT_ROOT)
+        with pytest.raises(RuntimeError, match="disposable repository snapshot"):
+            worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [fd])
+        assert not (source.parent / ".execution-closed").exists()
+    finally:
+        os.close(fd)
+
+
+def test_repo_test_close_client_transfers_exact_issued_identity(tmp_path, monkeypatch):
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    sock = Mock()
+    sock.recv.return_value = b'{"status":"closed"}'
+    client = WorkerClient(None)
+    connect = Mock(return_value=sock)
+    monkeypatch.setattr(client, "_connect", connect)
+    try:
+        client.close_repo_test(fd, issue=41, attempt=7)
+        connect.assert_called_once_with(120)
+        payload, ancillary = sock.sendmsg.call_args.args
+        observed = os.fstat(fd)
+        assert json.loads(payload[0]) == {
+            "version": 1, "op": "close_repo_test", "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": 41, "attempt": 7, "device": observed.st_dev, "inode": observed.st_ino,
+        }
+        assert ancillary == [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+        sock.close.assert_called_once()
+        sock.recv.return_value = b'{"error":"launch still active"}'
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            client.close_repo_test(fd, issue=41, attempt=7)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("invalid", ["field", "extra", "fds"])
+def test_repo_test_execution_tree_close_rejects_invalid_contract(monkeypatch, invalid):
+    request = {
+        "version": 1, "op": "close_repo_test", "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+        "issue": 41, "attempt": 7, "device": 1, "inode": 2,
+    }
+    fds = [17]
+    if invalid == "field":
+        request.pop("inode")
+    elif invalid == "extra":
+        request["path"] = "/caller/path"
+    else:
+        fds = []
+    validate = Mock(side_effect=AssertionError("invalid contract reached checkout validation"))
+    monkeypatch.setattr(worker_exec, "_validate_checkout", validate)
+    with pytest.raises(RuntimeError, match="exact contract"):
+        worker_exec._handle_close_repo_test(Mock(), request, fds)
+    validate.assert_not_called()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_cancel_retires_launch_before_close(repo_test_execution_tree):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    connection = Mock()
+    connection.send.side_effect = BrokenPipeError("controller disconnected")
+    with pytest.raises(BrokenPipeError):
+        fixture.launch(source, "sleep 30", connection=connection)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        boundary = worker_exec._repo_test_execution_boundary(fd)
+        assert boundary.exists()
+        worker_exec._handle_close_repo_test(Mock(), fixture.request(source, "close_repo_test"), [fd])
+        assert not boundary.exists()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_lease_handoff_has_no_sweep_gap(repo_test_execution_tree, monkeypatch):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    terminal, _ = fixture.launch(source, "echo installed > setup-output")
+    assert terminal["exit_code"] == 0
+    real_close = os.close
+    observed = source.stat()
+    swept = False
+
+    def close(fd):
+        nonlocal swept
+        info = os.fstat(fd)
+        real_close(fd)
+        if not swept and (info.st_dev, info.st_ino) == (observed.st_dev, observed.st_ino):
+            # The controller is gone. Sweep exactly when the received source FD
+            # closes, before any subsequent instruction can acquire a new lease.
+            swept = True
+            worker_exec._sweep_repo_test_execution_trees()
+
+    monkeypatch.setattr(worker_exec.os, "close", close)
+    terminal, _ = fixture.launch(source, "test -f setup-output")
+    assert swept
+    assert terminal["exit_code"] == 0
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+@pytest.mark.parametrize("interruption", ["no_metadata", "partial_metadata", "partial_copy", "missing_source", "replaced_source"])
+def test_repo_test_execution_tree_restart_sweep(repo_test_execution_tree, interruption):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    boundary = worker_exec._repo_test_execution_boundary(fd)
+    project_fd = worker_exec._execution_checkout_fd(
+        ["npm"], fd, fixture.homes / "unused", checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+    )
+    os.close(project_fd)
+    os.close(fd)
+    replacement = -1
+    if interruption == "no_metadata":
+        (boundary / "source.json").unlink()
+    elif interruption == "partial_metadata":
+        (boundary / "source.json").write_text("{")
+    elif interruption == "partial_copy":
+        shutil.rmtree(boundary / "project")
+    elif interruption in {"missing_source", "replaced_source"}:
+        shutil.rmtree(source)
+        if interruption == "replaced_source":
+            source.mkdir()
+            replacement = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+            fcntl.flock(replacement, fcntl.LOCK_SH)
+            # Ensure identity mismatch even on a filesystem reusing this inode.
+            record = json.loads((boundary / "source.json").read_text())
+            record["inode"] = -1
+            (boundary / "source.json").write_text(json.dumps(record))
+    try:
+        worker_exec._sweep_repo_test_execution_trees()
+        assert not boundary.exists()
+    finally:
+        if replacement >= 0:
+            os.close(replacement)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_sweep_preserves_active_tree_without_source(repo_test_execution_tree):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    project_fd = worker_exec._execution_checkout_fd(
+        ["npm"], fd, fixture.homes / "unused", checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+    )
+    activity = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=project_fd)
+    fcntl.flock(activity, fcntl.LOCK_SH)
+    boundary = worker_exec._repo_test_execution_boundary(fd)
+    os.close(project_fd)
+    os.close(fd)
+    shutil.rmtree(source)
+    try:
+        worker_exec._sweep_repo_test_execution_trees()
+        assert boundary.exists()
+    finally:
+        os.close(activity)
+    worker_exec._sweep_repo_test_execution_trees()
+    assert not boundary.exists()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+@pytest.mark.parametrize("invalid", [
+    "owner", "root", "scope", "attempt", "name", "depth", "boundary_name", "unissued_root",
+])
+def test_repo_test_execution_tree_sweep_refuses_untrusted_evidence(repo_test_execution_tree, monkeypatch, invalid):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    boundary = worker_exec._repo_test_execution_boundary(fd)
+    project_fd = worker_exec._execution_checkout_fd(
+        ["npm"], fd, fixture.homes / "unused", checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+    )
+    os.close(project_fd)
+    os.close(fd)
+    if invalid == "boundary_name":
+        renamed = boundary.with_name("repo-test-not-issued")
+        boundary.rename(renamed)
+        boundary = renamed
+    elif invalid == "owner":
+        monkeypatch.setattr(worker_exec.os, "geteuid", lambda: os.getuid() + 1)
+    else:
+        record = json.loads((boundary / "source.json").read_text())
+        parts = list(source.parts)
+        if invalid == "root":
+            monkeypatch.setattr(worker_exec, "_issued_checkout_relative", lambda _path: (
+                worker_exec.OPENCODE_CHECKOUT_ROOT, source.relative_to(worker_exec.REPO_TEST_CHECKOUT_ROOT),
+            ))
+        elif invalid == "scope":
+            parts[-3] = "unissued-scope"
+        elif invalid == "attempt":
+            parts[-2] = "unissued-attempt"
+        elif invalid == "depth":
+            parts.append("nested")
+        elif invalid == "unissued_root":
+            parts = list((fixture.homes / "foreign").parts)
+        else:
+            parts[-1] = "not-checkout"
+        record["path"] = str(Path(*parts))
+        (boundary / "source.json").write_text(json.dumps(record))
+    worker_exec._sweep_repo_test_execution_trees()
+    assert boundary.exists()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_execution_tree_refuses_unlinked_checkout(repo_test_execution_tree):
+    fixture = repo_test_execution_tree
+    source = fixture.issue(1)
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    shutil.rmtree(source)
+    try:
+        with pytest.raises(RuntimeError, match="checkout is closed"):
+            worker_exec._execution_checkout_fd(
+                ["npm"], fd, fixture.homes / "unused",
+                checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+            )
+        assert not list(fixture.homes.iterdir())
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("identity", [

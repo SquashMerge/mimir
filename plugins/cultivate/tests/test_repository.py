@@ -2502,6 +2502,7 @@ async def test_repo_test_checkout_io_keeps_event_loop_progressing(
             assert (await task).ok
     assert factory_arguments == [(lease.path, {
         "scope_id": scope.scope_id, "pr_number": scope.pr_number, "known_sensitive": (),
+        "shared_execution": True,
         "build_output_dirs": (b"target", b"node_modules"),
     })]
     assert state.checkout_lease is lease
@@ -2788,6 +2789,8 @@ def _two_leg_suites(command: str) -> list[dict]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selectors", [(), ("tests/native_records.rs::native_records",)])
 async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, monkeypatch, selectors):
+    import os
+    from mimir_cultivate.worklink import worker_exec
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from tests.test_repo_tools import _snapshot_checkout_factory
 
@@ -2835,6 +2838,12 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
         (root / "scripts").mkdir()
         (root / "scripts/heavy_run.sh").write_text("#!/bin/sh\nexit 99\n")
     calls, issued = [], []
+    homes = tmp_path / "worker-homes"
+    homes.mkdir()
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", homes)
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: SimpleNamespace(
+        mimir_uid=os.getuid(), worklink_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
 
     async def runner(argv, capability, environment, projections, **kwargs):
         calls.append(argv)
@@ -2843,14 +2852,52 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
         assert not any(key.startswith("MIMIR_HEAVY_") for key in environment)
         assert projections == ()
         assert environment.get("MIMIR_PLUGINS") == ("cultivate" if len(calls) == 1 else None)
-        process = subprocess.run(argv, cwd=capability.path, env=environment, capture_output=True)
+        # Use the executor's real copy selection and per-launch HOME cleanup.
+        # Running directly in capability.path hid the production per-leg copy bug.
+        leg_home = homes / kwargs["identifier"]
+        leg_home.mkdir()
+        source_fd = os.open(capability.path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            execution_fd = worker_exec._execution_checkout_fd(
+                list(argv), source_fd, leg_home,
+                checkout_root=worker_exec.REPO_TEST_CHECKOUT_ROOT,
+            )
+            try:
+                process = subprocess.run(
+                    argv, cwd=f"/proc/self/fd/{execution_fd}", env=environment,
+                    pass_fds=(execution_fd,), capture_output=True,
+                )
+            finally:
+                os.close(execution_fd)
+        finally:
+            os.close(source_fd)
+            worker_exec._cleanup_home(leg_home)
         return CollectedExecutionResult(
             process.returncode, process.stdout, process.stderr, False, False, 0, 0,
         )
 
+    def checkout_factory(source, **kwargs):
+        checkout = _snapshot_checkout_factory(tmp_path, issued)(source, **kwargs)
+        snapshot_close = checkout.close
+
+        def close():
+            # Model the checkout-scoped cleanup hook as well as per-leg cleanup.
+            fd = os.open(checkout.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                boundary = worker_exec._repo_test_execution_boundary(fd)
+            finally:
+                os.close(fd)
+            worker_exec.rmtree_missing_ok(boundary)
+            snapshot_close()
+
+        checkout.close = close
+        return checkout
+
     result = await repository.RepoProjectTests(
-        state, runner=runner, checkout_factory=_snapshot_checkout_factory(tmp_path, issued),
+        state, runner=runner, checkout_factory=checkout_factory,
     ).execute(selectors)
+    assert not list(homes.iterdir())
+    assert result.returncode == 0
     expression = "(package(=fixture) & kind(test) & binary(=native_records)"
     expression += " & test(=native_records))" if selectors else ")"
     expected_leg = (str(cargo), "nextest", "run", "--locked", "-p", "fixture", "-E", expression)
@@ -5649,6 +5696,7 @@ async def test_repo_test_snapshot_uses_configured_build_output_dirs(tmp_path, mo
 
     def checkout(source, **kwargs):
         assert kwargs.pop("build_output_dirs") == (b"dist",)
+        assert kwargs.pop("shared_execution") is True
         kwargs.pop("scope_id")
         kwargs.pop("pr_number")
         create_git_snapshot(
