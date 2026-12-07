@@ -2339,6 +2339,12 @@ def _inspect_recovery_bundle(
     return entry
 
 
+def _recovery_created_at(bundle: Path, record: dict[str, Any]) -> str:
+    """Use artifact mtime for legacy manifests without a creation timestamp."""
+    return record.get("created_at") or datetime.fromtimestamp(
+        bundle.stat().st_mtime, UTC).isoformat()
+
+
 def list_pr_lease_recovery(
     lease_root: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -2367,8 +2373,7 @@ def list_pr_lease_recovery(
                        "superseded" if record.get("superseded_by") else "available"),
             **({"superseded_by": record["superseded_by"]} if record.get("superseded_by") else {}),
             "heads": _inspect_recovery_bundle(bundle, root)["heads"],
-            "created_at": record.get("created_at") or datetime.fromtimestamp(
-                bundle.stat().st_mtime, UTC).isoformat(),
+            "created_at": _recovery_created_at(bundle, record),
         })
     return entries
 
@@ -2532,7 +2537,7 @@ def _restore_reclaimed_bundles(
         # Equal heads retain the newest representative. Prune ancestors before
         # choosing by time: a descendant wins even if its manifest is older.
         ranked = sorted(eligible, key=lambda item: (
-            datetime.fromisoformat(item[1]["created_at"]), item[0].stem,
+            datetime.fromisoformat(_recovery_created_at(*item)), item[0].stem,
         ), reverse=True)
         heads: dict[str, tuple[Path, dict[str, Any]]] = {}
         for bundle, record in ranked:
