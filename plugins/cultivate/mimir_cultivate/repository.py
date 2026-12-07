@@ -2363,7 +2363,9 @@ def list_pr_lease_recovery(
             "pull_request": raw.get("pr_number"), "scope_id": raw.get("scope_id"),
             "branch": record["branch"], "head": record["head"],
             "published_head": record.get("published_head"),
-            "status": "consumed" if record["consumed"] else "available",
+            "status": ("consumed" if record["consumed"] else
+                       "superseded" if record.get("superseded_by") else "available"),
+            **({"superseded_by": record["superseded_by"]} if record.get("superseded_by") else {}),
             "heads": _inspect_recovery_bundle(bundle, root)["heads"],
             "created_at": record.get("created_at") or datetime.fromtimestamp(
                 bundle.stat().st_mtime, UTC).isoformat(),
@@ -2400,6 +2402,13 @@ def _restore_reclaimed_bundles(
     published = scope.observed_head_sha.lower()
     current = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "HEAD"],
                    "recovery target HEAD unavailable").lower()
+
+    def ancestor(older: str, newer: str) -> bool:
+        result = runner(["git", "-C", str(lease.path), "merge-base",
+                         "--is-ancestor", older, newer])
+        if result.returncode not in {0, 1}:
+            raise RuntimeError("recovery bundle ancestry inspection failed")
+        return result.returncode == 0
 
     def stranded(
         bundle: Path, record: dict[str, Any], detail: str, *, current_published: str | None = None,
@@ -2451,6 +2460,8 @@ def _restore_reclaimed_bundles(
             continue
         if record["consumed"]:
             continue
+        if bundle_id is None and record.get("superseded_by"):
+            continue
         # Head movement changes the composite scope id. Re-derive that consumed
         # fact only; incompatible authority and rewritten publication history
         # still deserve a diagnosis rather than silently disappearing.
@@ -2498,13 +2509,6 @@ def _restore_reclaimed_bundles(
                                       f"{target}^{{commit}}"], "recovery ref unavailable").lower()
                 if actual != sha:
                     raise RuntimeError("recovery bundle advertised head mismatch")
-            def ancestor(older: str, newer: str) -> bool:
-                result = runner(["git", "-C", str(lease.path), "merge-base",
-                                 "--is-ancestor", older, newer])
-                if result.returncode not in {0, 1}:
-                    raise RuntimeError("recovery bundle ancestry inspection failed")
-                return result.returncode == 0
-
             if not ancestor(record["published_head"], published):
                 stranded(bundle, record, "published_history_rewritten")
             elif not ancestor(published, record["head"]):
@@ -2521,13 +2525,26 @@ def _restore_reclaimed_bundles(
             for ref in ("work", "published"):
                 _run(runner, ["git", "-C", str(lease.path), "update-ref", "-d", f"{prefix}/{ref}"],
                      "recovery temporary ref cleanup failed")
-    if len(eligible) > 1:
-        for bundle, record in eligible:
-            stranded(bundle, record, "multiple_candidates")
-        return lease, ()
     if not eligible:
         return lease, ()
     bundle, record = eligible[0]
+    if len(eligible) > 1:
+        # Equal heads retain the newest representative. Prune ancestors before
+        # choosing by time: a descendant wins even if its manifest is older.
+        ranked = sorted(eligible, key=lambda item: (
+            datetime.fromisoformat(item[1]["created_at"]), item[0].stem,
+        ), reverse=True)
+        heads: dict[str, tuple[Path, dict[str, Any]]] = {}
+        for bundle, record in ranked:
+            heads.setdefault(record["head"], (bundle, record))
+        tips = [
+            (bundle, record) for bundle, record in heads.values()
+            if not any(
+                record["head"] != other_head and ancestor(record["head"], other_head)
+                for other_head in heads
+            )
+        ]
+        bundle, record = tips[0]
     assert_live_pr_checkout_lease(lease)
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if (_retained_branch(lease.path, runner) != scope.head_ref
@@ -2586,6 +2603,22 @@ def _restore_reclaimed_bundles(
             if bundle_id is None:
                 return lease, ()
         raise
+    if bundle_id is None:
+        for other_bundle, other_record in eligible:
+            if other_bundle == bundle:
+                continue
+            _write_recovery_record(other_bundle.with_suffix(".json"), {
+                **other_record, "superseded_by": bundle.stem,
+            })
+            notice = {
+                "reason": "recovery_bundle_superseded", "bundle_id": other_bundle.stem,
+                "head": other_record["head"], "superseded_by": bundle.stem,
+                "recovery": "operator restore available: "
+                            f"`mimir cultivate pr-lease recovery restore {other_bundle.stem}`",
+            }
+            if review_state is not None:
+                review_state.checkout_recovery_notices.append(notice)
+            _report_retained_candidates("recovery_bundle_superseded", scope, [], **notice)
     if review_state is not None:
         review_state.attach_checkout_lease(candidate)
         review_state.record_git_head(scope.scope_id, record["head"])
