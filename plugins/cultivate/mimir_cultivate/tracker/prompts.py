@@ -4,7 +4,7 @@ The prompt is rendered twice, once by the poller and once by the attestor, and
 the host accepts the item only when the two are byte-identical after redaction.
 Rendering therefore depends only on the issue and the deployment's factory-epic
 policy (passed to the poller too): authors appear as actor ids, never display
-names, and every cap is a fixed constant.
+names, and both renders share fixed caps and a header-derived thread budget.
 """
 
 from __future__ import annotations
@@ -14,15 +14,18 @@ from datetime import UTC
 from typing import Mapping
 
 from mimir.poller_tracker import safe_actor
+from mimir.pollers import POLLER_PROMPT_CHARS
 
 from ..worklink.planning import EPIC_TEMPLATE_MARKDOWN, LEAF_TEMPLATE_MARKDOWN
 from .thread import Comment, TrackerIssue
 
 BEGIN_MARKER = "--- BEGIN ATTESTED TRACKER THREAD ---"
 END_MARKER = "--- END ATTESTED TRACKER THREAD ---"
-BODY_CHARS = 4000
-COMMENT_CHARS = 2000
-THREAD_CHARS = 10_000
+# The body ceiling is further reduced by the rendered header and comment reserve.
+BODY_CHARS = POLLER_PROMPT_CHARS
+COMMENT_CHARS = 4000
+COMMENT_RESERVE_CHARS = 2000
+PROMPT_MARGIN_CHARS = 128
 TITLE_CHARS = 200
 
 _MARKER_RE = re.compile(r"--- (?:BEGIN|END) ATTESTED TRACKER THREAD ---")
@@ -70,9 +73,21 @@ def _flat(text: str, limit: int) -> str:
     return " ".join(_MARKER_RE.sub("[marker removed]", text).split())[:limit]
 
 
+def _truncation_marker(omitted: int) -> str:
+    return f" [truncated: {omitted} more characters — ask the author to split it]"
+
+
 def _text(text: str, limit: int) -> str:
+    """Cap cleaned text, including the counted marker in the budget."""
     cleaned = _MARKER_RE.sub("[marker removed]", text).strip()
-    return cleaned if len(cleaned) <= limit else cleaned[:limit].rstrip() + " [truncated]"
+    if len(cleaned) <= limit:
+        return cleaned
+    # Reserve the largest possible count; trimming can only shorten the marker.
+    marker = _truncation_marker(len(cleaned))
+    if limit < len(marker):
+        raise ValueError("Tracker prompt budget cannot fit a truncation marker")
+    prefix = cleaned[:limit - len(marker)].rstrip()
+    return prefix + _truncation_marker(len(cleaned) - len(prefix))
 
 
 def _actor(actor_id: str | None) -> str:
@@ -83,9 +98,9 @@ def _stamp(comment: Comment) -> str:
     return comment.at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _comment_block(comment: Comment) -> str:
+def _comment_block(comment: Comment, limit: int) -> str:
     header = f"Comment by {_actor(comment.author_id)} at {_stamp(comment)}:"
-    return f"{header}\n{_text(comment.body, COMMENT_CHARS)}"
+    return f"{header}\n{_text(comment.body, min(COMMENT_CHARS, limit - len(header) - 1))}"
 
 
 def render_prompt(kind: str, issue: TrackerIssue, *, env: Mapping[str, str] | None = None) -> str:
@@ -109,29 +124,40 @@ def render_prompt(kind: str, issue: TrackerIssue, *, env: Mapping[str, str] | No
         external_ref=f"{issue.adapter}:{issue.ref}",
         epic_guidance=epic_guidance,
     )
-    lead = "\n".join([
+    # Count every framing newline as well as the rendered templates/identifiers.
+    framing = "\n".join([header, "", BEGIN_MARKER, "", END_MARKER])
+    thread_budget = POLLER_PROMPT_CHARS - len(framing) - PROMPT_MARGIN_CHARS
+    lead_header = "\n".join([
         f"Issue {issue.ref}: {_flat(issue.title, TITLE_CHARS)}",
         f"Opened by {_actor(issue.author_id)}",
         "",
-        _text(issue.body, BODY_CHARS),
-    ]).rstrip()
+        "",
+    ])
+    # This does not depend on comment count: new replies never displace the body.
+    body_budget = min(BODY_CHARS, thread_budget - len(lead_header) - COMMENT_RESERVE_CHARS)
+    lead = (lead_header + _text(issue.body, body_budget)).rstrip()
 
     comments = sorted(issue.comments, key=lambda c: (c.at, c.id))
-    blocks = [_comment_block(c) for c in comments]
     kept: list[str] = []
     used = len(lead)
-    for block in reversed(blocks):
-        omitted_line = f"[{len(blocks) - len(kept) - 1} earlier comments omitted]"
-        reserve = len(omitted_line) + 2 if len(kept) + 1 < len(blocks) else 0
-        if used + 2 + len(block) + reserve > THREAD_CHARS:
-            break
+    for comment in reversed(comments):
+        omitted = len(comments) - len(kept) - 1
+        reserve = len(f"[{omitted} earlier comments omitted]") + 2 if omitted else 0
+        available = thread_budget - used - 2 - reserve
+        block = _comment_block(comment, thread_budget)
+        if len(block) > available:
+            if kept:
+                break
+            # Even a long newest comment gets the fixed reserve, rather than
+            # dropping it entirely. Older comments are omitted as whole blocks.
+            block = _comment_block(comment, available)
         kept.append(block)
         used += 2 + len(block)
     kept.reverse()
 
     parts = [lead]
-    if len(kept) < len(blocks):
-        parts.append(f"[{len(blocks) - len(kept)} earlier comments omitted]")
+    if len(kept) < len(comments):
+        parts.append(f"[{len(comments) - len(kept)} earlier comments omitted]")
     parts.extend(kept)
     thread = "\n\n".join(parts)
     return "\n".join([header, "", BEGIN_MARKER, thread, END_MARKER]).strip()

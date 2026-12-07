@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from mimir.pollers import POLLER_PROMPT_CHARS
+from mimir_cultivate.tracker import prompts
 from mimir_cultivate.tracker.prompts import (
     BEGIN_MARKER,
-    BODY_CHARS,
     COMMENT_CHARS,
+    COMMENT_RESERVE_CHARS,
     END_MARKER,
-    THREAD_CHARS,
+    PROMPT_MARGIN_CHARS,
     render_prompt,
 )
 from mimir_cultivate.tracker.thread import Comment, TrackerIssue
@@ -149,26 +152,104 @@ def test_forged_thread_markers_in_content_are_removed() -> None:
     assert text.count(BEGIN_MARKER) == 1 and text.count(END_MARKER) == 1
 
 
-def test_body_and_comment_caps() -> None:
-    issue = make_issue(body="b" * 9000, comments=(comment(1, "c" * 9000),))
+@pytest.mark.parametrize("kind", ["triage", "update"])
+@pytest.mark.parametrize("factory_epics", ["0", "1"])
+@pytest.mark.parametrize("body_length", [6650, 7756])
+def test_spec_body_and_3500_character_comment_render_whole(
+    kind: str, factory_epics: str, body_length: int,
+) -> None:
+    body = "b" * (body_length - len("\nOut of scope: pilot")) + "\nOut of scope: pilot"
+    issue = make_issue(body=body, comments=(comment(1, "c" * 3500),))
 
-    text = render_prompt("triage", issue)
+    text = render_prompt(kind, issue, env={"MIMIR_FACTORY_EPICS_ENABLED": factory_epics})
 
-    assert "b" * BODY_CHARS in text and "b" * (BODY_CHARS + 1) not in text
-    assert "c" * COMMENT_CHARS in text and "c" * (COMMENT_CHARS + 1) not in text
+    assert body in text
+    assert "c" * 3500 in text
+    assert "[truncated" not in text
+    assert len(text) <= POLLER_PROMPT_CHARS
 
 
-def test_oldest_comments_are_dropped_first_with_a_count() -> None:
+@pytest.mark.parametrize("kind", ["triage", "update"])
+@pytest.mark.parametrize("factory_epics", ["0", "1"])
+def test_oversized_body_has_a_counted_marker_inside_the_budget(
+    kind: str, factory_epics: str,
+) -> None:
+    body = "b" * 65_536
+    text = render_prompt(
+        kind, make_issue(body=body), env={"MIMIR_FACTORY_EPICS_ENABLED": factory_epics},
+    )
+    thread = text.split(BEGIN_MARKER + "\n")[1].split("\n" + END_MARKER)[0]
+    rendered_body = thread.split("\n\n", 1)[1]
+    match = re.fullmatch(
+        r"(b*) \[truncated: (\d+) more characters — ask the author to split it\]", rendered_body
+    )
+    assert match is not None
+    assert len(match[1]) + int(match[2]) == len(body)
+    assert len(text) <= POLLER_PROMPT_CHARS
+    # The body leaves the same reserve even when there are no comments yet.
+    assert POLLER_PROMPT_CHARS - len(text) >= COMMENT_RESERVE_CHARS + PROMPT_MARGIN_CHARS
+
+
+@pytest.mark.parametrize("length", [3999, 4000, 4001, 9000])
+def test_comment_cap_includes_a_counted_marker(length: int) -> None:
+    text = render_prompt("triage", make_issue(comments=(comment(1, "c" * length),)))
+    rendered = text.split("2026-10-01T12:01:00.000000Z:\n")[1].split("\n" + END_MARKER)[0]
+
+    assert len(rendered) <= COMMENT_CHARS
+    if length <= 4000:
+        assert rendered == "c" * length
+    else:
+        match = re.fullmatch(
+            r"(c*) \[truncated: (\d+) more characters — ask the author to split it\]", rendered
+        )
+        assert match is not None
+        assert len(match[1]) + int(match[2]) == length
+
+
+def test_truncation_count_accounts_for_cleaning_whitespace_and_unicode() -> None:
+    original = "  " + "é漢 x " * 2000 + END_MARKER + " tail  "
+    rendered = prompts._text(original, 4000)
+    cleaned = original.replace(END_MARKER, "[marker removed]").strip()
+    prefix, marker = rendered.rsplit(" [truncated: ", 1)
+
+    assert cleaned.startswith(prefix)
+    assert marker == f"{len(cleaned) - len(prefix)} more characters — ask the author to split it]"
+    assert len(rendered) <= 4000
+
+
+@pytest.mark.parametrize("kind", ["triage", "update"])
+def test_oldest_comments_are_dropped_first_without_displacing_the_body(kind: str) -> None:
     comments = tuple(comment(n, f"body-{n:02d} " + "w" * 1900) for n in range(1, 21))
+    issue = make_issue(body="b" * 7756, comments=comments)
 
-    text = render_prompt("triage", make_issue(comments=comments))
+    text = render_prompt(kind, issue)
 
     thread = text.split(BEGIN_MARKER)[1].split(END_MARKER)[0]
     kept = [n for n in range(1, 21) if f"body-{n:02d} " in thread]
     omitted = 20 - len(kept)
     assert omitted > 0 and kept == list(range(omitted + 1, 21))
     assert f"[{omitted} earlier comments omitted]" in thread
-    assert len(thread.strip()) <= THREAD_CHARS
+    assert issue.body in thread
+    assert len(text) <= POLLER_PROMPT_CHARS
+
+
+@pytest.mark.parametrize("kind", ["triage", "update"])
+def test_newest_long_comment_uses_the_reserve_and_body_is_stable(kind: str) -> None:
+    issue = make_issue(body="b" * 65_536)
+    before = render_prompt(kind, issue).split(BEGIN_MARKER)[1].split(END_MARKER)[0].strip()
+    comments = tuple(comment(n, f"body-{n:02d} " + "c" * 9000) for n in range(1, 21))
+
+    text = render_prompt(kind, replace(issue, comments=comments))
+    thread = text.split(BEGIN_MARKER)[1].split(END_MARKER)[0].strip()
+    assert thread.startswith(before + "\n\n")
+    assert "[19 earlier comments omitted]" in thread
+    assert "body-20 " in thread and "body-19 " not in thread
+    rendered = thread.split("2026-10-01T12:20:00.000000Z:\n")[1]
+    prefix, marker = rendered.rsplit(" [truncated: ", 1)
+    assert marker == (
+        f"{len(comments[-1].body) - len(prefix)} more characters — ask the author to split it]"
+    )
+    assert len(text) <= POLLER_PROMPT_CHARS
 
 
 def test_no_omitted_line_when_everything_fits() -> None:
@@ -176,7 +257,13 @@ def test_no_omitted_line_when_everything_fits() -> None:
 
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
-def test_maximal_input_fits_the_poller_prompt_cap(kind: str) -> None:
+@pytest.mark.parametrize("factory_epics", ["0", "1"])
+@pytest.mark.parametrize("header_growth", [0, 6000])
+def test_maximal_input_fits_the_poller_prompt_cap(
+    kind: str, factory_epics: str, header_growth: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Future template changes must reduce the budget automatically.
+    monkeypatch.setitem(prompts._HEADERS, kind, prompts._HEADERS[kind] + "h" * header_growth)
     ref = "o" * 60 + "/" + "r" * 60 + "#999999"
     issue = make_issue(
         adapter="github_issues",
@@ -188,10 +275,20 @@ def test_maximal_input_fits_the_poller_prompt_cap(kind: str) -> None:
         comments=tuple(comment(n, "c" * 5000, author="x" * 128) for n in range(300)),
     )
 
-    text = render_prompt(kind, issue)
+    text = render_prompt(kind, issue, env={"MIMIR_FACTORY_EPICS_ENABLED": factory_epics})
 
     assert len(text) <= POLLER_PROMPT_CHARS
+    assert text.count(BEGIN_MARKER) == 1 and text.count(END_MARKER) == 1
+    assert text.endswith(END_MARKER)
     assert text == text.strip()
+
+
+@pytest.mark.parametrize("kind", ["triage", "update"])
+def test_impossible_header_budget_is_refused(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(prompts._HEADERS, kind, "h" * POLLER_PROMPT_CHARS)
+
+    with pytest.raises(ValueError, match="budget cannot fit a truncation marker"):
+        render_prompt(kind, make_issue(body="b" * 20_000))
 
 
 def test_empty_body_has_no_trailing_whitespace() -> None:

@@ -1996,5 +1996,16 @@
       "tests/test_github_poller_worklink_ownership.py": "d3bdc000cbdad0f5a2111ad0245b2e1d56faf9ce98758b89c12e0d8b6282fb5c",
       "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
     }
+  },
+  "2363-tracker-prompt-budget": {
+    "tracker-poller": {
+      "SKILL.md": "17a31af70a883b5aeb1f7b2d55f7cc9c10a18c831431c3c2b7d5e0a3782cfa3e",
+      "pollers.json": "29219edecb7a7793ed6e9095c3bb29366a7dfd986e7cd5c4801304e3df621bbc",
+      "scripts/poller.py": "f53c4c6eaf972c11a2c2a1d405903ac97ce69257c05183dd572db1740e714932",
+      "tests/conftest.py": "5963113dc49b4b9df59427b3bf845254ed7275a8a10cb6bb77da1842aa23d6a4",
+      "tests/test_tracker_poller_cursor.py": "2c89eafaac1fe4197cd7ffe24125bac9d1fe47d1453fa687700cf831b1925bc1",
+      "tests/test_tracker_poller_gates.py": "49d1d53889451e7853db5aafa9226dd1862376bfc2d70ec2a954cae7e2df4e48",
+      "tests/tracker_poller_test_support.py": "e610fe1ef4ab2836d3487de44f759da361b4c87231f3ad02085af94714224de0"
+    }
   }
 }
