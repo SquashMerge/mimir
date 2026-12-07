@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 
 from mimir.redaction import redact_text
 from mimir.otel_credentials import filter_otlp_env
+from .completion import LEAF_BACKENDS
 from .backends.base import (
     ComputeBackend,
     ComputeLaunchError,
@@ -140,6 +141,9 @@ class WorklinkEvidence:
     mcp_servers: tuple[str, ...] = ()
     factory_run_id: str | None = None
     source_reference: str | None = None
+    builder_complete: bool = False
+    acceptance_criteria: tuple[str, ...] = ()
+    tests_not_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,39 +219,52 @@ def validate_evidence(evidence: WorklinkEvidence) -> EvidenceValidation:
         reasons.append("completed_empty_diff")
         status = "failed"
 
+    if status == "completed" and evidence.backend in LEAF_BACKENDS and evidence.builder_complete is not True:
+        reasons.append("builder_incomplete")
+        status = "failed"
+        evidence = replace(evidence, failure_reason=(
+            evidence.failure_reason or "incomplete: builder ended without a completion signal"
+        ))
+
     if not evidence.diff_observed:
         reasons.append("diff_not_observed")
         status = "failed"
 
     tests_ok = False
-    if evidence.tests is None:
-        if status == "completed" and evidence.gate_mode == "ci":
-            tests_ok = True  # CI is the authoritative gate after draft publication.
-        elif status == "completed":
+    tests = evidence.tests
+    if tests is None and evidence.gate_mode == "ci":
+        tests = evidence.executor_tests
+    if tests is None:
+        if evidence.tests_not_required is True:
+            tests_ok = True
+        elif evidence.status == "completed":
             reasons.append("tests_missing")
-            status = "failed"
-    elif not evidence.tests.observed:
+            if status == "completed":
+                status = "failed"
+            if not evidence.failure_reason:
+                evidence = replace(evidence, failure_reason="tests_missing: no observed test evidence")
+    elif not tests.observed:
         reasons.append("tests_not_observed")
         status = "failed"
-    elif evidence.tests.skipped_reason is not None:
+    elif tests.skipped_reason is not None:
         # A recorded skip explains the missing gate; it does not pass it.
         tests_ok = False
-    elif evidence.tests.lease_wait_timed_out:
+    elif tests.lease_wait_timed_out:
         reasons.append("gate_lease_wait_timeout")
         if status == "completed":
             status = "failed"
         if not evidence.failure_reason:
             evidence = replace(evidence, failure_reason="test gate heavy lease wait timed out (infrastructure)")
-    elif evidence.tests.timed_out:
+    elif tests.timed_out:
         # A gate budget/configuration fault, not a failing assertion to repair.
         reasons.append("gate_timed_out")
         if status == "completed":
             status = "failed"
         if not evidence.failure_reason:
             evidence = replace(evidence, failure_reason="test gate timed out; check gate timeout configuration")
-    elif evidence.tests.exit_code == 0:
+    elif tests.exit_code == 0 and (evidence.gate_mode != "ci" or tests.report_error is None):
         tests_ok = True
-    elif evidence.tests.exit_code == 127:
+    elif tests.exit_code == 127:
         # chainlink #820: `sh -c` 127 means the gate COMMAND was not found — an
         # environment/config error no code change can fix. Distinct reason so
         # retries and #817 repair rounds are not spent on it.
@@ -260,11 +277,11 @@ def validate_evidence(evidence: WorklinkEvidence) -> EvidenceValidation:
                 failure_reason="test gate command was not found (exit 127)",
             )
     else:
-        reasons.append("gate_environment_failure" if evidence.tests.environment_failure else "tests_failed")
+        reasons.append("gate_environment_failure" if tests.environment_failure else "tests_failed")
         if status == "completed":
             status = "failed"
         if not evidence.failure_reason:
-            evidence = replace(evidence, failure_reason=_gate_failure_reason(evidence.tests))
+            evidence = replace(evidence, failure_reason=_gate_failure_reason(tests))
 
     review_ready = status == "completed" and bool(evidence.files_changed) and tests_ok and evidence.diff_observed
     if status != evidence.status:
@@ -300,6 +317,9 @@ async def observe_evidence(
     runner: Run | None = None,
     gate_rerun_max_failures: int = 10,
     factory_run_id: str | None = None,
+    builder_complete: bool = False,
+    acceptance_criteria: tuple[str, ...] = (),
+    tests_not_required: bool = False,
 ) -> EvidenceValidation:
     """Build evidence by observing a normalized checkout after a backend run."""
     return await _observe_evidence_from_ref(
@@ -328,6 +348,9 @@ async def observe_evidence(
         runner=runner,
         gate_rerun_max_failures=gate_rerun_max_failures,
         factory_run_id=factory_run_id,
+        builder_complete=builder_complete,
+        acceptance_criteria=acceptance_criteria,
+        tests_not_required=tests_not_required,
         include_checkout_status=True,
         checkout_ref=checkout_ref,
     )
@@ -719,6 +742,9 @@ async def _observe_evidence_from_ref(
     pre_observed: bool = True,
     gate_rerun_max_failures: int = 10,
     factory_run_id: str | None = None,
+    builder_complete: bool = False,
+    acceptance_criteria: tuple[str, ...] = (),
+    tests_not_required: bool = False,
 ) -> EvidenceValidation:
     runner = runner or _run
     if work_spec is not None:
@@ -1036,6 +1062,9 @@ async def _observe_evidence_from_ref(
         pr_url=pr_url,
         status=_common_status(backend_status),
         gate_mode=gate_mode,
+        builder_complete=builder_complete,
+        acceptance_criteria=acceptance_criteria,
+        tests_not_required=tests_not_required,
         base_ref=work_spec.base_ref if work_spec is not None else base_ref,
         model=model,
         failure_reason=failure_reason,

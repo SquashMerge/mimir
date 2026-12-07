@@ -228,6 +228,7 @@ def test_completed_evidence_needs_observed_tests_and_diff() -> None:
         checkout="/tmp/checkout", started_at="start", finished_at="finish",
         files_changed=["change.py"], diff_stat="1 file changed", commands=[],
         tests=TestResult("pytest", exit_code=0), pr_url=None, status="completed",
+        builder_complete=True,
     )
     assert validate_evidence(evidence).review_ready
     unobserved = validate_evidence(replace(evidence, tests=replace(evidence.tests, observed=False)))

@@ -1023,6 +1023,7 @@ async def test_default_gate_bounds_checkout_environment(tmp_path, monkeypatch, b
     ) if compute is not None else None
     result = await observe_evidence(
         issue=1684, attempt=1, backend=backend, branch="issue/1684-a1",
+        builder_complete=True,
         checkout=repo, started_at=datetime.now(UTC), base_ref="main",
         backend_status="completed",
         test_command=command, compute=compute, work_spec=spec,
@@ -1373,6 +1374,7 @@ async def test_worker_timeout_with_complete_reports_fails_closed(tmp_path, monke
     request.addfinalizer(compute._authorized_checkout.close)
     result = await observe_evidence(
         issue=1696, attempt=1, backend="opencode", branch="branch",
+        builder_complete=True,
         checkout=tmp_path, started_at=datetime.now(UTC), base_ref="main",
         backend_status="completed", test_command="pytest -q", runner=runner,
         work_spec=WorkSpec(1696, 1, "url", "main", "branch", "prompt", None, "pytest -q", "opencode", 7,
@@ -1773,6 +1775,7 @@ async def test_enabled_opencode_gate_uses_authorized_compute(monkeypatch, tmp_pa
         backend="opencode",
         branch="branch",
         checkout=repo,
+        builder_complete=True,
         started_at=datetime.now(UTC),
         base_ref="main",
         backend_status="completed",
@@ -1910,6 +1913,7 @@ async def test_gate_diagnostic_deadline_isolation(monkeypatch, tmp_path, blocked
 
     observation = asyncio.create_task(observe_evidence(
         issue=1755, attempt=1, backend="opencode", branch="branch",
+        builder_complete=True,
         checkout=tmp_path, started_at=datetime.now(UTC), base_ref="main",
         backend_status="completed", test_command="pytest -q", runner=runner,
         work_spec=cp.WorkSpec(1755, 1, "url", "main", "branch", "", None,

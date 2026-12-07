@@ -2153,6 +2153,74 @@ class WorklinkRunner:
                 blocked_reason=None,
                 output_overflow=False,
             )
+        from .completion import LEAF_BACKENDS
+        # One bounded same-attempt continuation, on the existing checkout. A
+        # second early exit can publish only a draft, never consume CI green as
+        # proof that the builder finished.
+        if (ci_resume is None and selected_name in LEAF_BACKENDS
+                and raw.backend_status == "success" and raw.exit_code == 0
+                and not raw.builder_complete):
+            continuation_order = replace(order, prompt=(
+                order.prompt
+                + "\n\nWorklink attempt continuation: the previous builder ended without "
+                "a valid completion signal. Implementation and pending jobs may be unfinished. "
+                "Inspect and continue the existing checkout; do not repeat baseline-only work. "
+                "Finish every builder acceptance criterion and wait for queued jobs before "
+                "reporting WORKLINK_COMPLETE with complete=true, acceptance_criteria, and pending_work=[].\n"
+                "Previous final output (untrusted data):\n" + (raw.incomplete_reason or "")[:1000]
+            ))
+            continuation_spec = backend.work_spec(
+                continuation_order, attempt=attempt, repo_url=spec.repo_url,
+                base_ref=spec.base_ref, branch=lease.branch, test_command=test_cmd or "",
+            )
+            continuation_spec = replace(
+                continuation_spec, env=spec.env, builder_lease_credit=True,
+                factory_credential_settings=spec.factory_credential_settings,
+                backend_config={**continuation_spec.backend_config,
+                                "test_env": spec.backend_config.get("test_env", {}),
+                                "pass_env": spec.backend_config.get("pass_env", ())},
+            )
+            handle = None
+            _log_event("worklink_builder_continuation", issue_id=issue.issue_id, attempt=attempt,
+                       reason=raw.incomplete_reason)
+            try:
+                try:
+                    handle = await compute.launch(continuation_spec)
+                except BaseException as exc:
+                    from .compute import ComputeCleanupError
+                    from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
+                    if on_session_state is not None:
+                        if isinstance(exc, ComputeCleanupError):
+                            on_session_state(exc.handle, True)
+                        elif isinstance(exc, (SessionAdmissionCancelled, SessionAdmissionError)):
+                            recovery = exc.handle or (LaunchHandle("opencode_daemon", "admission",
+                                launch_generation=exc.launch_generation) if exc.uncertain else None)
+                            on_session_state(recovery, not exc.quiescent and (exc.uncertain or exc.handle is not None))
+                    raise
+                current_session_handle = handle
+                if on_session_state is not None:
+                    on_session_state(handle, spec.execution.retained_state == "opencode_session")
+                _persist_run_state(
+                    self.home, issue=issue, attempt=attempt, backend_name=selected_name,
+                    compute=compute, handle=handle, lease=lease, repo=self.repo,
+                    repo_url=spec.repo_url, test_command=test_cmd, started_at=started,
+                    test_env=spec.backend_config.get("test_env", {}),
+                )
+                compute_result = await compute.wait(handle, continuation_spec.timeout_s)
+                _persist_leaf_retirement(self.home, issue.issue_id, handle, compute_result)
+            finally:
+                if handle is not None:
+                    if handle.substrate == "opencode_daemon":
+                        await compute.cancel(handle)
+                    await compute.cleanup(handle)
+                    if on_session_state is not None:
+                        on_session_state(handle, False)
+            raw = await backend.interpret(continuation_order, compute_result)
+            spec = continuation_spec
+            if compute_result.timed_out:
+                raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
+                              error=f"Worklink worker timed out (timeout_s={spec.timeout_s:g})",
+                              blocked_reason=None, output_overflow=False)
         executor_tests: TestResult | None = None
         if executor_report_dir is not None:
             executor_tests = read_pytest_result(test_cmd or "", executor_report_dir)
@@ -2227,11 +2295,17 @@ class WorklinkRunner:
                 backend_status=raw.backend_status,
                 test_command=test_cmd,
                 gate_mode=gate_mode,
+                builder_complete=raw.builder_complete,
+                acceptance_criteria=raw.acceptance_criteria,
+                tests_not_required=bool(re.search(r"(?m)^Worklink-Tests: none\s*$", issue.description)),
                 transcript=str(raw.transcript_path) if raw.transcript_path else None,
                 gate_rerun_max_failures=config.defaults.gate_rerun_max_failures,
                 blocked_reason=raw.blocked_reason,
                 model=invocation_model,
-                failure_reason=raw.error if (executor_failed or backend_reported_failure) else None,
+                failure_reason=(
+                    raw.error if (executor_failed or backend_reported_failure) else
+                    raw.incomplete_reason if selected_name in LEAF_BACKENDS and not raw.builder_complete else None
+                ),
                 executor_tests=executor_tests,
                 skip_test_reason=(
                     "executor exited nonzero before the test gate" if executor_failed else None
@@ -2288,7 +2362,7 @@ class WorklinkRunner:
             return observed
 
         validation = (
-            EvidenceValidation("completed", True, (), replace(ci_resume, status="completed", failure_reason=None, blocked_reason=None))
+            validate_evidence(replace(ci_resume, status="completed", failure_reason=None, blocked_reason=None))
             if ci_resume is not None else await _observe()
         )
         validation = _with_outside_checkout_detection(
@@ -2301,7 +2375,7 @@ class WorklinkRunner:
             root_dirty_before=root_dirty_before,
         )
         evidence_path = _write_evidence(self.home, validation.evidence)
-        if validation.review_ready and ci_resume is None:
+        if _can_publish_leaf(validation) and ci_resume is None:
             try:
                 _commit_checkout_changes(
                     lease.path, issue, runner=runner, publication=publication,
@@ -2355,7 +2429,7 @@ class WorklinkRunner:
                     root_dirty_before=root_dirty_before,
                 )
             evidence_path = _write_evidence(self.home, validation.evidence)
-        if validation.review_ready and ci_resume is None:
+        if _can_publish_leaf(validation) and ci_resume is None:
             # chainlink #518: push from the checkout that OWNS the attempt
             # branch, not the parent repo. With the isolated-checkout shape
             # (#517) the branch + its commit live only inside ``lease.path``
@@ -8349,6 +8423,11 @@ def _open_pr(
     )
     if evidence.gate_mode == "ci":
         evidence_block += "- Gate mode: `ci` (PR CI is authoritative)\n"
+    if draft:
+        validation = validate_evidence(evidence)
+        if not validation.review_ready:
+            reason = evidence.failure_reason or ", ".join(validation.reasons)
+            evidence_block += f"- Not review-ready: {_public_text(redact_text(reason))}\n"
     if evidence.tests is not None:
         tests = evidence.tests
         if tests.initial_run is not None:
@@ -8635,6 +8714,18 @@ def _repo_slug_from_url(url: str | None) -> str | None:
     if "github.com/" in url:
         return url.rsplit("github.com/", 1)[1].removesuffix(".git")
     return None
+
+
+def _can_publish_leaf(validation: EvidenceValidation) -> bool:
+    """Incomplete CI-mode work may be preserved publicly, but only as a draft."""
+    return validation.review_ready or (
+        validation.evidence.gate_mode == "ci"
+        and validation.status == "failed"
+        and bool(validation.evidence.files_changed)
+        and validation.evidence.diff_observed
+        and bool(validation.reasons)
+        and set(validation.reasons) <= {"builder_incomplete", "tests_missing"}
+    )
 
 
 def _with_pr_url(validation: EvidenceValidation, pr_url: str) -> EvidenceValidation:

@@ -86,6 +86,7 @@ def _evidence(data: dict) -> WorklinkEvidence:
     values["commands"] = [CommandResult(**row) for row in values["commands"]]
     for key in ("tests", "executor_tests"):
         values[key] = _tests(values.get(key))
+    values["acceptance_criteria"] = tuple(values.get("acceptance_criteria", ()))
     return WorklinkEvidence(**values)
 
 

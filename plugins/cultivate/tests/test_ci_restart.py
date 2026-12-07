@@ -17,7 +17,7 @@ from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult, Work
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult
-from mimir_cultivate.worklink.evidence import WorklinkEvidence, validate_evidence
+from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence, validate_evidence
 from mimir_cultivate.worklink.execution_policy import ExecutionPolicy
 from mimir_cultivate.worklink.run_state import load_run_state, save_run_state
 from mimir_cultivate.worklink.safe_git import ControllerGitPublication
@@ -81,7 +81,7 @@ def restart_rig(tmp_path, monkeypatch):
             return Spec(backend_config={"test_env": {}})
 
         async def interpret(self, *args):
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
         def __init__(self, **kwargs):
@@ -99,7 +99,8 @@ def restart_rig(tmp_path, monkeypatch):
     evidence = WorklinkEvidence(
         issue=2050, attempt=1, backend="opencode", branch=branch, checkout=str(checkout),
         started_at=now.isoformat(), finished_at=now.isoformat(), files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed", gate_mode="ci",
+        diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0),
+        pr_url=None, status="completed", gate_mode="ci", builder_complete=True,
     )
 
     async def observe(**kwargs):

@@ -73,6 +73,15 @@ class ClaudeCodeBackend:
             parsed = StreamResult("failed", "Claude execution did not produce complete output")
         else:
             parsed = parse_stream(result.stdout, result.exit_code)
+        from ..completion import builder_completion
+        # parse_stream has already validated the result envelope and uniqueness.
+        final_text = ""
+        if parsed.status == "success":
+            for line in result.stdout.splitlines():
+                event = json.loads(line) if line.strip() else {}
+                if event.get("type") == "result":
+                    final_text = event["result"]
+        completion = builder_completion(final_text)
         directory = order.transcript_root or Path(os.environ.get("MIMIR_HOME", ".")) / "state/worklink/transcripts"
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -89,4 +98,7 @@ class ClaudeCodeBackend:
             stale.unlink(missing_ok=True)
         return RawResult(result.exit_code, path, parsed.status, clean(parsed.error) if parsed.error else None,
                          clean(parsed.blocked_reason) if parsed.blocked_reason else None,
-                         output_overflow=result.output_overflow, retry_after_ms=parsed.retry_after_ms)
+                         output_overflow=result.output_overflow, retry_after_ms=parsed.retry_after_ms,
+                         builder_complete=completion.complete,
+                         acceptance_criteria=completion.acceptance_criteria,
+                         incomplete_reason=clean(completion.reason) if completion.reason else None)

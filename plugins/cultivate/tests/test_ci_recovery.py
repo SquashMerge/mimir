@@ -13,7 +13,7 @@ import pytest
 
 from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
 from mimir_cultivate.worklink.claims import ClaimRecord
-from mimir_cultivate.worklink.evidence import WorklinkEvidence
+from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
 from test_worklink_ci_gate import A, B, PR, Forge, check
@@ -40,7 +40,8 @@ def recovery_rig(tmp_path, monkeypatch):
     evidence = WorklinkEvidence(
         issue=2050, attempt=1, backend="opencode", branch=state.branch, checkout=state.checkout,
         started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, status="ci_runner_starved",
+        diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), status="ci_runner_starved",
+        builder_complete=True,
         gate_mode="ci", pr_url=PR, head_sha=A,
     )
     ci_recovery.save_checkpoint(home, state, claim, evidence)
@@ -51,6 +52,17 @@ def recovery_rig(tmp_path, monkeypatch):
     worker = orchestrator.WorklinkRunner(home=home, repo=home, runner=forge)
     monkeypatch.setattr(ci_gate, "_snapshot", lambda *a, **kw: ci_gate.CIResult("pending", "checks queued"))
     return home, claim, state, evidence, forge, worker
+
+
+@pytest.mark.parametrize("missing", ["builder_complete", "tests"])
+def test_checkpoint_cannot_restore_readiness_without_completion_and_tests(recovery_rig, missing):
+    home, _, _, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, 2050)
+    payload = json.loads(path.read_text())
+    payload["evidence"][missing] = False if missing == "builder_complete" else None
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="lost its validated publication evidence"):
+        ci_recovery.load_checkpoint(path)
 
 
 @pytest.fixture
@@ -496,7 +508,8 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
     evidence = WorklinkEvidence(
         issue=2050, attempt=1, backend="opencode", branch=branch, checkout=str(checkout),
         started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, status="ci_waiting",
+        diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), status="ci_waiting",
+        builder_complete=True,
         gate_mode="ci", pr_url=PR, head_sha=published,
         ci_repair_rounds=1 if fault == "budget" else 0,
     )
@@ -535,7 +548,7 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
             return Spec(backend_config={"test_env": {}})
 
         async def interpret(self, order, result):
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
         async def launch(self, spec):
