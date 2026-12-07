@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import fcntl
 from pathlib import Path
 import stat
 import subprocess
@@ -93,6 +94,135 @@ def test_repo_test_checkout_snapshots_without_mutating_source(
     issued.close()
     assert not boundary.exists()
     assert list(root.iterdir()) == []
+
+
+def test_repo_test_shared_execution_lifetime_and_close_hook(tmp_path, monkeypatch):
+    _roots(tmp_path, monkeypatch)
+    source = _repo(tmp_path)
+    closed = []
+
+    def close_execution(_client, fd, *, issue, attempt):
+        # The controller releases its lease before asking the executor to clean
+        # up; the issued FD and snapshot remain available until acknowledgement.
+        independent = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        try:
+            fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            closed.append((issue, attempt))
+        finally:
+            os.close(independent)
+
+    monkeypatch.setattr(
+        "mimir_cultivate.worklink.worker_client.WorkerClient.close_repo_test",
+        close_execution,
+    )
+    issued = create_repo_test_checkout(
+        source, scope_id="owner/repo", pr_number=41, shared_execution=True,
+    )
+    independent = os.open(issued.path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(independent)
+    attempt = issued.authorization.attempt
+    issued.close()
+    issued.close()
+    assert closed == [(41, attempt)]
+    assert not issued.path.parent.exists()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("launch is still active"), OSError("executor unavailable")])
+def test_repo_test_shared_execution_cleanup_failure_releases_snapshot(tmp_path, monkeypatch, caplog, error):
+    _roots(tmp_path, monkeypatch)
+    source = _repo(tmp_path)
+    calls = []
+
+    def fail(*_args, **_kwargs):
+        calls.append(True)
+        raise error
+
+    monkeypatch.setattr(
+        "mimir_cultivate.worklink.worker_client.WorkerClient.close_repo_test", fail,
+    )
+    issued = create_repo_test_checkout(
+        source, scope_id="owner/repo", pr_number=41, shared_execution=True,
+    )
+    issued.close()
+    assert not issued.path.parent.exists()
+    with pytest.raises(ValueError, match="closed"):
+        issued.authorization.duplicate_fd()
+    assert "execution-tree cleanup deferred to sweeper" in caplog.text
+    issued.close()
+    assert calls == [True]
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs")
+def test_repo_test_shared_execution_launch_and_close_rpc(tmp_path, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    import socket
+    from types import SimpleNamespace
+    import uuid
+
+    import mimir_cultivate.contained_execution as contained_execution
+    import mimir_cultivate.worklink.worker_exec as worker_exec
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    root, _ = _roots(tmp_path, monkeypatch)
+    homes = tmp_path / "homes"
+    homes.mkdir()
+    ids = SimpleNamespace(
+        mimir_uid=os.geteuid(), worklink_uid=os.geteuid(), worklink_gid=os.getegid(),
+    )
+    for module in (contained_checkout, checkout, worker_exec):
+        monkeypatch.setattr(module, "get_identities", lambda: ids)
+    monkeypatch.setattr(worker_exec, "REPO_TEST_CHECKOUT_ROOT", root)
+    monkeypatch.setattr(worker_exec, "HOME_ROOT", homes)
+    monkeypatch.setattr(
+        worker_exec, "_drop_launch_worker",
+        lambda fd, *_args: (os.setsid(), os.fchdir(fd)),
+    )
+    monkeypatch.setattr(contained_execution, "WorkerClient", WorkerClient)
+    pending = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def connect(_client, timeout_s=None):
+            local, remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            local.settimeout(timeout_s or 10)
+            pending.append(pool.submit(worker_exec.handle_connection, remote))
+            return local
+
+        # Keep real clients, FD transfer, dispatch and cleanup, replacing only
+        # privileged peer authentication with a fixture-owned socket transport.
+        monkeypatch.setattr(WorkerClient, "_connect", connect)
+        issued = create_repo_test_checkout(
+            _repo(tmp_path), scope_id="owner/repo", pr_number=41, shared_execution=True,
+        )
+
+        async def launch(command):
+            return await contained_execution.execute_contained(
+                ("/bin/sh", "-c", command), issued.capability,
+                {"PATH": "/usr/bin:/bin"}, identifier=str(uuid.uuid4()),
+                timeout_s=5, stdout_limit=4096, stderr_limit=4096,
+            )
+
+        try:
+            first = asyncio.run(launch(
+                "mkdir -p tests/mcp/node_modules; echo installed > tests/mcp/node_modules/x"
+            ))
+            assert first.exit_code == 0, first.stderr
+            second = asyncio.run(launch("test -f tests/mcp/node_modules/x"))
+            assert second.exit_code == 0, second.stderr
+            trees = list(homes.iterdir())
+            assert len(trees) == 1
+            assert (trees[0] / "project/tests/mcp/node_modules/x").exists()
+            assert not (issued.path / "tests").exists()
+        finally:
+            issued.close()
+        assert len(pending) == 3  # Two launches and the separate close RPC.
+        for future in pending:
+            future.result(timeout=10)
+    assert not list(homes.iterdir())
+    assert not issued.path.parent.exists()
 
 
 @pytest.mark.parametrize("anchor", ["target", "node_modules", "dist"])

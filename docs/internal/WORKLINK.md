@@ -238,8 +238,17 @@ entries using the leg `name`, `command`, and optional `env` format. Names are
 unique within setup. Commands are shell-free argv, resolved like test legs;
 environment overrides use the same allowlist and value validation as legs.
 Setup cannot declare `default_paths` and never receives selectors or any leg's
-fallback paths. Each step runs once, in order before all test legs, in the same
-disposable snapshot, under the same lease policy. Each setup step has its own
+fallback paths. Each step runs once, in order before all test legs, in one shared
+runner-owned execution tree copied once from the issued disposable snapshot,
+under the same lease policy. Installs and build outputs (including `node_modules`
+and `target/`) persist across every leg of that call; separate calls never share
+the tree. The issued snapshot stays controller-owned and is never populated from
+runner writes. HOME, caches, identities, output capture and timeouts remain
+per-leg. Closing the issued checkout removes its execution tree after worker
+retirement, including on failure or cancellation. An executor startup/periodic
+sweep reclaims interrupted calls only after controller and launch leases are
+released. This requires the matching v30 executor image; rebuild/restart the
+executor when upgrading. Each setup step has its own
 1800-second bound; test legs share their suite's `timeout_s` (default 1800,
 integer range 60–10800). Lease waiting and kill grace add on top as before.
 Focused Rust selector runs retain their lease exemption, including setup.

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import errno
+import fcntl
 import hashlib
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -27,6 +29,8 @@ from .worklink.checkout import (
 )
 from .worklink.identities import get_identities
 
+logger = logging.getLogger(__name__)
+
 REPO_TEST_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/repo-test-checkouts")
 OPENCODE_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/opencode-checkouts")
 
@@ -37,15 +41,29 @@ class ContainedCheckout:
     authorization: CheckoutAuthorization
     snapshot: SnapshotResult
     base_tree: str | None = None
+    close_execution: Callable[[], None] | None = None
 
     @property
     def capability(self) -> CheckoutAuthorization:
         return self.authorization
 
     def close(self, *, retain: bool = False) -> None:
-        self.authorization.close()
-        if not retain:
-            _remove_boundary(self.path.parent)
+        try:
+            if not retain and self.close_execution is not None:
+                close_execution, self.close_execution = self.close_execution, None
+                try:
+                    close_execution()
+                except Exception:
+                    # A live leg or unavailable executor must not mask the test
+                    # result. Once the controller/snapshot is gone, the executor's
+                    # periodic sweep retries reclamation after launch retirement.
+                    logger.warning("Repo-test execution-tree cleanup deferred to sweeper", exc_info=True)
+        finally:
+            try:
+                self.authorization.close()
+            finally:
+                if not retain:
+                    _remove_boundary(self.path.parent)
 
     def __enter__(self) -> ContainedCheckout:
         return self
@@ -177,6 +195,7 @@ def create_repo_test_checkout(
     source_git_runner: SnapshotGitRunner | None = None,
     clone_runner: SnapshotGitRunner | None = None,
     bundle_provider: SnapshotBundleProvider | None = None,
+    shared_execution: bool = False,
 ) -> ContainedCheckout:
     if type(pr_number) is not int or pr_number < 1:
         raise ValueError("pull request number must be positive")
@@ -207,7 +226,31 @@ def create_repo_test_checkout(
         clone_runner=clone_runner,
         bundle_provider=bundle_provider,
     )
-    return ContainedCheckout(snapshot.destination, authorization, snapshot)
+    if not shared_execution:
+        # Review execution uses this snapshot factory too, but retains its
+        # existing in-place ownership transfer and cleanup contract.
+        return ContainedCheckout(snapshot.destination, authorization, snapshot)
+    fd = authorization.duplicate_fd()
+    try:
+        # The executor reopens the directory independently for each launch. Only
+        # this controller-owned open description carries the per-call lease.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    finally:
+        os.close(fd)
+
+    def close_execution() -> None:
+        from .worklink.worker_client import WorkerClient
+
+        fd = authorization.duplicate_fd()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            WorkerClient(None).close_repo_test(fd, issue=authorization.issue_id, attempt=authorization.attempt)
+        finally:
+            os.close(fd)
+
+    return ContainedCheckout(
+        snapshot.destination, authorization, snapshot, close_execution=close_execution,
+    )
 
 
 def _git(path: Path, *args: str) -> str:
