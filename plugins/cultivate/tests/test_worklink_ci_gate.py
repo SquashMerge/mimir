@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -436,8 +436,28 @@ def fake_job_logs(monkeypatch):
 @pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
     tmp_path = tmp_path.resolve()
     started = datetime.now(UTC)
+    # These scenarios exercise state transitions, not checkpoint IO latency.
+    # Own both deadline clocks: slow CI disks must not consume the one-second
+    # budget before the fake forge is polled. Pending checks still time out via
+    # simulated sleeps; leave the event loop's clock and sleep untouched.
+    elapsed = [0.0]
+
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started + timedelta(seconds=elapsed[0])
+
+    async def sleep(delay):
+        elapsed[0] += delay
+
+    monkeypatch.setattr(orchestrator, "datetime", WallClock)
+    monkeypatch.setattr(ci_gate, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
     if scenario in ("starved", "starved_exhausted"):
         heads = {A: [check("cancelled")]}
     elif scenario == "cancelled_repair":
