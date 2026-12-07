@@ -215,13 +215,14 @@ POLLER_STDERR_LOG_CHARS = 2000
 # Cap the per-line stdout payload kept in events.jsonl on parse error
 # (bad JSON line). Truncated for the same reason.
 POLLER_INVALID_LINE_CHARS = 500
-# Cap the prompt text on each emitted poller event (~5x typical
-# Discord message). Pollers that need to send larger payloads should
-# stash to a file and emit a path reference instead — matches the
-# ``<send-file>`` directive shape. A buggy poller that emits a 10 MB
+# Default cap on each emitted poller event (~5x typical Discord message).
+# Shipped definitions may declare a larger prompt_chars, bounded by the
+# fixed host maximum below (never by agent-facing overrides).
+# A buggy poller that emits a 10 MB
 # JSON line would otherwise blow the prompt-build cache and burn
 # budget on the next turn (Mimir's PR #88 review nit 4).
 POLLER_PROMPT_CHARS = 16_000
+POLLER_PROMPT_CHARS_MAX = 65_536
 _TRUNCATION_MARKER = "\n[…truncated by poller framework…]\n"
 _ITEM_TAIL_CHARS = 600
 # Hard byte ceilings on a poller subprocess's stdout/stderr (chainlink
@@ -230,7 +231,7 @@ _ITEM_TAIL_CHARS = 600
 # runaway poller writing gigabytes in its timeout window would OOM mimir
 # before any char cap engaged. We instead drain incrementally and kill
 # the process once cumulative output crosses these ceilings. 8 MB is far
-# above any legitimate poller (the prompt cap is 16 KB) while bounding
+# above any legitimate poller (the prompt cap is at most 64 Ki chars) while bounding
 # worst-case memory; stderr is diagnostic, so a tighter 1 MB.
 MAX_POLLER_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_POLLER_STDERR_BYTES = 1 * 1024 * 1024
@@ -1256,6 +1257,16 @@ def forget_circuit_breakers_except(active_names: set[str]) -> None:
             del _circuit_breakers[name]
 
 
+def parse_poller_prompt_chars(value: object = POLLER_PROMPT_CHARS) -> int:
+    """Validate a definition's prompt cap without coercion or fail-open fallback."""
+    if type(value) is not int or not 1 <= value <= POLLER_PROMPT_CHARS_MAX:
+        raise ValueError(
+            f"prompt_chars must be an integer between 1 and {POLLER_PROMPT_CHARS_MAX}; "
+            f"got {value!r}"
+        )
+    return value
+
+
 @dataclass
 class PollerConfig:
     """One poller declared in a skill's ``pollers.json``.
@@ -1388,6 +1399,8 @@ class PollerConfig:
     #: Optional recovery and receipt-liveness behavior selected by the
     #: operator-reviewed manifest, independent of the poller's runtime name.
     hooks: PollerHooks | None = None
+    #: Definition-only prompt cap; intentionally absent from POLLER_OVERRIDE_KEYS.
+    prompt_chars: int = POLLER_PROMPT_CHARS
 
     def channel_id(self) -> str:
         """Synthetic channel for emitted events. Mirrors the
@@ -2397,6 +2410,18 @@ def discover_pollers(
                 if invalid_entries is not None:
                     invalid_entries.append((pollers_file, name, str(exc)))
                 continue
+            try:
+                prompt_chars = parse_poller_prompt_chars(
+                    entry.get("prompt_chars", POLLER_PROMPT_CHARS),
+                )
+            except ValueError as exc:
+                log.warning(
+                    "poller_invalid_prompt_chars: %s name=%r — %s; poller not registered",
+                    pollers_file, name, exc,
+                )
+                if invalid_entries is not None:
+                    invalid_entries.append((pollers_file, name, str(exc)))
+                continue
             hooks_raw = entry.get("hooks")
             try:
                 hooks = resolve_poller_hooks(
@@ -2750,6 +2775,7 @@ def discover_pollers(
                     skill_dir=skill_dir,
                     persist_dir=persist_dir,
                     batch_size=batch_size,
+                    prompt_chars=prompt_chars,
                     recover_failed_turns=recover_failed_turns,
                     priority=priority,
                     pass_env=tuple(pass_env_clean),
@@ -3503,7 +3529,7 @@ async def run_poller(
     if poller.batch_size > 1:
         per_item_cap: int | None = max(
             100,
-            (POLLER_PROMPT_CHARS // poller.batch_size) - 50,
+            (poller.prompt_chars // poller.batch_size) - 50,
         )
     else:
         per_item_cap = None
@@ -3747,7 +3773,7 @@ async def run_poller(
         context = None
         if isinstance(raw_context, str):
             context = _redact_poller_env_values(raw_context, env, explicit_env_redact_keys)
-            context_cap = POLLER_PROMPT_CHARS // 2
+            context_cap = poller.prompt_chars // 2
             if len(context) > context_cap:
                 await log_event(
                     "poller_prompt_truncated",
@@ -3755,7 +3781,10 @@ async def run_poller(
                     original_chars=len(context),
                     scope="batch_context",
                 )
-                context = context[:context_cap - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+                if context_cap < len(_TRUNCATION_MARKER):
+                    context = _TRUNCATION_MARKER[:context_cap]
+                else:
+                    context = context[:context_cap - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
 
         # Per-item cap: only when batch_size > 1. Prevents one runaway
         # item from starving others in a batched render. Marks the
@@ -3849,7 +3878,7 @@ async def run_poller(
         # Apply the prompt cap once more on the assembled batch — even
         # with per-item caps, ``batch_size × cap`` could exceed the
         # prompt-build budget on a worst-case fire.
-        if len(content) > POLLER_PROMPT_CHARS:
+        if len(content) > poller.prompt_chars:
             await log_event(
                 "poller_prompt_truncated",
                 poller=poller.name,
@@ -3859,7 +3888,9 @@ async def run_poller(
             )
             # Re-render after cutting *items*, not the assembled string: a
             # head-first cut can erase every later item's decisive last line.
-            content = _fit_batch(poller.name, batch, batch_idx, len(batches))
+            content = _fit_batch(
+                poller.name, batch, batch_idx, len(batches), poller.prompt_chars,
+            )
 
         # Per-batch extra. ``items`` carries per-item metadata so the
         # agent can react to specific items without re-parsing the
@@ -4087,14 +4118,15 @@ def _keep_item_tail(prompt: str, limit: int) -> str:
 
 def _fit_batch(
     poller_name: str, batch: list[dict[str, Any]], index: int, count: int,
+    prompt_chars: int = POLLER_PROMPT_CHARS,
 ) -> str:
     """Fit the rendered batch by shrinking items, retaining their tails."""
     working = [dict(item) for item in batch]
     content = _render_batch(poller_name, working, index, count)
     # Rendering inserts indentation on continuation lines, so measure the
     # actual result after each cut rather than estimating prompt lengths.
-    while len(content) > POLLER_PROMPT_CHARS:
-        excess = len(content) - POLLER_PROMPT_CHARS
+    while len(content) > prompt_chars:
+        excess = len(content) - prompt_chars
         candidates = [item for item in working
                       if len(item["prompt"]) > _ITEM_TAIL_CHARS + len(_TRUNCATION_MARKER)]
         if not candidates:
@@ -4113,7 +4145,7 @@ def _fit_batch(
         content = _render_batch(poller_name, working, index, count)
     # If the header/markers alone exceed the budget (e.g. hundreds of
     # one-character items), no representation can preserve every item.
-    return content[:POLLER_PROMPT_CHARS] if len(content) > POLLER_PROMPT_CHARS else content
+    return content[:prompt_chars] if len(content) > prompt_chars else content
 
 
 def _render_batch(
@@ -4166,6 +4198,8 @@ __all__ = (
     "POLLER_TIMEOUT_SECONDS",
     "POLLER_EXIT_GRACE_SECONDS",
     "POLLER_PROMPT_CHARS",
+    "POLLER_PROMPT_CHARS_MAX",
+    "parse_poller_prompt_chars",
     "POLLER_CIRCUIT_BREAKER_THRESHOLD",
     "POLLER_CIRCUIT_BREAKER_BACKOFF_SECONDS",
     "_circuit_breakers",  # exposed for tests + introspection; prefixed as internal

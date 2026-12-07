@@ -44,6 +44,8 @@ from mimir.pollers import (
     POLLER_CIRCUIT_BREAKER_BACKOFF_SECONDS,
     POLLER_CIRCUIT_BREAKER_THRESHOLD,
     POLLER_MANIFEST_SCHEMA_VERSION,
+    POLLER_PROMPT_CHARS,
+    POLLER_PROMPT_CHARS_MAX,
     POLLER_TIMEOUT_SECONDS,
     PollerConfig,
     PollerOverridesValidationError,
@@ -8318,6 +8320,155 @@ async def test_run_poller_complete_carries_both_counts_on_silence(
 # ─── Prompt cap (PR #88 review nit 4) ─────────────────────────────────
 
 
+@pytest.mark.parametrize("declared", [None, 1, 8000, 48000, 65536])
+def test_discover_prompt_chars_default_and_declared(tmp_path: Path, declared) -> None:
+    entry = {"name": "cap-test", "command": "true", "cron": "* * * * *"}
+    if declared is not None:
+        entry["prompt_chars"] = declared
+    _write_pollers_json(tmp_path / "skills" / "cap-test", [entry])
+
+    [cfg] = discover_pollers(tmp_path / "skills", plugin_candidates=())
+
+    assert POLLER_PROMPT_CHARS == 16_000
+    assert POLLER_PROMPT_CHARS_MAX == 65_536
+    assert cfg.prompt_chars == (declared if declared is not None else POLLER_PROMPT_CHARS)
+
+
+@pytest.mark.parametrize("value", [0, -1, 65537, 48000.0, "48000", True, False, None, [], {}])
+def test_discover_prompt_chars_rejects_invalid_values(tmp_path: Path, caplog, value) -> None:
+    skill = tmp_path / "skills" / "cap-test"
+    _write_pollers_json(skill, [{
+        "name": "cap-test", "command": "true", "cron": "* * * * *", "prompt_chars": value,
+    }])
+    invalid = []
+
+    assert discover_pollers(tmp_path / "skills", invalid_entries=invalid, plugin_candidates=()) == []
+
+    assert invalid == [(skill / "pollers.json", "cap-test",
+                        f"prompt_chars must be an integer between 1 and 65536; got {value!r}")]
+    assert "poller_invalid_prompt_chars" in caplog.text
+    assert "poller not registered" in caplog.text
+
+
+def test_prompt_chars_cannot_be_overridden(tmp_path: Path) -> None:
+    from mimir.pollers import POLLER_OVERRIDE_KEYS, load_poller_overrides
+
+    skill = tmp_path / "skills" / "cap-test"
+    _write_pollers_json(skill, [{
+        "name": "cap-test", "command": "true", "cron": "* * * * *", "prompt_chars": 48000,
+    }])
+    path = tmp_path / "pollers-overrides.yaml"
+    text = "cap-test:\n  prompt_chars: 65536\n  batch_size: 2\n"
+    path.write_text(text)
+    invalid = []
+
+    assert "prompt_chars" not in POLLER_OVERRIDE_KEYS
+    with pytest.raises(PollerOverridesValidationError, match="prompt_chars is not overridable"):
+        validate_poller_overrides_text(text, path=path)
+    assert load_poller_overrides(path, rejections=invalid) == {"cap-test": {"batch_size": 2}}
+    assert invalid == [(path, "cap-test", "unknown override field 'prompt_chars'")]
+    [cfg] = discover_pollers(tmp_path / "skills", overrides_path=path, plugin_candidates=())
+    assert cfg.prompt_chars == 48000
+    assert cfg.batch_size == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [None, 1, 8000, 48000, 65536])
+@pytest.mark.parametrize("oversized", [False, True])
+async def test_prompt_chars_final_truncation(
+    tmp_path: Path, home: Path, declared, oversized: bool,
+) -> None:
+    cap = POLLER_PROMPT_CHARS if declared is None else declared
+    # Exercise discovery through dispatch, including both sides of the cap.
+    size = cap + 5000 if oversized else cap
+    skill = tmp_path / "skills" / "cap-test"
+    _install_script(skill, "poller.py", f"""
+import json
+print(json.dumps({{"prompt": "A" * {size}}}))
+""")
+    entry = {"name": "cap-test", "command": f"{sys.executable} poller.py", "cron": "* * * * *"}
+    if declared is not None:
+        entry["prompt_chars"] = declared
+    _write_pollers_json(skill, [entry])
+    [cfg] = discover_pollers(tmp_path / "skills", plugin_candidates=())
+    enq = _CapturingEnqueue()
+
+    assert await run_poller(cfg, enqueue=enq) == 1
+
+    [event] = enq.events
+    assert len(event.content) == cap
+    if not oversized:
+        assert event.content == "A" * size
+    elif cap > 1:
+        assert "truncated by poller framework" in event.content
+    truncs = [e for e in _read_events(home) if e["type"] == "poller_prompt_truncated"]
+    assert [e["scope"] for e in truncs] == (["batch"] if oversized else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [8000, 48000])
+async def test_prompt_chars_batch_splitting_and_per_item_cap(
+    tmp_path: Path, home: Path, cap: int,
+) -> None:
+    per_item = cap // 2 - 50
+    records = [{"prompt": f"item-{n} " + "x" * cap + f" tail-{n}", "id": n} for n in range(3)]
+    events = await _fire_context_items(tmp_path, records, batch_size=2, prompt_chars=cap)
+
+    assert [len(e.extra["items"]) for e in events] == [2, 1]
+    assert [[i["id"] for i in e.extra["items"]] for e in events] == [[0, 1], [2]]
+    assert all(len(e.content) <= cap for e in events)
+    # With no continuation lines, the soft cap is directly visible in the render.
+    assert events[1].content == (
+        records[2]["prompt"][:per_item - 600 - len("\n[…truncated by poller framework…]\n")]
+        + "\n[…truncated by poller framework…]\n" + records[2]["prompt"][-600:]
+    )
+    assert "tail-0" in events[0].content and "tail-1" in events[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [1, 64, 8000, 48000])
+async def test_prompt_chars_context_cap(tmp_path: Path, home: Path, cap: int) -> None:
+    [event] = await _fire_context_items(tmp_path, [
+        {"prompt": "item", "batch_context": "R" * (cap + 1000)},
+    ], batch_size=1, prompt_chars=cap)
+
+    assert len(event.content) <= cap
+    if cap >= 64:
+        context, prompt = event.content.rsplit("\n\n", 1)
+        assert len(context) == cap // 2
+        assert prompt == "item"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [8000, 48000])
+async def test_prompt_chars_batch_final_fit(tmp_path: Path, home: Path, cap: int) -> None:
+    # Context plus two near-soft-cap items forces the final, assembled cap.
+    tails = ["T" * 590 + f"tail-{n}" for n in range(2)]
+    [event] = await _fire_context_items(tmp_path, [
+        {"prompt": "x" * (cap // 2 - 700) + tail, "batch_context": "R" * (cap // 2)}
+        for tail in tails
+    ], batch_size=2, prompt_chars=cap)
+
+    assert len(event.content) <= cap
+    if cap > POLLER_PROMPT_CHARS:
+        assert len(event.content) > POLLER_PROMPT_CHARS
+    assert all(tail in event.content for tail in tails)
+    assert "batch" in [e.get("scope") for e in _read_events(home)
+                       if e["type"] == "poller_prompt_truncated"]
+
+
+@pytest.mark.parametrize("cap", [8000, 48000])
+def test_prompt_chars_final_fallback_caps_batch_framing(cap: int) -> None:
+    from mimir.pollers import _fit_batch, _render_batch
+
+    # No item can shrink: the numbered framing alone exceeds either cap.
+    batch = [{"prompt": "x"} for _ in range(10000)]
+    expected = _render_batch("cap-test", batch, 0, 1)[:cap]
+
+    assert _fit_batch("cap-test", batch, 0, 1, cap) == expected
+    assert len(expected) == cap
+
+
 @pytest.mark.asyncio
 async def test_run_poller_caps_huge_prompt_with_truncation_marker(
     tmp_path: Path, home: Path,
@@ -8758,7 +8909,10 @@ async def test_run_poller_silent_run_reports_zero_metadata(
 # ─── per-item starvation cap (PR #93 review nit) ─────────────────────
 
 
-async def _fire_context_items(tmp_path: Path, records: list[dict], *, batch_size: int = 5):
+async def _fire_context_items(
+    tmp_path: Path, records: list[dict], *, batch_size: int = 5,
+    prompt_chars: int = POLLER_PROMPT_CHARS,
+):
     skill_dir = tmp_path / "context-skill"
     _install_script(skill_dir, "poller.py", f"""
 import json
@@ -8768,6 +8922,7 @@ for item in {records!r}:
     cfg = PollerConfig(
         name="gmail-inbox", command=f"{sys.executable} poller.py",
         cron="* * * * *", env={}, skill_dir=skill_dir, batch_size=batch_size,
+        prompt_chars=prompt_chars,
     )
     enq = _CapturingEnqueue()
     await run_poller(cfg, enqueue=enq)
