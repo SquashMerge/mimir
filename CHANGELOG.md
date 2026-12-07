@@ -8,6 +8,16 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc25] — 2026-12-07
+
+- Retain bounded, scrubbed full repo-test logs for failed legs and return readable home-relative paths; clean them up with their job or PR lease and expire stale logs after 24 hours.
+
+- Fix conflict recovery after restoring or resuming a PR checkout lease: bind merge interruptions to the operation's scoped base, persist receipt and conflict diagnostics before reporting conflicts, and retain trusted inspection, resolution and abort access.
+
+- Keep Worklink build anchors group-accessible and heal private anchors in existing leases without reclaiming build contents. Project test snapshots omit wholly Git-ignored, untracked build-output directories and distinguish unreadable entries from source changes.
+
+- Fix repository test diagnostics to include rendered Cargo compiler errors and subprocess or compiler-wrapper failures without losing redaction or output bounds.
+
 ## [1.0.0rc24] — 2026-12-07
 
 - Worklink resumes published CI waits after controller restarts, retaining the same attempt, publication ownership, and absolute CI deadline while refusing missing or changed authority.
