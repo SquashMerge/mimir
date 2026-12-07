@@ -4440,7 +4440,19 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
     assert report["output_limited"]
     assert report[f"{stream}_return_dropped_bytes"] > 0
     assert report["stdout_dropped_bytes"] == report["stderr_dropped_bytes"] == 0
-    assert report["stdout_path"] == report["stderr_path"] == ""
+    for name in ("stdout", "stderr"):
+        path = home / report[f"{name}_path"]
+        assert path.is_file()
+        assert report["legs"][0][f"{name}_path"] == report[f"{name}_path"]
+        content = path.read_text()
+        if name == stream:
+            assert diagnostic in content
+            assert "missing_symbol" in content
+            assert len(content) > 20_000  # Not the clipped tool excerpt.
+            assert "<redacted>" in content
+        assert secret not in content
+        assert str(state.checkout_lease.path) not in content
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.asyncio
@@ -4454,6 +4466,9 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(
             False, "tests_failed", 1, diagnostics=diagnostic,
+            stdout_path="state/repo-test-logs/output.stdout.log",
+            stderr_path="state/repo-test-logs/output.stderr.log",
+            legs=({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},),
             failure_summary={"failing": ["tests/test_case.py::test_case"]},
         )
 
@@ -4461,6 +4476,9 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     result = await repo_module.repo_test.coroutine("owner/repo", 7)
     assert result["summary"]["failing"] == ["tests/test_case.py::test_case"]
     assert result["diagnostics"] == diagnostic
+    assert result["stdout_path"] == "state/repo-test-logs/output.stdout.log"
+    assert result["stderr_path"] == "state/repo-test-logs/output.stderr.log"
+    assert result["legs"] == ({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},)
 
 
 @pytest.mark.parametrize("marker", [
@@ -5101,8 +5119,8 @@ async def test_project_test_timeout_returns_captured_hang_diagnostic(
     assert result.stdout == "partial stdout"
     assert re.match(r"^…\[\d+ bytes omitted\]…Timeout \(0:05:00\)!", result.stderr)
     assert "test_hang.py" in result.stderr
-    assert result.stdout_path.startswith("state/worklink/transcripts/repo-test-")
-    assert result.stderr_path.startswith("state/worklink/transcripts/repo-test-")
+    assert result.stdout_path.startswith("state/repo-test-logs/repo-test-")
+    assert result.stderr_path.startswith("state/repo-test-logs/repo-test-")
     assert (home / result.stdout_path).read_bytes() == b"partial stdout"
     assert b"test_hang.py" in (home / result.stderr_path).read_bytes()
 
@@ -5186,7 +5204,366 @@ async def test_project_test_fast_run_removes_live_output_files(
     assert result.ok is True
     assert result.stdout == "one passed"
     assert result.stdout_path == result.stderr_path == ""
+    assert result.legs[0]["stdout_path"] == result.legs[0]["stderr_path"] == ""
     assert written and all(not path.exists() for path in written)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "timeout", "overflow", "killed", "setup"])
+async def test_repo_test_failed_leg_retains_full_scrubbed_output(
+    repo_tools, tmp_path, monkeypatch, outcome, read_boundary="valid",
+):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    if outcome == "setup":
+        _configure_test_suites(home, state, test_suites=[{
+            "name": "unit", "command": "/usr/bin/true", "default": True,
+            "setup": [{"name": "prepare", "command": "/usr/bin/true"}],
+        }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    secret = "retained-private-value"
+    token = "ghp_" + "A" * 36
+    payload = (
+        f"error: early failure {secret} {token}\n" + "later output\n" * 2000
+    ).encode()
+    observed = []
+
+    async def runner(*args, **kwargs):
+        kwargs["scrubber"].add_scalar(secret)
+        # Simulate a sink containing raw output: retention must replace it.
+        for stream in ("stdout", "stderr"):
+            path = kwargs[f"{stream}_path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            observed.append(path)
+        return CollectedExecutionResult(
+            None if outcome == "timeout" else (0 if outcome == "overflow" else
+                                               -signal.SIGKILL if outcome == "killed" else 1),
+            payload, payload, outcome == "timeout", outcome == "overflow", 0, 0,
+        )
+
+    report = await RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(() if outcome == "setup" else ("tracked.txt",))
+    assert not report.ok
+    summaries = report.setup if outcome == "setup" else report.legs
+    from mimir.readonly_backend import WriteGuardBackend
+
+    backend = WriteGuardBackend(home, writable_dirs=["state"], guard_outside_root=True)
+    for stream in ("stdout", "stderr"):
+        relative = getattr(report, f"{stream}_path")
+        assert relative and not Path(relative).is_absolute()
+        assert summaries[0][f"{stream}_path"] == relative
+        content = (home / relative).read_text()
+        assert content.startswith("error: early failure ")
+        assert content.endswith("later output\n")
+        assert len(content) > 20_000
+        assert secret not in content and token not in content
+        assert "<redacted>" in content and "[REDACTED]" in content
+        virtual = "/" + relative
+        read = backend.read(virtual, limit=1)
+        assert read.error is None
+        assert "error: early failure" in read.file_data["content"]
+        assert backend.grep("early failure", path=virtual).matches
+    assert all(path.exists() for path in observed)
+    # Exercise the real service read gate and backend provenance, not just a
+    # directly instantiated backend with no active remediation turn.
+    from mimir import access_control as ac
+    from mimir._context import set_current_turn, reset_current_turn
+    from mimir.plugins.core import selected_policy_registry
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+
+    policy = selected_policy_registry()
+    service = ac.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=ac.CapabilityTier.CODE_EXECUTION,
+        capabilities=("read_file", "grep", "edit_file"), creation_path="test",
+    )
+    scope = state.action_scope
+    # Live checkout observation validates the configured controller lease root.
+    # Bind the fixture's real root instead of inheriting the runner's deployment.
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    auth = replace(
+        _lineage_turn(scope, state), principal="service:poller:github-activity",
+        canonical_principal=service.canonical, roles=("service",), is_service=True,
+        service_authority=service, channel_id=service.canonical,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), _plugin_slot_policy=policy,
+        scoped_pr_grants=ac.ScopedPRGrants(
+            service.canonical, (scope,), protocols=policy.scoped_actions,
+            _issuer=ac._SCOPED_PR_ISSUER,
+        ),
+    )
+    # Git origin transport is local in this fixture. Keep real lease binding
+    # and live grant validation; isolate only collaborator/head attestation.
+    monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: True)
+    checkout_token = ac.consume_scoped_pr_checkout(auth, scope, "cultivate")
+    assert checkout_token is not None
+    checkout_diagnostics: list[str] = []
+    assert ac.observe_scoped_pr_checkout(
+        auth, scope, state, checkout_token, "cultivate", policy.scoped_actions["cultivate"],
+        diagnostics=checkout_diagnostics,
+    ), checkout_diagnostics
+    registry = ac.ToolRegistry()
+    token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="retained-logs"))
+    try:
+        for stream in ("stdout", "stderr"):
+            virtual = "/" + getattr(report, f"{stream}_path")
+            for tool, args, call in (
+                ("read_file", {"file_path": virtual}, lambda: backend.read(virtual)),
+                ("grep", {"path": virtual, "pattern": "early failure"},
+                 lambda: backend.grep("early failure", path=virtual)),
+            ):
+                authorization = registry.authorize_tool(tool, auth, enforce=True, arguments=args)
+                assert authorization.allowed, authorization.reason
+                capture = ac.begin_protected_result_capture()
+                try:
+                    result = call()
+                finally:
+                    provenance = ac.end_protected_result_capture(capture)
+                assert result.error is None
+                labels = ac.classify_protected_result(tool, args, auth, authorization,
+                                                      result=result, provenance=provenance)
+                assert labels and labels.sources
+                assert not labels.has_untrusted_active_ingest
+                auth.ifc_state.merge(labels)
+        if read_boundary != "valid":
+            from mimir import repo_test_jobs
+
+            physical = home / report.stdout_path
+            lease = state.checkout_lease
+            protocol = policy.scoped_actions[scope.owner]
+            assert repo_test_jobs.repo_test_output_lease(physical, auth) is lease
+            assert ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+            assert ac._target_within_active_pr_checkout_lease(str(lease.path), state)
+            assert ac._valid_scoped_pr_grant(
+                auth, scope.owner, protocol.action_type("repo.inspect"), protocol,
+                scope, state, tool_name="read_file",
+            )
+            if read_boundary == "scope":
+                # A receipt published in an earlier scope on this same PR and
+                # lease path is not authority in the current, fully valid scope.
+                # Keep the file identity and all current lease/grant checks valid
+                # so no independent guard can mask the receipt-scope comparison.
+                previous_scope = replace(scope, event_type="pr_comment")
+                assert previous_scope.scope_id != scope.scope_id
+                assert previous_scope.pr_number == scope.pr_number
+                repo_test_jobs.register_repo_test_output(
+                    physical, previous_scope.scope_id, lease.path,
+                )
+                receipt = repo_test_jobs._output_receipts[physical]
+                assert receipt[1] == str(lease.path)
+                assert receipt[2] == repo_test_jobs._output_identity(physical)
+                assert ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+            elif read_boundary == "attestation":
+                # Clear the positive head verdict before simulating a failed
+                # author/head attestation; grants, receipt and lease stay valid.
+                state._author_attestation_verdicts.clear()
+                monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: False)
+                assert not ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+                assert ac._valid_scoped_pr_grant(
+                    auth, scope.owner, protocol.action_type("repo.inspect"), protocol,
+                    scope, state, tool_name="read_file",
+                )
+            elif read_boundary == "shell_roots":
+                args = {"path": str(physical)}
+                assert repo_test_jobs.service_repo_test_log_access(physical, auth) is True
+                assert ac._trigger_service_read_target_is_allowed(
+                    service, "read_file", args, auth_context=auth,
+                )
+                # execute's operand preflight uses read_file internally. Calling
+                # this production route avoids an earlier shell-profile refusal
+                # masking the specific shell_roots guard under test.
+                assert not ac._trigger_service_read_target_is_allowed(
+                    service, "read_file", args, auth_context=auth, shell_roots=True,
+                )
+                assert ac._service_shell_read_operand_refusal(
+                    service, ["cat", str(physical)], auth_context=auth,
+                ) == "a filesystem operand is outside the read roots or withheld"
+                return
+            else:
+                raise AssertionError(read_boundary)
+            assert repo_test_jobs.repo_test_output_lease(physical, auth) is None
+            for tool in ("read_file", "grep"):
+                args = {"file_path" if tool == "read_file" else "path": str(physical)}
+                assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
+            source = ac.protected_result_source(
+                auth, principal=auth.canonical_principal, domain="filesystem",
+                resource_id=str(physical), bridge_instance="filesystem",
+            )
+            assert source.integrity == "untrusted"
+            assert source.integrity_effect == "active_ingest"
+            assert backend.read("/" + report.stdout_path).error
+            assert not backend.grep("early failure", path="/" + report.stdout_path).matches
+            return
+        target = str(state.checkout_lease.path / "tracked.txt")
+        edit = registry.authorize_tool("edit_file", auth, enforce=True,
+                                       target_channel=target, arguments={"file_path": target})
+        assert edit.allowed, edit.reason
+        other = home / "state/worklink/transcripts/builder.log"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("another builder session")
+        sibling = home / Path(report.stdout_path).parent / "sibling.stdout.log"
+        sibling.write_text("another lease")
+        for forbidden in (other, sibling, sibling.parent):
+            for tool in ("read_file", "grep"):
+                args = {"file_path" if tool == "read_file" else "path": str(forbidden)}
+                assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
+            # Grep deliberately returns an empty result when path resolution
+            # refuses a read; refusal is not necessarily an error field.
+            # Use the real home-relative spelling so absence is not the guard.
+            virtual_forbidden = "/" + str(forbidden.relative_to(home))
+            assert forbidden.exists()
+            assert backend.read(virtual_forbidden).error
+            refused = backend.grep("another", path=virtual_forbidden)
+            assert not refused.matches
+        # Replacing the bytes invalidates a controller receipt, even when
+        # the filename and content are identical.
+        physical = home / report.stdout_path
+        original = physical.read_bytes()
+        physical.write_bytes(original)
+        assert not registry.authorize_tool("read_file", auth, enforce=True,
+                                           arguments={"file_path": str(physical)}).allowed
+    finally:
+        reset_current_turn(token)
+    # Actual owning-lease cleanup removes these logs, but not another lease's.
+    from mimir_cultivate import repository as repo_module
+    other = repo_module._live_output_paths(str(home), str(uuid.uuid4()), uuid.uuid4().hex)[0]
+    other.write_text("another lease")
+    original = state.checkout_lease
+    renewed = recover_pr_checkout_lease(
+        original.path, state.action_scope, owner=original.owner,
+        lease_root=original.lease_root, review_state=state,
+    )
+    assert renewed.recovery_id != original.recovery_id
+    cleanup_pr_checkout_lease(renewed, review_state=state)
+    assert all(not path.exists() for path in observed)
+    assert other.read_text() == "another lease"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_boundary", ["scope", "attestation", "shell_roots"])
+async def test_repo_test_retained_log_read_boundaries(
+    repo_tools, tmp_path, monkeypatch, read_boundary,
+):
+    """Each refusal starts from an actually published, readable scoped log."""
+    await test_repo_test_failed_leg_retains_full_scrubbed_output(
+        repo_tools, tmp_path, monkeypatch, "failure", read_boundary=read_boundary,
+    )
+
+
+@pytest.mark.parametrize("dropped,limit,size", [(0, 128, 500), (20, 128, 10), (20, 10, 500)])
+def test_repo_test_retained_output_is_bounded(tmp_path, dropped, limit, size):
+    from mimir_cultivate.repository import _retain_live_output
+
+    path = tmp_path / "logs" / "output.log"
+    _retain_live_output(
+        path, ("early error\n" + "é" * size).encode(),
+        SensitiveMaterialScrubber(home=None), limit, dropped,
+    )
+    value = path.read_bytes()
+    assert len(value) <= limit
+    value.decode("utf-8")
+    assert b"[output truncated" in value or limit < 20
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_repo_test_retention_refuses_linked_parent_and_replaces_linked_file(tmp_path):
+    from mimir_cultivate.repository import _retain_live_output
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(outside, target_is_directory=True)
+    scrubber = SensitiveMaterialScrubber(home=None)
+    with pytest.raises(OSError):
+        _retain_live_output(linked / "output.log", b"safe", scrubber, 128, 0)
+    assert not (outside / "output.log").exists()
+    target = outside / "target"
+    target.write_bytes(b"untouched")
+    destination = tmp_path / "output.log"
+    destination.symlink_to(target)
+    _retain_live_output(destination, b"safe", scrubber, 128, 0)
+    assert not destination.is_symlink()
+    assert destination.read_bytes() == b"safe"
+    assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.asyncio
+async def test_repo_test_passing_leg_removed_before_failed_leg_is_retained(
+    repo_tools, tmp_path, monkeypatch,
+):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "unit", "default": True,
+        "legs": [{"name": name, "command": "/usr/bin/true"} for name in ("first", "second")],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    calls = []
+
+    async def runner(*args, **kwargs):
+        paths = (kwargs["stdout_path"], kwargs["stderr_path"])
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"early error\n")
+        calls.append(paths)
+        return CollectedExecutionResult(len(calls) - 1, b"early error\n", b"", False, False, 0, 0)
+
+    result = await RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert result.failed_leg == "second"
+    assert all(not path.exists() for path in calls[0])
+    assert all(path.exists() for path in calls[1])
+    assert result.legs[0]["stdout_path"] == result.legs[0]["stderr_path"] == ""
+    assert result.legs[1]["stdout_path"] == result.stdout_path
+    assert (home / result.stdout_path).read_text() == "early error\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", [
+    "delete_failure", "scalar_scrub", "token_scrub", "linked_parent", "capture_bound", "dropped",
+])
+async def test_repo_test_output_retention_mutations_are_killed(
+    repo_tools, tmp_path, monkeypatch, guard,
+):
+    import inspect
+    import textwrap
+    from mimir_cultivate import repository as repo_module
+
+    if guard == "delete_failure":
+        owner = repo_module.RepoProjectTests
+        function = "_execute_prepared"
+        before, after = "if not keep_output:", "if True:"
+    else:
+        owner = repo_module
+        function = "_retain_live_output"
+        before, after = {
+            "scalar_scrub": ("scrubber.scrub_text(value)", 'value.decode("utf-8")'),
+            "token_scrub": ("redact_text(scrubber.scrub_text(value))", "scrubber.scrub_text(value)"),
+            "linked_parent": (" | os.O_NOFOLLOW)", ")"),
+            "capture_bound": ("if dropped or len(scrubbed) > limit:", "if False:"),
+            "dropped": ("if dropped or len(scrubbed) > limit:", "if len(scrubbed) > limit:"),
+        }[guard]
+    source = textwrap.dedent(inspect.getsource(getattr(owner, function)))
+    assert before in source
+    namespace = dict(vars(repo_module))
+    exec(source.replace(before, after), namespace)
+    monkeypatch.setattr(owner, function, namespace[function])
+    if guard == "linked_parent":
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            test_repo_test_retention_refuses_linked_parent_and_replaces_linked_file(tmp_path)
+    elif guard in {"capture_bound", "dropped"}:
+        with pytest.raises(AssertionError):
+            test_repo_test_retained_output_is_bounded(
+                tmp_path, 20, 128, 500 if guard == "capture_bound" else 10,
+            )
+    else:
+        with pytest.raises((AssertionError, FileNotFoundError)):
+            await test_repo_test_failed_leg_retains_full_scrubbed_output(
+                repo_tools, tmp_path, monkeypatch, "failure",
+            )
 
 
 @pytest.mark.asyncio

@@ -901,7 +901,11 @@ _PR_STATE_GUIDANCE = (
     "turn clean: do not list, grep or read `/mimir-home`, turn logs "
     "(`turns.jsonl`, `events.jsonl`), or call `mimir_get_turn`. "
     "These reads can mark the turn untrusted and block checkout, commit, comment, "
-    "and push. Use the supplied event or completion result and the typed tools instead."
+    "and push. Use the supplied event or completion result and the typed tools instead. "
+    "Exception: read_file/grep on exact stdout_path/stderr_path returned by repo_test "
+    "under /state/repo-test-logs/ is supported for this active PR lease without taint. "
+    "Do not read sibling-lease logs, search that directory, or read builder transcripts "
+    "under state/worklink/transcripts/."
 )
 
 # Scratch cleanup is NOT instructed here. A same-turn `rm -rf` of the event's

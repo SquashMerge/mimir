@@ -998,11 +998,17 @@ async def test_repo_test_red_run_remediation_sequence(
     monkeypatch.setattr(repo, "_state", lambda *_: state)
     output = b"FAILED tests/test_work.py::test_fix - AssertionError\n=== short test summary info ===\nFAILED tests/test_work.py::test_fix - AssertionError\n=== 1 failed, 2 passed in 0.1s ===\n"
     diagnostics = "FAILED tests/test_work.py::test_fix - AssertionError\n"
+    stdout_path = "state/repo-test-logs/repo-test-unit.stdout.log"
+    stderr_path = "state/repo-test-logs/repo-test-unit.stderr.log"
+    leg_paths = {"name": "unit", "stdout_path": stdout_path, "stderr_path": stderr_path}
 
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(False, "tests_failed", 1, stdout=output.decode(),
                                  stderr="untrusted stderr", git_context="git context",
                                  ci_gated=ci_gated, diagnostics=diagnostics,
+                                 stdout_path=stdout_path, stderr_path=stderr_path,
+                                 legs=({**leg_paths, "stdout": output.decode(),
+                                        "stderr": "untrusted stderr"},),
                                  failure_summary=pytest_failure_summary(output, frozenset({"tests/test_work.py::test_fix"})))
 
     monkeypatch.setattr(repo.RepoProjectTests, "execute", execute)
@@ -1018,13 +1024,17 @@ async def test_repo_test_red_run_remediation_sequence(
         assert set(result) == {
             "ok", "code", "exit_code", "suite", "selectors", "ci_gated",
             "summary", "remediation_guidance", "diagnostics",
+            "stdout_path", "stderr_path", "legs",
         }
+        assert result["legs"] == (leg_paths,)
         assert result["summary"]["failing"] == ["tests/test_work.py::test_fix"]
         assert result["summary"]["head"] == scope.observed_head_sha
         assert "stdout" not in result and "stderr" not in result and "git_context" not in result
     else:
         assert result["stdout"] == output.decode()
         assert result["stderr"] == "untrusted stderr"
+    assert result["stdout_path"] == stdout_path
+    assert result["stderr_path"] == stderr_path
     assert result["diagnostics"] == diagnostics
     assert result["ci_gated"] is ci_gated
     assert ("local run is advisory" in result["remediation_guidance"]) is ci_gated

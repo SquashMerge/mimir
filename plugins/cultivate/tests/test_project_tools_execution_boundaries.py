@@ -239,7 +239,9 @@ async def test_repository_execution_environment_handoff(repository_configuration
         canonical_repo="fixture/project", pr_number=41, scope_id="fixture-scope",
         allowed_operations=("repo.test",), event_type="pr_opened",
     )
-    state = SimpleNamespace(action_scope=scope, git_expected_head="a" * 40)
+    state = SimpleNamespace(
+        action_scope=scope, git_expected_head="a" * 40, checkout_lease=None,
+    )
     # Replace checkout authorization/storage, leaving command resolution and env assembly real.
     monkeypatch.setattr(repository, "RepoGitTools", lambda state: SimpleNamespace(
         validated_checkout_root=lambda: fixture.root,

@@ -61,6 +61,12 @@ merge queue until the run releases the PR. Comments do not grant git-write autho
    (`turns.jsonl`, `events.jsonl`), or call `mimir_get_turn`. These reads can
    mark the turn untrusted and block checkout, commit, comment, and push.
    Use the supplied event or completion result and the typed tools instead.
+   Exception: failed `repo_test` legs return `stdout_path`/`stderr_path` in
+   `state/repo-test-logs/`. Read or grep those exact returned files with a
+   home-rooted `/state/repo-test-logs/<filename>` path. Controller-published
+   logs for the active PR lease are supported, scrubbed evidence and do not
+   taint remediation. Directory-wide searches, sibling-lease logs and
+   `state/worklink/transcripts/` builder transcripts are not authorized.
 4. Read the declared suite names in the remediation context or `repo_test` tool
    description. Map a review's named lane or command to the declared suite of
    that name and run it: e.g. `./tools/verify --lane checks` means
