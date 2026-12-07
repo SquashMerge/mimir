@@ -4898,6 +4898,169 @@ async def test_project_test_hang_is_observable_before_runner_completes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_output", [False, True])
+@pytest.mark.parametrize(
+    ("exit_code", "timed_out", "overflow"),
+    [(1, False, False), (None, True, False), (0, False, True),
+     (1, False, True), (-9, False, False)],
+)
+async def test_repo_test_failed_live_output_is_readable_and_scrubbed(
+    repo_tools, tmp_path, monkeypatch, include_output, exit_code, timed_out, overflow,
+):
+    from mimir_cultivate import repository as repo_module
+    from mimir.readonly_backend import ReadOnlyFilesystemBackend
+
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(repo_module, "_state", lambda *args: state)
+    secret = "retained-output-private-canary"
+    stdout = b"start\n" + b"." * 3000 + b"\nFULL EARLY ERROR\n" + b"." * 20000
+    stderr = b"stderr early error\n" + secret.encode() + b"\n" + str(home).encode() + b"\n"
+
+    async def runner(*args, **kwargs):
+        kwargs["scrubber"].add_scalar(secret)
+        kwargs["stdout_path"].parent.mkdir(parents=True, exist_ok=True)
+        kwargs["stdout_path"].write_bytes(stdout)
+        kwargs["stderr_path"].write_bytes(stderr)
+        return CollectedExecutionResult(exit_code, stdout, stderr, timed_out, overflow, 0, 0)
+
+    monkeypatch.setattr(repo_module, "RepoProjectTests", lambda state: RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    result = await repo_module.repo_test.coroutine("owner/repo", 7, include_output=include_output)
+
+    assert result["ok"] is False
+    [leg] = result["legs"]
+    backend = ReadOnlyFilesystemBackend(root_dir=home)
+    for stream, expected in (("stdout", b"FULL EARLY ERROR"), ("stderr", b"stderr early error")):
+        relative = result[f"{stream}_path"]
+        assert relative == leg[f"{stream}_path"]
+        assert relative.startswith("state/worklink/transcripts/repo-test-")
+        path = home / relative
+        content = path.read_bytes()
+        assert expected in content
+        assert secret.encode() not in content and str(home).encode() not in content
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.stat().st_size <= 16 * 1024 * 1024
+        # Exercise the same home-rooted read backend as the agent's file tools.
+        assert expected.decode() in str(backend.read("/" + relative))
+    if include_output:
+        assert "FULL EARLY ERROR" not in result["stdout"]
+
+
+@pytest.mark.asyncio
+async def test_repo_test_live_output_retains_only_failed_leg(repo_tools, tmp_path, monkeypatch):
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "unit", "default": True, "legs": [
+            {"name": "passing", "command": "/usr/bin/true"},
+            {"name": "failing", "command": "/usr/bin/false"},
+        ],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    written = []
+
+    async def runner(*args, **kwargs):
+        paths = (kwargs["stdout_path"], kwargs["stderr_path"])
+        paths[0].parent.mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            path.write_text("full error")
+        written.append(paths)
+        return CollectedExecutionResult(len(written) - 1, b"full error", b"", False, False, 0, 0)
+
+    result = await RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert result.failed_leg == "failing"
+    assert all(not path.exists() for path in written[0])
+    assert all(path.exists() for path in written[1])
+    assert result.legs[0]["stdout_path"] == result.legs[0]["stderr_path"] == ""
+    assert result.legs[1]["stdout_path"] == result.stdout_path
+
+
+@pytest.mark.asyncio
+async def test_repo_test_live_output_removed_with_owning_lease(repo_tools, tmp_path, monkeypatch):
+    from mimir_cultivate.repository import _live_output_paths
+
+    state = repo_tools[-2]
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    lease = state.checkout_lease
+    outputs = _live_output_paths(home, str(uuid.uuid4()), lease.recovery_id)[:2]
+    other = _live_output_paths(home, str(uuid.uuid4()), "f" * 32)[0]
+    other.parent.mkdir(parents=True)
+    for path in (*outputs, other):
+        path.write_text("retained error")
+
+    cleanup_pr_checkout_lease(lease, review_state=state)
+    assert all(not path.exists() for path in outputs)
+    assert other.read_text() == "retained error"
+
+
+@pytest.mark.parametrize("dropped", [0, 10])
+def test_repo_test_live_output_capture_limit_and_scrubbing(tmp_path, dropped):
+    from mimir_cultivate.repository import _retain_live_output
+
+    secret = "full-secret-canary"
+    scrubber = SensitiveMaterialScrubber(home=None)
+    scrubber.add_scalar(secret)
+    path = tmp_path / "retained.log"
+    # Invalid UTF-8 expands on decoding; enforce a byte, not character, bound.
+    value = b"early error " + secret.encode() + b"\n" + b"\xff" * 400
+    _retain_live_output(path, value, scrubber, 256, dropped)
+    content = path.read_bytes()
+    assert b"early error <redacted>" in content
+    assert secret.encode() not in content
+    assert len(content) <= 256
+    assert content.endswith(b"[output truncated at capture limit]\n")
+    content.decode("utf-8")
+
+
+def test_repo_test_live_output_retention_refuses_replaced_directory(tmp_path):
+    from mimir_cultivate.repository import _retain_live_output
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "logs"
+    root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        _retain_live_output(root / "stdout.log", b"error", SensitiveMaterialScrubber(home=None), 256, 0)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_repo_test_live_output_scrub_failure_removes_raw_files(repo_tools, tmp_path, monkeypatch):
+    from mimir_cultivate import repository as repo_module
+
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    written = []
+
+    async def runner(*args, **kwargs):
+        paths = (kwargs["stdout_path"], kwargs["stderr_path"])
+        paths[0].parent.mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            path.write_text("unscrubbed private canary")
+        written.extend(paths)
+        return CollectedExecutionResult(1, b"error", b"error", False, False, 0, 0)
+
+    def refuse(*args):
+        raise OSError("cannot publish scrubbed output")
+
+    monkeypatch.setattr(repo_module, "_retain_live_output", refuse)
+    with pytest.raises(OSError, match="cannot publish"):
+        await RepoProjectTests(
+            repo_tools[-2], runner=runner, checkout_factory=_test_checkout_factory,
+        ).execute(("tracked.txt",))
+    assert written and all(not path.exists() for path in written)
+
+
+@pytest.mark.asyncio
 async def test_project_test_fast_run_removes_live_output_files(
     repo_tools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4923,6 +5086,7 @@ async def test_project_test_fast_run_removes_live_output_files(
     assert result.ok is True
     assert result.stdout == "one passed"
     assert result.stdout_path == result.stderr_path == ""
+    assert all(leg["stdout_path"] == leg["stderr_path"] == "" for leg in result.legs)
     assert written and all(not path.exists() for path in written)
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,6 +22,75 @@ def auth_context(channel_id="repo-test-channel"):
         channel_id=channel_id, principal="alice", canonical_principal="alice",
         roles=("admin",), event_ingress=None, trigger="user_message", interactivity=None,
     )
+
+
+def test_repo_test_live_output_retention_sweep(tmp_path, monkeypatch):
+    from mimir import repo_test_jobs as jobs
+
+    monkeypatch.setattr(jobs.time, "time", lambda: 2_000_000_000)
+    root = tmp_path / jobs.LIVE_OUTPUT_ROOT
+    root.mkdir(parents=True)
+    worker = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    old = root / f"repo-test-{worker}.stdout.log"
+    recent = root / f"repo-test-{'b' * 32}-{worker}.stderr.log"
+    unrelated = root / "repo-test-not-a-worker.stdout.log"
+    transcript = root / "factory.json"
+    for path in (old, recent, unrelated, transcript):
+        path.write_text("log")
+        modified = 2_000_000_000 - (86401 if path != recent else 86399)
+        os.utime(path, (modified, modified))
+
+    jobs.sweep_repo_test_outputs(tmp_path)
+    assert not old.exists()
+    assert recent.exists() and unrelated.exists() and transcript.exists()
+
+
+@pytest.mark.parametrize("component", ["state", "worklink", "transcripts"])
+def test_repo_test_live_output_cleanup_refuses_symlink_root(tmp_path, component):
+    from mimir import repo_test_jobs as jobs
+
+    home = tmp_path / "home"
+    root = home / jobs.LIVE_OUTPUT_ROOT
+    root.mkdir(parents=True)
+    redirect = home / Path(*jobs.LIVE_OUTPUT_ROOT.parts[:{
+        "state": 1, "worklink": 2, "transcripts": 3,
+    }[component]])
+    outside = tmp_path / "outside"
+    redirect.rename(outside)
+    redirect.symlink_to(outside, target_is_directory=True)
+    path = root / ("repo-test-" + "a" * 32 + "-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.stdout.log")
+    path.write_text("must survive")
+    os.utime(path, (1, 1))
+    jobs.remove_repo_test_outputs(home, owner="a" * 32)
+    jobs.sweep_repo_test_outputs(home)
+    assert path.read_text() == "must survive"
+
+
+@pytest.mark.asyncio
+async def test_repo_test_prune_removes_only_own_live_output(tmp_path, monkeypatch):
+    from mimir import repo_test_jobs as jobs
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    registry = RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=False))
+    queued = enqueue(registry, AsyncMock(return_value={"ok": False}))
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    worker = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    root = tmp_path / jobs.LIVE_OUTPUT_ROOT
+    root.mkdir(parents=True)
+    own = [root / f"repo-test-{'a' * 32}-{worker}.{stream}.log" for stream in ("stdout", "stderr")]
+    other = root / "repo-test-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.stdout.log"
+    expired = root / "repo-test-cccccccc-cccc-4ccc-8ccc-cccccccccccc.stdout.log"
+    for path in (*own, other, expired):
+        path.write_text("recent retained log")
+    os.utime(expired, (1, 1))
+    registry.save(job, workers=[worker], delivered=True)
+    monkeypatch.setattr(jobs, "_MAX_DELIVERED_RECORDS", 0)
+    registry.prune()
+    assert job.job_id not in registry.jobs
+    assert all(not path.exists() for path in own)
+    assert other.exists()
+    assert not expired.exists()
 
 
 @pytest.mark.parametrize("case", ["http", "scope", "missing_lease"])

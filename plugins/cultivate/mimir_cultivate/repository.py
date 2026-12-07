@@ -1506,8 +1506,11 @@ def _assert_pr_checkout_unreserved(
 
 
 def _release_repo_test_reservation(lease: PRCheckoutLease) -> None:
-    from mimir.repo_test_jobs import get_registry
+    from mimir.repo_test_jobs import get_registry, remove_repo_test_outputs
 
+    home = os.environ.get("MIMIR_HOME")
+    if home:
+        remove_repo_test_outputs(Path(home), owner=lease.recovery_id)
     registry = get_registry()
     if registry is not None:
         registry.release_lease((str(lease.path), lease.recovery_id))
@@ -6124,6 +6127,8 @@ from mimir.contained_snapshot import (
 from mimir.event_logger import safe_log_event
 from .policy import RepoPRAction, RepoReviewState, RetainedFactoryScope
 from mimir.redaction import redact_text
+from mimir.repo_test_jobs import LIVE_OUTPUT_ROOT as _LIVE_OUTPUT_ROOT
+from mimir.repo_test_jobs import sweep_repo_test_outputs
 
 
 from .worklink.backends.registry import WorklinkConfig
@@ -6172,7 +6177,6 @@ _LEASE_RUN_START = (
 _CAPTURE_BYTES = 16 * 1024 * 1024
 _RETURN_STDOUT_CHARS = 8_000
 _RETURN_STDERR_CHARS = 4_000
-_LIVE_OUTPUT_ROOT = Path("state/worklink/transcripts")
 _MAX_SELECTORS = 32
 _MAX_SELECTOR_LENGTH = 256
 _MAX_SELECTOR_BYTES = 4_096
@@ -7165,9 +7169,11 @@ def _safe_stderr_output(
     return _bounded_scrubbed_output(scrubbed, limit)
 
 
-def _live_output_paths(home: str, identifier: str) -> tuple[Path, Path, str, str]:
+def _live_output_paths(
+    home: str, identifier: str, owner: str | None = None,
+) -> tuple[Path, Path, str, str]:
     root = Path(home).resolve() / _LIVE_OUTPUT_ROOT
-    stem = f"repo-test-{identifier}"
+    stem = f"repo-test-{owner + '-' if owner else ''}{identifier}"
     stdout_relative = (_LIVE_OUTPUT_ROOT / f"{stem}.stdout.log").as_posix()
     stderr_relative = (_LIVE_OUTPUT_ROOT / f"{stem}.stderr.log").as_posix()
     return (
@@ -7186,6 +7192,39 @@ def _remove_live_output(*paths: Path) -> None:
             # Checkpoint cleanup must not change a completed suite's verdict.
             # The transcript janitor removes any file that survives this attempt.
             pass
+
+
+def _retain_live_output(
+    path: Path, value: bytes, scrubber: SensitiveMaterialScrubber, limit: int,
+    dropped: int,
+) -> None:
+    """Publish a private, bounded, scrubbed copy after the worker has retired."""
+    scrubbed = redact_text(scrubber.scrub_text(value)).encode("utf-8")
+    marker = b"\n[output truncated at capture limit]\n"
+    if dropped or len(scrubbed) > limit:
+        scrubbed = scrubbed[:max(0, limit - len(marker))].decode(
+            "utf-8", errors="ignore",
+        ).encode("utf-8") + marker[:limit]
+    # The runner created the private output directory before launching. Reopen
+    # that directory without following a replacement link; publish by rename so
+    # a replaced destination cannot redirect a write to another file.
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=directory_fd,
+        )
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(scrubbed)
+        os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except OSError:
+            pass
+        os.close(directory_fd)
 
 
 def _worker_can_search(metadata: os.stat_result) -> bool:
@@ -7649,10 +7688,13 @@ class RepoProjectTests:
             )
             leased = False
         prepared_legs = []
+        sweep_repo_test_outputs(Path(os.environ["MIMIR_HOME"]))
+        lease = None if retained else self._state.checkout_lease
         for leg in legs:
             identifier = str(uuid.uuid4())
             stdout_path, stderr_path, stdout_relative, stderr_relative = _live_output_paths(
-                os.environ["MIMIR_HOME"], identifier
+                os.environ["MIMIR_HOME"], identifier,
+                lease.recovery_id if isinstance(lease, PRCheckoutLease) else None,
             )
             command = _remap_command(root, leg.command)
             environment = base_worker_environment(identifier)
@@ -7697,6 +7739,8 @@ class RepoProjectTests:
             ):
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative) = prepared_leg
+                result = None
+                keep_output = False
                 try:
                     try:
                         # Each setup step has its own bound. Test legs share the
@@ -7788,6 +7832,18 @@ class RepoProjectTests:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
                     killed_signal = _test_killed_signal(result)
+                    failed = result.exit_code != 0 or result.timed_out or result.output_overflow
+                    if failed:
+                        capture_limit = min(self._output_limit, _CAPTURE_BYTES)
+                        _retain_live_output(
+                            stdout_path, result.stdout, scrubber, capture_limit,
+                            result.stdout_dropped_bytes,
+                        )
+                        _retain_live_output(
+                            stderr_path, result.stderr, scrubber, capture_limit,
+                            result.stderr_dropped_bytes,
+                        )
+                        keep_output = True
                     summaries = setup_summaries if leg.is_setup else leg_summaries
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
@@ -7801,11 +7857,13 @@ class RepoProjectTests:
                         "stdout": _safe_output(result.stdout, scrubber, _RETURN_STDOUT_CHARS)[0],
                         "stderr": _safe_stderr_output(result.stderr, scrubber, _RETURN_STDERR_CHARS)[0],
                         "signal": killed_signal,
+                        "stdout_path": stdout_relative if keep_output else "",
+                        "stderr_path": stderr_relative if keep_output else "",
                     })
                     if result.exit_code != 0 or result.timed_out or result.output_overflow:
                         break
                 finally:
-                    if result is None or not result.timed_out:
+                    if not keep_output:
                         _remove_live_output(stdout_path, stderr_path)
         finally:
             # Preserve the synchronous path's cleanup-before-evidence ordering.
@@ -7830,6 +7888,8 @@ class RepoProjectTests:
             "stderr_dropped_bytes": result.stderr_dropped_bytes,
             "stdout_return_dropped_bytes": stdout_return_dropped,
             "stderr_return_dropped_bytes": stderr_return_dropped,
+            "stdout_path": stdout_relative if keep_output else "",
+            "stderr_path": stderr_relative if keep_output else "",
         }
         parsed = {
             "pytest_summary": summary,
@@ -7846,8 +7906,6 @@ class RepoProjectTests:
                 False, "test_setup_failed", result.exit_code, stdout, stderr,
                 command, command_source, **truncation, **setup_report,
                 legs=tuple(leg_summaries), git_context=_git_execution_context(),
-                stdout_path=stdout_relative if result.timed_out else "",
-                stderr_path=stderr_relative if result.timed_out else "",
             )
         leg_report = {"legs": tuple(leg_summaries), "failed_leg": (
             leg.name
@@ -7889,8 +7947,6 @@ class RepoProjectTests:
                 False, "test_timeout", None, stdout, stderr,
                 command, command_source, **truncation, **parsed, **leg_report,
                 git_context=_git_execution_context(),
-                stdout_path=stdout_relative,
-                stderr_path=stderr_relative,
                 timeout_phase="compile" if compile_timeout else ("test" if tests_started else "unknown"),
                 hint=hint,
             )
@@ -8790,6 +8846,10 @@ async def _repo_test_unlocked(
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
                 "ci_gated": result["ci_gated"],
+                "stdout_path": result["stdout_path"], "stderr_path": result["stderr_path"],
+                "legs": tuple({
+                    name: leg[name] for name in ("name", "stdout_path", "stderr_path")
+                } for leg in result["legs"]),
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
                     "The summary lists failing node ids. Prefer reading the lease's test source "
@@ -9125,6 +9185,12 @@ async def repo_test(
     A ``repo_test_complete`` turn delivers the bounded result (or folds it into
     this turn if still running). Comment that tests are queued, if appropriate,
     then end the turn; do not poll or queue another run.
+    Failed legs retain bounded, scrubbed stdout_path/stderr_path logs, relative
+    to $MIMIR_HOME. Use read_file or grep with the home-rooted virtual path
+    /state/worklink/transcripts/<filename>; include_output is not required.
+    Passing logs are deleted.
+    Logs expire on job pruning, owning PR lease cleanup, or a 24h age sweep
+    at job-registry pruning/startup and before each test run.
     """
     retained = _retained_scope(runtime, repository, pull_request)
     from mimir.repo_test_jobs import get_registry

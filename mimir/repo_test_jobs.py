@@ -21,10 +21,52 @@ from .models import AgentEvent, AuthContext, InformationFlowLabels
 _TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
 _RETENTION_SECONDS = 7 * 24 * 60 * 60
 _MAX_DELIVERED_RECORDS = 1000
+LIVE_OUTPUT_ROOT = Path("state/worklink/transcripts")
+_LIVE_OUTPUT_TTL_SECONDS = 24 * 60 * 60
+_LIVE_OUTPUT_NAME = re.compile(
+    r"repo-test-(?:(?P<owner>[0-9a-f]{32})-)?"
+    r"(?P<worker>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    r"\.(?:stdout|stderr)\.log"
+)
 _REQUIRED_FIELDS = {
     "job_id", "key", "status", "repository", "pull_request", "head_sha", "suite",
     "selectors", "channel_id", "starting_turn_id", "workers", "snapshot", "delivered",
 }
+
+
+def _remove_live_outputs(home: Path, select: Callable[[re.Match[str], Path], bool]) -> None:
+    """Delete only repo-test artifacts under the real home-relative transcript root."""
+    try:
+        root = home.resolve() / LIVE_OUTPUT_ROOT
+        if root.resolve() != root:
+            return
+        for path in root.glob("repo-test-*.log"):
+            match = _LIVE_OUTPUT_NAME.fullmatch(path.name)
+            if match is not None and select(match, path):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    except (OSError, RuntimeError):
+        # Cleanup must not change a completed test verdict.
+        pass
+
+
+def remove_repo_test_outputs(
+    home: Path, *, owner: str | None = None, workers: tuple[str, ...] = (),
+) -> None:
+    """Reclaim one exact lease's or job's outputs, never paths supplied by a result."""
+    _remove_live_outputs(home, lambda match, _path: (
+        (owner is not None and match["owner"] == owner) or match["worker"] in workers
+    ))
+
+
+def sweep_repo_test_outputs(home: Path) -> None:
+    """Expire repo-test logs after 24h, including orphaned/interrupted runs."""
+    cutoff = time.time() - _LIVE_OUTPUT_TTL_SECONDS
+    _remove_live_outputs(
+        home, lambda _match, path: path.lstat().st_mtime < cutoff,
+    )
 
 
 @dataclass
@@ -112,6 +154,9 @@ class RepoTestJobRegistry:
 
     def prune(self) -> None:
         """Bound delivered terminal history; never discard pending recovery."""
+        home = os.environ.get("MIMIR_HOME")
+        if home:
+            sweep_repo_test_outputs(Path(home))
         now = time.time()
         delivered = []
         for job in self.jobs.values():
@@ -132,7 +177,9 @@ class RepoTestJobRegistry:
             except OSError:
                 log_durable_event_sync("repo_test_record_prune_failed")
             else:
-                self.jobs.pop(job_id, None)
+                job = self.jobs.pop(job_id)
+                if home:
+                    remove_repo_test_outputs(Path(home), workers=tuple(job.record["workers"]))
 
     def save(self, job: RepoTestJob, **updates: Any) -> None:
         job.record.update(updates)

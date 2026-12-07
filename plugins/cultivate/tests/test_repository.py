@@ -2917,6 +2917,10 @@ async def test_repo_test_setup_failure_never_runs_legs(
     assert "suite setup failed" in result["remediation_guidance"]
     assert len(calls) == 1 and state.full_tested_head is None
     assert not issued[0].exists()
+    for stream in ("stdout", "stderr"):
+        relative = result[f"{stream}_path"]
+        assert relative == result["setup"][0][f"{stream}_path"]
+        assert (home / relative).read_bytes().startswith(b"1 passed" if stream == "stdout" else b"error")
 
 
 @pytest.mark.asyncio
