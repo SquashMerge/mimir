@@ -8,6 +8,28 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc24] — 2026-12-07
+
+- Worklink resumes published CI waits after controller restarts, retaining the same attempt, publication ownership, and absolute CI deadline while refusing missing or changed authority.
+
+- Fix Worklink leaf `release-session --confirm-quiescent` recovery after unverified daemon cleanup: release the matching stale claim only after excluding a live controller, while retaining the checkout, preserved refs and operator incident.
+
+- Allow `repo_format` to format this lease's uncommitted changes and local non-merge commits outside the published PR diff, while excluding unrelated base-merge paths.
+
+- Refresh stat-only lease index changes before merge abort and related controller operations, so worker rewrites do not strand an interrupted merge; preserve Git's native handling of real uncommitted work.
+
+- Exclude untracked build outputs and Git-ignored untracked paths from formatter snapshots, size limits and rollback, so in-lease builds do not prevent source formatting. Build outputs are not formatter-managed or admitted as PR changes; tracked source and existing formatter safety checks remain protected.
+
+- Resume attested unpublished PR lease work when its creating event scope recurs after a rebind, preserving the recorded merge base as the live base advances.
+
+- Preserve worker ownership of live-lease build outputs so consecutive builds can overwrite files using mode-setting copies.
+
+- Keep Worklink CI waiting when head-bound PR workflow runs exist before checks appear, instead of incorrectly reporting that no workflows triggered.
+
+- Restore attested, reclaimed PR work across ordinary event and base changes while preserving principal, branch, publication, and lineage checks.
+
+- Preserve scrubbed compiler and test diagnostics from failed `repo_test` legs, and clip giant output lines so linker commands cannot fill returned excerpts.
+
 ## [1.0.0rc23] — 2026-12-06
 
 - Fix Worklink project sandboxes denying Git and shell access to `/dev/null`, while keeping other device paths and external files write-protected.
