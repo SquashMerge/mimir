@@ -5101,7 +5101,7 @@ async def test_project_test_fast_run_removes_live_output_files(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["failure", "timeout", "overflow", "killed", "setup"])
 async def test_repo_test_failed_leg_retains_full_scrubbed_output(
-    repo_tools, tmp_path, monkeypatch, outcome,
+    repo_tools, tmp_path, monkeypatch, outcome, read_boundary="valid",
 ):
     state = repo_tools[-2]
     home = tmp_path / "home"
@@ -5217,6 +5217,75 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
                 assert labels and labels.sources
                 assert not labels.has_untrusted_active_ingest
                 auth.ifc_state.merge(labels)
+        if read_boundary != "valid":
+            from mimir import repo_test_jobs
+
+            physical = home / report.stdout_path
+            lease = state.checkout_lease
+            protocol = policy.scoped_actions[scope.owner]
+            assert repo_test_jobs.repo_test_output_lease(physical, auth) is lease
+            assert ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+            assert ac._target_within_active_pr_checkout_lease(str(lease.path), state)
+            assert ac._valid_scoped_pr_grant(
+                auth, scope.owner, protocol.action_type("repo.inspect"), protocol,
+                scope, state, tool_name="read_file",
+            )
+            if read_boundary == "scope":
+                # A receipt published in an earlier scope on this same PR and
+                # lease path is not authority in the current, fully valid scope.
+                # Keep the file identity and all current lease/grant checks valid
+                # so no independent guard can mask the receipt-scope comparison.
+                previous_scope = replace(scope, event_type="pr_comment")
+                assert previous_scope.scope_id != scope.scope_id
+                assert previous_scope.pr_number == scope.pr_number
+                repo_test_jobs.register_repo_test_output(
+                    physical, previous_scope.scope_id, lease.path,
+                )
+                receipt = repo_test_jobs._output_receipts[physical]
+                assert receipt[1] == str(lease.path)
+                assert receipt[2] == repo_test_jobs._output_identity(physical)
+                assert ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+            elif read_boundary == "attestation":
+                # Clear the positive head verdict before simulating a failed
+                # author/head attestation; grants, receipt and lease stay valid.
+                state._author_attestation_verdicts.clear()
+                monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: False)
+                assert not ac.pr_checkout_lease_attestation(auth, scope, lease).ok
+                assert ac._valid_scoped_pr_grant(
+                    auth, scope.owner, protocol.action_type("repo.inspect"), protocol,
+                    scope, state, tool_name="read_file",
+                )
+            elif read_boundary == "shell_roots":
+                args = {"path": str(physical)}
+                assert repo_test_jobs.service_repo_test_log_access(physical, auth) is True
+                assert ac._trigger_service_read_target_is_allowed(
+                    service, "read_file", args, auth_context=auth,
+                )
+                # execute's operand preflight uses read_file internally. Calling
+                # this production route avoids an earlier shell-profile refusal
+                # masking the specific shell_roots guard under test.
+                assert not ac._trigger_service_read_target_is_allowed(
+                    service, "read_file", args, auth_context=auth, shell_roots=True,
+                )
+                assert ac._service_shell_read_operand_refusal(
+                    service, ["cat", str(physical)], auth_context=auth,
+                ) == "a filesystem operand is outside the read roots or withheld"
+                return
+            else:
+                raise AssertionError(read_boundary)
+            assert repo_test_jobs.repo_test_output_lease(physical, auth) is None
+            for tool in ("read_file", "grep"):
+                args = {"file_path" if tool == "read_file" else "path": str(physical)}
+                assert not registry.authorize_tool(tool, auth, enforce=True, arguments=args).allowed
+            source = ac.protected_result_source(
+                auth, principal=auth.canonical_principal, domain="filesystem",
+                resource_id=str(physical), bridge_instance="filesystem",
+            )
+            assert source.integrity == "untrusted"
+            assert source.integrity_effect == "active_ingest"
+            assert backend.read("/" + report.stdout_path).error
+            assert not backend.grep("early failure", path="/" + report.stdout_path).matches
+            return
         target = str(state.checkout_lease.path / "tracked.txt")
         edit = registry.authorize_tool("edit_file", auth, enforce=True,
                                        target_channel=target, arguments={"file_path": target})
@@ -5260,6 +5329,17 @@ async def test_repo_test_failed_leg_retains_full_scrubbed_output(
     cleanup_pr_checkout_lease(renewed, review_state=state)
     assert all(not path.exists() for path in observed)
     assert other.read_text() == "another lease"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_boundary", ["scope", "attestation", "shell_roots"])
+async def test_repo_test_retained_log_read_boundaries(
+    repo_tools, tmp_path, monkeypatch, read_boundary,
+):
+    """Each refusal starts from an actually published, readable scoped log."""
+    await test_repo_test_failed_leg_retains_full_scrubbed_output(
+        repo_tools, tmp_path, monkeypatch, "failure", read_boundary=read_boundary,
+    )
 
 
 @pytest.mark.parametrize("dropped,limit,size", [(0, 128, 500), (20, 128, 10), (20, 10, 500)])
