@@ -103,7 +103,9 @@ async def scratch_exec(
         if not home:
             raise ToolPolicyRefusal("MIMIR_HOME is required")
         config = WorklinkConfig.load(Path(home) / "worklink.yaml")
-        toolchain = dict(config.backend_settings.get("opencode", {}).get("test_env", {}))
+        exports = config.project_tool_env
+        settings = config.backend_settings.get("opencode", {}).get("test_env", {})
+        toolchain = {name: path for name, path in settings.items() if name not in exports}
         validate_test_env(toolchain)
         identifier = str(uuid.uuid4())
         environment = {

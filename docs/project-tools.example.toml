@@ -55,6 +55,22 @@ version_args = ["-version"]
 # Escapes, dangling/cyclic links and member destinations below links fail.
 # This is not evidence that a real vendor archive satisfies the safety limits.
 
+# PER-TARGET SOURCES: use these tables instead of top-level url/sha256.
+#
+# [[tool]]
+# kind = "archive"
+# name = "project-driver"
+# bin = "."
+# env = "PROJECT_DRIVER_BIN"
+#
+# [tool.targets.aarch64-unknown-linux-gnu]
+# url = "https://github.com/example/project/releases/download/v1/driver-arm64"
+# sha256 = "REPLACE_WITH_VERIFIED_ARM64_SHA256"
+#
+# [tool.targets.x86_64-unknown-linux-gnu]
+# url = "https://github.com/example/project/releases/download/v1/driver-x86_64"
+# sha256 = "REPLACE_WITH_VERIFIED_X86_64_SHA256"
+
 # RAW BINARY ALTERNATIVE: replace the archive table above, or use a distinct
 # noncolliding name. Still kind="archive"; bin="." means the file itself,
 # without sniffing/extraction. strip_components must be omitted or zero.

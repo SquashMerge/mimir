@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shlex
 import subprocess
 from importlib import resources
 from urllib.parse import parse_qs, urlsplit
@@ -12,7 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import yaml
 
-from mimir_cultivate import project_tools, setup
+from mimir_cultivate import project_tools, project_tools_installer, setup
+from test_project_tools_installer import Connection, Response
 from test_project_tools import (  # noqa: F401
     ARCHIVE, NPM, RUST, UV, assert_payload_roundtrip, bounded_project_tools_declaration, declaration,
     install_command,
@@ -182,6 +184,180 @@ def decode_install(deploy):
     ))
 
 
+@pytest.mark.parametrize("platform,target", [
+    ("linux/arm64", "aarch64-unknown-linux-gnu"), ("linux/amd64", "x86_64-unknown-linux-gnu"),
+])
+def test_setup_project_tool_selects_archive_target(setup_environment, platform, target):
+    deploy, args, state, calls, invoke = setup_environment
+    args.platform = platform
+    targets = {
+        "aarch64-unknown-linux-gnu": {"url": "https://example.org/aarch64", "sha256": "a" * 64},
+        "x86_64-unknown-linux-gnu": {"url": "https://example.org/x86_64", "sha256": "b" * 64},
+    }
+    row = {key: value for key, value in ARCHIVE.items() if key not in {"url", "sha256"}}
+    install_declaration(state, {**row, "targets": targets})
+    invoke()
+    _, payload = decode_install(deploy)
+    assert {key: payload["tools"][0][key] for key in ("url", "sha256")} == targets[target]
+    assert "targets" not in payload["tools"][0]
+    assert record(deploy)["project_tools"]["tools"][0]["targets"] == targets
+
+
+def test_setup_project_tool_archive_missing_target_fails_before_build(setup_environment):
+    deploy, args, state, calls, invoke = setup_environment
+    args.platform = "linux/amd64"
+    row = {key: value for key, value in ARCHIVE.items() if key not in {"url", "sha256"}}
+    install_declaration(state, {**row, "targets": {
+        "aarch64-unknown-linux-gnu": {"url": ARCHIVE["url"], "sha256": ARCHIVE["sha256"]},
+    }})
+    with pytest.raises(setup.SetupError, match="example-native.*no source.*x86_64-unknown-linux-gnu"):
+        invoke()
+    assert not deploy.exists()
+    assert not calls
+
+
+def test_setup_project_tool_release_metadata_redirect_strips_token(monkeypatch):
+    import urllib.request
+
+    def urlopen(request, *, timeout):
+        assert request.get_header("Authorization") == "Bearer setup-token"
+        redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, "Found", {}, "https://example.org/",
+        )
+        assert not redirected.has_header("Authorization")
+        return Response(b"{}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert setup._request("https://api.github.com/repos/org/repo/releases/tags/v1", "setup-token") == (200, {})
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "wrong-digest", "cross-repo", "other-host", "non-release",
+])
+def test_setup_project_tool_private_release_archive(setup_environment, monkeypatch, capsys, case):
+    deploy, args, state, calls, invoke = setup_environment
+    tag, asset = "v1%2Fdriver", "driver"
+    url_repo = "org/other" if case == "cross-repo" else "ORG/Repo"
+    host = "github.example.org" if case == "other-host" else "github.com"
+    route = "releases/notes" if case == "non-release" else "releases/download"
+    url = f"https://{host}/{url_repo}/{route}/{tag}/{asset}"
+    content = b"\x00verified artifact\xff"
+    digest = hashlib.sha256(content).hexdigest()
+    install_declaration(state, {**ARCHIVE, "url": url, "sha256": digest, "bin": "."})
+    network = []
+
+    def release_request(url, token):
+        network.append((url, token))
+        return 200, {"assets": [{"name": asset + ".sha256", "id": 1}, {"name": asset, "id": 2}]}
+
+    def open_https(host, path, timeout, *, headers=None):
+        network.append((host, path, headers))
+        if host == "api.github.com":
+            return Connection(), Response(b"", status=302, headers={
+                "Location": "https://release-assets.githubusercontent.com/signed-asset",
+            })
+        return Connection(), Response(b"tampered" if case == "wrong-digest" else content)
+
+    state["release_request"] = release_request
+    monkeypatch.setattr(project_tools_installer, "_open_https", open_https)
+    if case == "wrong-digest":
+        with pytest.raises(setup.SetupError, match="SHA256 mismatch"):
+            invoke()
+        assert not deploy.exists()
+        assert not calls
+        assert "secret" not in capsys.readouterr().out
+        return
+
+    invoke()
+    _, payload = decode_install(deploy)
+    assert payload["tools"][0]["sha256"] == digest
+    if case in {"cross-repo", "other-host", "non-release"}:
+        assert network == []
+        assert payload["tools"][0]["url"] == url
+        assert "offline" not in payload["tools"][0]
+        return
+
+    assert network == [
+        (f"https://api.github.com/repos/org/repo/releases/tags/{tag}", "secret"),
+        ("api.github.com", "/repos/org/repo/releases/assets/2", {
+            "Authorization": "Bearer secret", "Accept": "application/octet-stream",
+            "User-Agent": "mimir-cultivate-setup", "X-GitHub-Api-Version": "2022-11-28",
+        }),
+        ("release-assets.githubusercontent.com", "/signed-asset", None),
+    ]
+    assert payload["tools"][0]["offline"] is True
+    assert "url" not in payload["tools"][0]
+    filename = f"project_tools_asset_{digest}.bin"
+    assert (deploy / filename).read_bytes() == content
+    assert record(deploy)["generated_sha256"][filename] == digest
+    assert f"!{filename}" in (deploy / ".dockerignore").read_text().splitlines()
+    assert f"COPY --chown=root:root --chmod=0644 {filename}" in state["toolchain_builds"][0]
+    assert b"secret" not in (deploy / filename).read_bytes()
+    assert "secret" not in json.dumps(payload)
+    assert "Bearer secret" not in (deploy / project_tools.PROJECT_TOOLS_INSTALLER).read_text()
+    assert "secret" not in (deploy / "build.sh").read_text()
+    assert "secret" not in state["toolchain_builds"][0]
+    assert "secret" not in json.dumps(calls)
+    assert "secret" not in capsys.readouterr().out
+
+    del state["repository_files"][".mimir/tools.toml"]
+    invoke()
+    assert not (deploy / filename).exists()
+    assert filename not in (deploy / ".dockerignore").read_text()
+
+
+def test_setup_project_tool_export_reaches_builder_test_env(setup_environment, monkeypatch, tmp_path):
+    from mimir_cultivate.worklink.backends.base import WorkOrder
+    from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
+    from mimir_cultivate.worklink.compute import _enabled_child_env
+    from mimir_cultivate.worklink.daemon_sessions import session_environment
+
+    deploy, args, state, calls, invoke = setup_environment
+    # An image-owned path cannot be mistaken for a caller-provided credential.
+    name = "PROJECT_TOKEN_BIN"
+    path = "/usr/local/bin/example-native"
+    install_declaration(state, {**ARCHIVE, "env": name})
+    invoke()
+    assert record(deploy)["project_tool_env"] == {name: path}
+    line = next(line for line in state["toolchain_builds"][0].splitlines()
+                if str(project_tools.PROJECT_TOOL_ENV_FILE) in line)
+    image_record = shlex.split(line)[6]
+    image_file = tmp_path / "installed-env.json"
+    image_file.write_text(image_record + "\n")
+    monkeypatch.setattr(project_tools, "PROJECT_TOOL_ENV_FILE", image_file)
+    config = tmp_path / "worklink.yaml"
+    config.write_text("repository: org/repo\n")
+    backend = BackendRegistry(WorklinkConfig.load(config)).get("opencode")
+    order = WorkOrder(1, tmp_path, "prompt", None, 30, {"MIMIR_MODEL_SPEC": "codex-plus:test", name: "/wrong"})
+    spec = backend.work_spec(
+        order,
+        attempt=1, repo_url="https://github.com/org/repo.git", base_ref="main", branch="issue/1",
+        test_command="uv run pytest -q",
+    )
+    assert spec.backend_config["test_env"][name] == path
+    assert _enabled_child_env(spec, "example")[name] == path
+    assert session_environment(dict(spec.env), home=tmp_path, git_settings=(), credentials={})[name] == path
+    with pytest.raises(ValueError, match="differs from the installed"):
+        session_environment({name: "/usr/local/bin/other"}, home=tmp_path, git_settings=(), credentials={})
+    other = backend.work_spec(
+        order, attempt=1, repo_url="https://github.com/org/other.git", base_ref="main",
+        branch="issue/1", test_command="uv run pytest -q",
+    )
+    assert name not in other.env
+
+    config.write_text(json.dumps({"repository": "org/repo",
+                                  "backends": {"opencode": {"test_env": {name: path}}}}))
+    assert BackendRegistry(WorklinkConfig.load(config)).get("opencode").test_env[name] == path
+    for repo, override, message in [
+        ("org/repo", {name: "/usr/local/bin/other"}, "must match"),
+        ("org/repo", {"UNKNOWN_BIN": path}, "not allowed"),
+        ("org/other", {name: path}, "not allowed"),
+    ]:
+        config.write_text(json.dumps({"repository": repo, "backends": {"opencode": {"test_env": override}}}))
+        with pytest.raises(ValueError, match=message):
+            WorklinkConfig.load(config)
+
+
 def test_immediate_and_saved_build_payload_parity(setup_environment, capsys):
     deploy, args, state, calls, invoke = setup_environment
     state["repository_files"] = {"rust-toolchain.toml": '[toolchain]\nchannel="1.88.0"'}
@@ -198,7 +374,6 @@ def test_immediate_and_saved_build_payload_parity(setup_environment, capsys):
     saved = (deploy / "build.sh").read_text().splitlines()[-1]
     immediate = next(argv for argv in calls if argv[:2] == ["docker", "build"]
                      and "Dockerfile.toolchain" in argv)
-    import shlex
     assert shlex.split(saved) == immediate
     assert (deploy / ".dockerignore").read_bytes() == (
         b"*\n!Dockerfile.toolchain\n!project_tools_installer.py\n!project_tools_payload.b64\n"

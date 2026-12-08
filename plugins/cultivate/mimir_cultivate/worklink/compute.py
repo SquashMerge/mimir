@@ -611,12 +611,20 @@ def _enabled_child_env(spec: WorkSpec, identifier: str) -> dict[str, str]:
     permitted = spec.backend_config.get("pass_env", ())
     if isinstance(permitted, (str, bytes)) or not isinstance(permitted, Sequence):
         raise ComputeLaunchError("worker pass_env must be a sequence")
+    from ..project_tools import is_project_tool_export, read_project_tool_env
+
+    exports = read_project_tool_env()
     seen: set[str] = set()
     for raw_name in permitted:
         if isinstance(raw_name, str) and is_sensitive_otlp_env(raw_name, spec.env.get(raw_name)):
             seen.add(raw_name)
             continue
-        name = _validate_dynamic_worker_name(raw_name)
+        if isinstance(raw_name, str) and raw_name in exports:
+            if not is_project_tool_export(raw_name, spec.env.get(raw_name), exports):
+                raise ComputeLaunchError("worker environment differs from the installed project tool path")
+            name = raw_name
+        else:
+            name = _validate_dynamic_worker_name(raw_name)
         if claude:
             from ..claude_code import OAUTH_ENV, _PROVIDER_ENV_PREFIXES
             if name.startswith(_PROVIDER_ENV_PREFIXES) and name != OAUTH_ENV:

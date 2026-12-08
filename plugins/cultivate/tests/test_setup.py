@@ -1310,6 +1310,8 @@ def setup_environment(tmp_path, monkeypatch):
 
     def request(url, token):
         state['requests'].append(url)
+        if '/releases/tags/' in url:
+            return state['release_request'](url, token)
         response = snapshot_response(url, state['repository_files'], sha=state['sha'],
                                      modes=state.get('repository_modes'))
         if response is not None:

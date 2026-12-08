@@ -280,6 +280,12 @@ class WorklinkConfig:
     operator_overrides: Mapping[str, Any] = field(default_factory=dict)
     factory_profiles: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
+    @property
+    def project_tool_env(self) -> dict[str, str]:
+        from ...project_tools import read_project_tool_env
+
+        return read_project_tool_env(self.repository) if self.repository else {}
+
     @classmethod
     def load(cls, path: Path) -> "WorklinkConfig":
         local_path = path.with_name("worklink.local.yaml")
@@ -302,7 +308,9 @@ class WorklinkConfig:
                     continue
                 settings = config.backend_settings[name]
                 if name == "opencode":
-                    BackendRegistry._build_opencode(settings, test_command=config.defaults.test_command)
+                    BackendRegistry._build_opencode(settings, test_command=config.defaults.test_command,
+                                                   project_tool_env=config.project_tool_env,
+                                                   repository=config.repository)
                 else:
                     BackendRegistry._build_claude_code(settings, test_command=config.defaults.test_command)
             return replace(config, operator_overrides=overrides)
@@ -469,8 +477,7 @@ class WorklinkConfig:
             normalize_compute_names=True,
         )
         opencode_settings = _expect_mapping(backends.get("opencode"), "worklink backends.opencode")
-        validate_test_env(opencode_settings.get("test_env", {}))
-        return cls(
+        config = cls(
             defaults=defaults,
             repository=repository,
             routes=routes,
@@ -487,6 +494,8 @@ class WorklinkConfig:
             tracker=tracker,
             factory_profiles=factory_profiles,
         )
+        validate_test_env(opencode_settings.get("test_env", {}), config.project_tool_env)
+        return config
 
     def select_compute_backend_name(
         self,
@@ -827,6 +836,8 @@ class BackendRegistry:
             "opencode": self._build_opencode(
                 self.config.backend_settings.get("opencode", {}),
                 test_command=self.config.defaults.test_command,
+                project_tool_env=self.config.project_tool_env,
+                repository=self.config.repository,
             ),
         }
         self._compute_backends: dict[str, ComputeBackend] = {
@@ -916,7 +927,9 @@ class BackendRegistry:
 
     @staticmethod
     def _build_opencode(
-        settings: Mapping[str, Any], *, test_command: str
+        settings: Mapping[str, Any], *, test_command: str,
+        project_tool_env: Mapping[str, str] | None = None,
+        repository: str | None = None,
     ) -> OpenCodeBackend:
         bin_name = str(settings.get("bin", "opencode"))
         args = settings.get("args", [])
@@ -947,11 +960,17 @@ class BackendRegistry:
             source,
             bash_allowlist,
         )
+        exports = project_tool_env or {}
+        test_env = settings.get("test_env", {})
+        # Validate before merging so the image cannot silently mask a forged value.
+        validate_test_env(test_env, exports)
         return OpenCodeBackend(
             bin=bin_name,
             extra_args=tuple(args),
             bash_allowlist=tuple(bash_allowlist),
-            test_env=settings.get("test_env", {}),
+            test_env={**test_env, **exports},
+            project_tool_env=exports,
+            repository=repository,
         )
 
     @staticmethod
