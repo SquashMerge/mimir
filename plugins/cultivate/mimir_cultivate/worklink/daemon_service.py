@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from mimir.worklink_daemon_activation import resolve_activation
 from .daemon_config import (
-    DAEMON_ROOT, DAEMON_URL, daemon_configuration, daemon_environment,
+    DAEMON_ROOT, DAEMON_URL, DaemonConfigError, daemon_configuration, daemon_environment,
     deployment_model, make_launch_snapshot, resolve_daemon_credentials,
 )
 from .identities import WorklinkIdentities, assert_worklink_identity, get_identities
@@ -183,11 +183,16 @@ def protect_agent_paths(environ: dict[str, str], identities: WorklinkIdentities)
 def prepare(environ: dict[str, str], identities: WorklinkIdentities,
             paths: RuntimePaths = RuntimePaths()) -> dict[str, str]:
     from ..contained_execution import heavy_lock_environment
+    from .backends.registry import WorklinkConfig
 
     # Builder shell tools inherit the daemon's environment.
     heavy_lock = heavy_lock_environment(environ)
     credentials = resolve_daemon_credentials(environ)
-    configuration = daemon_configuration(environ, credentials, model=deployment_model(environ))
+    # Only the operator's agent home is a config source, never cwd/a checkout.
+    home = Path(environ.get("MIMIR_HOME", "/home/mimir"))
+    profiles = WorklinkConfig.load(home / "worklink.yaml").factory_profiles
+    configuration = daemon_configuration(environ, credentials, model=deployment_model(environ),
+                                         factory_profiles=profiles)
     generation = str(uuid4())
     password = secrets.token_urlsafe(48)
     protect_agent_paths(environ, identities)
@@ -273,6 +278,9 @@ def main() -> int:
             raise PrivateStateError("invalid service mode")
         root_start(dict(os.environ))
         return 0
+    except DaemonConfigError as exc:
+        print(f"Worklink daemon service unavailable: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError):
         print("Worklink daemon service unavailable", file=sys.stderr)
         return 1

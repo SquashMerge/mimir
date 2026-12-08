@@ -581,7 +581,11 @@ def _require_incident_quiescent(home: Path, issue_id: int, run: Runner, chainlin
     _require_no_active_claim(issue_id, run, chainlink_bin)
 
 
-def _require_no_active_claim(issue_id: int, run: Runner, chainlink_bin: str) -> None:
+def _require_no_active_claim(
+    issue_id: int, run: Runner, chainlink_bin: str, *, allow_worklink_claim: bool = False,
+) -> dict | None:
+    from .worklink.claims import WORKLINK_LOCK_CLAIMANT
+
     result = run([chainlink_bin, "locks", "list", "--json"])
     if result.returncode != 0:
         raise ValueError("cannot verify active claims: chainlink locks list failed")
@@ -590,6 +594,7 @@ def _require_no_active_claim(issue_id: int, run: Runner, chainlink_bin: str) -> 
     if not isinstance(locks, (dict, list)):
         raise ValueError("cannot verify active claims: invalid lock table")
     items = locks.items() if isinstance(locks, dict) else ((None, value) for value in locks)
+    retained = None
     for key, value in items:
         raw_id = (
             value.get("issue_id", value.get("id", value.get("issue", key)))
@@ -598,17 +603,26 @@ def _require_no_active_claim(issue_id: int, run: Runner, chainlink_bin: str) -> 
         if isinstance(raw_id, bool) or not str(raw_id).isascii() or not str(raw_id).isdecimal():
             raise ValueError("cannot verify active claims: invalid issue identity")
         if int(raw_id) == issue_id:
-            raise ValueError("issue has an active claim")
+            if (not allow_worklink_claim or not isinstance(value, dict)
+                    or value.get("agent_id") != WORKLINK_LOCK_CLAIMANT or retained is not None):
+                raise ValueError("issue has an active claim")
+            retained = value
+    return retained
 
 
 def _recover_session(args: argparse.Namespace) -> int:
     import asyncio
+    from contextlib import nullcontext
+    from mimir.event_logger import init_logger
     from .worklink.autonomy import chainlink_bin
+    from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
     from .worklink.control import _claim_mutex, _runner, release_worklink_leaf_session
     from .worklink.dispatch_failures import (
         clear_operator_incident, current_failure_record, dispatch_failure_state_dir,
     )
-    from .worklink.factory_state import load_factory_records_for_issue
+    from .worklink.factory_state import (
+        factory_issue_resource_lock, factory_process_is_verified_dead, load_factory_records_for_issue,
+    )
     from .worklink.factory_intake import admitted_source_run
     from .worklink.identities import get_identities
     from .worklink.worker_client import WorkerClient
@@ -623,9 +637,22 @@ def _recover_session(args: argparse.Namespace) -> int:
         ):
             print(f"worklink #{args.issue_id}: release-session succeeded")
             return 0
-        with _claim_mutex(home):
-            _require_no_active_claim(args.issue_id, run, binary)
+        recovering = args.worklink_action in {"resume-session", "rearm-session"}
+        # Lease first, then claim mutex: fence both a surviving controller and
+        # replacement dispatch through session recovery and label publication.
+        lease = factory_issue_resource_lock(home, args.issue_id) if recovering else nullcontext(True)
+        with lease as acquired, _claim_mutex(home):
+            if not acquired:
+                raise ValueError("issue has an active claim")
+            retained_claim = _require_no_active_claim(
+                args.issue_id, run, binary, allow_worklink_claim=recovering,
+            )
             records = load_factory_records_for_issue(home, args.issue_id)
+            if retained_claim is not None and any(
+                not factory_process_is_verified_dead(record, allow_missing_start_ticks=True)
+                for record in records
+            ):
+                raise ValueError("issue has an active claim")
             if len(records) != 1:
                 raise ValueError("retained_epic_driver_unavailable")
             record = records[0]
@@ -661,7 +688,20 @@ def _recover_session(args: argparse.Namespace) -> int:
                 )
             else:
                 asyncio.run(getattr(client, operation_name)(record.handle))
-            if args.worklink_action in {"resume-session", "rearm-session"}:
+            if recovering:
+                if retained_claim is not None:
+                    init_logger(home / "logs/events.jsonl", session_id=f"worklink-recover-{args.issue_id}")
+                    claims = ChainlinkClaims(
+                        agent_id="operator", chainlink_bin=binary, runner=run, home_path=home,
+                        event_logger=log_durable_event_sync,
+                    )
+                    token = _CLAIM_CRITICAL_SECTION.set(True)
+                    try:
+                        claims.release_epic_claim_for_recovery(
+                            args.issue_id, args.attempt, previous_lock=retained_claim,
+                        )
+                    finally:
+                        _CLAIM_CRITICAL_SECTION.reset(token)
                 state_dir = dispatch_failure_state_dir(home)
                 incident = current_failure_record(state_dir, args.issue_id)
                 if incident is not None and incident.get("active") is True:

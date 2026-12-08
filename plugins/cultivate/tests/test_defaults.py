@@ -28,7 +28,7 @@ NAMES = {
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2357-repo-test-log-reads"
 CI_WATCH_RELEASE = "2331-lease-shell"
-TRACKER_POLLER_RELEASE = "2363-tracker-prompt-budget"
+TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
 ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
 REVIEW_RELEASE = "2332-review-shell"
 

@@ -9,20 +9,31 @@ names, and both renders share fixed caps and a header-derived thread budget.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import UTC
+from importlib.resources import files
 from typing import Mapping
 
 from mimir.poller_tracker import safe_actor
-from mimir.pollers import POLLER_PROMPT_CHARS
+from mimir.pollers import POLLER_PROMPT_CHARS, parse_poller_prompt_chars
 
 from ..worklink.planning import EPIC_TEMPLATE_MARKDOWN, LEAF_TEMPLATE_MARKDOWN
 from .thread import Comment, TrackerIssue
 
 BEGIN_MARKER = "--- BEGIN ATTESTED TRACKER THREAD ---"
 END_MARKER = "--- END ATTESTED TRACKER THREAD ---"
+# Both poller and attestor use the shipped definition, never operator overrides
+# or subprocess-supplied budgets. Share the host's validation and default.
+_POLLER_DEFINITION = json.loads(
+    files("mimir_cultivate").joinpath("defaults/skills/tracker-poller/pollers.json")
+    .read_text(encoding="utf-8")
+)
+TRACKER_PROMPT_CHARS = parse_poller_prompt_chars(next(
+    entry for entry in _POLLER_DEFINITION["pollers"] if entry["name"] == "tracker-poller"
+).get("prompt_chars", POLLER_PROMPT_CHARS))
 # The body ceiling is further reduced by the rendered header and comment reserve.
-BODY_CHARS = POLLER_PROMPT_CHARS
+BODY_CHARS = TRACKER_PROMPT_CHARS
 COMMENT_CHARS = 4000
 COMMENT_RESERVE_CHARS = 2000
 PROMPT_MARGIN_CHARS = 128
@@ -126,7 +137,7 @@ def render_prompt(kind: str, issue: TrackerIssue, *, env: Mapping[str, str] | No
     )
     # Count every framing newline as well as the rendered templates/identifiers.
     framing = "\n".join([header, "", BEGIN_MARKER, "", END_MARKER])
-    thread_budget = POLLER_PROMPT_CHARS - len(framing) - PROMPT_MARGIN_CHARS
+    thread_budget = TRACKER_PROMPT_CHARS - len(framing) - PROMPT_MARGIN_CHARS
     lead_header = "\n".join([
         f"Issue {issue.ref}: {_flat(issue.title, TITLE_CHARS)}",
         f"Opened by {_actor(issue.author_id)}",
