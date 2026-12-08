@@ -20,7 +20,7 @@ from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkD
 from mimir_cultivate.worklink.checkout import CheckoutLease
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult
-from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence, validate_evidence
+from mimir_cultivate.worklink.evidence import EvidenceValidation, TestResult, WorklinkEvidence, validate_evidence
 from mimir_cultivate.worklink.execution_policy import ExecutionPolicy, OPENCODE_LEAF
 from mimir_cultivate.worklink.run_state import load_run_state
 
@@ -433,7 +433,7 @@ def fake_job_logs(monkeypatch):
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"test failed in job log", ""))
 
 
-@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved"])
+@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
     import asyncio
@@ -496,6 +496,8 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=forge)
     worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path)
     issue = orchestrator.IssueContext(2050, "Fix", "body", set())
+    if scenario == "no_tests":
+        issue = replace(issue, description="Documentation only.\nWorklink-Tests: none")
     lease = CheckoutLease(2050, 1, tmp_path, tmp_path, "issue/2050-a1", "main")
     opened: list[bool] = []
     pushed: list[str] = []
@@ -546,8 +548,20 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             return admitted
         monkeypatch.setattr(claims, "try_acquire_ci_slot", advancing_admission)
 
+    interpreted = []
+
     async def interpret_result(order, result):
-        return RawResult(0, None, "success", None)
+        from mimir_cultivate.worklink.completion import builder_completion
+
+        interpreted.append(order)
+        if scenario == "builder_incomplete" or (scenario == "continued" and len(interpreted) == 1):
+            completion = builder_completion(
+                "Baseline verification is complete and committed. The base binary is still "
+                "compiling; implementation remains unstarted."
+            )
+            return RawResult(0, None, "success", None, incomplete_reason=completion.reason)
+        return RawResult(0, None, "success", None, builder_complete=True,
+                         acceptance_criteria=("Implementation and focused tests complete",))
 
     @dataclass(frozen=True)
     class Spec:
@@ -558,6 +572,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         factory_credential_settings: tuple[tuple[str, str], ...] = ()
         builder_lease_credit: bool = False
         execution: ExecutionPolicy = ExecutionPolicy()
+        env: dict | None = None
 
     class Backend:
         name = "opencode"
@@ -593,14 +608,19 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         evidence = WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch=lease.branch, checkout=str(tmp_path),
             started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
-            diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed",
+            diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0),
+            pr_url=None, status="completed",
             gate_mode=kwargs["gate_mode"], diff_observed=True,
+            builder_complete=kwargs["builder_complete"],
+            acceptance_criteria=kwargs["acceptance_criteria"],
+            tests_not_required=kwargs["tests_not_required"],
+            failure_reason=kwargs["failure_reason"],
         )
-        if scenario == "quick_failure":
-            from mimir_cultivate.worklink.evidence import TestResult
+        if scenario in ("tests_missing", "no_tests"):
+            evidence = replace(evidence, tests=None)
+        elif scenario == "quick_failure":
             evidence = replace(evidence, tests=TestResult("false", exit_code=1))
         elif scenario == "local":
-            from mimir_cultivate.worklink.evidence import TestResult
             evidence = replace(evidence, tests=TestResult("true", exit_code=0))
         return validate_evidence(evidence)
 
@@ -612,6 +632,8 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: replace(value, evidence=replace(value.evidence, head_sha=B if len(pushed) > 1 else A)))
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: opened.append(kw.get("draft", False)) or PR)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
+    if scenario in ("builder_incomplete", "continued"):
+        monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
     if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
         def push(*a, **kw):
@@ -632,13 +654,29 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="local" if scenario == "local" else "ci",
     )
-    expected = {"green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
+    expected = {"builder_incomplete": "failed", "tests_missing": "completed", "continued": "completed", "no_tests": "completed",
+                "green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
                 "stopped": "stopped"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
     assert opened == ([] if scenario == "quick_failure" else [scenario != "local"])
     assert forge.ready is ((expected == "completed" and scenario != "local") or scenario == "untrusted_handoff")
     evidence = json.loads(result.evidence_path.read_text())
+    if scenario in ("builder_incomplete", "continued"):
+        assert len(interpreted) == 2
+        assert len(repair_prompts) == 1
+        assert "attempt continuation" in repair_prompts[0]
+    if scenario == "builder_incomplete":
+        assert evidence["builder_complete"] is False
+        assert "incomplete: builder ended" in evidence["failure_reason"]
+    if scenario == "tests_missing":
+        assert evidence["tests"] is None and evidence["executor_tests"] is None
+        assert evidence["builder_complete"] is True
+        assert evidence["tests_not_required"] is False
+        assert evidence["ci_checks"]
+        assert all(state == "success" for _, state in evidence["ci_checks"])
+        assert forge.ready
+        assert result.review_ready
     if scenario not in ("local", "quick_failure"):
         assert evidence["gate_mode"] == "ci"
     if not ci_race and scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "mixed_starved"):
@@ -864,7 +902,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
             )
             if staged_metadata:
                 git("add", ".worklink-commit-subject", ".worklink-pr-body.md")
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
         async def launch(self, spec):
@@ -886,7 +924,8 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
         return validate_evidence(WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch=lease.branch, checkout=str(checkout),
             started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
-            diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed",
+            diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
+            builder_complete=True,
             gate_mode="ci", diff_observed=True,
         ))
 
@@ -1544,13 +1583,14 @@ async def test_forge_read_failure_publication_and_comment(
         name = "opencode"
 
         async def interpret(self, order, result):
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     async def observe_evidence(**kwargs):
         return validate_evidence(WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch=lease.branch, checkout=str(tmp_path),
             started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
-            diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed",
+            diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
+            builder_complete=True,
             gate_mode="ci", diff_observed=True,
         ))
 
@@ -2387,7 +2427,7 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
                     cwd=checkout, capture_output=True, timeout=30)
                 assert result.returncode == 0
                 focused.append(result.returncode)
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
         async def launch(self, spec):
@@ -2420,7 +2460,8 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         return validate_evidence(WorklinkEvidence(
             issue=2050, attempt=1, backend="opencode", branch="issue/2050-a1", checkout=str(checkout),
             started_at=started.isoformat(), finished_at=started.isoformat(), files_changed=["fix.py"],
-            diff_stat="1 file", commands=[], tests=None, pr_url=None, status="completed",
+            diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), pr_url=None, status="completed",
+            builder_complete=True,
             gate_mode="ci", diff_observed=True,
         ))
 

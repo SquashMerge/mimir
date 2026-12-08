@@ -13,7 +13,7 @@ import pytest
 
 from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
 from mimir_cultivate.worklink.claims import ClaimRecord
-from mimir_cultivate.worklink.evidence import WorklinkEvidence
+from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
 from test_worklink_ci_gate import A, B, PR, Forge, check
@@ -40,7 +40,8 @@ def recovery_rig(tmp_path, monkeypatch):
     evidence = WorklinkEvidence(
         issue=2050, attempt=1, backend="opencode", branch=state.branch, checkout=state.checkout,
         started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, status="ci_runner_starved",
+        diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), status="ci_runner_starved",
+        builder_complete=True,
         gate_mode="ci", pr_url=PR, head_sha=A,
     )
     ci_recovery.save_checkpoint(home, state, claim, evidence)
@@ -51,6 +52,45 @@ def recovery_rig(tmp_path, monkeypatch):
     worker = orchestrator.WorklinkRunner(home=home, repo=home, runner=forge)
     monkeypatch.setattr(ci_gate, "_snapshot", lambda *a, **kw: ci_gate.CIResult("pending", "checks queued"))
     return home, claim, state, evidence, forge, worker
+
+
+def test_checkpoint_cannot_restore_readiness_without_builder_completion(recovery_rig):
+    home, _, _, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, 2050)
+    payload = json.loads(path.read_text())
+    payload["evidence"].update(builder_complete=False, tests=None, executor_tests=None)
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="lost its validated publication evidence"):
+        ci_recovery.load_checkpoint(path)
+
+
+def test_ci_checkpoint_restores_completed_builder_without_test_evidence(recovery_rig):
+    home, _, _, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, 2050)
+    payload = json.loads(path.read_text())
+    payload["evidence"].update(tests=None, executor_tests=None)
+    path.write_text(json.dumps(payload))
+    _, _, restored = ci_recovery.load_checkpoint(path)
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
+    assert restored.tests_not_required is False
+
+
+@pytest.mark.parametrize("status", ["ci_waiting", "ci_runner_starved"])
+def test_legacy_ci_checkpoint_restores_builder_completion(recovery_rig, status):
+    home, claim, state, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    payload = json.loads(path.read_text())
+    payload["evidence"].update(status=status, tests=None, executor_tests=None)
+    del payload["evidence"]["builder_complete"]
+    path.write_text(json.dumps(payload))
+
+    restored_state, restored_claim, restored = ci_recovery.load_checkpoint(path)
+
+    assert restored_state == state and restored_claim == claim
+    assert restored.status == status and restored.head_sha == A
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
 
 
 @pytest.fixture
@@ -496,13 +536,14 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
     evidence = WorklinkEvidence(
         issue=2050, attempt=1, backend="opencode", branch=branch, checkout=str(checkout),
         started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, status="ci_waiting",
+        diff_stat="1 file", commands=[], tests=TestResult("focused tests", exit_code=0), status="ci_waiting",
+        builder_complete=True,
         gate_mode="ci", pr_url=PR, head_sha=published,
         ci_repair_rounds=1 if fault == "budget" else 0,
     )
     metadata = publication.metadata_path
 
-    forge = Forge({published: [check("success" if fault == "green_missing" else "failure")]})
+    forge = Forge({published: [check("success" if fault in {"green_missing", "legacy_checkpoint"} else "failure")]})
     forge.head = published
     forge.comments = [claim.to_comment()]
     forge.labels = {"worklink:ci-waiting"}
@@ -535,7 +576,7 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
             return Spec(backend_config={"test_env": {}})
 
         async def interpret(self, order, result):
-            return RawResult(0, None, "success", None)
+            return RawResult(0, None, "success", None, builder_complete=True)
 
     class Compute:
         async def launch(self, spec):
@@ -680,6 +721,12 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
         data = json.loads(path.read_text())
         data.pop("publication")
         path.write_text(json.dumps(data))
+    elif fault == "legacy_checkpoint":
+        path = ci_recovery.checkpoint_path(home, 2050)
+        data = json.loads(path.read_text())
+        data["evidence"].update(tests=None, executor_tests=None)
+        del data["evidence"]["builder_complete"]
+        path.write_text(json.dumps(data))
     elif fault == "corrupt":
         (metadata / "git/HEAD").write_text("corrupt\n")
     elif fault == "corrupt_index":
@@ -724,6 +771,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
         assert result["status"] == ("blocked" if fault == "budget" else "completed"), result
         assert len(prompts) == len(pushed) == (0 if fault else 1)
         assert not ci_recovery.checkpoint_path(home, 2050).exists()
+        if fault == "legacy_checkpoint":
+            assert forge.ready and forge.ready_calls == 1
+            final = json.loads((home / "state/worklink/evidence/2050-1.json").read_text())
+            assert final["head_sha"] == published and final["builder_complete"] is True
+            assert final["tests"] is None and final["executor_tests"] is None
         if not fault:
             assert git("rev-parse", f"refs/heads/{branch}", path=remote) == pushed[0]
             assert git("rev-parse", "HEAD") == base
@@ -739,6 +791,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
 ])
 async def test_reaper_private_publication_cycle(tmp_path, monkeypatch, fault):
     await private_publication_cycle(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.asyncio
+async def test_reaper_legacy_ci_checkpoint_becomes_review_ready(tmp_path, monkeypatch):
+    await private_publication_cycle(tmp_path, monkeypatch, "legacy_checkpoint")
 
 
 @pytest.mark.asyncio
@@ -842,12 +899,17 @@ def test_legacy_starvation_adopted_without_new_head(recovery_rig):
     path.unlink()
     evidence_path = home / "state/worklink/evidence" / f"{claim.issue_id}-{claim.attempt}.json"
     evidence_path.parent.mkdir()
-    atomic_write_json(evidence_path, orchestrator._evidence_json(evidence))
+    payload = orchestrator._evidence_json(evidence)
+    del payload["builder_complete"]
+    payload.update(tests=None, executor_tests=None)
+    atomic_write_json(evidence_path, payload)
     claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
     claims._list_issue_ids = lambda label: [claim.issue_id]
     ci_recovery.adopt_legacy_starved(home, repo=home, claims=claims)
     state, restored_claim, restored = ci_recovery.load_checkpoint(path)
     assert restored.head_sha == A and restored_claim == claim
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
     assert ci_recovery.retained_checkouts(home) == {home}
 
 

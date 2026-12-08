@@ -354,6 +354,8 @@ async def observe(tmp_path, runner, **kwargs):
     return await ev.observe_evidence(
         issue=1754, attempt=4, backend=backend, branch="branch",
         checkout=tmp_path, started_at=datetime.now(UTC), base_ref="main",
+        # These scenarios isolate gate retention after a completed builder.
+        builder_complete=True,
         backend_status="completed", test_command="pytest -q", runner=runner,
         work_spec=work, compute=compute, **kwargs,
     )
@@ -712,6 +714,7 @@ async def test_real_pytest_sidecars_are_retained_and_temp_directory_removed(tmp_
     _authorize_compute(compute, tmp_path, issue=1754, attempt=4)
     result = await ev.observe_evidence(
         issue=1754, attempt=4, backend="opencode", branch="branch", checkout=tmp_path,
+        builder_complete=True,
         started_at=datetime.now(UTC), base_ref="main", backend_status="completed",
         test_command=shlex.join([sys.executable, "-m", "pytest", "-q", "test_sample.py"]),
         runner=lambda command, **kwargs: git_result(command),
@@ -780,6 +783,7 @@ async def test_compute_gate_group_writable_checkout_real_pytest_xdist(tmp_path, 
     _authorize_compute(compute, checkout, issue=1760, attempt=1)
     result = await ev.observe_evidence(
         issue=1760, attempt=1, backend="opencode", branch="branch", checkout=checkout,
+        builder_complete=True,
         started_at=datetime.now(UTC), base_ref="main", backend_status="completed",
         test_command=shlex.join([sys.executable, "-m", "pytest", "-q", "-n", "6"]),
         runner=lambda command, **kwargs: git_result(command),

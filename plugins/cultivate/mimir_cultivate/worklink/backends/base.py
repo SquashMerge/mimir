@@ -272,6 +272,9 @@ class RawResult:
     output_overflow: bool = False
     opencode_session_id: str | None = None
     retry_after_ms: int | None = None
+    builder_complete: bool = False
+    acceptance_criteria: tuple[str, ...] = ()
+    incomplete_reason: str | None = None
 
 
 class ToolBackend(Protocol):

@@ -238,6 +238,7 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
             assert not result.timed_out
             validation = ev.validate_evidence(ev.WorklinkEvidence(
                 issue=2202, attempt=1, backend="opencode", branch="branch", checkout=str(tmp_path),
+                builder_complete=True,
                 started_at="", finished_at="", files_changed=["fix.py"], diff_stat="",
                 commands=[], tests=ev.TestResult(
                     "gate", result.exit_code, lease_wait_timed_out=result.lease_wait_timed_out,

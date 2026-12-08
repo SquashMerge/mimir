@@ -1615,6 +1615,7 @@ async def test_opencode_backend_transcript_filename_contract(
         backend_status="success",
         error=None,
         opencode_session_id="ses_owned",
+        incomplete_reason="incomplete: builder ended without a completion signal; final output: done",
     )
     assert result.transcript_path is not None
     filename = result.transcript_path.name

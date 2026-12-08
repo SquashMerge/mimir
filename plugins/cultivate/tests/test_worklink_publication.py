@@ -85,7 +85,7 @@ async def test_stopped_attempt_does_not_fence_next_publication(
     assert prior["status"] == "stopped" and prior["pr_url"] is None
 
     async def interpret(order, compute_result):
-        return RawResult(0, None, "success", None)
+        return RawResult(0, None, "success", None, builder_complete=True)
 
     async def observe_evidence(**kwargs):
         evidence = WorklinkEvidence(

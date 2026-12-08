@@ -229,6 +229,8 @@ class OpenCodeBackend:
                              opencode_session_id=result.handle.opencode_session_id if result.handle else None)
 
         stdout, stderr = redact_daemon_output(result.stdout), redact_daemon_output(result.stderr)
+        from ..completion import builder_completion
+        completion = builder_completion(stdout)
         outcome = result.session_outcome
         typed_error = result.session_error or (outcome.error if outcome else None)
         blocked_reason = None
@@ -274,6 +276,9 @@ class OpenCodeBackend:
             opencode_session_id=outcome.opencode_session_id if outcome else (
                 result.handle.opencode_session_id if result.handle else None),
             retry_after_ms=retry_after,
+            builder_complete=completion.complete,
+            acceptance_criteria=completion.acceptance_criteria,
+            incomplete_reason=completion.reason or None,
         )
 
 

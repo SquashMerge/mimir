@@ -86,7 +86,16 @@ def _evidence(data: dict) -> WorklinkEvidence:
     values["commands"] = [CommandResult(**row) for row in values["commands"]]
     for key in ("tests", "executor_tests"):
         values[key] = _tests(values.get(key))
+    values["acceptance_criteria"] = tuple(values.get("acceptance_criteria", ()))
     return WorklinkEvidence(**values)
+
+
+def _restore_legacy_ci_hold(data: dict, evidence: WorklinkEvidence) -> WorklinkEvidence:
+    # Pre-completion CI holds were written after publication validation. Only
+    # these recovery paths may default a missing key, never an explicit value.
+    if "builder_complete" not in data:
+        return replace(evidence, builder_complete=True)
+    return evidence
 
 
 def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
@@ -114,6 +123,7 @@ def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, Worklink
         or not isinstance(evidence.head_sha, str) or _SHA.fullmatch(evidence.head_sha) is None
     ):
         raise ValueError("CI checkpoint identity mismatch")
+    evidence = _restore_legacy_ci_hold(data["evidence"], evidence)
     published = replace(evidence, status="completed", failure_reason=None, blocked_reason=None)
     if not validate_evidence(published).review_ready:
         raise ValueError("CI checkpoint lost its validated publication evidence")
@@ -141,12 +151,14 @@ def adopt_legacy_starved(
         if claim is None:
             raise ValueError("legacy starvation claim unavailable")
         path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
-        evidence = _evidence(json.loads(path.read_text(encoding="utf-8")))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        evidence = _evidence(data)
         match = _PR.fullmatch(evidence.pr_url or "")
         if (evidence.issue != issue_id or evidence.attempt != claim.attempt
                 or evidence.status != "ci_runner_starved" or evidence.gate_mode != "ci"
                 or not evidence.head_sha or match is None):
             raise ValueError("legacy starvation evidence identity unavailable")
+        evidence = _restore_legacy_ci_hold(data, evidence)
         state = WorklinkRunState(
             issue_id=issue_id, attempt=claim.attempt, backend=evidence.backend,
             compute_name="local_subprocess", handle_substrate="controller", handle_identifier="0",

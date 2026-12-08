@@ -15377,7 +15377,7 @@ def test_authorized_runner_closes_real_attempt_capabilities(
                 return RawResult(
                     1, order.transcript_root / "run.json", "failed", "build failed"
                 )
-            return RawResult(0, order.transcript_root / "run.json", "success", None)
+            return RawResult(0, order.transcript_root / "run.json", "success", None, builder_complete=True)
 
     backend = WorkerBackend()
     registry = BackendRegistry(WorklinkConfig())

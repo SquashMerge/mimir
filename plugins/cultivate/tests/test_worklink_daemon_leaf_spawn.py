@@ -163,6 +163,7 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
                 return await super().session_observe(handle, **kwargs)
 
         boundary = LargeToolBoundary(daemon, client, checkout)
+        boundary.text = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["fixture generated"], "pending_work": []}'
         boundary.issue_id = 441
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
@@ -510,6 +511,7 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     )
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         boundary = AdmissionBoundary(daemon, client, checkout, lost_ack=failure == "lost_ack")
+        boundary.text = 'WORKLINK_COMPLETE: {"complete": true, "acceptance_criteria": ["implementation and tests"], "pending_work": []}'
         boundary.issue_id = 441
         boundary.pause_wait = failure == "wait_cancel"
         boundary.pause_after = 1 if phase == "initial" else 2
