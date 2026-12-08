@@ -3270,9 +3270,9 @@ class WorklinkRunner:
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = False
             terminal_release()
-            if terminal_release.confirmed:
-                from .ci_recovery import checkpoint_path
-                checkpoint_path(self.home, issue_id).unlink(missing_ok=True)
+            # A refused restart is not a completed CI continuation. Retain its
+            # original checkpoint for operator reconciliation, even after the
+            # failed claim/run state has been released.
             return WorklinkRunResult(issue_id, state.attempt, "failed", reason=reason, evidence_path=evidence)
 
         if state.shim_pid is not None:

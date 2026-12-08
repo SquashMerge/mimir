@@ -144,6 +144,79 @@ def test_publication_uses_private_index_refs_and_objects(tmp_path: Path) -> None
     assert not metadata_path.exists()
 
 
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "tokened"])
+@pytest.mark.parametrize("fault", ["none", "renumbered", "missing_token", "changed_token", "null_token", "owner", "mode"])
+def test_publication_reattach_metadata_formats(tmp_path, monkeypatch, legacy, fault):
+    repo, _, branch = _repository(tmp_path)
+    publication, checkout_fd = _capture(repo, branch, tmp_path)
+    capture = publication.recovery_state()
+    metadata = publication.metadata_path
+    token_path = metadata / "identity-token"
+    publication.preserve_metadata = True
+    publication.close()
+    os.close(checkout_fd)
+    if legacy:
+        capture.pop("metadata_token")
+        token_path.unlink()  # Actual pre-upgrade metadata has no token file.
+    if fault == "renumbered":
+        old_identity = (metadata.stat().st_dev, metadata.stat().st_ino)
+        retained = metadata.with_name(metadata.name + "-old")
+        metadata.rename(retained)
+        shutil.copytree(retained, metadata)
+        assert (metadata.stat().st_dev, metadata.stat().st_ino) != old_identity
+    elif fault == "missing_token":
+        token_path.unlink(missing_ok=True)
+    elif fault == "changed_token":
+        token_path.write_text("changed")
+    elif fault == "null_token":
+        capture["metadata_token"] = None  # Present but invalid is never legacy.
+    elif fault == "mode":
+        metadata.chmod(0o750)
+    elif fault == "owner":
+        from types import SimpleNamespace
+        original_fstat = os.fstat
+        identity = metadata.stat()
+
+        def wrong_owner(fd):
+            value = original_fstat(fd)
+            if (value.st_dev, value.st_ino) == (identity.st_dev, identity.st_ino):
+                return SimpleNamespace(st_dev=value.st_dev, st_ino=value.st_ino,
+                                       st_mode=value.st_mode, st_uid=value.st_uid + 1)
+            return value
+
+        monkeypatch.setattr(safe_git_module.os, "fstat", wrong_owner)
+    refuses = fault in {"owner", "mode", "null_token"} or (
+        legacy and fault == "renumbered"
+    ) or (not legacy and fault in {"missing_token", "changed_token"})
+    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if refuses:
+            with pytest.raises((SafeGitError, OSError)):
+                ControllerGitPublication.reattach(
+                    fd, capture, branch=branch, metadata_root=tmp_path / "metadata",
+                )
+        else:
+            with ControllerGitPublication.reattach(
+                fd, capture, branch=branch, metadata_root=tmp_path / "metadata",
+            ) as restored:
+                assert restored.run("rev-parse", "HEAD", check=True).stdout.strip() == capture["initial_head"]
+                recaptured = restored.recovery_state()
+                if legacy:
+                    assert "metadata_token" not in recaptured
+                    if fault != "changed_token":
+                        assert not token_path.exists()  # No implicit migration.
+                else:
+                    assert recaptured["metadata_token"] == capture["metadata_token"]
+            # Re-checkpointing a legacy publication must remain legacy on the
+            # next restart rather than emitting a present-but-invalid token.
+            with ControllerGitPublication.reattach(
+                fd, recaptured, branch=branch, metadata_root=tmp_path / "metadata",
+            ):
+                pass
+    finally:
+        os.close(fd)
+
+
 def _reattach_refusal(tmp_path, monkeypatch, fault):
     repo, _, branch = _repository(tmp_path)
     publication, checkout_fd = _capture(repo, branch, tmp_path)
@@ -158,6 +231,11 @@ def _reattach_refusal(tmp_path, monkeypatch, fault):
         capture["metadata_path"] = str(other)
     elif fault == "branch":
         capture["branch"] = "another-attempt"
+    elif fault == "metadata_token":
+        capture["metadata_token"] = (
+            ("0" if capture["metadata_token"][0] != "0" else "1")
+            + capture["metadata_token"][1:]
+        )
     elif fault.endswith("_identity"):
         capture[fault]["inode"] += 1
     elif fault == "mode":
@@ -196,7 +274,7 @@ def _reattach_refusal(tmp_path, monkeypatch, fault):
 
 @pytest.mark.parametrize("fault", [
     "path", "branch", "checkout_identity", "git_identity", "object_identity",
-    "metadata_identity", "mode", "owner", "corrupt", "missing_index", "corrupt_index",
+    "metadata_token", "mode", "owner", "corrupt", "missing_index", "corrupt_index",
 ])
 def test_publication_reattach_refuses_changed_capture(tmp_path, monkeypatch, fault):
     _reattach_refusal(tmp_path, monkeypatch, fault)
@@ -210,9 +288,9 @@ def test_publication_reattach_refuses_changed_capture(tmp_path, monkeypatch, fau
      "False"),
     *[(f"{name}_identity",
        'GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"])',
-       "False") for name in ("checkout", "git", "object", "metadata")],
-    ("mode", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
-    ("owner", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
+       "False") for name in ("checkout", "git", "object")],
+    *[(fault, '_validate_metadata_token(metadata_fd, capture.get("metadata_token"))', "pass")
+      for fault in ("metadata_token", "mode", "owner")],
     ("corrupt", 'publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True)', "pass"),
     ("missing_index", 'os.stat("index", dir_fd=metadata_fd, follow_symlinks=False)', "pass"),
     ("corrupt_index", 'publication.run("ls-files", "--stage", check=True)', "pass"),
