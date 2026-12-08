@@ -419,10 +419,12 @@ async def test_selected_provider_observes_gate_through_authorized_compute(
     compute.wait = wait
     compute.cleanup = cleanup
     monkeypatch.setattr(provider_evidence, "_run", forbidden)
+    # Isolate gate observation from the independent builder-completion check.
     result = await observe_evidence(
         issue=1949, attempt=1, backend="opencode", branch="feature/1949",
         checkout=tmp_path, started_at=datetime.now(UTC), base_ref="main",
         backend_status="completed", test_command="pytest -q", safe_git=GitObservation(),
+        builder_complete=True,
         compute=compute,
         work_spec=WorkSpec(
             issue_id=1949, attempt=1, repo_url="repo", base_ref="main",
