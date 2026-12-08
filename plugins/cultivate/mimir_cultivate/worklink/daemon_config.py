@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 from uuid import UUID
 
+from mimir._reasoning_effort import EFFORT_LEVELS
 from mimir.otel_credentials import is_sensitive_otlp_env, sensitive_otlp_endpoint
 from mimir.worklink_daemon_activation import DAEMON_PATH
 
@@ -26,6 +27,47 @@ TelemetryState = Literal["off", "metrics_only", "content_on", "disabled_sensitiv
 
 class DaemonConfigError(ValueError):
     """Invalid policy input, with a fixed credential-free diagnostic."""
+
+
+# Closed inventory from opencode2-feature-factory@0.14.3/plugin/agents.js and
+# feature-factory@0.14.3/agents/*.md. Review alongside the adapter pin.
+FACTORY_PROFILE_KEYS = frozenset({
+    "feature-factory", "run-orchestrator", "story-reader", "story-writer",
+    "codebase-researcher", "design-interpreter", "spec-writer", "work-decomposer",
+    "work-reviewer", "test-verifier", "implementation-validator",
+    "backend-builder", "frontend-builder",
+    "story", "research", "design", "planning", "reviewer", "test", "builder", "default",
+})
+FACTORY_PROFILE_VARIANTS = frozenset().union(*EFFORT_LEVELS.values())
+_PROFILE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_./:-]*")
+
+
+def parse_factory_profiles(value: object) -> dict[str, dict[str, str]]:
+    """Validate operator profiles, never interpreting substitutions or paths."""
+    label = "worklink opencode.factory_profiles"
+    if not isinstance(value, Mapping):
+        raise DaemonConfigError(f"{label} must be a mapping")
+    result = {}
+    for key, profile in value.items():
+        if not isinstance(key, str) or key not in FACTORY_PROFILE_KEYS:
+            raise DaemonConfigError(f"{label} has an unknown agent or role; choose from "
+                                    + ", ".join(sorted(FACTORY_PROFILE_KEYS)))
+        entry = f"{label}.{key}"
+        if not isinstance(profile, Mapping):
+            raise DaemonConfigError(f"{entry} must be a mapping")
+        if set(profile) - {"model", "variant"}:
+            raise DaemonConfigError(f"{entry} accepts only model and variant")
+        if "model" in profile and (
+            not isinstance(profile["model"], str) or not _PROFILE_MODEL.fullmatch(profile["model"])
+        ):
+            raise DaemonConfigError(f"{entry}.model must be a literal provider/model string")
+        if "variant" in profile and (
+            not isinstance(profile["variant"], str) or profile["variant"] not in FACTORY_PROFILE_VARIANTS
+        ):
+            raise DaemonConfigError(f"{entry}.variant must be one of "
+                                    + ", ".join(sorted(FACTORY_PROFILE_VARIANTS)))
+        result[key] = dict(profile)
+    return result
 
 
 #: Backstop for one executor session helper (observe, cancel, release, create).
@@ -247,11 +289,13 @@ def deployment_model(environ: Mapping[str, object]) -> dict[str, str] | None:
 def daemon_configuration(
     environ: Mapping[str, object], credentials: PublishingCredentials,
     *, model: Mapping[str, str] | None = None,
+    factory_profiles: Mapping[str, Mapping[str, str]] | None = None,
 ) -> DaemonConfiguration:
     """Generate the two pinned plugin entries, with no OTLP carriers in output.
 
     ``model`` (from ``deployment_model``) becomes the feature-factory adapter's
-    ``profile`` model (each agent keeps its declared effort as the variant) and
+    ``profile`` model (each agent keeps its declared effort unless overridden by
+    an operator ``factory_profiles`` entry) and
     the daemon's default ``model``. The adapter ignores
     an agent's ``model: sonnet`` tier and selects only from its profiles, so
     without one every specialist falls back to the daemon default. With no
@@ -294,4 +338,8 @@ def daemon_configuration(
         # and the drivers' "xhigh" into one setting.
         factory["options"] = {"profile": {"model": f"{provider}/{name}"}}
         config["model"] = {"providerID": provider, "model": name, **({"variant": variant} if variant else {})}
+    if factory_profiles is not None:
+        profiles = parse_factory_profiles(factory_profiles)
+        if profiles:
+            factory.setdefault("options", {})["profiles"] = profiles
     return DaemonConfiguration(config, state, explanation)

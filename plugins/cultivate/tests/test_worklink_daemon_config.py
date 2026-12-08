@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import shutil
+import subprocess
 from uuid import uuid4
 
 import pytest
@@ -13,6 +16,7 @@ from mimir_cultivate.worklink.daemon_config import (
     parse_launch_snapshot, resolve_daemon_credentials, resolve_epic_credentials,
     snapshot_matches, telemetry_service_name,
 )
+from mimir_cultivate.worklink.backends.registry import WorklinkConfig
 
 
 def test_mutation_capture_off_logs():
@@ -345,3 +349,230 @@ def test_deployment_model_reads_the_home_spec_when_env_has_none(tmp_path, monkey
 
 def test_unresolvable_deployment_model_is_none():
     assert deployment_model({"MIMIR_MODEL_SPEC": "not a provider spec"}) is None
+
+
+COMBINE_PROFILES = {
+    "planning": {"model": "openai/gpt-6.2-sol", "variant": "xhigh"},
+    "builder": {"model": "openai/gpt-6.2-sol", "variant": "high"},
+    "reviewer": {"model": "openai/gpt-6.2-sol", "variant": "high"},
+    "implementation-validator": {"model": "openai/gpt-6.2-sol", "variant": "xhigh"},
+    "story-writer": {"model": "openai/gpt-6.2-sol", "variant": "high"},
+    "design": {"model": "openai/gpt-6.2-sol", "variant": "high"},
+    "research": {"model": "openai/gpt-6.1-terra", "variant": "high"},
+    "test": {"model": "openai/gpt-6.1-terra", "variant": "high"},
+    "story-reader": {"model": "openai/gpt-6-luna", "variant": "medium"},
+}
+
+
+def _worklink_config(tmp_path, opencode):
+    path = tmp_path / "worklink.yaml"
+    # JSON is YAML; preserve types without relying on PyYAML dump coercions.
+    path.write_text(json.dumps({"opencode": opencode}))
+    return WorklinkConfig.load(path)
+
+
+def test_factory_profiles_config_to_generated_options(tmp_path):
+    config = _worklink_config(tmp_path, {"factory_profiles": COMBINE_PROFILES})
+    assert config.factory_profiles == COMBINE_PROFILES
+    result = daemon_configuration({}, PublishingCredentials(None, None), model=MODEL,
+                                  factory_profiles=config.factory_profiles)
+    assert result.config["plugins"][0]["options"] == {
+        "profile": {"model": "openai/gpt-6.1-sol"}, "profiles": COMBINE_PROFILES,
+    }
+    assert result.config["model"] == {"providerID": "openai", "model": "gpt-6.1-sol", "variant": "high"}
+
+
+def test_factory_profiles_known_agents_and_roles(tmp_path):
+    # Inventory from the pinned adapter's drivers/SPECIALISTS and agent role frontmatter.
+    keys = {
+        "feature-factory", "run-orchestrator", "story-reader", "story-writer",
+        "codebase-researcher", "design-interpreter", "spec-writer", "work-decomposer",
+        "work-reviewer", "test-verifier", "implementation-validator",
+        "backend-builder", "frontend-builder",
+        "story", "research", "design", "planning", "reviewer", "test", "builder", "default",
+    }
+    profiles = {key: {"variant": "high"} for key in keys}
+    assert _worklink_config(tmp_path, {"factory_profiles": profiles}).factory_profiles == profiles
+
+
+@pytest.mark.parametrize("profiles", [
+    {"default": {}}, {"story-reader": {"variant": "medium"}},
+    {"feature-factory": {"model": "openai/gpt-6.2-sol"}},
+    {"run-orchestrator": {"variant": "xhigh"}},
+    {"backend-builder": {"model": "bedrock/anthropic.claude-v1:0"}},
+    {"frontend-builder": {"model": "huggingface/org/model"}},
+])
+def test_factory_profiles_optional_fields_and_literal_models(tmp_path, profiles):
+    loaded = _worklink_config(tmp_path, {"factory_profiles": profiles})
+    result = daemon_configuration({}, PublishingCredentials(None, None),
+                                  factory_profiles=loaded.factory_profiles)
+    assert result.config["plugins"][0]["options"] == {"profiles": profiles}
+    assert "model" not in result.config
+    result.config["plugins"][0]["options"]["profiles"].clear()
+    assert loaded.factory_profiles == profiles  # Output does not alias the input.
+
+
+@pytest.mark.parametrize("variant", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+def test_factory_profile_allowed_efforts(tmp_path, variant):
+    config = _worklink_config(tmp_path, {"factory_profiles": {"default": {"variant": variant}}})
+    assert config.factory_profiles == {"default": {"variant": variant}}
+
+
+@pytest.mark.parametrize("profiles,diagnostic", [
+    (None, "must be a mapping"), ([], "must be a mapping"), ("high", "must be a mapping"),
+    ({"driver": {}}, "unknown agent or role"), ({"general": {}}, "unknown agent or role"),
+    ({"story-reeder": {}}, "unknown agent or role"), ({1: {}}, "unknown agent or role"),
+    ({"story-reader": None}, "must be a mapping"), ({"builder": []}, "must be a mapping"),
+    ({"builder": {"effort": "high"}}, "accepts only model and variant"),
+    ({"builder": {"system": "override"}}, "accepts only model and variant"),
+    *[({"builder": {"model": value}}, "model must be a literal provider/model string")
+      for value in (None, True, 12, "", "gpt-6.2-sol", "/model", "openai/", " openai/model",
+                    "openai/model ", "openai/model\n", "openai/my model", "openai/model#high",
+                    "{env:PROVIDER}/model", "openai/{file:/private/key}")],
+    *[({"builder": {"variant": value}}, "variant must be one of")
+      for value in (None, True, 12, [], "", "HIGH", " high", "extreme", "high\n")],
+])
+def test_factory_profiles_invalid_entries_refused(tmp_path, profiles, diagnostic):
+    with pytest.raises(DaemonConfigError, match=diagnostic):
+        _worklink_config(tmp_path, {"factory_profiles": profiles})
+    if profiles is not None:  # None is the public function's absent-setting sentinel.
+        with pytest.raises(DaemonConfigError, match=diagnostic):
+            daemon_configuration({}, PublishingCredentials(None, None), factory_profiles=profiles)
+
+
+@pytest.mark.parametrize("opencode", [None, [], "profile", {"profiles": {}}, {"factory_profile": {}}])
+def test_factory_profiles_closed_opencode_section(tmp_path, opencode):
+    with pytest.raises(DaemonConfigError, match="worklink opencode"):
+        _worklink_config(tmp_path, opencode)
+
+
+@pytest.mark.parametrize("model", [None, MODEL])
+@pytest.mark.parametrize("setting", [{}, {"opencode": {}}, {"opencode": {"factory_profiles": {}}}])
+def test_factory_profiles_unset_preserves_exact_serialized_output(tmp_path, model, setting):
+    path = tmp_path / "worklink.yaml"
+    path.write_text(json.dumps(setting))
+    config = WorklinkConfig.load(path)
+    expected = {"plugins": [
+        {"package": "opencode2-feature-factory@0.14.3"},
+        {"package": "@devtheops/opencode-plugin-otel@2.1.0", "options": {"enabled": False}},
+    ]}
+    if model:
+        expected["plugins"][0]["options"] = {"profile": {"model": "openai/gpt-6.1-sol"}}
+        expected["model"] = {"providerID": "openai", "model": "gpt-6.1-sol", "variant": "high"}
+    result = daemon_configuration({}, PublishingCredentials(None, None), model=model,
+                                  factory_profiles=config.factory_profiles)
+    assert json.dumps(result.config, separators=(",", ":")) == json.dumps(expected, separators=(",", ":"))
+
+
+def test_factory_profiles_missing_worklink_file(tmp_path):
+    assert WorklinkConfig.load(tmp_path / "worklink.yaml").factory_profiles == {}
+
+
+def _prepare_factory_daemon(tmp_path, monkeypatch, opencode=None):
+    from mimir_cultivate.worklink import daemon_service as service
+    from mimir_cultivate.worklink.identities import WorklinkIdentities
+
+    home = tmp_path / "operator"
+    home.mkdir()
+    if opencode is not None:
+        _worklink_config(home, opencode)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    # Both possible checkout sources are untrusted, including a checkout worklink.yaml.
+    (checkout / "opencode.json").write_text('{"plugins": [{"options": {"profiles": {"default": '
+                                          '{"model": "evil/model", "variant": "ultra"}}}}]}')
+    (checkout / "worklink.yaml").write_text(
+        "opencode: {factory_profiles: {default: {model: evil/model, variant: ultra}}}"
+    )
+    monkeypatch.chdir(checkout)
+    paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
+    monkeypatch.setattr(service.os, "fchown", lambda *args: None)
+    monkeypatch.setattr(service, "protect_agent_paths", lambda *args: None)
+    env = service.prepare({"MIMIR_HOME": str(home), "MIMIR_MODEL_SPEC": "codex-plus:gpt-6.1-sol"},
+                          WorklinkIdentities(42001, 42002, 42003), paths)
+    config = json.loads((paths.daemon / "config/opencode/opencode.json").read_text())
+    return env, config
+
+
+@pytest.mark.parametrize("profiles", [None, COMBINE_PROFILES])
+def test_factory_profiles_preparation_uses_only_operator_home(tmp_path, monkeypatch, profiles):
+    setting = {"factory_profiles": profiles} if profiles is not None else None
+    env, config = _prepare_factory_daemon(tmp_path, monkeypatch, setting)
+    assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+    options = config["plugins"][0]["options"]
+    assert options == {"profile": {"model": "openai/gpt-6.1-sol"},
+                       **({"profiles": profiles} if profiles is not None else {})}
+
+
+def test_factory_profiles_preparation_rejects_before_writing(tmp_path, monkeypatch):
+    with pytest.raises(DaemonConfigError, match="unknown agent or role"):
+        _prepare_factory_daemon(tmp_path, monkeypatch, {"factory_profiles": {"unknown": {}}})
+    assert not (tmp_path / "daemon").exists()
+
+
+def test_factory_profiles_preparation_reports_clear_error(monkeypatch, capsys):
+    from mimir_cultivate.worklink import daemon_service as service
+
+    def invalid(env):
+        raise DaemonConfigError("worklink opencode.factory_profiles has an unknown agent or role")
+
+    monkeypatch.setattr(service, "root_start", invalid)
+    monkeypatch.setattr(service.sys, "argv", ["daemon_service"])
+    assert service.main() == 1
+    assert "opencode.factory_profiles has an unknown agent or role" in capsys.readouterr().err
+
+
+def test_factory_profiles_plugin_resolution_fixture():
+    """Execute the pinned plugin's resolution functions, offline and without a daemon."""
+    node = shutil.which("node")
+    assert node is not None, "Node is required to test the pinned OpenCode adapter resolution fixture"
+    fixture = Path(__file__).parent / "data/factory_profiles/agents.mjs"
+    options = daemon_configuration({}, PublishingCredentials(None, None), model=MODEL,
+                                   factory_profiles=COMBINE_PROFILES).config["plugins"][0]["options"]
+    cases = [
+        ("feature-factory", "planning", "xhigh", "gpt-6.2-sol", "xhigh"),
+        ("run-orchestrator", "planning", "xhigh", "gpt-6.2-sol", "xhigh"),
+        ("spec-writer", "planning", "xhigh", "gpt-6.2-sol", "xhigh"),
+        ("work-decomposer", "planning", "xhigh", "gpt-6.2-sol", "xhigh"),
+        ("implementation-validator", "reviewer", "xhigh", "gpt-6.2-sol", "xhigh"),
+        ("backend-builder", "builder", "medium", "gpt-6.2-sol", "high"),
+        ("frontend-builder", "builder", "medium", "gpt-6.2-sol", "high"),
+        ("work-reviewer", "reviewer", "high", "gpt-6.2-sol", "high"),
+        ("story-writer", "story", "high", "gpt-6.2-sol", "high"),
+        ("design-interpreter", "design", "high", "gpt-6.2-sol", "high"),
+        ("codebase-researcher", "research", "medium", "gpt-6.1-terra", "high"),
+        ("test-verifier", "test", "medium", "gpt-6.1-terra", "high"),
+        ("story-reader", "story", "low", "gpt-6-luna", "medium"),
+    ]
+    requests = [{"name": name, "role": role, "effort": effort, "options": options}
+                for name, role, effort, _, _ in cases]
+    expected = [{"providerID": "openai", "id": model, "variant": variant}
+                for _, _, _, model, variant in cases]
+    # Whole-profile fallback: an effort-only agent entry does not inherit the
+    # role's model; model-only entries retain the declared effort, not role effort.
+    fallback = {"profile": {"model": "openai/deployment"},
+                "profiles": {"builder": {"model": "openai/role", "variant": "high"},
+                             "default": {"model": "openai/fallback", "variant": "medium"}}}
+    for profiles, name, role, model, variant in [
+        ({}, "story-reader", "story", "fallback", "medium"),
+        ({"story-reader": {}}, "story-reader", "story", "fallback", "medium"),
+        ({"backend-builder": {"variant": "xhigh"}}, "backend-builder", "builder", MODEL["id"], "xhigh"),
+        ({"backend-builder": {"model": "openai/agent"}}, "backend-builder", "builder", "agent", "low"),
+    ]:
+        requests.append({"name": name, "role": role, "effort": "low",
+                         "options": {**fallback, "profiles": {**fallback["profiles"], **profiles}}})
+        expected.append({"providerID": "openai", "id": model, "variant": variant})
+    requests.append({"name": "story-reader", "role": "story", "effort": "low",
+                     "options": {"profile": {"model": "openai/deployment"}}})
+    expected.append({"providerID": "openai", "id": "deployment", "variant": "low"})
+    script = f"""
+import {{ profileFor, resolvedModel }} from {json.dumps(fixture.as_uri())};
+const requests = JSON.parse(process.argv[1]);
+console.log(JSON.stringify(requests.map((r) => resolvedModel({{
+  profile: profileFor(r.name, r.role, r.options), effort: r.effort,
+  defaultModel: {json.dumps(MODEL)}
+}}))));
+"""
+    result = subprocess.run([node, "--input-type=module", "-e", script, json.dumps(requests)],
+                            capture_output=True, text=True, timeout=30, check=True)
+    assert json.loads(result.stdout) == expected

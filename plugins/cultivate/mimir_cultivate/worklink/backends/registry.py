@@ -14,6 +14,7 @@ import yaml
 
 from ...tracker.config import TrackerConfig, parse_tracker_config
 from ..tool_pins import ToolPin
+from ..daemon_config import DaemonConfigError, parse_factory_profiles
 from ..claims import DEFAULT_MAX_CLAIM_ATTEMPTS
 from ..compute import (
     ComputeBackend,
@@ -277,6 +278,7 @@ class WorklinkConfig:
     publication: WorklinkPublication = field(default_factory=WorklinkPublication)
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     operator_overrides: Mapping[str, Any] = field(default_factory=dict)
+    factory_profiles: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "WorklinkConfig":
@@ -309,6 +311,12 @@ class WorklinkConfig:
 
     @classmethod
     def _from_data(cls, path: Path, data: dict[str, Any], *, strict: bool = False) -> "WorklinkConfig":
+        opencode = data.get("opencode", {})
+        if not isinstance(opencode, dict):
+            raise DaemonConfigError("worklink opencode must be a mapping")
+        if set(opencode) - {"factory_profiles"}:
+            raise DaemonConfigError("worklink opencode accepts only factory_profiles")
+        factory_profiles = parse_factory_profiles(opencode.get("factory_profiles", {}))
         publication_data = data.get("publication", {})
         if not isinstance(publication_data, dict):
             raise ValueError("worklink publication must be a mapping")
@@ -477,6 +485,7 @@ class WorklinkConfig:
             tool_pins=tool_pins,
             publication=publication,
             tracker=tracker,
+            factory_profiles=factory_profiles,
         )
 
     def select_compute_backend_name(
