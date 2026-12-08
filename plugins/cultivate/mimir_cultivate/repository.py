@@ -12,13 +12,14 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Iterable
+from typing import Annotated, Any, AsyncIterator, Iterable, Mapping
 
 import yaml
 
 from mimir._paths import live_loader_path_allowed
 from mimir._provider_errors import TransientTransportError
 from .oom import OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
+from .project_tools import is_project_tool_export, read_project_tool_env
 
 
 @dataclass(frozen=True)
@@ -220,24 +221,31 @@ def _parse_absolute_root(value: Any, label: str) -> Path:
     return root.resolve()
 
 
-def _parse_command_env(value: Any, label: str) -> tuple[tuple[str, str], ...]:
-    if not isinstance(value, dict) or any(
-        not isinstance(key, str)
-        or key not in _TEST_LEG_ENV_NAMES | _RUST_TEST_LEG_ENV_NAMES
-        or (key in _TEST_LEG_ENV_NAMES and (
-            not isinstance(item, str) or _TEST_LEG_ENV_VALUE.fullmatch(item) is None))
-        for key, item in value.items()
-    ):
-        raise ValueError(f"{label} contains a disallowed name or value")
+def _parse_command_env(value: Any, label: str, *,
+                       project_tool_env: Mapping[str, str] | None = None) -> tuple[tuple[str, str], ...]:
     from .worklink.backends.opencode import validate_test_env
 
+    exports = project_tool_env or {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} contains a disallowed name or value")
+    for key, item in value.items():
+        if key in exports:
+            allowed = is_project_tool_export(key, item, exports)
+        else:
+            allowed = key in _RUST_TEST_LEG_ENV_NAMES or (
+                key in _TEST_LEG_ENV_NAMES and isinstance(item, str)
+                and _TEST_LEG_ENV_VALUE.fullmatch(item) is not None
+            )
+        if not allowed:
+            raise ValueError(f"{label} contains a disallowed name or value")
     validate_test_env({key: item for key, item in value.items()
-                       if key in _RUST_TEST_LEG_ENV_NAMES})
+                       if key in _RUST_TEST_LEG_ENV_NAMES}, exports)
     return tuple(value.items())
 
 
 def _parse_test_suites(
     value: Any, label: str, test_command: str | None,
+    *, project_tool_env: Mapping[str, str] | None = None,
 ) -> tuple[RepositoryTestSuite, ...]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be a list")
@@ -296,7 +304,8 @@ def _parse_test_suites(
                         shlex.split(leg_command, posix=True)
                     except ValueError as exc:
                         raise ValueError(f"{leg_label}.command must be a shell-free command") from exc
-                leg_env = _parse_command_env(entry.get("env", {}), f"{leg_label}.env")
+                leg_env = _parse_command_env(entry.get("env", {}), f"{leg_label}.env",
+                                             project_tool_env=project_tool_env)
                 paths = entry.get("default_paths", [])
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError(f"{leg_label}.default_paths must be a list of paths")
@@ -399,6 +408,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
             raise ValueError(f"{label}.quick_gate_command requires ci mode and a non-empty string")
         test_suites = _parse_test_suites(
             item.get("test_suites", []), f"{label}.test_suites", test_command,
+            project_tool_env=read_project_tool_env(slug),
         )
         review_tests = item.get("review_tests", "targeted" if test_suites else "full")
         if review_tests not in ("targeted", "full", "none") or not isinstance(review_tests, str):
@@ -6839,6 +6849,7 @@ def _configured_command(
                 execution_started=False,
             )
         chosen = matches[0]
+        project_tool_env = read_project_tool_env(repo_slug)
         if not legacy and chosen in record.test_suites:
             source = "repository"
     except ProjectTestRefusal:
@@ -6871,14 +6882,16 @@ def _configured_command(
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
     resolved_legs = tuple(
         replace(
-            _resolve_test_leg(leg, root, env, selectors, legacy, source),
+            _resolve_test_leg(leg, root, env, selectors, legacy, source,
+                              project_tool_env=project_tool_env),
             tier=chosen.tier, timeout_s=chosen.timeout_s, ci_gated=chosen.ci_gated,
         )
         for leg in configured_legs
     )
     setup = tuple(
         replace(
-            _resolve_test_leg(step, root, env, (), legacy, source),
+            _resolve_test_leg(step, root, env, (), legacy, source,
+                              project_tool_env=project_tool_env),
             is_setup=True, tier=chosen.tier, ci_gated=chosen.ci_gated,
         )
         for step in chosen.setup
@@ -6891,6 +6904,7 @@ def _configured_command(
 def _resolve_test_leg(
     leg: RepositoryTestLeg, root: Path | None, base_env: dict[str, str],
     selectors: tuple[str, ...], legacy: bool, source: str,
+    *, project_tool_env: Mapping[str, str] | None = None,
 ) -> _ResolvedTestLeg:
     try:
         words = shlex.split(leg.command, posix=True)
@@ -6972,6 +6986,8 @@ def _resolve_test_leg(
     if _rust_test_leg(tuple(words), dict(leg.env)):
         leg_env.update(_deployment_sccache_env())
     leg_env.update(leg.env)
+    if project_tool_env:
+        leg_env.update(project_tool_env)
     # rustup dispatches by argv[0]. Validate the resolved target above, but keep
     # the cargo proxy name for fixed-PATH/absolute invocations (never relax the
     # checkout-containment rule for repository-relative runners).
@@ -8035,7 +8051,7 @@ class RepoProjectTests:
             if Path(command[0]).name == "uv":
                 # Disable ambient uv config above the fd-entered checkout.
                 environment["UV_NO_CONFIG"] = "1"
-                environment["UV_CACHE_DIR"] = f'{environment["XDG_CACHE_HOME"]}/uv'
+                environment.setdefault("UV_CACHE_DIR", f'{environment["XDG_CACHE_HOME"]}/uv')
             if leased:
                 environment.setdefault("MIMIR_HEAVY_TIER", "medium")
                 environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))
@@ -10075,7 +10091,9 @@ async def _exec_in_lease(
         suite_timeouts.append(record.test_timeout_s)
     limit = min(timeout_s, max(suite_timeouts, default=_TIMEOUT_SECONDS))
     config = WorklinkConfig.load(Path(home) / "worklink.yaml")
-    toolchain = dict(config.backend_settings.get("opencode", {}).get("test_env", {}))
+    exports = config.project_tool_env
+    toolchain = {name: path for name, path in config.backend_settings.get("opencode", {}).get("test_env", {}).items()
+                 if name not in exports}
     from .worklink.backends.opencode import validate_test_env
 
     validate_test_env(toolchain)

@@ -1310,6 +1310,8 @@ def setup_environment(tmp_path, monkeypatch):
 
     def request(url, token):
         state['requests'].append(url)
+        if '/releases/tags/' in url:
+            return state['release_request'](url, token)
         response = snapshot_response(url, state['repository_files'], sha=state['sha'],
                                      modes=state.get('repository_modes'))
         if response is not None:
@@ -3505,6 +3507,7 @@ def test_verification_requires_current_binding_pollers_and_new_reply(tmp_path, m
     reads = []
     exec_calls = []
     from mimir_cultivate.worklink import worker_client
+    from mimir_cultivate.worklink.backends.registry import WorklinkConfig
 
     async def verify_executor_identity():
         errors = {
@@ -3539,7 +3542,7 @@ def test_verification_requires_current_binding_pollers_and_new_reply(tmp_path, m
             return json.dumps({'ok': all(pending[name] == 'ok' for name in ('binary', 'auth', 'model')),
                                'daemon_enabled': True})
         if installer._TOOLCHAIN_ENV_PROBE in argv:
-            return json.dumps(installer.toolchain_probe_environment(SimpleNamespace(backend_settings={})))
+            return json.dumps(installer.toolchain_probe_environment(WorklinkConfig()))
         if installer._TOOLCHAIN_WORKER_PROBE in argv:
             assert argv[:10] == ["docker", "compose", "exec", "-T", "-u", "worklink",
                                  "-w", "/tmp", "agent", "/usr/local/bin/python"]

@@ -34,7 +34,7 @@ shell splitting, pipes or redirections. A shell-looking argument stays an argume
 ### npm
 
 Allowed keys: `kind`, `package`, `version`, `integrity`, `name`, `bin`,
-`version_args`.
+`version_args`, `env`.
 
 - Required `kind = "npm"`, public lowercase `package` (optionally `@scope/name`),
   exact SemVer `version` (prerelease/build suffix allowed), and `integrity`.
@@ -81,7 +81,7 @@ dependency transport. No new transitive-pin requirement is imposed.
 
 ### rustup-component
 
-Allowed keys: `kind`, `name`, `version_args`. Required
+Allowed keys: `kind`, `name`, `version_args`, `env`. Required
 `kind = "rustup-component"` and `name` identify the component and logical tool.
 It inherits the exact deployment Rust toolchain; there is no independent
 version or digest field. Node/Python deployments reject it before writes/builds.
@@ -119,7 +119,7 @@ Unrelated occupants in any other collision directory still fail.
 ### uv-tool
 
 Allowed keys: `kind`, `package`, `version`, `hashes`, `dependency`, `name`,
-`bin`, `version_args`.
+`bin`, `version_args`, `env`.
 
 - Required `kind = "uv-tool"`, Python distribution `package`, exact `version`,
   and nonempty unique `hashes = ["sha256:<64-lowercase-hex>", ...]`.
@@ -178,10 +178,27 @@ not inferred from a different host uv or a flag probe.
 
 ### archive or raw release binary
 
-Allowed keys: `kind`, `name`, `url`, `sha256`, `bin`, `strip_components`,
-`version_args`. Required `kind = "archive"`, `name` (also exported command),
-credential-free HTTPS `url`, lowercase 64-hex `sha256`, and `bin`.
+Allowed keys: `kind`, `name`, `url`, `sha256`, `targets`, `bin`, `strip_components`,
+`version_args`, `env`. Required: `kind = "archive"`, `name` (also the command), `bin`,
+and either a single source (`url` and `sha256`) or a `targets` table.
 `strip_components` defaults to integer 0, range 0..16.
+
+Each source requires a credential-free HTTPS `url` and a lowercase 64-hex `sha256`.
+For platform-specific releases, use `[tool.targets.aarch64-unknown-linux-gnu]`
+for `linux/arm64` and `[tool.targets.x86_64-unknown-linux-gnu]` for `linux/amd64`.
+Each table has its own URL and digest. Include an entry for every image platform
+you deploy to; setup fails if the selected image has no entry. A `targets`
+table cannot be combined with top-level `url` or `sha256`.
+
+For `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` URLs in
+the declaring repository, setup fetches the selected asset with its existing
+GitHub token (Contents access), including for private repositories. It verifies
+the declared digest on the host and stages the asset in the deployment's Docker
+context. The image installer rechecks the digest and installs it offline.
+The token is sent only to GitHub's API and is never passed to redirects, the
+build context or the image. Other URLs are still downloaded anonymously during
+the image build. Keep the private deployment directory and image private if the
+release bytes are private.
 
 `bin = "."` selects the verified downloaded file itself. Stripping must be
 omitted or 0. Nonempty bytes are installed directly as
@@ -242,6 +259,21 @@ Directories become 0755; regular files 0755 if source-executable, otherwise 0644
 with no special/write bits. The selected bin may be a contained symlink but
 must resolve to a regular file; that real target is set 0755 through its
 validated no-follow path. Seal/publish the layout before aliases.
+
+## Export a tool path to tests
+
+Any tool can declare an optional `env`, such as `env = "PROJECT_DRIVER_BIN"`.
+The name must be unique and match `^[A-Z][A-Z0-9_]{0,63}_(BIN|DIR)$`.
+Names beginning with `LD_`, `DYLD_`, `MIMIR_`, `GIT_`, `SSH_`, `GH_`, `GITHUB_`,
+`PYTHON`, `NODE_`, `NPM_`, `CARGO_` or `RUST` are reserved.
+
+Setup derives the value from the installed command (for example,
+`/usr/local/bin/project-driver`) and records it in the deployment manifest and
+image. OpenCode builder tests and every `repo_test` leg for the declaring
+repository receive the recorded value automatically. If you explicitly list
+one of these names in `backends.opencode.test_env` or a `repo_test` leg's
+`env`, its value must match the image record exactly. Both suffixes export the
+command path. No path is read from the declaration or a checkout.
 
 ## Download, ownership and command collisions
 
@@ -325,8 +357,10 @@ The placeholders above are explanatory, not a valid deployment record.
 `tools` contains normalized typed entries in declaration order, including
 commands, version arguments, hashes/closure and effective Rust toolchain/uv
 interpreter where applicable. Absent declaration means null hash/empty tools;
-present-empty means actual hash/empty tools. Legacy missing records are accepted
-without force, but never become installation authority: setup always fetches fresh.
+present-empty means actual hash/empty tools. When tools declare `env`,
+`project_tool_env` also records each exported name and its installed command
+path. Legacy missing records are accepted without force, but never become
+installation authority: setup always fetches fresh.
 
 Re-run setup against the same deployment after committing a reviewed declaration:
 
@@ -342,8 +376,9 @@ instructions/labels, so even comments invalidate the tools cache. Present-empty
 emits a hash label only; absence emits no extra instructions/prerequisites/probe
 and preserves historical rendering. Removing a declaration rebuilds from the
 root image rather than uninstalling from an old tools image.
-Immediate and saved builds share the Dockerfile with embedded installer/JSON;
-no extra COPY/context resource is needed. Existing layer tag recognition,
+Immediate and saved builds share the Dockerfile, installer, normalized payload
+and any verified release-asset files. Saved builds can reuse the staged bytes
+without a token, and setup removes assets no longer referenced. Existing layer tag recognition,
 generated-file hashes/ownership, operator-edit protection and no-force upgrades
 remain intact. Built-in nextest/uv/sccache pins, sccache overrides/opt-out and
 browser-cache persistence are not changed.

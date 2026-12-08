@@ -1070,6 +1070,7 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
                         credentials: dict[str, str]) -> dict[str, str]:
     from mimir.otel_credentials import is_sensitive_otlp_env
     from ..contained_execution import heavy_lock_environment
+    from ..project_tools import is_project_tool_export, read_project_tool_env
     from .compute import _validate_dynamic_worker_name, _validate_worker_value
     from .network_environment import network_retry_environment
     from .pytest_environment import pytest_session_environment
@@ -1085,7 +1086,13 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
         "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(home),
         "TMPDIR": str(home / "tmp"), "MIMIR_WORKLINK_GATE": "1", "MIMIR_SPAWN_DEPTH": "1",
     }
+    exports = read_project_tool_env()
     for name, value in pass_env.items():
+        if name in exports:
+            if not is_project_tool_export(name, value, exports):
+                raise ValueError("session pass_env differs from the installed project tool path")
+            environment[name] = value
+            continue
         _validate_dynamic_worker_name(name)
         _validate_worker_value(name, value)
         for candidate in re.findall(r"/[^\s,;:]+", value):

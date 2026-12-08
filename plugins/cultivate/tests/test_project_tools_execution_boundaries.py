@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 import yaml
 
 from mimir import worklink_daemon_activation as activation
-from mimir_cultivate import repository
+from mimir_cultivate import project_tools, repository
 from mimir_cultivate.contained_execution import CollectedExecutionResult
 from mimir_cultivate.worklink import (
     compute, daemon_service, daemon_sessions, evidence, worker_client, worker_exec,
@@ -334,6 +335,24 @@ def test_executor_assigns_isolated_home(tmp_path, monkeypatch, poisoned_environm
             worker_exec._exited.discard(identifier)
     assert len(seen) == 2
     assert seen[0] != seen[1]
+
+
+def test_compute_requires_installed_project_tool_export_path(tmp_path, monkeypatch):
+    name = "PROJECT_DRIVER_BIN"
+    installed = "/usr/local/bin/fixture-driver"
+    record = tmp_path / "installed-env.json"
+    record.write_text(json.dumps({"repository": "fixture/project", "env": {name: installed}}))
+    monkeypatch.setattr(project_tools, "PROJECT_TOOL_ENV_FILE", record)
+    spec = compute.WorkSpec(
+        41, 1, "https://github.com/fixture/project", "main", "branch", "prompt",
+        None, "fixture-test", "opencode", 30,
+        env={name: installed}, backend_config={"pass_env": (name,)},
+    )
+    assert compute._enabled_child_env(spec, "fixture-worker")[name] == installed
+
+    mismatched = replace(spec, env={name: "/usr/local/bin/other-driver"})
+    with pytest.raises(compute.ComputeLaunchError, match="differs from the installed project tool path"):
+        compute._enabled_child_env(mismatched, "fixture-worker")
 
 
 @pytest.mark.asyncio

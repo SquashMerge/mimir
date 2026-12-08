@@ -4662,6 +4662,47 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
             assert environment.get("SCCACHE_DIR") == ("/explicit-cache" if index == 2 else None)
 
 
+@pytest.mark.asyncio
+async def test_repo_test_project_tool_export_reaches_every_leg_env(tmp_path, monkeypatch):
+    from mimir_cultivate import project_tools
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
+    name, path = "EXAMPLE_DRIVER_BIN", "/usr/local/bin/example-driver"
+    image_record = tmp_path / "project-tool-env.json"
+    image_record.write_text(json.dumps({"repository": state.repo, "env": {name: path}}))
+    monkeypatch.setattr(project_tools, "PROJECT_TOOL_ENV_FILE", image_record)
+    monkeypatch.setenv(name, "/wrong")
+    suite = {
+        "name": "focused", "default": True,
+        "setup": [{"name": "prepare", "command": "/usr/bin/true"}],
+        "legs": [
+            {"name": "implicit", "command": "/usr/bin/true"},
+            {"name": "explicit", "command": "/usr/bin/true", "env": {name: path}},
+        ],
+    }
+    _configure_test_suites(tmp_path / "home", state, test_suites=[suite])
+    seen = []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        seen.append(environment[name])
+        stderr = _lease_start(kwargs["identifier"], repository.time.monotonic()) if argv[0] == "sh" else b""
+        return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(("tests/core.rs",), suite="focused")
+    assert result.ok
+    assert seen == [path, path, path]
+
+    for forged in [{name: "/usr/local/bin/wrong"}, {"UNKNOWN_BIN": path}, {"SSH_DRIVER_BIN": path}]:
+        suite["legs"][1]["env"] = forged
+        _configure_test_suites(tmp_path / "home", state, test_suites=[suite])
+        with pytest.raises(ValueError, match="disallowed"):
+            repository.RepositoryInventory.load(tmp_path / "home" / "repositories.yaml")
+
+
 @pytest.mark.parametrize("invalid", [
     "relative", "other_executable", "missing", "directory", "not_executable", "symlink", "cache_dir",
 ])
@@ -6670,6 +6711,9 @@ async def test_repo_test_completion_bound_grants(tmp_path, monkeypatch, case):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from unittest.mock import AsyncMock
 
+    # Keep the fixture's shared lock outside the controller home, even if
+    # pytest's temporary directory is inside the ambient HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
     local_merge = case in {"local_merge", "forge_moved_after_merge", "tested_head_after_merge"}
     conflicting = case in {"uncommitted_merge", "uncommitted_rebase", "resolved_merge"}
     # These cases call public checkout after adding fixture-owned untracked

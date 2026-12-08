@@ -11,11 +11,13 @@ import shlex
 import stat
 import tomllib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Callable, Literal
-from urllib.parse import quote, urlsplit
+from typing import AbstractSet, Callable, Literal, Mapping
+from urllib.parse import quote, unquote, urlsplit
+
+from .project_tools_installer import ALIAS_DIR, InstallerError, _download_https
 
 
 DECLARATION_PATH = ".mimir/tools.toml"
@@ -24,6 +26,14 @@ PROJECT_TOOLS_INSTALLER = "project_tools_installer.py"
 PROJECT_TOOLS_PAYLOAD = "project_tools_payload.b64"
 PROJECT_TOOLS_CONTEXT_FILES = frozenset({PROJECT_TOOLS_INSTALLER, PROJECT_TOOLS_PAYLOAD})
 _INSTALL_DIRECTORY = "/root/.mimir-project-tools"
+PROJECT_TOOL_ENV_FILE = Path("/usr/local/share/mimir-project-tools-env.json")
+_ARCHIVE_TARGETS = frozenset({"aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"})
+_ASSET_FILE = re.compile(r"project_tools_asset_[0-9a-f]{64}\.bin")
+_EXPORT_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}_(BIN|DIR)")
+_EXPORT_RESERVED = (
+    "LD_", "DYLD_", "MIMIR_", "GIT_", "SSH_", "GH_", "GITHUB_", "PYTHON",
+    "NODE_", "NPM_", "CARGO_", "RUST",
+)
 REVIEWED_UV_VERSIONS = frozenset({"0.11.0"})
 RUST_COMPONENT_PROXIES = {
     "clippy": ("cargo-clippy", "clippy-driver"),
@@ -72,6 +82,7 @@ class NpmTool:
     bin: str
     version_args: tuple[str, ...] = ("--version",)
     kind: Literal["npm"] = "npm"
+    env: str | None = None
 
     @property
     def commands(self) -> tuple[str, ...]:
@@ -88,6 +99,7 @@ class RustupComponentTool:
     toolchain_version: str
     version_args: tuple[str, ...] = ("--version",)
     kind: Literal["rustup-component"] = "rustup-component"
+    env: str | None = None
 
     @property
     def commands(self) -> tuple[str, ...]:
@@ -109,6 +121,7 @@ class UvTool:
     version_args: tuple[str, ...] = ("--version",)
     interpreter: str = "/usr/local/bin/python"
     kind: Literal["uv-tool"] = "uv-tool"
+    env: str | None = None
 
     @property
     def commands(self) -> tuple[str, ...]:
@@ -120,14 +133,30 @@ class UvTool:
 
 
 @dataclass(frozen=True)
-class ArchiveTool:
-    name: str
+class ArchiveSource:
     url: str
     sha256: str
+
+
+@dataclass(frozen=True)
+class ArchiveTool:
+    name: str
+    source: ArchiveSource | None
     bin: str
     strip_components: int = 0
     version_args: tuple[str, ...] = ("--version",)
     kind: Literal["archive"] = "archive"
+    targets: tuple[tuple[str, ArchiveSource], ...] = ()
+    env: str | None = None
+
+    def source_for(self, target: str | None) -> ArchiveSource:
+        source = self.source or dict(self.targets).get(target)
+        if source is None:
+            raise ProjectToolsError(
+                f"{DECLARATION_PATH}: archive tool {self.name!r} has no source for "
+                f"image target {target or '(unspecified)'}."
+            )
+        return source
 
     @property
     def commands(self) -> tuple[str, ...]:
@@ -168,9 +197,27 @@ class ResolvedProjectTools:
     toolchain_version: str
     uv_version: str
 
-    def to_payload(self) -> dict[str, object]:
+    @property
+    def exported_env(self) -> dict[str, str]:
+        return {tool.env: str(ALIAS_DIR / tool.commands[0])
+                for tool in self.tools if tool.env is not None}
+
+    def to_payload(self, *, target: str | None = None,
+                   offline: frozenset[str] = frozenset()) -> dict[str, object]:
+        tools = []
+        for tool in self.tools:
+            row = tool_to_payload(tool)
+            if isinstance(tool, ArchiveTool):
+                source = tool.source_for(target)
+                row.pop("targets", None)
+                row.update(asdict(source))
+                if tool.name in offline:
+                    del row["url"]
+                    row["offline"] = True
+            tools.append(row)
         return {
             **self.to_record(),
+            "tools": tools,
             "toolchain": self.toolchain,
             "toolchain_version": self.toolchain_version,
             "uv_version": self.uv_version,
@@ -191,6 +238,8 @@ def tool_to_payload(tool: ToolSpec) -> dict[str, object]:
         "kind": tool.kind, "name": tool.name, "commands": list(tool.commands),
         "version_prefix": list(tool.version_prefix), "version_args": list(tool.version_args),
     }
+    if tool.env is not None:
+        result["env"] = tool.env
     if isinstance(tool, NpmTool):
         result.update(package=tool.package, version=tool.version,
                       integrity=tool.integrity, bin=tool.bin)
@@ -204,8 +253,11 @@ def tool_to_payload(tool: ToolSpec) -> dict[str, object]:
     elif isinstance(tool, RustupComponentTool):
         result.update(component=tool.name, toolchain_version=tool.toolchain_version)
     else:
-        result.update(url=tool.url, sha256=tool.sha256, bin=tool.bin,
-                      strip_components=tool.strip_components)
+        result.update(bin=tool.bin, strip_components=tool.strip_components)
+        if tool.source is not None:
+            result.update(asdict(tool.source))
+        else:
+            result["targets"] = {target: asdict(source) for target, source in tool.targets}
     return result
 
 
@@ -243,11 +295,13 @@ def _project_tools_command(operation: str, payload: dict[str, object]) -> list[s
     return ["/usr/local/bin/python", "-I", "-S", "-c", bootstrap, operation, *chunks]
 
 
-def project_tools_context(tools: ResolvedProjectTools) -> dict[str, str]:
+def project_tools_context(tools: ResolvedProjectTools, *, target: str | None = None,
+                          offline: frozenset[str] = frozenset()) -> dict[str, str]:
     """Return only wheel-owned code and the frozen normalized declaration."""
     source = resources.files(__package__).joinpath(PROJECT_TOOLS_INSTALLER).read_bytes()
     payload = json.dumps(
-        tools.to_payload(), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        tools.to_payload(target=target, offline=offline),
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
     return {
         PROJECT_TOOLS_INSTALLER: source.decode("utf-8"),
@@ -255,13 +309,15 @@ def project_tools_context(tools: ResolvedProjectTools) -> dict[str, str]:
     }
 
 
-def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
+def render_project_tools_layer(tools: ResolvedProjectTools, *,
+                               context: Mapping[str, str | Path] | None = None) -> str:
     """Render content-addressed instructions with no checkout or image imports."""
     if tools.sha256 is None:
         return ""
     layer = 'LABEL io.mimir.project-tools.sha256=' + json.dumps(tools.sha256) + "\n"
     if tools.tools:
-        context = project_tools_context(tools)
+        if context is None:
+            context = project_tools_context(tools)
         layer += f"RUN install -d -o root -g root -m 0700 {_INSTALL_DIRECTORY}\n"
         for name in context:
             layer += (f"COPY --chown=root:root --chmod=0644 {name} "
@@ -269,7 +325,7 @@ def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
         checks = [
             f"echo '{hashlib.sha256(text.encode('utf-8')).hexdigest()}  "
             f"{_INSTALL_DIRECTORY}/{name}' | sha256sum -c -"
-            for name, text in context.items()
+            for name, text in context.items() if isinstance(text, str)
         ]
         # Read the payload inside Python, not via execve: JSON/base64 expansion
         # can exceed both Dockerfile's line limit and Linux's per-argument limit.
@@ -277,8 +333,9 @@ def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
         bootstrap = (
             "import pathlib,runpy,sys; "
             "program=runpy.run_path(sys.argv[1]); "
+            "payload=pathlib.Path(sys.argv[2]); "
             "raise SystemExit(program['main'](['install',"
-            "pathlib.Path(sys.argv[2]).read_text(encoding='ascii')]))"
+            "payload.read_text(encoding='ascii')],asset_directory=payload.parent))"
         )
         command = shlex.join([
             "/usr/local/bin/python", "-I", "-S", "-c", bootstrap,
@@ -288,7 +345,40 @@ def render_project_tools_layer(tools: ResolvedProjectTools) -> str:
         layer += "RUN " + " && ".join([
             *checks, command, f"rm -rf {_INSTALL_DIRECTORY}",
         ]) + "\n"
+        if tools.exported_env:
+            record = json.dumps({"repository": tools.snapshot.repository.lower(),
+                                 "env": tools.exported_env}, sort_keys=True)
+            layer += (f"RUN umask 022 && printf '%s\\n' {shlex.quote(record)} "
+                      f"> {PROJECT_TOOL_ENV_FILE}\n")
     return layer
+
+
+def valid_export_name(name: object) -> bool:
+    return (isinstance(name, str) and _EXPORT_NAME.fullmatch(name) is not None
+            and not name.startswith(_EXPORT_RESERVED))
+
+
+def is_project_tool_export(name: object, value: object, exports: Mapping[str, str]) -> bool:
+    return valid_export_name(name) and isinstance(value, str) and exports.get(name) == value
+
+
+def read_project_tool_env(repository: str | None = None) -> dict[str, str]:
+    """Read the image-owned allowlist; never infer it from a worker or test config."""
+    try:
+        record = json.loads(PROJECT_TOOL_ENV_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if repository is not None and record["repository"] != repository.lower():
+        return {}
+    exports = record["env"]
+    if not isinstance(exports, dict) or any(
+        not valid_export_name(name) or not isinstance(path, str)
+        or not path.startswith(f"{ALIAS_DIR}/")
+        or _COMMAND.fullmatch(path.removeprefix(f"{ALIAS_DIR}/")) is None
+        for name, path in exports.items()
+    ):
+        raise ProjectToolsError("Invalid project tool environment record in the image.")
+    return exports
 
 
 def _fail(location: str, message: str) -> None:
@@ -312,7 +402,7 @@ def _match(value: str, pattern: re.Pattern, location: str, message: str) -> str:
     return value
 
 
-def _keys(row: object, allowed: set[str], location: str) -> dict:
+def _keys(row: object, allowed: AbstractSet[str], location: str) -> dict:
     if not isinstance(row, dict):
         _fail(location, "expected a table")
     if row.keys() - allowed:
@@ -387,6 +477,13 @@ def _archive_bin(value: str, location: str) -> str:
     return value
 
 
+def _archive_source(row: dict, location: str) -> ArchiveSource:
+    url = _archive_url(_text(row, "url", location), f"{location}.url")
+    digest = _match(_text(row, "sha256", location), re.compile(r"[0-9a-f]{64}"),
+                    f"{location}.sha256", "required lowercase SHA256 digest")
+    return ArchiveSource(url, digest)
+
+
 def parse_project_tools(content: bytes, *, toolchain: str, toolchain_version: str,
                         uv_version: str) -> tuple[ToolSpec, ...]:
     """Parse the closed v1 schema without consulting local files or environment."""
@@ -415,6 +512,7 @@ def _parse_tools(document: object, *, toolchain: str, toolchain_version: str,
     tools: list[ToolSpec] = []
     names: set[str] = set()
     commands: set[str] = set()
+    exports: set[str] = set()
     for index, row in enumerate(rows):
         loc = f"tool[{index}]"
         if not isinstance(row, dict):
@@ -424,15 +522,22 @@ def _parse_tools(document: object, *, toolchain: str, toolchain_version: str,
             "npm", "rustup-component", "uv-tool", "archive",
         }:
             _fail(f"{loc}.kind", "expected npm, rustup-component, uv-tool or archive")
-        common = {"kind", "name", "version_args"}
+        common = {"kind", "name", "version_args", "env"}
         fields = {
             "npm": {"package", "version", "integrity", "bin"},
             "uv-tool": {"package", "version", "hashes", "dependency", "bin"},
-            "archive": {"url", "sha256", "bin", "strip_components"},
+            "archive": {"url", "sha256", "targets", "bin", "strip_components"},
             "rustup-component": set(),
         }
         _keys(row, common | fields[kind], loc)
         args = _version_args(row, loc)
+        env = row.get("env")
+        if "env" in row:
+            if not valid_export_name(env):
+                _fail(f"{loc}.env", "expected a non-reserved uppercase name ending in _BIN or _DIR")
+            if env in exports:
+                _fail(f"{loc}.env", "duplicate exported environment name")
+            exports.add(env)
         tool: ToolSpec
         if kind == "npm":
             package = _text(row, "package", loc)
@@ -456,7 +561,7 @@ def _parse_tools(document: object, *, toolchain: str, toolchain_version: str,
                          f"{loc}.name")
             command = _command(_text(row, "bin", loc, default=package.split("/")[-1]),
                                f"{loc}.bin")
-            tool = NpmTool(name, package, version, integrity, command, args)
+            tool = NpmTool(name, package, version, integrity, command, args, env=env)
         elif kind == "uv-tool":
             main = _python_requirement(row, loc)
             if uv_version not in REVIEWED_UV_VERSIONS:
@@ -479,25 +584,37 @@ def _parse_tools(document: object, *, toolchain: str, toolchain_version: str,
             command = _command(_text(row, "bin", loc, default=main.package),
                                f"{loc}.bin")
             tool = UvTool(name, main.package, main.version, main.hashes,
-                          tuple(sorted(requirements, key=lambda dep: dep.package)), command, args)
+                          tuple(sorted(requirements, key=lambda dep: dep.package)), command, args, env=env)
         elif kind == "rustup-component":
             name = _text(row, "name", loc)
             if name not in RUST_COMPONENT_PROXIES:
                 _fail(f"{loc}.name", "supported components: clippy, rustfmt, rust-analyzer")
             if toolchain != "rust" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", toolchain_version):
                 _fail(loc, "rustup-component requires an exact deployment Rust toolchain")
-            tool = RustupComponentTool(name, toolchain_version, args)
+            tool = RustupComponentTool(name, toolchain_version, args, env=env)
         else:
             name = _name(_text(row, "name", loc), f"{loc}.name")
             _command(name, f"{loc}.name")
-            url = _archive_url(_text(row, "url", loc), f"{loc}.url")
-            digest = _match(_text(row, "sha256", loc), re.compile(r"[0-9a-f]{64}"),
-                            f"{loc}.sha256", "required lowercase SHA256 digest")
+            source = None
+            targets = ()
+            if "targets" in row:
+                if "url" in row or "sha256" in row:
+                    _fail(f"{loc}.targets", "cannot combine targets with top-level url or sha256")
+                table = _keys(row["targets"], _ARCHIVE_TARGETS, f"{loc}.targets")
+                if not table:
+                    _fail(f"{loc}.targets", "expected at least one target source")
+                targets = tuple(
+                    (target, _archive_source(_keys(entry, {"url", "sha256"}, f"{loc}.targets.{target}"),
+                                             f"{loc}.targets.{target}"))
+                    for target, entry in sorted(table.items())
+                )
+            else:
+                source = _archive_source(row, loc)
             member = _archive_bin(_text(row, "bin", loc), f"{loc}.bin")
             strip = row.get("strip_components", 0)
             if type(strip) is not int or not 0 <= strip <= 16 or (member == "." and strip != 0):
                 _fail(f"{loc}.strip_components", "expected integer 0..16; raw bin '.' requires 0")
-            tool = ArchiveTool(name, url, digest, member, strip, args)
+            tool = ArchiveTool(name, source, member, strip, args, targets=targets, env=env)
         if tool.name in names:
             _fail(f"{loc}.name", "duplicate logical tool identity")
         for command in tool.commands:
@@ -520,6 +637,61 @@ def _remote(request: Request, repository: str, route: str,
     if status != 200 or not isinstance(data, dict):
         raise ProjectToolsError(f"Cannot read {label} from GitHub; check access and retry.")
     return data
+
+
+def is_project_tool_asset_file(name: str) -> bool:
+    return _ASSET_FILE.fullmatch(name) is not None
+
+
+def _same_repo_release(url: str, repository: str) -> tuple[str, str] | None:
+    parsed = urlsplit(url)
+    parts = parsed.path.split("/")
+    if (parsed.hostname == "github.com" and len(parts) == 7
+            and "/".join(parts[1:3]).lower() == repository.lower()
+            and parts[3:5] == ["releases", "download"] and all(parts[5:])):
+        return unquote(parts[5]), unquote(parts[6])
+    return None
+
+
+def stage_project_tool_assets(
+    tools: ResolvedProjectTools, target: str, token: str, directory: Path, *, request: Request,
+) -> tuple[dict[str, Path], frozenset[str]]:
+    """Fetch only the selected, same-repository release assets into private staging."""
+    repository = tools.snapshot.repository
+    archives = [(tool, tool.source_for(target)) for tool in tools.tools
+                if isinstance(tool, ArchiveTool)]
+    files: dict[str, Path] = {}
+    offline: set[str] = set()
+    for tool, source in archives:
+        release = _same_repo_release(source.url, repository)
+        if release is None:
+            continue
+        tag, asset = release
+        data = _remote(request, repository, "/releases/tags/" + quote(tag, safe=""),
+                       token, "project tool release")
+        assets = data.get("assets")
+        matches = [row.get("id") for row in assets if isinstance(row, dict)
+                   and row.get("name") == asset] if isinstance(assets, list) else []
+        if len(matches) != 1 or type(matches[0]) is not int or matches[0] <= 0:
+            raise ProjectToolsError(f"Cannot identify the GitHub release asset for project tool {tool.name!r}.")
+        name = f"project_tools_asset_{source.sha256}.bin"
+        destination = directory / name
+        if name not in files:
+            try:
+                _download_https(
+                    f"https://api.github.com/repos/{repository}/releases/assets/{matches[0]}",
+                    destination, digest=source.sha256,
+                    initial_headers={"Authorization": f"Bearer {token}",
+                                     "Accept": "application/octet-stream",
+                                     "User-Agent": "mimir-cultivate-setup",
+                                     "X-GitHub-Api-Version": "2022-11-28"},
+                )
+            except InstallerError as exc:
+                reason = "SHA256 mismatch" if str(exc) == "download digest" else "download failed"
+                raise ProjectToolsError(f"GitHub release asset for project tool {tool.name!r}: {reason}.") from None
+            files[name] = destination
+        offline.add(tool.name)
+    return files, frozenset(offline)
 
 
 def _branch(value: object) -> str:

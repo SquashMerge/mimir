@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import getpass
@@ -42,8 +42,9 @@ from .repository import valid_repository_slug
 from .release_resolver import ReleaseError, resolve_release
 from .project_tools import (
     PROJECT_TOOLS_CONTEXT_FILES, ProjectToolsError, ResolvedProjectTools, RustupComponentTool, UvTool,
-    _project_tools_command, project_tools_context, read_project_tools, render_project_tools_layer,
-    resolve_project_tools, resolve_repository_snapshot,
+    _project_tools_command, is_project_tool_asset_file, project_tools_context, read_project_tools,
+    render_project_tools_layer, resolve_project_tools, resolve_repository_snapshot,
+    stage_project_tool_assets,
 )
 
 
@@ -668,9 +669,13 @@ def _alert_settings(args: argparse.Namespace, owner: str, previous: dict, prior_
 
 def _request(url: str, token: str, *, method: str = "GET") -> tuple[int, object]:
     request = urllib.request.Request(url, headers={
-        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "mimir-cultivate-setup",
     }, method=method)
+    if "/releases/tags/" in urlsplit(url).path:
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+    else:
+        request.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return response.status, json.load(response)
@@ -827,7 +832,8 @@ def render_layer(kind: str, version: str, root_image: str, *,
                  sccache: bool = True, sccache_version: str = DEFAULT_SCCACHE_VERSION,
                  sccache_cache_size: str = DEFAULT_SCCACHE_CACHE_SIZE,
                  system_packages: list[str] | None = None,
-                 project_tools: ResolvedProjectTools | None = None) -> str:
+                 project_tools: ResolvedProjectTools | None = None,
+                 tools_context: dict[str, str | Path] | None = None) -> str:
     """Keep version-pinned tools on /usr/local/bin, without changing shell policy."""
     packages = validate_system_packages(system_packages or [])
     if kind == "rust":
@@ -897,7 +903,7 @@ def render_layer(kind: str, version: str, root_image: str, *,
              + " ".join(packages) + " && rm -rf /var/lib/apt/lists/*\n") if packages else ""
     if project_tools and any(isinstance(tool, UvTool) for tool in project_tools.tools) and kind != "python":
         install += _render_uv_install(uv_version)
-    tools_layer = render_project_tools_layer(project_tools) if project_tools else ""
+    tools_layer = render_project_tools_layer(project_tools, context=tools_context) if project_tools else ""
     return f"FROM {root_image}\nUSER root\n{extra}{install}{tools_layer}RUN set -eu; mkdir -p /workspace /workspace/pr-leases /workspace/worklink && chown -R 1001:1001 /workspace\nUSER root\n"
 
 
@@ -1081,15 +1087,26 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
         raise SetupError("Incompatible scaffold Compose template; expected agent build and environment mapping.") from None
 
 
-def _check_write(path: Path, text: str, *, replace: bool = False) -> None:
+def _check_write(path: Path, text: str | Path, *, replace: bool = False) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise SetupError(f"Refusing non-regular deployment file {path}; move it aside and retry.")
-    if path.exists() and not replace and path.read_bytes() != text.encode():
+    if path.exists() and not replace and _digest(path) != _digest(text):
         raise SetupError(f"{path} already differs; reconcile it manually before retrying.")
 
 
-def _write(path: Path, text: str, *, mode: int = 0o644, replace: bool = False) -> bool:
+def _write(path: Path, text: str | Path, *, mode: int = 0o644, replace: bool = False) -> bool:
     _check_write(path, text, replace=replace)
+    if isinstance(text, Path):
+        if path.exists() and _digest(path) == _digest(text):
+            path.chmod(mode)
+            return False
+        flags = os.O_TRUNC if path.exists() else os.O_CREAT | os.O_EXCL
+        with text.open("rb") as source, os.fdopen(
+            os.open(path, os.O_WRONLY | os.O_NOFOLLOW | flags, mode), "wb",
+        ) as out:
+            shutil.copyfileobj(source, out)
+        path.chmod(mode)
+        return True
     if path.exists():
         if path.read_bytes() == text.encode():
             path.chmod(mode)
@@ -1145,7 +1162,10 @@ def _deployment_update(deploy: Path, paths: list[Path], directories: list[Path])
             raise
 
 
-def _digest(text: str) -> str:
+def _digest(text: str | Path) -> str:
+    if isinstance(text, Path):
+        with text.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -1201,18 +1221,18 @@ def _previous_image(deploy: Path, previous: dict) -> tuple[str, str] | None:
     return identity, tag
 
 
-def _check_generated(deploy: Path, generated: dict[str, str], previous: dict,
-                     *, force: bool, new_files: frozenset[str] = frozenset()) -> None:
+def _check_generated(deploy: Path, names: Collection[str], previous: dict,
+                     *, force: bool, new_files: Collection[str] = frozenset()) -> None:
     """Validate *all* owned files before replacing any of them."""
     hashes = previous.get("generated_sha256")
     if hashes is not None and (not isinstance(hashes, dict) or any(
         not isinstance(hashes.get(name), str) or not re.fullmatch(r"[0-9a-f]{64}", hashes[name])
-        for name in generated if name not in new_files or name in hashes
+        for name in names if name not in new_files or name in hashes
     )):
         raise SetupError("Invalid generated file hashes in manifest.json; reconcile it before retrying.")
     if hashes is None and (deploy / "compose.yml").exists():
         raise SetupError("Previous generated file hashes are missing; choose a new deployment directory.")
-    for name, text in generated.items():
+    for name in names:
         path = deploy / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise SetupError(f"Refusing non-regular deployment file {path}; move it aside and retry.")
@@ -1224,8 +1244,7 @@ def _check_generated(deploy: Path, generated: dict[str, str], previous: dict,
                 continue
             raise SetupError(f"{path} has no recorded hash; move it aside before retrying.")
         if path.exists() and not force:
-            content = path.read_bytes()
-            trusted = hashes is None or hashlib.sha256(content).hexdigest() == hashes[name]
+            trusted = hashes is None or _digest(path) == hashes[name]
             if not trusted:
                 raise SetupError(f"{path} already differs; reconcile it manually before retrying.")
         elif hashes is not None and not force:
@@ -1882,7 +1901,9 @@ def toolchain_probe_environment(config) -> dict[str, str]:
         return _enabled_child_env(spec, 'setup-toolchain-probe')
     settings = config.backend_settings.get('opencode', {})
     test_env = settings.get('test_env', {})
-    validate_test_env(test_env)
+    exports = config.project_tool_env
+    validate_test_env(test_env, exports)
+    test_env = {**test_env, **exports}
     spec = WorkSpec(issue_id=0, attempt=1, repo_url='', base_ref='', branch='',
                     prompt='', rules=None, test_command='', backend='opencode', timeout_s=30,
                     env=dict(test_env), backend_config={'pass_env': tuple(test_env)})
@@ -2382,16 +2403,19 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     suggestion = _verify_script(repo, snapshot.commit, token, request, tree) or suggestion
     nextest_version = _tool_pin(files, "nextest", DEFAULT_NEXTEST_VERSION)
     uv_version = _tool_pin(files, "uv", DEFAULT_UV_VERSION)
+    target = f"{architecture}-unknown-linux-gnu"
     try:
         project_tools = resolve_project_tools(
             snapshot, declaration, toolchain=kind, toolchain_version=version, uv_version=uv_version,
         )
+        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cultivate-assets-")))
+        assets, offline = stage_project_tool_assets(project_tools, target, token, staging, request=request)
     except ProjectToolsError as exc:
         raise SetupError(str(exc)) from None
     print(f"Project tools: {repo} branch={branch} commit={snapshot.commit} "
           f"sha256={project_tools.sha256 or 'absent'}")
     for record in project_tools.to_record()["tools"]:
-        print(json.dumps({key: value for key, value in record.items() if key != "url"},
+        print(json.dumps({key: value for key, value in record.items() if key not in {"url", "targets"}},
                          sort_keys=True))
     sccache_version = (_tool_pin(files, "sccache", DEFAULT_SCCACHE_VERSION)
                        if kind == "rust" and sccache else DEFAULT_SCCACHE_VERSION)
@@ -2481,7 +2505,12 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     # encounter unrecorded stale files. Never add these files to tool-free setups.
     has_tools_context = bool(project_tools.tools) or (
         isinstance(previous_hashes, dict) and bool(PROJECT_TOOLS_CONTEXT_FILES & previous_hashes.keys()))
-    tools_context = project_tools_context(project_tools) if has_tools_context else {}
+    tools_context = ({
+        **project_tools_context(project_tools, target=target, offline=offline), **assets,
+    } if has_tools_context else {})
+    previous_assets = ({name for name in previous_hashes if is_project_tool_asset_file(name)}
+                       if isinstance(previous_hashes, dict) else set())
+    retired_assets = previous_assets - assets.keys()
     generated.update(tools_context)
     dockerignore = "*\n!Dockerfile.toolchain\n" + "".join(f"!{name}\n" for name in tools_context)
     if has_tools_context:
@@ -2496,8 +2525,9 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
             ".dockerignore": _digest("*\n!Dockerfile.toolchain\n"),
             **previous_hashes,
         }}
-    _check_generated(deploy, generated, generated_previous, force=bool(getattr(args, "force", False)),
-                     new_files=PROJECT_TOOLS_CONTEXT_FILES)
+    _check_generated(deploy, [*generated, *sorted(retired_assets)], generated_previous,
+                     force=bool(getattr(args, "force", False)),
+                     new_files=PROJECT_TOOLS_CONTEXT_FILES | assets.keys())
     # Query the old running container before publishing the new Compose image.
     was_running = bool(run(["docker", "compose", "ps", "-q", "agent"], cwd=deploy)) if old_image else False
     if was_running and not getattr(args, "force", False):
@@ -2533,9 +2563,11 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                                 managed_model=provider in {"codex-plus", "claude-code"}, manage_tracing=True)
     # Provisioning code is a static, non-secret program read from the selected
     # pinned image; values are passed through compose.env or a non-secret manifest.
+    project_tool_env = project_tools.exported_env
     manifest = {"slug": repo.lower(), "branch": branch, "toolchain": kind, "owner": owner, "display": display,
                    "email": owner_email, "test": test, "review_tests": review_tests,
                    "project_tools": project_tools.to_record(),
+                   **({"project_tool_env": project_tool_env} if project_tool_env else {}),
                    "auto_review": auto_review,
                    "factory_epics": factory_epics,
                    "worklink_gate": gate, "quick_gate_command": quick_gate_command,
@@ -2563,9 +2595,9 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                                              uv_version=uv_version, system_packages=system_packages,
                                              sccache=sccache, sccache_version=sccache_version,
                                              sccache_cache_size=sccache_cache_size,
-                                             project_tools=project_tools), 0o644),
+                                              project_tools=project_tools, tools_context=tools_context), 0o644),
         "build.sh": (build_script, 0o755),
-        **{name: (text, 0o644) for name, text in generated.items()},
+        **{name: (text, 0o600 if name in assets else 0o644) for name, text in generated.items()},
         ".dockerignore": (dockerignore, 0o644),
         "compose.env": (env_text, 0o600),
         "manifest.json": (json.dumps(manifest, indent=2) + "\n", 0o644),
@@ -2594,7 +2626,7 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
 
     rollback_stack = stack.enter_context(ExitStack())
     if old_image and not getattr(args, "force", False):
-        paths = [deploy / name for name in writes]
+        paths = [deploy / name for name in (*writes, *retired_assets)]
         if not getattr(args, "no_start", False):
             paths.append(key_path)
         paths.extend(wheel_dir / wheel.filename for wheel in (release.agent, release.cultivate))
@@ -2613,6 +2645,8 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
         path.chmod(0o600)
     for name, (text, mode) in writes.items():
         _write(deploy / name, text, mode=mode, replace=name != ".dockerignore" or has_tools_context)
+    for name in retired_assets:
+        (deploy / name).unlink(missing_ok=True)
     # The provision script and manifest are mounted read-only for a one-shot
     # non-root container, never into the long-running agent.
     no_start = bool(getattr(args, "no_start", False))

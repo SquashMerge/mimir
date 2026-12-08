@@ -994,7 +994,29 @@ class Response(io.BytesIO):
 def archive_tool(source, **updates):
     return {"kind": "archive", "name": "fixture", "url": "https://releases.example/file",
             "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-            "bin": ".", **updates}
+             "bin": ".", **updates}
+
+
+@pytest.mark.parametrize("state", ["verified", "tampered", "missing"])
+def test_archive_installs_offline_asset(filesystem, tmp_path, monkeypatch, state):
+    content = b"offline bytes"
+    digest = hashlib.sha256(content).hexdigest()
+    source = tmp_path / f"project_tools_asset_{digest}.bin"
+    if state != "missing":
+        source.write_bytes(content if state == "verified" else b"tampered bytes")
+    tool = {"kind": "archive", "name": "fixture", "bin": ".", "sha256": digest, "offline": True}
+    monkeypatch.setattr(installer, "_download_https", lambda *a, **kw: pytest.fail("unexpected download"))
+    payload = {"tools": [tool]}
+
+    if state == "verified":
+        installer.install(payload, asset_directory=tmp_path)
+        assert (filesystem.alias / "fixture").read_bytes() == content
+    else:
+        error = FileNotFoundError if state == "missing" else installer.InstallerError
+        with pytest.raises(error):
+            installer.install(payload, asset_directory=tmp_path)
+        assert not list(filesystem.root.iterdir())
+        assert not list(filesystem.alias.iterdir())
 
 
 @pytest.mark.parametrize("address", [

@@ -38,7 +38,10 @@ def declaration(*rows, version=1):
     for row in rows:
         lines.append("[[tool]]")
         lines.extend(key + " = " + json.dumps(value) for key, value in row.items()
-                     if key != "dependency")
+                     if key not in {"dependency", "targets"})
+        for target, source in row.get("targets", {}).items():
+            lines.append(f"[tool.targets.{target}]")
+            lines.extend(key + " = " + json.dumps(value) for key, value in source.items())
         deps = row.get("dependency", [])
         if not isinstance(deps, list) or not all(isinstance(dep, dict) for dep in deps):
             lines.append("dependency = " + json.dumps(deps))
@@ -55,6 +58,46 @@ def parse(content, **kwargs):
         toolchain_version=kwargs.get("toolchain_version", "1.88.0"),
         uv_version=kwargs.get("uv_version", "0.11.0"),
     )
+
+
+@pytest.mark.parametrize("name", [
+    "LD_TOOL_BIN", "DYLD_TOOL_BIN", "MIMIR_TOOL_BIN", "GIT_TOOL_BIN", "SSH_TOOL_BIN",
+    "GH_TOOL_BIN", "GITHUB_TOOL_BIN", "PYTHONTOOL_BIN", "NODE_TOOL_BIN", "NPM_TOOL_BIN",
+    "CARGO_TOOL_BIN", "RUSTTOOL_BIN", "test_BIN", "TEST", "TOOL-BIN", "A" * 65 + "_BIN",
+    "/usr/local/bin/example-native",
+])
+def test_project_tool_export_rejects_invalid_names(name):
+    with pytest.raises(module.ProjectToolsError, match=r"tool\[0\]\.env"):
+        parse(declaration({**ARCHIVE, "env": name}))
+
+
+def test_project_tool_export_names_are_unique():
+    with pytest.raises(module.ProjectToolsError, match="duplicate exported environment name"):
+        parse(declaration({**ARCHIVE, "env": "EXAMPLE_BIN"}, {**NPM, "env": "EXAMPLE_BIN"}))
+
+
+@pytest.mark.parametrize("name,path", [
+    ("DRIVER_BIN", "/tmp/driver"),
+    ("DRIVER_BIN", "driver"),
+    ("DRIVER_BIN", "/usr/local/bin/../driver"),
+    ("SSH_DRIVER_BIN", "/usr/local/bin/driver"),
+])
+def test_project_tool_export_rejects_invalid_image_record(tmp_path, monkeypatch, name, path):
+    image_file = tmp_path / "installed-env.json"
+    image_file.write_text(json.dumps({"repository": "org/repo", "env": {name: path}}))
+    monkeypatch.setattr(module, "PROJECT_TOOL_ENV_FILE", image_file)
+    with pytest.raises(module.ProjectToolsError, match="Invalid project tool environment record"):
+        module.read_project_tool_env("org/repo")
+
+
+@pytest.mark.parametrize("field", ["url", "sha256"])
+def test_project_tool_archive_sources_are_mutually_exclusive(field):
+    row = {key: value for key, value in ARCHIVE.items() if key not in {"url", "sha256"}}
+    with pytest.raises(module.ProjectToolsError, match="cannot combine targets"):
+        parse(declaration({
+            **row, field: ARCHIVE[field],
+            "targets": {"x86_64-unknown-linux-gnu": {"url": ARCHIVE["url"], "sha256": HASH}},
+        }))
 
 
 @pytest.mark.parametrize("rows", [(NPM,), (UV,), (RUST,), (ARCHIVE,), (NPM, UV, RUST, ARCHIVE)])
@@ -198,9 +241,10 @@ def assert_context_payload_roundtrip(resolved, tmp_path):
     context = module.project_tools_context(resolved)
     installer = tmp_path / module.PROJECT_TOOLS_INSTALLER
     installer.write_text(
-        "import base64,hashlib,json\n"
-        "def main(args):\n"
+        "import base64,hashlib,json,pathlib\n"
+        "def main(args, *, asset_directory):\n"
         "    assert args[0] == 'install'\n"
+        "    assert asset_directory == pathlib.Path(__file__).parent\n"
         "    raw = base64.b64decode(args[1], validate=True)\n"
         "    json.loads(raw)\n"
         "    print(hashlib.sha256(raw).hexdigest())\n"

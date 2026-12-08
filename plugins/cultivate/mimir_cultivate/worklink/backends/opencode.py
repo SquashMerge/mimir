@@ -24,6 +24,7 @@ from mimir_cultivate.opencode import (
 )
 from mimir.redaction import redact_text
 from mimir.otel_credentials import filter_otlp_env
+from ...project_tools import is_project_tool_export
 from ..compute import ComputeResult, WorkSpec
 from .base import (
     Caps,
@@ -112,10 +113,12 @@ class OpenCodeBackend:
     test_env: Mapping[str, str] = field(default_factory=dict)
     name: str = "opencode"
     checkout_shape: CheckoutShape = CheckoutShape.ISOLATED_CLONE
+    project_tool_env: Mapping[str, str] = field(default_factory=dict)
+    repository: str | None = None
 
     def __post_init__(self) -> None:
         validate_extra_args(self.extra_args)
-        validate_test_env(self.test_env)
+        validate_test_env(self.test_env, self.project_tool_env)
         if (not self.bash_allowlist or len(self.bash_allowlist) > 128
                 or any(not isinstance(rule, str) or not rule or rule.strip() == "*"
                        or len(rule.encode()) > 1024 or any(char in rule for char in "\x00\r\n")
@@ -155,6 +158,13 @@ class OpenCodeBackend:
         from ..browser_environment import browser_environment
 
         test_env = {**browser_environment(values), **self.test_env}
+        if self.project_tool_env:
+            from mimir.access_control import _github_repo_from_remote
+
+            slug = _github_repo_from_remote(repo_url)
+            if slug is None or slug.lower() != self.repository:
+                test_env = {name: value for name, value in test_env.items()
+                            if name not in self.project_tool_env}
         values.setdefault("MIMIR_MODEL_SPEC", configured)
         reference = resolve_daemon_model(values)
         model = f"{reference['providerID']}/{reference['id']}"
@@ -328,11 +338,15 @@ def _emit_startup_contention(
     )
 
 
-def validate_test_env(value: object) -> None:
+def validate_test_env(value: object, project_tool_env: Mapping[str, str] | None = None) -> None:
     label = "worklink backends.opencode.test_env"
     if not isinstance(value, Mapping):
         raise ValueError(f"{label} must be a mapping")
     for key, text in value.items():
+        if project_tool_env is not None and key in project_tool_env:
+            if not is_project_tool_export(key, text, project_tool_env):
+                raise ValueError(f"{label}.{key} must match the installed project tool path")
+            continue
         if key not in {"PYTEST_ADDOPTS", "RUSTUP_HOME", "CARGO_HOME", "UV_PYTHON_INSTALL_DIR",
                        "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "PLAYWRIGHT_BROWSERS_PATH"}:
             raise ValueError(f"{label} key {key!r} is not allowed")

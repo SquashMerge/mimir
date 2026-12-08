@@ -180,7 +180,7 @@ def _deadline(connection, seconds: float) -> threading.Timer:
     return timer
 
 
-def _open_https(host: str, path: str, timeout: float):
+def _open_https(host: str, path: str, timeout: float, *, headers: dict[str, str] | None = None):
     started = time.monotonic()
     addresses = _public_addresses(host, timeout)
     remaining = timeout - (time.monotonic() - started)
@@ -190,7 +190,7 @@ def _open_https(host: str, path: str, timeout: float):
     timer = _deadline(connection, remaining)
     response = None
     try:
-        connection.request("GET", path, headers={"Accept-Encoding": "identity"})
+        connection.request("GET", path, headers={**(headers or {}), "Accept-Encoding": "identity"})
         response = connection.getresponse()
         if time.monotonic() - started >= timeout:
             _fail("download timeout")
@@ -206,7 +206,8 @@ def _open_https(host: str, path: str, timeout: float):
 
 def _download_https(url: str, destination: Path, *, limit: int = DOWNLOAD_LIMIT,
                     algorithm: str = "sha256", digest: str | None = None,
-                    allowed_host: str | None = None) -> Path:
+                    allowed_host: str | None = None,
+                    initial_headers: dict[str, str] | None = None) -> Path:
     """Stream privately; publish only a complete response with the expected digest."""
     started = time.monotonic()
     temporary = None
@@ -216,7 +217,10 @@ def _download_https(url: str, destination: Path, *, limit: int = DOWNLOAD_LIMIT,
             remaining = DOWNLOAD_TIMEOUT - (time.monotonic() - started)
             if remaining <= 0:
                 _fail("download timeout")
-            connection, response = _open_https(host, path, min(SOCKET_TIMEOUT, remaining))
+            # Release API credentials belong to the first request only. GitHub's
+            # signed asset redirect is followed without any caller-supplied headers.
+            headers = {"headers": initial_headers} if redirects == 0 and initial_headers else {}
+            connection, response = _open_https(host, path, min(SOCKET_TIMEOUT, remaining), **headers)
             timer = _deadline(connection, DOWNLOAD_TIMEOUT - (time.monotonic() - started))
             try:
                 if response.status in (301, 302, 303, 307, 308):
@@ -901,7 +905,7 @@ def extract_archive(source: Path, destination: Path, *, bin: str,
             shutil.rmtree(stage)
 
 
-def install_archive(tool: dict) -> None:
+def install_archive(tool: dict, *, asset_directory: Path | None = None) -> None:
     name = _name(tool["name"])
     check_collisions([tool])
     _ancestors(TOOLS_ROOT)
@@ -915,11 +919,19 @@ def install_archive(tool: dict) -> None:
     alias_created = False
     try:
         with tempfile.TemporaryDirectory(prefix=".download-", dir=TOOLS_ROOT) as temporary:
-            source = Path(temporary) / "artifact"
             digest = tool.get("sha256")
             if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
                 _fail("download digest")
-            _download_https(tool["url"], source, digest=digest)
+            if tool.get("offline") is True:
+                if asset_directory is None:
+                    _fail("offline asset missing")
+                source = asset_directory / f"project_tools_asset_{digest}.bin"
+                with source.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                        _fail("offline asset digest")
+            else:
+                source = Path(temporary) / "artifact"
+                _download_https(tool["url"], source, digest=digest)
             payload = tool_root / "payload"
             if tool["bin"] == ".":
                 if type(tool.get("strip_components", 0)) is not int or tool.get("strip_components", 0) != 0:
@@ -1319,7 +1331,7 @@ def install_rust(tool: dict, *, toolchain: str, toolchain_version: str) -> None:
             os.chown(alias, 0, 0, follow_symlinks=False)
 
 
-def install(payload: dict) -> None:
+def install(payload: dict, *, asset_directory: Path | None = None) -> None:
     """Install normalized ``payload["tools"]``; unrelated provenance is ignored.
 
     Toolchain identity and reviewed uv version accompany the typed tool entries.
@@ -1336,7 +1348,10 @@ def install(payload: dict) -> None:
             _fail("rust component")
     for tool in tools:
         if tool["kind"] == "archive":
-            install_archive(tool)
+            if tool.get("offline") is True:
+                install_archive(tool, asset_directory=asset_directory)
+            else:
+                install_archive(tool)
         elif tool["kind"] == "npm":
             install_npm(tool, toolchain=payload["toolchain"])
         elif tool["kind"] == "uv-tool":
@@ -1434,7 +1449,7 @@ def probe(payload: dict) -> dict:
     return {"ok": True}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, asset_directory: Path | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     try:
         operation, encoded = args
@@ -1442,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
             _fail("payload size")
         payload = json.loads(base64.b64decode(encoded, validate=True))
         if operation == "install":
-            install(payload)
+            install(payload, asset_directory=asset_directory)
         elif operation == "probe":
             result = probe(payload)
             print(json.dumps(result))
