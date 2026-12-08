@@ -1004,6 +1004,34 @@ class ChainlinkClaims:
             raise ValueError("retained claim heartbeat is fresh")
         return latest
 
+    def release_epic_claim_for_recovery(
+        self, issue_id: int, attempt: int, *, previous_lock: dict[str, Any],
+    ) -> None:
+        """Return an operator-confirmed dead epic's reservation to dispatch.
+
+        The caller holds the issue lease AND claim mutex, has checked every
+        factory record's death and bound the retained attempt/session. Re-read
+        ownership on every release retry; never force-release a changed claim.
+        No new attempt comment is posted for this retained session.
+        """
+        def verify() -> None:
+            current = self._reconciliation_locks(self.runner([
+                self.chainlink_bin, "locks", "list", "--json",
+            ])).get(issue_id, {})
+            if current.get("agent_id") != WORKLINK_LOCK_CLAIMANT or current != previous_lock:
+                raise ValueError("issue has an active claim")
+
+        result = self._run_with_retry(
+            "locks", "release", str(issue_id), home_path=self.home_path, before_attempt=verify,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("session recovered but claim release failed; retry session recovery")
+        if self.event_logger is not None:
+            self.event_logger(
+                "worklink_epic_lock_reclaimed", issue_id=issue_id, attempt=attempt,
+                previous_claimed_at=previous_lock.get("claimed_at"),
+            )
+
     def _earlier_ci_slot_waiter(self, issue_id: int) -> bool:
         """Use the ready poller's ascending issue-id order for pending repairs."""
         if self.home_path is None:
