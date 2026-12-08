@@ -186,7 +186,7 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_MODEL_MAX_RETRIES` | int | `6` | Per-call transient (429/5xx) retry budget for non-`claude-code` providers. The `claude-code` path ignores it. |
 | `MIMIR_MODEL_MAX_TOKENS` | int | `0` | Per-call **output** token cap for non-`claude-code` providers. `0` = provider default. Raise for thinking-via-Anthropic-compat models whose reasoning counts against output. |
 | `MIMIR_MODEL_REASONING_EFFORT` | str | `""` | Reasoning effort forwarded to supported model providers. Codex-Plus accepts `none`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`; unset/`""` uses the model default. Other providers retain their provider-specific values and behavior. |
-| `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for Worklink OpenCode leaf builds only. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. `none` omits `--variant`, as does an unset effort. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory runs use their per-agent variants instead. |
+| `MIMIR_WORKLINK_REASONING_EFFORT` | str | `""` | Optional override of `MIMIR_MODEL_REASONING_EFFORT` for Worklink OpenCode leaf builds only. Exported env wins over `<home>/.env`; unset or empty falls back to the agent effort. `none` omits `--variant`, as does an unset effort. OpenAI models accept Codex-Plus effort values; other providers use their own variant names. Feature-factory runs use their declared efforts unless overridden by [operator factory profiles](#opencode-factory-profiles). |
 | `OPENCODE_CONFIG` | path | `/var/lib/mimir-worklink/daemon/config/opencode/opencode.json` | Service-owned private daemon config; agent/project configs are not projected. Worklink translates `MIMIR_MODEL_SPEC` to a session model; an explicit spawn model overrides it. |
 | `MIMIR_EFFORT` | str | `high` | Effort level recorded on the config. |
 | `MIMIR_EMBED_MODEL` | str | `BAAI/bge-small-en-v1.5` | Embedding model id. |
@@ -594,6 +594,7 @@ above configures the Mimir process. Omitted keys use the defaults below.
 | `repository` | `owner/repository` | unset | Names Worklink's target from the neutral `repositories.yaml` inventory. | `repository: owner/service` |
 | `routes` | list[mapping] | `[]` | Selects tool/compute backends using first-match-wins rules. | `routes: [{label: worklink:epic, backend: feature_factory}]` |
 | `backends` | mapping | `{}` | Configures the shipping tool-backend adapters. | `backends: {opencode: {bin: opencode}}` |
+| `opencode` | mapping | `{}` | Operator-only private daemon settings; accepts `factory_profiles`. | `opencode: {factory_profiles: {builder: {variant: high}}}` |
 | `compute_backends` | mapping | `{}` | Configures compute substrates; the sole shipping substrate accepts an empty block only. | `compute_backends: {local_subprocess: {}}` |
 | `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.4.3", smoke: "opencode --version"}]` |
 
@@ -1047,6 +1048,71 @@ for an unreferenced backend are warned and dropped.
 | `backends.feature_factory.entrypoint` | absolute path | `MIMIR_FACTORY_ENTRYPOINT` or the fixed image path | Exact `feature-factory/bin/factory.js` used by every `node` control command and retained recovery record. | `entrypoint: /opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` |
 
 The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.14.3` and `opencode2-feature-factory@0.14.3` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
+
+### OpenCode factory profiles
+
+Configure `opencode.factory_profiles` in the trusted deployment file
+`<MIMIR_HOME>/worklink.yaml` (`/home/mimir/worklink.yaml` when unset). This is
+a daemon-wide operator setting, not a repository or checkout setting. It is
+not part of the closed `worklink.local.yaml` overlay surface.
+The daemon reads it during preparation and emits the feature-factory plugin's
+`options.profiles` alongside the existing deployment `options.profile.model`.
+Apply changes through the normal operator daemon restart/recreation procedure;
+the generated private config is not the editable source.
+
+Each entry accepts only `model` and `variant`, either optional:
+
+- `model`: a literal `provider/model` ID, such as `openai/gpt-6.2-sol`.
+  Use OpenCode provider IDs, not Mimir's `codex-plus:model` syntax.
+  Whitespace, `#variant` suffixes and `{env:...}` / `{file:...}` substitutions
+  are rejected.
+- `variant`: one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+  or `ultra`. This is the effort name passed to the plugin, not the leaf CLI's
+  special `none` handling. Choose an effort supported by the selected model:
+  the pinned plugin drops variants a model's advertised variant list does not offer.
+
+Allowed keys are the agent IDs `feature-factory`, `run-orchestrator`,
+`story-reader`, `story-writer`, `codebase-researcher`, `design-interpreter`,
+`spec-writer`, `work-decomposer`, `work-reviewer`, `test-verifier`,
+`implementation-validator`, `backend-builder`, and `frontend-builder`;
+the roles `story`, `research`, `design`, `planning`, `reviewer`, `test`, and
+`builder`; and `default`. Unknown keys, fields and invalid values fail daemon
+preparation with a config error.
+
+The plugin selects the first nonempty profile in this order: agent ID → role →
+`default` → deployment `profile`. Profiles are **not merged field by field**.
+A model-only profile keeps the agent's declared effort; a variant-only profile
+uses the daemon default model, not a less-specific profile's model. An empty
+entry falls through. Omitting the setting (or using an empty mapping) leaves
+generated config unchanged. Project OpenCode config remains disabled with
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`; neither profiles nor other daemon options
+are loaded from a checkout.
+
+Example combine project allocation:
+
+| Agents | Model | Effort |
+|---|---|---|
+| Both drivers, spec-writer, work-decomposer, implementation-validator | `openai/gpt-6.2-sol` | `xhigh` |
+| Both builders, work-reviewer, story-writer, design-interpreter | `openai/gpt-6.2-sol` | `high` |
+| codebase-researcher, test-verifier | `openai/gpt-6.1-terra` | `high` |
+| story-reader | `openai/gpt-6-luna` | `medium` |
+
+```yaml
+# <MIMIR_HOME>/worklink.yaml (deployment configuration, not the combine checkout)
+opencode:
+  factory_profiles:
+    planning: {model: openai/gpt-6.2-sol, variant: xhigh}
+    builder: {model: openai/gpt-6.2-sol, variant: high}
+    reviewer: {model: openai/gpt-6.2-sol, variant: high}
+    implementation-validator: {model: openai/gpt-6.2-sol, variant: xhigh}
+    story-writer: {model: openai/gpt-6.2-sol, variant: high}
+    design: {model: openai/gpt-6.2-sol, variant: high}
+    research: {model: openai/gpt-6.1-terra, variant: high}
+    test: {model: openai/gpt-6.1-terra, variant: high}
+    story-reader: {model: openai/gpt-6-luna, variant: medium}
+```
+
+### Backend test environment
 
 For example, to bound pytest runs launched by the model (including through bash):
 
