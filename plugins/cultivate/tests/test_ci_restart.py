@@ -238,7 +238,7 @@ def test_publication_capture_has_private_identity_token(restart_rig):
     "directory_owner", "directory_mode", "directory_symlink", "path",
     "token_owner", "token_mode", "token_symlink", "token_directory", "token_fifo",
     "token_changed", "token_trailing", "token_missing", "recreated",
-    "legacy_capture", "invalid_capture", "checkout", "git", "object",
+    "invalid_capture", "checkout", "git", "object",
 ])
 def test_publication_reattach_refuses_metadata_tampering(restart_rig, monkeypatch, fault):
     rig = restart_rig
@@ -294,8 +294,6 @@ def test_publication_reattach_refuses_metadata_tampering(restart_rig, monkeypatc
     elif fault == "recreated":
         renumber_metadata(metadata)
         token.unlink()  # Otherwise identical Git metadata cannot replace identity.
-    elif fault == "legacy_capture":
-        capture.pop("metadata_token")
     elif fault == "invalid_capture":
         capture["metadata_token"] = "invalid"
         token.write_text("invalid")

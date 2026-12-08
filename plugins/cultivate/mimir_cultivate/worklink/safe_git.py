@@ -53,7 +53,7 @@ class ControllerGitPublication:
         object_identity: GitDirectoryIdentity,
         metadata_path: Path,
         metadata_identity: GitDirectoryIdentity,
-        metadata_token: str,
+        metadata_token: str | None,
         branch: str,
         branch_ref: str,
         initial_head: str,
@@ -185,7 +185,7 @@ class ControllerGitPublication:
         return {
             "metadata_path": str(self.metadata_path),
             "metadata_identity": asdict(self._metadata_identity),
-            "metadata_token": self._metadata_token,
+            **({"metadata_token": self._metadata_token} if self._metadata_token is not None else {}),
             "checkout_identity": asdict(self.checkout_identity),
             "git_identity": asdict(self.git_identity),
             "object_identity": asdict(self.object_identity),
@@ -223,10 +223,18 @@ class ControllerGitPublication:
             ):
                 if GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"]):
                     raise SafeGitError(f"publication {name} identity changed")
-            # Host-backed metadata (e.g. virtiofs) can renumber inodes across a
-            # VM restart. Only this directory uses a durable private token;
-            # checkout/Git/objects still require stable device/inode identities.
-            _validate_metadata_token(metadata_fd, capture.get("metadata_token"))
+            # Only tokened captures tolerate host-mount inode renumbering.
+            # A missing key denotes the legacy format, not a malformed token.
+            # Keep its original inode and controller-private checks; never mint
+            # a replacement identity while recovering an existing capture.
+            if "metadata_token" not in capture:
+                if GitDirectoryIdentity.from_fd(metadata_fd) != GitDirectoryIdentity(**capture["metadata_identity"]):
+                    raise SafeGitError("publication metadata identity changed")
+                value = os.fstat(metadata_fd)
+                if value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700:
+                    raise SafeGitError("publication metadata is not controller-private")
+            else:
+                _validate_metadata_token(metadata_fd, capture.get("metadata_token"))
             publication = cls(
                 checkout_fd=retained, git_fd=git_fd, object_fd=object_fd,
                 checkout_identity=GitDirectoryIdentity.from_fd(retained),
@@ -234,7 +242,7 @@ class ControllerGitPublication:
                 object_identity=GitDirectoryIdentity.from_fd(object_fd),
                 metadata_path=metadata_path,
                 metadata_identity=GitDirectoryIdentity.from_fd(metadata_fd),
-                metadata_token=capture["metadata_token"],
+                metadata_token=capture.get("metadata_token"),
                 branch=branch, branch_ref=capture["branch_ref"],
                 initial_head=capture["initial_head"], push_url=capture["push_url"],
                 repo_slug=capture["repo_slug"], user_name=capture["user_name"],
