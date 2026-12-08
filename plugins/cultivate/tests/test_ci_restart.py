@@ -7,12 +7,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
+import shutil
+import stat
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from mimir_cultivate.worklink import ci_gate, ci_recovery, compute, control, orchestrator, run_state
+from mimir_cultivate.worklink import ci_gate, ci_recovery, compute, control, orchestrator, run_state, safe_git
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult, WorkOrder
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
@@ -199,15 +201,147 @@ def update_checkpoint_state(rig, state):
     return path
 
 
+def renumber_metadata(metadata):
+    """Model host-mount inode renumbering, preserving private contents/modes."""
+    before = metadata.stat()
+    retained = metadata.with_name(metadata.name + "-old")
+    metadata.rename(retained)
+    shutil.copytree(retained, metadata)
+    after = metadata.stat()
+    assert (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+
+
+def reattach_capture(rig, capture):
+    fd = os.open(rig.checkout, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return ControllerGitPublication.reattach(
+            fd, capture, branch=rig.publication.branch,
+            metadata_root=rig.home / "state/worklink/publication",
+        )
+    finally:
+        os.close(fd)
+
+
+def test_publication_capture_has_private_identity_token(restart_rig):
+    rig = restart_rig
+    capture = rig.publication.recovery_state()
+    metadata = rig.publication.metadata_path
+    token = metadata / "identity-token"
+    assert len(bytes.fromhex(capture["metadata_token"])) == 32
+    assert token.read_text() == capture["metadata_token"]
+    assert metadata.stat().st_uid == token.stat().st_uid == os.geteuid()
+    assert stat.S_IMODE(metadata.stat().st_mode) == 0o700
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("fault", [
+    "directory_owner", "directory_mode", "directory_symlink", "path",
+    "token_owner", "token_mode", "token_symlink", "token_directory", "token_fifo",
+    "token_changed", "token_trailing", "token_missing", "recreated",
+    "legacy_capture", "invalid_capture", "checkout", "git", "object",
+])
+def test_publication_reattach_refuses_metadata_tampering(restart_rig, monkeypatch, fault):
+    rig = restart_rig
+    capture = rig.publication.recovery_state()
+    metadata = rig.publication.metadata_path
+    token = metadata / "identity-token"
+    fifo_fd = -1
+    if fault == "directory_mode":
+        metadata.chmod(0o750)
+    elif fault == "token_mode":
+        token.chmod(0o640)
+    elif fault in {"directory_owner", "token_owner"}:
+        identity = (metadata if fault == "directory_owner" else token).stat()
+        original = os.fstat
+
+        def wrong_owner(fd):
+            value = original(fd)
+            if (value.st_dev, value.st_ino) == (identity.st_dev, identity.st_ino):
+                fields = list(value)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return value
+
+        monkeypatch.setattr(os, "fstat", wrong_owner)
+    elif fault == "directory_symlink":
+        retained = metadata.with_name(metadata.name + "-old")
+        metadata.rename(retained)
+        metadata.symlink_to(retained, target_is_directory=True)
+    elif fault == "path":
+        # A valid private token at another path is not this publication.
+        retained = metadata.with_name("foreign-publication")
+        metadata.rename(retained)
+        capture["metadata_path"] = str(retained)
+    elif fault == "token_changed":
+        token.write_text(("0" if capture["metadata_token"][0] != "0" else "1")
+                         + capture["metadata_token"][1:])
+    elif fault == "token_trailing":
+        with token.open("a") as output:
+            output.write("x")
+    elif fault in {"token_symlink", "token_directory", "token_fifo", "token_missing"}:
+        retained = token.with_name("retained-token")
+        token.rename(retained)
+        if fault == "token_symlink":
+            token.symlink_to(retained)
+        elif fault == "token_directory":
+            token.mkdir(mode=0o600)
+        elif fault == "token_fifo":
+            os.mkfifo(token, 0o600)
+            # A special file can supply the correct bytes; identity must still
+            # require a regular controller-private token file.
+            fifo_fd = os.open(token, os.O_RDWR | os.O_NONBLOCK)
+            os.write(fifo_fd, capture["metadata_token"].encode())
+    elif fault == "recreated":
+        renumber_metadata(metadata)
+        token.unlink()  # Otherwise identical Git metadata cannot replace identity.
+    elif fault == "legacy_capture":
+        capture.pop("metadata_token")
+    elif fault == "invalid_capture":
+        capture["metadata_token"] = "invalid"
+        token.write_text("invalid")
+    else:
+        capture[f"{fault}_identity"]["inode"] += 1
+    try:
+        with pytest.raises((safe_git.SafeGitError, OSError)):
+            with reattach_capture(rig, capture):
+                pass
+    finally:
+        if fifo_fd >= 0:
+            os.close(fifo_fd)
+
+
+@pytest.mark.parametrize("fault,old,new", [
+    ("directory_owner", "value.st_uid != os.geteuid() or", ""),
+    ("directory_mode", "stat.S_IMODE(value.st_mode) != 0o700", "False"),
+    ("invalid_capture",
+     "not isinstance(expected, str) or _METADATA_TOKEN.fullmatch(expected) is None", "False"),
+    ("token_owner", "or value.st_uid != os.geteuid()", ""),
+    ("token_mode", "or stat.S_IMODE(value.st_mode) != 0o600", ""),
+    ("token_fifo", "not stat.S_ISREG(value.st_mode)", "False"),
+    ("token_symlink", "os.O_NOFOLLOW |", ""),
+    ("token_changed", "not secrets.compare_digest(os.read(token_fd, 65), expected.encode(\"ascii\"))", "False"),
+    ("token_trailing", "os.read(token_fd, 65)", "os.read(token_fd, 64)"),
+])
+def test_publication_metadata_guard_mutants(restart_rig, monkeypatch, fault, old, new):
+    mutate(monkeypatch, safe_git, "_validate_metadata_token", old, new)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_publication_reattach_refuses_metadata_tampering(restart_rig, monkeypatch, fault)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["boot", "reaper"])
 @pytest.mark.parametrize("with_session", [True, False])
-async def test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, entry, with_session):
+@pytest.mark.parametrize("renumbered", [False, True])
+async def test_ci_wait_restart_resumes_then_green(
+    restart_rig, monkeypatch, entry, with_session, renumbered,
+):
     rig = restart_rig
     rig.with_session = with_session
     state = await crash_during_wait(rig, monkeypatch)
     deadline = (datetime.now(UTC) + timedelta(seconds=45)).isoformat()
     path = update_checkpoint_state(rig, replace(state, ci_deadline_at=deadline))
+    if renumbered:
+        renumber_metadata(rig.publication.metadata_path)
     observed = []
     original_wait = orchestrator.wait_for_ci
 
@@ -322,7 +456,7 @@ async def test_restart_while_building_keeps_interruption_semantics(restart_rig, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [
-    "head", "closed", "merged", "missing", "publication", "private_head", "repo",
+    "head", "closed", "merged", "missing", "publication", "metadata_token", "private_head", "repo",
     "claim", "labels", "revoked_labels", "lock", "state", "deadline", "substrate",
 ])
 async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
@@ -338,6 +472,8 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
         path.unlink()
     elif fault == "publication":
         data["publication"] = None
+    elif fault == "metadata_token":
+        (rig.publication.metadata_path / "identity-token").write_text("0" * 64)
     elif fault == "repo":
         data["publication"]["repo_slug"] = "foreign/repo"
     elif fault == "private_head":
@@ -366,6 +502,7 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
         data["state"] = state.to_json()
     if fault != "missing":
         path.write_text(json.dumps(data))
+    checkpoint = path.read_bytes() if fault != "missing" else None
 
     async def unauthorized_wait(*args, **kwargs):
         raise AssertionError("invalid restart entered CI observation")
@@ -377,6 +514,18 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
     assert any("WORKLINK_FAILED CI wait interrupted" in comment for comment in rig.forge.comments)
     assert load_run_state(rig.home, 2050) is None
     assert rig.worker._incident_owner.attempted
+    if checkpoint is not None:
+        assert path.read_bytes() == checkpoint
+
+
+@pytest.mark.asyncio
+async def test_ci_wait_restart_checkpoint_retention_mutant(restart_rig, monkeypatch):
+    mutate(monkeypatch, type(restart_rig.worker), "_reattach_under_issue_lock",
+        "terminal_release.label_transition_applied = True",
+        'self.home.joinpath("state/worklink/ci-starved", f"{issue_id}.json").unlink(missing_ok=True)\n'
+        "        terminal_release.label_transition_applied = True")
+    with pytest.raises(FileNotFoundError):
+        await test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, "metadata_token")
 
 
 @pytest.mark.asyncio
@@ -384,7 +533,7 @@ async def test_ci_wait_restart_resume_path_mutant(restart_rig, monkeypatch):
     mutate(monkeypatch, type(restart_rig.worker), "_reattach_under_issue_lock",
         'if state.phase == "ci_wait":', "if False:")
     with pytest.raises(AssertionError):
-        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True)
+        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
 
 
 @pytest.mark.asyncio
@@ -392,7 +541,7 @@ async def test_ci_wait_restart_deadline_reset_mutant(restart_rig, monkeypatch):
     mutate(monkeypatch, type(restart_rig.worker), "resume_starved_ci",
         "ci_deadline_at=state.ci_deadline_at if _restart_state is not None else None,", "ci_deadline_at=None,")
     with pytest.raises(AssertionError):
-        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True)
+        await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
 
 
 @pytest.mark.asyncio

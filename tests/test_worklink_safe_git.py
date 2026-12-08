@@ -158,6 +158,11 @@ def _reattach_refusal(tmp_path, monkeypatch, fault):
         capture["metadata_path"] = str(other)
     elif fault == "branch":
         capture["branch"] = "another-attempt"
+    elif fault == "metadata_token":
+        capture["metadata_token"] = (
+            ("0" if capture["metadata_token"][0] != "0" else "1")
+            + capture["metadata_token"][1:]
+        )
     elif fault.endswith("_identity"):
         capture[fault]["inode"] += 1
     elif fault == "mode":
@@ -196,7 +201,7 @@ def _reattach_refusal(tmp_path, monkeypatch, fault):
 
 @pytest.mark.parametrize("fault", [
     "path", "branch", "checkout_identity", "git_identity", "object_identity",
-    "metadata_identity", "mode", "owner", "corrupt", "missing_index", "corrupt_index",
+    "metadata_token", "mode", "owner", "corrupt", "missing_index", "corrupt_index",
 ])
 def test_publication_reattach_refuses_changed_capture(tmp_path, monkeypatch, fault):
     _reattach_refusal(tmp_path, monkeypatch, fault)
@@ -210,9 +215,9 @@ def test_publication_reattach_refuses_changed_capture(tmp_path, monkeypatch, fau
      "False"),
     *[(f"{name}_identity",
        'GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"])',
-       "False") for name in ("checkout", "git", "object", "metadata")],
-    ("mode", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
-    ("owner", "value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700", "False"),
+       "False") for name in ("checkout", "git", "object")],
+    *[(fault, '_validate_metadata_token(metadata_fd, capture.get("metadata_token"))', "pass")
+      for fault in ("metadata_token", "mode", "owner")],
     ("corrupt", 'publication.run("rev-parse", "--verify", "HEAD^{commit}", check=True)', "pass"),
     ("missing_index", 'os.stat("index", dir_fd=metadata_fd, follow_symlinks=False)', "pass"),
     ("corrupt_index", 'publication.run("ls-files", "--stage", check=True)', "pass"),

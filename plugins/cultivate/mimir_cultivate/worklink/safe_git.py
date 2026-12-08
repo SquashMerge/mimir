@@ -7,6 +7,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,8 @@ from mimir._rmtree import rmtree_missing_ok
 
 _MAX_FILE_BYTES = 1024 * 1024
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_METADATA_TOKEN_FILE = "identity-token"
+_METADATA_TOKEN = re.compile(r"[0-9a-f]{64}")
 
 
 class SafeGitError(RuntimeError):
@@ -50,6 +53,7 @@ class ControllerGitPublication:
         object_identity: GitDirectoryIdentity,
         metadata_path: Path,
         metadata_identity: GitDirectoryIdentity,
+        metadata_token: str,
         branch: str,
         branch_ref: str,
         initial_head: str,
@@ -67,6 +71,7 @@ class ControllerGitPublication:
         self.object_identity = object_identity
         self.metadata_path = metadata_path
         self._metadata_identity = metadata_identity
+        self._metadata_token = metadata_token
         self.branch = branch
         self.branch_ref = branch_ref
         self.initial_head = initial_head
@@ -117,6 +122,21 @@ class ControllerGitPublication:
             metadata_fd = os.open(metadata_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
                 metadata_identity = GitDirectoryIdentity.from_fd(metadata_fd)
+                metadata_token = secrets.token_hex(32)
+                token_fd = os.open(
+                    _METADATA_TOKEN_FILE,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600, dir_fd=metadata_fd,
+                )
+                try:
+                    os.fchmod(token_fd, 0o600)
+                    with os.fdopen(os.dup(token_fd), "wb") as token_file:
+                        token_file.write(metadata_token.encode("ascii"))
+                        token_file.flush()
+                        os.fsync(token_file.fileno())
+                finally:
+                    os.close(token_fd)
+                os.fsync(metadata_fd)
             finally:
                 os.close(metadata_fd)
             _initialize_metadata(
@@ -138,6 +158,7 @@ class ControllerGitPublication:
                 object_identity=object_identity,
                 metadata_path=metadata_path,
                 metadata_identity=metadata_identity,
+                metadata_token=metadata_token,
                 branch=branch,
                 branch_ref=branch_ref,
                 initial_head=initial_head,
@@ -164,6 +185,7 @@ class ControllerGitPublication:
         return {
             "metadata_path": str(self.metadata_path),
             "metadata_identity": asdict(self._metadata_identity),
+            "metadata_token": self._metadata_token,
             "checkout_identity": asdict(self.checkout_identity),
             "git_identity": asdict(self.git_identity),
             "object_identity": asdict(self.object_identity),
@@ -198,13 +220,13 @@ class ControllerGitPublication:
             fds.append(metadata_fd)
             for fd, name in (
                 (retained, "checkout"), (git_fd, "git"), (object_fd, "object"),
-                (metadata_fd, "metadata"),
             ):
                 if GitDirectoryIdentity.from_fd(fd) != GitDirectoryIdentity(**capture[f"{name}_identity"]):
                     raise SafeGitError(f"publication {name} identity changed")
-            value = os.fstat(metadata_fd)
-            if value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700:
-                raise SafeGitError("publication metadata is not controller-private")
+            # Host-backed metadata (e.g. virtiofs) can renumber inodes across a
+            # VM restart. Only this directory uses a durable private token;
+            # checkout/Git/objects still require stable device/inode identities.
+            _validate_metadata_token(metadata_fd, capture.get("metadata_token"))
             publication = cls(
                 checkout_fd=retained, git_fd=git_fd, object_fd=object_fd,
                 checkout_identity=GitDirectoryIdentity.from_fd(retained),
@@ -212,6 +234,7 @@ class ControllerGitPublication:
                 object_identity=GitDirectoryIdentity.from_fd(object_fd),
                 metadata_path=metadata_path,
                 metadata_identity=GitDirectoryIdentity.from_fd(metadata_fd),
+                metadata_token=capture["metadata_token"],
                 branch=branch, branch_ref=capture["branch_ref"],
                 initial_head=capture["initial_head"], push_url=capture["push_url"],
                 repo_slug=capture["repo_slug"], user_name=capture["user_name"],
@@ -369,6 +392,31 @@ class ControllerGitPublication:
                 raise SafeGitError("checkout Git object database was replaced")
         finally:
             os.close(reopened_objects)
+
+
+def _validate_metadata_token(metadata_fd: int, expected: object) -> None:
+    value = os.fstat(metadata_fd)
+    if value.st_uid != os.geteuid() or stat.S_IMODE(value.st_mode) != 0o700:
+        raise SafeGitError("publication metadata is not controller-private")
+    if not isinstance(expected, str) or _METADATA_TOKEN.fullmatch(expected) is None:
+        raise SafeGitError("publication metadata identity token is missing or invalid")
+    token_fd = os.open(
+        _METADATA_TOKEN_FILE,
+        os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=metadata_fd,
+    )
+    try:
+        value = os.fstat(token_fd)
+        if (
+            not stat.S_ISREG(value.st_mode)
+            or value.st_uid != os.geteuid()
+            or stat.S_IMODE(value.st_mode) != 0o600
+        ):
+            raise SafeGitError("publication metadata identity token is not controller-private")
+        if not secrets.compare_digest(os.read(token_fd, 65), expected.encode("ascii")):
+            raise SafeGitError("publication metadata identity token changed")
+    finally:
+        os.close(token_fd)
 
 
 def _initialize_metadata(
