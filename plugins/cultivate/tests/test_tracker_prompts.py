@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from mimir.pollers import POLLER_PROMPT_CHARS
 from mimir_cultivate.tracker import prompts
 from mimir_cultivate.tracker.prompts import (
     BEGIN_MARKER,
@@ -14,6 +13,7 @@ from mimir_cultivate.tracker.prompts import (
     COMMENT_RESERVE_CHARS,
     END_MARKER,
     PROMPT_MARGIN_CHARS,
+    TRACKER_PROMPT_CHARS,
     render_prompt,
 )
 from mimir_cultivate.tracker.thread import Comment, TrackerIssue
@@ -41,6 +41,35 @@ def test_factory_epics_policy_is_passed_to_packaged_tracker_poller():
     resource = files("mimir_cultivate").joinpath("defaults/skills/tracker-poller/pollers.json")
     config = json.loads(resource.read_text())
     assert "MIMIR_FACTORY_EPICS_ENABLED" in config["pollers"][0]["pass_env"]
+
+
+def test_tracker_prompt_chars_matches_discovered_definition(tmp_path):
+    from mimir.plugins.manager import load_plugins
+    from mimir.plugins.skills import PluginSkill, install_skill
+    from mimir.pollers import discover_pollers
+
+    selected = load_plugins(enable="cultivate").policy
+    candidate = selected.selected_plugin_candidates[0]
+    install_skill(tmp_path, PluginSkill(candidate, "tracker-poller", None, False))
+    pollers = discover_pollers(tmp_path / "skills", policy=selected)
+
+    [tracker] = [p for p in pollers if p.name == "tracker-poller"]
+    assert tracker.prompt_chars == TRACKER_PROMPT_CHARS == 48000
+
+
+@pytest.mark.parametrize("kind", ["triage", "update"])
+@pytest.mark.parametrize("factory_epics", ["0", "1"])
+def test_spec_body_and_four_2000_character_comments_render_whole(kind, factory_epics):
+    issue = make_issue(
+        body="b" * 7756,
+        comments=tuple(comment(n, str(n) * 2000) for n in range(1, 5)),
+    )
+    text = render_prompt(kind, issue, env={"MIMIR_FACTORY_EPICS_ENABLED": factory_epics})
+
+    assert len(text) <= TRACKER_PROMPT_CHARS == 48000
+    assert issue.body in text
+    assert all(c.body in text for c in issue.comments)
+    assert "omitted" not in text and "truncated" not in text
 
 
 def comment(n: int, body: str = "hello", author: str | None = "alice") -> Comment:
@@ -166,7 +195,7 @@ def test_spec_body_and_3500_character_comment_render_whole(
     assert body in text
     assert "c" * 3500 in text
     assert "[truncated" not in text
-    assert len(text) <= POLLER_PROMPT_CHARS
+    assert len(text) <= TRACKER_PROMPT_CHARS
 
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
@@ -185,9 +214,9 @@ def test_oversized_body_has_a_counted_marker_inside_the_budget(
     )
     assert match is not None
     assert len(match[1]) + int(match[2]) == len(body)
-    assert len(text) <= POLLER_PROMPT_CHARS
+    assert len(text) <= TRACKER_PROMPT_CHARS
     # The body leaves the same reserve even when there are no comments yet.
-    assert POLLER_PROMPT_CHARS - len(text) >= COMMENT_RESERVE_CHARS + PROMPT_MARGIN_CHARS
+    assert TRACKER_PROMPT_CHARS - len(text) >= COMMENT_RESERVE_CHARS + PROMPT_MARGIN_CHARS
 
 
 @pytest.mark.parametrize("length", [3999, 4000, 4001, 9000])
@@ -219,18 +248,18 @@ def test_truncation_count_accounts_for_cleaning_whitespace_and_unicode() -> None
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
 def test_oldest_comments_are_dropped_first_without_displacing_the_body(kind: str) -> None:
-    comments = tuple(comment(n, f"body-{n:02d} " + "w" * 1900) for n in range(1, 21))
+    comments = tuple(comment(n, f"body-{n:02d} " + "w" * 1900) for n in range(1, 41))
     issue = make_issue(body="b" * 7756, comments=comments)
 
     text = render_prompt(kind, issue)
 
     thread = text.split(BEGIN_MARKER)[1].split(END_MARKER)[0]
-    kept = [n for n in range(1, 21) if f"body-{n:02d} " in thread]
-    omitted = 20 - len(kept)
-    assert omitted > 0 and kept == list(range(omitted + 1, 21))
+    kept = [n for n in range(1, 41) if f"body-{n:02d} " in thread]
+    omitted = 40 - len(kept)
+    assert omitted > 0 and kept == list(range(omitted + 1, 41))
     assert f"[{omitted} earlier comments omitted]" in thread
     assert issue.body in thread
-    assert len(text) <= POLLER_PROMPT_CHARS
+    assert len(text) <= TRACKER_PROMPT_CHARS
 
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
@@ -249,7 +278,7 @@ def test_newest_long_comment_uses_the_reserve_and_body_is_stable(kind: str) -> N
     assert marker == (
         f"{len(comments[-1].body) - len(prefix)} more characters — ask the author to split it]"
     )
-    assert len(text) <= POLLER_PROMPT_CHARS
+    assert len(text) <= TRACKER_PROMPT_CHARS
 
 
 def test_no_omitted_line_when_everything_fits() -> None:
@@ -277,7 +306,7 @@ def test_maximal_input_fits_the_poller_prompt_cap(
 
     text = render_prompt(kind, issue, env={"MIMIR_FACTORY_EPICS_ENABLED": factory_epics})
 
-    assert len(text) <= POLLER_PROMPT_CHARS
+    assert len(text) <= TRACKER_PROMPT_CHARS
     assert text.count(BEGIN_MARKER) == 1 and text.count(END_MARKER) == 1
     assert text.endswith(END_MARKER)
     assert text == text.strip()
@@ -285,7 +314,7 @@ def test_maximal_input_fits_the_poller_prompt_cap(
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
 def test_impossible_header_budget_is_refused(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(prompts._HEADERS, kind, "h" * POLLER_PROMPT_CHARS)
+    monkeypatch.setitem(prompts._HEADERS, kind, "h" * TRACKER_PROMPT_CHARS)
 
     with pytest.raises(ValueError, match="budget cannot fit a truncation marker"):
         render_prompt(kind, make_issue(body="b" * 20_000))

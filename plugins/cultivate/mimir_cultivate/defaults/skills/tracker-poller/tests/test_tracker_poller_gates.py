@@ -8,9 +8,9 @@ from datetime import timedelta
 
 import pytest
 
-from mimir.pollers import POLLER_PROMPT_CHARS
 from mimir_cultivate.tracker import attest
 from mimir_cultivate.tracker.evidence import evidence_transaction
+from mimir_cultivate.tracker.prompts import TRACKER_PROMPT_CHARS
 from mimir_cultivate.tracker.thread import Activity, Comment
 
 from tracker_poller_test_support import (
@@ -41,13 +41,18 @@ def test_factory_epics_triage_uses_the_poller_environment(rig: Rig, monkeypatch,
 
 @pytest.mark.parametrize("kind", ["triage", "update"])
 @pytest.mark.parametrize("factory_epics", ["0", "1"])
-@pytest.mark.parametrize("body_length", [7756, 65_536])
+@pytest.mark.parametrize("body_length,comment_count,comment_body", [
+    (7756, 4, "é漢" * 1000),
+    (7756, 20, "é漢" * 3000),
+    (65_536, 20, "é漢" * 3000),
+])
 def test_budgeted_poller_and_attestor_prompts_are_byte_identical(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch, kind: str, factory_epics: str, body_length: int,
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, kind: str, factory_epics: str,
+    body_length: int, comment_count: int, comment_body: str,
 ) -> None:
     comments = tuple(
-        Comment(f"c{n}", "alice", T0 + timedelta(minutes=n), "é漢" * 3000)
-        for n in range(1, 21)
+        Comment(f"c{n}", "alice", T0 + timedelta(minutes=n), comment_body)
+        for n in range(1, comment_count + 1)
     )
     full = issue(body="b" * body_length, comments=comments)
     rig.adapter.put(full)
@@ -65,7 +70,11 @@ def test_budgeted_poller_and_attestor_prompts_are_byte_identical(
     assert item["kind"] == kind
     assert result.trusted is True and result.prompt is not None
     assert result.prompt.encode("utf-8") == item["prompt"].encode("utf-8")
-    assert len(item["prompt"]) <= POLLER_PROMPT_CHARS
+    assert len(item["prompt"]) <= TRACKER_PROMPT_CHARS == 48000
+    if comment_count == 4:
+        assert full.body in item["prompt"]
+        assert item["prompt"].count(comment_body) == 4
+        assert "truncated" not in item["prompt"] and "omitted" not in item["prompt"]
 
 
 def test_untrusted_latest_activity_emits_only_a_withheld_signal(rig: Rig) -> None:
