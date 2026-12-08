@@ -16,7 +16,7 @@ from mimir_cultivate.worklink.claims import ClaimRecord
 from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
-from test_worklink_ci_gate import A, B, PR, Forge, check
+from test_worklink_ci_gate import A, B, PR, Forge, StarvationForge, changes_requested, check
 from test_ci_live_guards import mutate
 from mimir_cultivate.worklink.safe_git import ControllerGitPublication
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
@@ -27,7 +27,7 @@ from mimir_cultivate.worklink.execution_policy import ExecutionPolicy
 
 
 @pytest.fixture
-def recovery_rig(tmp_path, monkeypatch):
+def recovery_rig(tmp_path):
     home = tmp_path.resolve()
     now = datetime.now(UTC)
     claim = ClaimRecord(2050, 1, "agent", now)
@@ -45,12 +45,11 @@ def recovery_rig(tmp_path, monkeypatch):
         gate_mode="ci", pr_url=PR, head_sha=A,
     )
     ci_recovery.save_checkpoint(home, state, claim, evidence)
-    forge = Forge({A: [check("success")]})
+    forge = Forge({A: [{**check("success"), "status": "queued", "conclusion": None}]})
     forge.comments = [claim.to_comment()]
     forge.labels = {"worklink:ci-runner-starved"}
     forge.locks = {}
     worker = orchestrator.WorklinkRunner(home=home, repo=home, runner=forge)
-    monkeypatch.setattr(ci_gate, "_snapshot", lambda *a, **kw: ci_gate.CIResult("pending", "checks queued"))
     return home, claim, state, evidence, forge, worker
 
 
@@ -460,7 +459,7 @@ async def test_reaper_corrupt_checkpoint_does_not_block_merged_sibling(terminal_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["attempt", "agent_id", "claimed_at", "repo", "labels"])
+@pytest.mark.parametrize("field", ["attempt", "agent_id", "claimed_at", "repo", "labels", "retained_attempt"])
 async def test_resume_exact_authority_refusal(recovery_rig, field):
     home, claim, state, evidence, forge, worker = recovery_rig
     if field in {"attempt", "agent_id", "claimed_at"}:
@@ -468,6 +467,10 @@ async def test_resume_exact_authority_refusal(recovery_rig, field):
         forge.comments = [replace(claim, **{field: changed}).to_comment()]
     elif field == "repo":
         worker = replace(worker, repo=home / "other")
+    elif field == "retained_attempt":
+        from mimir_cultivate.worklink.run_state import save_run_state
+
+        save_run_state(home, replace(state, attempt=2, handle_identifier="no-process"))
     else:
         forge.labels = set()
     result = await worker.resume_starved_ci(claim.issue_id)
@@ -477,14 +480,18 @@ async def test_resume_exact_authority_refusal(recovery_rig, field):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field,expression", [
-    ("attempt", "latest.attempt != claim.attempt"),
-    ("agent_id", "latest.agent_id != claim.agent_id"),
-    ("claimed_at", "latest.claimed_at != claim.claimed_at"),
+    ("attempt", "latest.attempt"),
+    ("agent_id", "latest.agent_id"),
+    ("claimed_at", "latest.claimed_at"),
     ("repo", "Path(state.repo).resolve() != self.repo.resolve()"),
     ("labels", "not labels.intersection(waiting_labels)"),
+    ("retained_attempt", "retained.attempt != claim.attempt"),
 ])
 async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, expression):
-    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci", expression, "False")
+    if field in {"attempt", "agent_id", "claimed_at"}:
+        mutate(monkeypatch, ci_recovery, "same_ci_claim", expression, f"claim.{field}")
+    else:
+        mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci", expression, "False")
     with pytest.raises(AssertionError):
         await test_resume_exact_authority_refusal(recovery_rig, field)
 
@@ -911,6 +918,283 @@ def test_legacy_starvation_adopted_without_new_head(recovery_rig):
     assert restored.builder_complete is True
     assert restored.tests is None and restored.executor_tests is None
     assert ci_recovery.retained_checkouts(home) == {home}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ci_waiting", "ci_runner_starved"])
+@pytest.mark.parametrize("review_head", [A, B], ids=["published-head", "older-head"])
+async def test_parked_ci_yields_only_to_changes_requested_at_head(recovery_rig, monkeypatch, status, review_head):
+    from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal, review_handoff_at
+
+    home, claim, state, evidence, forge, worker = recovery_rig
+    forge.reviews = [changes_requested(review_head)]
+    forge.labels = {"worklink:ci-waiting" if status == "ci_waiting" else "worklink:ci-runner-starved"}
+    ci_recovery.save_checkpoint(home, state, claim, replace(evidence, status=status))
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    assert remediation_ownership_refusal("acme/widget", 1)
+
+    result = await worker.resume_starved_ci(claim.issue_id)
+
+    assert not forge.locks and not forge.ready_calls and not forge.reruns
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    if review_head == A:
+        assert result.status == "review_changes_requested"
+        assert json.loads(result.evidence_path.read_text())["ci_outcome"] == result.status
+        assert forge.labels == {"worklink:blocked"}
+        assert not path.exists()
+        assert remediation_ownership_refusal("acme/widget", 1) is None
+        assert review_handoff_at("acme/widget", 1, A) is not None
+        assert review_handoff_at("acme/widget", 1, B) is None
+    else:
+        assert result.status == status and path.exists()
+        assert remediation_ownership_refusal("acme/widget", 1)
+
+
+@pytest.mark.asyncio
+async def test_review_handoff_rechecks_head_after_reservation(recovery_rig, monkeypatch):
+    home, claim, _, _, forge, worker = recovery_rig
+    forge.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+
+    def move_after_claim(args, **kwargs):
+        result = forge(args, **kwargs)
+        if args[1:3] == ["locks", "claim"]:
+            forge.head = B
+        return result
+
+    worker = replace(worker, runner=move_after_claim)
+    with pytest.raises(ci_gate._CIStateChanged, match="head changed"):
+        await worker.resume_starved_ci(claim.issue_id)
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert not forge.locks and forge.labels == {"worklink:ci-runner-starved"}
+
+
+@pytest.mark.asyncio
+async def test_review_handoff_reservation_head_mutant(recovery_rig, monkeypatch):
+    mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+           'if live_pr["headRefOid"] != evidence.head_sha:', "if False:")
+    with pytest.raises(pytest.fail.Exception):
+        await test_review_handoff_rechecks_head_after_reservation(recovery_rig, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutant", [False, True])
+async def test_ci_terminal_retry_binds_checkpoint_head(recovery_rig, monkeypatch, mutant):
+    home, claim, _, evidence, forge, worker = recovery_rig
+    forge.labels = {"worklink:blocked"}
+    orchestrator._write_evidence(home, replace(
+        evidence, status="blocked", head_sha=B, ci_outcome="review_changes_requested",
+        blocked_reason="Changes requested on another head",
+    ), review_ready=False)
+    if mutant:
+        mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
+               'recorded.get("pr_url"), recorded.get("head_sha")',
+               'recorded.get("pr_url"), evidence.head_sha')
+
+    result = await worker.resume_starved_ci(claim.issue_id)
+    assert result.status == ("review_changes_requested" if mutant else "refused")
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists() is not mutant
+
+
+@pytest.mark.asyncio
+async def test_ci_handoff_keeps_fence_until_blocked_label_applies(recovery_rig, monkeypatch):
+    from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+
+    home, claim, _, _, forge, worker = recovery_rig
+    forge.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    def lose_label_write(args, **kwargs):
+        if args[1:3] == ["issue", "label"] and args[-1] == "worklink:blocked":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return forge(args, **kwargs)
+
+    result = await replace(worker, runner=lose_label_write).resume_starved_ci(claim.issue_id)
+    assert result.status == "ci_waiting"
+    assert remediation_ownership_refusal("acme/widget", 1)
+    assert not forge.locks
+    result = await worker.resume_starved_ci(claim.issue_id)
+    assert result.status == "review_changes_requested"
+    assert forge.labels == {"worklink:blocked"}
+    assert remediation_ownership_refusal("acme/widget", 1) is None
+
+
+@pytest.mark.asyncio
+async def test_ci_handoff_requires_label_transition_mutant(recovery_rig, monkeypatch):
+    mutate(monkeypatch, ci_recovery, "block_ci_redispatch",
+           'if "worklink:blocked" not in labels or labels.intersection(active):', "if False:")
+    with pytest.raises(AssertionError):
+        await test_ci_handoff_keeps_fence_until_blocked_label_applies(recovery_rig, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_starved_reaper_cancelled_macos_leg(recovery_rig, legacy):
+    home, claim, state, evidence, forge, worker = recovery_rig
+    starved = StarvationForge(forge.heads)
+    starved.comments, starved.labels, starved.locks = forge.comments, forge.labels, forge.locks
+    starved.mixed = True  # A queued Linux sibling must not hide a completed cancellation.
+    starved.job_metadata = {"steps": [{"name": "setup", "status": "completed", "conclusion": "success"}]}
+    worker = replace(worker, runner=starved)
+    (home / "worklink.yaml").write_text("defaults:\n  ci_starved_reruns: 1\n")
+    ci_recovery.save_checkpoint(
+        home, state, claim, replace(evidence, failure_reason="old cached queued 9679s"),
+        starved_reruns=None if legacy else ci_gate.StarvedReruns(),
+    )
+    result = await worker.resume_starved_ci(claim.issue_id)
+    assert "starved macos (run 56, cancelled" in result.reason and "9679s" not in result.reason
+    checkpoint = ci_recovery.checkpoint_path(home, claim.issue_id)
+    if not legacy:
+        assert starved.posts == [100] and checkpoint.exists()
+        assert ci_recovery.load_starved_reruns(checkpoint).counts == {"starved macos": 1}
+        # A fresh reaper invocation sees a new cancelled job but no new allowance.
+        result = await replace(worker).resume_starved_ci(claim.issue_id)
+        assert starved.posts == [100]
+    else:
+        assert not starved.posts
+    assert result.status == "ci_starved_exhausted"
+    terminal = json.loads(result.evidence_path.read_text())
+    assert ["starved macos", "cancelled"] in terminal["ci_checks"]
+    assert not checkpoint.exists() and starved.labels == {"worklink:blocked"}
+
+
+@pytest.mark.asyncio
+async def test_starved_reaper_cancelled_state_mutant(recovery_rig, monkeypatch):
+    mutate(monkeypatch, ci_gate, "_snapshot", "if recover_cancelled or _runner_starved", "if _runner_starved")
+    with pytest.raises(AssertionError):
+        await test_starved_reaper_cancelled_macos_leg(recovery_rig, legacy=False)
+
+
+@pytest.fixture
+def operator_ci_release(recovery_rig, monkeypatch):
+    import argparse
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, control
+
+    home, claim, _, evidence, forge, _ = recovery_rig
+    evidence_path = orchestrator._write_evidence(home, evidence, review_ready=False)
+    pr = {
+        "number": 1, "html_url": PR, "state": "open", "merged": False,
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+
+    def run(args):
+        if args == ["gh", "api", "repos/acme/widget/pulls/1"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(pr), "")
+        return forge(args)
+
+    monkeypatch.setattr(control, "_runner", lambda *a: run)
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: forge)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    parser = argparse.ArgumentParser()
+    commands.add_argparse(parser.add_subparsers())
+
+    def release(*flags, attempt=claim.attempt):
+        args = parser.parse_args(["worklink", "release-publication", str(claim.issue_id),
+            "--attempt", str(attempt), "--reason", "Set aside hosted CI", "--home", str(home), *flags])
+        return commands.dispatch(args, parser)
+
+    return evidence_path, pr, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_release, monkeypatch, interrupted):
+    from pathlib import Path
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+    from mimir_cultivate.worklink.publication_release import publication_is_released
+
+    home, claim, _, _, forge, _ = recovery_rig
+    evidence_path, _, release = operator_ci_release
+    checkpoint = ci_recovery.checkpoint_path(home, claim.issue_id)
+    assert release() == 1
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired
+        assert release("--from-ci-wait") == 1
+    assert checkpoint.exists() and remediation_ownership_refusal("acme/widget", 1)
+    original_unlink = Path.unlink
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == checkpoint:
+            raise OSError("interrupted after release marker")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if interrupted:
+            patch.setattr(Path, "unlink", fail_unlink)
+        assert release("--from-ci-wait") == 0
+    assert forge.labels == {"worklink:blocked"}
+    assert checkpoint.exists() is interrupted
+    assert publication_is_released(home, evidence_path, PR)
+    assert remediation_ownership_refusal("acme/widget", 1) is None
+
+    await ci_recovery.resume_for_home(home)
+    assert not checkpoint.exists()
+    # Even if legacy discovery sees an old starvation label, the marker wins.
+    forge.labels.add("worklink:ci-runner-starved")
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
+    monkeypatch.setattr(claims, "_list_issue_ids", lambda label: [claim.issue_id])
+    ci_recovery.adopt_legacy_starved(home, repo=home, claims=claims)
+    assert not checkpoint.exists()
+
+
+@pytest.mark.parametrize("mismatch", ["attempt", "latest", "merged", "retained_attempt", "retained_session"])
+def test_operator_ci_release_refuses_unbound_publication(recovery_rig, operator_ci_release, mismatch):
+    from mimir_cultivate.worklink.publication_release import publication_is_released
+    from mimir_cultivate.worklink.run_state import save_run_state
+
+    home, claim, state, evidence, forge, _ = recovery_rig
+    evidence_path, pr, release = operator_ci_release
+    if mismatch == "latest":
+        forge.comments.append(replace(claim, attempt=2).to_comment())
+    if mismatch == "merged":
+        pr.update(state="closed", merged=True, merged_at="2026-12-08T00:00:00Z", merge_commit_sha=B)
+    if mismatch == "retained_attempt":
+        save_run_state(home, replace(state, attempt=2, handle_identifier="no-process"))
+    if mismatch == "retained_session":
+        state = replace(state, handle_identifier="no-process", opencode_session_id="ses_retained", launch_generation="g1")
+        save_run_state(home, state)
+        ci_recovery.save_checkpoint(home, state, claim, evidence)
+    assert release("--from-ci-wait", attempt=2 if mismatch == "attempt" else 1) == 1
+    assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
+    assert not publication_is_released(home, evidence_path, PR)
+    assert forge.labels == {"worklink:ci-runner-starved"}
+
+
+@pytest.mark.parametrize("mismatch,guard,permissive", [
+    ("attempt", "if claim.attempt != args.attempt:", "if False:"),
+    ("latest", "if not same_ci_claim(latest_ci_claim(claims, args.issue_id), claim):", "if False:"),
+    ("merged", "if snapshot.merged:", "if False:"),
+    ("retained_attempt", "retained != state or ", ""),
+    ("retained_session", " or retained.opencode_session_id is not None", ""),
+])
+def test_operator_ci_release_authority_mutants(recovery_rig, operator_ci_release, monkeypatch, mismatch, guard, permissive):
+    from mimir_cultivate import commands
+
+    mutate(monkeypatch, commands, "_release_publication", guard, permissive)
+    with pytest.raises(AssertionError):
+        test_operator_ci_release_refuses_unbound_publication(recovery_rig, operator_ci_release, mismatch)
+
+
+@pytest.mark.asyncio
+async def test_operator_ci_release_requires_issue_lease_mutant(recovery_rig, operator_ci_release, monkeypatch):
+    from mimir_cultivate import commands
+
+    mutate(monkeypatch, commands, "_release_publication", "if not acquired:", "if False:")
+    with pytest.raises(AssertionError):
+        await test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_release, monkeypatch, False)
+
+
+@pytest.mark.asyncio
+async def test_operator_ci_release_legacy_adoption_mutant(recovery_rig, operator_ci_release, monkeypatch):
+    mutate(monkeypatch, ci_recovery, "adopt_legacy_starved",
+           "if publication_is_released(home, path, evidence.pr_url):", "if False:")
+    with pytest.raises(AssertionError):
+        await test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_release, monkeypatch, False)
 
 
 def test_parked_ci_keeps_pr_ownership_without_run_pointer(recovery_rig, monkeypatch):

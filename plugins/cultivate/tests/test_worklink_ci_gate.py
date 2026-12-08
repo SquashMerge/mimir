@@ -45,6 +45,7 @@ class Forge:
         self.mergeable = "MERGEABLE"
         self.merge_state = "CLEAN"
         self.actor = "reviewer"
+        self.reviews: list[dict] = []
         self.locks = {"2050": {"issue_id": 2050}}
         self.comments: list[str] = []
         self.labels = {"worklink:in-progress"}
@@ -93,6 +94,8 @@ class Forge:
                 result = [{"total_count": 1, "check_runs": [check]}]
             elif "/timeline?" in path:
                 result = [[{"event": "ready_for_review", "actor": {"login": self.actor}}]]
+            elif path == "repos/acme/widget/pulls/1/reviews?per_page=100":
+                result = [self.reviews]
             elif "/statuses?" in path:
                 sha = path.split("/commits/")[1].split("/")[0]
                 self.current[sha] += 1
@@ -140,6 +143,83 @@ def check(conclusion: str, *, output: str = "") -> dict:
     return {"id": 12, "name": "candidate (linux)", "status": "completed", "conclusion": conclusion,
             "output": {"summary": output}, "head_sha": A,
             "details_url": "https://github.com/acme/widget/actions/runs/56/job/34"}
+
+
+def changes_requested(head: str = A) -> dict:
+    return {"state": "CHANGES_REQUESTED", "commit_id": head, "user": {"login": "reviewer"}}
+
+
+@pytest.mark.parametrize("review_head,trust,advance,expected", [
+    (A, True, False, "review_changes_requested"),
+    (B, True, False, "green"),
+    (A, False, False, "green"),
+    (A, None, False, "green"),
+    (A, True, True, "moved"),
+])
+def test_changes_requested_ci_authority(monkeypatch, review_head, trust, advance, expected):
+    forge = Forge({A: [check("success")]})
+    forge.reviews = [changes_requested(review_head)]
+
+    def attest(repo, login, token):
+        assert (repo, login) == ("acme/widget", "reviewer")
+        if advance:
+            forge.head = B
+        return trust
+
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", attest)
+    assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == expected
+
+
+@pytest.mark.parametrize("old,new,review_head,trust,advance,expected", [
+    (' and review.get("commit_id") == sha', "", B, True, False, "green"),
+    ("is True for login", "is not False for login", A, None, False, "green"),
+    ("is True for login", "is not None for login", A, False, False, "green"),
+    ('if _pr_state_data(run, pr_url, attest_ready=False)["headRefOid"] != sha:', "if False:", A, True, True, "moved"),
+])
+def test_changes_requested_authority_mutants(monkeypatch, old, new, review_head, trust, advance, expected):
+    from test_ci_live_guards import mutate
+
+    function = "_snapshot" if advance else "_changes_requested_at_head"
+    mutate(monkeypatch, ci_gate, function, old, new)
+    with pytest.raises(AssertionError):
+        test_changes_requested_ci_authority(monkeypatch, review_head, trust, advance, expected)
+
+
+def test_changes_requested_superseded_by_approval(monkeypatch):
+    forge = Forge({A: [check("success")]})
+    forge.reviews = [changes_requested(), {**changes_requested(), "state": "APPROVED"}]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == "green"
+
+
+def test_changes_requested_does_not_require_trust_in_ready_actor(monkeypatch):
+    forge = Forge({A: [check("success")]})
+    forge.ready = True
+    forge.actor = "unknown"
+    forge.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token: login == "reviewer")
+    assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == "review_changes_requested"
+
+
+@pytest.mark.parametrize("payload,guard", [
+    ("{}", "if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):\n            return False"),
+    ("[[null]]", "if not isinstance(review, Mapping):\n                    return False"),
+    ("gateway error", "except (RuntimeError, OSError, subprocess.SubprocessError):"),
+])
+def test_unavailable_changes_requested_cannot_yield(monkeypatch, payload, guard):
+    from test_ci_live_guards import mutate
+
+    forge = Forge({A: [check("success")]})
+
+    def run(args, **kwargs):
+        if args[-1].endswith("/reviews?per_page=100"):
+            return subprocess.CompletedProcess(args, 0, payload, "")
+        return forge(args, **kwargs)
+
+    assert ci_gate._snapshot(run, "acme/widget", PR, A).outcome == "green"
+    replacement = guard.replace("return False", "return True") if "return False" in guard else guard + "\n        return True"
+    mutate(monkeypatch, ci_gate, "_changes_requested_at_head", guard, replacement)
+    assert ci_gate._snapshot(run, "acme/widget", PR, A).outcome == "review_changes_requested"
 
 
 class StarvationForge(Forge):
@@ -206,7 +286,7 @@ def test_cancelled_classification_uses_job_execution(metadata, starved) -> None:
     assert result.outcome == ("runner_starved" if starved else "infrastructure")
     if starved:
         assert result.starved[0].queued_duration_s == 9000
-        assert result.checks == (("candidate (linux)", "runner_starved"),)
+        assert result.checks == (("candidate (linux)", "cancelled"),)
         assert not result.excerpt
 
 
@@ -433,7 +513,7 @@ def fake_job_logs(monkeypatch):
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"test failed in job log", ""))
 
 
-@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests"])
+@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests", "changes_requested"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
     import asyncio
@@ -453,6 +533,10 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             return started + timedelta(seconds=elapsed[0])
 
     async def sleep(delay):
+        if scenario == "changes_requested":
+            assert forge.current[A] == 1
+            forge.reviews = [changes_requested()]
+            return
         elapsed[0] += delay
 
     monkeypatch.setattr(orchestrator, "datetime", WallClock)
@@ -471,7 +555,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         heads = {A: [check("success")]}
     elif scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "mixed_starved"):
         heads = {A: [check("failure", output="test failed"), check("failure")], B: [check("success" if scenario != "exhausted" else "failure")]}
-    elif scenario == "timeout":
+    elif scenario in ("timeout", "changes_requested"):
         heads = {A: [{**check("failure"), "status": "in_progress", "conclusion": None}]}
     else:
         heads = {A: [check("success")], B: [check("success")]}
@@ -491,6 +575,8 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         forge.state = "CLOSED" if scenario == "closed" else "MERGED"
     if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff"):
         monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, actor, token: scenario != "untrusted_handoff")
+    if scenario == "changes_requested":
+        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
     claim = ClaimRecord(2050, 1, "agent", started)
     forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=forge)
@@ -656,12 +742,22 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     )
     expected = {"builder_incomplete": "failed", "tests_missing": "completed", "continued": "completed", "no_tests": "completed",
                 "green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
-                "stopped": "stopped"}.get(scenario, "blocked")
+                 "stopped": "stopped", "changes_requested": "review_changes_requested"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
     assert opened == ([] if scenario == "quick_failure" else [scenario != "local"])
     assert forge.ready is ((expected == "completed" and scenario != "local") or scenario == "untrusted_handoff")
     evidence = json.loads(result.evidence_path.read_text())
+    if scenario == "changes_requested":
+        from mimir_cultivate.worklink.ci_recovery import checkpoint_path
+        from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+
+        monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+        assert evidence["ci_outcome"] == expected and evidence["review_ready"] is False
+        assert not repair_prompts and not forge.ready_calls and not forge.reruns
+        assert forge.labels == {"worklink:blocked"} and not forge.locks
+        assert not checkpoint_path(tmp_path, 2050).exists()
+        assert remediation_ownership_refusal("acme/widget", 1) is None
     if scenario in ("builder_incomplete", "continued"):
         assert len(interpreted) == 2
         assert len(repair_prompts) == 1
@@ -724,12 +820,14 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert checkpoint.exists()
         # Ordinary tick while runners are unavailable: no new attempt or rerun.
         worker = replace(worker, runner=forge)
+        starved_call = StarvationForge.__call__
+        monkeypatch.setattr(StarvationForge, "__call__", Forge.__call__)
+        forge.heads[A] = [{**check("cancelled"), "status": "queued", "conclusion": None}]
         parked = await worker.resume_starved_ci(2050)
         assert parked.status == "ci_runner_starved", parked.reason
         assert forge.reruns == 2 and not repair_prompts
         recovering = True
-        original_call = StarvationForge.__call__
-        monkeypatch.setattr(StarvationForge, "__call__", Forge.__call__)
+        original_call = starved_call
         forge.heads[A] = [check("failure" if recovery == "red" else "success")]
         forge.heads[B] = [{**check("success"), "head_sha": B}]
         forge.current[B] = 0
@@ -788,8 +886,11 @@ async def test_reaper_starved_full_cycle(tmp_path, monkeypatch, recovery):
 async def test_reaper_snapshot_binding_mutant(tmp_path, monkeypatch):
     from test_ci_live_guards import mutate
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
-        "live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)",
-        'from .ci_gate import CIResult\n            live = CIResult("runner_starved", "cached starvation verdict")')
+        'live = await asyncio.to_thread(\n'
+        '                _snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha,\n'
+        '                recover_cancelled=parked and evidence.status == "ci_runner_starved",\n'
+        '            )',
+        'live = CIResult("runner_starved", "cached starvation verdict")')
     with pytest.raises(AssertionError):
         await test_ci_publication_scenarios(tmp_path, monkeypatch, "starved_exhausted", "green")
 

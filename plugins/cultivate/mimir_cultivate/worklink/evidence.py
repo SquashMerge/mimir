@@ -128,6 +128,7 @@ class WorklinkEvidence:
     gate_mode: str = "local"
     ci_repair_rounds: int = 0
     ci_checks: tuple[tuple[str, str], ...] = ()
+    ci_outcome: str | None = None
     builder_lease_wait_s: float = 0.0
     builder_lease_extension_s: float = 0.0
     builder_elapsed_s: float = 0.0

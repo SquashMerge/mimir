@@ -625,9 +625,9 @@ async def test_ci_wait_reaper_starts_siblings_without_waiting_for_ci(restart_rig
     ("state", "state != _restart_state"),
     ("deadline", "state.ci_deadline_at is None"),
     ("substrate", 'state.handle_substrate != "controller"'),
-    ("claim", "latest.agent_id != claim.agent_id"),
+    ("claim", "not same_ci_claim(latest, claim)"),
     ("labels", "not labels.intersection(waiting_labels)"),
-    ("revoked_labels", 'labels.intersection({"worklink:blocked", "worklink:ready", "worklink:review"})'),
+    ("revoked_labels", 'labels.intersection({"worklink:ready", "worklink:review"})'),
     ("lock", "not claims._lock_still_held_by(claim)"),
 ])
 async def test_ci_wait_restart_guard_mutants(restart_rig, monkeypatch, fault, guard):

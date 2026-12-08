@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 import json
 
 import pytest
@@ -58,3 +59,53 @@ def test_unowned_pr_remediation_dispatch_is_unchanged(tmp_path, monkeypatch, cap
     _own_pr(tmp_path, number=8)
     poller._emit("unowned remediation", event_type="pr_ci_failure", repo="owner/repo", number=7, head_sha="a" * 40)
     assert "unowned remediation" in json.loads(capsys.readouterr().out)["prompt"]
+
+
+@pytest.mark.parametrize("previously_debounced", [False, True])
+def test_changes_requested_dispatches_on_first_poll_after_worklink_handoff(
+    tmp_path, monkeypatch, capsys, previously_debounced,
+):
+    from mimir_cultivate.worklink.pr_ownership import record_review_handoff
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    run = _own_pr(tmp_path)
+    head, base = "a" * 40, "b" * 40
+    url = "https://github.com/owner/repo/pull/7"
+    pr = {
+        "number": 7, "html_url": url, "title": "A Worklink fix",
+        "user": {"login": "bot"}, "head": {"sha": head}, "base": {"ref": "main"},
+    }
+    reviews = [{
+        "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+        "commit_id": head, "submitted_at": "2026-12-08T14:51:00Z",
+    }]
+    now = datetime(2026, 12, 8, 14, 52, tzinfo=UTC)
+
+    def api(endpoint, token):
+        if endpoint.endswith("/reviews"):
+            return reviews
+        if "/commits/" in endpoint:
+            return {"commit": {"committer": {"date": "2026-12-08T13:49:00Z"}}}
+        return [pr]
+
+    monkeypatch.setattr(poller, "_gh_api", api)
+    monkeypatch.setattr(poller, "_remediation_logs", lambda *a: "")
+    monkeypatch.setattr(poller, "_review_recovery_state", lambda *a, **kw: None)
+    prior = {}
+    if previously_debounced:
+        prior["7"] = {"head_sha": head, "base_sha": base, "attempts": 1, "last_reminded_at": now.isoformat()}
+    count, cursor = poller._check_own_changes_requested("owner/repo", "token", "bot", prior, now=now)
+    assert count == 0 and cursor == prior
+    if not previously_debounced:
+        assert json.loads(capsys.readouterr().out)["signal"] == "pr_remediation_worklink_owned"
+
+    handoff = now + timedelta(seconds=1)
+    record_review_handoff(tmp_path, url, head, handoff.isoformat())
+    clear_run_state(tmp_path, run.issue_id)
+    count, cursor = poller._check_own_changes_requested("owner/repo", "token", "bot", cursor, now=handoff)
+    assert count == 1
+    assert cursor["7"]["rearmed_at"] == handoff.isoformat()
+    assert json.loads(capsys.readouterr().out)["event_type"] == "pr_changes_requested_stale"
+
+    count, repeated = poller._check_own_changes_requested("owner/repo", "token", "bot", cursor, now=handoff)
+    assert count == 0 and repeated == cursor
