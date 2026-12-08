@@ -2087,7 +2087,7 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     setup = actions.add_parser("setup", help="Guide and verify a pinned Docker deployment.")
     recovery = actions.add_parser("pr-lease", help="Manage this home's PR checkout leases.").add_subparsers(
         dest="pr_lease_action", required=True,
-    ).add_parser("recovery", help="Inspect or restore reclaimed work.")
+    ).add_parser("recovery", help="Inspect, restore or discard retained work.")
     recovery_actions = recovery.add_subparsers(dest="recovery_action", required=True)
     recovery_actions.add_parser("list", help="List retained recovery bundles as JSON.")
     restore = recovery_actions.add_parser("restore", help="Restore retained work for its current PR.")
@@ -2095,6 +2095,13 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
     restore.add_argument(
         "--unverified", action="store_true",
         help="Root operator only: show heads and restore into an untrusted operator checkout, not an agent lease.",
+    )
+    discard = recovery_actions.add_parser(
+        "discard", help="As the lease-root owner, mark work superseded and retain it for restore.",
+    )
+    discard.add_argument(
+        "target_id", metavar="bundle-id|lease",
+        help="Bundle id or checkout lease directory name. Stop any owning turn or job before discarding a lease.",
     )
     for name, help_text in (
         ("repo", "GitHub owner/name of the target repository."),
@@ -2178,15 +2185,20 @@ def add_argparse(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> ar
 def dispatch(args: argparse.Namespace) -> int:
     if getattr(args, "cultivate_action", None) == "pr-lease":
         from .repository import (
-            LeaseAttestationRefusal, list_pr_lease_recovery, restore_pr_lease_recovery,
+            LeaseAttestationRefusal, RepoTestPendingRefusal, discard_pr_lease_recovery, list_pr_lease_recovery,
+            restore_pr_lease_recovery,
         )
 
         try:
-            result = (list_pr_lease_recovery() if args.recovery_action == "list"
-                      else restore_pr_lease_recovery(args.bundle_id, unverified=args.unverified))
+            if args.recovery_action == "list":
+                result = list_pr_lease_recovery()
+            elif args.recovery_action == "discard":
+                result = discard_pr_lease_recovery(args.target_id)
+            else:
+                result = restore_pr_lease_recovery(args.bundle_id, unverified=args.unverified)
             print(json.dumps(result, sort_keys=True))
-            return 0 if isinstance(result, list) or result["status"] in {"restored", "consumed"} else 1
-        except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
+            return 0 if isinstance(result, list) or result["status"] in {"restored", "consumed", "superseded"} else 1
+        except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal, RepoTestPendingRefusal) as exc:
             from mimir.redaction import redact_text
 
             print(f"pr-lease recovery: {redact_text(str(exc))}; operator action required: "

@@ -2192,7 +2192,9 @@ def _bundle_digest(bundle: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runner) -> None:
+def _record_reclaimed_bundle(
+    lease: PRCheckoutLease, bundle: Path, runner: Runner, *, superseded_by: str | None = None,
+) -> None:
     """Bind verified reclaim output to this home before deleting its source."""
     refs = dict(
         (ref, sha.lower()) for sha, ref in (
@@ -2222,7 +2224,8 @@ def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runne
         "sha256": _bundle_digest(bundle), "lease": _metadata(lease),
         "branch": branch, "head": head, "published_head": refs.get(PUBLISHED_HEAD_REF),
         "created_at": datetime.now(UTC).isoformat(),
-        "consumed": False, "wake_pending": True,
+        "consumed": False, "wake_pending": superseded_by is None,
+        **({"superseded_by": superseded_by} if superseded_by else {}),
     })
 
 
@@ -2427,6 +2430,17 @@ def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bo
     )
 
 
+def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
+    return {
+        "canonical_repo": scope.canonical_repo,
+        "canonical_origin": scope.canonical_origin,
+        "source_root": str(Path(scope.canonical_root).resolve(strict=True)),
+        "owner": scope.principal,
+        "pr_number": scope.pr_number,
+        "destination_ref": scope.destination_ref,
+    }
+
+
 def _restore_reclaimed_bundles(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *,
     review_state: RepoReviewState | None, runner: Runner,
@@ -2468,12 +2482,7 @@ def _restore_reclaimed_bundles(
             review_state.checkout_recovery_notices.append(notice)
         _report_retained_candidates("recovery_bundle_stranded", scope, [], **notice)
 
-    expected = {
-        "canonical_repo": scope.canonical_repo,
-        "canonical_origin": scope.canonical_origin, "owner": scope.principal,
-        "source_root": str(Path(scope.canonical_root).resolve(strict=True)),
-        "pr_number": scope.pr_number, "destination_ref": scope.destination_ref,
-    }
+    expected = _recovery_identity(scope)
     for bundle in sorted(recovery.glob("*.bundle")):
         if bundle_id is not None and bundle.stem != bundle_id:
             continue
@@ -2904,6 +2913,167 @@ def restore_pr_lease_recovery(
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _supersede_recovery_bundle(bundle: Path, record: dict[str, Any], reason: str) -> None:
+    _write_recovery_record(bundle.with_suffix(".json"), {
+        **record, "superseded_by": reason, "wake_pending": False, "consumed": False,
+    })
+
+
+def _archive_superseded_lease(
+    lease: PRCheckoutLease, *, reason: str, runner: Runner,
+    attached: PRCheckoutLease | None = None,
+) -> dict[str, str]:
+    """Archive under the recovery directory, outside every live lease scan."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    def assert_retained() -> None:
+        if (lease.path in {path.resolve() for path in active_pr_checkout_lease_paths()}
+                and attached is None):
+            raise RuntimeError("cannot discard a lease attached to a live turn")
+        _assert_pr_checkout_unreserved(lease.canonical_repo, lease.pr_number)
+
+    assert_retained()
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    branch = _retained_branch(lease.path, runner)
+    origin = _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
+                  "retained checkout origin unavailable")
+    if f"refs/heads/{branch}" != lease.destination_ref or origin != lease.canonical_origin:
+        raise RuntimeError("retained checkout Git identity does not match its lease")
+    head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
+                "retained checkout HEAD unavailable")
+    # A framework lease can retain its identity across several restarts. Each
+    # archive needs its own name; the checkout itself is moved without edits.
+    archive_lease = replace(lease, recovery_id=uuid.uuid4().hex)
+    bundle = _preserve_checkout_head(archive_lease, head, runner)
+    _record_reclaimed_bundle(archive_lease, bundle, runner, superseded_by=reason)
+    assert_retained()
+    archive = bundle.with_suffix(".checkout")
+    os.rename(lease.path, archive)
+    return {
+        "status": "superseded", "bundle_id": bundle.stem, "head": head, "archive": str(archive),
+        "recovery": f"mimir cultivate pr-lease recovery restore {bundle.stem}",
+    }
+
+
+def discard_pr_lease_recovery(
+    target_id: str, lease_root: Path | None = None, *, runner: Runner = _default_runner,
+) -> dict[str, Any]:
+    """Stop automatic resumption without deleting a bundle or checkout."""
+    from mimir._context import get_current_turn
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", target_id):
+        raise ValueError("invalid recovery bundle or lease id")
+    if lease_root is not None and lease_root.is_symlink():
+        raise RuntimeError("PR checkout lease root may not be a symlink")
+    root = (lease_root.resolve(strict=True) if lease_root is not None
+            else configured_pr_checkout_lease_root())
+    # Run as the lease-root owner so new recovery files remain readable and
+    # writable by the daemon. The operator has the same filesystem authority.
+    owner = root.stat().st_uid
+    if os.getuid() != owner or os.geteuid() != owner or get_current_turn() is not None:
+        raise RuntimeError("run recovery discard as the lease-root owner outside an agent turn")
+    fd = os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        bundle = root / _RECOVERY_DIRECTORY / f"{target_id}.bundle"
+        if bundle.parent.is_symlink():
+            raise RuntimeError("PR checkout lease recovery directory may not be a symlink")
+        if bundle.exists() or bundle.is_symlink():
+            record = _read_recovery_record(bundle, root)
+            _supersede_recovery_bundle(bundle, record, "operator discard")
+            return {
+                "status": "superseded", "bundle_id": target_id, "head": record["head"],
+                "recovery": f"mimir cultivate pr-lease recovery restore {target_id}",
+            }
+        path = _safe_lease_path(root, root / target_id, must_exist=True)
+        if _disposition_lease_record(path, root) is None:
+            raise RuntimeError("PR checkout lease disposition metadata is invalid")
+        lease = _lease_from_recorded_metadata(path, root)
+        return _archive_superseded_lease(lease, reason="operator discard", runner=runner)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _disposition_lease_record(path: Path, root: Path) -> dict[str, Any] | None:
+    metadata = path / _METADATA
+    if metadata.is_symlink() or metadata.parent.is_symlink():
+        return None
+    try:
+        raw = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict) and raw.get("path") == str(path) and raw.get("lease_root") == str(root):
+        return raw
+    return None
+
+
+def _checkout_from_published(
+    scope: RepoPRActionScope, root: Path, *, ttl: timedelta, runner: Runner,
+    review_state: RepoReviewState | None, attached: PRCheckoutLease | None,
+) -> PRCheckoutLease:
+    """Start from the verified remote head and supersede this PR's retained work."""
+    expected = _recovery_identity(scope)
+    recovery = root / _RECOVERY_DIRECTORY
+    if recovery.is_symlink():
+        raise RuntimeError("PR checkout lease recovery directory may not be a symlink")
+    leases = []
+    for path in sorted(root.iterdir()):
+        if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+            continue
+        raw = _disposition_lease_record(path, root)
+        if raw is not None and all(raw.get(key) == value for key, value in expected.items()):
+            leases.append(_lease_from_recorded_metadata(path, root))
+    if attached is not None:
+        assert_live_pr_checkout_lease(attached)
+        if attached.scope_id != scope.scope_id or not any(lease.path == attached.path for lease in leases):
+            raise RuntimeError("attached PR checkout does not match abandonment scope")
+    bundles = []
+    for bundle in sorted(recovery.glob("*.bundle")):
+        try:
+            record = _read_recovery_record(bundle, root)
+        except RuntimeError:
+            continue  # Unverified artifacts are already ineligible for automatic resume.
+        if (not record["consumed"] and not record.get("superseded_by")
+                and all(record["lease"].get(key) == value for key, value in expected.items())):
+            bundles.append((bundle, record))
+
+    # Fetch and verify the exact scoped PR head before changing disposition.
+    fresh = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, ttl=ttl, runner=runner)
+    try:
+        for lease in leases:
+            current = attached if attached is not None and lease.path == attached.path else None
+            notice = _archive_superseded_lease(
+                lease, reason="checkout from published head", runner=runner, attached=current,
+            )
+            if review_state is not None:
+                review_state.checkout_recovery_notices.append(notice)
+        for bundle, record in bundles:
+            _supersede_recovery_bundle(bundle, record, "checkout from published head")
+        if attached is not None:
+            # Framework follow-on grants bind the path and recovery id. The
+            # archived directory is intact, and the fresh tree inherits only
+            # that identity and the original lease timing.
+            replacement = replace(
+                fresh, path=attached.path, recovery_id=attached.recovery_id,
+                created_at=attached.created_at, expires_at=attached.expires_at,
+            )
+            _write_recovery_record(fresh.path / _METADATA, _metadata(replacement))
+            os.rename(fresh.path, replacement.path)
+            attached.revoke()
+            if review_state is not None:
+                review_state.revoke_checkout_lease(attached)
+            fresh = replacement
+    except BaseException:
+        # Only the unused clone can be removed; archived checkouts stay intact.
+        rmtree_missing_ok(fresh.path)
+        raise
+    if review_state is not None:
+        review_state.attach_checkout_lease(fresh)
+        review_state.record_git_head(scope.scope_id, fresh.head_sha)
+    return fresh
 
 
 def _recover_retained_checkout(
@@ -3906,6 +4076,8 @@ def acquire_pr_checkout_lease(
     review_state: RepoReviewState | None = None,
     runner: Runner = _default_runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    from_published_head: bool = False,
+    attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
@@ -3926,6 +4098,12 @@ def acquire_pr_checkout_lease(
     try:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        if from_published_head:
+            lease = _checkout_from_published(
+                scope, root, ttl=ttl, runner=runner, review_state=review_state, attached=attached,
+            )
+            _report_lease_acquired(lease, acquisition="fresh", runner=runner)
+            return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
@@ -8746,8 +8924,13 @@ def repo_checkout(
     repository: str,
     pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+    *,
+    from_published_head: bool = False,
 ) -> dict[str, Any]:
     """Create the exact checkout lease bound to this turn's immutable PR scope.
+
+    Set from_published_head=true to archive this PR's retained unpublished work
+    as superseded and start from the exact published head.
 
     Prior-turn drafts are automatically archived privately under state/pr-lease-drafts
     before reset and cleanup; preserved_prior_work names the artifact. A
@@ -8762,7 +8945,7 @@ def repo_checkout(
     """
     if _retained_scope(runtime, repository, pull_request) is not None:
         raise _retained_refusal("repo_checkout")
-    return checkout_scoped_pr(repository, pull_request, runtime)
+    return checkout_scoped_pr(repository, pull_request, runtime, from_published_head=from_published_head)
 
 
 class LeaseAttestationRefusal(ToolPolicyRefusal):
@@ -8779,9 +8962,21 @@ class LeaseAttestationRefusal(ToolPolicyRefusal):
         super().__init__(f"repository checkout rejected: {detail} ({self.reason})")
 
 
+def _resumed_candidate_details(scope: RepoPRActionScope, candidate: str | None) -> dict[str, str]:
+    published = scope.observed_head_sha.lower()
+    if candidate is None or candidate == published:
+        return {}
+    return {
+        "candidate_head": candidate,
+        "published_head": published,
+        "abandon": "Call repo_checkout with from_published_head=true for this PR to archive retained work.",
+    }
+
+
 def checkout_scoped_pr(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext],
+    *, from_published_head: bool = False,
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
@@ -8794,7 +8989,9 @@ def checkout_scoped_pr(
     # shared state. Only the identical host binding may enter completion resume;
     # it still faces all of the identity/liveness/attestation checks below.
     try:
-        _assert_pr_checkout_unreserved(repository, pull_request, continuation=continuation)
+        _assert_pr_checkout_unreserved(
+            repository, pull_request, continuation=None if from_published_head else continuation,
+        )
     except RepoTestPendingRefusal as exc:
         if getattr(runtime, "pre_turn_checkout", False):
             # The existing host no-work path keeps the turn and non-lease tools
@@ -8803,6 +9000,8 @@ def checkout_scoped_pr(
             return {"status": "stopped", "code": exc.code, "job_id": exc.job_id, "message": str(exc)}
         raise
     if is_delegated_execution() and context is not None:
+        if from_published_head:
+            raise ToolPolicyRefusal("repository checkout rejected: only the parent turn can abandon retained work")
         # Check every shared carrier before preflight can remint a scope or
         # acquisition can replace/revoke an existing lease. First acquisition
         # remains available to a delegate; its lease belongs to the shared turn.
@@ -8833,13 +9032,18 @@ def checkout_scoped_pr(
     if state is None:
         raise ToolPolicyRefusal("repository checkout rejected: no authorized pull request state")
     scope = state.action_scope
+    if from_published_head and scope.principal != getattr(context, "canonical_principal", None):
+        raise ToolPolicyRefusal("repository checkout rejected: abandonment principal does not match scope")
     existing = state.checkout_lease
     framework = (
         context.ifc_state.framework_pr_checkouts.get(scope.scope_id)
         if context is not None and context.ifc_state is not None else None
     )
-    if (existing is not None and framework is not None
-            and framework[0] == (str(existing.path), existing.recovery_id)):
+    framework_match = (
+        existing is not None and framework is not None
+        and framework[0] == (str(existing.path), existing.recovery_id)
+    )
+    if framework_match and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
 
         attestation = pr_checkout_lease_attestation(context, scope, existing)
@@ -8857,6 +9061,7 @@ def checkout_scoped_pr(
             "status": "resumed", "path": str(existing.path), "scope_id": existing.scope_id,
             "head_sha": existing.head_sha,
             "candidate_commits": framework[1],
+            **_resumed_candidate_details(scope, state.git_expected_head),
             **({"preserved_prior_work": state.checkout_recovery_notices}
                if state.checkout_recovery_notices else {}),
         }
@@ -8922,17 +9127,22 @@ def checkout_scoped_pr(
         return {
             "status": "resumed", "path": str(existing.path), "scope_id": scope.scope_id,
             "head_sha": existing.head_sha, "candidate_commits": (),
+            **_resumed_candidate_details(scope, state.git_expected_head),
         }
 
     try:
-        if continuation is not None:
+        if continuation is not None and not from_published_head:
             return resume_completion()
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
+            **({"from_published_head": True, "attached": existing if framework_match else None}
+               if from_published_head else {}),
         )
+        if framework_match and from_published_head:
+            context.ifc_state.framework_pr_checkouts[scope.scope_id] = (framework[0], ())
     except DirtyPRCheckoutLeaseRefusal as exc:
         if context is not None and context.ifc_state is not None:
             context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
@@ -9009,6 +9219,7 @@ def checkout_scoped_pr(
         return {
             "status": "recovery", "path": str(lease.path), "scope_id": lease.scope_id,
             "head_sha": lease.head_sha, "candidate_commits": candidates,
+            **_resumed_candidate_details(scope, candidates[-1] if candidates else None),
             "interrupted_operation": asdict(interrupted), "repo_unmerged": unmerged,
             "message": (
                 f"Interrupted {interrupted.kind} on {interrupted.branch}; "
@@ -9022,6 +9233,7 @@ def checkout_scoped_pr(
         "scope_id": lease.scope_id,
         "head_sha": lease.head_sha,
         "candidate_commits": candidates,
+        **_resumed_candidate_details(scope, candidates[-1] if candidates else None),
         "preserved_prior_work": state.checkout_recovery_notices,
     }
 

@@ -2629,6 +2629,140 @@ def test_preserved_notice_reaches_real_checkout_result(tmp_path: Path, monkeypat
     assert result["path"] != str(lease.path)
 
 
+def test_abandon_failed_maintenance_merge_from_framework_checkout(tmp_path, monkeypatch):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir.plugins.core import policy_scope
+    from mimir_cultivate import forge, scheduler
+
+    origin, _, prior, before = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    held = before.checkout_lease
+    root = held.lease_root
+    _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+         "merge", "--no-ff", "--no-edit", prior.observed_base_sha)
+    candidate = _git(held.path, "rev-parse", "HEAD")
+    # Validation did not pass: retain the bot's merge and leave publication at
+    # the reviewed head. No successful test evidence is handed to the new turn.
+    held = replace(held, head_sha=candidate, lineage={candidate: True})
+    repository._write_recovery_record(held.path / repository._METADATA, repository._metadata(held))
+    scope = replace(prior, event_type="pr_changes_requested_stale")
+    state = RepoReviewState(scope)
+    selected = load_plugins(enable="cultivate").policy
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal, canonical_principal=scope.principal,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), repo_review_state=state,
+        repo_pr_action_scope=scope,
+    )
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    client = SimpleNamespace(get_pull_request_snapshot=lambda *_: SimpleNamespace(
+        state="open", head_sha=scope.observed_head_sha,
+    ))
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    monkeypatch.setattr(forge, "_client", lambda _: client)
+    monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+
+    args = {"repository": scope.canonical_repo, "pull_request": scope.pr_number}
+    with policy_scope(selected):
+        prechecked = repository.checkout_scoped_pr(**args, runtime=SimpleNamespace(context=auth))
+        assert prechecked["status"] == "resumed"
+        assert prechecked["candidate_head"] == candidate
+        assert prechecked["published_head"] == scope.observed_head_sha
+        assert "from_published_head=true" in prechecked["abandon"]
+        resumed = state.checkout_lease
+        assert resumed.path == held.path
+        auth = _repo_granted_auth(auth, scope, state, follow_on=True, policy=selected)
+        identity = (str(resumed.path), resumed.recovery_id)
+        auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (identity, (candidate,))
+        monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {resumed.path})
+        (resumed.path / "local-draft.txt").write_text("preserve the checkout, including drafts\n")
+
+        abandon = {**args, "from_published_head": True}
+
+        def handler(request):
+            result = repository.repo_checkout.func(**abandon, runtime=SimpleNamespace(context=auth))
+            return ToolMessage(content=json.dumps(result), tool_call_id=request.tool_call["id"])
+
+        turn = set_current_turn(_ifc_turn(auth))
+        try:
+            result = BudgetGateMiddleware(policy=selected).wrap_tool_call(
+                _make_request("repo_checkout", "abandon-merge", auth, abandon), handler,
+            )
+        finally:
+            reset_current_turn(turn)
+    assert result.status == "success", result.content
+    checkout = json.loads(result.content)
+    assert checkout["status"] == "checked_out"
+    assert checkout["head_sha"] == state.git_expected_head == scope.observed_head_sha
+    assert (checkout["path"], state.checkout_lease.recovery_id) == identity
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+    notice, = checkout["preserved_prior_work"]
+    archive = Path(notice["archive"])
+    assert _git(archive, "rev-parse", "HEAD") == candidate
+    assert (archive / "local-draft.txt").read_text() == "preserve the checkout, including drafts\n"
+    entry, = repository.list_pr_lease_recovery(root)
+    assert entry["head"] == candidate and entry["status"] == "superseded"
+
+
+@pytest.mark.parametrize("boundary", ["foreign_pr", "principal", "delegate"])
+def test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary):
+    from mimir import access_control
+    from mimir_cultivate import forge
+
+    _origin, _, scope, state = _repo_scope_and_state(tmp_path)
+    lease = state.checkout_lease
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal, canonical_principal=scope.principal,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), repo_review_state=state,
+        repo_pr_action_scope=scope,
+    )
+    pull_request = scope.pr_number
+    if boundary == "foreign_pr":
+        pull_request += 1
+        monkeypatch.setattr(access_control, "is_configured_github_repo", lambda _: False)
+        error = "not configured"
+    else:
+        monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+        monkeypatch.setattr(forge, "_client", lambda _: object())
+        monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+        if boundary == "principal":
+            auth = replace(auth, canonical_principal="someone-else")
+            error = "principal does not match"
+        else:
+            monkeypatch.setattr("mimir._deepagents_subagent_auth.is_delegated_execution", lambda: True)
+            state.revoke_checkout_lease(lease)
+            auth = replace(auth, repo_review_state=state)
+            error = "only the parent turn"
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
+    with pytest.raises(repository.ToolPolicyRefusal, match=error):
+        repository.repo_checkout.func(
+            scope.canonical_repo, pull_request, runtime=SimpleNamespace(context=auth),
+            from_published_head=True,
+        )
+    assert lease.path.is_dir()
+    assert not repository.list_pr_lease_recovery(lease.lease_root)
+
+
+@pytest.mark.parametrize("boundary,guard,mutant", [
+    ("principal", 'if from_published_head and scope.principal != getattr(context, "canonical_principal", None):',
+     "if False:"),
+    ("delegate", "if from_published_head:\n            raise ToolPolicyRefusal(",
+     "if False:\n            raise ToolPolicyRefusal("),
+])
+def test_checkout_abandon_scope_guard_mutation(tmp_path, monkeypatch, boundary, guard, mutant):
+    import inspect
+
+    original = repository.checkout_scoped_pr
+    source = inspect.getsource(original)
+    assert guard in source
+    monkeypatch.setattr(repository, "checkout_scoped_pr", original)
+    exec("from __future__ import annotations\n" + source.replace(guard, mutant, 1), vars(repository))
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary)
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("operation", ["repo_checkout", "repo_status"])
 @pytest.mark.parametrize("expiry_point", [None, "handler", "classification", "label_merge"])

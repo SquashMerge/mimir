@@ -2364,6 +2364,213 @@ def test_recovery_bundle_superseded_skipped_but_operator_can_restore(
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("target", ["bundle", "lease"])
+def test_recovery_discard_stays_superseded_until_explicit_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, target: str,
+) -> None:
+    import argparse
+    from mimir_cultivate import repository
+    from mimir_cultivate.setup import add_argparse, dispatch
+
+    _repo, scope, root, retained, head = _reclaimed_repair(tmp_path, reclaim=target == "bundle")
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: object())
+    monkeypatch.setattr("mimir_cultivate.forge.pr_trust_verdict", lambda *_: True)
+    parser = argparse.ArgumentParser()
+    add_argparse(parser.add_subparsers())
+
+    def command(*args):
+        return dispatch(parser.parse_args(["cultivate", "pr-lease", "recovery", *args]))
+
+    if target == "bundle":
+        target_id = retained.stem
+        bundle_bytes = retained.read_bytes()
+    else:
+        target_id = retained.path.name
+        (retained.path / "draft.txt").write_text("uncommitted work remains available\n")
+    assert command("discard", target_id) == 0
+    discarded = json.loads(capsys.readouterr().out)
+    assert discarded["status"] == "superseded" and discarded["head"] == head
+    if target == "bundle":
+        assert retained.read_bytes() == bundle_bytes
+    else:
+        assert not retained.path.exists()
+        archive = Path(discarded["archive"])
+        assert _git(archive, "rev-parse", "HEAD") == head
+        assert (archive / "draft.txt").read_text() == "uncommitted work remains available\n"
+
+    entry, = repository.list_pr_lease_recovery(root)
+    assert entry["status"] == "superseded"
+    assert entry["bundle_id"] == discarded["bundle_id"]
+    assert not repository.pending_pr_checkout_lease_wakes(root)
+    fresh, candidates = acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    assert candidates == ()
+    assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert command("restore", discarded["bundle_id"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "restored"
+    assert _git(fresh.path, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("field", [
+    "canonical_repo", "canonical_origin", "source_root", "owner", "pr_number", "destination_ref",
+])
+def test_abandon_does_not_supersede_foreign_leases_or_bundles(tmp_path: Path, field: str) -> None:
+    from mimir_cultivate import repository
+
+    _repo, scope, root, bundle, _head = _reclaimed_repair(tmp_path)
+    current = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    manifest = bundle.with_suffix(".json")
+    lease_metadata = current.path / repository._METADATA
+    foreign = {"pr_number": 99, "destination_ref": "refs/heads/foreign"}.get(field, "foreign")
+    record = json.loads(manifest.read_text())
+    record["lease"][field] = foreign
+    manifest.write_text(json.dumps(record))
+    raw = json.loads(lease_metadata.read_text())
+    lease_metadata.write_text(json.dumps({**raw, field: foreign}))
+    if field == "canonical_origin":
+        _git(current.path, "remote", "set-url", "origin", foreign)
+    elif field == "destination_ref":
+        _git(current.path, "checkout", "-qb", "foreign")
+    before_bundle = manifest.read_bytes()
+    before_lease = lease_metadata.read_bytes()
+
+    fresh, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, from_published_head=True,
+    )
+    assert candidates == ()
+    assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert lease_metadata.exists() and lease_metadata.read_bytes() == before_lease
+    assert manifest.read_bytes() == before_bundle
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_abandon_supersedes_older_bundles_only_after_verified_checkout(tmp_path: Path, stale: bool) -> None:
+    from mimir_cultivate import repository
+
+    prior, root, bundles = _reclaimed_candidates(tmp_path, "divergent")
+    scope = replace(prior, event_type="pr_ci_failure")
+    candidate = create_pr_checkout_lease(prior, owner=prior.principal, lease_root=root)
+    _git(candidate.path, "commit", "--allow-empty", "-qm", "unpublished work")
+    if stale:
+        _git(candidate.path, "push", "origin", f"HEAD:{scope.destination_ref}")
+        with pytest.raises(RuntimeError, match="scoped head .* is stale"):
+            acquire_pr_checkout_lease(
+                scope, owner=scope.principal, lease_root=root, from_published_head=True,
+            )
+        assert candidate.path.is_dir()
+        assert {entry["status"] for entry in repository.list_pr_lease_recovery(root)} == {"available"}
+        return
+    fresh, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, from_published_head=True,
+    )
+    assert candidates == ()
+    assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert not candidate.path.exists()
+    inventory = {entry["bundle_id"]: entry["status"] for entry in repository.list_pr_lease_recovery(root)}
+    assert len(inventory) == len(bundles) + 1
+    assert all(inventory[bundle.stem] == "superseded" for bundle in bundles)
+    resumed, candidates = acquire_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    assert resumed.path == fresh.path and candidates == ()
+    assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+def test_abandon_cannot_replace_another_scopes_attached_lease(tmp_path: Path) -> None:
+    _repo, scope, root, attached, head = _reclaimed_repair(tmp_path, reclaim=False)
+    other_scope = replace(scope, event_type="pr_ci_failure")
+    with pytest.raises(RuntimeError, match="attached PR checkout does not match abandonment scope"):
+        acquire_pr_checkout_lease(
+            other_scope, owner=scope.principal, lease_root=root,
+            from_published_head=True, attached=attached,
+        )
+    assert _git(attached.path, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("boundary", ["uid", "euid", "turn", "active", "reserved", "metadata_symlink",
+                                      "git_symlink", "metadata_path", "metadata_root", "lease_root_symlink",
+                                      "recovery_dir", "lease_symlink", "branch", "origin", "traversal"])
+def test_recovery_discard_refuses_unsafe_targets(tmp_path: Path, monkeypatch, boundary: str) -> None:
+    from mimir_cultivate import repository
+
+    _repo, scope, root, lease, head = _reclaimed_repair(tmp_path, reclaim=False)
+    target = lease.path.name
+    own_uid = root.stat().st_uid
+    metadata = lease.path / repository._METADATA
+    token = None
+    if boundary == "uid":
+        monkeypatch.setattr(repository.os, "getuid", lambda: own_uid + 1)
+    elif boundary == "euid":
+        monkeypatch.setattr(repository.os, "geteuid", lambda: own_uid + 1)
+    elif boundary == "turn":
+        token = set_current_turn(SimpleNamespace(turn_id="agent-turn", auth_context=None))
+    elif boundary == "active":
+        monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths", lambda: {lease.path})
+    elif boundary == "reserved":
+        monkeypatch.setattr("mimir.repo_test_jobs.get_registry", lambda: SimpleNamespace(
+            pending_for_scope=lambda *_a: SimpleNamespace(job_id="rt_pending", grant_binding=object()),
+        ))
+    elif boundary in {"metadata_symlink", "git_symlink"}:
+        link = metadata if boundary == "metadata_symlink" else metadata.parent
+        saved = link.with_suffix(".saved")
+        link.rename(saved)
+        link.symlink_to(saved)
+    elif boundary in {"metadata_path", "metadata_root"}:
+        raw = json.loads(metadata.read_text())
+        raw["path" if boundary == "metadata_path" else "lease_root"] = str(tmp_path / "foreign")
+        metadata.write_text(json.dumps(raw))
+    elif boundary == "recovery_dir":
+        (root / ".recovery").symlink_to(tmp_path, target_is_directory=True)
+    elif boundary == "lease_root_symlink":
+        alias = tmp_path / "redirected-root"
+        alias.symlink_to(root, target_is_directory=True)
+        root = alias
+    elif boundary == "lease_symlink":
+        target = "redirected"
+        alias = root / target
+        alias.symlink_to(lease.path, target_is_directory=True)
+        raw = json.loads(metadata.read_text())
+        metadata.write_text(json.dumps({**raw, "path": str(alias)}))
+    elif boundary == "branch":
+        _git(lease.path, "checkout", "-qb", "foreign-branch")
+    elif boundary == "origin":
+        _git(lease.path, "remote", "set-url", "origin", str(tmp_path / "foreign.git"))
+    else:
+        # Without the id guard, a traversal that normalizes inside the
+        # recovery directory can select and mutate a verified bundle.
+        expired = _expire_lease(lease)
+        reclaimed, = reclaim_expired_pr_checkout_leases(
+            root, now=expired + timedelta(seconds=1), event_logger=lambda *_a, **_k: None,
+        )
+        bundle = reclaimed.recovery_bundle
+        with pytest.raises(ValueError, match="invalid recovery bundle or lease id"):
+            repository.discard_pr_lease_recovery(f"../.recovery/{bundle.stem}", root)
+        assert repository.list_pr_lease_recovery(root)[0]["status"] == "available"
+        return
+    try:
+        try:
+            repository.discard_pr_lease_recovery(target, root)
+        except (RuntimeError, ValueError, repository.ToolPolicyRefusal):
+            pass
+        else:
+            pytest.fail(f"discard accepted {boundary}")
+    finally:
+        if token is not None:
+            reset_current_turn(token)
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+    assert not list(root.glob(".recovery/*.bundle"))
+
+
+def test_recovery_discard_rechecks_lease_liveness_before_archival(tmp_path: Path, monkeypatch) -> None:
+    from mimir_cultivate import repository, scheduler
+
+    _repo, _scope, root, lease, head = _reclaimed_repair(tmp_path, reclaim=False)
+    live_paths = iter((set(), {lease.path}))
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: next(live_paths))
+    with pytest.raises(RuntimeError, match="live turn"):
+        repository.discard_pr_lease_recovery(lease.path.name, root)
+    assert _git(lease.path, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
 @pytest.mark.parametrize("failure", ["attestation", "restore"])
 def test_recovery_bundle_chosen_failure_preserves_alternatives(
     tmp_path: Path, failure: str,
