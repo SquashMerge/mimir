@@ -196,9 +196,14 @@ def test_lease_rebind_interrupted_observed_base_still_must_precede_live_base(
     tmp_path, monkeypatch, kind, probe_error,
 ):
     lease, scope, _, _ = _interrupted_lease(tmp_path, monkeypatch, kind=kind)
+    # Keep the interrupted target bound to the producing event even though the
+    # new event names an unrelated base. Target validation must pass so this
+    # regression exercises the independent observed-to-live ancestry guard.
+    lease = replace(lease, scope_base_sha=scope.observed_base_sha)
     # The published PR head is on a different branch from the conflicting base.
     scope = replace(scope, observed_base_sha=scope.observed_head_sha)
     metadata = lease.path / repository._METADATA
+    metadata.write_text(json.dumps(repository._metadata(lease)))
     before = metadata.read_bytes()
     probes = []
 
@@ -240,7 +245,8 @@ def test_lease_rebind_does_not_invent_missing_base_verification(tmp_path):
     ("published_advanced", "ancestry_failure"),
     ("unrecorded", "lineage_commit_mismatch"),
     ("dirty", "dirty"),
-    ("interrupted", "dirty"),
+    ("interrupted_rebase", "dirty"),
+    ("foreign_merge_target", "interrupted"),
 ])
 def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary, reason):
     _, source, scope, lease = _merged_repair(tmp_path)
@@ -275,8 +281,14 @@ def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary,
     else:
         monkeypatch.setattr(repository, "_lease_turn_id", lambda: "later-turn")
         (lease.path / "tracked.txt").write_text("unfinished repair\n")
-        if boundary == "interrupted":
-            (lease.path / ".git/MERGE_HEAD").write_text(lease.base_sha + "\n")
+        if boundary == "interrupted_rebase":
+            # Bound merges are now recoverable; prior-turn rebases still refuse.
+            directory = lease.path / ".git/rebase-merge"
+            directory.mkdir()
+            (directory / "head-name").write_text(f"refs/heads/{scope.head_ref}\n")
+            (directory / "orig-head").write_text(lease.head_sha + "\n")
+        elif boundary == "foreign_merge_target":
+            (lease.path / ".git/MERGE_HEAD").write_text(scope.observed_head_sha + "\n")
         else:
             def unavailable(*_):
                 raise OSError("archive unavailable")
@@ -291,14 +303,18 @@ def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary,
     before = metadata.read_bytes()
     state = RepoReviewState(scope)
     _, attest = _attester(scope, state)
-    error = (repository.DirtyPRCheckoutLeaseRefusal if reason == "dirty"
-             else repository.LeaseAttestationRefusal)
+    error = {
+        "dirty": repository.DirtyPRCheckoutLeaseRefusal,
+        "interrupted": repository.InterruptedCheckoutRefusal,
+    }.get(reason, repository.LeaseAttestationRefusal)
     with pytest.raises(error) as caught:
         repository._rebind_foreign_candidate(
             lease, scope, head=head, ttl=timedelta(hours=2), review_state=state,
             runner=repository._default_runner, attest_resume=attest,
         )
-    if reason != "dirty":
+    if reason == "interrupted":
+        assert "interrupted merge target differs from its bound base" in str(caught.value)
+    elif reason != "dirty":
         assert caught.value.reason == reason
     assert metadata.read_bytes() == before
     assert state.checkout_lease is None
@@ -308,9 +324,11 @@ def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary,
 @pytest.mark.parametrize("guard", [
     "prefix", "prefix_deny_repo", "prefix_deny_pr", "prefix_deny_owner",
     "live_tip", "observed_base", "live_base", "interrupted_only", "interrupted_observed_base",
+    "interrupted_merge_observed_base", "merge_target",
 ])
 def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
     function = ("acquire_pr_checkout_lease" if guard.startswith("prefix")
+                else "interrupted_pr_checkout" if guard == "merge_target"
                 else "_rebind_foreign_candidate")
     original = getattr(repository, function)
     source = inspect.getsource(original)
@@ -332,6 +350,11 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
             "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
             "",
         ),
+        "interrupted_merge_observed_base": (
+            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
+            "",
+        ),
+        "merge_target": ("or target not in allowed_targets", ""),
     }[guard]
     assert source.count(before) == 1
     # Use the module globals so the regression's observation patches still apply.
@@ -350,9 +373,15 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
                     tmp_path, monkeypatch, guard.removeprefix("prefix_deny_"),
                 )
                 return
-            if guard == "interrupted_observed_base":
+            if guard in {"interrupted_observed_base", "interrupted_merge_observed_base"}:
                 test_lease_rebind_interrupted_observed_base_still_must_precede_live_base(
-                    tmp_path, monkeypatch, "rebase", False,
+                    tmp_path, monkeypatch,
+                    "merge" if guard == "interrupted_merge_observed_base" else "rebase", False,
+                )
+                return
+            if guard == "merge_target":
+                test_lease_rebind_unsafe_work_stays_refused(
+                    tmp_path, monkeypatch, "foreign_merge_target", "interrupted",
                 )
                 return
             test_lease_rebind_base_bracket_refuses_without_renewal(

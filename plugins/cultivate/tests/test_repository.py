@@ -1111,6 +1111,23 @@ def test_interrupted_merge_next_turn_checkout_and_finish(
 
 
 @pytest.mark.usefixtures("repository_git_policy")
+def test_interrupted_merge_recovery_allowance_mutation_is_killed(tmp_path, monkeypatch):
+    import inspect
+
+    original = repository._dispose_prior_turn_draft
+    source = inspect.getsource(original)
+    allowance = 'interrupted is not None and interrupted.kind == "merge"'
+    assert source.count(allowance) == 1
+    monkeypatch.setattr(repository, "_dispose_prior_turn_draft", original)
+    exec("from __future__ import annotations\n" + source.replace(allowance, "False"),
+         vars(repository))
+    with pytest.raises(AssertionError, match="attestation_refused"):
+        test_interrupted_merge_next_turn_checkout_and_finish(
+            tmp_path, monkeypatch, "commit", False, False,
+        )
+
+
+@pytest.mark.usefixtures("repository_git_policy")
 @pytest.mark.parametrize("tamper", ["head", "merge_head", "owner", "pr"])
 def test_interrupted_merge_next_turn_refuses_foreign_state(tmp_path, monkeypatch, tamper):
     monkeypatch.setattr(repository, "_lease_turn_id", lambda: "prior")
