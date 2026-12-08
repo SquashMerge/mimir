@@ -7098,21 +7098,51 @@ def _validated_selectors(
     return tuple(validated)
 
 
+@dataclass(frozen=True)
+class _NextestSelection:
+    package: str
+    binary_id: str | None = None
+    test_name: str = ""
+    module_prefix: str = ""
+
+    def matches(self, binary_id: str, test_name: str) -> bool:
+        if self.binary_id is None:
+            return binary_id.partition("::")[0] == self.package
+        return (
+            binary_id == self.binary_id
+            and (not self.test_name or test_name == self.test_name)
+            and test_name.startswith(self.module_prefix)
+        )
+
+
+def _nextest_passed_tests(stderr: bytes) -> set[tuple[str, str]]:
+    # Match completion records, including retries, passing leaks/timeouts, and
+    # nextest's optional progress counter. Skipped tests aren't run evidence.
+    output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", stderr).decode("utf-8", errors="replace")
+    return set(re.findall(
+        r"(?m)^[ \t]*(?:PASS|TRY \d+ PASS|LEAK|TIMEOUT-PASS) +\[\s*\d+(?:\.\d+)?s\] +"
+        r"(?:\(\s*\d+/\s*\d+\) +)?(\S+) ([^\r\n]+)\r?$", output,
+    ))
+
+
 def _nextest_selector_arguments(
     root: Path, selectors: tuple[str, ...], *, widened_files: list[str] | None = None,
+    selections: list[_NextestSelection] | None = None,
 ) -> tuple[str, ...]:
     """Map conventional Rust source paths to a union of nextest filtersets.
 
     Never treat a file path as a test-name substring. Only Rust identifiers
     enter regexes; package/target names use exact matchers with a narrow alphabet.
-    Custom targets and unknown layouts widen to their owning package, never to
-    guessed target or test names. Callers validate selector containment first.
+    For custom targets and unknown layouts, file-only selectors widen to their
+    owning package. Node ids require a known target. Callers validate selector
+    containment first.
     """
     import tomllib
 
-    def refuse() -> None:
+    def refuse(selector: str) -> None:
         raise ProjectTestRefusal(
-            "test_selector_invalid", "Rust selector cannot be mapped to a conventional nextest target",
+            "test_selector_invalid",
+            f"Rust selector cannot be mapped to a conventional nextest target: {selector}",
             execution_started=False,
         )
 
@@ -7141,7 +7171,7 @@ def _nextest_selector_arguments(
 
     def target_expression(
         config: dict, package_root: Path, parts: list[str], node: str, separator: str, package: str,
-    ) -> str | None:
+    ) -> tuple[str, _NextestSelection] | None:
         if separator and (not node or not all(identifier(segment) for segment in node.split("::"))):
             return None
         if len(parts) < 2 or not parts[-1].endswith(".rs"):
@@ -7178,6 +7208,7 @@ def _nextest_selector_arguments(
             if not identifier(name) or not conventional_target(config, "test", name, target_path):
                 return None
             expression = f"package(={package}) & kind(test) & binary(={name})"
+            binary_id = f"{package}::{name}"
         elif parts == ["src", "main.rs"] or parts[:2] == ["src", "bin"]:
             if parts == ["src", "main.rs"]:
                 name, target_path = package, "src/main.rs"
@@ -7198,6 +7229,7 @@ def _nextest_selector_arguments(
             ):
                 return None
             expression = f"package(={package}) & kind(bin) & binary(={name})"
+            binary_id = f"{package}::bin/{name}"
         elif parts[0] == "src" and source_root(package_root, "src/lib.rs"):
             library = config.get("lib", {})
             if not isinstance(library, dict) or "name" in library or "path" in library:
@@ -7206,15 +7238,19 @@ def _nextest_selector_arguments(
             if stem == "main" or "bin" in module or (stem == "lib" and len(parts) != 2):
                 return None
             expression = f"package(={package}) & kind(lib)"
+            binary_id = package
         else:
             return None
         if not all(identifier(segment) for segment in module):
             return None
+        module_prefix = "::".join(module) + "::" if module else ""
         if separator:
-            expression += f" & test(={'::'.join([*module, node])})"
-        elif module and parts[0] == "src":
-            expression += f" & test(/^{'::'.join(module)}::/)"
-        return expression
+            test_name = node if node.startswith(module_prefix) else module_prefix + node
+            return f"{expression} & test(={test_name})", _NextestSelection(package, binary_id, test_name)
+        if module_prefix and parts[0] == "src":
+            expression += f" & test(/^{module_prefix}/)"
+            return expression, _NextestSelection(package, binary_id, module_prefix=module_prefix)
+        return expression, _NextestSelection(package, binary_id)
 
     expressions: list[tuple[str, str]] = []
     packages: list[str] = []
@@ -7234,21 +7270,27 @@ def _nextest_selector_arguments(
                 break
         manifest = package_root / "Cargo.toml"
         if manifest.is_symlink() or not manifest.is_file():
-            refuse()
+            refuse(selector)
         try:
             config = tomllib.loads(manifest.read_text(encoding="utf-8"))
             package = config["package"]["name"]
         except (OSError, ValueError, KeyError, TypeError):
-            refuse()
+            refuse(selector)
         if not isinstance(package, str) or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) is None:
-            refuse()
-        expression = target_expression(config, package_root, parts, node, separator, package)
-        if expression is None:
+            refuse(selector)
+        target = target_expression(config, package_root, parts, node, separator, package)
+        if target is None:
+            if separator:
+                refuse(selector)
             widened_packages.add(package)
             if widened_files is not None and path not in widened_files:
                 widened_files.append(path)
+            selection = _NextestSelection(package)
         else:
+            expression, selection = target
             expressions.append((package, f"({expression})"))
+        if selections is not None:
+            selections.append(selection)
         if package not in packages:
             packages.append(package)
     # Filtersets select tests only from binaries Cargo actually builds. Explicitly
@@ -7649,6 +7691,7 @@ class _PreparedProjectTest:
     legs: tuple[_ResolvedTestLeg, ...]
     paths_by_leg: tuple[tuple[str, ...], ...]
     widened_files_by_leg: tuple[tuple[str, ...], ...]
+    nextest_selections_by_leg: tuple[tuple[_NextestSelection, ...], ...]
     nextest_legs: tuple[bool, ...]
     lease_environment: dict[str, str]
     command_source: str
@@ -7829,13 +7872,18 @@ class RepoProjectTests:
             )
             mapped_paths = []
             widened_files_by_leg = []
+            nextest_selections_by_leg = []
             for nextest, paths in zip(nextest_legs, paths_by_leg):
                 widened_files: list[str] = []
+                selections: list[_NextestSelection] = []
                 mapped_paths.append(
-                    _nextest_selector_arguments(root, paths, widened_files=widened_files)
+                    _nextest_selector_arguments(
+                        root, paths, widened_files=widened_files, selections=selections,
+                    )
                     if nextest and paths else paths
                 )
                 widened_files_by_leg.append(tuple(widened_files))
+                nextest_selections_by_leg.append(tuple(selections))
             paths_by_leg = tuple(mapped_paths)
         except ProjectTestRefusal as exc:
             raise ProjectTestRefusal(
@@ -7961,7 +8009,8 @@ class RepoProjectTests:
                 _COMPILE_SCHEDULER_FAILURES = 0
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
-            paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
+            paths_by_leg, tuple(widened_files_by_leg), tuple(nextest_selections_by_leg),
+            nextest_legs, lease_environment,
             command_source, suite_name, is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
             node_inventory, scrubber, local_slot,
         )
@@ -8047,7 +8096,7 @@ class RepoProjectTests:
         prepared_legs = []
         sweep_repo_test_outputs(Path(os.environ["MIMIR_HOME"]))
         lease = None if retained else self._state.checkout_lease
-        for leg in legs:
+        for leg, selections in zip(legs, prepared.nextest_selections_by_leg):
             identifier = str(uuid.uuid4())
             stdout_path, stderr_path, stdout_relative, stderr_relative = _live_output_paths(
                 os.environ["MIMIR_HOME"], identifier,
@@ -8059,6 +8108,11 @@ class RepoProjectTests:
                 for name in lease_environment:
                     environment.pop(name, None)
             environment.update(leg.env)
+            if selections:
+                # Keep nextest's per-test completion records even for quiet
+                # profiles, without including captured output from passing tests.
+                environment["NEXTEST_STATUS_LEVEL"] = "pass"
+                environment["NEXTEST_SUCCESS_OUTPUT"] = "never"
             environment.pop("HOME", None)
             environment.update({
                 "GIT_CONFIG_COUNT": "1",
@@ -8081,7 +8135,7 @@ class RepoProjectTests:
                     execution_started=True, fixed_message=True,
                 )
             prepared_legs.append((command, environment, identifier, stdout_path, stderr_path,
-                                  stdout_relative, stderr_relative))
+                                  stdout_relative, stderr_relative, selections))
         result: CollectedExecutionResult | None = None
         total_oom_killed = 0
         leg_summaries: list[dict[str, object]] = []
@@ -8098,7 +8152,7 @@ class RepoProjectTests:
                 legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
             ):
                 (command, environment, identifier, stdout_path, stderr_path,
-                 stdout_relative, stderr_relative) = prepared_leg
+                 stdout_relative, stderr_relative, selections) = prepared_leg
                 executed_argv: tuple[str, ...] = ()
                 keep_output = False
                 leg_oom_killed = 0
@@ -8196,8 +8250,23 @@ class RepoProjectTests:
                     if widened_files:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
+                    selector_failure = ""
+                    if selections and result.exit_code in (0, 4) and not (result.timed_out or result.output_overflow):
+                        # Exit 4 means the whole union was empty. For a successful
+                        # exit, each arm needs its own evidence, even if a widened
+                        # arm from the same package subsumed it in the run filter.
+                        passed = _nextest_passed_tests(result.stderr) if result.exit_code == 0 else set()
+                        unmatched = [
+                            selector for selector, selection in zip(
+                                selectors or leg.default_paths, selections, strict=True,
+                            )
+                            if not any(selection.matches(binary_id, name) for binary_id, name in passed)
+                        ]
+                        if unmatched:
+                            selector_failure = "No tests matched the selectors: " + ", ".join(unmatched)
+                            result = replace(result, stderr=selector_failure.encode() + b"\n" + result.stderr)
                     killed_signal = _test_killed_signal(result)
-                    failed = result.exit_code != 0 or result.timed_out or result.output_overflow
+                    failed = bool(selector_failure) or result.exit_code != 0 or result.timed_out or result.output_overflow
                     if failed:
                         capture_limit = min(self._output_limit, _CAPTURE_BYTES)
                         _retain_live_output(
@@ -8239,7 +8308,7 @@ class RepoProjectTests:
                         summaries[-1].update(command=leg_command, command_args_omitted=omitted)
                         if executed_argv:
                             reported_command, command_args_omitted = leg_command, omitted
-                    if result.exit_code != 0 or result.timed_out or result.output_overflow:
+                    if failed:
                         break
                 finally:
                     if not keep_output:
@@ -8306,8 +8375,7 @@ class RepoProjectTests:
                 legs=tuple(leg_summaries), git_context=_git_execution_context(),
             )
         leg_report = {"legs": tuple(leg_summaries), "failed_leg": (
-            leg.name
-            if result.exit_code != 0 or result.timed_out or result.output_overflow else None
+            leg.name if failed else None
         ), **setup_report}
         killed_signal = _test_killed_signal(result)
         if killed_signal is not None:
@@ -8348,20 +8416,25 @@ class RepoProjectTests:
                 timeout_phase="compile" if compile_timeout else ("test" if tests_started else "unknown"),
                 hint=hint,
             )
+        if selector_failure:
+            if any(
+                (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
+                and "/src/" in f"/{path}" and not path.endswith("/lib.rs")
+                for selector in unmatched
+            ):
+                stderr += (
+                    "\nThe derived module path matched no tests; #[path]-mounted modules may use a different path. "
+                    "Select library tests by full test path using src/lib.rs::<module::path::test_name> "
+                    "(prefix crates/<crate>/ for workspace members), using the failing test names CI reports.\n"
+                )
+            return ProjectTestResult(
+                False, "test_selector_matched_nothing", result.exit_code, stdout, stderr,
+                **result_fields, **parsed, **leg_report,
+                hint=redact_text(scrubber.scrub_text(selector_failure)), git_context=_git_execution_context(),
+            )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
-                diagnostic = "No tests matched the selectors (cargo nextest exit 4).\n"
-                if any(
-                    (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
-                    and "/src/" in f"/{path}" and not path.endswith("/lib.rs")
-                    for selector in selected
-                ):
-                    diagnostic += (
-                        "The derived module path matched no tests; #[path]-mounted modules may use a different path. "
-                        "Select library tests by full test path using src/lib.rs::<module::path::test_name> "
-                        "(prefix crates/<crate>/ for workspace members), using the failing test names CI reports.\n"
-                    )
-                stderr = diagnostic + stderr
+                stderr = "No tests matched the selectors (cargo nextest exit 4).\n" + stderr
             code = "tests_failed"
             if result.output_overflow:
                 # Preserve the exit distinction without treating truncated evidence
@@ -9586,6 +9659,11 @@ async def repo_test(
     suite (e.g. ``suite="checks"`` or ``suite="lint"``). An undeclared name
     returns ``test_suite_selection_refused`` with the missing lane and the
     operator configuration gap; PR CI validates anything not declared.
+    For Rust nextest, use ``path.rs::full::test::name``, where the node id is the
+    full test path within its library, binary, or integration-test target as
+    reported by nextest and CI. A name relative to the file's conventional
+    module (such as ``path.rs::test_name``) also works. If any selector matches
+    no tests, the run reports ``test_selector_matched_nothing`` and names it.
     Suite setup runs once before the legs, without selectors or default paths.
     Each test leg's ``command`` shows the argv run, including selected or default
     paths (mapped filter arguments for nextest), without the lease wrapper.
