@@ -89,6 +89,7 @@ class SnapshotEntry:
     mtime_ns: int | None
     ctime_ns: int | None
     symlink_target: bytes | None = None
+    omitted: bool = False  # Kept in the manifest for source-change verification.
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ _SECRET_LINE = re.compile(
     re.IGNORECASE,
 )
 _PRIVATE_KEY_HEADER = re.compile(rb"-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----")
+_PYTHON_OUTPUT_DIRS = frozenset({b".venv", b"venv", b"env", b"build", b"dist"})
 _CHUNK_SIZE = 64 * 1024
 _SOURCE_GIT_CONFIG = (
     "-c", "core.fsmonitor=",
@@ -265,6 +267,28 @@ def _entry_signature(entry: SnapshotEntry) -> tuple[int, int, int, int, int, int
     )
 
 
+def _stat_entry(
+    relative: bytes,
+    kind: GitInventoryClass,
+    observed: os.stat_result,
+    *,
+    symlink_target: bytes | None = None,
+    omitted: bool = False,
+) -> SnapshotEntry:
+    return SnapshotEntry(
+        relative,
+        kind,
+        observed.st_mode,
+        observed.st_dev,
+        observed.st_ino,
+        observed.st_size,
+        observed.st_mtime_ns,
+        observed.st_ctime_ns,
+        symlink_target,
+        omitted,
+    )
+
+
 def _content_is_sensitive(fd: int, known_sensitive: tuple[bytes, ...]) -> bool:
     line_buffer = b""
     overlap = max(
@@ -334,16 +358,7 @@ def _scan_regular(
         raise SnapshotSourceChanged("Snapshot source changed")
     if sensitive:
         raise SnapshotCredentialsRefused("Snapshot credentials refused")
-    return SnapshotEntry(
-        relative,
-        kind,
-        before.st_mode,
-        before.st_dev,
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    )
+    return _stat_entry(relative, kind, before)
 
 
 def _safe_symlink_target(relative: bytes, target: bytes) -> bool:
@@ -360,6 +375,10 @@ def _safe_symlink_target(relative: bytes, target: bytes) -> bool:
         else:
             stack.append(component)
     return True
+
+
+def _under_python_output(relative: bytes) -> bool:
+    return not _PYTHON_OUTPUT_DIRS.isdisjoint(relative.split(b"/")[:-1])
 
 
 def _inspect_entry(
@@ -380,7 +399,13 @@ def _inspect_entry(
         raise SnapshotSourceChanged("Snapshot source changed")
     except OSError as exc:
         raise _source_error(exc) from exc
+    # Python environments and build trees can contain public certificate
+    # bundles and other credential-shaped package data. Like configured build
+    # output, their ignored files never enter the copyable inventory.
+    omit_output = kind == "ignored" and _under_python_output(relative)
     if stat.S_ISREG(observed.st_mode):
+        if omit_output:
+            return _stat_entry(relative, kind, observed, omitted=True)
         return _scan_regular(
             source_path,
             relative,
@@ -397,18 +422,12 @@ def _inspect_entry(
         target_bytes = os.fsencode(target)
         if _stat_signature(observed) != _stat_signature(after):
             raise SnapshotSourceChanged("Snapshot source changed")
-        if not _safe_symlink_target(relative, target_bytes):
+        unsafe_target = not _safe_symlink_target(relative, target_bytes)
+        if unsafe_target and kind != "ignored":
             raise SnapshotUnsafeEntry("Snapshot contains an unsafe entry")
-        return SnapshotEntry(
-            relative,
-            kind,
-            observed.st_mode,
-            observed.st_dev,
-            observed.st_ino,
-            observed.st_size,
-            observed.st_mtime_ns,
-            observed.st_ctime_ns,
-            target_bytes,
+        return _stat_entry(
+            relative, kind, observed, symlink_target=target_bytes,
+            omitted=unsafe_target or omit_output,
         )
     raise SnapshotUnsafeEntry("Snapshot contains an unsafe entry")
 
@@ -431,10 +450,16 @@ def _validated_excluded_prefixes(values: Iterable[bytes]) -> tuple[bytes, ...]:
     return result
 
 
-def _refuse_special_files(source: bytes, excluded_prefixes: tuple[bytes, ...]) -> None:
+def _inspect_special_files(
+    source: bytes,
+    excluded_prefixes: tuple[bytes, ...],
+    *,
+    git_runner: SnapshotGitRunner | None,
+) -> list[SnapshotEntry]:
     def unavailable(_error: OSError) -> None:
         raise _source_error(_error) from _error
 
+    omitted = []
     for directory, names, files in os.walk(source, topdown=True, followlinks=False, onerror=unavailable):
         if directory == source:
             names[:] = [
@@ -447,8 +472,19 @@ def _refuse_special_files(source: bytes, excluded_prefixes: tuple[bytes, ...]) -
                 observed = os.lstat(path)
             except OSError as exc:
                 raise _source_error(exc) from exc
-            if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode) or stat.S_ISLNK(observed.st_mode)):
+            if stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode) or stat.S_ISLNK(observed.st_mode):
+                continue
+            # ls-files --others does not list FIFOs or other special files.
+            # check-ignore without --no-index leaves tracked paths ineligible.
+            relative = os.path.relpath(path, source)
+            if not _under_python_output(relative) or not _run_git(
+                source, (b"check-ignore", b"--", b"./" + relative),
+                git_runner=git_runner, allow_no_match=True,
+            ):
                 raise SnapshotUnsafeEntry("Snapshot contains an unsafe entry")
+            omitted.append(_stat_entry(relative, "ignored", observed, omitted=True))
+    # os.walk order is filesystem-dependent; the two manifests must be comparable.
+    return sorted(omitted, key=lambda entry: entry.relative_path)
 
 
 def preflight_git_snapshot(
@@ -470,9 +506,8 @@ def preflight_git_snapshot(
     excluded += _ignored_build_outputs(
         source_bytes, build_output_dirs, inventories, git_runner=git_runner,
     )
-    _refuse_special_files(source_bytes, excluded)
-    seen: set[bytes] = set()
-    result: list[SnapshotEntry] = []
+    result = _inspect_special_files(source_bytes, excluded, git_runner=git_runner)
+    seen = {entry.relative_path for entry in result}
     credential_count = 0
     for kind in ("tracked", "untracked", "ignored"):
         for relative in inventories[kind]:
@@ -484,8 +519,8 @@ def preflight_git_snapshot(
             try:
                 # A repo_test checkout may exempt only content Git inventories as
                 # tracked: it is already committed and visible to the same agent.
-                # Untracked and ignored material crosses a real disclosure boundary
-                # and must always take the existing credential-scanning path.
+                # All untracked and ignored regular files eligible for copying
+                # must take the existing credential-scanning path.
                 scan_credentials = kind != "tracked" or scan_tracked_credentials
                 result.append(
                     _inspect_entry(
@@ -720,8 +755,16 @@ def create_git_snapshot(
             raise SnapshotSourceChanged("Snapshot source changed")
         for prefix in excluded:
             _remove_destination_entry(os.path.join(destination_bytes, prefix))
+        omitted = {entry.relative_path for entry in entries if entry.omitted}
+        if omitted:
+            # A staged removal can leave an ignored path that is still in HEAD.
+            # Remove exact baseline files before overlays: their parents are
+            # checkout directories, and unrelated baseline paths stay intact.
+            for relative in omitted.intersection(_inventory(destination_bytes, "tracked")):
+                _remove_destination_entry(os.path.join(destination_bytes, relative))
         for entry in entries:
-            _overlay_entry(source_bytes, destination_bytes, entry)
+            if not entry.omitted:
+                _overlay_entry(source_bytes, destination_bytes, entry)
         verified_entries = preflight_git_snapshot(
             source_path,
             known_sensitive=known_sensitive,
@@ -743,5 +786,6 @@ def create_git_snapshot(
         raise SnapshotUnavailable("Snapshot unavailable") from exc
     counts = {kind: 0 for kind in ("tracked", "untracked", "ignored")}
     for entry in entries:
-        counts[entry.inventory_class] += 1
+        if not entry.omitted:
+            counts[entry.inventory_class] += 1
     return SnapshotResult(destination_path, counts["tracked"], counts["untracked"], counts["ignored"])
