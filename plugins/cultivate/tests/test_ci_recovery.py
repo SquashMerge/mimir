@@ -58,7 +58,7 @@ def test_checkpoint_cannot_restore_readiness_without_builder_completion(recovery
     home, _, _, _, _, _ = recovery_rig
     path = ci_recovery.checkpoint_path(home, 2050)
     payload = json.loads(path.read_text())
-    payload["evidence"]["builder_complete"] = False
+    payload["evidence"].update(builder_complete=False, tests=None, executor_tests=None)
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="lost its validated publication evidence"):
         ci_recovery.load_checkpoint(path)
@@ -74,6 +74,23 @@ def test_ci_checkpoint_restores_completed_builder_without_test_evidence(recovery
     assert restored.builder_complete is True
     assert restored.tests is None and restored.executor_tests is None
     assert restored.tests_not_required is False
+
+
+@pytest.mark.parametrize("status", ["ci_waiting", "ci_runner_starved"])
+def test_legacy_ci_checkpoint_restores_builder_completion(recovery_rig, status):
+    home, claim, state, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    payload = json.loads(path.read_text())
+    payload["evidence"].update(status=status, tests=None, executor_tests=None)
+    del payload["evidence"]["builder_complete"]
+    path.write_text(json.dumps(payload))
+
+    restored_state, restored_claim, restored = ci_recovery.load_checkpoint(path)
+
+    assert restored_state == state and restored_claim == claim
+    assert restored.status == status and restored.head_sha == A
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
 
 
 @pytest.fixture
@@ -526,7 +543,7 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
     )
     metadata = publication.metadata_path
 
-    forge = Forge({published: [check("success" if fault == "green_missing" else "failure")]})
+    forge = Forge({published: [check("success" if fault in {"green_missing", "legacy_checkpoint"} else "failure")]})
     forge.head = published
     forge.comments = [claim.to_comment()]
     forge.labels = {"worklink:ci-waiting"}
@@ -704,6 +721,12 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
         data = json.loads(path.read_text())
         data.pop("publication")
         path.write_text(json.dumps(data))
+    elif fault == "legacy_checkpoint":
+        path = ci_recovery.checkpoint_path(home, 2050)
+        data = json.loads(path.read_text())
+        data["evidence"].update(tests=None, executor_tests=None)
+        del data["evidence"]["builder_complete"]
+        path.write_text(json.dumps(data))
     elif fault == "corrupt":
         (metadata / "git/HEAD").write_text("corrupt\n")
     elif fault == "corrupt_index":
@@ -748,6 +771,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
         assert result["status"] == ("blocked" if fault == "budget" else "completed"), result
         assert len(prompts) == len(pushed) == (0 if fault else 1)
         assert not ci_recovery.checkpoint_path(home, 2050).exists()
+        if fault == "legacy_checkpoint":
+            assert forge.ready and forge.ready_calls == 1
+            final = json.loads((home / "state/worklink/evidence/2050-1.json").read_text())
+            assert final["head_sha"] == published and final["builder_complete"] is True
+            assert final["tests"] is None and final["executor_tests"] is None
         if not fault:
             assert git("rev-parse", f"refs/heads/{branch}", path=remote) == pushed[0]
             assert git("rev-parse", "HEAD") == base
@@ -763,6 +791,11 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
 ])
 async def test_reaper_private_publication_cycle(tmp_path, monkeypatch, fault):
     await private_publication_cycle(tmp_path, monkeypatch, fault)
+
+
+@pytest.mark.asyncio
+async def test_reaper_legacy_ci_checkpoint_becomes_review_ready(tmp_path, monkeypatch):
+    await private_publication_cycle(tmp_path, monkeypatch, "legacy_checkpoint")
 
 
 @pytest.mark.asyncio
