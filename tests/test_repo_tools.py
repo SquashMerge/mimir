@@ -5208,6 +5208,132 @@ async def test_project_test_fast_run_removes_live_output_files(
     assert written and all(not path.exists() for path in written)
 
 
+@pytest.mark.parametrize("mutation", [None, "pr_binding", "shell_route", "integrity_default"])
+def test_ci_job_log_scoped_backend_guard_mutations(repo_tools, tmp_path, monkeypatch, mutation):
+    if mutation is None:
+        _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch)
+        return
+    import inspect
+    from mimir import access_control as ac, ci_job_logs as logs
+
+    if mutation == "integrity_default":
+        monkeypatch.setattr(ac, "_UNTRUSTED_REFERENCE_SUBTREES",
+                            ac._UNTRUSTED_REFERENCE_SUBTREES - {("state", "ci-job-logs")})
+        with pytest.raises(AssertionError):
+            _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch)
+        return
+    module, name, before, after = {
+        "pr_binding": (logs, "ci_job_log_lease", "!= receipt.binding:", "!= receipt.binding and False:"),
+        "shell_route": (ac, "_trigger_service_read_target_is_allowed", "and not shell_roots and tool_name",
+                       "and tool_name"),
+    }[mutation]
+    source = inspect.getsource(getattr(module, name))
+    assert before in source
+    namespace = dict(vars(module))
+    exec(source.replace(before, after), namespace)
+    monkeypatch.setattr(module, name, namespace[name])
+    with pytest.raises(AssertionError):
+        _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch)
+
+
+def _assert_ci_job_log_scoped_backend(repo_tools, tmp_path, monkeypatch):
+    from mimir import access_control as ac, ci_job_logs as logs
+    from mimir._context import set_current_turn, reset_current_turn
+    from mimir.plugins.core import selected_policy_registry
+    from mimir.readonly_backend import WriteGuardBackend
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+
+    state = repo_tools[-2]
+    scope = state.action_scope
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    policy = selected_policy_registry()
+    service = ac.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=ac.CapabilityTier.CODE_EXECUTION,
+        capabilities=("read_file", "grep", "execute"), creation_path="test",
+    )
+    auth = replace(
+        _lineage_turn(scope, state), principal="service:poller:github-activity",
+        canonical_principal=service.canonical, roles=("service",), is_service=True,
+        service_authority=service, channel_id=service.canonical,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), _plugin_slot_policy=policy,
+        scoped_pr_grants=ac.ScopedPRGrants(
+            service.canonical, (scope,), protocols=policy.scoped_actions,
+            _issuer=ac._SCOPED_PR_ISSUER,
+        ),
+    )
+    # Only author lookup is isolated; actual Git lease and grant checks remain.
+    monkeypatch.setattr(ac, "_lease_head_is_author_attested", lambda *a, **kw: True)
+    checkout = ac.consume_scoped_pr_checkout(auth, scope, "cultivate")
+    assert checkout is not None
+    assert ac.observe_scoped_pr_checkout(auth, scope, state, checkout, "cultivate",
+                                        policy.scoped_actions["cultivate"])
+    virtual = logs.publish_ci_job_log(home, scope, b"setup context\nFAIL [ test_name\n")
+    physical = home / virtual.lstrip("/")
+    backend = WriteGuardBackend(home, writable_dirs=["state"], guard_outside_root=True)
+    registry = ac.ToolRegistry()
+    token = set_current_turn(SimpleNamespace(auth_context=auth, turn_id="ci-job-log"))
+    try:
+        for tool, args, call in (
+            ("read_file", {"file_path": virtual}, lambda: backend.read(virtual)),
+            ("grep", {"path": virtual, "pattern": "FAIL"}, lambda: backend.grep("FAIL", path=virtual)),
+        ):
+            decision = registry.authorize_tool(tool, auth, enforce=True, arguments=args)
+            assert decision.allowed, decision.reason
+            capture = ac.begin_protected_result_capture()
+            try:
+                result = call()
+            finally:
+                provenance = ac.end_protected_result_capture(capture)
+            assert result.error is None
+            if tool == "grep":
+                assert result.matches
+            else:
+                assert "FAIL [ test_name" in result.file_data["content"]
+            labels = ac.classify_protected_result(tool, args, auth, decision,
+                                                  result=result, provenance=provenance)
+            assert labels and labels.sources
+            assert all(source.integrity == "trusted" for source in labels.sources)
+            assert not labels.has_untrusted_active_ingest
+            assert labels.sources[0].resource_id == f"{scope.canonical_repo}#pull/{scope.pr_number}@{scope.observed_head_sha}"
+            auth.ifc_state.merge(labels)
+        # Do not let an earlier shell-profile denial mask the operand guard.
+        assert not ac._trigger_service_read_target_is_allowed(
+            service, "read_file", {"path": str(physical)}, auth_context=auth, shell_roots=True,
+        )
+        assert ac._service_shell_read_operand_refusal(
+            service, ["cat", str(physical)], auth_context=auth,
+        ) == "a filesystem operand is outside the read roots or withheld"
+        assert not registry.authorize_tool("execute", auth, enforce=True, arguments={
+            "command": f"cat {physical}",
+        }).allowed
+        other = logs.publish_ci_job_log(home, replace(scope, pr_number=scope.pr_number + 1), b"other PR")
+        for denied in (other, "/state/ci-job-logs"):
+            assert not registry.authorize_tool(
+                "read_file", auth, enforce=True, arguments={"file_path": denied},
+            ).allowed
+            assert backend.read(denied).error
+            assert not backend.grep("PR", path=denied).matches
+        replacement = home / "replacement"
+        replacement.write_bytes(physical.read_bytes())
+        replacement.replace(physical)
+        assert not registry.authorize_tool(
+            "read_file", auth, enforce=True, arguments={"file_path": virtual},
+        ).allowed
+        assert backend.read(virtual).error
+        assert not backend.grep("FAIL", path=virtual).matches
+        source = ac.protected_result_source(
+            auth, principal=auth.canonical_principal, domain="filesystem",
+            resource_id=str(physical), bridge_instance="filesystem",
+        )
+        assert (source.integrity, source.integrity_effect) == ("untrusted", "active_ingest")
+    finally:
+        reset_current_turn(token)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["failure", "timeout", "overflow", "killed", "setup"])
 async def test_repo_test_failed_leg_retains_full_scrubbed_output(

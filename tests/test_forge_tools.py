@@ -948,7 +948,7 @@ def test_job_log_publishes_explicit_scoped_head(monkeypatch):
                         lambda _runtime, _scope, head_sha: published.append(head_sha))
     set_forge_client(client)
     try:
-        assert pr_job_log.func("owner/repo", 17, 123, runtime=_runtime(scope)) == "redacted"
+        assert pr_job_log.func("owner/repo", 17, 123, runtime=_runtime(scope)) == {"excerpt": "redacted"}
         # The label names the head the verdict attested, never a live fallback.
         assert published == [scope.observed_head_sha]
     finally:
@@ -983,7 +983,7 @@ def test_job_log_attestation_controls_repo_test(monkeypatch, verdict):
             assert provenance is None or not provenance.sources
             assert not runtime.context.ifc_state.has_untrusted_active_ingest()
             return
-        assert result == "redacted excerpt"
+        assert result == {"excerpt": "redacted excerpt"}
         assert provenance is not None and len(provenance.sources) == 1
         assert provenance.sources[0].resource_id == f"owner/repo#pull/17@{scope.observed_head_sha}"
         assert provenance.sources[0].integrity == ("trusted" if verdict is True else "untrusted")
@@ -2706,7 +2706,7 @@ def test_job_log_tool_dispatches_exact_scoped_target(monkeypatch):
     assert pr_job_log.invoke({
         "repository": "owner/repo", "pull_request": 17, "job_id": 456,
         "run_id": 123, "runtime": _runtime(scope),
-    }) == "excerpt"
+    }) == {"excerpt": "excerpt"}
     assert calls == [(scope, 456, 123)]
 
 

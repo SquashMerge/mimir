@@ -5,8 +5,10 @@ from __future__ import annotations
 import codecs
 import os
 import re
+import selectors
 import subprocess
 import tempfile
+import time
 import unicodedata
 from collections import deque
 
@@ -15,6 +17,7 @@ from mimir.redaction import redact_text
 LOG_EXCERPT_BYTES = 32 * 1024
 TRUNCATION_MARKER = b"\n[truncated]\n"
 _CHUNK_BYTES = 64 * 1024
+MAX_FULL_DOWNLOAD_BYTES = 64 * 1024 * 1024
 _CAUSAL_FAILURE = re.compile(
     rb"^\s*error(?:\[E\d+\])?:"
     rb"|^\s*FAIL\s+\["
@@ -384,3 +387,68 @@ def capture_job_log(
         return b"", "HTTP status unavailable (log fetch timed out)"
     except OSError:
         return b"", "HTTP status unavailable (log fetch or state write failed)"
+
+
+def capture_full_job_log(
+    repo: str, job_id: int, *, token: str, timeout: float,
+) -> bytes | None:
+    """Best-effort full evidence, bounded in time, download size and retained size.
+
+    Use gh's authenticated redirect handling, as for excerpts. Never publish a
+    partial/failed download. Scrub before head/tail selection so a boundary cannot
+    expose a fragment of a credential.
+    """
+    from mimir.ci_job_logs import MAX_LOG_BYTES
+
+    if (timeout <= 0 or type(job_id) is not int or job_id <= 0
+            or not isinstance(repo, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo) is None
+            or repo.split("/")[-1] in {".", ".."}):
+        return None
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    process = None
+    deadline = time.monotonic() + min(timeout, 30.0)
+    try:
+        with tempfile.TemporaryFile() as output, selectors.DefaultSelector() as selector:
+            process = subprocess.Popen(
+                ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job_id}/logs"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            )
+            selector.register(process.stdout, selectors.EVENT_READ)
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return None
+                chunk = os.read(process.stdout.fileno(), _CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FULL_DOWNLOAD_BYTES:
+                    return None
+                output.write(chunk)
+            if process.wait(timeout=max(0.001, deadline - time.monotonic())) != 0 or not total:
+                return None
+            text = b"".join(_clean_chunks(output)).decode("utf-8")
+            if token:
+                text = text.replace(token, "[REDACTED]")
+            data = redact_text(text).encode("utf-8")
+            if len(data) <= MAX_LOG_BYTES:
+                return data
+            # Reserve enough for the explicit omitted-byte count, including
+            # UTF-8 boundary adjustment. Never cut a secret before redaction.
+            budget = (MAX_LOG_BYTES - 80) // 2
+            head = data[:budget].decode("utf-8", errors="ignore").encode("utf-8")
+            tail = data[-budget:].decode("utf-8", errors="ignore").encode("utf-8")
+            return head + _omitted_bytes(len(data) - len(head) - len(tail)) + tail
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            if process.stdout is not None:
+                process.stdout.close()

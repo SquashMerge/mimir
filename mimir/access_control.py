@@ -5627,8 +5627,11 @@ def _trigger_service_read_target_is_allowed(
     if not candidate.is_absolute():
         return False
     from .repo_test_jobs import service_repo_test_log_access
+    from .ci_job_logs import service_ci_job_log_access
 
-    log_access = service_repo_test_log_access(candidate, auth_context)
+    log_access = service_ci_job_log_access(candidate, auth_context)
+    if log_access is None:
+        log_access = service_repo_test_log_access(candidate, auth_context)
     if log_access is not None:
         return log_access and not shell_roots and tool_name in {"read_file", "aread", "grep", "agrep"}
     try:
@@ -11699,7 +11702,9 @@ _SELF_AUTHORED_FILE_ROOTS = frozenset({
     "skills",
     "state",
 })
-_UNTRUSTED_REFERENCE_SUBTREES = frozenset({("state", "pollers"), ("state", "repo-test-logs")})
+_UNTRUSTED_REFERENCE_SUBTREES = frozenset({
+    ("state", "pollers"), ("state", "repo-test-logs"), ("state", "ci-job-logs"),
+})
 _PR_CHECKOUT_LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 
 
@@ -12365,8 +12370,11 @@ def protected_result_source(
             active_pr_checkout_lease_for_path = lambda _path: None
 
         from .repo_test_jobs import repo_test_output_lease
+        from .ci_job_logs import ci_job_log_lease
 
-        output_lease = repo_test_output_lease(Path(resource_id), auth_context)
+        output_lease = ci_job_log_lease(Path(resource_id), auth_context)
+        if output_lease is None:
+            output_lease = repo_test_output_lease(Path(resource_id), auth_context)
         if output_lease is not None:
             return replace(protected_result_source(
                 auth_context, principal=principal, domain="repository",

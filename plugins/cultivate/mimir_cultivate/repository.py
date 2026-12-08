@@ -4444,6 +4444,9 @@ def _record_verified_push(
     scope: RepoPRActionScope, previous_head: str, pushed_head: str, *,
     fast_forward: bool = False,
 ) -> None:
+    from mimir.ci_job_logs import observe_ci_job_log_head
+
+    observe_ci_job_log_head(scope.canonical_repo, scope.pr_number, pushed_head)
     key = (scope.canonical_repo.casefold(), scope.pr_number,
            previous_head.casefold(), pushed_head.casefold())
     with _verified_pushes_lock:

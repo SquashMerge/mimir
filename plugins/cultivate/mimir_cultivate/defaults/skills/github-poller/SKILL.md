@@ -66,7 +66,14 @@ merge queue until the run releases the PR. Comments do not grant git-write autho
    home-rooted `/state/repo-test-logs/<filename>` path. Controller-published
    logs for the active PR lease are supported, scrubbed evidence and do not
    taint remediation. Directory-wide searches, sibling-lease logs and
-   `state/worklink/transcripts/` builder transcripts are not authorized.
+    `state/worklink/transcripts/` builder transcripts are not authorized.
+   For failed CI jobs, call `pr_job_log` and read its `excerpt` first. Then grep
+   the optional returned `log_path` for `##[error]`, `error[`, `FAIL [`,
+   `panicked at`, `✖`, or `AssertionError`, and read surrounding context.
+   This exact home-rooted `/state/ci-job-logs/<filename>` is scrubbed,
+   attested PR/head evidence and does not taint the turn. Other PRs' logs,
+   directory searches and shell/`execute` reads are refused. Logs expire after
+   24 hours or a head move; a missing path/full-fetch failure leaves the excerpt.
 4. Read the declared suite names in the remediation context or `repo_test` tool
    description. Map a review's named lane or command to the declared suite of
    that name and run it: e.g. `./tools/verify --lane checks` means

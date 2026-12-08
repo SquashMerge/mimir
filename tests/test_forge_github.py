@@ -849,7 +849,7 @@ def test_job_log_binds_metadata_before_capture(monkeypatch, conclusion, run_id, 
 
     monkeypatch.setattr(ci_logs, "capture_job_log", capture)
     result = GitHubForgeClient(token="secret", session=session).get_job_log(_scope(), 456, run_id)
-    assert result == "selected [REDACTED] excerpt"
+    assert result.excerpt == "selected [REDACTED] excerpt"
     assert calls == [("owner/repo", 456, {
         "token": "secret", "limit": ci_logs.LOG_EXCERPT_BYTES, "timeout": 20.0,
     })]
@@ -967,6 +967,49 @@ def test_job_log_capture_error_not_returned_as_evidence(monkeypatch):
     session = Session([Response(_job_metadata()), Response(_run_metadata())])
     with pytest.raises(ForgeError, match="unauthenticated gh"):
         GitHubForgeClient(session=session).get_job_log(_scope(), 456)
+
+
+@pytest.mark.parametrize("full", [None, b"scrubbed full log", OSError("fetch failure"), RuntimeError("private failure")])
+def test_job_log_optional_full_fetch_keeps_excerpt(monkeypatch, tmp_path, full):
+    from mimir_cultivate import ci as ci_logs
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(ci_logs, "capture_job_log", lambda *a, **k: (b"unchanged excerpt", ""))
+    calls = []
+    def capture(repo, job_id, **kwargs):
+        calls.append((repo, job_id))
+        if isinstance(full, Exception):
+            raise full
+        return full
+    monkeypatch.setattr(ci_logs, "capture_full_job_log", capture)
+    session = Session([Response(_job_metadata()), Response(_run_metadata())])
+    result = GitHubForgeClient(session=session).get_job_log(_scope(), 456)
+    assert result.excerpt == "unchanged excerpt"
+    assert result.full_log == (None if isinstance(full, Exception) else full)
+    assert calls == [("owner/repo", 456)]
+
+
+@pytest.mark.parametrize("observation", ["snapshot", "verified_push"])
+def test_ci_job_log_removed_when_native_head_moves(monkeypatch, tmp_path, observation):
+    from mimir import ci_job_logs
+    from mimir_cultivate import repository
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    scope = _scope()
+    virtual = ci_job_logs.publish_ci_job_log(tmp_path, scope, b"old head evidence")
+    path = tmp_path / virtual.lstrip("/")
+    if observation == "verified_push":
+        # Isolate this test's push history from every other scope fixture.
+        monkeypatch.setattr(repository, "_verified_pushes", repository._verified_pushes.copy())
+        repository._record_verified_push(scope, scope.observed_head_sha, "c" * 40)
+    else:
+        session = Session([Response({
+            "number": scope.pr_number, "base": {"repo": {"full_name": scope.canonical_repo}},
+            "head": {"sha": "c" * 40},
+        })])
+        GitHubForgeClient(session=session).get_pull_request_snapshot(scope.canonical_repo, scope.pr_number)
+    assert not path.exists()
+    assert path not in ci_job_logs._receipts
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out", "action_required", "success"])
