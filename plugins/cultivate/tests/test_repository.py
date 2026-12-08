@@ -5485,6 +5485,79 @@ async def test_nextest_checks_each_selector_in_the_union(tmp_path, monkeypatch, 
     assert not result.full_suite_evidence
 
 
+@pytest.fixture
+def nextest_match_state(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mimir_cultivate.worklink import jobs
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    # These tests exercise selector attribution, not the scheduler daemon.
+    monkeypatch.setattr(jobs, 'LocalJobSlot', lambda _key, _tier: SimpleNamespace(
+        acquire=AsyncMock(), close=lambda: None,
+    ))
+    return state
+
+
+@pytest.mark.asyncio
+async def test_nextest_widened_selector_requires_pass_from_its_package(nextest_match_state):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = nextest_match_state
+    root = state.checkout_lease.path
+    member = root / 'crates/member'
+    _nextest_fixture(member, name='member', declaration='[[test]]\nname = "custom"\npath = "custom.rs"\n')
+    with (root / 'Cargo.toml').open('a') as manifest:
+        manifest.write('[workspace]\nmembers = ["crates/member"]\n')
+    (member / 'custom.rs').write_text('')
+    matched = 'tests/core.rs'
+    unmatched = 'crates/member/custom.rs'
+
+    async def runner(argv, *args, **kwargs):
+        assert argv[4:] == (
+            '-p', 'fixture', '-p', 'member', '-E',
+            '(package(=fixture) & kind(test) & binary(=core)) | (package(=member))',
+        )
+        return CollectedExecutionResult(
+            0, b'', b'        PASS [   0.001s] fixture::core works\n', False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((matched, unmatched))
+    assert result.returncode == 0 and not result.ok
+    assert result.code == 'test_selector_matched_nothing'
+    assert result.hint == f'No tests matched the selectors: {unmatched}'
+
+
+@pytest.mark.asyncio
+async def test_nextest_file_only_selector_requires_pass_from_its_module(nextest_match_state):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = nextest_match_state
+    matched = 'src/lib.rs::foo::other::works'
+    unmatched = 'src/foo/bar.rs'
+    module = state.checkout_lease.path / unmatched
+    module.parent.mkdir()
+    module.write_text('')
+
+    async def runner(argv, *args, **kwargs):
+        assert argv[4:] == (
+            '-p', 'fixture', '-E',
+            '(package(=fixture) & kind(lib) & test(=foo::other::works)) | '
+            '(package(=fixture) & kind(lib) & test(/^foo::bar::/))',
+        )
+        return CollectedExecutionResult(
+            0, b'', b'        PASS [   0.001s] fixture foo::other::works\n', False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((matched, unmatched))
+    assert result.returncode == 0 and not result.ok
+    assert result.code == 'test_selector_matched_nothing'
+    assert result.hint == f'No tests matched the selectors: {unmatched}'
+
+
 @pytest.mark.asyncio
 async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     """Exercise production argv assembly, not just a helper's expected strings.
