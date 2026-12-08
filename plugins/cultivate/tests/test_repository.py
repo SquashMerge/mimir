@@ -3304,6 +3304,8 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
     assert result.ok and result.code == "tests_passed" and result.suite == "focused"
     assert [step["name"] for step in result.setup] == ["node", "ready"]
     assert [leg["name"] for leg in result.legs] == ["core", "second"]
+    assert result.command == expected_leg
+    assert [leg["command"] for leg in result.legs] == [expected_leg, expected_leg]
     assert result.setup[0]["stdout"] == "cultivate\n"
     assert not (root / "tests/mcp/node_modules").exists()
     assert not issued[0].exists()
@@ -3402,6 +3404,8 @@ async def test_repo_test_setup_has_own_timeout_budget(tmp_path, monkeypatch, ela
     assert len(set(workers)) == 3
     assert [step["name"] for step in result.setup] == ["node"]
     assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
+    assert [leg["command"] for leg in result.legs] == [argv[10:] for argv in commands[1:]]
+    assert result.command == commands[-1][10:]
 
 
 @pytest.mark.asyncio
@@ -3478,6 +3482,8 @@ async def test_repo_test_setup_command_suite_background_completion(tmp_path, mon
     assert state.full_tested_head == (state.git_expected_head if passed else None)
     assert len(job.record["workers"]) == (1 if setup_exit else 2)
     assert len(result["legs"]) == (0 if setup_exit else 1)
+    if not setup_exit:
+        assert result["command"] == result["legs"][0]["command"] == ["/usr/bin/true", "--lane", "checks"]
 
 
 @pytest.mark.asyncio
@@ -3515,7 +3521,7 @@ async def test_repo_test_missing_setup_cannot_supply_full_suite_evidence(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
+@pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py", "tests/test_related.py")])
 async def test_repo_test_legs_process_env_and_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selectors: tuple[str, ...],
 ) -> None:
@@ -3529,11 +3535,13 @@ async def test_repo_test_legs_process_env_and_selectors(
     script.chmod(0o755)
     (root / "tests").mkdir()
     (root / "tests/test_changed.py").write_text("def test_changed(): pass\n")
+    (root / "tests/test_related.py").write_text("def test_related(): pass\n")
     (root / "plugins/cultivate/tests").mkdir(parents=True)
     home = tmp_path / "home"
     _configure_test_suites(home, state, test_suites=_two_leg_suites("./tools/verify"))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_PLUGINS", "ambient")
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
     calls = []
 
     async def runner(argv, capability, environment, projections, **kwargs):
@@ -3549,11 +3557,44 @@ async def test_repo_test_legs_process_env_and_selectors(
     expected = selectors or ()
     assert calls[0] == ("./tools/verify", *expected)
     assert calls[1] == ("./tools/verify", *(selectors or ("tests", "plugins/cultivate/tests")))
+    assert result.command == calls[1]
+    assert [leg["command"] for leg in result.legs] == calls
+    assert result.command_args_omitted == 0
+    assert [leg["command_args_omitted"] for leg in result.legs] == [0, 0]
     assert result.legs[0]["stdout"] == f"unset|{' '.join(expected)}\n"
     assert result.legs[1]["stdout"] == (
         f"cultivate|{' '.join(selectors or ('tests', 'plugins/cultivate/tests'))}\n"
     )
     assert state.full_tested_head == (state.git_expected_head if not selectors else None)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_command_reports_omitted_selector_arguments(tmp_path, monkeypatch):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=False)
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
+    selectors = tuple(f"tests/test_{index:02d}_{'x' * 210}.py" for index in range(16))
+    for selector in selectors:
+        (state.checkout_lease.path / selector).touch()
+    calls = []
+
+    async def runner(argv, *args, **kwargs):
+        calls.append(argv)
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(selectors)
+    executed = ("/usr/bin/true", *selectors)
+    assert result.ok and calls == [executed, executed]
+    assert 1 < len(result.command) < len(executed)
+    assert result.command == executed[:len(result.command)]
+    assert len(json.dumps(result.command[1:])) <= repository._RETURN_TEST_SELECTOR_ARG_BYTES
+    assert result.command_args_omitted == len(executed) - len(result.command)
+    for leg in result.legs:
+        assert leg["command"] == result.command
+        assert leg["command_args_omitted"] == result.command_args_omitted
 
 
 @pytest.mark.asyncio
@@ -3565,6 +3606,7 @@ async def test_repo_test_legs_stop_at_first_failure(tmp_path: Path, monkeypatch:
     _configure_test_suites(home, state, test_suites=_two_leg_suites("/usr/bin/false"))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     (state.checkout_lease.path / "tests").mkdir()
+    (state.checkout_lease.path / "tests/test_changed.py").touch()
     (state.checkout_lease.path / "plugins/cultivate/tests").mkdir(parents=True)
     calls = []
 
@@ -3574,10 +3616,12 @@ async def test_repo_test_legs_stop_at_first_failure(tmp_path: Path, monkeypatch:
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
-    ).execute()
+    ).execute(("tests/test_changed.py",))
     assert result.code == "tests_failed" and result.failed_leg == "core"
     assert [leg["name"] for leg in result.legs] == ["core"]
-    assert len(calls) == 1 and state.full_tested_head is None
+    assert calls == [("/usr/bin/false", "tests/test_changed.py")]
+    assert result.command == result.legs[0]["command"] == calls[0]
+    assert state.full_tested_head is None
 
 
 @pytest.mark.asyncio
@@ -3617,6 +3661,13 @@ async def test_repo_test_legs_share_timeout_budget(
     assert result.failed_leg == "cultivate"
     assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
     assert [leg["timed_out"] for leg in result.legs] == [False, True]
+    if first_elapsed == 6.0:
+        assert result.command == result.legs[1]["command"] == (
+            "/usr/bin/true", "tests", "plugins/cultivate/tests",
+        )
+    else:
+        assert result.legs[1]["command"] == ()
+        assert result.command == result.legs[0]["command"] == ("/usr/bin/true",)
     assert state.full_tested_head is None
 
 
@@ -7630,6 +7681,7 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
     from unittest.mock import AsyncMock
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     delivered = AsyncMock(return_value=True)
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", delivered)
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
@@ -7652,7 +7704,7 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     queued = await repository.repo_test.coroutine(
-        state.repo, state.pr_number,
+        state.repo, state.pr_number, ("tests/test_changed.py",),
         runtime=SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="repo-test-outcome")),
     )
     await registry.jobs[queued["job_id"]].task
@@ -7663,6 +7715,9 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
         assert result["code"] == "repo_test_lease_wait_timeout"
     else:
         assert result["code"] == "tests_failed"
+        assert result["command"] == result["legs"][0]["command"] == [
+            "/usr/bin/true", "tests/test_changed.py",
+        ]
         assert result["legs"][0]["failing_node_ids"] == ["tests/test_changed.py::test_changed"]
         assert result["failing_node_ids"] == ["tests/test_changed.py::test_changed"]
 
