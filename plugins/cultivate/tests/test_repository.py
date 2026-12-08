@@ -1050,6 +1050,21 @@ def test_interrupted_merge_next_turn_checkout_and_finish(
     old = prior.checkout_lease
     head = _git(old.path, "rev-parse", "HEAD")
     index = _git(old.path, "write-tree")
+    merge_target = _git(old.path, "rev-parse", "--verify", "MERGE_HEAD")
+    assert merge_target == prior_scope.observed_base_sha
+    recorded_base = _git(old.path, "merge-base", head, merge_target)
+    # Model a retained lease whose lineage still uses an older verified base.
+    # With the target already recorded, omitting it at commit time is invisible.
+    base_side_commits = _git(
+        old.path, "rev-list", merge_target, "--not", head, recorded_base,
+    ).splitlines()
+    assert base_side_commits == [merge_target]
+    prior_lineage = {head: True} if local_commit else {}
+    assert old.lineage == prior_lineage
+    metadata_path = old.path / repository._METADATA
+    record = json.loads(metadata_path.read_text(encoding="utf-8"))
+    record.update(base_sha=recorded_base, verified_base_sha=recorded_base)
+    metadata_path.write_text(json.dumps(record), encoding="utf-8")
     scope = replace(prior_scope, event_type="pr_ci_failure") if new_scope else prior_scope
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(old.lease_root))
     monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
@@ -1068,9 +1083,12 @@ def test_interrupted_merge_next_turn_checkout_and_finish(
         result = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
         assert result["status"] == "recovery", result
         assert result["interrupted_operation"]["kind"] == "merge"
+        assert result["interrupted_operation"]["target"] == merge_target
         assert "repo_commit" in result["message"]
         lease = state.checkout_lease
         assert lease.path == old.path
+        assert lease.base_sha == lease.verified_base_sha == recorded_base
+        assert lease.lineage == prior_lineage
         assert state.conflict_merge is not None
         assert _git(lease.path, "write-tree") == index
         assert ac.pr_checkout_lease_attestation(runtime.context, scope, lease).ok
@@ -1095,9 +1113,15 @@ def test_interrupted_merge_next_turn_checkout_and_finish(
             runtime=runtime,
         )
         assert result["ok"], result
-        assert _git(lease.path, "log", "-1", "--format=%P").split() == [head, scope.observed_base_sha]
+        assert _git(lease.path, "log", "-1", "--format=%P").split() == [head, merge_target]
         assert _git(lease.path, "show", "HEAD:tracked.txt") == "resolved base and head"
-        assert lease.lineage[_git(lease.path, "rev-parse", "HEAD")] is True
+        merge_commit = _git(lease.path, "rev-parse", "HEAD")
+        expected_lineage = {**prior_lineage, merge_commit: True}
+        assert lease.lineage == expected_lineage
+        assert lease.base_sha == lease.verified_base_sha == merge_target
+        persisted = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert persisted["lineage"] == expected_lineage
+        assert persisted["base_sha"] == persisted["verified_base_sha"] == merge_target
     else:
         assert repository.repo_merge_abort.func(
             scope.canonical_repo, scope.pr_number, runtime=runtime,
