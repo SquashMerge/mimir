@@ -87,6 +87,9 @@ def _evidence(data: dict) -> WorklinkEvidence:
     for key in ("tests", "executor_tests"):
         values[key] = _tests(values.get(key))
     values["acceptance_criteria"] = tuple(values.get("acceptance_criteria", ()))
+    # Pre-completion CI hold records were written after publication validation.
+    # Only a missing key is legacy; explicit values still go through validation.
+    values.setdefault("builder_complete", True)
     return WorklinkEvidence(**values)
 
 

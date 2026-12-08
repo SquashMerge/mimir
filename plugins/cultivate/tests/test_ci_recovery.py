@@ -899,12 +899,17 @@ def test_legacy_starvation_adopted_without_new_head(recovery_rig):
     path.unlink()
     evidence_path = home / "state/worklink/evidence" / f"{claim.issue_id}-{claim.attempt}.json"
     evidence_path.parent.mkdir()
-    atomic_write_json(evidence_path, orchestrator._evidence_json(evidence))
+    payload = orchestrator._evidence_json(evidence)
+    del payload["builder_complete"]
+    payload.update(tests=None, executor_tests=None)
+    atomic_write_json(evidence_path, payload)
     claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
     claims._list_issue_ids = lambda label: [claim.issue_id]
     ci_recovery.adopt_legacy_starved(home, repo=home, claims=claims)
     state, restored_claim, restored = ci_recovery.load_checkpoint(path)
     assert restored.head_sha == A and restored_claim == claim
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
     assert ci_recovery.retained_checkouts(home) == {home}
 
 
