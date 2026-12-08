@@ -10105,6 +10105,8 @@ def _recovery_tool_refusal(review_state: Any, tool_name: str | None) -> str | No
         return None
     if tool_name in {"repo_status", "repo_unmerged", "repo_rebase_abort", "repo_merge_abort"}:
         return None
+    if interrupted.kind == "merge" and tool_name == "repo_commit":
+        return None
     return f"Interrupted {interrupted.kind} on {interrupted.branch}; call {interrupted.abort_tool} first."
 
 
@@ -11957,7 +11959,12 @@ def _pr_checkout_lease_attestation(
     observed_state = _observed_checkout_state(path)
     recovery_state = getattr(lease, "recovery_checkout_state", None)
     if callable(recovery_state):
-        observed_state = recovery_state(scope) or observed_state
+        try:
+            # Revalidate interrupted merge heads on every call, including cache
+            # hits. A HEAD-only author verdict cannot attest a changed target.
+            observed_state = recovery_state(scope) or observed_state
+        except (OSError, RuntimeError, ValueError):
+            return verdict(False, LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
     if observed_state is None:
         reason = _lease_refusal_reason.get()
         return verdict(False, reason or LeaseAttestationReason.CHECKOUT_STATE_MISMATCH)
