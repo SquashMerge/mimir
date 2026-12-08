@@ -248,15 +248,17 @@ async def test_resume_merged_checks_publication_ancestry(terminal_rig, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["head", "missing_head", "merge_commit", "state"])
+@pytest.mark.parametrize("bad", ["head", "missing_head", "missing_merge_commit", "invalid_merge_commit", "state"])
 async def test_resume_merged_refuses_unbound_identity(terminal_rig, bad):
     (home, claim, _, _, forge, _), terminal, _, events = terminal_rig
     if bad == "head":
         forge.head = B
     elif bad == "missing_head":
         terminal["headRefOid"] = None
-    elif bad == "merge_commit":
+    elif bad == "missing_merge_commit":
         terminal["mergeCommit"] = None
+    elif bad == "invalid_merge_commit":
+        terminal["mergeCommit"] = {"oid": "not-a-commit-sha"}
     else:
         forge.state = "UNKNOWN"
     path = ci_recovery.checkpoint_path(home, claim.issue_id)
@@ -340,7 +342,9 @@ async def test_resume_merged_refusal_regression_mutant(terminal_rig, monkeypatch
 @pytest.mark.parametrize("bad,old", [
     ("head", 'data.get("headRefOid") != evidence.head_sha'),
     ("missing_head", 'data.get("headRefOid") != evidence.head_sha'),
-    ("merge_commit", 'not isinstance(sha, str) or _SHA.fullmatch(sha) is None'),
+    # A missing commit returns None under the mutant, which also means the PR
+    # has not merged. A malformed OID exercises the permissive merged path.
+    ("invalid_merge_commit", 'not isinstance(sha, str) or _SHA.fullmatch(sha) is None'),
     ("state", 'not isinstance(data, dict) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}'),
 ])
 async def test_resume_merged_identity_guard_mutants(terminal_rig, monkeypatch, bad, old):
