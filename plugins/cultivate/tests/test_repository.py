@@ -4405,8 +4405,10 @@ async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, co
     async def runner(*args, **kwargs):
         if counter == "increased":
             memory_events.write_text("oom_kill 5\n")
-        return CollectedExecutionResult(exit_code, b"", b"sccache rustc (exit status: 254)",
-                                        False, False, 0, 0)
+        stderr = b"sccache rustc (exit status: 254)\n"
+        if exit_code == 0:
+            stderr += b"        PASS [   0.001s] fixture::core works\n"
+        return CollectedExecutionResult(exit_code, b"", stderr, False, False, 0, 0)
 
     if counter == "missing":
         memory_events.unlink()
