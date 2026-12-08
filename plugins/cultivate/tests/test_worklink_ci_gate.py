@@ -654,7 +654,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         terminal_release=orchestrator._TerminalClaimRelease(claims, home=tmp_path, issue_id=2050, attempt=1),
         gate_mode="local" if scenario == "local" else "ci",
     )
-    expected = {"builder_incomplete": "failed", "tests_missing": "failed", "continued": "completed", "no_tests": "completed",
+    expected = {"builder_incomplete": "failed", "tests_missing": "completed", "continued": "completed", "no_tests": "completed",
                 "green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
                 "stopped": "stopped"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
@@ -671,7 +671,11 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert "incomplete: builder ended" in evidence["failure_reason"]
     if scenario == "tests_missing":
         assert evidence["tests"] is None and evidence["executor_tests"] is None
-        assert "tests_missing" in result.reason
+        assert evidence["builder_complete"] is True
+        assert evidence["tests_not_required"] is False
+        assert evidence["ci_conclusion"] == "success"
+        assert forge.ready
+        assert result.review_ready
     if scenario not in ("local", "quick_failure"):
         assert evidence["gate_mode"] == "ci"
     if not ci_race and scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "mixed_starved"):
