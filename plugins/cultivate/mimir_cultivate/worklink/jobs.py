@@ -366,11 +366,31 @@ class JobService:
         self.holders: list[asyncio.StreamWriter] = []
         self.local_holders: list[LocalJobSlot] = []
         self.infrastructure: list[list[int]] = []
+        self.listener_lock = asyncio.Lock()
         self.recover = None
         self.admission_error: str | None = None
 
     def command_descendants(self) -> list[list[int]]:
         return [w for w in command_descendants() if w not in self.infrastructure]
+
+    async def reap_adopted_children(self, payload_pid: int | None = None) -> None:
+        # Wait for listener recovery to publish its witness or reap a failed
+        # launch before inspecting children.
+        # All other host-spawned children are already registered at this point.
+        async with self.listener_lock:
+            infrastructure = self.infrastructure + [witness for _, witness in _LOCAL_BROKERS]
+            children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
+            for child in children:
+                pid = int(child)
+                if pid == payload_pid:
+                    continue  # asyncio owns the command's wait status.
+                identity = _process(pid)
+                if identity is None or [pid, identity[1]] in infrastructure:
+                    continue
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    continue
 
     def append(self, job: Job, data: bytes) -> None:
         job.log.extend(data)
@@ -460,6 +480,9 @@ class JobService:
                     # Process.wait() can wait for inherited pipes after the
                     # leader exits. Notice that exit before cleaning adoptees.
                     while process.returncode is None:
+                        # An adopted zombie keeps its process group visible.
+                        # Commands may wait for that group to disappear.
+                        await self.reap_adopted_children(process.pid)
                         await asyncio.sleep(0.02)
                     job.exit_code = process.returncode
                 finally:
@@ -480,14 +503,7 @@ class JobService:
                             await process.wait()
                             if pump is not None:
                                 await asyncio.wait_for(pump, 2)
-                            # Reap adopted grandchildren after the direct child's
-                            # asyncio watcher has consumed its status.
-                            while True:
-                                try:
-                                    if os.waitpid(-1, os.WNOHANG)[0] == 0:
-                                        break
-                                except ChildProcessError:
-                                    break
+                            await self.reap_adopted_children()
                         except BaseException:
                             self.cleanup_error = True
                             if connection is not None:
@@ -797,7 +813,7 @@ async def serve(config: dict) -> None:
     # listener forwards requests; replacing it cannot reset MAX_JOBS, lose a
     # running job, or require resubmitting a command.
     from .job_listener import Listener
-    listener = Listener(config["reference"], service.infrastructure)
+    listener = Listener(config["reference"], service.infrastructure, service.listener_lock)
     service.recover = listener.recover
     server = await asyncio.start_unix_server(
         service.accept, address(config["reference"].get("host_socket", config["reference"]["socket"])),
