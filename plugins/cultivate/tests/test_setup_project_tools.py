@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import shlex
+import stat
 import subprocess
 from importlib import resources
 from urllib.parse import parse_qs, urlsplit
@@ -232,7 +233,7 @@ def test_setup_project_tool_release_metadata_redirect_strips_token(monkeypatch):
 
 
 @pytest.mark.parametrize("case", [
-    "verified", "wrong-digest", "cross-repo", "other-host", "non-release",
+    "verified", "duplicate-name", "wrong-digest", "cross-repo", "other-host", "non-release",
 ])
 def test_setup_project_tool_private_release_archive(setup_environment, monkeypatch, capsys, case):
     deploy, args, state, calls, invoke = setup_environment
@@ -248,7 +249,10 @@ def test_setup_project_tool_private_release_archive(setup_environment, monkeypat
 
     def release_request(url, token):
         network.append((url, token))
-        return 200, {"assets": [{"name": asset + ".sha256", "id": 1}, {"name": asset, "id": 2}]}
+        assets = [{"name": asset + ".sha256", "id": 1}, {"name": asset, "id": 2}]
+        if case == "duplicate-name":
+            assets.append({"name": asset, "id": 3})
+        return 200, {"assets": assets}
 
     def open_https(host, path, timeout, *, headers=None):
         network.append((host, path, headers))
@@ -260,6 +264,15 @@ def test_setup_project_tool_private_release_archive(setup_environment, monkeypat
 
     state["release_request"] = release_request
     monkeypatch.setattr(project_tools_installer, "_open_https", open_https)
+    if case == "duplicate-name":
+        with pytest.raises(setup.SetupError, match="Cannot identify the GitHub release asset"):
+            invoke()
+        assert [entry[0] for entry in network] == [
+            f"https://api.github.com/repos/org/repo/releases/tags/{tag}",
+        ]
+        assert not deploy.exists()
+        assert not calls
+        return
     if case == "wrong-digest":
         with pytest.raises(setup.SetupError, match="SHA256 mismatch"):
             invoke()
@@ -289,6 +302,7 @@ def test_setup_project_tool_private_release_archive(setup_environment, monkeypat
     assert "url" not in payload["tools"][0]
     filename = f"project_tools_asset_{digest}.bin"
     assert (deploy / filename).read_bytes() == content
+    assert stat.S_IMODE((deploy / filename).stat().st_mode) == 0o600
     assert record(deploy)["generated_sha256"][filename] == digest
     assert f"!{filename}" in (deploy / ".dockerignore").read_text().splitlines()
     assert f"COPY --chown=root:root --chmod=0644 {filename}" in state["toolchain_builds"][0]
