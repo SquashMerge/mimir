@@ -23,7 +23,7 @@ from mimir_cultivate.worklink import jobs, lease_wait
 from mimir_cultivate.worklink.backends.base import SessionRequest
 from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
-from mimir_cultivate.worklink.daemon_processes import _alive, _signal
+from mimir_cultivate.worklink.daemon_processes import _alive, _process, _signal
 from mimir_cultivate.worklink.daemon_service import read_json
 from mimir_cultivate.worklink.daemon_sessions import SessionController, session_permissions
 from mimir_cultivate.worklink.lease_wait import BuilderLeaseCompute, LeaseRelay
@@ -416,6 +416,35 @@ async def test_worklink_job_reaps_watchdog_timer_before_command_exits(service, t
     result = await done(reference, job["id"])
     assert result["exit_code"] == 0, f"job host PID {reference['pid']}: {result['log']}"
     assert result["log"] == "watchdog group gone"
+
+
+async def test_worklink_job_reaps_child_that_exits_during_retirement(service, tmp_path):
+    _, reference, _ = await service()
+    job = await start_job(reference, tmp_path, textwrap.dedent("""\
+        import os, signal
+        from pathlib import Path
+
+        # Block before forking so the retirement signal cannot race child setup.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        if os.fork() != 0:
+            os._exit(0)
+
+        # Stay alive through every live reap. Only retirement, after the
+        # leader exits, sends SIGTERM. Bound the wait even if cleanup regresses.
+        assert signal.sigtimedwait({signal.SIGTERM}, 5) is not None
+        stat = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+        print(os.getpid(), stat[19], os.getppid(), flush=True)
+        os._exit(0)
+    """))
+    result = await done(reference, job["id"])
+    assert result["exit_code"] == 0, result["log"]
+    child_pid, child_ticks, parent_pid = map(int, result["log"].split())
+    assert parent_pid == reference["pid"], "job host did not adopt the child"
+    assert not (await jobs.rpc(reference, "active"))["active"], "job cleanup was flagged"
+    # _alive() treats zombies as dead; check whether this process identity
+    # actually disappeared, before service teardown or another job can reap it.
+    child = _process(child_pid)
+    assert child is None or child[1] != child_ticks, f"child {child_pid} was not reaped: {child}"
 
 
 async def test_worklink_job_listener_recovers_without_losing_jobs_or_budget(service, tmp_path):
