@@ -2563,10 +2563,11 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
                                 managed_model=provider in {"codex-plus", "claude-code"}, manage_tracing=True)
     # Provisioning code is a static, non-secret program read from the selected
     # pinned image; values are passed through compose.env or a non-secret manifest.
+    project_tool_env = project_tools.exported_env
     manifest = {"slug": repo.lower(), "branch": branch, "toolchain": kind, "owner": owner, "display": display,
                    "email": owner_email, "test": test, "review_tests": review_tests,
-                    "project_tools": project_tools.to_record(),
-                    "project_tool_env": project_tools.exported_env,
+                   "project_tools": project_tools.to_record(),
+                   **({"project_tool_env": project_tool_env} if project_tool_env else {}),
                    "auto_review": auto_review,
                    "factory_epics": factory_epics,
                    "worklink_gate": gate, "quick_gate_command": quick_gate_command,

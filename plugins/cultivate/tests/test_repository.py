@@ -6355,6 +6355,9 @@ async def test_repo_test_completion_bound_grants(tmp_path, monkeypatch, case):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from unittest.mock import AsyncMock
 
+    # Keep the fixture's shared lock outside the controller home, even if
+    # pytest's temporary directory is inside the ambient HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
     local_merge = case in {"local_merge", "forge_moved_after_merge", "tested_head_after_merge"}
     conflicting = case in {"uncommitted_merge", "uncommitted_rebase", "resolved_merge"}
     # These cases call public checkout after adding fixture-owned untracked

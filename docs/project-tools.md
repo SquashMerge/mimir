@@ -349,8 +349,7 @@ credentials or query strings. Host deployment `manifest.json` records:
     "commit": "<resolved-40-hex-commit>",
     "sha256": "<exact-bytes-64-hex-sha256-or-null>",
     "tools": []
-  },
-  "project_tool_env": {}
+  }
 }
 ```
 
@@ -358,8 +357,10 @@ The placeholders above are explanatory, not a valid deployment record.
 `tools` contains normalized typed entries in declaration order, including
 commands, version arguments, hashes/closure and effective Rust toolchain/uv
 interpreter where applicable. Absent declaration means null hash/empty tools;
-present-empty means actual hash/empty tools. Legacy missing records are accepted
-without force, but never become installation authority: setup always fetches fresh.
+present-empty means actual hash/empty tools. When tools declare `env`,
+`project_tool_env` also records each exported name and its installed command
+path. Legacy missing records are accepted without force, but never become
+installation authority: setup always fetches fresh.
 
 Re-run setup against the same deployment after committing a reviewed declaration:
 

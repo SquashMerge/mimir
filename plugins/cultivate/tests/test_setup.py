@@ -3507,6 +3507,7 @@ def test_verification_requires_current_binding_pollers_and_new_reply(tmp_path, m
     reads = []
     exec_calls = []
     from mimir_cultivate.worklink import worker_client
+    from mimir_cultivate.worklink.backends.registry import WorklinkConfig
 
     async def verify_executor_identity():
         errors = {
@@ -3541,7 +3542,7 @@ def test_verification_requires_current_binding_pollers_and_new_reply(tmp_path, m
             return json.dumps({'ok': all(pending[name] == 'ok' for name in ('binary', 'auth', 'model')),
                                'daemon_enabled': True})
         if installer._TOOLCHAIN_ENV_PROBE in argv:
-            return json.dumps(installer.toolchain_probe_environment(SimpleNamespace(backend_settings={})))
+            return json.dumps(installer.toolchain_probe_environment(WorklinkConfig()))
         if installer._TOOLCHAIN_WORKER_PROBE in argv:
             assert argv[:10] == ["docker", "compose", "exec", "-T", "-u", "worklink",
                                  "-w", "/tmp", "agent", "/usr/local/bin/python"]
