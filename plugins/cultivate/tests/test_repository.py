@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -3204,7 +3205,10 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
         'echo "${MIMIR_PLUGINS-unset}"\n'
     )
     cargo = binaries / "cargo"
-    cargo.write_text('#!/bin/sh\ntest -f tests/mcp/node_modules/ajv || exit 43\necho tests-ok\n')
+    cargo.write_text(
+        '#!/bin/sh\ntest -f tests/mcp/node_modules/ajv || exit 43\n'
+        'echo "        PASS [   0.001s] fixture::native_records native_records" >&2\n'
+    )
     for executable in (npm, cargo):
         executable.chmod(0o755)
     monkeypatch.setattr(repository, "_PATH", f"{binaries}:{repository._PATH}")
@@ -3819,7 +3823,9 @@ async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occu
                 observed.set()
             await release.wait()
             assert kwargs["timeout_s"] > 0
-            return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+            return CollectedExecutionResult(
+                0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+            )
         return run
 
     def checkpoint(**updates):
@@ -3889,7 +3895,9 @@ async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypa
 
     async def run(*args, **kwargs):
         entered.set()
-        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        return CollectedExecutionResult(
+            0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+        )
 
     def checkpoint(**updates):
         if updates.get("state") == "queued":
@@ -3936,7 +3944,9 @@ async def test_repo_test_local_queue_excluded_from_suite_timeout(tmp_path, monke
     async def runner(*args, timeout_s, **kwargs):
         timeouts.append(timeout_s)
         now[0] += 1
-        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        return CollectedExecutionResult(
+            0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+        )
 
     executor = repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory, timeout=7,
@@ -4646,6 +4656,8 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         calls.append(dict(environment))
         stderr = (_lease_start(kwargs["identifier"], repository.time.monotonic())
                   if argv[0] == "sh" else b"")
+        if argv[1:3] == ("nextest", "run"):
+            stderr += b"        PASS [   0.001s] fixture::core works\n"
         return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
 
     result = await repository.RepoProjectTests(
@@ -4991,9 +5003,13 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     async def runner(argv, capability, env, projections, **kwargs):
         calls.append((argv, env))
         leased = argv[0] == 'sh'
+        stderr = (
+            _lease_start(kwargs['identifier'], repository.time.monotonic()) if leased else
+            b'        PASS [   0.001s] fixture::native_records native_records\n'
+            b'        PASS [   0.001s] fixture::other other\n'
+        )
         return CollectedExecutionResult(
-            0, b'ok', _lease_start(kwargs['identifier'], repository.time.monotonic()) if leased else b'',
-            False, False, 0, 0,
+            0, b'ok', stderr, False, False, 0, 0,
         )
 
     result = await repository.RepoProjectTests(
@@ -5008,6 +5024,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
             expected_filter += ' | (package(=fixture) & kind(test) & binary(=other))'
         assert argv == (str(cargo), 'nextest', 'run', '--locked', '-p', 'fixture', '-E', expected_filter)
         assert not any(key.startswith('MIMIR_HEAVY_') for key in env)
+        assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
     else:
         assert argv[:2] == ('sh', './scripts/heavy_run.sh')
         expected = ('./tools/verify',) if selection == 'default' else (
@@ -5028,6 +5045,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('tests/native_records.rs::native_records', '(package(=fixture) & kind(test) & binary(=native_records) & test(=native_records))'),
     ('src/records.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/records.rs::tests::works', '(package(=fixture) & kind(lib) & test(=records::tests::works))'),
+    ('src/records.rs::records::tests::works', '(package(=fixture) & kind(lib) & test(=records::tests::works))'),
     ('src/records/mod.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/lib.rs', '(package(=fixture) & kind(lib))'),
     ('src/lib.rs::native_records::borrowed_witness_tests::checksum', '(package(=fixture) & kind(lib) & test(=native_records::borrowed_witness_tests::checksum))'),
@@ -5036,8 +5054,11 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('tests/core/nested/deep.rs', '(package(=fixture) & kind(test) & binary(=core))'),
     ('tests/core/main.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=works))'),
     ('tests/core/architecture_view.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'),
+    ('tests/core/architecture_view.rs::architecture_view::works', '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'),
     ('tests/core/nested/mod.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::works))'),
     ('tests/core/nested/deep.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::works))'),
+    ('tests/core/nested/deep.rs::nested::deep::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::works))'),
+    ('tests/core/nested/deep.rs::inner::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::inner::works))'),
     ('src/main.rs', '(package(=fixture) & kind(bin) & binary(=fixture))'),
     ('src/main.rs::tests::works', '(package(=fixture) & kind(bin) & binary(=fixture) & test(=tests::works))'),
     ('src/bin/tool.rs', '(package(=fixture) & kind(bin) & binary(=tool))'),
@@ -5045,6 +5066,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('src/bin/worker/main.rs', '(package(=fixture) & kind(bin) & binary(=worker))'),
     ('src/bin/worker/main.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=works))'),
     ('src/bin/worker/nested.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=nested::works))'),
+    ('src/bin/worker/nested.rs::nested::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=nested::works))'),
     ('crates/dir-name/tests/native_records.rs', '(package(=actual-package) & kind(test) & binary(=native_records))'),
     ('crates/dir-name/src/records.rs::works', '(package(=actual-package) & kind(lib) & test(=records::works))'),
     ('crates/dir-name/src/main.rs', '(package(=actual-package) & kind(bin) & binary(=actual-package))'),
@@ -5130,19 +5152,15 @@ def test_nextest_target_declarations_only_affect_selected_kind(
         if allowed:
             assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', 'fixture', '-E', expression)
         else:
-            widened = []
-            assert repository._nextest_selector_arguments(
-                tmp_path, (selector,), widened_files=widened,
-            ) == ('-p', 'fixture')
-            assert widened == [selector.partition('::')[0]]
+            with pytest.raises(repository.ProjectTestRefusal, match=re.escape(selector)):
+                repository._nextest_selector_arguments(tmp_path, (selector,))
 
 
 @pytest.mark.parametrize('selector', [
     'tests/nested/helpers.rs', 'src/bin/missing/helpers.rs', 'examples/demo.rs',
-    'tests/native.rs::bad-name', 'tests/native.rs::foo)|all(',
-    'src/bad-name.rs', 'src/lib.rs::', 'src/nested/lib.rs', 'src/nested/main.rs',
+    'src/bad-name.rs', 'src/nested/lib.rs', 'src/nested/main.rs',
     'src/nested/bin/mod.rs', 'README.md',
-    'tests/bad-name.rs', 'tests/core/bad-name.rs::works',
+    'tests/bad-name.rs', 'tests/core/bad-name.rs',
     'tests/bad-name/main.rs', 'src/bin/bad+name.rs',
 ])
 def test_nextest_unmappable_selector_widens(tmp_path, selector):
@@ -5154,11 +5172,23 @@ def test_nextest_unmappable_selector_widens(tmp_path, selector):
     assert widened == [selector.partition('::')[0]]
 
 
+@pytest.mark.parametrize('selector', [
+    'tests/native.rs::bad-name', 'tests/native.rs::foo)|all(',
+    'src/lib.rs::', 'tests/core/bad-name.rs::works', 'custom.rs::works',
+])
+def test_nextest_unmappable_node_selector_is_named_and_refused(tmp_path, selector):
+    _nextest_fixture(tmp_path)
+    with pytest.raises(repository.ProjectTestRefusal, match=re.escape(selector)) as refusal:
+        repository._nextest_selector_arguments(tmp_path, (selector,))
+    assert refusal.value.code == 'test_selector_invalid'
+    assert not refusal.value.execution_started
+
+
 @pytest.mark.parametrize('declaration,selector', [
     ('autotests = false\n', 'tests/core/main.rs'),
     ('[[test]]\nname = "core"\npath = "custom.rs"\n', 'tests/core/architecture_view.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/main.rs"\n', 'tests/core/main.rs'),
-    ('[[test]]\nname = "renamed"\npath = "./tests/core/main.rs"\n', 'tests/core/nested/deep.rs::works'),
+    ('[[test]]\nname = "renamed"\npath = "./tests/core/main.rs"\n', 'tests/core/nested/deep.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/main.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/nested/deep.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/architecture_view.rs"\n', 'tests/core/architecture_view.rs'),
@@ -5233,8 +5263,8 @@ def test_nextest_multiple_widened_packages_list_each_file_once(tmp_path):
     _nextest_fixture(tmp_path / 'components/member', name='member')
     widened = []
     assert repository._nextest_selector_arguments(
-        tmp_path, ('custom.rs::first', 'components/member/custom.rs', 'other.rs',
-                   'custom.rs::second', 'tests/core/main.rs'), widened_files=widened,
+        tmp_path, ('custom.rs', 'components/member/custom.rs', 'other.rs',
+                   'custom.rs', 'tests/core/main.rs'), widened_files=widened,
     ) == ('-p', 'fixture', '-p', 'member')
     assert widened == ['custom.rs', 'components/member/custom.rs', 'other.rs']
 
@@ -5273,7 +5303,7 @@ def test_nextest_target_root_must_be_conventional_file(tmp_path, target, selecto
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout'])
+@pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout', 'missing'])
 @pytest.mark.parametrize('same_package', [False, True])
 async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, outcome, same_package):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -5299,9 +5329,13 @@ async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, 
 
     async def runner(argv, *args, **kwargs):
         calls.append(argv)
+        name = b'different_test' if outcome == 'missing' else b'works'
+        passed = b'        PASS [   0.001s] fixture::core ' + name + b'\n'
+        if not same_package:
+            passed += b'        PASS [   0.001s] member::custom works\n'
         return CollectedExecutionResult(
             None if outcome == 'timeout' else int(outcome == 'fail'),
-            b'worker output', b'worker error', outcome == 'timeout', False, 0, 0)
+            b'worker output', passed + b'worker error', outcome == 'timeout', False, 0, 0)
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
@@ -5315,6 +5349,10 @@ async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, 
             '-p', 'fixture', '-p', 'member', '-E',
             '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))')
     assert result.ok is (outcome == 'pass')
+    if outcome == 'missing':
+        assert result.code == 'test_selector_matched_nothing'
+        assert 'tests/core/main.rs::works' in result.hint
+        assert custom not in result.hint
     assert f'Rust selectors widened to whole-package scope: {custom}\n' in result.stderr
     assert custom in result.legs[0]['stderr']
     assert 'worker error' in result.stderr
@@ -5393,12 +5431,56 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch, selector, de
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ).execute((selector,))
     assert not result.ok and result.returncode == 4
-    assert result.code == 'tests_failed'
+    assert result.code == 'test_selector_matched_nothing'
     assert 'No tests matched the selectors' in result.stderr
+    assert selector in result.stderr
     assert ('derived module path matched no tests' in result.stderr) is derived
     if derived:
         assert 'src/lib.rs::<module::path::test_name>' in result.stderr
         assert 'failing test names CI reports' in result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('integration_node,runs', [
+    ('architecture_view::works', True),
+    ('works', True),
+    ('architecture_view::works', False),
+])
+async def test_nextest_checks_each_selector_in_the_union(tmp_path, monkeypatch, integration_node, runs):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    library = 'src/lib.rs::architecture_view::works'
+    integration = 'tests/core/architecture_view.rs::' + integration_node
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
+        assert argv[argv.index('-E') + 1] == (
+            '(package(=fixture) & kind(lib) & test(=architecture_view::works)) | '
+            '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'
+        )
+        # A matching lib test cannot stand in for a skipped integration test
+        # with the same name in a different target.
+        stderr = b'        PASS [   0.001s] fixture architecture_view::works\n'
+        if runs:
+            stderr += b'  TRY 2 PASS [   0.001s] (  2/2) fixture::core architecture_view::works\n'
+        else:
+            stderr += b'        SKIP [          ] fixture::core architecture_view::works\n'
+        return CollectedExecutionResult(0, b'', stderr, False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((library, integration))
+    assert result.returncode == 0
+    assert result.ok is runs
+    if runs:
+        assert result.code == 'tests_passed'
+    else:
+        assert result.code == 'test_selector_matched_nothing'
+        assert result.failed_leg == 'first'
+        assert integration in result.hint and library not in result.hint
+        assert len(result.legs) == 1
+    assert not result.full_suite_evidence
 
 
 @pytest.mark.asyncio
@@ -5481,6 +5563,7 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         'src/lib.rs::native_records::borrowed_witness_tests::checksum',
         'crates/member/tests/native_records.rs', 'crates/member/src/records.rs::selected',
         'tests/core/main.rs::selected', 'tests/core/architecture_view.rs::selected',
+        'tests/core/architecture_view.rs::architecture_view::selected',
         'tests/core/nested/deep.rs::selected', 'src/main.rs', 'src/bin/plain.rs',
         'src/bin/worker/main.rs::selected', 'src/bin/worker/nested.rs::selected',
     ):
@@ -5508,8 +5591,14 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         assert '3 tests run: 3 passed' in output, output
         assert 'unselected' not in output, output
     result = await executor.execute(('tests/native_records.rs::missing',), suite='focused')
-    assert not result.ok and result.returncode == 4
+    assert not result.ok and result.returncode == 4 and result.code == 'test_selector_matched_nothing'
     assert 'No tests matched the selectors' in result.stderr
+    matched = 'src/lib.rs::native_records::borrowed_witness_tests::checksum'
+    missing = 'tests/core/architecture_view.rs::architecture_view::missing'
+    result = await executor.execute((matched, missing), suite='focused')
+    assert not result.ok and result.returncode == 0 and result.code == 'test_selector_matched_nothing'
+    assert '1 test run: 1 passed' in result.stderr
+    assert missing in result.hint and matched not in result.hint
     result = await executor.execute(('src/native_records_borrowed_witness_tests.rs',), suite='focused')
     assert not result.ok and result.returncode == 4
     assert 'derived module path matched no tests' in result.stderr
