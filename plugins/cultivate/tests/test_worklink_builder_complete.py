@@ -1,4 +1,4 @@
-"""Explicit completion and missing-test regressions, including guard mutations."""
+"""Explicit completion and gate-mode-specific test-evidence regressions."""
 
 from __future__ import annotations
 
@@ -109,17 +109,20 @@ def test_incomplete_draft_body_explains_builder_exit(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("changes", [
     {"builder_complete": False},
-    {"tests": None, "executor_tests": None},
     {"tests": None, "executor_tests": TestResult("pytest", exit_code=0, observed=False)},
     {"tests": None, "executor_tests": TestResult("pytest", exit_code=1)},
     {"tests": None, "executor_tests": TestResult("pytest", exit_code=0, report_error="junit_missing")},
 ])
-def test_ci_cannot_override_incomplete_or_missing_tests(changes):
+def test_ci_cannot_override_incomplete_builder_or_recorded_test_failure(changes):
     assert not validate_evidence(completed_evidence(**changes)).review_ready
 
 
-def test_ci_accepts_completed_builder_with_observed_tests():
+def test_ci_accepts_completed_builder_with_or_without_test_evidence():
     assert validate_evidence(completed_evidence()).review_ready
+    assert validate_evidence(completed_evidence(tests=None, executor_tests=None)).review_ready
+    assert not validate_evidence(completed_evidence(
+        tests=None, executor_tests=None, builder_complete=False,
+    )).review_ready
     assert validate_evidence(completed_evidence(
         tests=None, executor_tests=TestResult("pytest", exit_code=0),
     )).review_ready
@@ -188,14 +191,14 @@ async def test_removing_completion_check_fails_pending_builder_regression(tmp_pa
         await run_publication(tmp_path, monkeypatch, "builder_incomplete")
 
 
-@pytest.mark.asyncio
-async def test_missing_tests_bypass_mutation_fails_draft_regression(tmp_path, monkeypatch):
-    mutate(monkeypatch, evidence, "validate_evidence",
-           'if evidence.tests_not_required is True:', 'if True:')
-    monkeypatch.setattr("test_worklink_ci_gate.validate_evidence", evidence.validate_evidence)
-    monkeypatch.setattr(orchestrator, "validate_evidence", evidence.validate_evidence)
-    with pytest.raises(AssertionError):
-        await run_publication(tmp_path, monkeypatch, "tests_missing")
+@pytest.mark.parametrize("backend", ["opencode", "claude_code"])
+def test_non_ci_completed_builder_still_requires_test_evidence(backend):
+    result = validate_evidence(completed_evidence(
+        backend=backend, gate_mode="local", tests=None, executor_tests=None,
+    ))
+    assert result.status == "failed"
+    assert not result.review_ready
+    assert "tests_missing" in result.reasons
 
 
 def test_legacy_evidence_without_completion_fails_closed():

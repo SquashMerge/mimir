@@ -54,15 +54,26 @@ def recovery_rig(tmp_path, monkeypatch):
     return home, claim, state, evidence, forge, worker
 
 
-@pytest.mark.parametrize("missing", ["builder_complete", "tests"])
-def test_checkpoint_cannot_restore_readiness_without_completion_and_tests(recovery_rig, missing):
+def test_checkpoint_cannot_restore_readiness_without_builder_completion(recovery_rig):
     home, _, _, _, _, _ = recovery_rig
     path = ci_recovery.checkpoint_path(home, 2050)
     payload = json.loads(path.read_text())
-    payload["evidence"][missing] = False if missing == "builder_complete" else None
+    payload["evidence"]["builder_complete"] = False
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="lost its validated publication evidence"):
         ci_recovery.load_checkpoint(path)
+
+
+def test_ci_checkpoint_restores_completed_builder_without_test_evidence(recovery_rig):
+    home, _, _, _, _, _ = recovery_rig
+    path = ci_recovery.checkpoint_path(home, 2050)
+    payload = json.loads(path.read_text())
+    payload["evidence"].update(tests=None, executor_tests=None)
+    path.write_text(json.dumps(payload))
+    _, _, restored = ci_recovery.load_checkpoint(path)
+    assert restored.builder_complete is True
+    assert restored.tests is None and restored.executor_tests is None
+    assert restored.tests_not_required is False
 
 
 @pytest.fixture

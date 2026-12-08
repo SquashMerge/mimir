@@ -172,8 +172,10 @@ def validate_evidence(evidence: WorklinkEvidence) -> EvidenceValidation:
     """Validate and normalize backend-independent evidence.
 
     The review gate is intentionally based on observed diff/test data. A backend
-    transcript saying "tests passed" is not enough: callers must provide a
-    ``TestResult`` produced by the executor's own command run.
+    transcript saying "tests passed" is not enough: non-CI gates require a
+    ``TestResult`` produced by the executor's own command run. In CI mode,
+    absent test evidence is allowed; hosted CI at the published head is the
+    test authority before the PR becomes ready.
     """
     reasons: list[str] = []
     status = evidence.status
@@ -235,7 +237,9 @@ def validate_evidence(evidence: WorklinkEvidence) -> EvidenceValidation:
     if tests is None and evidence.gate_mode == "ci":
         tests = evidence.executor_tests
     if tests is None:
-        if evidence.tests_not_required is True:
+        if evidence.gate_mode == "ci":
+            tests_ok = True  # Hosted CI gates readiness after draft publication.
+        elif evidence.tests_not_required is True:
             tests_ok = True
         elif evidence.status == "completed":
             reasons.append("tests_missing")

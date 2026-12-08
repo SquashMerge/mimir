@@ -673,7 +673,8 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert evidence["tests"] is None and evidence["executor_tests"] is None
         assert evidence["builder_complete"] is True
         assert evidence["tests_not_required"] is False
-        assert evidence["ci_conclusion"] == "success"
+        assert evidence["ci_checks"]
+        assert all(state == "success" for _, state in evidence["ci_checks"])
         assert forge.ready
         assert result.review_ready
     if scenario not in ("local", "quick_failure"):
