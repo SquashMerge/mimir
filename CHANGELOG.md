@@ -8,6 +8,24 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc27] — 2026-12-08
+
+- Allow shipped poller definitions to declare a bounded prompt cap; give tracker triage 48,000 characters so normal spec threads reach it whole.
+
+- Retain bounded, scrubbed full CI job logs alongside PR job excerpts, with exact attested PR/head-bound reads and automatic expiry.
+
+- Allow operator-confirmed epic session recovery to reclaim Worklink's own stale claim after verifying the controller lease, factory liveness and retained attempt.
+
+- Resume published CI waits after host-backed publication metadata inode renumbering using a controller-private identity token. Keep checkout, Git and object-store inode checks, preserve inode and private-owner/mode checks for legacy captures without a token, reject unsafe or missing tokens on tokened captures, and retain refused restart checkpoints for operator reconciliation.
+
+- Require explicit Worklink builder completion before review readiness; continue early exits and keep unfinished work draft. CI-gated builds retain hosted CI as the test authority when local test evidence is absent.
+
+- Recover retained PR leases left mid-merge without discarding staged resolutions: validate both heads, allow inspection, merge completion or abort, and identify extra paths when conflict staging is refused.
+
+- Add trusted deployment `opencode.factory_profiles` settings in Worklink YAML for per-agent or per-role feature-factory models and efforts. Invalid profiles fail daemon preparation; checkout OpenCode config remains disabled.
+
+- Allow `repo_test` to snapshot leases with Git-ignored virtualenvs and unsafe ignored symlinks (#2374).
+
 ## [1.0.0rc26] — 2026-12-07
 
 - Fit tracker-poller prompts within the host prompt cap: derive the thread budget from the rendered header, keep the issue body ahead of comments, raise the per-comment cap, and count omitted characters in truncation markers.
