@@ -5955,6 +5955,36 @@ async def test_repo_test_queue_snapshot_refusal_is_immediate(
 
 
 @pytest.mark.asyncio
+async def test_repo_test_runs_with_ignored_venv_in_lease(tmp_path, monkeypatch):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+    from tests.test_contained_checkout import _roots
+
+    _origin, _source, _scope, state = _repo_scope_and_state(tmp_path)
+    lease = state.checkout_lease.path
+    (lease / ".gitignore").write_text(".venv/\n")
+    python = lease / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to("/usr/local/bin/python3")
+    (python.parent / "activate").write_text("# activation script\n")
+    home = tmp_path / "home"
+    _configure_worklink_test(home)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    _roots(tmp_path, monkeypatch)
+    monkeypatch.setattr(WorkerClient, "close_repo_test", lambda *args, **kwargs: None)
+
+    async def runner(argv, capability, *args, **kwargs):
+        assert not (capability.path / ".venv").exists()
+        assert (capability.path / "tracked.txt").is_file()
+        return CollectedExecutionResult(0, b"ok", b"", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(state, runner=runner).execute()
+
+    assert result.ok and result.stdout == "ok"
+    assert os.readlink(python) == "/usr/local/bin/python3"
+
+
+@pytest.mark.asyncio
 async def test_repo_test_snapshot_uses_configured_build_output_dirs(tmp_path, monkeypatch):
     import yaml
     from mimir.contained_snapshot import create_git_snapshot

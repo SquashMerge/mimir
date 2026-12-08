@@ -186,11 +186,135 @@ def test_factory_control_plane_is_the_only_permitted_snapshot_exclusion(
     assert not (destination / ".factory").exists()
 
 
-@pytest.mark.parametrize("target", ["/etc/passwd", "../../outside"])
-def test_refuses_unsafe_symlink(repository: Path, tmp_path: Path, target: str) -> None:
-    os.symlink(target, repository / "bad-link")
+@pytest.mark.parametrize("target", ["/usr/local/bin/python3", "../../outside"])
+@pytest.mark.parametrize("inventory", ["tracked", "untracked"])
+def test_refuses_unsafe_symlink(repository: Path, tmp_path: Path, target: str, inventory: str) -> None:
+    (repository / ".gitignore").write_text(".venv/*\n!/.venv/bad-link\n")
+    (repository / ".venv").mkdir()
+    (repository / ".venv/bad-link").symlink_to(target)
+    if inventory == "tracked":
+        git(repository, "add", ".venv/bad-link")
+        git(repository, "commit", "-qm", "track unsafe symlink")
+        (repository / ".gitignore").write_text(".venv/\n")
     with pytest.raises(SnapshotUnsafeEntry, match="^Snapshot contains an unsafe entry$"):
         create_git_snapshot(repository, tmp_path / "snapshot")
+
+
+def test_snapshot_omits_ignored_venv_without_changing_source(repository: Path, tmp_path: Path) -> None:
+    (repository / ".gitignore").write_text(".venv/\nignored-*\n")
+    bin_dir = repository / ".venv/bin"
+    bin_dir.mkdir(parents=True)
+    python = bin_dir / "python"
+    python.symlink_to("/usr/local/bin/python3")
+    (bin_dir / "python3").symlink_to("python")
+    (bin_dir / "activate").write_text("# activation script\n")
+    (bin_dir / "cacert.pem").write_text("public CA bundle fixture\n")
+    (repository / "ignored-keep").write_text("local input\n")
+    before = source_state(repository)
+
+    destination = tmp_path / "snapshot"
+    result = create_git_snapshot(repository, destination)
+
+    assert not (destination / ".venv").exists()
+    assert (destination / "ignored-keep").read_text() == "local input\n"
+    assert result.ignored_count == 1
+    assert source_state(repository) == before
+    assert os.readlink(python) == "/usr/local/bin/python3"
+
+
+@pytest.mark.parametrize("target", ["/no-such-interpreter", "../outside"])
+def test_snapshot_omits_ignored_unsafe_symlink_outside_output_dirs(
+    repository: Path, tmp_path: Path, target: str,
+) -> None:
+    link = repository / "ignored-link"
+    link.symlink_to(target)
+    destination = tmp_path / "snapshot"
+
+    result = create_git_snapshot(repository, destination)
+
+    assert not os.path.lexists(destination / link.name)
+    assert result.ignored_count == 0
+    assert os.readlink(link) == target
+
+
+def test_snapshot_omits_nested_build_output_and_preserves_source(
+    repository: Path, tmp_path: Path,
+) -> None:
+    (repository / ".gitignore").write_text("**/build/*\n!**/build/source.txt\n")
+    output = repository / "package/build"
+    output.mkdir(parents=True)
+    (output / "source.txt").write_text("source\n")
+    (output / "artifact.txt").write_text("generated\n")
+    os.mkfifo(output / "pipe")
+    destination = tmp_path / "snapshot"
+
+    result = create_git_snapshot(repository, destination)
+
+    copied = destination / "package/build"
+    assert [path.name for path in copied.iterdir()] == ["source.txt"]
+    assert (copied / "source.txt").read_text() == "source\n"
+    assert (output / "pipe").is_fifo()
+    assert result.ignored_count == 0
+
+
+def test_snapshot_ignored_venv_does_not_bypass_credentials_scan(repository: Path, tmp_path: Path) -> None:
+    (repository / ".gitignore").write_text(".venv/\nignored-*\n")
+    venv = repository / ".venv"
+    venv.mkdir()
+    (venv / "python").symlink_to("/usr/local/bin/python3")
+    (repository / "ignored-config").write_text("SERVICE_TOKEN=do-not-copy\n")
+
+    with pytest.raises(SnapshotCredentialsRefused):
+        create_git_snapshot(repository, tmp_path / "snapshot")
+
+
+@pytest.mark.parametrize("baseline", ["link", "directory"])
+def test_snapshot_omitted_paths_remove_only_exact_baseline_files(
+    repository: Path, tmp_path: Path, baseline: str,
+) -> None:
+    link = repository / "ignored-link"
+    if baseline == "link":
+        link.symlink_to("tracked.txt")
+    else:
+        link.mkdir()
+        (link / "source.txt").write_text("committed source\n")
+    git(repository, "add", "-f", link.name)
+    git(repository, "commit", "-qm", "track baseline")
+    git(repository, "rm", "-qr", "--cached", link.name)
+    if baseline == "link":
+        link.unlink()
+    else:
+        shutil.rmtree(link)
+    link.symlink_to("/no-such-interpreter")
+    destination = tmp_path / "snapshot"
+
+    result = create_git_snapshot(repository, destination)
+
+    if baseline == "link":
+        assert not os.path.lexists(destination / link.name)
+    else:
+        assert (destination / link.name / "source.txt").read_text() == "committed source\n"
+    assert result.ignored_count == 0
+
+
+def test_snapshot_detects_changes_to_omitted_symlinks(repository, tmp_path, monkeypatch):
+    import mimir.contained_snapshot as snapshot
+
+    link = repository / "ignored-link"
+    link.symlink_to("/no-such-interpreter")
+    original = snapshot._overlay_entry
+
+    def change_link(source, destination, entry):
+        if entry.relative_path == b"tracked.txt":
+            link.unlink()
+            link.symlink_to("/another-interpreter")
+        return original(source, destination, entry)
+
+    monkeypatch.setattr(snapshot, "_overlay_entry", change_link)
+    destination = tmp_path / "snapshot"
+    with pytest.raises(SnapshotSourceChanged):
+        create_git_snapshot(repository, destination)
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize("inventory", ["untracked", "ignored"])
@@ -199,6 +323,23 @@ def test_refuses_special_files(repository: Path, tmp_path: Path, inventory: str)
         pytest.skip("FIFO unavailable")
     name = "ignored-pipe" if inventory == "ignored" else "pipe"
     os.mkfifo(repository / name)
+    with pytest.raises(SnapshotUnsafeEntry):
+        create_git_snapshot(repository, tmp_path / "snapshot")
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_snapshot_refuses_nonignored_special_files_under_venv(repository, tmp_path, tracked):
+    (repository / ".gitignore").write_text(".venv/*\n!/.venv/pipe\n")
+    path = repository / ".venv/pipe"
+    path.parent.mkdir()
+    if tracked:
+        path.write_text("tracked source\n")
+        git(repository, "add", ".venv/pipe")
+        git(repository, "commit", "-qm", "track venv entry")
+        path.unlink()
+        (repository / ".gitignore").write_text(".venv/\n")
+    os.mkfifo(path)
+
     with pytest.raises(SnapshotUnsafeEntry):
         create_git_snapshot(repository, tmp_path / "snapshot")
 
