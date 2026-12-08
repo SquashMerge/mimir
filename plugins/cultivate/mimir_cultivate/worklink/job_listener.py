@@ -9,11 +9,12 @@ import sys
 
 
 class Listener:
-    def __init__(self, reference: dict, infrastructure: list[list[int]]) -> None:
+    def __init__(self, reference: dict, infrastructure: list[list[int]],
+                 lock: asyncio.Lock) -> None:
         self.reference = reference
         self.infrastructure = infrastructure
         self.process = None
-        self.lock = asyncio.Lock()
+        self.lock = lock
         self.closed = False
 
     async def recover(self) -> None:

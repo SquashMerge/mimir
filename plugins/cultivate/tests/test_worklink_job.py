@@ -14,7 +14,7 @@ import sys
 import textwrap
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -380,6 +380,44 @@ async def kill_listener(reference):
     return witness
 
 
+async def test_worklink_job_reaps_watchdog_timer_before_command_exits(service, tmp_path):
+    _, reference, _ = await service()
+    (tmp_path / "watchdog.sh").write_text(textwrap.dedent("""\
+        trap 'exit 0' USR1
+        sleep 60 >/dev/null &
+        printf '%s\\n' "$!"
+        wait "$!"
+    """))
+    job = await start_job(reference, tmp_path, textwrap.dedent("""\
+        import os, signal, subprocess, time
+        from pathlib import Path
+
+        watchdog = subprocess.Popen(["sh", "watchdog.sh"], stdout=subprocess.PIPE,
+                                    start_new_session=True)
+        timer = int(watchdog.stdout.readline())
+        watchdog.send_signal(signal.SIGUSR1)
+        assert watchdog.wait(timeout=5) == 0
+        # Kill after the watchdog has exited to guarantee adoption by the job
+        # host. Like Trellis, wait for the entire group's PID entries to go.
+        os.kill(timer, signal.SIGKILL)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(watchdog.pid, 0)
+            except ProcessLookupError:
+                print("watchdog group gone")
+                break
+            time.sleep(0.02)
+        else:
+            state, parent, *_ = Path(f"/proc/{timer}/stat").read_text().rsplit(")", 1)[1].split()
+            raise AssertionError(f"watchdog timer {timer} still in group {watchdog.pid}: "
+                                 f"state={state}, parent={parent}")
+    """))
+    result = await done(reference, job["id"])
+    assert result["exit_code"] == 0, f"job host PID {reference['pid']}: {result['log']}"
+    assert result["log"] == "watchdog group gone"
+
+
 async def test_worklink_job_listener_recovers_without_losing_jobs_or_budget(service, tmp_path):
     _, reference, values = await service()
     started = tmp_path / "started"
@@ -478,7 +516,7 @@ async def test_worklink_job_recovery_auth_mutation_killed(tmp_path, monkeypatch)
 
 async def test_worklink_job_listener_retirement_fence_and_mutation_killed(monkeypatch):
     from mimir_cultivate.worklink.job_listener import Listener
-    listener = Listener({}, [])
+    listener = Listener({}, [], asyncio.Lock())
     listener.close = AsyncMock()
     listener._recover = AsyncMock()
     await listener.retire()
@@ -873,6 +911,43 @@ def mutant(function, before, after):
     namespace = dict(function.__globals__)
     exec(compile(source.replace(before, after), "<worklink-job-security-mutant>", "exec"), namespace)
     return namespace[function.__name__]
+
+
+@pytest.mark.parametrize("before,after", [
+    ("async with self.listener_lock:", "if True:"),
+    ("if pid == payload_pid:", "if False:"),
+    ("identity is None or ", "identity is not None and "),
+    (" or [pid, identity[1]] in infrastructure", ""),
+    ("[pid, identity[1]] in infrastructure", "pid in [item[0] for item in infrastructure]"),
+    (" + [witness for _, witness in _LOCAL_BROKERS]", ""),
+])
+async def test_worklink_job_reap_ownership_mutations_killed(tmp_path, monkeypatch, before, after):
+    service = jobs.JobService(policy=[], checkout=tmp_path, logs=tmp_path, environment={}, token="own")
+    service.infrastructure[:] = [[102, 12], [104, 14]]
+    monkeypatch.setattr(jobs, "_LOCAL_BROKERS", [(Mock(), [103, 13])])
+
+    def read_children():
+        # 101 is the payload; 102 and 103 are the listener and broker. 104 is
+        # an adopted child with a reused PID, and 105 vanished after enumeration.
+        assert service.listener_lock.locked()
+        return "101 102 103 104 105"
+
+    monkeypatch.setattr(jobs, "Path", lambda _: SimpleNamespace(read_text=read_children))
+    identities = {101: (1, 11, "Z"), 102: (1, 12, "Z"), 103: (1, 13, "Z"), 104: (1, 24, "Z")}
+    monkeypatch.setattr(jobs, "_process", identities.get)
+    waitpid = Mock()
+    monkeypatch.setattr(os, "waitpid", waitpid)
+
+    async def check():
+        waitpid.reset_mock()
+        await service.reap_adopted_children(101)
+        assert waitpid.call_args_list == [call(104, os.WNOHANG)]
+
+    await check()
+    monkeypatch.setattr(jobs.JobService, "reap_adopted_children", mutant(
+        jobs.JobService.reap_adopted_children, before, after))
+    with pytest.raises(AssertionError):
+        await check()
 
 
 @pytest.mark.parametrize("before,after", [
