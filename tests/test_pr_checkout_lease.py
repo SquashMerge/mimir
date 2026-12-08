@@ -2474,6 +2474,49 @@ def test_abandon_supersedes_older_bundles_only_after_verified_checkout(tmp_path:
     assert _git(resumed.path, "rev-parse", "HEAD") == scope.observed_head_sha
 
 
+def test_abandon_archive_failure_removes_fresh_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir_cultivate import repository
+
+    _repo, scope, root, bundle, _head = _reclaimed_repair(tmp_path)
+    retained = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    _git(retained.path, "commit", "--allow-empty", "-qm", "retained unpublished work")
+    retained_head = _git(retained.path, "rev-parse", "HEAD")
+    retained = replace(retained, head_sha=retained_head, lineage={retained_head: True})
+    metadata = retained.path / repository._METADATA
+    repository._write_recovery_record(metadata, repository._metadata(retained))
+    draft = retained.path / "draft.txt"
+    draft.write_text("keep this draft\n")
+    before_metadata = metadata.read_bytes()
+    before_leases = set(root.iterdir())
+    before_archive = {path: path.read_bytes() for path in bundle.parent.iterdir()}
+    failure = OSError("cannot archive retained lease")
+    fresh_paths = []
+
+    def fail_archive(lease, **_kwargs):
+        assert lease.path == retained.path
+        fresh, = set(root.iterdir()) - before_leases
+        assert fresh.is_dir()
+        assert _git(fresh, "rev-parse", "HEAD") == scope.observed_head_sha
+        fresh_paths.append(fresh)
+        raise failure
+
+    monkeypatch.setattr(repository, "_archive_superseded_lease", fail_archive)
+    with pytest.raises(OSError) as caught:
+        acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=root, from_published_head=True,
+        )
+    assert caught.value is failure
+    fresh, = fresh_paths
+    assert not fresh.exists()
+    assert _git(retained.path, "rev-parse", "HEAD") == retained_head
+    assert draft.read_text() == "keep this draft\n"
+    assert metadata.read_bytes() == before_metadata
+    assert set(bundle.parent.iterdir()) == before_archive.keys()
+    assert all(path.read_bytes() == content for path, content in before_archive.items())
+
+
 def test_abandon_cannot_replace_another_scopes_attached_lease(tmp_path: Path) -> None:
     _repo, scope, root, attached, head = _reclaimed_repair(tmp_path, reclaim=False)
     other_scope = replace(scope, event_type="pr_ci_failure")
