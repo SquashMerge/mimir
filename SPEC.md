@@ -49,7 +49,7 @@ The name is from Norse myth — Mímir, the keeper of memory and counsel.
 │   │                             # runs in the same process — no HTTP loop.
 │   ├── sagatools.py              # MCP tool wrappers around SagaClient
 │   ├── scheduler.py              # add/list/remove schedules (§6)
-│   ├── shell_jobs.py             # background bash jobs — bash_async / bash_job_output
+│   ├── shell_jobs.py             # background shell jobs and output
 │   ├── pollers.py                # poller subprocess runner + manifest loader (§7.2.2)
 │   ├── history.py                # per-channel message history (§5.4)
 │   ├── feedback/                 # algedonic signal surfacing (subpackage; see feedback/__init__.py)
@@ -279,7 +279,7 @@ Alternatives: `claude-code:<model>` routes through `langchain-claude-code` / the
 
 ### 4.3 Out-of-process execution
 
-Mimir can run configured coding CLIs through bounded tools. Long-running background shell work uses `bash_async`, whose completion is delivered as a `shell_job_complete` trigger on the spawning channel (§7.3).
+Mimir can run configured coding CLIs through bounded tools. Long-running background shell work uses `shell_exec` in async mode, whose completion is delivered as a `shell_job_complete` trigger on the spawning channel (§7.3).
 
 ### 4.4 Parallelism
 
@@ -816,11 +816,8 @@ The breaker has caught real runaway loops in open-strix benchmark runs; defaults
 
 The agent uses these for all filesystem work (memory editing, reorganizing dirs, running scripts, etc.).
 
-**Synchronous shell:**
-- `shell_exec(command: str)` — user/admin calls execute through `bash -lc`, including normal shell expansion and composition. Trusted-service calls are separately reduced to a server-authorized exact argv and run with `shell=False`. Returns `exit=N\nstdout: ...\nstderr: ...` and defaults to `<home>` as its working directory. File-tool roots do not sandbox ordinary user/admin shell commands.
-
-**Async background shell:**
-- `bash_async(command: str, session_id: str)` — spawn command in background; returns immediately with a `job_id`. Fires `shell_job_complete` event (with exit code + tail output) when done — that event triggers a fresh turn so the agent can process the result.
+**Local shell and background jobs:**
+- `shell_exec(command: str, cwd: str | None = None, mode: "sync" | "async" = "sync", session_id: str | None = None)` — user/admin calls execute through `bash -lc`; trusted-service calls run a server-authorized exact argv with `shell=False`. Sync mode returns `exit=N\nstdout: ...\nstderr: ...` and times out after 60 seconds. Async mode returns a `job_id` immediately, then delivers exit code and output tail via `shell_job_complete` on the spawning channel. The optional `session_id` confirms the current session for async calls. File-tool roots do not sandbox ordinary user/admin shell commands.
 - `bash_job_output(job_id: str, tail_lines: str = "1000", stream: str = "both")` — fetch tail of stdout/stderr for a running or finished job. Streams: `stdout`, `stderr`, `both`.
 - `bash_jobs_list(scope: str = "running")` — list registered async jobs. Scopes: `running`, `visible`, `all`.
 
@@ -850,7 +847,7 @@ No `edit_schedule` — editing is `add_schedule` with the same name (atomic repl
 
 Additional meta-tools:
 - `fetch_channel_history(channel_id: str, limit: int = 20)` — fetch recent messages from a channel (up to 100). Complements the `## Recent activity` turn-prompt block for deeper history.
-- `mimir_get_turn(turn_id: str)` — retrieve a full turn record from `turns.jsonl` by 12-char hex ID. Also exposed as `get_turn` for back-compat. Strips `input`/`saga_atom_ids`/`usage` fields.
+- `get_turn(turn_id: str)` — retrieve a full turn record from `turns.jsonl` by 12-char hex ID. Strips `input`/`saga_atom_ids`/`usage` fields.
 - `saga_forget(dry_run: bool = True, ...)` — run the intentional-forgetting engine (dedup by similarity, decay low-retrieved atoms). Always preview with `dry_run=True` first. Full params: `min_retrievals`, `contribution_threshold`, `contradiction_threshold`, `confidence_floor`, `grace_days`.
 
 ### 7.6 Subagent spawning
@@ -903,7 +900,7 @@ All skills under `.mimir_builtin_skills/` as of 2026-05:
 | Skill | Purpose |
 |---|---|
 | `alert` | Route urgent signals to the operator alert channel when out of band. |
-| `async-tasks` | Turn a "wait for X" into a bash_async wake-up; avoid blocking the turn on a one-shot event. |
+| `async-tasks` | Use async shell execution to wake the turn on a one-shot event. |
 | `chainlink` | Local issue tracker — todos, follow-ups, multi-heartbeat decomposition. |
 | `circuit-breaker` | Recognize runaway loops (same tool call 3×, same error 3×) and stop. |
 | `commitments` | Read, resolve, and reason about durable forward-looking obligations. |
@@ -1578,7 +1575,7 @@ Total: ~15.5 working days for a first benchmarkable build (Phase 4 expanded by 0
 10. **Bash content writes.** The prompt steers the agent toward `write_file`/`edit_file` for memory edits, but if it `echo > memory/core/00-persona.md`s anyway, last-writer-wins applies and there's no `flock`. Acceptable today; if it becomes a real failure mode, wrap bash with a path-aware preflight that runs cross-channel-path commands under `flock(1)`.
 11. **Channel ID conventions.** The spec assumes channel IDs are stable strings. When the same human's Slack ID changes (workspace migration) we lose continuity. Track this as a future "identity reconciliation" problem.
 12. **Within-turn parallel tool execution.** [Resolved: LangGraph handles this] Post-deepagents, LangGraph controls the tool-execution loop. Multiple tool calls in one assistant message run sequentially within the LangGraph state machine. No flock race; §4.4 sequential assumption holds.
-13. **Background subprocess delivery.** [Resolved] `bash_async` completion arrives as a `shell_job_complete` wake-up event on the spawning channel.
+13. **Background subprocess delivery.** [Resolved] Async shell completion arrives as a `shell_job_complete` wake-up event on the spawning channel.
 
 ### Gap analysis (2026-05-23) — from external spec review
 

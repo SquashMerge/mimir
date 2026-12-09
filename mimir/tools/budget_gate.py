@@ -555,13 +555,20 @@ def _check_and_increment_or_deny(
     return None
 
 
-def _tool_name_from_request(request: ToolCallRequest) -> str:
-    """Pull a usable name off the ToolCallRequest. ``request.tool``
-    is the BaseTool when registered, ``None`` for un-registered calls
-    (e.g. typos the model generates). The ``tool_call`` dict always
-    carries the name the model used."""
+def _tool_call_name(request: ToolCallRequest) -> str:
     tc = getattr(request, "tool_call", None) or {}
     return str(tc.get("name") or "<unknown>")
+
+
+def _tool_name_from_request(request: ToolCallRequest) -> str:
+    """Resolve the policy operation without changing the name sent to the graph."""
+    name = _tool_call_name(request)
+    args = (getattr(request, "tool_call", None) or {}).get("args")
+    # The tool schema uses the same exact literal; no coercion can turn a
+    # request authorized as sync into a background execution.
+    if name == "shell_exec" and isinstance(args, dict) and args.get("mode") == "async":
+        return "bash_async"
+    return name
 
 
 def _tool_call_id(request: ToolCallRequest) -> str:
@@ -2056,8 +2063,8 @@ def _request_for_authorized_execution(
     project_test_cwd = configured_project_test_cwd(argv)
     if project_test_cwd is not None and tool_name == "bash_async":
         args["mimir_shell_refusal"] = (
-            "bash_async was refused before execution: "
-            "project_test_async_refused; configured project tests use shell_exec "
+            "shell_exec was refused before execution: "
+            "project_test_async_refused; configured project tests use sync mode "
             "so their wall-clock and returned output stay bounded."
         )
         return sanitized_request.override(
@@ -2950,9 +2957,10 @@ def _execute_declassification_action(
 def _returned_value_is_error(tool_name: str, content: Any, *, policy: Any = None) -> bool:
     """Recognize required typed-result fields for tools not yet returning typed errors."""
     text = content if isinstance(content, str) else str(content)
-    if tool_name not in _TYPED_ERROR_SIGNAL_TOOLS and text.startswith(
-        (f"{tool_name} failed", f"{tool_name} refused", f"{tool_name} timed out")
-    ):
+    error_prefixes = (f"{tool_name} failed", f"{tool_name} refused", f"{tool_name} timed out")
+    if tool_name == "bash_async":
+        error_prefixes += ("shell_exec failed", "shell_exec refused")
+    if tool_name not in _TYPED_ERROR_SIGNAL_TOOLS and text.startswith(error_prefixes):
         return True
     if tool_name == "worklink_resume" and text.startswith((
         "worklink_resume shed:", "worklink_resume refused:", "worklink_resume failed:",
@@ -3015,12 +3023,12 @@ def _result_error_text(result: ToolMessage | Command) -> str | None:
     return text[:500] if text else None
 
 
-def _tool_refusal_message(request: ToolCallRequest, tool_name: str, exc: ToolException) -> ToolMessage:
+def _tool_refusal_message(request: ToolCallRequest, exc: ToolException) -> ToolMessage:
     """Return an explicit tool refusal to the model without masking faults."""
     return ToolMessage(
         content=str(exc),
         tool_call_id=_tool_call_id(request),
-        name=tool_name,
+        name=_tool_call_name(request),
         status="error",
     )
 
@@ -3634,9 +3642,12 @@ def _tool_call_refusal(
         call.tool_name, ok=False, error=refusal, denied=True,
         arguments=arguments, operator_shell_audit=operator_shell_audit,
     )
+    name = _tool_call_name(call.request)
+    if name == "shell_exec" and call.tool_name == "bash_async" and refusal.startswith("bash_async "):
+        refusal = "shell_exec (async mode) " + refusal.removeprefix("bash_async ")
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=call.tool_name, status="error",
+        name=name, status="error",
     )
 
 
@@ -4123,7 +4134,7 @@ def _permission_refusal(
     )
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=call.tool_name, status="error",
+        name=_tool_call_name(call.request), status="error",
     )
 
 
@@ -4228,7 +4239,7 @@ def _finish_tool_exception(
         emit_kwargs["denied"] = True
     _emit_tool_call_sync(call.tool_name, **emit_kwargs)
     if is_tool_refusal:
-        return _tool_refusal_message(call.request, call.tool_name, exc)
+        return _tool_refusal_message(call.request, exc)
     return None
 
 

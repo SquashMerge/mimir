@@ -58,7 +58,7 @@ merge queue until the run releases the PR. Comments do not grant git-write autho
 2. Use typed PR and repository tools for state: `pr_metadata`, `pr_reviews`,
    `pr_comments`, `pr_checks`, `repo_status`, and `repo_test`.
 3. Keep the turn clean: do not list, grep or read `/mimir-home`, turn logs
-   (`turns.jsonl`, `events.jsonl`), or call `mimir_get_turn`. These reads can
+   (`turns.jsonl`, `events.jsonl`), or call `get_turn`. These reads can
    mark the turn untrusted and block checkout, commit, comment, and push.
    Use the supplied event or completion result and the typed tools instead.
    Exception: failed `repo_test` legs return `stdout_path`/`stderr_path` in

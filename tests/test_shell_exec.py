@@ -2,12 +2,12 @@
 shell-wrapper fix).
 
 Pins the trust posture of ``shell_exec``: the agent's shell tools
-(``shell_exec`` + ``bash_async``) are intentionally unrestricted within
+(both modes of ``shell_exec``) are intentionally unrestricted within
 the trusted container. There is no allowlist gate. ``set_shell_allowlist``
 was a deepagents-migration PoC affordance that was never wired and has
 been removed; these tests defend against re-introducing a half-wired gate.
 
-shell_exec runs via ``bash -lc`` (a real shell, matching ``bash_async``),
+Both modes of shell_exec run interactive commands via ``bash -lc`` (a real shell),
 so shell syntax — cd-chains, pipes, redirects, env expansion — works; the
 prohibited-action guard middleware (not an in-process parse) screens
 commands. These tests pin that capability so a future refactor doesn't
@@ -140,7 +140,7 @@ def test_set_shell_allowlist_no_longer_exists_on_public_surface():
 
     assert not hasattr(tools, "set_shell_allowlist"), (
         "set_shell_allowlist was removed in chainlink #226; if you need a "
-        "shell gate, gate both shell_exec AND bash_async — not just one."
+        "shell gate, gate both modes of shell_exec."
     )
 
 
@@ -156,6 +156,15 @@ def test_shell_exec_still_blocks_empty_command():
     """Argument-shape guard survives — only the allowlist gate was removed."""
     result = shell_exec.invoke({"command": ""})
     assert "command is required" in result
+
+
+def test_synchronous_dispatch_never_runs_a_background_request_in_sync_mode(monkeypatch):
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("background request entered the synchronous executor")
+
+    monkeypatch.setattr(extra, "_run_shell_command", unexpected_run)
+    result = shell_exec.invoke({"command": "printf was-run", "mode": "async"})
+    assert "async mode requires asynchronous dispatch" in result
 
 
 def test_shell_exec_tolerates_non_utf8_stdout():
@@ -361,7 +370,7 @@ def test_shell_exec_timeout_reaps_spawned_child(
         assert result == (
             "shell_exec timed out after 1.0s; its process group was killed and "
             "partial side effects may have occurred. Check state before retrying, "
-            "or use bash_async for long jobs."
+            'or use shell_exec with mode="async" for long jobs.'
         )
     finally:
         os.close(ready_read)

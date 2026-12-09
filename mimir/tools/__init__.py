@@ -19,7 +19,6 @@ from .operator_alert import operator_alert, set_operator_alert_dependencies
 from .extra import (
     file_search,
     get_turn,
-    mimir_get_turn,
     rebuild_index,
     set_index_generator,
     set_indexer,
@@ -67,7 +66,6 @@ from .mcp import (
     set_mcp_tools,
 )
 from .shell_async import (
-    bash_async,
     bash_job_output,
     bash_jobs_list,
     set_shell_job_registry,
@@ -90,7 +88,6 @@ __all__ = [
     "memory_propose",
     "file_search",
     "rebuild_index",
-    "mimir_get_turn",
     "get_turn",
     "shell_exec",
     "send_message",
@@ -122,7 +119,6 @@ __all__ = [
     "get_mcp_tools",
     "clear_mcp_tools",
     # Async-shell tools (long-running jobs, wake-up via shell_job_complete)
-    "bash_async",
     "bash_jobs_list",
     "bash_job_output",
     "set_shell_job_registry",

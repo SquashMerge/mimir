@@ -96,7 +96,7 @@ def test_core_flow_registration_includes_native_aliases_and_descriptorless_tools
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "plugin_core_policy_baseline.json").read_text()
     )
-    removed = _retired_forge_and_repository(expected)
+    removed = _retired_forge_and_repository(expected) | {"mimir_get_turn"}
     expected = {name: flow for name, flow in expected["tables"]["flow"].items()
                 if name not in removed}
     assert dict(registry.flow) == expected

@@ -899,7 +899,7 @@ _PR_STATE_GUIDANCE = (
     "or forge calls. "
     "For this remediation and its `repo_test_complete` continuations, keep the "
     "turn clean: do not list, grep or read `/mimir-home`, turn logs "
-    "(`turns.jsonl`, `events.jsonl`), or call `mimir_get_turn`. "
+    "(`turns.jsonl`, `events.jsonl`), or call `get_turn`. "
     "These reads can mark the turn untrusted and block checkout, commit, comment, "
     "and push. Use the supplied event or completion result and the typed tools instead. "
     "Exception: read_file/grep on exact stdout_path/stderr_path returned by repo_test "

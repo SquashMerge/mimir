@@ -108,8 +108,11 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
             declared = self._policy.tools.get(name)
             if declared is not None and declared.owner != "core":
                 return self._plugin_available(name, service)
-        return (catalog.get_decision(name, context) == OperationDecision.OPEN
-                or service_can_invoke_operation(service, name, policy=self._policy))
+        operations = ("shell_exec", "bash_async") if name == "shell_exec" else (name,)
+        return catalog.get_decision(name, context) == OperationDecision.OPEN or any(
+            service_can_invoke_operation(service, operation, policy=self._policy)
+            for operation in operations
+        )
 
     def _filter_request(self, request: ModelRequest) -> ModelRequest:
         context = getattr(request.runtime, "context", None)
@@ -146,10 +149,17 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
         ]
         names = [_tool_name(tool) for tool in tools]
         common = (
-            "shell_exec", "bash_exec", "bash_async", "bash_jobs_list",
+            "shell_exec", "bash_exec", "bash_jobs_list",
             "bash_job_output", "execute", "write_file", "edit_file", "replace_file", "send_message",
         )
         unavailable = [name for name in common if name not in names]
+        shell_note = ""
+        if "shell_exec" in names:
+            modes = ", ".join(
+                mode for mode, operation in (("sync", "shell_exec"), ("async", "bash_async"))
+                if service_can_invoke_operation(service, operation, policy=self._policy)
+            )
+            shell_note = f"\nShell modes granted to this service: {modes}."
         note = (
             "\n\nService tool availability for this turn:\n"
             f"Available tools: {', '.join(names) or '(none)'}.\n"
@@ -158,6 +168,7 @@ class ServiceToolSurfaceMiddleware(AgentMiddleware):
             "Use only available tool names; do not invent aliases or retry unavailable "
             "tools. Availability is not permission for arbitrary arguments: resource, "
             "destination, command and information-flow checks still apply."
+            f"{shell_note}"
         )
         original = request.system_message
         if original is None:

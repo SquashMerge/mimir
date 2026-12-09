@@ -1302,6 +1302,7 @@ def test_service_read_denial_emits_null_for_unbound_channel(
     ("tool_name", "args", "reason"),
     [
         ("shell_exec", {"command": "printf tainted"}, "ifc_label_blocked:shell_process"),
+        ("shell_exec", {"command": "printf tainted", "mode": "async"}, "ifc_label_blocked:shell_process"),
         (
             "fetch_url",
             {"url": "https://external.example/tainted"},
@@ -5020,6 +5021,7 @@ async def test_non_shell_server_args_are_stripped_before_nested_bash_async(
 
     from mimir.tools import shell_async
     from mimir.tools._shell_env import login_shell_command
+    from mimir.tools.extra import shell_exec
 
     middleware = BudgetGateMiddleware()
     ctx = _make_ctx()
@@ -5036,15 +5038,15 @@ async def test_non_shell_server_args_are_stripped_before_nested_bash_async(
             return SimpleNamespace(job_id="nested-job", pid=123, ifc_labels=None)
 
     async def run_shell(request: ToolCallRequest) -> ToolMessage:
-        result = await shell_async.bash_async.ainvoke(request.tool_call["args"])
+        result = await shell_exec.ainvoke(request.tool_call["args"])
         return ToolMessage(content=result, tool_call_id=request.tool_call["id"])
 
     async def run_task(request: ToolCallRequest) -> ToolMessage:
         outer_args.update(request.tool_call["args"])
         return await middleware.awrap_tool_call(
             _make_request(
-                "bash_async", "nested-bash", auth,
-                {"command": "git status --short"},
+                "shell_exec", "nested-bash", auth,
+                {"command": "git status --short", "mode": "async"},
             ),
             run_shell,
         )
@@ -5592,12 +5594,13 @@ async def test_operator_bash_async_active_ingest_remains_refused() -> None:
 
     result = await BudgetGateMiddleware().awrap_tool_call(
         _make_request(
-            "bash_async", "operator-async-refused", auth, {"command": "pwd"},
+            "shell_exec", "operator-async-refused", auth, {"command": "pwd", "mode": "async"},
         ),
         handler,
     )
 
     assert result.status == "error"
+    assert result.name == "shell_exec"
     assert "ifc_label_blocked:shell_process" in str(result.content)
     assert handler_calls == 0
 
@@ -6797,10 +6800,10 @@ async def test_operator_binding_mismatch_and_reuse_never_falls_back(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("middleware_path", ["sync", "async"])
-@pytest.mark.parametrize("tool_name", ["shell_exec", "bash_async"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_two_consecutive_shell_calls_do_not_self_taint(
     middleware_path: str,
-    tool_name: str,
+    mode: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6824,8 +6827,8 @@ async def test_two_consecutive_shell_calls_do_not_self_taint(
 
     for index in range(2):
         request = _make_request(
-            tool_name, f"shell-{index}", auth,
-            {"command": "printf ordinary", "cwd": str(root)},
+            "shell_exec", f"shell-{index}", auth,
+            {"command": "printf ordinary", "cwd": str(root), "mode": mode},
         )
         result = (
             middleware.wrap_tool_call(request, handler)
@@ -6834,7 +6837,7 @@ async def test_two_consecutive_shell_calls_do_not_self_taint(
         )
         assert result.status != "error", result.content
         assert not auth.ifc_state.has_untrusted_active_ingest(auth.ifc_labels)
-        if tool_name == "bash_async":
+        if mode == "async":
             # Launch handles carry no content. Exercise the mapped content and
             # job-list paths before the next launch, not just two empty handles.
             for companion, args in (
@@ -6850,14 +6853,14 @@ async def test_two_consecutive_shell_calls_do_not_self_taint(
                 assert result.status != "error", result.content
                 assert not auth.ifc_state.has_untrusted_active_ingest(auth.ifc_labels)
     assert calls == (
-        ["shell-0", "shell-1"] if tool_name == "shell_exec" else [
+        ["shell-0", "shell-1"] if mode == "sync" else [
             "shell-0", "bash_job_output-0", "bash_jobs_list-0",
             "shell-1", "bash_job_output-1", "bash_jobs_list-1",
         ]
     )
     shell_sources = [
         source for source in auth.ifc_state.current(auth.ifc_labels).sources
-        if source.domain == ("shell" if tool_name == "shell_exec" else "shell_jobs")
+        if source.domain == ("shell" if mode == "sync" else "shell_jobs")
     ]
     assert shell_sources
     assert all(
@@ -7323,24 +7326,13 @@ async def test_bound_chainlink_live_matrix_never_shadow_executes_mutation(
         assert "untrusted active ingest" in str(result.content)
 
 
-# ─── get_turn alias (unchanged from prior file) ───────────────────
+# ─── get_turn ───────────────────────────────────────────────────
 
 
-def test_get_turn_alias_is_a_distinct_tool() -> None:
-    """The deepagents agent surface must expose both names so skill
-    prompts referencing the pre-rename ``get_turn`` keep working."""
-    from mimir.tools.extra import get_turn, mimir_get_turn
-
-    assert get_turn.name == "get_turn"
-    assert mimir_get_turn.name == "mimir_get_turn"
-
-
-def test_get_turn_alias_returns_same_record(tmp_path) -> None:
-    """The alias is wired to the same underlying turns.jsonl reader,
-    so identical turn_id queries produce identical responses."""
+def test_get_turn_omits_derived_fields(tmp_path, monkeypatch) -> None:
     import json
 
-    from mimir.tools.extra import get_turn, mimir_get_turn, set_turns_log_path
+    from mimir.tools.extra import _TURN_STATE, get_turn
 
     log_path = tmp_path / "turns.jsonl"
     log_path.write_text(json.dumps({
@@ -7349,27 +7341,24 @@ def test_get_turn_alias_returns_same_record(tmp_path) -> None:
         "trigger": "user_message",
         "output": "hello",
         "input": "stripped",
+        "usage": {"input_tokens": 10},
+        "saga_atom_ids": ["a1"],
     }) + "\n")
-    set_turns_log_path(log_path)
+    monkeypatch.setitem(_TURN_STATE, "turns_log_path", log_path)
 
-    out_canonical = mimir_get_turn.invoke({"turn_id": "abc123"})
-    out_alias = get_turn.invoke({"turn_id": "abc123"})
-    assert out_canonical == out_alias
-    parsed = json.loads(out_canonical)
+    parsed = json.loads(get_turn.invoke({"turn_id": "abc123"}))
     assert parsed["turn_id"] == "abc123"
-    # ``input`` is stripped per the get_turn contract — the alias
-    # must preserve that.
-    assert "input" not in parsed
+    assert {"input", "usage", "saga_atom_ids"}.isdisjoint(parsed)
 
 
-def test_all_mimir_tools_includes_both_names(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_all_mimir_tools_exposes_one_turn_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     from mimir.tools import all_mimir_tools
 
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:foo")
     names = {t.name for t in all_mimir_tools()}
     assert "approve_declassification" in names
     assert "clear_ingest_taint" not in names
-    assert "mimir_get_turn" in names
+    assert "mimir_get_turn" not in names
     assert "get_turn" in names
 
 
@@ -7585,7 +7574,6 @@ async def test_converted_tool_failure_is_accounted_from_typed_status(
         "fetch_url": web.fetch_url,
         "bash_job_output": shell_async.bash_job_output,
         "shell_exec": extra.shell_exec,
-        "mimir_get_turn": extra.mimir_get_turn,
     }
     request = _make_request(tool_name, f"typed-{tool_name}", args=arguments)
     selected = load_plugins(enable="cultivate").policy if tool_name == "worklink_run" else None
@@ -7666,7 +7654,7 @@ async def test_converted_tool_error_accounting_does_not_depend_on_message_text(
         ("fetch_url", "url is required."),
         ("bash_job_output", "unknown job_id: missing"),
         ("shell_exec", "exit=1"),
-        ("mimir_get_turn", "get_turn failed: unavailable"),
+        ("get_turn", "get_turn failed: unavailable"),
     ],
 )
 def test_converted_tool_prose_is_not_classified_as_error(

@@ -180,12 +180,9 @@ class WorklinkDefaults:
     # chainlink #825: epic claim retry budget (whole-run attempts). Debugging
     # epics legitimately need more headroom than production ones.
     max_claim_attempts: int = DEFAULT_MAX_CLAIM_ATTEMPTS
-    reviewer_backend: str | None = None
     tiered_review: TieredReviewConfig = field(default_factory=TieredReviewConfig)
 
     def __post_init__(self) -> None:
-        if self.reviewer_backend is None:
-            object.__setattr__(self, "reviewer_backend", self.backend)
         self.validate()
 
     def validate(self) -> None:
@@ -417,7 +414,6 @@ class WorklinkConfig:
                 defaults_data.get("max_claim_attempts"),
                 default=WorklinkDefaults.max_claim_attempts,
             ),
-            reviewer_backend=str(defaults_data.get("reviewer_backend", backend_name)),
             tiered_review=_parse_tiered_review_config(defaults_data.get("tiered_review")),
         )
         repository = data.get("repository")
