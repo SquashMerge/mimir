@@ -1128,7 +1128,8 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
 
 
 async def _ended_with_previous_daemon(client: OpenCodeDaemonClient, path: Path, *, session_id: str,
-                                      request_generation: str, current_generation: object) -> bool:
+                                      request_generation: str | None, current_generation: object,
+                                      operator_attested_restart: bool = False) -> bool:
     """Whether a retained session provably ended when its daemon was replaced.
 
     The daemon's state directory is not persistent: a container restart removes
@@ -1137,20 +1138,22 @@ async def _ended_with_previous_daemon(client: OpenCodeDaemonClient, path: Path, 
     to recover, so every observe, cancel and release used to fail closed forever.
     It ended with its daemon only if all three hold: no controller record and no
     retirement witness exists; the current daemon's launch generation differs
-    from the run's; and the current daemon reports the session absent (404).
-    Anything else, including a daemon error, keeps today's fail-closed path.
+    from the run's (or the operator attests a restart for a legacy record);
+    and the current daemon reports the session absent (404).
     """
     retired = path.with_name(f"{path.stem}.{session_id}.retired.json")
     if path.exists() or retired.exists():
         return False
     if not isinstance(current_generation, str) or not current_generation or current_generation == request_generation:
         return False
+    if request_generation is None and not operator_attested_restart:
+        return False
     return not await client.session_exists(session_id)
 
 
 async def _executor_operation(request: dict) -> dict:
     from .daemon_config import DAEMON_ROOT
-    from .daemon_health import load_api
+    from .daemon_health import load_api, validate_generation
     from .daemon_service import RuntimePaths, read_json
     from .identities import assert_worklink_identity, get_identities
 
@@ -1222,10 +1225,21 @@ async def _executor_operation(request: dict) -> dict:
                 )
                 return {"opencode_session_id": controller.record.opencode_session_id}
             launch = read_json(paths.daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
+            require_daemon_exit = request.get("require_daemon_exit") is True
+            ended = await _ended_with_previous_daemon(
+                client, path, session_id=request["opencode_session_id"],
+                request_generation=request["generation"], current_generation=launch.get("launch_generation"),
+                operator_attested_restart=require_daemon_exit,
+            )
+            proof = {}
+            if require_daemon_exit:
+                if not ended:
+                    return {"daemon_generation": None}
+                if request["generation"] is not None:
+                    validate_generation(request["generation"])
+                proof = {"daemon_generation": validate_generation(launch.get("launch_generation"))}
             controller = None
-            if not await _ended_with_previous_daemon(
-                    client, path, session_id=request["opencode_session_id"],
-                    request_generation=request["generation"], current_generation=launch.get("launch_generation")):
+            if not ended:
                 controller = SessionController.recover_owned(
                     client, path, session_id=request["opencode_session_id"],
                     generation=request["generation"], checkout=checkout)
@@ -1242,7 +1256,7 @@ async def _executor_operation(request: dict) -> dict:
                         # that retirement witness, never a live session.
                         record = ControllerRecord(
                             1, str(uuid.uuid4()), request["issue"], request["attempt"], "epic",
-                            request["opencode_session_id"], request["generation"], str(checkout),
+                            request["opencode_session_id"], request["generation"] or proof["daemon_generation"], str(checkout),
                             info.st_dev, info.st_ino, 0, 0, [], None, "created", "interrupted",
                             True, "verified", int(time.time() * 1000) + 86400000,
                             factory_run_id=request["factory_run_id"],
@@ -1252,7 +1266,7 @@ async def _executor_operation(request: dict) -> dict:
                         controller._record_path = path.with_name(
                             f"{path.stem}.{record.opencode_session_id}.retired.json")
                     elif request["op"] == "session_rearm":
-                        return {"recovery": "fresh"}
+                        return {"recovery": "fresh", **proof}
                     else:
                         raise DaemonClientError(
                             "retained_already_released: use rearm-session --sync-base"
@@ -1260,8 +1274,9 @@ async def _executor_operation(request: dict) -> dict:
                 if request.get("sync_base") is True and request["op"] == "session_rearm":
                     if (controller.record.factory_run_id or f"chainlink-{request['issue']}") != request["factory_run_id"]:
                         raise DaemonClientError("base_sync_binding_invalid")
-                return await controller.recover_epic(issue=request["issue"], attempt=request["attempt"],
-                                                     action=request["op"], sync_base=request.get("sync_base") is True)
+                recovery = await controller.recover_epic(issue=request["issue"], attempt=request["attempt"],
+                                                         action=request["op"], sync_base=request.get("sync_base") is True)
+                return {**recovery, **proof}
             if request["op"] == "session_tree_activity":
                 if controller is None:
                     raise ValueError("session activity unavailable after daemon replacement")

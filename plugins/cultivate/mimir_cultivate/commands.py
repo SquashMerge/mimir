@@ -114,10 +114,15 @@ def add_argparse(
         recovery_p.add_argument("--home", type=Path, default=None)
         if action in {"resume-session", "rearm-session"}:
             recovery_p.add_argument(
+                "--daemon-restarted", action="store_true",
+                help="Attest a restart for a legacy record without a daemon generation; "
+                     "the current daemon must confirm the old session is absent.",
+            )
+            recovery_p.add_argument(
                 "--sync-base", action="store_true",
                 help=("Perform a contained base sync before enabling a fresh driver on the same run "
                       "and attempt (retired sessions only)." if action == "rearm-session" else
-                      "Perform a contained operator base sync before resuming the live retained run."),
+                      "Perform a contained operator base sync before resuming the retained run."),
             )
 
     recover_runtime_p = worklink_sub.add_parser(
@@ -617,6 +622,7 @@ def _require_no_active_claim(
 def _recover_session(args: argparse.Namespace) -> int:
     import asyncio
     from contextlib import nullcontext
+    from dataclasses import replace
     from mimir.event_logger import init_logger
     from .worklink.autonomy import chainlink_bin
     from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
@@ -626,6 +632,7 @@ def _recover_session(args: argparse.Namespace) -> int:
     )
     from .worklink.factory_state import (
         factory_issue_resource_lock, factory_process_is_verified_dead, load_factory_records_for_issue,
+        save_factory_record,
     )
     from .worklink.factory_intake import admitted_source_run
     from .worklink.identities import get_identities
@@ -652,12 +659,12 @@ def _recover_session(args: argparse.Namespace) -> int:
                 args.issue_id, run, binary, allow_worklink_claim=recovering,
             )
             records = load_factory_records_for_issue(home, args.issue_id)
-            if retained_claim is not None and any(
-                not factory_process_is_verified_dead(record, allow_missing_start_ticks=True)
-                for record in records
-            ):
-                raise ValueError("issue has an active claim")
             if len(records) != 1:
+                if retained_claim is not None and any(
+                    not factory_process_is_verified_dead(record, allow_missing_start_ticks=True)
+                    for record in records
+                ):
+                    raise ValueError("issue has an active claim")
                 raise ValueError("retained_epic_driver_unavailable")
             record = records[0]
             if record.issue_id != args.issue_id or record.attempt != args.attempt:
@@ -678,21 +685,44 @@ def _recover_session(args: argparse.Namespace) -> int:
             operation_name = {"resume-session": "session_resume", "rearm-session": "session_rearm",
                               "release-session": "session_release_quiescent"}[args.worklink_action]
             sync_base = getattr(args, "sync_base", False)
+            restart_generation = record.reaped_by_daemon_generation
+            evidence = None
+            if recovering and (
+                not factory_process_is_verified_dead(record) or (restart_generation is not None and sync_base)
+            ):
+                # A vanished session cannot take a resume prompt. Both commands
+                # queue fresh-driver recovery once the executor proves its exit.
+                legacy = record.handle.launch_generation is None
+                if legacy and restart_generation is None and not getattr(args, "daemon_restarted", False):
+                    raise ValueError("legacy daemon generation unknown; --daemon-restarted is required")
+                restart_generation, evidence = asyncio.run(client.session_rearm_after_restart(
+                    record.handle, sync_base_run_id=record.run_id if sync_base else None,
+                ))
+                if restart_generation is None:
+                    if retained_claim is not None:
+                        raise ValueError("issue has an active claim (daemon restart quiescence unverified)")
+                    if legacy:
+                        raise ValueError("legacy daemon session absence unverified")
+            if restart_generation is None or not recovering:
+                if sync_base:
+                    evidence = asyncio.run(
+                        client.session_rearm_sync_base(record.handle, run_id=record.run_id)
+                        if args.worklink_action == "rearm-session"
+                        else client.session_resume(record.handle, sync_base=True))
+                else:
+                    asyncio.run(getattr(client, operation_name)(record.handle))
             if sync_base:
                 from mimir._atomic import atomic_write_json
 
-                evidence = asyncio.run(
-                    client.session_rearm_sync_base(record.handle, run_id=record.run_id)
-                    if args.worklink_action == "rearm-session"
-                    else client.session_resume(record.handle, sync_base=True))
                 atomic_write_json(
                     home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}-base-sync.json",
                     {"issue_id": args.issue_id, "attempt": args.attempt, "run_id": record.run_id,
                      **evidence},
                 )
-            else:
-                asyncio.run(getattr(client, operation_name)(record.handle))
             if recovering:
+                if restart_generation is not None and restart_generation != record.reaped_by_daemon_generation:
+                    record = replace(record, children_reaped=True, reaped_by_daemon_generation=restart_generation)
+                    save_factory_record(home, record)
                 if retained_claim is not None:
                     init_logger(home / "logs/events.jsonl", session_id=f"worklink-recover-{args.issue_id}")
                     claims = ChainlinkClaims(

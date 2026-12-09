@@ -529,6 +529,38 @@ class WorkerClient:
             raise RuntimeError("retained_recovery_unverified")
         return response["base_sync"]
 
+    async def session_rearm_after_restart(
+        self, handle: LaunchHandle, *, sync_base_run_id: str | None = None,
+    ) -> tuple[str | None, dict[str, str] | None]:
+        """Require daemon-exit proof; never reattach to or act on a live session."""
+        from .daemon_health import validate_generation
+        from .factory_intake import valid_run_id
+
+        if (handle.substrate != "opencode_daemon" or handle.identifier != handle.opencode_session_id
+                or sync_base_run_id is not None and not valid_run_id(sync_base_run_id)):
+            raise ValueError("invalid daemon session handle or factory run")
+        payload: dict[str, object] = {
+            "generation": handle.launch_generation, "opencode_session_id": handle.opencode_session_id,
+            "require_daemon_exit": True,
+        }
+        if sync_base_run_id is not None:
+            payload.update(sync_base=True, factory_run_id=sync_base_run_id)
+        response = await self._session_rpc("session_rearm", payload)
+        if response == {"daemon_generation": None}:
+            return None, None
+        generation = validate_generation(response.pop("daemon_generation", None))
+        if response.pop("recovery", None) != "fresh":
+            raise RuntimeError("retained_recovery_unverified")
+        if sync_base_run_id is None and not response:
+            return generation, None
+        base_sync = response.get("base_sync")
+        if (sync_base_run_id is None or response.keys() != {"base_sync"} or not isinstance(base_sync, dict)
+                or base_sync.keys() != {"merge_commit", "branch_point"}
+                or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None
+                       for value in base_sync.values())):
+            raise RuntimeError("retained_recovery_unverified")
+        return generation, base_sync
+
     async def session_release_quiescent(self, handle: LaunchHandle) -> None:
         if await self._session_handle_rpc("session_release_quiescent", handle) != {"released": True}:
             raise RuntimeError("retained_release_unverified")

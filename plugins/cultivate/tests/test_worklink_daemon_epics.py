@@ -1144,12 +1144,13 @@ async def test_running_factory_reattaches_same_host_without_input(tmp_path, monk
 
 
 @pytest.mark.parametrize("recovery", ["fresh", "live", "shell", "pending-resume", "release", "resume",
-                                    "parked-resume", "unavailable", "form"])
+                                    "parked-resume", "unavailable", "form", "daemon-restarted"])
 async def test_rearmed_retained_epic_recovers_through_real_orchestrator(tmp_path, monkeypatch, recovery):
     from mimir_cultivate.worklink import orchestrator
 
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         spec, boundary, compute, old, record = await admit(tmp_path, daemon, client)
+        fresh_driver = recovery in {"fresh", "release", "daemon-restarted"}
         if recovery != "live":
             daemon.finish(old.identifier, outcome="interrupted")
         boundary.finish = False
@@ -1172,6 +1173,15 @@ async def test_rearmed_retained_epic_recovers_through_real_orchestrator(tmp_path
         elif recovery == "form":
             child = daemon.child_session(old.identifier, record.sandbox)
             daemon.question(child)
+        elif recovery == "daemon-restarted":
+            record = replace(record, children_reaped=True, handle=replace(old, launch_generation=None),
+                             reaped_by_daemon_generation="a2bc2de4-3c5d-4c1f-adcc-15a4dfd4ab1a")
+            await boundary.controller.release()
+
+            async def rearm(_handle):
+                pytest.fail("fresh recovery must use persisted daemon-exit proof")
+
+            monkeypatch.setattr(compute, "rearm_session", rearm)
         sentinel = Path(record.sandbox) / "retained-work"
         sentinel.write_text("saved run work")
         monkeypatch.setattr(orchestrator, "_verify_factory_recovery_binding", lambda **kw: Path(record.sandbox))
@@ -1194,7 +1204,9 @@ async def test_rearmed_retained_epic_recovers_through_real_orchestrator(tmp_path
             saved = kwargs["factory_record"]
             assert saved.run_id == record.run_id and saved.sandbox == record.sandbox
             assert saved.branch == record.branch and sentinel.read_text() == "saved run work"
-            assert (saved.opencode_session_id != old.identifier) == (recovery in {"fresh", "release"})
+            assert (saved.opencode_session_id != old.identifier) is fresh_driver
+            assert saved.reaped_by_daemon_generation is None
+            assert saved.handle.launch_generation == boundary.controller.record.launch_generation
             return WorklinkRunResult(2125, 2, "supervising")
         monkeypatch.setattr(WorklinkRunner, "_supervise_factory_070", supervise)
         invocation = WorklinkRunner(home=tmp_path, repo=Path(record.sandbox))._recover_factory_070(
@@ -1212,7 +1224,7 @@ async def test_rearmed_retained_epic_recovers_through_real_orchestrator(tmp_path
             return
         result = await invocation
         assert result.status == "supervising"
-        assert boundary.create_calls == (2 if recovery in {"fresh", "release"} else 1)
+        assert boundary.create_calls == (2 if fresh_driver else 1)
         prompts = [body for method, route, _, body in daemon.requests if method == "POST" and route.endswith("/prompt")]
         assert len(prompts) == (1 if recovery in {"resume", "parked-resume"} else 0)
         if prompts:
