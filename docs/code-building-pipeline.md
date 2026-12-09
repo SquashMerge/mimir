@@ -326,11 +326,25 @@ such guarantee for an attempt admitted before publication is recorded, or a PR
 created just before a crash loses its evidence. Those cases require publication
 coordination/idempotency, not a larger default TTL.
 
-The leaf claim budget is three charged attempts in the current runtime. The
-parsed `defaults.max_claim_attempts` key is compatibility-only and does not
-change that budget. At exhaustion the leaf receives `worklink:blocked`. After
-fixing an infrastructure failure that unfairly consumed attempts, an operator
-may post:
+The default Worklink claim budget is three charged attempts. At exhaustion the
+leaf receives `worklink:blocked`. After fixing the underlying failure, an
+operator can grant the next claim attempt to an exhausted plain leaf or
+`worklink:epic` leaf:
+
+```bash
+mimir worklink grant-attempt <issue-id> --reason "<why one more attempt is warranted>" --home <home>
+```
+
+The issue must have no `worklink:in-progress` label and no active claim or
+controller. Any retained factory driver must be verified dead; archived records
+are outside dispatch. Granting leaves labels, incidents, and retained factory
+state in place. Re-arm explicitly after the grant. Use the existing
+`rearm-session` or `resume-session` procedure for retained epic sessions as
+appropriate; the same epic dispatch rules govern reattachment or a fresh start.
+This credit is for the outer Worklink claim. The factory's `grant-retry` and
+`grant-remediation` commands manage separate slice retry and remediation budgets.
+
+If the prior attempts should all be forgiven, an operator may instead post:
 
 ```bash
 chainlink issue comment <issue-id> 'WORKLINK_CLAIM_RESET {"reason": "<why prior attempts should be forgiven>"}'

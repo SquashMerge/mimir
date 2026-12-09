@@ -659,18 +659,19 @@ To migrate existing hand edits:
 ### Granting one leaf another attempt
 
 Prefer a per-leaf grant over increasing deployment-wide `max_claim_attempts`
-when only one exhausted leaf needs another try:
+when only one exhausted plain leaf or `worklink:epic` leaf needs another try:
 
 ```bash
 mimir worklink grant-attempt 1131 --reason "Infrastructure fault consumed the last attempt" --home /path/to/home
 ```
 
-The command refuses running leaves (including active claims/controllers or
-uncertain retained-worker liveness), epics, and leaves that still have an
-ordinary or already-granted attempt available. Each successful invocation
-authorizes exactly the next claim ordinal for that leaf, even if historical
-usage already exceeds today's configured limit. Once used, another invocation
-can grant one more. Grants do not raise the global limit or reset history.
+The command refuses leaves labelled `worklink:in-progress`, issues with active
+claims or controllers, and leaves with an ordinary or already-granted attempt
+available. Any retained factory driver for an epic must be verified dead;
+archived records do not hold up a grant. Each successful invocation authorizes
+exactly the next claim ordinal for that leaf, even if historical usage already
+exceeds today's configured limit. Once used, another invocation can grant one
+more. Grants do not raise the global limit or reset history.
 
 Every grant records the reason and a shared grant ID in a durable
 `worklink_attempt_granted` event and a `WORKLINK_ATTEMPT_GRANTED` Chainlink
@@ -682,7 +683,10 @@ unused grants from the old generation.
 
 Granting changes no labels, retained state, or incident holds. Resolve the
 underlying fault, clear any incident through the existing operator recovery
-procedure, and re-promote the leaf to `worklink:ready` when appropriate.
+procedure, and re-arm explicitly. For a retained epic session, follow the
+existing `rearm-session` or `resume-session` procedure as appropriate. A Worklink
+grant covers a claim attempt only; the factory's `grant-retry` and
+`grant-remediation` commands manage the run's own slice and remediation budgets.
 
 ### Repository Inventory
 

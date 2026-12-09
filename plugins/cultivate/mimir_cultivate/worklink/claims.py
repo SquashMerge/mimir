@@ -28,7 +28,8 @@ from .control import _claim_mutex, operator_stop_requested
 from .dispatch_failures import _find_latest_evidence_file_for_issue, record_leaf_transition_best_effort
 from .factory_state import (
     FactoryRecordError, FactoryRunRecord, _require_safe_directory,
-    factory_issue_resource_lock, load_factory_record, load_factory_records_for_issue,
+    factory_issue_resource_lock, factory_process_is_verified_dead,
+    load_factory_record, load_factory_records_for_issue,
     _read_factory_record_path,
 )
 from .run_state import ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
@@ -519,6 +520,14 @@ def _lock_issue_id(lock: dict[str, Any]) -> int | None:
         except (TypeError, ValueError):
             continue
     return None
+
+
+def _require_factory_quiescent(
+    home: Path, issue_id: int, *, allow_missing_start_ticks: bool,
+) -> None:
+    for record in load_factory_records_for_issue(home, issue_id):
+        if not factory_process_is_verified_dead(record, allow_missing_start_ticks=allow_missing_start_ticks):
+            raise ValueError("issue has an active factory run (or run liveness is unknown)")
 
 
 class ChainlinkClaims:
@@ -1476,8 +1485,9 @@ class ChainlinkClaims:
         return tuple(payload["attempts"]) if payload["generation"] == generation else ()
 
     def grant_attempt(self, issue_id: int, *, reason: str) -> int:
-        """Grant one credit after the operator CLI serializes and proves quiescence.
+        """Grant one credit under the operator CLI's issue lease and claim mutex.
 
+        The CLI checks leaf process state and requires the claim lock to be absent.
         Activation is last: neither an unaudited grant nor a bare Chainlink
         comment changes admission. Audit failures leave the budget unchanged.
         """
@@ -1487,8 +1497,12 @@ class ChainlinkClaims:
             raise ValueError("a positive issue id and non-empty reason are required")
         comments = self._issue_comments(issue_id, strict=True)
         labels = self._issue_labels(issue_id, strict=True)
-        if WORKLINK_EPIC_LABEL in labels or "worklink:in-progress" in labels:
+        if "worklink:in-progress" in labels:
             raise ValueError("grant-attempt requires a non-running leaf")
+        # Epic recovery requires the standard proof, without the legacy cleanup exception.
+        _require_factory_quiescent(
+            self.home_path, issue_id, allow_missing_start_ticks=WORKLINK_EPIC_LABEL not in labels,
+        )
         budget = self.attempt_budget(comments)
         attempt = self.next_attempt(comments)
         grants = self._attempt_grants(self.home_path, issue_id, budget.generation)
