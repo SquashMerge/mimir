@@ -1966,6 +1966,8 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         expected |= {"sync_base"}
         if request["op"] == "session_rearm":
             expected |= {"factory_run_id"}
+    elif request["op"] == "session_rearm" and "reattach_timeout_s" in request:
+        expected |= {"reattach_timeout_s"}
     observe = request["op"] == "session_observe"
     if observe:
         expected |= {"stdout_limit"}

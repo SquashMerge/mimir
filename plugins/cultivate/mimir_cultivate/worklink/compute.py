@@ -216,7 +216,9 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
         return await self._client.session_recover_admission(generation)
 
     async def rearm_session(self, handle: LaunchHandle) -> str:
-        return await self._client.session_rearm(handle)
+        from .backends.registry import factory_run_timeout_s
+
+        return await self._client.session_rearm(handle, reattach_timeout_s=factory_run_timeout_s())
 
     def bind_retained_checkout(self, checkout: Path, *, issue_id: int, attempt: int) -> None:
         """Bind a new controller to retained correlation without admitting input."""

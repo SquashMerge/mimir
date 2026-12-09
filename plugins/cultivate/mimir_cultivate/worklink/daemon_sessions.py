@@ -148,6 +148,7 @@ class ControllerRecord:
     job_edit_signature: str = ""
     job_log_signature: str = ""
     job_service_failure: str | None = None
+    operator_reattach_pending: bool = False
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -157,6 +158,8 @@ class ControllerRecord:
             raise ValueError("invalid factory run identity")
         if self.operator_resume not in {"none", "dispatching", "admitted"}:
             raise ValueError("invalid operator resume state")
+        if type(self.operator_reattach_pending) is not bool:
+            raise ValueError("invalid operator reattach state")
         if self.operator_base_sync not in {"none", "dispatching", "synced"}:
             raise ValueError("invalid operator base sync state")
         if (not isinstance(self.operation_id, str)
@@ -976,8 +979,34 @@ class SessionController:
         finally:
             self._cancelling = False
 
-    async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False) -> dict:
+    def _reattach_epic(self, *, operator_rearm: bool, timeout_s: float | None,
+                       continued: bool = False) -> dict[str, str]:
+        decision = {"recovery": "continued" if continued else "reattach"}
+        if operator_rearm:
+            # A pending resume already carries operator intent. Leave it for
+            # dispatch to consume so the resume's interim deadline is replaced.
+            if not continued:
+                self._persist(operator_reattach_pending=True)
+            return decision
+
+        changes: dict[str, object] = {}
+        if continued:
+            changes["operator_resume"] = "none"
+        if timeout_s is not None and (self.record.operator_reattach_pending or continued):
+            # Start the new budget at dispatch, not while the issue waits
+            # to be claimed. A live reattach may already have a later deadline.
+            fresh = int((time.time() + timeout_s) * 1000)
+            changes["deadline_at_ms"] = fresh if continued else max(self.record.deadline_at_ms, fresh)
+            changes["operator_reattach_pending"] = False
+        if changes:
+            self._persist(**changes)
+        return decision
+
+    async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False,
+                           operator_rearm: bool = False, reattach_timeout_s: float | None = None) -> dict:
         self.require_attempt(issue, attempt)
+        if reattach_timeout_s is not None and (not _number(reattach_timeout_s) or reattach_timeout_s <= 0):
+            raise ValueError("invalid epic reattach timeout")
         if action == "session_rearm" and sync_base:
             return await self._sync_retired_base()
         if action == "session_rearm" and self._retired:
@@ -986,8 +1015,7 @@ class SessionController:
             raise DaemonClientError("retained_already_released: use rearm-session --sync-base")
         # A dispatched resume is never replayed, including after a lost ACK.
         if action == "session_rearm" and self.record.operator_resume != "none":
-            self._persist(operator_resume="none")
-            return {"recovery": "continued"}
+            return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
         if action == "session_resume" and self.record.operator_resume != "none":
             raise DaemonClientError("retained_resume_already_dispatched")
         try:
@@ -995,11 +1023,11 @@ class SessionController:
         except DaemonClientError as exc:
             if action == "session_rearm" and exc.reason in {
                     "retained_running_shells", "retained_pending_resume", "retained_pending_input"}:
-                return {"recovery": "reattach"}
+                return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
             raise
         if reason:
             if action == "session_rearm":
-                return {"recovery": "reattach"}
+                return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
             raise DaemonClientError(reason)
         if action == "session_resume":
             from .session_base_sync import require_retained_checkout_access
@@ -1260,8 +1288,12 @@ async def _executor_operation(request: dict) -> dict:
                 if request.get("sync_base") is True and request["op"] == "session_rearm":
                     if (controller.record.factory_run_id or f"chainlink-{request['issue']}") != request["factory_run_id"]:
                         raise DaemonClientError("base_sync_binding_invalid")
-                return await controller.recover_epic(issue=request["issue"], attempt=request["attempt"],
-                                                     action=request["op"], sync_base=request.get("sync_base") is True)
+                return await controller.recover_epic(
+                    issue=request["issue"], attempt=request["attempt"], action=request["op"],
+                    sync_base=request.get("sync_base") is True,
+                    operator_rearm=request["op"] == "session_rearm" and "reattach_timeout_s" not in request,
+                    reattach_timeout_s=request.get("reattach_timeout_s"),
+                )
             if request["op"] == "session_tree_activity":
                 if controller is None:
                     raise ValueError("session activity unavailable after daemon replacement")

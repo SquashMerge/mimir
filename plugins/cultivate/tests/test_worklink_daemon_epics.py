@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -79,8 +80,9 @@ class EpicBoundary:
     async def session_release(self, handle):
         await self.controller.release()
 
-    async def session_rearm(self, handle):
-        return (await self.controller.recover_epic(issue=2125, attempt=1, action="session_rearm"))["recovery"]
+    async def session_rearm(self, handle, *, reattach_timeout_s):
+        return (await self.controller.recover_epic(issue=2125, attempt=1, action="session_rearm",
+                                                   reattach_timeout_s=reattach_timeout_s))["recovery"]
 
 
 async def admit(tmp_path, daemon, client):
@@ -201,19 +203,102 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ca
         assert load_factory_record(tmp_path, record.run_id) == record
 
 
+@pytest.mark.parametrize(("operator", "old_budget", "new_budget"), [
+    ("rearm", -1, 90),
+    ("rearm", 30, 90),
+    ("rearm", 180, 180),
+    ("resume", -1, 90),
+    ("resume-then-rearm", -1, 90),
+    (None, 30, 30),
+])
+async def test_epic_reattach_deadline_at_dispatch(tmp_path, monkeypatch, operator, old_budget, new_budget):
+    from mimir_cultivate.worklink import daemon_sessions
+
+    clock = [1000.0]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    monkeypatch.setenv("MIMIR_FACTORY_RUN_TIMEOUT_S", "90")
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        _, boundary, _, handle, record = await admit(tmp_path, daemon, client)
+        peer = wire_retained_executor(tmp_path, monkeypatch, daemon, boundary)
+        compute = OpenCodeDaemonComputeBackend(client=peer)
+        controller = boundary.controller
+        dispatch_at = clock[0] + 120
+        deadline_base = clock[0] if old_budget < 0 else dispatch_at
+        controller._persist(deadline_at_ms=int((deadline_base + old_budget) * 1000))
+        sid = handle.identifier
+        if operator == "rearm":
+            daemon.finish(sid, outcome="interrupted")
+            shell = daemon.start_shell(sid, record.sandbox)
+            daemon.shells[shell]["status"] = "exited"
+            item = daemon.enqueue_synthetic(sid, shell)
+            assert await peer.session_rearm(handle) == "reattach"
+            daemon.deliver(sid, item["id"])
+        elif operator is not None:
+            daemon.finish(sid, outcome="interrupted")
+            await peer.session_resume(handle)
+            if operator == "resume-then-rearm":
+                assert await peer.session_rearm(handle) == "continued"
+
+        clock[0] = dispatch_at
+        expected_recovery = "continued" if operator in {"resume", "resume-then-rearm"} else "reattach"
+        assert await compute.rearm_session(handle) == expected_recovery
+        recovered = SessionController.recover(client, controller.path, generation=handle.launch_generation,
+                                              checkout=boundary.checkout)
+        outcome = await recovered.observe()
+        assert outcome.execution_state == "started" and outcome.error is None
+        assert recovered.record.deadline_at_ms == int((dispatch_at + new_budget) * 1000)
+
+        # A second automatic probe cannot spend the same authorization again.
+        clock[0] += new_budget - 1
+        assert await compute.rearm_session(handle) == "reattach"
+        assert json.loads(controller.path.read_bytes())["deadline_at_ms"] == recovered.record.deadline_at_ms
+        clock[0] += 1
+        daemon.finish(sid)
+        assert (await recovered.observe()).error.type == "timeout"
+
+
+@pytest.mark.parametrize(("invalid", "error"), [
+    ("marker", "invalid operator reattach state"),
+    ("timeout", "invalid epic reattach timeout"),
+])
+async def test_epic_reattach_refuses_invalid_deadline_authorization(tmp_path, monkeypatch, invalid, error):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        _, boundary, _, handle, _ = await admit(tmp_path, daemon, client)
+        peer = wire_retained_executor(tmp_path, monkeypatch, daemon, boundary)
+        path = boundary.controller.path
+        timeout = 90
+        if invalid == "marker":
+            record = json.loads(path.read_bytes())
+            record["operator_reattach_pending"] = "false"
+            path.write_text(json.dumps(record))
+        else:
+            assert await peer.session_rearm(handle) == "reattach"
+            timeout = -1
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match=error):
+            await peer.session_rearm(handle, reattach_timeout_s=timeout)
+        assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("live", [False, True])
 async def test_conflict_admission_freshens_only_dead_owned_epic(tmp_path, monkeypatch, live):
-    from mimir_cultivate.worklink import daemon_gate
+    from mimir_cultivate.worklink import daemon_gate, daemon_sessions
     from mimir_cultivate.worklink.backends.base import SessionAdmissionError
+
+    clock = [1000.0]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         spec, boundary, _, old, record = await admit(tmp_path, daemon, client)
         peer = wire_retained_executor(tmp_path, monkeypatch, daemon, boundary)
         retained_path = boundary.controller.path
         retired_path = retained_path.with_name(f"{retained_path.stem}.{old.identifier}.retired.json")
         assert json.loads(retained_path.read_text())["opencode_session_id"] == old.identifier
+        old_deadline = json.loads(retained_path.read_text())["deadline_at_ms"]
+        assert old_deadline == 1030000
         assert not retired_path.exists()
         monkeypatch.setattr(daemon_gate, "prepare_daemon_health",
                             lambda env: {"ok": True, "launch_generation": "epic-generation"})
+        clock[0] += 10
         if not live:
             daemon.finish(old.identifier, outcome="interrupted")
         if live:
@@ -221,6 +306,7 @@ async def test_conflict_admission_freshens_only_dead_owned_epic(tmp_path, monkey
                 await peer.session_create(spec.session_request, timeout_s=30)
             assert error.value.handle.identifier == old.identifier
             assert json.loads(retained_path.read_text())["opencode_session_id"] == old.identifier
+            assert json.loads(retained_path.read_text())["deadline_at_ms"] == old_deadline
             assert not retired_path.exists()
         else:
             # Exercise session_create's retained-record conflict branch, not the
@@ -228,11 +314,13 @@ async def test_conflict_admission_freshens_only_dead_owned_epic(tmp_path, monkey
             fresh = await peer.session_create(spec.session_request, timeout_s=30)
             assert fresh.identifier == fresh.opencode_session_id != old.identifier
             assert json.loads(retained_path.read_text())["opencode_session_id"] == fresh.identifier
+            assert json.loads(retained_path.read_text())["deadline_at_ms"] == 1040000
             retired = json.loads(retired_path.read_text())
             assert retired["opencode_session_id"] == old.identifier
             assert retired["cancellation_state"] == "verified"
             assert retired["issue_id"] == record.issue_id
             assert retired["attempt"] == record.attempt
+            assert retired["deadline_at_ms"] == old_deadline
         assert len([1 for method, route, _, _ in daemon.requests if method == "POST" and route == "/api/session"]) == (1 if live else 2)
         assert load_factory_record(tmp_path, record.run_id) == record
 
