@@ -574,7 +574,7 @@ def test_ci_yield_does_not_qualify_different_pr(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.parametrize("defect", [
-    "not_merged", "head", "missing_outcome", "unrelated_outcome", "gate", "other_label", "competing_label",
+    "not_merged", "head", "missing_outcome", "unrelated_outcome", "review_ready", "gate", "other_label", "competing_label",
 ])
 def test_ci_phase_merge_refuses_unqualified_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str,
@@ -590,6 +590,8 @@ def test_ci_phase_merge_refuses_unqualified_evidence(
         del payload["ci_outcome"]
     if defect == "unrelated_outcome":
         payload.update(ci_outcome="error", blocked_reason="Unrelated failure")
+    if defect == "review_ready":
+        payload["review_ready"] = True
     if defect == "gate":
         payload["gate_mode"] = "local"
     path.write_text(json.dumps(payload))

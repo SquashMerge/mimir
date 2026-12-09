@@ -12,8 +12,8 @@ import subprocess
 
 import pytest
 
-from mimir_cultivate.repository import RepositoryInventory
-from mimir_cultivate.worklink import ci_gate, control, orchestrator
+from mimir_cultivate.repository import RepositoryConfig, RepositoryInventory
+from mimir_cultivate.worklink import ci_gate, control, merge_closure, orchestrator
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
 from mimir_cultivate.worklink.backends.base import WorkOrder
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
@@ -513,6 +513,24 @@ def fake_job_logs(monkeypatch):
     monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"test failed in job log", ""))
 
 
+# Each case injects a forge state change, not a synthetic _CIMergeHandoff.
+_CI_MERGE_HANDOFF_CASES = {
+    "closed_during_ready_attestation": (
+        "pr_closed_or_merged", "CI PR is closed or merged during ready handoff",
+    ),
+    "merged_after_mark_ready": (
+        "pr_closed_or_merged", "CI PR is closed or merged while marking ready for review",
+    ),
+    "ready_timeline_unavailable": (
+        "ready_actor_unattested", "ready PR actor timeline unavailable",
+    ),
+    "merged_at_repair_snapshot": ("pr_closed_or_merged", "CI PR is closed or merged"),
+    "merged_during_repair_publication": (
+        "pr_closed_or_merged", "CI repair publication failed: CI PR is closed or merged",
+    ),
+}
+
+
 @pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests", "changes_requested"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
@@ -542,7 +560,11 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(orchestrator, "datetime", WallClock)
     monkeypatch.setattr(ci_gate, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
     monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
-    if scenario in ("starved", "starved_exhausted"):
+    handoff = _CI_MERGE_HANDOFF_CASES.get(scenario)
+    repair_handoff = scenario in {"merged_at_repair_snapshot", "merged_during_repair_publication"}
+    if handoff:
+        heads = {A: [check("failure" if repair_handoff else "success")]}
+    elif scenario in ("starved", "starved_exhausted"):
         heads = {A: [check("cancelled")]}
     elif scenario == "cancelled_repair":
         heads = {A: [check("cancelled")], B: [check("success")]}
@@ -559,11 +581,31 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         heads = {A: [{**check("failure"), "status": "in_progress", "conclusion": None}]}
     else:
         heads = {A: [check("success")], B: [check("success")]}
-    forge_type = StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
+    class HandoffForge(Forge):
+        def __call__(self, args, **kwargs):
+            response = super().__call__(args, **kwargs)
+            if args[:2] == ["gh", "api"] and "/timeline?" in args[-1]:
+                if scenario == "closed_during_ready_attestation":
+                    assert self.state == "OPEN"
+                    self.state = "CLOSED"
+                elif scenario == "ready_timeline_unavailable":
+                    return subprocess.CompletedProcess(args, 0, "[]", "")
+            if args[:3] == ["gh", "pr", "ready"] and scenario == "merged_after_mark_ready":
+                assert self.state == "OPEN"
+                self.state = "MERGED"
+            return response
+
+    forge_type = (
+        HandoffForge if handoff else
+        StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
+    )
     forge = forge_type(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
     if isinstance(forge, StarvationForge):
         forge.recover = scenario == "starved"
         forge.mixed = scenario == "mixed_starved"
+    if scenario in {"closed_during_ready_attestation", "ready_timeline_unavailable"}:
+        forge.ready = True  # Externally transitioned before the attestation read.
+        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
     events = []
     monkeypatch.setattr(orchestrator, "_log_event", lambda event, **fields: events.append((event, fields)))
     if scenario in ("starved", "starved_exhausted", "mixed_starved"):
@@ -626,6 +668,18 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         monkeypatch.setattr(orchestrator, "wait_for_ci", remote_wait)
         monkeypatch.setattr(claims, "try_acquire_ci_slot", acquire_slot)
 
+    if scenario == "merged_at_repair_snapshot":
+        acquire = claims.try_acquire_ci_slot
+
+        def merge_on_admission(record, *, cap):
+            assert forge.current[A] > 0  # The initial snapshot observed completed red CI.
+            admitted = acquire(record, cap=cap)
+            assert admitted
+            forge.state = "MERGED"
+            return admitted
+
+        monkeypatch.setattr(claims, "try_acquire_ci_slot", merge_on_admission)
+
     if ci_race:
         admission = claims.try_acquire_ci_slot
         def advancing_admission(record, *, cap):
@@ -685,6 +739,9 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             return LaunchHandle("local_subprocess", "42")
 
         async def wait(self, handle, timeout):
+            if scenario == "merged_during_repair_publication":
+                assert len(repair_prompts) == 1 and pushed == [A]
+                forge.state = "MERGED"
             return ComputeResult(0, "", "")
 
         async def cleanup(self, handle):
@@ -718,7 +775,18 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(orchestrator, "_with_head_sha", lambda value, *a, **kw: replace(value, evidence=replace(value.evidence, head_sha=B if len(pushed) > 1 else A)))
     monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: opened.append(kw.get("draft", False)) or PR)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
-    if scenario in ("builder_incomplete", "continued"):
+    terminal_writes = []
+    if handoff:
+        write_evidence = orchestrator._write_evidence
+
+        def capture_evidence(home, evidence, **kwargs):
+            path = write_evidence(home, evidence, **kwargs)
+            if evidence.status == "blocked":
+                terminal_writes.append(json.loads(path.read_text()))
+            return path
+
+        monkeypatch.setattr(orchestrator, "_write_evidence", capture_evidence)
+    if scenario in ("builder_incomplete", "continued", "merged_during_repair_publication"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
     if scenario in ("repair", "repair_slot", "exhausted", "trusted_repair", "cancelled_repair", "mixed_starved"):
         monkeypatch.setattr(orchestrator, "_persist_run_state", lambda *a, **kw: None)
@@ -746,8 +814,35 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
     assert opened == ([] if scenario == "quick_failure" else [scenario != "local"])
-    assert forge.ready is ((expected == "completed" and scenario != "local") or scenario == "untrusted_handoff")
+    if not handoff:
+        assert forge.ready is ((expected == "completed" and scenario != "local") or scenario == "untrusted_handoff")
     evidence = json.loads(result.evidence_path.read_text())
+    if handoff:
+        outcome, reason = handoff
+        assert reason in result.reason
+        assert evidence["status"] == "blocked" and evidence["ci_outcome"] == outcome
+        assert evidence["review_ready"] is False
+        # The first terminal write must qualify on its own if bookkeeping is interrupted.
+        assert terminal_writes
+        assert terminal_writes[0]["ci_outcome"] == outcome
+        assert terminal_writes[0]["review_ready"] is False
+        assert forge.ready_calls == (1 if scenario == "merged_after_mark_ready" else 0)
+        assert len(repair_prompts) == (1 if scenario == "merged_during_repair_publication" else 0)
+        assert pushed == [A]
+        assert forge.labels == {"worklink:blocked"}
+        issue_snapshot = merge_closure.IssueSnapshot(2050, "open", frozenset(forge.labels), (), None)
+        association = merge_closure.discover_associations(tmp_path, issue_snapshot)
+        assert association.ci_handoff_url == PR and association.ci_handoff_head == A
+        assert not association.ci_yielded
+        repository = RepositoryConfig("acme/widget", tmp_path, "rw", Spec.repo_url, "main")
+        merged_pr = merge_closure.PrSnapshot(
+            url=PR, slug="acme/widget", number=1, body=forge.body, state="merged", merged=True,
+            merged_at=started.isoformat(), merge_commit_sha="c" * 40,
+            base_slug="acme/widget", base_ref="main", head_sha=forge.head,
+        )
+        assert merge_closure._validate_qualification(
+            issue=issue_snapshot, pr=merged_pr, repository=repository, association=association,
+        ) is None
     if scenario == "changes_requested":
         from mimir_cultivate.worklink.ci_recovery import checkpoint_path
         from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
@@ -880,6 +975,12 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert len(opened) == 1 and forge.reruns == 2
         assert reconstructed == [True]
         monkeypatch.setattr(StarvationForge, "__call__", original_call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", _CI_MERGE_HANDOFF_CASES)
+async def test_ci_merge_handoff_reaches_merge_closure(tmp_path, monkeypatch, scenario):
+    await test_ci_publication_scenarios(tmp_path, monkeypatch, scenario)
 
 
 @pytest.mark.asyncio
