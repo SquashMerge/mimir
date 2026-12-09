@@ -110,11 +110,11 @@ request either capability.
    `pr_comments` as needed. Use `pr_file_content` for extended context at the
    verified PR head. Follow the review and submission guidance below.
 3. For your own PR, deliver findings with `pr_comment` and verify with
-   `pr_comments`; otherwise submit via `pr_submit_review` or `pr_inline_review_comment`, verify with
-   `pr_reviews`, and call `repo_cleanup(repository, pull_request)` when done to
+   `pr_comments`; otherwise submit via `pr_submit_review` or `pr_inline_review_comment`.
+   Call `repo_cleanup(repository, pull_request)` when done to
    revoke and remove the lease. Do not clean up before submission. When you
    delegate reading to a subagent, the subagent never calls `repo_cleanup`:
-   the parent turn submits, verifies, and then cleans up.
+   the parent turn submits and then cleans up.
 
 ### 1. Get PR context (CLI examples for interactive turns)
 
@@ -221,11 +221,8 @@ When you do fetch, do it **last**:
    multi-PR turn, finish and submit each such review before any fetch.
 2. On a poller turn, don't fetch. Submit `REQUEST_CHANGES` with the trusted
    findings, and name the upstream question that remains for the operator. Do
-   not use `COMMENTED` for this. A current-head `COMMENTED` review means "only
-   CI is outstanding", and the CI-completion follow-up approves it once checks
-   go green. That would approve the bump with the question still open. A
-   `REQUEST_CHANGES` review without the poller's CI-only marker is never
-   approved by that follow-up.
+   not use `COMMENTED` for this: green CI would leave the upstream question
+   unresolved.
 3. On an interactive turn, fetch. If a trust prompt follows, submit the pending
    review once the operator replies `trust`.
 
@@ -252,28 +249,24 @@ Write a review that covers:
 Approval is allowed only when the reviewed head has at least one check and
 every check run and commit status is complete and passing (`success`, `neutral`,
 or `skipped`). The submission tools enforce this on the exact head. While CI
-is pending, and CI is the only thing outstanding, submit `COMMENTED` with the
+is pending, absent, or unavailable, and CI is the only thing outstanding, submit `COMMENTED` with the
 code findings and withhold approval. Request changes immediately for blocking
 findings, or for any open review question that green CI would not settle (see
-3a). A `pr_checks_completed` event is a CI follow-up, not a fresh review: if
-the head is unchanged and CI green, approve without a full re-review; if red,
-request changes naming the failed checks, plus the first failing test when
-`pr_checks` already shows it. Do not read CI logs to find one. Infrastructure reruns are
-limited to one per head by the poller; after that, post a comment for the
-operator rather than requesting another rerun.
+3a). If CI has completed red, request changes naming the failed checks, plus
+the first failing test when `pr_checks` already shows it. Do not read CI logs to
+find one.
 
 Reserve budget for submission. Once you know the verdict, stop optional
 exploration and submit before doing long validation, repeated polling, or
 extra context reads. If the tool-call counter is visibly high (around 90+
 on a 120-call budget), keep roughly 10-15 calls for the required side
-effect (`pr_submit_review` or `gh pr review`), submission verification, and
-wrap-up. A review
+effect (`pr_submit_review` or `gh pr review`) and wrap-up. A review
 with perfect extra evidence that never reaches GitHub is worse than a
 bounded review that lands with an honest validation note.
 
 On a service turn, submit through `pr_submit_review` or
-`pr_inline_review_comment`, then verify via `pr_reviews`. The following CLI
-workflow is for interactive operator turns.
+`pr_inline_review_comment`. The poller checks for a missed submission after the
+turn. The following CLI workflow is for interactive operator turns.
 
 Write the body to a file under the agent scratch root first, then submit it with
 `--body-file` when admitted by the shell profile: the profile
@@ -299,19 +292,7 @@ For a CLI submission with a single-argv shell profile, **do not use a heredoc,
 and pass `--body-file`: because the file is read during authorization, `$`,
 backticks and multi-line text need no escaping at all.
 
-### 6. Confirm submission
-
-After an interactive `gh pr review` call completes:
-
-```bash
-gh pr view <num> --repo <owner>/<repo> --json reviews
-```
-
-Read the last entry of `reviews` from the returned JSON.
-
-Verify your GitHub login (`MIMIR_GITHUB_SELF_LOGIN`) appears in the reviews list.
-
-### 7. Operator ping (PRs not authored by you)
+### 6. Operator ping (PRs not authored by you)
 
 For PRs authored by anyone other than you (`MIMIR_GITHUB_SELF_LOGIN`), fulfill commitment
 `c-5494103062`: send a message to the operator channel noting the PR number
@@ -330,7 +311,7 @@ and your verdict.
    with what you have.
 
 3. **Budget exhaustion is not allowed to eat the submission step.** After
-   the verdict is known, `pr_submit_review` or `gh pr review` plus confirmation
+   the verdict is known, `pr_submit_review` or `gh pr review`
    outranks optional extra reads, broad test runs, or repeated async-job polling. When near
    the tool-call ceiling, submit first with the evidence already gathered.
 

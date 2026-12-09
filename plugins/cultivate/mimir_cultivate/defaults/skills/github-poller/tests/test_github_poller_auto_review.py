@@ -1,6 +1,7 @@
 """Repository auto-review mode gates only unsolicited PR review turns."""
 from __future__ import annotations
 
+import fcntl
 import json
 
 import pytest
@@ -13,6 +14,7 @@ from mimir_cultivate.repository import RepositoryInventory
 REPO = "o/r"
 BOT = "bot"
 SINCE = "2026-10-27T18:00:00Z"
+FIRST_POLL = "2026-10-27T18:30:00Z"
 
 
 def _pr(author="alice", *, requested=False, sha="new"):
@@ -29,7 +31,9 @@ def _pr(author="alice", *, requested=False, sha="new"):
 
 def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False,
            ci_failure=False, item=None, kind=None, reply_root=None,
-           reply_items=None, root_calls=None):
+           reply_items=None, root_calls=None, now=FIRST_POLL,
+           check_state="completed", run_state=None, status_state=None,
+           check_head=None, status_head=None, timeline=(), reviews=()):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     inventory_path = home / "repositories.yaml"
@@ -45,6 +49,7 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(poller, "CURSOR_FILE", tmp_path / "state" / "cursor.json")
     monkeypatch.setattr(poller, "_PROCESS_START", poller.time.monotonic())
+    monkeypatch.setattr(poller, "_utc_now_iso", lambda: now)
     monkeypatch.setattr(poller, "_resolve_token", lambda: "token")
     monkeypatch.setattr(poller, "_pr_author_is_trusted",
                         lambda *args, **kw: pr["user"]["login"] != "outsider")
@@ -61,7 +66,11 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
         if endpoint == f"repos/{REPO}/pulls/42":
             return pr
         if endpoint.endswith("/pulls/42/reviews"):
-            return [item] if kind == "pr_review" else []
+            if kind == "pr_review":
+                return [item]
+            return None if reviews is None else list(reviews)
+        if endpoint.endswith("/timeline?per_page=100"):
+            return None if timeline is None else list(timeline)
         if endpoint == f"repos/{REPO}/pulls/comments/901":
             if root_calls is not None:
                 root_calls.append(endpoint)
@@ -80,13 +89,25 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
         if endpoint.endswith("/issues/42"):
             return {"pull_request": {"url": pr["html_url"]}, "state": "open"}
         if endpoint.endswith("/check-runs?per_page=100"):
-            return {"check_runs": [{"id": 99, "name": "tests", "status": "completed",
-                                    "conclusion": "failure", "completed_at": "2026-10-27T18:20:00Z",
-                                    "html_url": f"https://github.com/{REPO}/runs/99"}], "total_count": 1}
-        if endpoint.endswith("/status"):
-            return {"statuses": []}
+            if check_state == "unavailable":
+                return None
+            checks = [] if check_state is None else [{
+                "id": 99, "name": "tests", "status": check_state,
+                "conclusion": "failure" if check_state == "completed" else None,
+                "completed_at": "2026-10-27T18:20:00Z",
+                "head_sha": check_head or pr["head"]["sha"],
+                "html_url": f"https://github.com/{REPO}/runs/99",
+            }]
+            return {"check_runs": checks, "total_count": len(checks)}
+        if endpoint.endswith("/status?per_page=100"):
+            return {"statuses": [{"state": status_state}] if status_state else [],
+                    "sha": status_head or pr["head"]["sha"]}
         if "/actions/runs?" in endpoint:
-            return {"workflow_runs": [], "total_count": 0}
+            runs = [] if run_state is None else [{
+                "head_sha": pr["head"]["sha"], "status": run_state,
+                "conclusion": "success" if run_state == "completed" else None,
+            }]
+            return {"workflow_runs": runs, "total_count": len(runs)}
         if "compare/" in endpoint:
             return None
         return []
@@ -125,16 +146,186 @@ def test_requested_only_request_and_later_push(monkeypatch, tmp_path, capsys):
     events, cursor = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=pr,
                             heads={"42": "new"})
     assert [e["event_type"] for e in events] == ["pr_review_requested"]
-    assert cursor["pr_review_requests"][REPO] == {"42": 1}
+    assert cursor["pr_review_heads"][REPO] == {"42:new": {
+        "reviewed_at": "2026-10-27T18:30:00+00:00",
+    }}
     pr["head"]["sha"] = "later"
     events, cursor = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=pr)
     assert [e["event_type"] for e in events] == ["pr_synchronize"]
     assert cursor["pr_heads"][REPO] == {"42": "later"}
 
 
-def test_default_all_reviews_open_and_push(monkeypatch, tmp_path, capsys):
+def test_default_all_coalesces_open_and_push(monkeypatch, tmp_path, capsys):
     events, _ = _drive(monkeypatch, tmp_path, capsys, mode=None, pr=_pr(), heads={"42": "old"})
-    assert [e["event_type"] for e in events] == ["pr_opened", "pr_synchronize"]
+    assert [e["event_type"] for e in events] == ["pr_opened"]
+
+
+def test_open_waits_for_all_ci_then_reviews_once(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+
+    def tick(now, **ci):
+        events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, now=now, **ci)
+        return events
+
+    assert tick(FIRST_POLL, check_state="in_progress") == []
+    assert tick("2026-10-27T18:35:00Z", run_state="in_progress") == []
+    assert tick("2026-10-27T18:40:00Z", status_state="pending") == []
+    assert tick("2026-10-27T18:45:00Z", check_head="superseded") == []
+    assert tick("2026-10-27T18:46:00Z", status_head="superseded") == []
+    event, = tick("2026-10-27T18:50:00Z", status_state="success")
+    assert event["event_type"] == "pr_opened"
+    assert event["head_sha"] == "new"
+    assert "CI has completed on this head" in event["prompt"]
+    assert event["expected_tool_call"]["signal_on_missing"] == "poller_review_missed_submission"
+    assert tick("2026-10-27T19:00:00Z") == []
+
+
+@pytest.mark.parametrize(("check_state", "limitation"), [
+    (None, "not started"), ("queued", "incomplete"), ("unavailable", "unavailable"),
+])
+def test_bounded_ci_wait_and_no_followup(monkeypatch, tmp_path, capsys, check_state, limitation):
+    pr = _pr()
+
+    def tick(now, check_state):
+        events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, now=now,
+                           check_state=check_state)
+        return events
+
+    assert tick(FIRST_POLL, check_state) == []
+    assert tick("2026-10-27T19:29:59Z", check_state) == []
+    event, = tick("2026-10-27T19:30:00Z", check_state)
+    assert f"CI is {limitation}" in event["prompt"]
+    assert tick("2026-10-27T19:45:00Z", "completed") == []
+
+
+def _request(at, login="operator", actor_type="User", reviewer=BOT):
+    return {
+        "event": "review_requested", "created_at": at, "requested_reviewer": {"login": reviewer},
+        "actor": {"login": login, "type": actor_type},
+    }
+
+
+def test_duplicate_requests_do_not_spend_another_turn(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+    requests = [_request("2026-10-27T18:16:00Z"), _request("2026-10-27T18:20:00Z")]
+    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, timeline=requests)
+    assert [e["event_type"] for e in events] == ["pr_review_requested"]
+
+    # GitHub may continue to list the reviewer even though a turn ran, e.g.
+    # if the turn missed submission. Only the persisted head marker knows.
+    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, timeline=requests,
+                       now="2026-10-27T18:45:00Z")
+    assert events == []
+
+
+def test_only_newer_trusted_human_request_rearms_review(monkeypatch, tmp_path, capsys):
+    pr = _pr()
+    event, = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr)[0]
+    assert event["event_type"] == "pr_opened"
+    pr["requested_reviewers"] = [{"login": BOT}]
+    submitted = "2026-10-27T18:32:00Z"
+    prior = {"state": "COMMENTED", "commit_id": "new", "user": {"login": BOT},
+             "submitted_at": submitted}
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+
+    def tick(timeline, now="2026-10-27T18:45:00Z"):
+        return _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr,
+                      timeline=timeline, reviews=[prior], now=now)[0]
+
+    assert tick(None) == []  # Timeline lookup failed.
+    assert tick([_request(submitted)]) == []
+    assert tick([_request("2026-10-27T18:31:00Z")]) == []
+    for rejected in (
+        _request("2026-10-27T18:36:00Z", login=BOT.upper()),
+        _request("2026-10-27T18:36:00Z", login="WORKLINK-BOT"),
+        _request("2026-10-27T18:36:00Z", login="app[bot]", actor_type="Bot"),
+        _request("2026-10-27T18:36:00Z", login="outsider"),
+        _request("2026-10-27T18:36:00Z", actor_type=None),
+        _request("2026-10-27T18:36:00Z", reviewer="another-reviewer"),
+    ):
+        assert tick([rejected]) == []
+    request = _request("2026-10-27T18:36:00Z")
+    removed = dict(request, event="review_request_removed", created_at="2026-10-27T18:37:00Z")
+    assert tick([request, removed]) == []
+    assert tick([dict(request, actor=None)]) == []
+    bot_request = _request("2026-10-27T18:38:00Z", login=BOT)
+    event, = tick([request, bot_request])
+    assert event["event_type"] == "pr_review_requested"
+    assert event["head_sha"] == "new"
+    assert event["review_request_at"] == "2026-10-27T18:36:00+00:00"
+    assert tick([request], "2026-10-27T19:00:00Z") == []
+
+
+def test_new_head_has_its_own_cycle_even_with_a_stale_request(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+
+    def tick(now, **ci):
+        return _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, now=now, **ci)[0]
+
+    assert [e["head_sha"] for e in tick(FIRST_POLL)] == ["new"]
+    pr["head"]["sha"] = "next"
+    assert tick("2026-10-27T18:45:00Z", check_state="queued") == []
+    event, = tick("2026-10-27T19:00:00Z")
+    assert event["event_type"] == "pr_synchronize"
+    assert event["head_sha"] == "next"
+    pr["head"]["sha"] = "new"
+    assert tick("2026-10-27T19:15:00Z") == []
+
+
+def test_draft_becoming_ready_reviews_same_head(monkeypatch, tmp_path, capsys):
+    pr = dict(_pr(), draft=True)
+    assert _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr)[0] == []
+    pr["draft"] = False
+    event, = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr,
+                    now="2026-10-27T18:45:00Z")[0]
+    assert event["event_type"] == "pr_opened"
+
+
+@pytest.mark.parametrize("review_head", ["new", "previous-head"])
+def test_existing_review_only_baselines_its_own_head(monkeypatch, tmp_path, capsys, review_head):
+    review = {"state": "COMMENTED", "commit_id": review_head, "user": {"login": BOT},
+              "submitted_at": "2026-10-27T18:26:00Z"}
+    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=_pr(requested=True),
+                       reviews=[review])
+    assert [event["event_type"] for event in events] == (
+        [] if review_head == "new" else ["pr_review_requested"]
+    )
+
+
+def test_review_history_lookup_failure_defers_instead_of_guessing(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+    assert _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, reviews=None)[0] == []
+    event, = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr,
+                    now="2026-10-27T18:45:00Z")[0]
+    assert event["event_type"] == "pr_review_requested"
+
+
+@pytest.mark.parametrize("queued_head", ["new", "old"])
+def test_only_same_head_queued_review_blocks_emission(monkeypatch, tmp_path, capsys, queued_head):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / ".recovery.json").write_text(json.dumps({"inflight": {"review-turn": {
+        "event": {"extra": {"items": [{
+            "event_type": "pr_review_requested", "repo": REPO, "number": 42,
+            "head_sha": queued_head,
+        }]}},
+    }}}))
+    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=_pr(requested=True))
+    assert [event["event_type"] for event in events] == (
+        [] if queued_head == "new" else ["pr_review_requested"]
+    )
+
+
+def test_overlapping_tick_cannot_enter_cursor_transaction(monkeypatch, tmp_path):
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    ticks = []
+    monkeypatch.setattr(poller, "_poll", lambda: ticks.append("ran"))
+    with (tmp_path / "cursor.lock.tmp").open("a") as competing_tick:
+        fcntl.flock(competing_tick, fcntl.LOCK_EX)
+        poller.main()
+        assert ticks == []
+    poller.main()
+    assert ticks == ["ran"]
 
 
 def test_requested_only_preserves_mentions_and_untrusted_notices(monkeypatch, tmp_path, capsys):

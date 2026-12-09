@@ -22,6 +22,12 @@ def real_merge_queue_read():
     """Opt queue contract tests out of the legacy selection-only stub."""
 
 
+@pytest.fixture
+def completed_review_ci(monkeypatch):
+    """Provide a finished CI snapshot for tests of review routing and content."""
+    monkeypatch.setattr(poller, "_head_ci_state", lambda *args: "completed")
+
+
 @pytest.fixture(autouse=True)
 def _trusted_pr_authors_by_default(monkeypatch: pytest.MonkeyPatch, request):
     """Keep legacy selection tests focused; trust-policy tests override this."""

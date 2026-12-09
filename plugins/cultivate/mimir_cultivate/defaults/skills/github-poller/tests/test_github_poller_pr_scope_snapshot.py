@@ -19,6 +19,8 @@ from unittest.mock import Mock
 import pytest
 
 from github_poller_test_support import poller
+
+pytestmark = pytest.mark.usefixtures("completed_review_ci")
 from mimir import access_control
 from mimir.access_control import _repo_pr_scope
 from mimir.plugins.core import policy_scope
@@ -282,7 +284,7 @@ def test_pr_review_requested_emits_attested_snapshot(
     assert event["base_ref"] == pr["base"]["ref"]
     assert event["base_sha"] == pr["base"]["sha"]
     assert event["pr_draft"] is False
-    assert event["review_request_at"] == "2026-06-02T00:00:00Z"
+    assert event["requested_reviewer"] == SELF
 
 
 def test_pr_review_requested_payload_grants_framework_scope(monkeypatch, captured):

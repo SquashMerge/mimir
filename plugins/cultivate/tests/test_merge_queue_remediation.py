@@ -167,6 +167,7 @@ def test_queued_pr_requested_work_is_unaffected(monkeypatch, poller, activity):
     assert poller._pr_merge_queue_status("o/r", 42, HEAD, "token") is True
     request.reset_mock()
     if activity == "review_request":
+        monkeypatch.setattr(poller, "_head_ci_state", lambda *args: "completed")
         count, _, _ = poller._check_pr_pushes(
             "o/r", "token", "bot", {"42": HEAD}, {}, auto_review="requested-only",
         )
