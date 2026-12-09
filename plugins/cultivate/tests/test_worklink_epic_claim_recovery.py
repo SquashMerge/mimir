@@ -191,6 +191,39 @@ def test_epic_recovery_without_claim_still_works(tmp_path, retained_epic, action
 
 
 @pytest.mark.parametrize("action", ["resume-session", "rearm-session"])
+def test_unclaimed_legacy_epic_requires_verified_daemon_absence(
+    tmp_path, retained_epic, monkeypatch, capsys, action,
+):
+    state = retained_epic
+    state.lock = None
+    record = replace(state.record, handle=replace(state.record.handle, launch_generation=None),
+                     children_reaped=False)
+    record_path = save_factory_record(tmp_path, record)
+    before = record_path.read_bytes()
+
+    async def probe(handle, *, sync_base_run_id):
+        assert handle == record.handle
+        assert sync_base_run_id is None
+        state.assert_fenced()
+        state.operations.append("restart-probe")
+        return None, None
+
+    async def ordinary_recovery(handle):
+        assert handle == record.handle
+        state.operations.append("ordinary-recovery")
+
+    monkeypatch.setattr(WorkerClient, "for_path_checkout", lambda *a, **kw: SimpleNamespace(
+        session_rearm_after_restart=probe, session_resume=ordinary_recovery, session_rearm=ordinary_recovery,
+    ))
+
+    assert recover(tmp_path, action, daemon_restarted=True) == 1
+    assert "legacy daemon session absence unverified" in capsys.readouterr().err
+    assert state.operations == ["restart-probe"]
+    assert state.calls and all(argv[1:3] == ["locks", "list"] for argv in state.calls)
+    assert record_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("action", ["resume-session", "rearm-session"])
 @pytest.mark.parametrize("case,flag,success", [
     ("same", False, False),
     ("same", True, False),
