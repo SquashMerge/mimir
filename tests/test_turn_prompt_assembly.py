@@ -127,6 +127,65 @@ def _block(content: str) -> PromptBlock:
     )
 
 
+@pytest.mark.parametrize(("timeout", "show_usage"), [(77, True), (77, False), (0, True)])
+async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_path, monkeypatch, timeout, show_usage):
+    from unittest.mock import AsyncMock, Mock
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from mimir import prompts
+    from mimir._context import get_current_turn
+
+    requests = []
+
+    class RecordingModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            requests.append(next(message.content for message in reversed(messages)
+                                 if isinstance(message, HumanMessage)))
+            return super()._generate(messages, *args, **kwargs)
+
+    def sample_clock():
+        return get_current_turn().turn_timeout_display.started_at + 19 * len(requests)
+
+    monkeypatch.setattr(prompts, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=sample_clock),
+    ))
+    model = RecordingModel(messages=iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos", "args": {"todos": []}, "id": "todos", "type": "tool_call",
+        }]),
+        AIMessage(content="done"),
+    ]), disable_streaming=True)
+    monkeypatch.setattr("mimir.agent.resolve_model_from_config", lambda *args, **kwargs: model)
+    # The clock is exercised through the real graph and its built-in todo
+    # tool; plugin CLI prerequisites are unrelated to this model boundary.
+    monkeypatch.setattr("mimir.tools.all_mimir_tools", lambda **kwargs: [])
+    monkeypatch.setattr("mimir.agent.log_event", AsyncMock())
+    monkeypatch.setattr("mimir.agent.log_event_sync", Mock())
+    agent = _make_agent(tmp_path)
+    agent._config = replace(agent._config, turn_timeout_seconds=timeout, resend_nudge_channels=())
+    monkeypatch.setattr(
+        agent, "_assemble_usage_block",
+        lambda _: (_block("Usage figures") if show_usage else None, []),
+    )
+    record = await agent.run_turn(AgentEvent(trigger="user_message", channel_id="web:clock", content="hello"))
+
+    assert record.error is None
+    assert len(requests) == 2
+    for prompt, elapsed in zip(requests, (0, 19), strict=True):
+        clock = (
+            f"{elapsed} s elapsed / {timeout} s limit for the model stream."
+            if timeout else f"disabled ({elapsed} s elapsed in the model stream)."
+        )
+        assert f"## Resource usage\n\nTurn timeout: {clock}" in prompt
+        assert prompt.count("Turn timeout:") == 1
+        assert ("Usage figures" in prompt) == show_usage
+
+
 def test_plugin_prompt_registry_section_inventory_is_closed() -> None:
     from mimir.plugins.registry import _PROMPT_SECTIONS
 
@@ -572,6 +631,8 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
     from deepagents.backends import StateBackend
     from langchain_anthropic import ChatAnthropic
     from langchain_core.tools import tool
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.prompts import TurnTimeoutDisplay, TurnTimeoutDisplayMiddleware
 
     payloads = []
 
@@ -602,11 +663,22 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
     model = ChatAnthropic(model="claude-sonnet-4-5", api_key="test-key")
     graph = create_deep_agent(
         model=model, tools=[cache_probe], system_prompt="stable system instructions",
-        backend=StateBackend(),
+        backend=StateBackend(), middleware=[TurnTimeoutDisplayMiddleware()],
     )
     stable = "## Skill: cache\n\nStable instructions\n\n"
-    prompt = stable + "## Current message\n\nrun cache_probe"
-    await graph.ainvoke({"messages": [_turn_human_message(prompt, stable, model)]})
+    prompt = stable + "## Resource usage\n\nUsage figures\n\n## Current message\n\nrun cache_probe"
+    message = _turn_human_message(prompt, stable, model)
+    message.id = "cache-probe"
+    ctx = _make_ctx(AgentEvent(trigger="user_message", channel_id="web:cache"))
+    ctx.turn_timeout_display = TurnTimeoutDisplay(
+        3600, asyncio.get_running_loop().time(), message.id, len(stable), len(stable),
+    )
+    token = set_current_turn(ctx)
+    try:
+        result = await graph.ainvoke({"messages": [message]})
+    finally:
+        reset_current_turn(token)
+    assert "Turn timeout:" not in result["messages"][0].content[1]["text"]
     assert len(payloads) == 2
 
     def markers(value):
@@ -627,6 +699,10 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
         assert turn["content"][0]["text"] == stable
         assert turn["content"][0]["cache_control"]["type"] == "ephemeral"
         assert "cache_control" not in turn["content"][1]
+        live_text = turn["content"][1]["text"]
+        assert live_text.startswith("## Resource usage\n\nTurn timeout:")
+        assert "/ 3600 s limit for the model stream" in live_text
+        assert "Usage figures" in live_text
     assert payloads[1]["messages"][-1]["content"][0]["type"] == "tool_result"
 
 

@@ -597,8 +597,8 @@ def shell_exec(
     is executed with ``shell=False``. Recursive content reads are refused when
     their preflight exceeds 256 entries or 8 MiB, including inside declared
     read roots; use the typed ``grep`` tool for broad tree searches. Use ``cwd``
-    rather than a leading ``cd DIR &&``. Use ``bash_async`` for jobs that may
-    exceed the sync timeout.
+    rather than a leading ``cd DIR &&``. The synchronous timeout is 60 seconds;
+    use ``bash_async`` for jobs that may take longer, when it is available.
 
     Args:
         command: The full shell command line (run via ``bash -lc`` for user/admin calls).

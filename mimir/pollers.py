@@ -3771,6 +3771,8 @@ async def run_poller(
         prompt = _redact_poller_env_values(prompt, env, explicit_env_redact_keys)
         raw_context = parsed.get("batch_context")
         context = None
+        context_omitted = 0
+        prompt_omitted = 0
         if isinstance(raw_context, str):
             context = _redact_poller_env_values(raw_context, env, explicit_env_redact_keys)
             context_cap = poller.prompt_chars // 2
@@ -3781,6 +3783,7 @@ async def run_poller(
                     original_chars=len(context),
                     scope="batch_context",
                 )
+                context_omitted = len(context) - max(0, context_cap - len(_TRUNCATION_MARKER))
                 if context_cap < len(_TRUNCATION_MARKER):
                     context = _TRUNCATION_MARKER[:context_cap]
                 else:
@@ -3797,6 +3800,7 @@ async def run_poller(
                 original_chars=len(prompt),
                 scope="per_item",
             )
+            prompt_omitted = len(prompt) - (per_item_cap - len(_TRUNCATION_MARKER))
             prompt = _keep_item_tail(prompt, per_item_cap)
 
         # Strip the framework-required keys before stuffing the rest
@@ -3809,7 +3813,8 @@ async def run_poller(
         }
         items.append({"prompt": prompt, "extras": extras,
                       "context_key": raw_context if isinstance(raw_context, str) else None,
-                      "batch_context": context})
+                      "batch_context": context, "context_omitted": context_omitted,
+                      "prompt_omitted": prompt_omitted})
 
     # Phase 2: first-arrival-ordered context groups, each chunked into
     # batches of up to ``poller.batch_size``. The original context is the
@@ -3875,21 +3880,37 @@ async def run_poller(
             if not batch:
                 continue
         content = _render_batch(poller.name, batch, batch_idx, len(batches))
+        cuts = []
+        if context_omitted := batch[0]["context_omitted"]:
+            cuts.append(f"shared batch context: {context_omitted:,} characters omitted")
+        trimmed_items = [item["prompt_omitted"] for item in batch if item["prompt_omitted"]]
+        if trimmed_items:
+            cuts.append(
+                f"item bodies: {sum(trimmed_items):,} characters omitted across {len(trimmed_items):,} "
+                f"of {len(batch):,} items"
+            )
         # Apply the prompt cap once more on the assembled batch — even
         # with per-item caps, ``batch_size × cap`` could exceed the
         # prompt-build budget on a worst-case fire.
         if len(content) > poller.prompt_chars:
+            original_chars = len(content)
             await log_event(
                 "poller_prompt_truncated",
                 poller=poller.name,
-                original_chars=len(content),
+                original_chars=original_chars,
                 batch_index=batch_idx,
                 scope="batch",
             )
             # Re-render after cutting *items*, not the assembled string: a
             # head-first cut can erase every later item's decisive last line.
+            batch_cuts = []
             content = _fit_batch(
                 poller.name, batch, batch_idx, len(batches), poller.prompt_chars,
+                cuts_out=batch_cuts,
+            )
+            cuts.append(
+                f"rendered batch: shortened from {original_chars:,} to {len(content):,} characters"
+                f" ({'; '.join(batch_cuts)})"
             )
 
         # Per-batch extra. ``items`` carries per-item metadata so the
@@ -3902,7 +3923,10 @@ async def run_poller(
             "batch_index": batch_idx,
             "batch_count": len(batches),
             "items": [item["extras"] for item in batch],
+            "prompt_chars": poller.prompt_chars,
         }
+        if cuts:
+            extra["prompt_truncation"] = "; ".join(cuts)
         if poller.deliver:  # chainlink #508 — raw value; resolved at turn time
             extra["deliver"] = poller.deliver
         channel_id = poller.channel_id()
@@ -4118,9 +4142,9 @@ def _keep_item_tail(prompt: str, limit: int) -> str:
 
 def _fit_batch(
     poller_name: str, batch: list[dict[str, Any]], index: int, count: int,
-    prompt_chars: int = POLLER_PROMPT_CHARS,
+    prompt_chars: int = POLLER_PROMPT_CHARS, *, cuts_out: list[str] | None = None,
 ) -> str:
-    """Fit the rendered batch by shrinking items, retaining their tails."""
+    """Fit the batch, reporting any item and framing cuts when requested."""
     working = [dict(item) for item in batch]
     content = _render_batch(poller_name, working, index, count)
     # Rendering inserts indentation on continuation lines, so measure the
@@ -4143,6 +4167,15 @@ def _fit_batch(
             item["prompt"], max(minimum, len(item["prompt"]) - excess),
         )
         content = _render_batch(poller_name, working, index, count)
+    if cuts_out is not None:
+        shortened_items = sum(
+            len(fitted["prompt"]) < len(original["prompt"])
+            for fitted, original in zip(working, batch, strict=True)
+        )
+        if shortened_items:
+            cuts_out.append(f"{shortened_items:,} item bodies shortened")
+        if len(content) > prompt_chars:
+            cuts_out.append(f"{len(content) - prompt_chars:,} characters cut from the batch tail")
     # If the header/markers alone exceed the budget (e.g. hundreds of
     # one-character items), no representation can preserve every item.
     return content[:prompt_chars] if len(content) > prompt_chars else content

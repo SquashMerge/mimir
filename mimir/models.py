@@ -20,9 +20,11 @@ from pydantic import PlainSerializer
 
 if TYPE_CHECKING:
     from .channel_audience import ChannelAudienceProvider
+    from .prompts import TurnTimeoutDisplay
     from .proposals import PollerProposalScope
 else:
     ChannelAudienceProvider = Any
+    TurnTimeoutDisplay = Any
     PollerProposalScope = Any
 
 
@@ -1509,6 +1511,7 @@ class TurnContext:
     # learning uniformly (defeating activation ranking). Populated
     # best-effort; empty when no skill loads this turn.
     injected_skill_atom_ids: list[str] = field(default_factory=list)
+    turn_timeout_display: TurnTimeoutDisplay | None = None
     # Tool-call budget tracking (SPEC §4.5 follow-on / FUTURE_WORK).
     # Incremented on every ALLOWED PreToolUse; the budget hook denies
     # once at-cap (without incrementing) and warns once when the soft
