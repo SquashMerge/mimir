@@ -9181,8 +9181,8 @@ def repo_checkout(
 ) -> dict[str, Any]:
     """Create the exact checkout lease bound to this turn's immutable PR scope.
 
-    Set from_published_head=true to archive this PR's retained unpublished work
-    as superseded and start from the exact published head.
+    On a remediation scope, set from_published_head=true to archive this PR's
+    retained unpublished work as superseded and start from the exact published head.
 
     Prior-turn drafts are automatically archived privately under state/pr-lease-drafts
     before reset and cleanup; preserved_prior_work names the artifact. A
@@ -9284,8 +9284,12 @@ def checkout_scoped_pr(
     if state is None:
         raise ToolPolicyRefusal("repository checkout rejected: no authorized pull request state")
     scope = state.action_scope
-    if from_published_head and scope.principal != getattr(context, "canonical_principal", None):
-        raise ToolPolicyRefusal("repository checkout rejected: abandonment principal does not match scope")
+    # Preflight resolves the turn's scope for this exact repo and PR. Its write
+    # grant denotes authorized remediation; the turn's service identity is
+    # separate from the forge login that owns the scoped lease. Acquisition
+    # still checks the scope ID for an attached lease and the retained work's PR identity.
+    if from_published_head and RepoPRAction.WRITE.value not in scope.allowed_operations:
+        raise ToolPolicyRefusal("repository checkout rejected: abandonment requires a remediation scope")
     existing = state.checkout_lease
     framework = (
         context.ifc_state.framework_pr_checkouts.get(scope.scope_id)
