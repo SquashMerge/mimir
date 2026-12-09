@@ -9284,10 +9284,10 @@ def checkout_scoped_pr(
     if state is None:
         raise ToolPolicyRefusal("repository checkout rejected: no authorized pull request state")
     scope = state.action_scope
-    # Preflight resolves the turn's scope for this exact repo and PR. Its write
-    # grant denotes authorized remediation; the turn's service identity is
-    # separate from the forge login that owns the scoped lease. Acquisition
-    # still checks the scope ID for an attached lease and the retained work's PR identity.
+    # Preflight resolves authorized state for the exact repo and PR. Its write
+    # grant identifies remediation authority: the poller's service principal
+    # and the lease owner's forge login are separate identities. Acquisition
+    # checks the scope ID for attached leases and the PR and owner for retained work.
     if from_published_head and RepoPRAction.WRITE.value not in scope.allowed_operations:
         raise ToolPolicyRefusal("repository checkout rejected: abandonment requires a remediation scope")
     existing = state.checkout_lease
