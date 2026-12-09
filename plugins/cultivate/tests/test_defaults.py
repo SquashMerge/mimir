@@ -26,11 +26,11 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2381-ci-review-handoff-and-base-updates"
+GITHUB_POLLER_RELEASE = "2389-auto-review-per-head"
 CI_WATCH_RELEASE = "2331-lease-shell"
 TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
 ORCHESTRATOR_RELEASE = "2383-configured-lock-claimant"
-REVIEW_RELEASE = "2332-review-shell"
+REVIEW_RELEASE = "2389-auto-review-per-head"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
 IDENTITY_EXCEPTIONS: dict[str, set[str]] = {}
