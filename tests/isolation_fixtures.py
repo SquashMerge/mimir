@@ -451,6 +451,8 @@ _HOST_ONLY_ENV = frozenset(
         "MIMIR_SLACK_ALLOWED_BOT_IDS",
         "MIMIR_CLAUDE_OAUTH_CREDENTIALS",
         "MIMIR_HOME",
+        "CODEX_HOME",
+        "MIMIR_MODEL_SPEC",
         "MIMIR_MODEL_REASONING_EFFORT",
         "MIMIR_MALLOC_TRIM_CRON",
         "MIMIR_OPEN_BRIDGE",
@@ -526,6 +528,10 @@ def _clear_host_mimir_environment():
     ``MIMIR_HOME`` and ``MIMIR_FILE_TOOL_ROOTS`` are also host-specific. Leaving
     them set makes the live ``repositories.yaml`` override temporary
     ``GITHUB_REPOS`` and writable-root settings in authorization tests.
+    Worklink daemon preparation reads ``worklink.yaml`` from its supplied
+    ``MIMIR_HOME`` and can also consult the process environment for the model
+    fallback. Tests own those inputs; do not inherit the deployment's
+    ``MIMIR_HOME``, ``CODEX_HOME`` or ``MIMIR_MODEL_SPEC``.
 
     ``MIMIR_CLAUDE_OAUTH_CREDENTIALS`` explicitly overrides the credentials path
     derived from a test's temporary ``MIMIR_HOME``. Inheriting it makes Config

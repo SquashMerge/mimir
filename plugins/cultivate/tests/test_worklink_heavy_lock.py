@@ -280,14 +280,39 @@ async def test_contained_launch_refuses_a_malformed_lease_before_the_worker_star
 
 
 def _prepare(tmp_path, monkeypatch, environ):
+    home = tmp_path / "operator"
+    home.mkdir(parents=True)
+    (home / "worklink.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
     paths.run.mkdir(parents=True)
     monkeypatch.setattr(service.os, "fchown", lambda fd, uid, gid: None)
     monkeypatch.setattr(service, "protect_agent_paths", lambda env, identities: None)
-    return paths, service.prepare({"GH_TOKEN": "bot-value", **environ},
-                                  WorklinkIdentities(42001, 42002, 42003), paths)
+    return paths, service.prepare(
+        {**environ, "GH_TOKEN": "bot-value", "MIMIR_HOME": os.environ["MIMIR_HOME"],
+         "CODEX_HOME": os.environ["CODEX_HOME"]},
+        WorklinkIdentities(42001, 42002, 42003), paths,
+    )
 
 
+@pytest.fixture
+def unreadable_deployment_home(tmp_path, monkeypatch):
+    home = tmp_path / "deployment"
+    home.mkdir()
+    config = home / "worklink.yaml"
+    # If run as root, reading the file still fails Worklink's mapping validation.
+    config.write_text("[deployment]\n", encoding="utf-8")
+    config.chmod(0o000)
+    home.chmod(0o100)  # Searchable, so the config exists but cannot be read.
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    try:
+        yield
+    finally:
+        home.chmod(0o700)
+
+
+@pytest.mark.usefixtures("unreadable_deployment_home")
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="daemon directory preparation is Linux-only")
 def test_daemon_environment_carries_the_lease_to_builder_shells(tmp_path, monkeypatch):
     _, env = _prepare(tmp_path, monkeypatch, {"MIMIR_HEAVY_LOCK_FILE": LOCK, "MIMIR_HEAVY_TIER": "medium",
