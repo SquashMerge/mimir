@@ -12,6 +12,7 @@ import contextvars
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -32,8 +33,10 @@ from .factory_state import (
     load_factory_record, load_factory_records_for_issue,
     _read_factory_record_path,
 )
-from .pr_owner_store import OwnershipRefused, ParkedCheck, PROwner, PROwnerStore, PRRef, PRTriage
-from .run_state import ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
+from .pr_owner_store import (
+    OwnerRecord, OwnershipRefused, ParkedCheck, PROwner, PROwnerStore, PRRef, PRTriage, TriageEligibility,
+)
+from .run_state import WorklinkRunState, ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
 from mimir._atomic import atomic_write_json
 
 CLAIM_PREFIX = "WORKLINK_CLAIM "
@@ -549,6 +552,7 @@ class ChainlinkClaims:
         contention_initial_backoff_s: float = CLAIM_CONTENTION_INITIAL_BACKOFF_S,
         sleeper: Callable[[float], None] = time.sleep,
         pr_owners: PROwnerStore | None = None,
+        triage_eligibility: TriageEligibility | None = None,
     ) -> None:
         self.chainlink_bin = chainlink_bin
         self.agent_id = agent_id
@@ -559,6 +563,7 @@ class ChainlinkClaims:
         if pr_owners is not None and (self.home_path is None or self.home_path.resolve() != pr_owners.home):
             raise ValueError("shared PR slots require the same Worklink home")
         self.pr_owners = pr_owners
+        self.triage_eligibility = triage_eligibility or (lambda _event, _ref: None)
         self.event_logger = event_logger
         self.contention_max_attempts = max(1, contention_max_attempts)
         self.contention_initial_backoff_s = max(0.0, contention_initial_backoff_s)
@@ -809,7 +814,7 @@ class ChainlinkClaims:
                     return ClaimResult(False, reason="earlier CI repair waiting for concurrency slot")
                 if shared is not None:
                     try:
-                        leaf_turn = shared.leaf_turn()
+                        leaf_turn = shared.leaf_turn(self.triage_eligibility)
                     except Exception:
                         self.release_issue(issue_id)
                         raise
@@ -1106,15 +1111,18 @@ class ChainlinkClaims:
         """Use the ready poller's ascending issue-id order for pending repairs."""
         if self.home_path is None:
             return False
-        locks = self._active_worklink_lock_ids(require_identity=True)
+        waiters = (
+            ci_wait_states(self.home_path, self._active_worklink_lock_ids(require_identity=True))
+            if self.pr_owners is None else self._shared_ci_wait_states(self._shared_lock_table())
+        )
         return any(
             (issue_id is None or key < issue_id) and state.phase == "ci_slot_wait"
-            for key, state in ci_wait_states(self.home_path, locks).items()
+            for key, state in waiters.items()
         )
 
     def try_claim_remediation(
         self, sequence: int, event: PRTriage, destination: PRRef, *, owner_id: str, cap: int,
-        leaf_eligible: Callable[[], bool], revalidate: Callable[[], bool],
+        leaf_eligible: Callable[[], bool], revalidate: Callable[[], bool | None],
         check_parked: ParkedCheck | None = None,
     ) -> PROwner | None:
         """Reserve a queued job under the same hard cap as autonomous leaves.
@@ -1122,6 +1130,8 @@ class ChainlinkClaims:
         The caller supplies the current armed-leaf eligibility check (without
         claiming or reordering leaves) and authoritative PR revalidation.
         Both run under the claim mutex; neither may acquire another claim.
+        triage_eligibility assesses other queued contenders on both admission
+        paths: True eligible, False revoked, None not currently verifiable.
         """
         if self.pr_owners is None:
             raise OwnershipRefused("shared PR slot accounting is not configured")
@@ -1135,7 +1145,7 @@ class ChainlinkClaims:
 
         return self.pr_owners.reserve_remediation(
             sequence, event, destination, owner_id=owner_id, cap=cap, capacity=capacity,
-            revalidate=revalidate, check_parked=check_parked,
+            revalidate=revalidate, assess=self.triage_eligibility, check_parked=check_parked,
         )
 
     def try_acquire_ci_slot(self, record: ClaimRecord, *, cap: int) -> bool:
@@ -1147,6 +1157,8 @@ class ChainlinkClaims:
         """
         if self.home_path is None:
             raise RuntimeError("CI slot admission requires durable run state")
+        if self.pr_owners is not None:
+            raise OwnershipRefused("shared CI admission requires the exact parked PR owner")
         with _claim_mutex(self.home_path):
             token = _CLAIM_CRITICAL_SECTION.set(True)
             try:
@@ -1172,18 +1184,90 @@ class ChainlinkClaims:
             raise RuntimeError("CI slot admission lost its claim ownership")
         if state.phase != "ci_slot_wait":
             state = replace(state, phase="ci_slot_wait")
-            if self.pr_owners is None:
-                save_run_state(self.home_path, state)
-            else:
-                save_run_state(self.home_path, state, durable=True)
+            save_run_state(self.home_path, state)
         active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
-        remediation = self.pr_owners.remediation_slots() if self.pr_owners is not None else 0
-        if len(active) + remediation >= cap or self._earlier_ci_slot_waiter(record.issue_id):
+        if len(active) >= cap or self._earlier_ci_slot_waiter(record.issue_id):
             return False
-        if self.pr_owners is None:
-            save_run_state(self.home_path, replace(state, phase="ci_repair"))
-        else:
-            save_run_state(self.home_path, replace(state, phase="ci_repair"), durable=True)
+        save_run_state(self.home_path, replace(state, phase="ci_repair"))
+        return True
+
+    def _shared_lock_table(self) -> dict[int, dict[str, Any]]:
+        return self._reconciliation_locks(self._run("locks", "list", "--json", check=False))
+
+    @staticmethod
+    def _physical_reservation(lock: dict[str, Any], claimant: str | None) -> str | None:
+        stamp = lock.get("claimed_at")
+        if claimant is None or lock.get("agent_id") != claimant or not isinstance(stamp, str):
+            return None
+        try:
+            claimed_at = datetime.fromisoformat(stamp)
+        except ValueError:
+            return None
+        if claimed_at.tzinfo is None:
+            return None
+        identity = json.dumps([claimant, claimed_at.astimezone(UTC).isoformat()])
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def shared_ci_reservation(self, issue_id: int) -> str | None:
+        """Read the stable physical borrow; an unrecognized holder never matches."""
+        lock = self._shared_lock_table().get(issue_id)
+        if lock is None:
+            return None
+        return self._physical_reservation(lock, worklink_lock_claimant(self.home_path))
+
+    def _shared_ci_wait_states(self, locks: dict[int, dict[str, Any]]) -> dict[int, WorklinkRunState]:
+        from .ci_recovery import latest_ci_claim, same_ci_claim, shared_ci_wait_matches
+
+        assert self.home_path is not None and self.pr_owners is not None
+        claimant = worklink_lock_claimant(self.home_path)
+        waiting = {}
+        for issue, state in ci_wait_states(self.home_path, set(locks)).items():
+            reservation = self._physical_reservation(locks[issue], claimant)
+            if reservation is None or state.shared_ci_slot is None:
+                continue
+            try:
+                claim = shared_ci_wait_matches(self.pr_owners, state, reservation)
+                if claim is not None and same_ci_claim(latest_ci_claim(self, issue), claim):
+                    waiting[issue] = state
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                continue  # Unverifiable remote state consumes capacity.
+        return waiting
+
+    def _try_acquire_shared_ci_slot_locked(self, current: OwnerRecord, claim: ClaimRecord, *, cap: int) -> bool:
+        from .ci_recovery import exact_shared_ci_slot, latest_ci_claim, same_ci_claim
+        from .control import _sync_worklink_witness
+
+        assert self.home_path is not None and self.pr_owners is not None
+        def verify_reservation() -> None:
+            reservation = self.shared_ci_reservation(claim.issue_id)
+            if reservation is None or reservation != current.reservation:
+                raise OwnershipRefused("CI slot admission lost its exact physical tracker reservation")
+            if not same_ci_claim(latest_ci_claim(self, claim.issue_id), claim):
+                raise OwnershipRefused("CI slot admission lost its exact claim ownership")
+
+        verify_reservation()
+        state = load_run_state(self.home_path, claim.issue_id)
+        if state is None:
+            raise OwnershipRefused("CI slot admission lost its exact run pointer")
+        binding = exact_shared_ci_slot(self.home_path, current, state, claim)
+        if state.phase == "ci_repair":
+            if state.shared_ci_slot != binding:
+                raise OwnershipRefused("CI repair slot does not match the current owner generation")
+            # The earlier writer may have failed during its directory sync.
+            _sync_worklink_witness(self.home_path, run_state_path(self.home_path, claim.issue_id))
+            verify_reservation()
+            return True
+        if current.phase != "parked" or state.phase not in {"ci_wait", "ci_slot_wait"} or (
+            state.shared_ci_slot is not None and state.shared_ci_slot != binding
+        ):
+            raise OwnershipRefused("CI slot admission lost its exact parked phase")
+        waiting = replace(state, phase="ci_slot_wait", shared_ci_slot=binding)
+        save_run_state(self.home_path, waiting, durable=True)
+        active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
+        if len(active) + self.pr_owners.remediation_slots() >= cap or self._earlier_ci_slot_waiter(claim.issue_id):
+            return False
+        save_run_state(self.home_path, replace(waiting, phase="ci_repair"), durable=True)
+        verify_reservation()
         return True
 
     def _reconciliation_locks(self, result: subprocess.CompletedProcess[str]) -> dict[int, dict[str, Any]]:
@@ -1955,6 +2039,17 @@ class ChainlinkClaims:
     ) -> set[int]:
         if label is not None and exclude_label is not None:
             raise ValueError("active lock scope accepts label or exclude_label, not both")
+        if self.pr_owners is not None and label != WORKLINK_EPIC_LABEL:
+            from .ci_recovery import retained_ci_slots_without_lock
+
+            locks = self._shared_lock_table()
+            active = set(locks) - self._shared_ci_wait_states(locks).keys()
+            active.update(retained_ci_slots_without_lock(self.pr_owners, set(locks)))
+            return scope_active_worklink_lock_ids(
+                active,
+                label_ids=self._list_issue_ids(label) if label is not None else None,
+                exclude_ids=self._list_issue_ids(exclude_label) if exclude_label is not None else None,
+            )
         active_ids = self._active_worklink_lock_ids(
             require_identity=label is not None or exclude_label is not None
         )

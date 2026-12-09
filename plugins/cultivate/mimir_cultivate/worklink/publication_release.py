@@ -21,7 +21,28 @@ def publication_is_released(home: Path, evidence_path: Path, pr_url: object) -> 
         payload = json.loads(publication_release_path(home, evidence_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(payload, dict) and payload.get("pr_url") == pr_url
+    if not isinstance(payload, dict) or payload.get("pr_url") != pr_url:
+        return False
+    if not {"owner_generation", "owner_id", "owner_ref"}.intersection(payload):
+        return True
+
+    from .ci_gate import _PR
+    from .pr_owner_store import OwnershipRefused, PRKey, PROwner, PROwnerKind, PROwnerStore, PRRef
+
+    try:
+        match = _PR.fullmatch(pr_url) if isinstance(pr_url, str) else None
+        issue, attempt, generation = payload["issue_id"], payload["attempt"], payload["owner_generation"]
+        owner_id = payload["owner_id"]
+        identity = json.loads(owner_id)
+        if (match is None or any(type(value) is not int or value <= 0 for value in (issue, attempt, generation))
+                or evidence_path.name != f"{issue}-{attempt}.json"
+                or not isinstance(identity, list) or len(identity) != 4 or identity[:2] != [issue, attempt]):
+            return False
+        pr = PRKey(match[1], int(match[2]))
+        owner = PROwner(PRRef(pr.repo, payload["owner_ref"]), pr, PROwnerKind.WORKLINK, owner_id, generation)
+        return PROwnerStore(home).publication_release_confirmed(owner, f"publication-release:{issue}:{attempt}")
+    except (KeyError, OSError, TypeError, ValueError, OwnershipRefused):
+        return False
 
 
 def activate_publication_release(
@@ -50,6 +71,7 @@ def activate_owned_publication_release(
     """
     from mimir.github_identity import same_github_pr_url
     from .ci_recovery import verify_parked_pr_owner
+    from .control import _write_durable_worklink_json
     from .pr_owner_store import OwnerRecord, OwnershipRefused, PROwnerKind
     from .pr_ownership import worklink_pr_owner_id
 
@@ -68,7 +90,10 @@ def activate_owned_publication_release(
             return False
         if current.phase == "parked" and not verify_parked_pr_owner(owners.home, current):
             return False
-        activate_publication_release(owners.home, evidence_path, {**record, "owner_generation": owner.generation})
+        _write_durable_worklink_json(owners.home, publication_release_path(owners.home, evidence_path), {
+            **record, "owner_generation": owner.generation,
+            "owner_id": owner.owner_id, "owner_ref": owner.destination.ref,
+        })
         return True
 
     owners.release(owner, proof=f"publication-release:{claim.issue_id}:{claim.attempt}", verify=verify)

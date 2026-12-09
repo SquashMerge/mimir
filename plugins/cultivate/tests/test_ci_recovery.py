@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -63,16 +66,24 @@ def test_checkpoint_cannot_restore_readiness_without_builder_completion(recovery
         ci_recovery.load_checkpoint(path)
 
 
-def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig):
+@pytest.mark.parametrize("origin", ["https://github.com/acme/widget.git", "ssh://git@github.com/acme/widget.git"])
+def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig, monkeypatch, origin):
     from mimir_cultivate.worklink.claims import ChainlinkClaims
     from mimir_cultivate.worklink.pr_owner_store import (
         OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRPosture, PRRef, PRTriage,
     )
+    from mimir_cultivate.worklink.run_state import save_run_state
 
-    home, claim, state, _, forge, _ = recovery_rig
+    home, claim, state, evidence, forge, _ = recovery_rig
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    physical = {"issue_id": claim.issue_id, "agent_id": "tracker", "claimed_at": claim.claimed_at.isoformat()}
+    forge.locks[str(claim.issue_id)] = physical.copy()
+    state = replace(state, repo_url=origin)
+    ci_recovery.save_checkpoint(home, state, claim, evidence)
+    save_run_state(home, state)
     owners = PROwnerStore(home)
     owners.initialize()
-    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge, pr_owners=owners)
     with factory_issue_resource_lock(home, claim.issue_id) as acquired:
         assert acquired
         owners.transition(PRPosture.SOAK, reconcile=lambda *_: [
@@ -100,6 +111,20 @@ def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig):
     assert attached.status == "attached" and attached.generation == owner.generation
     assert attach(event) == attached
     assert checkpoint.read_bytes() == original  # A changed event head did not rebind the checkpoint.
+    for url in ("ssh://git@github.com/other/widget.git", "https://foreign.test/github.com/acme/widget.git"):
+        altered = json.loads(original)
+        altered["state"]["repo_url"] = url
+        checkpoint.write_text(json.dumps(altered))
+        with pytest.raises(OwnershipRefused, match="publication scope"):
+            ci_recovery.parked_pr_seed(home, claim.issue_id, claims=claims)
+    altered = json.loads(original)
+    altered["publication"] = {
+        "push_url": origin, "repo_slug": "acme/widget", "branch": state.branch, "branch_ref": "refs/heads/foreign",
+    }
+    checkpoint.write_text(json.dumps(altered))
+    with pytest.raises(OwnershipRefused, match="capture conflicts"):
+        ci_recovery.parked_pr_seed(home, claim.issue_id, claims=claims)
+    checkpoint.write_bytes(original)
     with pytest.raises(OwnershipRefused, match="must be active"):
         with owners.effect(owner):
             pytest.fail("parked attachment enabled a write")
@@ -113,6 +138,10 @@ def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig):
 
     with factory_issue_resource_lock(home, claim.issue_id) as acquired:
         assert acquired
+        if origin.startswith("https:"):
+            _assert_exact_ci_slot_recovery(owners, owner, claim, state, claims, forge, physical, monkeypatch)
+            parked = owners.lookup(key)
+        assert ci_recovery.retained_checkouts(home, owners=owners) == {home}
         with pytest.raises(OwnershipRefused, match="release is unconfirmed"):
             ci_recovery.release_parked_pr_owner(owners, owner, proof="terminal", confirm_terminal=lambda: False)
         assert checkpoint.read_bytes() == original
@@ -126,6 +155,170 @@ def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig):
             owners.release(owner, proof="other proof", verify=lambda _: True)
         assert owners.lookup(key).owner == replacement
         assert attach(event) == attached  # Replay doesn't attach to the replacement.
+    if origin.startswith("https:"):
+        # Both real collectors open every ancestor for reading, unlike a
+        # deployment TMPDIR that may allow traversal only.
+        with tempfile.TemporaryDirectory(prefix="worklink-owner-test-", dir="/tmp") as directory:
+            _assert_collectors_keep_unresolved_owner(Path(directory), monkeypatch)
+
+
+def _assert_exact_ci_slot_recovery(owners, owner, claim, state, claims, forge, physical, monkeypatch):
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PROwnerStore, PRRef, PRTriage
+    from mimir_cultivate.worklink.run_state import load_run_state, save_run_state
+
+    home, key, issue = owners.home, owner.pr, str(claim.issue_id)
+    physical_wait = load_run_state(home, claim.issue_id)
+    assert physical_wait.shared_ci_slot is not None
+
+    def active():
+        return claims.active_worklink_lock_count(exclude_label="worklink:epic")
+
+    def resume():
+        return ci_recovery.resume_parked_pr_owner(owners, owner, claim, claims=claims, cap=1)
+
+    assert active() == 0
+    for lock in (
+        {**physical, "agent_id": "another-tracker"},
+        {**physical, "claimed_at": (claim.claimed_at + timedelta(seconds=20)).isoformat()},
+    ):
+        forge.locks[issue] = lock
+        assert active() == 1
+        with pytest.raises(OwnershipRefused, match="exact physical tracker reservation"):
+            resume()
+    forge.locks[issue] = physical.copy()
+    save_run_state(home, replace(physical_wait, shared_ci_slot="0" * 64))
+    assert active() == 1
+    with pytest.raises(OwnershipRefused, match="exact parked phase"):
+        resume()
+    save_run_state(home, physical_wait)
+
+    forge.locks["999"] = {"issue_id": 999, "agent_id": "tracker"}
+    assert not resume()  # A local holder makes CI queue instead of exceeding the cap.
+    assert load_run_state(home, claim.issue_id).phase == "ci_slot_wait"
+    del forge.locks["999"]
+    event = PRTriage(PRKey(key.repo, 2), "review", "priority", "1", A)
+    destination = PRRef(key.repo, "refs/heads/independent")
+    ticket = owners.queue_remediation(event, destination)
+    assert claims.try_claim_remediation(
+        ticket.sequence, event, destination, cap=1, owner_id="job",
+        leaf_eligible=lambda: False, revalidate=lambda: True,
+    ) is None  # Reacquiring an exact CI waiter precedes a fresh grant.
+
+    real_db = owners._db
+
+    @contextmanager
+    def fail_activation(*, write=False):
+        with real_db(write=write) as db:
+            yield db
+            if write:
+                raise OwnershipRefused("injected CI owner commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owners, "_db", fail_activation)
+        with pytest.raises(OwnershipRefused, match="owner commit failure"):
+            resume()
+    assert owners.lookup(key).phase == "parked"
+    assert load_run_state(home, claim.issue_id).phase == "ci_repair"
+    assert active() == 1  # A second grant cannot borrow the already-reserved slot.
+    del forge.locks[issue]
+    assert active() == 1  # A missing physical lock is not a local slot release.
+    forge.locks[issue] = physical.copy()
+    with pytest.raises(OwnershipRefused, match="must be active"):
+        with owners.effect(owner):
+            pytest.fail("uncommitted CI activation authorized an effect")
+
+    owners = PROwnerStore(home)
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge, pr_owners=owners)
+    assert resume() and owners.lookup(key).phase == "held"
+    assert resume() and active() == 1  # No second admission or turn.
+    with owners.effect(owner):
+        assert owners.lookup(key).owner == owner
+    save_run_state(home, state)
+    ci_recovery.park_pr_owner(owners, owner, claim, claims=claims, quiescent=lambda: True)
+    assert active() == 0
+
+
+def _assert_collectors_keep_unresolved_owner(home, monkeypatch):
+    from mimir_cultivate.worklink import autonomy, build_outputs, checkout
+    from mimir_cultivate.worklink.pr_owner_store import PRKey, PROwnerKind, PROwnerStore, PRRef
+    from mimir_cultivate.worklink.pr_ownership import worklink_pr_owner_id
+    from mimir_cultivate.worklink.run_state import run_state_path, save_run_state
+
+    repo = home / "repo"
+    repo.mkdir(parents=True)
+    monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(home / "worker-checkouts"))
+    monkeypatch.setattr(checkout, "_cultivate_selected", lambda: False)
+    cleanup_log = []
+    monkeypatch.setattr(autonomy, "_log_best_effort", lambda event, **fields: cleanup_log.append((event, fields)))
+
+    def git(path, *args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", str(repo))
+    (repo / ".gitignore").write_text("target/\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    root = home / ".worklink/repo"
+    root.mkdir(parents=True)
+    held_attempt, terminal_attempt = root / "441-1", root / "442-1"
+    for attempt in (held_attempt, terminal_attempt):
+        attempt.mkdir()
+        checkout = attempt / "checkout"
+        git(repo, "clone", "-q", str(repo), str(checkout))
+        git(checkout, "checkout", "-b", f"issue/{attempt.name[:3]}-a1")
+        (checkout / "target").mkdir()
+        (checkout / "target/artifact").write_text("rebuildable")
+        os.utime(attempt, (1, 1))
+    evidence = home / "state/worklink/evidence/442-1.json"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps({"issue": 442, "attempt": 1, "status": "blocked"}))
+    owners = PROwnerStore(home)
+    owners.initialize()
+    claim = ClaimRecord(441, 1, "agent", datetime.now(UTC))
+    ref = PRRef("acme/widget", "refs/heads/issue/441-a1")
+    key = PRKey(ref.repo, 44)
+    owner = owners.acquire(
+        ref, None, kind=PROwnerKind.WORKLINK, owner_id=worklink_pr_owner_id(claim),
+        checkout=held_attempt / "checkout",
+    )
+    owners.provisional_publication(owner, lambda: None)
+    assert owners.find(ref, key).phase == "uncertain"
+
+    def no_remote(args):
+        return subprocess.CompletedProcess(args, 0, "[]" if args[1:3] == ["issue", "list"] else "", "")
+
+    def sweep():
+        return build_outputs.retained_build_outputs(home, repo, remove=True, runner=no_remote, owners=owners)
+
+    def prune():
+        return autonomy.prune_stale_attempt_checkouts_for_home(home, repo=repo, runner=no_remote, owners=owners)
+
+    run_pointer = run_state_path(home, claim.issue_id)
+    run_pointer.parent.mkdir(parents=True)
+    terminal_output = terminal_attempt / "checkout/target/artifact"
+    for corrupt in (False, True):
+        if corrupt:
+            run_pointer.write_text("{")
+        assert sweep()["unavailable"] == 1
+        assert prune() == []
+        assert terminal_output.exists()
+
+    state = WorklinkRunState(
+        claim.issue_id, claim.attempt, "opencode", "local_subprocess", "controller", "0",
+        "issue/441-a1", "main", "main", str(repo), "https://github.com/acme/widget.git",
+        None, claim.claimed_at.isoformat(), checkout=str(held_attempt / "checkout"),
+    )
+    save_run_state(home, state)
+    owners.promote(owner, key, verify=lambda: True)
+    assert ci_recovery.retained_checkouts(home, owners=owners) == {held_attempt / "checkout"}
+    assert sweep()["unavailable"] == 0, cleanup_log
+    assert not terminal_output.exists()
+    assert prune() == [terminal_attempt]
+    assert (held_attempt / "checkout/target/artifact").exists()
 
 
 def test_ci_checkpoint_restores_completed_builder_without_test_evidence(recovery_rig):
@@ -454,9 +647,36 @@ async def test_resume_merged_live_recheck_mutant(terminal_rig, monkeypatch):
 @pytest.mark.asyncio
 async def test_resume_merged_retains_checkpoint_until_release_confirmed(terminal_rig, monkeypatch):
     from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PROwnerStore
+    from mimir_cultivate.worklink.publication_release import activate_owned_publication_release, publication_release_path
     from mimir_cultivate.worklink.run_state import load_run_state
 
-    (home, claim, _, _, forge, _), _, _, events = terminal_rig
+    (home, claim, _, evidence, forge, _), _, _, events = terminal_rig
+    owners = PROwnerStore(home)
+    owners.initialize()
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired
+        owner = ci_recovery.adopt_parked_pr_owner(owners, claim.issue_id, claims=claims)
+        path = home / "state/worklink/evidence" / f"{claim.issue_id}-{claim.attempt}.json"
+        db_context = owners._db
+
+        @contextmanager
+        def fail_retirement(*, write=False):
+            with db_context(write=write) as db:
+                yield db
+                if write:
+                    raise OwnershipRefused("injected release commit failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owners, "_db", fail_retirement)
+            with pytest.raises(OwnershipRefused, match="release commit failure"):
+                activate_owned_publication_release(owners, owner, claim, path, {
+                    "pr_url": evidence.pr_url, "issue_id": claim.issue_id, "attempt": claim.attempt,
+                }, confirm_terminal=lambda: True)
+        assert publication_release_path(home, path).is_file()
+        assert ci_recovery.parked_pr_seed(home, claim.issue_id, claims=claims).pr == owner.pr
+        assert ci_recovery.retained_checkouts(home, owners=owners) == {home}
     with monkeypatch.context() as patch:
         patch.setattr(ChainlinkClaims, "release_issue", lambda *a: False)
         result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)

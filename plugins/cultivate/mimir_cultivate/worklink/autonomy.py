@@ -418,11 +418,12 @@ def prune_stale_attempt_checkouts_for_home(
             Path(state.checkout).resolve() for state in list_run_states(home) if state.checkout
         }
         from .ci_recovery import retained_checkouts
+        owner_checkouts: set[Path] = set()
         try:
             if owners is None:
                 retained_run_paths.update(retained_checkouts(home))
             else:
-                retained_run_paths.update(retained_checkouts(home, owners=owners))
+                owner_checkouts = retained_checkouts(home, owners=owners)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             return []  # Unreadable ownership cannot authorize pruning.
         records = {Path(record.checkout).resolve(): record for record in list_orphan_block_records(home)}
@@ -435,6 +436,8 @@ def prune_stale_attempt_checkouts_for_home(
                 _report_reclaimed_attempt(child)
                 or _hold_retained_factory_attempt(child, factory_records)
                 or child.resolve() in retained_run_paths
+                or any(child.resolve() == path or child.resolve() in path.parents or path in child.resolve().parents
+                       for path in owner_checkouts)
                 or _attempt_is_active(child, factory_records, now=now)
                 or _attempt_held_by_factory_observation(
                     child,

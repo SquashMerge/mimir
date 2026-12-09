@@ -78,9 +78,13 @@ class WorklinkRunState:
     executor_process_epoch: str | None = None
     children_reaped: bool = False
     ci_deadline_at: str | None = None  # Absolute deadline for this published head.
+    shared_ci_slot: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.shared_ci_slot is None or self.phase not in {"ci_wait", "ci_slot_wait", "ci_repair"}:
+            del data["shared_ci_slot"]
+        return data
 
     @classmethod
     def from_json(cls, data: Any) -> "WorklinkRunState":
@@ -98,6 +102,12 @@ class WorklinkRunState:
         epoch = data.get("executor_process_epoch")
         reaped = data.get("children_reaped", False)
         ci_deadline = data.get("ci_deadline_at")
+        shared_ci_slot = data.get("shared_ci_slot")
+        if shared_ci_slot is not None and (
+            not isinstance(shared_ci_slot, str) or re.fullmatch(r"[0-9a-f]{64}", shared_ci_slot) is None
+            or phase not in {"ci_wait", "ci_slot_wait", "ci_repair"} or data["handle_substrate"] != "controller"
+        ):
+            raise ValueError("invalid shared CI reservation")
         if ci_deadline is not None:
             if not isinstance(ci_deadline, str) or datetime.fromisoformat(ci_deadline).tzinfo is None:
                 raise ValueError("invalid absolute CI deadline")
@@ -172,6 +182,7 @@ class WorklinkRunState:
             executor_process_epoch=epoch,
             children_reaped=reaped,
             ci_deadline_at=ci_deadline,
+            shared_ci_slot=shared_ci_slot,
         )
 
 
@@ -195,9 +206,9 @@ def save_run_state(home: Path, state: WorklinkRunState, *, durable: bool = False
     leave a half-written file a startup reconcile would choke on."""
     path = run_state_path(home, state.issue_id)
     if durable:
-        from mimir._atomic import atomic_write_json
+        from .control import _write_durable_worklink_json
 
-        atomic_write_json(path, state.to_json())
+        _write_durable_worklink_json(home, path, state.to_json())
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")

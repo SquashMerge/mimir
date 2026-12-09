@@ -17,13 +17,14 @@ from pathlib import Path
 import re
 import subprocess
 from typing import TYPE_CHECKING, Callable
+from urllib.parse import urlsplit
 
 from mimir._atomic import atomic_write_json
 from .claims import ChainlinkClaims, ClaimRecord, _claim_is_newer, claim_records_from_comments
 from .evidence import CommandResult, TestCounts, TestResult, WorklinkEvidence, validate_evidence
 from .pr_owner_store import OwnerRecord, OwnerSeed, OwnershipRefused, PRKey, PROwner, PROwnerStore, PRRef
 from .pr_ownership import worklink_pr_owner_id
-from .run_state import WorklinkRunState
+from .run_state import WorklinkRunState, load_run_state, save_run_state
 from .safe_git import ControllerGitPublication, SafeGitError
 
 if TYPE_CHECKING:
@@ -44,8 +45,8 @@ def latest_ci_claim(claims: ChainlinkClaims, issue_id: int) -> ClaimRecord | Non
 
 
 def same_ci_claim(latest: ClaimRecord | None, claim: ClaimRecord) -> bool:
-    return latest is not None and (latest.attempt, latest.agent_id, latest.claimed_at) == (
-        claim.attempt, claim.agent_id, claim.claimed_at,
+    return latest is not None and (latest.issue_id, latest.attempt, latest.agent_id, latest.claimed_at) == (
+        claim.issue_id, claim.attempt, claim.agent_id, claim.claimed_at,
     )
 
 
@@ -155,7 +156,7 @@ def _restore_legacy_ci_hold(data: dict, evidence: WorklinkEvidence) -> WorklinkE
     return evidence
 
 
-def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
+def load_checkpoint(path: Path, *, verify_scope: bool = False) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
     from .ci_gate import _PR, _SHA
 
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -184,6 +185,12 @@ def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, Worklink
     published = replace(evidence, status="completed", failure_reason=None, blocked_reason=None)
     if not validate_evidence(published).review_ready:
         raise ValueError("CI checkpoint lost its validated publication evidence")
+    if verify_scope and (capture := data.get("publication")) is not None:
+        seed = _checkpoint_seed(state, claim, evidence)
+        if (not isinstance(capture, dict) or _github_origin(capture.get("push_url")) != seed.destination.repo
+                or str(capture.get("repo_slug")).lower() != seed.destination.repo
+                or capture.get("branch_ref") != seed.destination.ref or capture.get("branch") != state.branch):
+            raise OwnershipRefused("CI checkpoint publication capture conflicts with its repo or ref")
     return state, claim, evidence
 
 
@@ -233,14 +240,32 @@ def adopt_legacy_starved(
             load_checkpoint(checkpoint_path(home, issue_id))
 
 
+def _github_origin(url: object) -> str | None:
+    if not isinstance(url, str):
+        return None
+    if url.startswith("git@github.com:"):
+        path = url.removeprefix("git@github.com:")
+    else:
+        try:
+            origin = urlsplit(url)
+            if (origin.hostname != "github.com" or origin.scheme not in {"http", "https", "ssh"}
+                    or origin.query or origin.fragment
+                    or (origin.scheme == "ssh" and origin.username != "git")):
+                return None
+        except ValueError:
+            return None
+        path = origin.path.removeprefix("/")
+    match = re.fullmatch(r"([a-z0-9_.-]+/[a-z0-9_.-]+)/?", path, re.IGNORECASE)
+    return match[1].lower().removesuffix(".git") if match else None
+
+
 def _checkpoint_seed(
     state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
 ) -> OwnerSeed:
     from .ci_gate import _PR
 
     match = _PR.fullmatch(evidence.pr_url or "")
-    remote = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([^/]+/[^/]+)", state.repo_url)
-    if (match is None or remote is None or remote[1].removesuffix(".git").lower() != match[1].lower()
+    if (match is None or _github_origin(state.repo_url) != match[1].lower()
             or not state.checkout or not Path(state.checkout).is_absolute()
             or state.handle_substrate != "controller" or state.phase not in {"ci_wait", "ci_slot_wait"}):
         raise OwnershipRefused("CI checkpoint has no exact publication scope")
@@ -252,26 +277,36 @@ def _checkpoint_seed(
         [owner_id, pr.repo, pr.number, destination.ref, evidence.head_sha, state.checkout],
         separators=(",", ":"),
     ).encode()).hexdigest()
-    return OwnerSeed(destination, pr, owner_id, checkpoint=identity)
+    return OwnerSeed(destination, pr, owner_id, checkpoint=identity, checkout=state.checkout)
 
 
 def parked_pr_seed(home: Path, issue_id: int, *, claims: ChainlinkClaims) -> OwnerSeed:
     """Read a migration seed while the issue writers are quiesced."""
+    from .control import _sync_worklink_witness
     from .publication_release import publication_is_released
 
-    state, claim, evidence = load_checkpoint(checkpoint_path(home, issue_id))
+    if claims.home_path is None or claims.home_path.resolve() != home.resolve():
+        raise OwnershipRefused("CI checkpoint requires a claim from the same Worklink home")
+    path = checkpoint_path(home, issue_id)
+    state, claim, evidence = load_checkpoint(path, verify_scope=True)
     evidence_path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
     if not same_ci_claim(latest_ci_claim(claims, issue_id), claim):
         raise OwnershipRefused("CI checkpoint is not the latest exact claim")
     if publication_is_released(home, evidence_path, evidence.pr_url):
         raise OwnershipRefused("CI checkpoint publication was released")
-    return _checkpoint_seed(state, claim, evidence)
+    _sync_worklink_witness(home, path)
+    return replace(_checkpoint_seed(state, claim, evidence), reservation=claims.shared_ci_reservation(issue_id))
 
 
 def adopt_parked_pr_owner(owners: PROwnerStore, issue_id: int, *, claims: ChainlinkClaims) -> PROwner:
     """Caller holds the issue lease. Recheck checkpoint and claim under the PR fence."""
     seed = parked_pr_seed(owners.home, issue_id, claims=claims)
-    return owners.adopt_parked(seed, verify=lambda: parked_pr_seed(owners.home, issue_id, claims=claims) == seed)
+    owner = owners.adopt_parked(seed, verify=lambda: parked_pr_seed(owners.home, issue_id, claims=claims) == seed)
+    if seed.reservation is not None:
+        bind_parked_ci_reservation(owners, owner, issue_id, claims=claims, confirm_borrow=lambda observed: (
+            observed == seed.reservation and parked_pr_seed(owners.home, issue_id, claims=claims) == seed
+        ))
+    return owner
 
 
 def park_pr_owner(
@@ -282,26 +317,132 @@ def park_pr_owner(
     seed = parked_pr_seed(owners.home, claim.issue_id, claims=claims)
     if (seed.owner_id, seed.destination, seed.pr) != (
         owner.owner_id, owner.destination, owner.pr,
-    ) or seed.owner_id != worklink_pr_owner_id(claim) or seed.checkpoint is None:
+    ) or seed.owner_id != worklink_pr_owner_id(claim) or seed.checkpoint is None or seed.checkout is None:
         raise OwnershipRefused("CI checkpoint does not belong to the current owner")
-    owners.park(owner, seed.checkpoint, verify=lambda: (
-        quiescent() is True and parked_pr_seed(owners.home, claim.issue_id, claims=claims) == seed
-    ))
+
+    def verify() -> bool:
+        if quiescent() is not True or parked_pr_seed(owners.home, claim.issue_id, claims=claims) != seed:
+            return False
+        if seed.reservation is not None:
+            _mark_remote_ci_wait(owners.home, OwnerRecord(
+                owner, "parked", seed.checkpoint, seed.checkout, seed.reservation,
+            ), claim)
+        return True
+
+    owners.park(owner, seed.checkpoint, checkout=seed.checkout, reservation=seed.reservation, verify=verify)
+
+
+def _owner_attempt(owner: PROwner) -> tuple[int, int]:
+    issue, attempt, agent, claimed_at = json.loads(owner.owner_id)
+    if (type(issue) is not int or issue <= 0 or type(attempt) is not int or attempt <= 0
+            or not isinstance(agent, str) or not isinstance(claimed_at, str)):
+        raise OwnershipRefused("Worklink owner has no exact claim identity")
+    return issue, attempt
+
+
+def _bound_checkpoint(home: Path, record: OwnerRecord) -> tuple[WorklinkRunState, ClaimRecord]:
+    issue, _ = _owner_attempt(record.owner)
+    state, claim, evidence = load_checkpoint(checkpoint_path(home, issue), verify_scope=True)
+    seed = _checkpoint_seed(state, claim, evidence)
+    owner = record.owner
+    if (seed.owner_id, seed.destination, seed.pr, seed.checkpoint, seed.checkout) != (
+        owner.owner_id, owner.destination, owner.pr, record.checkpoint, record.checkout,
+    ):
+        raise OwnershipRefused("CI checkpoint is not bound to the current PR owner")
+    return state, claim
 
 
 def verify_parked_pr_owner(home: Path, record: OwnerRecord) -> bool:
     """Compare the current checkpoint with an owner already held under its PR fence."""
-    owner = record.owner
     try:
-        issue_id, *_ = json.loads(owner.owner_id)
-        if type(issue_id) is not int or issue_id <= 0 or record.phase != "parked":
+        if record.phase != "parked":
             return False
-        seed = _checkpoint_seed(*load_checkpoint(checkpoint_path(home, issue_id)))
+        _bound_checkpoint(home, record)
     except (OSError, ValueError, KeyError, TypeError, OwnershipRefused):
         return False
-    return (seed.owner_id, seed.destination, seed.pr, seed.checkpoint) == (
-        owner.owner_id, owner.destination, owner.pr, record.checkpoint,
-    )
+    return True
+
+
+def exact_shared_ci_slot(
+    home: Path, record: OwnerRecord, state: WorklinkRunState | None, claim: ClaimRecord,
+) -> str:
+    checkpoint, saved_claim = _bound_checkpoint(home, record)
+    if (state is None or state.handle_substrate != "controller" or not same_ci_claim(saved_claim, claim)
+            or (state.issue_id, state.attempt, state.branch, state.checkout, state.started_at,
+                _github_origin(state.repo_url), state.repo) != (
+                checkpoint.issue_id, checkpoint.attempt, checkpoint.branch, checkpoint.checkout,
+                checkpoint.started_at, _github_origin(checkpoint.repo_url), checkpoint.repo,
+            ) or record.reservation is None):
+        raise OwnershipRefused("CI run pointer does not match the exact parked claim and checkout")
+    return hashlib.sha256(json.dumps([
+        record.owner.generation, record.checkpoint, record.reservation,
+    ]).encode()).hexdigest()
+
+
+def _mark_remote_ci_wait(
+    home: Path, record: OwnerRecord, claim: ClaimRecord, *, previous: OwnerRecord | None = None,
+) -> None:
+    state = load_run_state(home, claim.issue_id)
+    if state is None or state.phase not in {"ci_wait", "ci_slot_wait"}:
+        return  # No remote slot exemption until an exact run pointer exists.
+    slot = exact_shared_ci_slot(home, record, state, claim)
+    prior_slot = (exact_shared_ci_slot(home, previous, state, claim)
+                  if previous is not None and previous.reservation is not None else None)
+    if state.shared_ci_slot not in {None, slot, prior_slot}:
+        raise OwnershipRefused("CI wait pointer belongs to a different owner or reservation")
+    save_run_state(home, replace(state, shared_ci_slot=slot), durable=True)
+
+
+def shared_ci_wait_matches(owners: PROwnerStore, state: WorklinkRunState, reservation: str) -> ClaimRecord | None:
+    checkpoint, claim, evidence = load_checkpoint(checkpoint_path(owners.home, state.issue_id), verify_scope=True)
+    seed = _checkpoint_seed(checkpoint, claim, evidence)
+    assert seed.pr is not None
+    current = owners.lookup(seed.pr)
+    if (current is not None and current.phase == "parked" and current.reservation == reservation
+            and state.shared_ci_slot == exact_shared_ci_slot(owners.home, current, state, claim)):
+        return claim
+    return None
+
+
+def retained_ci_slots_without_lock(owners: PROwnerStore, physical_issues: set[int]) -> set[int]:
+    """A lost tracker lock does not erase a previously reserved local CI slot."""
+    retained = set()
+    for record in owners.worklink_owners():
+        if record.checkpoint is None or record.reservation is None:
+            continue
+        issue, _ = _owner_attempt(record.owner)
+        if issue in physical_issues:
+            continue
+        state = load_run_state(owners.home, issue)
+        if record.phase == "held" or state is None or state.phase not in {"ci_wait", "ci_slot_wait"}:
+            retained.add(issue)
+            continue
+        try:
+            _, claim = _bound_checkpoint(owners.home, record)
+            if state.shared_ci_slot == exact_shared_ci_slot(owners.home, record, state, claim):
+                continue
+        except (KeyError, OSError, TypeError, ValueError, OwnershipRefused):
+            pass
+        retained.add(issue)
+    return retained
+
+
+def bind_parked_ci_reservation(
+    owners: PROwnerStore, owner: PROwner, issue_id: int, *,
+    claims: ChainlinkClaims, confirm_borrow: Callable[[str], bool],
+) -> None:
+    """Record a verified borrow under the caller's issue lease and the shared claim fence."""
+    def verify(record: OwnerRecord) -> str:
+        _, claim = _bound_checkpoint(owners.home, record)
+        reservation = claims.shared_ci_reservation(issue_id)
+        if (claim.issue_id != issue_id or reservation is None or confirm_borrow(reservation) is not True
+                or not same_ci_claim(latest_ci_claim(claims, issue_id), claim)
+                or claims.shared_ci_reservation(issue_id) != reservation):
+            raise OwnershipRefused("parked CI borrow does not match the exact claim")
+        _mark_remote_ci_wait(owners.home, replace(record, reservation=reservation), claim, previous=record)
+        return reservation
+
+    owners.bind_parked_reservation(owner, verify=verify)
 
 
 def release_parked_pr_owner(
@@ -326,8 +467,8 @@ def resume_parked_pr_owner(
     if (owner.owner_id != worklink_pr_owner_id(claim) or claims.pr_owners is None
             or claims.pr_owners.home != owners.home):
         raise OwnershipRefused("CI resume requires the exact shared claim")
-    return owners.resume_parked(owner, verify=lambda record: (
-        verify_parked_pr_owner(owners.home, record) and claims.try_acquire_ci_slot(claim, cap=cap)
+    return owners.resume_parked(owner, verify=lambda record: claims._try_acquire_shared_ci_slot_locked(
+        record, claim, cap=cap,
     ))
 
 
@@ -339,8 +480,21 @@ def retained_checkouts(home: Path, *, owners: PROwnerStore | None = None) -> set
     if owners is not None:
         if home.resolve() != owners.home:
             raise OwnershipRefused("CI retention requires the same Worklink home")
-        if any(not verify_parked_pr_owner(home, record) for record in owners.parked_worklink_owners()):
-            raise OwnershipRefused("parked PR owner has an unverifiable checkpoint")
+        for record in owners.worklink_owners():
+            if record.phase == "parked":
+                try:
+                    state, _ = _bound_checkpoint(home, record)
+                except (KeyError, OSError, TypeError, ValueError, OwnershipRefused) as exc:
+                    raise OwnershipRefused("parked PR owner has an unverifiable checkpoint") from exc
+            else:
+                issue, attempt = _owner_attempt(record.owner)
+                state = load_run_state(home, issue)
+                if (state is None or (state.issue_id, state.attempt) != (issue, attempt)
+                        or record.checkout is None or state.checkout != record.checkout
+                        or _github_origin(state.repo_url) != record.owner.destination.repo
+                        or f"refs/heads/{state.branch}" != record.owner.destination.ref):
+                    raise OwnershipRefused("current Worklink PR owner has no verified checkout pointer")
+            paths.add(Path(state.checkout).resolve())
     return paths
 
 

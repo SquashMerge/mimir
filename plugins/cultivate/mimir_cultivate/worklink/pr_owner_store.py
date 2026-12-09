@@ -43,6 +43,8 @@ def _repository(value: str) -> str:
 
 
 def _head_ref(ref: str) -> str:
+    if not isinstance(ref, str):
+        raise ValueError("invalid full PR head ref")
     parts = ref.split("/")
     if (not ref.startswith("refs/heads/") or any(
         not part or part.startswith(".") or part.endswith(".lock") for part in parts
@@ -87,6 +89,8 @@ class OwnerRecord:
     owner: PROwner
     phase: str
     checkpoint: str | None
+    checkout: str | None
+    reservation: str | None
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,8 @@ class OwnerSeed:
     kind: PROwnerKind = PROwnerKind.WORKLINK
     phase: str = "parked"
     checkpoint: str | None = None
+    checkout: str | None = None
+    reservation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,8 @@ CREATE TABLE owners (
     owner_id TEXT NOT NULL,
     phase TEXT NOT NULL CHECK (phase IN ('held', 'reserved', 'running', 'parked', 'uncertain', 'released')),
     checkpoint TEXT,
+    checkout TEXT,
+    reservation TEXT,
     release_proof TEXT,
     CHECK (pr IS NOT NULL OR kind = 'worklink'),
     CHECK (phase != 'parked' OR (checkpoint IS NOT NULL AND pr IS NOT NULL)),
@@ -163,7 +171,7 @@ CREATE TABLE triage (
     version TEXT NOT NULL,
     head TEXT NOT NULL,
     ref TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('queued', 'attached', 'granted', 'cancelled')),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'dormant', 'revoked', 'attached', 'granted', 'cancelled')),
     generation INTEGER REFERENCES owners(generation),
     CHECK ((status IN ('attached', 'granted')) = (generation IS NOT NULL)),
     UNIQUE(repo, pr, source, event_id, version)
@@ -173,6 +181,7 @@ PRAGMA user_version = 1;
 
 _T = TypeVar("_T")
 ParkedCheck = Callable[[OwnerRecord], bool]
+TriageEligibility = Callable[[PRTriage, PRRef], bool | None]
 
 
 class PROwnerStore:
@@ -181,6 +190,9 @@ class PROwnerStore:
     Lock order is posture, sorted PR/ref locks, Chainlink claim mutex (for slot
     accounting), then a short DB transaction. Never hold a SQLite write
     transaction across a delegated effect. Callbacks must not reenter fences.
+    Blocking fence methods must run off an event loop that may own an async
+    effect; use run_effect_async for async delegates and offload synchronous
+    effects, transfer and posture transitions for their full duration.
     """
 
     def __init__(self, home: Path) -> None:
@@ -232,7 +244,7 @@ class PROwnerStore:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             os.close(fd)
             with closing(sqlite3.connect(self.path)) as db:
-                db.execute("PRAGMA synchronous = FULL")
+                db.execute("PRAGMA synchronous = EXTRA")
                 db.executescript(f"BEGIN IMMEDIATE;\n{_SCHEMA}\nCOMMIT;")
             for directory in (self.directory, self.directory.parent, self.home / "state", self.home):
                 fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
@@ -250,7 +262,7 @@ class PROwnerStore:
             with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys = ON")
-                db.execute("PRAGMA synchronous = FULL")
+                db.execute("PRAGMA synchronous = EXTRA")
                 with db:
                     db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                     if db.execute("PRAGMA user_version").fetchone()[0] != 1:
@@ -274,7 +286,7 @@ class PROwnerStore:
         pr = PRKey(row["repo"], row["pr"]) if row["pr"] is not None else None
         return OwnerRecord(
             PROwner(destination, pr, PROwnerKind(row["kind"]), row["owner_id"], row["generation"]),
-            row["phase"], row["checkpoint"],
+            row["phase"], row["checkpoint"], row["checkout"], row["reservation"],
         )
 
     @staticmethod
@@ -314,11 +326,24 @@ class PROwnerStore:
         with self._db() as db:
             return self._occupant(db, destination, pr)
 
-    def parked_worklink_owners(self) -> tuple[OwnerRecord, ...]:
+    def worklink_owners(self) -> tuple[OwnerRecord, ...]:
         with self._db() as db:
             return tuple(self._record(row) for row in db.execute(
-                "SELECT * FROM owners WHERE kind = 'worklink' AND phase = 'parked' ORDER BY generation",
+                "SELECT * FROM owners WHERE kind = 'worklink' AND phase != 'released' ORDER BY generation",
             ))
+
+    def recover_provisional(
+        self, destination: PRRef, *, owner_id: str, verify: Callable[[], bool],
+    ) -> PROwner:
+        """Recover a conventional generation by ref and exact claim, not by PR number."""
+        with self._fence((), (destination,)):
+            with self._db() as db:
+                current = self._occupant(db, destination, None)
+            if (current is None or current.owner.pr is not None or current.owner.kind != PROwnerKind.WORKLINK
+                    or current.owner.owner_id != owner_id or current.phase not in {"held", "uncertain"}
+                    or verify() is not True):
+                raise OwnershipRefused("provisional ref and exact Worklink claim could not be recovered")
+            return current.owner
 
     def _occupant(self, db: sqlite3.Connection, destination: PRRef, pr: PRKey | None) -> OwnerRecord | None:
         rows = db.execute(
@@ -338,11 +363,16 @@ class PROwnerStore:
     def _insert(
         self, db: sqlite3.Connection, destination: PRRef, pr: PRKey | None,
         kind: PROwnerKind, owner_id: str, phase: str, checkpoint: str | None = None,
+        checkout: str | None = None, reservation: str | None = None,
     ) -> PROwner:
         _identity(owner_id)
+        if checkout is not None and not Path(checkout).is_absolute():
+            raise OwnershipRefused("owner checkout must be an absolute path")
         generation = db.execute(
-            "INSERT INTO owners(repo, ref, pr, kind, owner_id, phase, checkpoint) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (destination.repo, destination.ref, pr.number if pr else None, kind, owner_id, phase, checkpoint),
+            "INSERT INTO owners(repo, ref, pr, kind, owner_id, phase, checkpoint, checkout, reservation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (destination.repo, destination.ref, pr.number if pr else None, kind, owner_id, phase,
+             checkpoint, checkout, reservation),
         ).lastrowid
         assert generation is not None
         return PROwner(destination, pr, kind, owner_id, generation)
@@ -355,17 +385,19 @@ class PROwnerStore:
 
     def acquire(
         self, destination: PRRef, pr: PRKey | None, *, kind: PROwnerKind, owner_id: str,
+        checkout: Path | None = None,
     ) -> PROwner:
         """Reserve a PR or, for conventional publication, its not-yet-bound ref."""
         self._check_scope(destination, pr)
         kind = PROwnerKind(kind)
         if kind not in {PROwnerKind.LEGACY, PROwnerKind.WORKLINK} or (pr is None and kind != PROwnerKind.WORKLINK):
             raise OwnershipRefused("owner must be admitted through its lifecycle")
-        with self._fence((pr,) if pr else (), (destination,)), self._db(write=True) as db:
+        with self._fence((pr,) if pr else (), (destination,)), self._claim_fence(), self._db(write=True) as db:
             self._check_posture(PRPosture(self._settings(db)["posture"]), kind)
             if self._occupant(db, destination, pr):
                 raise OwnershipRefused("PR or its exact head ref is already owned")
-            return self._insert(db, destination, pr, kind, owner_id, "held")
+            return self._insert(db, destination, pr, kind, owner_id, "held",
+                                checkout=str(checkout) if checkout is not None else None)
 
     def provisional_publication(self, owner: PROwner, operation: Callable[[], _T]) -> _T:
         """Record uncertainty before any push/create. Only promotion or drain can settle it."""
@@ -391,7 +423,7 @@ class PROwnerStore:
                     raise OwnershipRefused("provisional publication no longer owns its destination")
             if verify() is not True:
                 raise OwnershipRefused("provisional publication could not be reconciled")
-            with self._db(write=True) as db:
+            with self._claim_fence(), self._db(write=True) as db:
                 db.execute(
                     "UPDATE owners SET pr = ?, phase = 'held' WHERE generation = ?", (pr.number, owner.generation),
                 )
@@ -505,10 +537,12 @@ class PROwnerStore:
         if current is None:
             return self._insert(
                 db, seed.destination, seed.pr, seed.kind, seed.owner_id, seed.phase, seed.checkpoint,
+                seed.checkout, seed.reservation,
             )
         if (current.owner.kind != seed.kind or current.owner.owner_id != seed.owner_id
                 or current.owner.pr != seed.pr or current.owner.destination != seed.destination
-                or current.phase != seed.phase or current.checkpoint != seed.checkpoint):
+                or current.phase != seed.phase or current.checkpoint != seed.checkpoint
+                or current.checkout != seed.checkout or current.reservation != seed.reservation):
             raise OwnershipRefused("migration conflicts with current PR owner")
         return current.owner
 
@@ -518,44 +552,59 @@ class PROwnerStore:
         """Adopt an already durable checkpoint, revalidated under the same fence."""
         if seed.pr is None or seed.phase != "parked":
             raise OwnershipRefused("parked adoption requires a bound checkpoint")
-        with self._fence((seed.pr,), (seed.destination,)):
+        with self._fence((seed.pr,), (seed.destination,)), self._claim_fence():
             if verify() is not True:
                 raise OwnershipRefused("parked checkpoint changed before adoption")
             with self._db(write=True) as db:
                 return self._seed(db, seed)
 
-    def park(self, owner: PROwner, checkpoint: str, *, verify: Callable[[], bool]) -> None:
+    def park(self, owner: PROwner, checkpoint: str, *, checkout: str, reservation: str | None,
+             verify: Callable[[], bool]) -> None:
         """Persist parking only after the exact checkpoint and quiescence are verified."""
-        from .control import _claim_mutex
-
         _identity(checkpoint)
         if owner.pr is None or owner.kind != PROwnerKind.WORKLINK:
             raise OwnershipRefused("only a bound Worklink CI owner can park")
-        with self._fence((owner.pr,)):
+        with self._fence((owner.pr,)), self._claim_fence():
             with self._db() as db:
-                if self._exact(db, owner).phase != "held":
+                record = self._exact(db, owner)
+                if record.phase != "held" or record.checkout not in {None, checkout}:
                     raise OwnershipRefused("owner cannot park in its current phase")
             if verify() is not True:
                 raise OwnershipRefused("PR owner parking is unconfirmed")
-            with _claim_mutex(self.home), self._db(write=True) as db:
+            with self._db(write=True) as db:
                 db.execute(
-                    "UPDATE owners SET phase = 'parked', checkpoint = ? WHERE generation = ?",
-                    (checkpoint, owner.generation),
+                    "UPDATE owners SET phase = 'parked', checkpoint = ?, checkout = ?, reservation = ? "
+                    "WHERE generation = ?", (checkpoint, checkout, reservation, owner.generation),
                 )
+
+    def bind_parked_reservation(self, owner: PROwner, *, verify: Callable[[OwnerRecord], str]) -> None:
+        """Bind a verified new physical borrow, still without effect authority."""
+        if owner.pr is None or owner.kind != PROwnerKind.WORKLINK:
+            raise OwnershipRefused("not a Worklink CI owner")
+        with self._fence((owner.pr,)), self._claim_fence():
+            with self._db() as db:
+                record = self._exact(db, owner)
+                if record.phase != "parked":
+                    raise OwnershipRefused("owner is not parked")
+            reservation = verify(record)
+            _identity(reservation)
+            with self._db(write=True) as db:
+                db.execute("UPDATE owners SET reservation = ? WHERE generation = ?", (reservation, owner.generation))
 
     def resume_parked(self, owner: PROwner, *, verify: ParkedCheck) -> bool:
         """Resume the same owner after the caller verifies and reacquires the CI claim."""
         if owner.pr is None or owner.kind != PROwnerKind.WORKLINK:
             raise OwnershipRefused("not a Worklink CI owner")
-        with self._fence((owner.pr,)):
+        with self._fence((owner.pr,)), self._claim_fence():
             with self._db() as db:
                 record = self._exact(db, owner)
-                if record.phase != "parked":
+                if record.phase not in {"parked", "held"} or record.checkpoint is None:
                     raise OwnershipRefused("owner is not parked")
             if verify(record) is not True:
                 return False
-            with self._db(write=True) as db:
-                db.execute("UPDATE owners SET phase = 'held' WHERE generation = ?", (owner.generation,))
+            if record.phase == "parked":
+                with self._db(write=True) as db:
+                    db.execute("UPDATE owners SET phase = 'held' WHERE generation = ?", (owner.generation,))
             return True
 
     def release(self, owner: PROwner, *, proof: str, verify: Callable[[OwnerRecord], bool]) -> None:
@@ -582,6 +631,16 @@ class PROwnerStore:
         """Distinguish a durably retired exact generation from a missing owner."""
         with self._db() as db:
             return self._released(db, owner, proof)
+
+    def publication_release_confirmed(self, owner: PROwner, proof: str) -> bool:
+        """An old sidecar cannot cover a newer claim or a current writer."""
+        with self._db() as db:
+            return (self._released(db, owner, proof)
+                    and self._occupant(db, owner.destination, owner.pr) is None
+                    and db.execute(
+                        "SELECT 1 FROM owners WHERE kind = ? AND owner_id = ? AND generation > ?",
+                        (owner.kind, owner.owner_id, owner.generation),
+                    ).fetchone() is None)
 
     def _released(self, db: sqlite3.Connection, owner: PROwner, proof: str) -> bool:
         row = db.execute("SELECT * FROM owners WHERE generation = ?", (owner.generation,)).fetchone()
@@ -651,7 +710,8 @@ class PROwnerStore:
 
         with _claim_mutex(self.home), self._db(write=True) as db:
             return db.execute(
-                "UPDATE triage SET status = 'cancelled' WHERE sequence = ? AND status = 'queued'", (sequence,),
+                "UPDATE triage SET status = 'cancelled' WHERE sequence = ? AND status IN ('queued', 'dormant')",
+                (sequence,),
             ).rowcount == 1
 
     def _remediation_slots(self, db: sqlite3.Connection) -> int:
@@ -664,17 +724,51 @@ class PROwnerStore:
         with self._db() as db:
             return self._remediation_slots(db)
 
-    @staticmethod
-    def _queue_head(db: sqlite3.Connection) -> sqlite3.Row | None:
-        return db.execute("SELECT * FROM triage WHERE status = 'queued' ORDER BY sequence LIMIT 1").fetchone()
+    def _set_queue_eligibility(self, sequence: int, verdict: bool | None) -> None:
+        status = "queued" if verdict is True else "revoked" if verdict is False else "dormant"
+        with self._db(write=True) as db:
+            db.execute(
+                "UPDATE triage SET status = ? WHERE sequence = ? AND status IN ('queued', 'dormant')",
+                (status, sequence),
+            )
 
-    def leaf_turn(self) -> bool:
+    @staticmethod
+    def _queue_verdict(assess: Callable[[], bool | None]) -> bool | None:
+        try:
+            return assess()
+        except (OSError, OwnershipRefused):
+            return None
+
+    def _eligible_head(self, assess: TriageEligibility) -> int | None:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM triage WHERE status IN ('queued', 'dormant') ORDER BY sequence").fetchall()
+        for row in rows:
+            pr = PRKey(row["repo"], row["pr"])
+            ref = PRRef(pr.repo, row["ref"])
+            event = PRTriage(pr, row["source"], row["event_id"], row["version"], row["head"])
+            with self._db() as db:
+                occupied = db.execute(
+                    "SELECT 1 FROM owners WHERE repo = ? AND (ref = ? OR pr = ?) AND phase != 'released'",
+                    (pr.repo, ref.ref, pr.number),
+                ).fetchone() is not None
+            # Attachment is not a fresh grant. Recheck this row next time even
+            # if the current owner is provisional, fenced, or unverifiable.
+            verdict = None if occupied else self._queue_verdict(lambda: assess(event, ref))
+            if verdict is True:
+                if row["status"] != "queued":
+                    self._set_queue_eligibility(row["sequence"], True)
+                return row["sequence"]
+            if verdict is False or row["status"] != "dormant":
+                self._set_queue_eligibility(row["sequence"], verdict)
+        return None
+
+    def leaf_turn(self, assess: TriageEligibility) -> bool:
         """Called under the existing claim mutex, after physical capacity and CI checks."""
         with self._db() as db:
             settings = self._settings(db)
             self._check_fresh_recovery(settings)
-            return (settings["posture"] not in {PRPosture.SOAK, PRPosture.RETIRED}
-                    or settings["next_fresh"] == "leaf" or self._queue_head(db) is None)
+        return (settings["posture"] not in {PRPosture.SOAK, PRPosture.RETIRED}
+                or settings["next_fresh"] == "leaf" or self._eligible_head(assess) is None)
 
     @staticmethod
     def _check_fresh_recovery(settings: sqlite3.Row) -> None:
@@ -716,7 +810,8 @@ class PROwnerStore:
 
     def reserve_remediation(
         self, sequence: int, event: PRTriage, destination: PRRef, *, owner_id: str, cap: int,
-        capacity: Callable[[], tuple[int, bool, bool]], revalidate: Callable[[], bool],
+        capacity: Callable[[], tuple[int, bool, bool]], revalidate: Callable[[], bool | None],
+        assess: TriageEligibility,
         check_parked: ParkedCheck | None = None,
     ) -> PROwner | None:
         """Hard admission via claims: capacity returns (local leaves, CI waiting, leaf eligible)."""
@@ -727,25 +822,36 @@ class PROwnerStore:
                 self._check_posture(PRPosture(settings["posture"]), PROwnerKind.REMEDIATION)
                 self._check_fresh_recovery(settings)
                 row = self._existing_triage(db, event, destination)
-                if row is None or row["sequence"] != sequence or row["status"] != "queued":
+                if row is None or row["sequence"] != sequence or row["status"] not in {"queued", "dormant"}:
                     return None
-                current = self._occupant(db, destination, event.pr)
-                first = self._queue_head(db)
+                try:
+                    current = self._occupant(db, destination, event.pr)
+                except OwnershipRefused:
+                    conflict = True
+                    current = None
+                else:
+                    conflict = False
                 slots = self._remediation_slots(db)
-            if revalidate() is not True:
-                raise OwnershipRefused("queued remediation no longer has current eligibility")
+            verdict = self._queue_verdict(revalidate)
+            if verdict is not True or conflict:
+                self._set_queue_eligibility(sequence, verdict if verdict is False else None)
+                return None
             if current is not None:
                 if (current.owner.pr != event.pr or current.owner.destination != destination
                         or current.phase == "uncertain" or (current.phase == "parked"
                         and (check_parked is None or check_parked(current) is not True))):
-                    raise OwnershipRefused("queued PR owner could not be verified")
+                    self._set_queue_eligibility(sequence, None)
+                    return None
                 with self._db(write=True) as db:
                     db.execute(
                         "UPDATE triage SET status = 'attached', generation = ? WHERE sequence = ?",
                         (current.owner.generation, sequence),
                     )
                 return None
-            if first is None or first["sequence"] != sequence:
+            first = self._eligible_head(lambda candidate, ref: (
+                True if candidate == event and ref == destination else assess(candidate, ref)
+            ))
+            if first != sequence:
                 return None
             active, ci_waiting, leaf_eligible = capacity()
             if active + slots >= cap or ci_waiting or (leaf_eligible and settings["next_fresh"] == "leaf"):

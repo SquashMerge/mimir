@@ -917,16 +917,17 @@ def shared_claims(tmp_path):
             return subprocess.CompletedProcess(args, 0, "[]", "")
         return completed(args)
 
-    def client():
+    def client(assess=lambda _event, _ref: True):
         return ChainlinkClaims(
             agent_id="agent", runner=runner, home_path=tmp_path, pr_owners=PROwnerStore(tmp_path),
+            triage_eligibility=assess,
         )
 
     return store, client, locks, comments
 
 
 def test_remediation_shared_claim_cap_generation_and_alternation(shared_claims):
-    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PRRef, PRTriage
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRRef, PRTriage
 
     store, client, locks, comments = shared_claims
     claims = client()
@@ -961,6 +962,61 @@ def test_remediation_shared_claim_cap_generation_and_alternation(shared_claims):
     assert client().active_worklink_lock_count(exclude_label="worklink:epic") == 1
     store.release(owner, proof="verified job retirement", verify=lambda _: True)
     assert claims.claim_issue(9, max_active_locks=1, exclude_active_label="worklink:epic").claimed
+    assert claims.release_issue(9)
+
+    def queue(number):
+        candidate = replace(event, pr=PRKey(destination.repo, number), event_id=str(number))
+        ref = PRRef(destination.repo, f"refs/heads/branch-{number}")
+        return store.queue_remediation(candidate, ref).sequence, candidate, ref
+
+    revoked, fenced, unknown = map(queue, (23, 24, 25))
+    provisional_ref = fenced[2]
+    store.acquire(provisional_ref, None, kind=PROwnerKind.WORKLINK, owner_id="exact-claim")
+    store = PROwnerStore(store.home)
+    # No retained Python token or PR number is needed, even before the first effect.
+    with pytest.raises(OwnershipRefused, match="could not be recovered"):
+        store.recover_provisional(provisional_ref, owner_id="another-claim", verify=lambda: True)
+    with pytest.raises(OwnershipRefused, match="could not be recovered"):
+        store.recover_provisional(provisional_ref, owner_id="exact-claim", verify=lambda: False)
+    recovered = store.recover_provisional(provisional_ref, owner_id="exact-claim", verify=lambda: True)
+    with pytest.raises(SimulatedCreateLoss):
+        store.provisional_publication(recovered, _lose_create_ack)
+    del recovered
+    store = PROwnerStore(store.home)
+    assert store.recover_provisional(provisional_ref, owner_id="exact-claim", verify=lambda: True).pr is None
+
+    def eligibility(candidate, _ref):
+        return {23: False, 25: None}.get(candidate.pr.number, True)
+
+    claims = client(eligibility)
+    assert claims.claim_issue(10, max_active_locks=2, exclude_active_label="worklink:epic").claimed
+    assert claims.release_issue(10)  # No ineligible head can hold the remediation turn hostage.
+    assert store.queue_remediation(*revoked[1:]).status == "revoked"
+    assert store.queue_remediation(*fenced[1:]).status == "dormant"
+    assert store.queue_remediation(*unknown[1:]).status == "dormant"
+
+    first, second = map(queue, (26, 27))
+    claims = client(eligibility)
+    assert claims.try_claim_remediation(
+        *second, cap=2, owner_id="second", leaf_eligible=lambda: True, revalidate=lambda: True,
+    ) is None  # FIFO considers only the two eligible contenders.
+    first_owner = claims.try_claim_remediation(
+        *first, cap=2, owner_id="first", leaf_eligible=lambda: True, revalidate=lambda: True,
+    )
+    assert first_owner is not None
+    second_owner = claims.try_claim_remediation(
+        *second, cap=2, owner_id="second", leaf_eligible=lambda: False, revalidate=lambda: True,
+    )
+    assert second_owner is not None and first_owner.pr != second_owner.pr
+    assert client().active_worklink_lock_count(exclude_label="worklink:epic") == 2
+
+
+class SimulatedCreateLoss(TimeoutError):
+    pass
+
+
+def _lose_create_ack():
+    raise SimulatedCreateLoss("fixture lost the create acknowledgment")
 
 
 def test_remediation_fifo_distinct_reservations_and_epic_scope(shared_claims):

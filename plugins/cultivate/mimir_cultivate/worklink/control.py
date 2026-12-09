@@ -442,6 +442,42 @@ def _claim_mutex(home: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _write_durable_worklink_json(home: Path, path: Path, payload: dict) -> None:
+    """Write a recovery witness; directory fsync failure is a failed write."""
+    import tempfile
+
+    home = home.resolve()
+    destination = path.parent.resolve() / path.name
+    destination.relative_to(home)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, destination)
+        _sync_worklink_witness(home, destination)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _sync_worklink_witness(home: Path, path: Path) -> None:
+    """Confirm both witness bytes and directory entries before committing their use."""
+    home = home.resolve()
+    path = path.parent.resolve() / path.name
+    path.relative_to(home)
+    for entry in (path, *path.parents):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if entry != path else 0)
+        fd = os.open(entry, flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if entry == home:
+            break
+
+
 def archive_worklink_factory_records(
     home: Path,
     issue_id: int,

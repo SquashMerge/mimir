@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
 import subprocess
+import stat
 
 import pytest
 
@@ -65,7 +67,7 @@ def release(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("status", ["blocked", "failed", "completed"])
-def test_release_closed_unmerged_publication_is_audited(tmp_path, release, status):
+def test_release_closed_unmerged_publication_is_audited(tmp_path, monkeypatch, release, status):
     invoke, evidence, _, calls, _ = release
     evidence.write_text(json.dumps({"status": status, "pr_url": PR_URL}))
     original = evidence.read_bytes()
@@ -88,16 +90,20 @@ def test_release_closed_unmerged_publication_is_audited(tmp_path, release, statu
     assert ChainlinkClaims(agent_id="test", home_path=tmp_path).review_ready_evidence(441) is None
     with _leaf_publication(tmp_path, 441, 2):
         pass
+    if status == "completed":
+        _assert_owned_release_recovery(tmp_path / "owned", monkeypatch)
 
 
-def test_owned_publication_release_requires_the_exact_generation_and_durable_record(tmp_path, monkeypatch, release):
-    from mimir import _atomic
+def _assert_owned_release_recovery(home, monkeypatch):
     from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRRef
     from mimir_cultivate.worklink.pr_ownership import worklink_pr_owner_id
-    from mimir_cultivate.worklink.publication_release import activate_owned_publication_release
+    from mimir_cultivate.worklink.publication_release import activate_owned_publication_release, publication_is_released
 
-    _, evidence, _, _, _ = release
-    owners = PROwnerStore(tmp_path)
+    home.mkdir()
+    evidence = home / "state/worklink/evidence/441-1.json"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps({"status": "completed", "pr_url": PR_URL}))
+    owners = PROwnerStore(home)
     owners.initialize()
     claim = ClaimRecord(441, 1, "agent", datetime.now(UTC))
     key = PRKey("example/project", 214)
@@ -105,20 +111,51 @@ def test_owned_publication_release_requires_the_exact_generation_and_durable_rec
     owner_id = worklink_pr_owner_id(claim)
     owner = owners.acquire(destination, key, kind=PROwnerKind.WORKLINK, owner_id=owner_id)
     record = {"pr_url": PR_URL, "issue_id": 441, "attempt": 1, "reason": "verified closure"}
+    marker = publication_release_path(home, evidence)
+    claims = ChainlinkClaims(agent_id="agent", home_path=home)
 
-    def unavailable(*_, **__):
-        raise OSError("release marker unavailable")
+    def release():
+        activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: True)
+
+    sync = os.fsync
+
+    def unavailable(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("release directory sync unavailable")
+        sync(fd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_atomic, "atomic_write_json", unavailable)
-        with pytest.raises(OSError, match="release marker unavailable"):
-            activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: True)
+        patch.setattr(os, "fsync", unavailable)
+        with pytest.raises(OSError, match="release directory sync unavailable"):
+            release()
+    assert marker.exists()  # A visible rename alone is not a commitment.
+    assert not publication_is_released(home, evidence, PR_URL)
     assert owners.lookup(key).owner == owner
-    with pytest.raises(OwnershipRefused, match="unconfirmed"):
-        activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: False)
-    activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: True)
-    assert json.loads(publication_release_path(tmp_path, evidence).read_text()) == {
-        **record, "owner_generation": owner.generation,
+    marker.unlink()
+
+    real_db = owners._db
+
+    @contextmanager
+    def fail_retirement(*, write=False):
+        with real_db(write=write) as db:
+            yield db
+            if write:
+                assert marker.is_file()
+                raise OwnershipRefused("injected loss before SQLite commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owners, "_db", fail_retirement)
+        with pytest.raises(OwnershipRefused, match="before SQLite commit"):
+            release()
+    assert not publication_is_released(home, evidence, PR_URL)
+    assert claims.review_ready_evidence(441) is not None
+    owners = PROwnerStore(home)
+    assert owners.lookup(key).owner == owner
+    release()
+    assert publication_is_released(home, evidence, PR_URL)
+    assert claims.review_ready_evidence(441) is None
+    assert json.loads(marker.read_text()) == {
+        **record, "owner_generation": owner.generation, "owner_id": owner_id, "owner_ref": destination.ref,
     }
     replacement = owners.acquire(destination, key, kind=PROwnerKind.WORKLINK, owner_id=owner_id)
     activate_owned_publication_release(
@@ -126,6 +163,8 @@ def test_owned_publication_release_requires_the_exact_generation_and_durable_rec
         confirm_terminal=lambda: pytest.fail("a release replay revalidated the replacement"),
     )
     assert owners.lookup(key).owner == replacement
+    assert not publication_is_released(home, evidence, PR_URL)
+    assert claims.review_ready_evidence(441) is not None
 
 
 @pytest.mark.parametrize("state,merged", [("open", False), ("closed", True)], ids=["open", "merged"])
