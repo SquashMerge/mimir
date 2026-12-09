@@ -8,6 +8,8 @@ files (which are writable by participants) are trusted as timing evidence.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import hmac
 import json
@@ -170,6 +172,34 @@ class LeaseRelay:
             done, _ = await asyncio.wait((task,), timeout=min(remaining, 0.05))
             if done:
                 return task.result()
+
+
+@asynccontextmanager
+async def controller_heavy_lease(environment: dict[str, str], tier: str) -> AsyncIterator[None]:
+    """Acquire the existing lease without giving a worker its socket or token."""
+    from ..contained_execution import heavy_lock_environment, validate_heavy_lock_tier
+    from .remediation_broker import ContainmentUnavailable
+
+    settings = heavy_lock_environment(environment)
+    if not settings:
+        raise ContainmentUnavailable("no shared suite lease")
+    validate_heavy_lock_tier(tier)
+    relay = LeaseRelay(settings)
+    await relay.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(relay.path)
+        try:
+            writer.write(json.dumps({"auth": relay.token, "tier": tier}).encode() + b"\n")
+            await writer.drain()
+            async with asyncio.timeout(float(settings.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"))):
+                if await reader.readline() != b"acquired\n":
+                    raise ContainmentUnavailable("suite lease was not acquired")
+                yield
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await relay.close()
 
 
 class BuilderLeaseCompute:

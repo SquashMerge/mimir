@@ -1976,6 +1976,22 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         raise RuntimeError("session operation requires the exact contract and checkout FD")
     _validate_executor_identity(request)
     path_addressed = len(fds) == count - 1
+    session_request = request.get("request") if create else None
+    remediation_create = isinstance(session_request, dict) and session_request.get("kind") == "pr_remediation"
+    if remediation_create:
+        from dataclasses import fields
+        from .backends.base import RemediationSessionRequest
+        from .remediation_broker import ContainmentUnavailable
+
+        if (path_addressed or request["pass_env"] != {} or request["git_settings"] != []
+                or set(session_request) != {field.name for field in fields(RemediationSessionRequest)}
+                or type(request["timeout_s"]) is not int or request["timeout_s"] <= 0):
+            raise ContainmentUnavailable("invalid remediation session envelope")
+        protected = RemediationSessionRequest(**session_request)
+        if protected.daemon_generation != request["generation"]:
+            raise ContainmentUnavailable("remediation generation binding mismatch")
+        if protected.executor_generation != EXECUTOR_INSTANCE_ID:
+            raise ContainmentUnavailable("remediation executor generation is stale")
     epic_create = create and request.get("request", {}).get("kind") == "epic"
     if epic_create and not path_addressed:
         # Epics use the factory ownership-transfer boundary, never a leaf/spawn
@@ -2019,6 +2035,11 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     snapshot = parse_launch_snapshot(read_json(paths.snapshot, uid=identities.mimir_uid, mode=0o600))
     if create and snapshot.launch_generation != request["generation"]:
         raise RuntimeError("session launch generation is stale")
+    if remediation_create:
+        # Git's confined startup has no positive witness. Do not normalize the
+        # checkout, forward credentials, or start the ordinary session helper.
+        _send(connection, {"admission_state": "refused", "reason": "containment_unavailable"})
+        return
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
         # The helper builds shell environments from its own env, not ours.

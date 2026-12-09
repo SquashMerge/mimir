@@ -15,6 +15,7 @@ import stat
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from uuid import uuid4
 
@@ -116,6 +117,10 @@ def read_json(path: Path, *, uid: int, mode: int, bound: int = 16384) -> object:
 
 def atomic_json(path: Path, payload: object, *, uid: int, gid: int, mode: int) -> None:
     raw = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+    _atomic_private_file(path, raw, uid=uid, gid=gid, mode=mode)
+
+
+def _atomic_private_file(path: Path, raw: bytes, *, uid: int, gid: int, mode: int) -> None:
     if len(raw) > 16384:
         raise PrivateStateError("state file too large")
     with directory_fd(path.parent) as parent:
@@ -136,6 +141,16 @@ def atomic_json(path: Path, payload: object, *, uid: int, gid: int, mode: int) -
                 os.unlink(name, dir_fd=parent)
             except FileNotFoundError:
                 pass
+
+
+def project_remediation_plugin(
+    destination: Path, *, uid: int, gid: int,
+) -> None:
+    """Project the shipped server plugin from the installed Cultivate package."""
+    prepare_directory(destination, uid=uid, gid=gid, mode=0o700)
+    resource = files(__package__).joinpath("remediation_opencode_plugin.ts")
+    # OpenCode V2 resolves package directories with a server entrypoint.
+    _atomic_private_file(destination / "server.ts", resource.read_bytes(), uid=uid, gid=gid, mode=0o600)
 
 
 def prepare_directory(path: Path, *, uid: int, gid: int, mode: int) -> None:

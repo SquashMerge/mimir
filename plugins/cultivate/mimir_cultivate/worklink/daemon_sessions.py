@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
 import fcntl
 import hashlib
 from dataclasses import asdict, dataclass, field, replace
@@ -13,10 +14,15 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import TYPE_CHECKING
 import uuid
 
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
+
+if TYPE_CHECKING:
+    from .daemon_config import RemediationPlugin
+    from .remediation_broker import JobEndpoint, RemediationJob
 
 
 # Leave ample time for the operation itself before the executor kills the helper.
@@ -238,6 +244,35 @@ def session_permissions(request: SessionRequest, *, jobs_enabled: bool = False) 
 
 
 class SessionController:
+    @staticmethod
+    async def enroll_remediation(
+        client: OpenCodeDaemonClient, runtime: RemediationPlugin, endpoint: JobEndpoint,
+        model: Mapping[str, str], bind_job: Callable[[str], RemediationJob],
+    ) -> str:
+        """Enroll the native session before allowing its caller to submit input."""
+        from .daemon_config import REMEDIATION_AGENT
+        from .remediation_broker import ContainmentUnavailable
+
+        if (runtime.generation != endpoint.generation or runtime.socket != endpoint.path
+                or runtime.enrollments != endpoint.enrollments
+                or not runtime.directory.is_dir()
+                or runtime.directory.resolve() != runtime.directory):
+            raise ContainmentUnavailable("remediation runtime binding changed")
+        result = await client.create_session(
+            directory=str(runtime.directory), model=model, agent=REMEDIATION_AGENT,
+            permissions=[{"action": "*", "resource": "*", "effect": "deny"},
+                         {"action": "worklink_remediation_job", "resource": "*", "effect": "allow"}],
+        )
+        session = result["data"]["id"]
+        job = bind_job(session)
+        if (job.binding.session != session or job.binding.daemon_generation != runtime.generation
+                or runtime.directory == job.binding.checkout
+                or runtime.directory.is_relative_to(job.binding.checkout)):
+            raise ContainmentUnavailable("remediation session binding mismatch")
+        await client.set_environment(session, {})
+        endpoint.enroll(job)
+        return session
+
     def __init__(self, client: OpenCodeDaemonClient, path: Path, record: ControllerRecord) -> None:
         record.validate()
         self.client = client

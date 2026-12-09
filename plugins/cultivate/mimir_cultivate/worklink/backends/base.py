@@ -12,6 +12,7 @@ import asyncio
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+import re
 from typing import Any, Mapping, Protocol, Sequence
 from ..execution_policy import ExecutionPolicy
 
@@ -51,7 +52,9 @@ class SessionRequest:
     agent: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in {"leaf", "spawn", "epic"}:
+        if self.kind not in {"leaf", "spawn", "epic"} and not (
+            self.kind == "pr_remediation" and isinstance(self, RemediationSessionRequest)
+        ):
             raise ValueError("invalid session kind")
         if self.agent is not None and (not isinstance(self.agent, str) or not self.agent
                                       or len(self.agent.encode()) > 1024
@@ -70,6 +73,22 @@ class SessionRequest:
                 or any(not isinstance(rule, str) or not rule or len(rule.encode()) > 1024
                        or any(char in rule for char in "\x00\r\n") for rule in self.shell_allowlist)):
             raise ValueError("invalid session shell allowlist")
+
+
+@dataclass(frozen=True, kw_only=True)
+class RemediationSessionRequest(SessionRequest):
+    """Controller-only request; ordinary session wire fields remain unchanged."""
+
+    job: str
+    daemon_generation: str
+    executor_generation: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (self.kind != "pr_remediation" or self.shell_allowlist or self.agent is not None
+                or any(not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) is None
+                       for value in (self.job, self.daemon_generation, self.executor_generation))):
+            raise ValueError("invalid protected remediation session request")
 
 
 @dataclass(frozen=True)

@@ -390,8 +390,24 @@ class WorkerClient:
         Observation/cancellation must still prove history/inbox quiescence.
         """
         from dataclasses import asdict
+        from .backends.base import RemediationSessionRequest
         from .daemon_gate import prepare_daemon_health
         from .backends.base import SessionAdmissionError
+
+        if isinstance(request, RemediationSessionRequest):
+            from .remediation_broker import ContainmentUnavailable
+
+            if self.checkout is None or pass_env or git_settings:
+                raise ContainmentUnavailable("remediation requires an issued checkout and empty projections")
+            result = await self._session_rpc("session_create", {
+                "generation": request.daemon_generation, "request": asdict(request),
+                "timeout_s": timeout_s, "pass_env": {}, "git_settings": [],
+            })
+            if result == {"admission_state": "refused", "reason": "containment_unavailable"}:
+                raise ContainmentUnavailable("executor has no verified remediation profile")
+            # This boundary cannot yet attest a remediation launch. Preserve
+            # anything the other end claims to have created for reconciliation.
+            raise SessionAdmissionError(uncertain=True, generation=request.daemon_generation)
 
         health = await asyncio.to_thread(prepare_daemon_health, dict(os.environ))
         if health.get("ok") is not True:
