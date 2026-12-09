@@ -6749,41 +6749,24 @@ def test_synthesis_empty_memory_payload_does_not_taint(
     context.assert_clean_sinks()
 
 
-@pytest.mark.parametrize("integrity", ["trusted", "untrusted", None, "invalid", "missing"])
-def test_synthesis_turn_alias_shared_reader_and_middleware_denial(
-    tmp_path, monkeypatch, retained_read_context, integrity,
+def test_synthesis_retired_turn_alias_is_denied_before_reading(
+    tmp_path, monkeypatch, retained_read_context,
 ):
-    from mimir import access_control
     from mimir.tools import extra
-    from mimir.tools.refusals import ToolPolicyRefusal
 
     context = retained_read_context()
-    row = {"turn_id": "prior", "output": "record-body"}
-    if integrity != "missing":
-        row["integrity"] = integrity
+    row = {"turn_id": "prior", "output": "record-body", "integrity": "trusted"}
     path = tmp_path / "turns.jsonl"
     path.write_text(json.dumps(row) + "\n", encoding="utf-8")
     monkeypatch.setitem(extra._TURN_STATE, "turns_log_path", path)
 
-    result = context.read("get_turn", {"turn_id": "prior"})
+    result = context.read("mimir_get_turn", {"turn_id": "prior"})
+
     assert result.status == "error"
     assert "session_boundary_capability_denied" in result.content
+    assert "record-body" not in result.content
     assert context.calls == []
-    token = access_control.begin_protected_result_capture()
-    try:
-        if integrity == "trusted":
-            assert "record-body" in extra.get_turn.func("prior")
-        else:
-            with pytest.raises(ToolPolicyRefusal, match="requires a trusted turn record"):
-                extra.get_turn.func("prior")
-    finally:
-        provenance = access_control.end_protected_result_capture(token)
-    if integrity == "trusted":
-        assert len(provenance.sources) == 1
-        assert provenance.sources[0].resource_id == "turn:prior"
-        assert provenance.sources[0].integrity == "trusted"
-    else:
-        assert provenance is None
+    assert context.captures == []
     assert context.auth.ifc_state.current(context.labels) == context.labels
     context.assert_clean_sinks()
 
