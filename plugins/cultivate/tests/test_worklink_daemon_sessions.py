@@ -152,7 +152,7 @@ async def test_operator_resume_refuses_excessive_prior_inputs(tmp_path):
         assert not any(method == "POST" for method, _, _, _ in daemon.requests[before:])
 
 
-@pytest.mark.parametrize("field", ["text", "input", "prompt", "run_id"])
+@pytest.mark.parametrize("field", ["text", "input", "prompt", "run_id", "reattach_timeout_s"])
 def test_resume_session_rejects_caller_supplied_input_at_executor_boundary(field):
     from mimir_cultivate.worklink.worker_exec import _handle_session
     request = dict.fromkeys(("version", "op", "executor_identity", "issue", "attempt", "device", "inode",
