@@ -227,7 +227,7 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_POST_TURN_TIMEOUT_SECONDS` | int | `180` | Ceiling for finalize hooks after the model loop. Zero or negative values use the 180-second default, not an immediate timeout or an unlimited wait. Worklink continuation recovery uses a separate ceiling of 30 seconds, reduced to this value when positive and smaller. |
 | `MIMIR_DRAIN_TIMEOUT_SECONDS` | int | `30` | Graceful-drain bound on SIGTERM for in-flight turns. `0` = unbounded. Keep HTTP shutdown timeout + drain timeout + cleanup margin below the supervisor stop grace. |
 | `MIMIR_HTTP_SHUTDOWN_TIMEOUT_SECONDS` | float | `5` | Finite, positive aiohttp handler shutdown bound in seconds; zero, negative and non-finite values are rejected. HTTP timeout + drain timeout + cleanup margin must be below the supervisor stop grace. |
-| `MIMIR_TOOL_CALL_BUDGET` | int | `200` | Per-turn tool-call budget; caps panic-search loops. `0` disables. |
+| `MIMIR_TOOL_CALL_BUDGET` | int | `400` | Per-turn tool-call budget. Nudges the model once at 75% and once at 90%; refuses further counted calls once the cap is reached. `0` disables the cap and nudges. |
 | `MIMIR_MAX_TURN_ITERATIONS` | int | `200` | Per-turn model-iteration ceiling; nudges at 75%/90%, hard-stops at 100%. `0` disables. |
 | `MIMIR_SEND_LOOP_SOFT_LIMIT` | int | `5` | `send_message` circuit-breaker soft limit. |
 | `MIMIR_SEND_LOOP_HARD_LIMIT` | int | `10` | `send_message` circuit-breaker hard limit. |
