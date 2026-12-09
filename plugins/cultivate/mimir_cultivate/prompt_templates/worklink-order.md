@@ -4,6 +4,8 @@ Title: {title}
 Labels: {labels}
 Backend: {backend}
 
+{time_budgets}
+
 Issue description:
 
 {description}

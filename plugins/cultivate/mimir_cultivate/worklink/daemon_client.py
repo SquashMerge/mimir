@@ -493,6 +493,14 @@ class OpenCodeDaemonClient:
         await self._request("PUT", self._path(session_id, "environment"),
                             payload={"variables": dict(variables)}, status=204)
 
+    async def set_worklink_deadline(self, session_id: str, text: str) -> None:
+        """Replace the planning note without queuing input or resuming the session."""
+        sid = _identifier(session_id, "ses")
+        await self._request(
+            "PUT", f"/api/experimental/session/{sid}/instructions/entries/worklink-deadline",
+            payload={"value": text}, status=204,
+        )
+
     async def forms(self, session_id: str) -> list[dict[str, Any]]:
         """Pending Form.Info entries only. Worklink deliberately has no reply API."""
         result = _object(await self._request("GET", self._path(session_id, "form")))

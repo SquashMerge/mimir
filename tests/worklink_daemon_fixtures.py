@@ -65,6 +65,7 @@ def effective_permission(
 class SyntheticSession:
     info: dict[str, Any]
     environment: dict[str, str] = field(default_factory=dict)
+    instructions: dict[str, Any] = field(default_factory=dict)
     inbox: list[dict[str, Any]] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
     log: list[dict[str, Any]] = field(default_factory=list)
@@ -110,6 +111,7 @@ class FakeOpenCodeDaemon:
             "/api/session": ["GET", "POST"],
             "/api/session/{sessionID}": ["GET"],
             "/api/session/{sessionID}/environment": ["PUT"],
+            "/api/experimental/session/{sessionID}/instructions/entries/{key}": ["PUT"],
             "/api/session/{sessionID}/prompt": ["POST"],
             "/api/session/{sessionID}/command": ["POST"],
             "/api/session/{sessionID}/message": ["GET"],
@@ -382,6 +384,9 @@ class FakeOpenCodeDaemon:
             return await self._log(request, session_id)
         if path.endswith("/environment"):
             state.environment = dict(payload["variables"])
+            return self._response(request, None, 204)
+        if "key" in request.match_info:
+            state.instructions[request.match_info["key"]] = payload["value"]
             return self._response(request, None, 204)
         if path.endswith("/prompt"):
             item = self.enqueue(session_id, payload["text"])

@@ -958,7 +958,10 @@ async def test_multipart_output_counts_separator_bytes(tmp_path):
 
 @pytest.mark.parametrize("kind", ["leaf", "spawn", "epic"])
 @pytest.mark.parametrize("variant", [None, "high"])
-async def test_captured_per_kind_wire_contract_and_effective_permissions(tmp_path, kind, variant):
+async def test_captured_per_kind_wire_contract_and_effective_permissions(tmp_path, monkeypatch, kind, variant):
+    from mimir_cultivate.worklink import daemon_sessions
+
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: 1000))
     model = {"providerID": "openai", "id": "synthetic"}
     if variant is not None:
         model["variant"] = variant
@@ -983,6 +986,11 @@ async def test_captured_per_kind_wire_contract_and_effective_permissions(tmp_pat
         inputs = [r for r in daemon.requests if r[0] == "POST" and r[1].endswith(("/prompt", "/command"))]
         assert len(inputs) == 1
         assert inputs[0][1].endswith("/command" if kind == "epic" else "/prompt")
+        if kind == "leaf":
+            text = (
+                "Session deadline: 1970-01-01T00:17:40.000+00:00 "
+                "(60 seconds remaining at this update).\n\n" + text
+            )
         assert inputs[0][3] == ({"name": "feature", "text": text} if kind == "epic" else {"text": text, "resume": True})
         agent = [{"action": "*", "resource": "*", "effect": "allow"}]
         def effective(action, resource):
