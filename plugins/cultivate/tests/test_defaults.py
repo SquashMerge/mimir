@@ -181,6 +181,12 @@ def test_tracker_poller_skill_publication_guidance() -> None:
     assert "do not make them checklist items" in text
 
 
+def test_worklink_ready_queue_receives_configured_lock_claimant():
+    manifest = json.loads((SKILLS / "chainlink-orchestrator/pollers.json").read_text())
+    [queue] = [poller for poller in manifest["pollers"] if poller["name"] == "worklink-ready-queue"]
+    assert "MIMIR_WORKLINK_AGENT_ID" in queue["pass_env"]
+
+
 def test_current_chainlink_orchestrator_release_inventory_is_complete():
     [candidate] = enabled_plugins(enable="cultivate")
     [skill] = [item for item in skills_for_candidates((candidate,))

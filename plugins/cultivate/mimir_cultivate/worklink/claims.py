@@ -110,6 +110,8 @@ def worklink_lock_claimant(home: Path | None) -> str | None:
 
     The owner in a Worklink claim comment is separate: it can identify a
     particular server generation even though Chainlink's lock owner is stable.
+    None means no identity is configured: do not use a fallback to recognize
+    or take over an existing lock.
     """
     configured = os.environ.get(WORKLINK_AGENT_ID_ENV)
     if configured is not None and not configured.strip():
@@ -124,9 +126,11 @@ def worklink_lock_claimant(home: Path | None) -> str | None:
         return configured
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read Chainlink agent identity from {path}: {exc}") from exc
-    agent_id = agent.get("id") if isinstance(agent, dict) else None
+    # `chainlink agent init` writes agent_id, machine_id, and description;
+    # `agent status` has no machine-readable output.
+    agent_id = agent.get("agent_id") if isinstance(agent, dict) else None
     if not isinstance(agent_id, str) or not agent_id.strip():
-        raise ValueError(f"Chainlink agent identity in {path} must have a nonempty string id")
+        raise ValueError(f"Chainlink agent identity in {path} must have a nonempty string agent_id")
     if configured is not None and configured != agent_id:
         raise ValueError(
             f"Worklink agent identity mismatch: {WORKLINK_AGENT_ID_ENV}={configured!r} "

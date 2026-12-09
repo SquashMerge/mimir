@@ -27,7 +27,9 @@ def retained_epic(tmp_path, monkeypatch):
     monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
     agent = tmp_path / ".chainlink/agent.json"
     agent.parent.mkdir()
-    agent.write_text('{"id": "cultivate-worklink"}')
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     handle = LaunchHandle("opencode_daemon", "ses_epic", opencode_session_id="ses_epic",
                           launch_generation="fixture-generation")
     record = FactoryRunRecord(

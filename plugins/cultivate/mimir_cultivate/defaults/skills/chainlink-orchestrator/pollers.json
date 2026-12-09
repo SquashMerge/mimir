@@ -20,6 +20,7 @@
       ],
       "pass_env": [
         "MIMIR_HOME",
+        "MIMIR_WORKLINK_AGENT_ID",
         "MIMIR_MODEL_SPEC",
         "MIMIR_MODEL_REASONING_EFFORT",
         "MIMIR_WORKLINK_REASONING_EFFORT",

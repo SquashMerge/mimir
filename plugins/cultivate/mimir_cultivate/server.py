@@ -113,9 +113,15 @@ async def executor_health(app: Any) -> dict[str, object]:
 
 def process_identity(process_session_id: str, home: Path) -> str:
     from .worklink.autonomy import DEFAULT_CLAIM_OWNER
-    from .worklink.claims import WORKLINK_CLAIM_OWNER_ENV, worklink_lock_claimant
+    from .worklink.claims import WORKLINK_AGENT_ID_ENV, WORKLINK_CLAIM_OWNER_ENV, worklink_lock_claimant
 
     claimant = worklink_lock_claimant(home)
+    if claimant is None and (home / "worklink.yaml").is_file():
+        log.warning(
+            "Worklink lock claimant is not configured: set %s or initialize %s; "
+            "orphan lock reconciliation is skipped and retained locks cannot be recovered",
+            WORKLINK_AGENT_ID_ENV, home / ".chainlink" / "agent.json",
+        )
     agent_id = f"{claimant or DEFAULT_CLAIM_OWNER}:{process_session_id}"
     os.environ[WORKLINK_CLAIM_OWNER_ENV] = agent_id
     return agent_id

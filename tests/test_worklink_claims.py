@@ -39,7 +39,9 @@ def orphan_claims(tmp_path, monkeypatch):
     monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
     agent = tmp_path / ".chainlink/agent.json"
     agent.parent.mkdir()
-    agent.write_text('{"id": "cultivate-worklink"}')
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     locks = {"2152": {"issue_id": 2152, "agent_id": "cultivate-worklink"}}
     releases, events = [], []
 

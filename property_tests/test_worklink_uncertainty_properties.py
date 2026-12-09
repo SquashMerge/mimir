@@ -129,7 +129,9 @@ class History:
         self.home, self.cap = home.resolve(), cap
         agent = self.home / ".chainlink/agent.json"
         agent.parent.mkdir(parents=True)
-        agent.write_text('{"id": "mimir-worklink"}')
+        agent.write_text(
+            '{"agent_id": "mimir-worklink", "machine_id": "test-machine", "description": ""}'
+        )
         self.record_events = record_events
         self.now = BASE
         self.fake = FakeCLI()

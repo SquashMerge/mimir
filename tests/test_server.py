@@ -2772,7 +2772,9 @@ async def test_server_startup_refuses_mismatched_worklink_agent_identity(
     monkeypatch.setenv("MIMIR_WORKLINK_CLAIM_OWNER", "previous-generation")
     agent = tmp_path / ".chainlink/agent.json"
     agent.parent.mkdir()
-    agent.write_text('{"id": "cultivate-worklink"}')
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
 
     with pytest.raises(ValueError, match=r"identity mismatch: MIMIR_WORKLINK_AGENT_ID='mimir-worklink'.*'cultivate-worklink'"):
         _controlled_server_app(tmp_path, monkeypatch)

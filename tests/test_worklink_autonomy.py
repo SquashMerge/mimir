@@ -586,7 +586,9 @@ def test_worklink_runner_uses_process_scoped_agent_id(tmp_path, monkeypatch, own
     monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
     agent = tmp_path / ".chainlink/agent.json"
     agent.parent.mkdir()
-    agent.write_text('{"id": "cultivate-worklink"}')
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     if owner is None:
         monkeypatch.delenv("MIMIR_WORKLINK_CLAIM_OWNER", raising=False)
     else:
@@ -3001,10 +3003,13 @@ def test_stale_worklink_lock_released_on_next_tick(tmp_path, monkeypatch, mismat
     poller = _load_poller_module()
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "cultivate-worklink")
-    if mismatch:
-        agent = tmp_path / ".chainlink/agent.json"
-        agent.parent.mkdir()
-        agent.write_text('{"id": "mimir-worklink"}')
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(json.dumps({
+        "agent_id": "mimir-worklink" if mismatch else "cultivate-worklink",
+        "machine_id": "test-machine",
+        "description": "",
+    }))
     monkeypatch.setattr(poller, "BackendRegistry", lambda _: None)
     monkeypatch.setattr(poller.WorklinkConfig, "load", lambda _: object())
     monkeypatch.setattr(poller, "pending_failure_alerts", lambda _: (set(), []))

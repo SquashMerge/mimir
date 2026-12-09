@@ -1737,7 +1737,12 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
     session = release_session
-    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "cultivate-worklink")
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     args = argparse.Namespace(home=tmp_path, issue_id=2266, attempt=1,
                               confirm_quiescent=True, worklink_action="release-session")
     state = WorklinkRunState(
@@ -1816,7 +1821,7 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     "factory-backend", "other-compute", "other-substrate", "missing-checkout", "factory-record",
     "unsafe-owner-lock", "malformed-run-state",
 ])
-async def test_release_session_retained_leaf_claim(retained_leaf_release, condition, tmp_path, capsys, monkeypatch):
+async def test_release_session_retained_leaf_claim(retained_leaf_release, condition, tmp_path, capsys):
     import subprocess
     import sys
     from dataclasses import replace
@@ -1853,7 +1858,7 @@ async def test_release_session_retained_leaf_claim(retained_leaf_release, condit
         elif condition in {"unknown-claimant", "unconfigured-claimant"}:
             fixture.claimant = None
             if condition == "unconfigured-claimant":
-                monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID")
+                (tmp_path / ".chainlink/agent.json").unlink()
         elif condition == "missing-claim":
             fixture.claim = None
         elif condition == "comments-unavailable":
