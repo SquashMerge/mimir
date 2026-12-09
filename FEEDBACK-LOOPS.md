@@ -70,14 +70,15 @@ result and adjusts.
 
 ### 1.4 Tool-call budget
 
-**S3 (control).** `TurnContext.tool_call_count` counts every
-PreToolUse hook firing; the budget hook denies once
-`tool_call_budget` is exceeded and warns at the soft threshold.
+**S3 (control).** `TurnContext.tool_call_count` counts allowed, non-exempt
+tool calls. The budget gate logs a soft warning at 75%, nudges the model
+at 75% and 90%, and refuses further counted calls once `tool_call_budget`
+is reached.
 Caps panic-search loops where the agent fires retry-after-retry on
 a probe that isn't going to land.
 
 **Frequency:** per tool call.
-**Latency:** synchronous.
+**Latency:** immediate enforcement; nudges arrive at the next model call.
 **Closes the loop:** within-turn (forces the agent to commit or
 abandon).
 

@@ -65,6 +65,12 @@ def _shell_session(session_id: str):
         reset_current_turn(token)
 
 
+def test_shell_exec_description_names_sync_timeout_and_async_mode():
+    assert "code and times out after 60 seconds" in shell_exec.description
+    assert '``shell_exec(mode="async")`` when authorized' in shell_exec.description
+    assert "``bash_async``" not in shell_exec.description
+
+
 def test_shell_exec_runs_arbitrary_command_in_default_state():
     """Out of the box, shell_exec runs commands without any allowlist gate."""
     result = shell_exec.invoke({"command": "echo chainlink-226"})

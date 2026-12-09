@@ -380,9 +380,15 @@ async def test_build_agent_registers_structured_subagents(
         "critic-structured",
     ]
     middleware = capture.kwargs[0]["middleware"]
-    # These hooks operate on the parent's skill catalog and inbound queue.
+    # These hooks operate on the parent's skill catalog, inbound queue, or turn
+    # message. Structured subagents build their own task messages.
     # Any new parent middleware needs an explicit child-inheritance decision.
-    parent_only = {"SkillMemoryInjectionMiddleware", "MidTurnInjectionMiddleware"}
+    parent_only = {
+        "SkillMemoryInjectionMiddleware",
+        "MidTurnInjectionMiddleware",
+        "TurnTimeoutDisplayMiddleware",
+    }
+    assert "TurnTimeoutDisplayMiddleware" in {item.name for item in middleware}
     shared = [item.name for item in middleware if item.name not in parent_only]
     for spec in subagents:
         child_only = {"StructuredOutputRetryMiddleware"}

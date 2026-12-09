@@ -19,12 +19,12 @@ tools list. Production heartbeats hit 142 tool_calls vs a budget of
 120 with zero budget events firing — the gap that motivated this
 rewrite.
 
-Soft + hard semantics (unchanged):
+Soft + hard semantics:
 
-* Below ``soft_threshold = max(1, int(budget * 0.75))``: silent.
-* At soft threshold: log a one-time-per-turn
-  ``tool_call_budget_soft_warning`` event. The tool still runs.
-* At or above ``hard_threshold = budget``: refuse the call,
+* At 75%: log a one-time-per-turn ``tool_call_budget_soft_warning`` event and
+  nudge the model at the next model call.
+* At 90%: inject a one-time urgent nudge at the next model call.
+* Once all budgeted slots are used: refuse further non-exempt calls,
   return a ``ToolMessage`` with the denial text, emit
   ``tool_call_budget_denied``.
 
@@ -53,11 +53,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 from types import UnionType
 from typing import Annotated, Any, Awaitable, Callable, Iterator, Union, get_args, get_origin
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.errors import GraphBubbleUp, NodeCancelledError, NodeTimeoutError
 from langgraph.types import Command
@@ -126,6 +127,8 @@ from .client_provider import (
 from .prohibited_action_guard import check_prohibited_bash, is_bash_tool
 
 log = logging.getLogger(__name__)
+
+_budget_nudge_lock = Lock()
 
 _pr_acquisition_lock: ContextVar[tuple[Path, int] | None] = ContextVar(
     "pr_checkout_host_acquisition_lock", default=None,
@@ -372,6 +375,10 @@ def _resolve_budget_state(ctx: Any | None = None) -> tuple[Any, int] | None:
     return ctx, int(budget)
 
 
+def _soft_budget_threshold(budget: int) -> int:
+    return max(1, int(budget * 0.75))
+
+
 def _emit_hard_boundary_denied(
     *,
     tool: str,
@@ -538,7 +545,7 @@ def _check_and_increment_or_deny(
         return _budget_denied_message(tool_name, count, budget)
     new_count = count + 1
     ctx.tool_call_count = new_count
-    soft = max(1, int(budget * 0.75))
+    soft = _soft_budget_threshold(budget)
     if new_count >= soft and not getattr(
         ctx, "_tool_call_soft_warning_emitted", False,
     ):
@@ -4674,6 +4681,36 @@ class BudgetGateMiddleware(AgentMiddleware):
     def __init__(self, policy: Any = None) -> None:
         self._policy = policy
         get_tool_registry().enable_shadow_logging()
+
+    def before_model(self, state, runtime):  # noqa: ANN001 — langchain hook shape
+        budget_state = _resolve_budget_state()
+        if budget_state is None:
+            return None
+        ctx, budget = budget_state
+        count = getattr(ctx, "tool_call_count", 0) or 0
+        if count < _soft_budget_threshold(budget):
+            return None
+
+        # Like the iteration gate, add HumanMessages at the model boundary.
+        # A batch may cross both thresholds, so deliver all due nudges together.
+        # Parallel subagents share this turn's flags.
+        messages = []
+        with _budget_nudge_lock:
+            if not getattr(ctx, "_tool_call_warn_75_injected", False):
+                ctx._tool_call_warn_75_injected = True
+                messages.append(HumanMessage(content=(
+                    f"Tool-call budget (75% warning): {count}/{budget} calls used this turn. "
+                    "Finish the current work and start wrapping up."
+                )))
+            if count >= max(1, int(budget * 0.90)) and not getattr(
+                ctx, "_tool_call_warn_90_injected", False,
+            ):
+                ctx._tool_call_warn_90_injected = True
+                messages.append(HumanMessage(content=(
+                    f"Tool-call budget (90% warning): {count}/{budget} calls used this turn. "
+                    "Wrap up now. Further counted calls are refused at the limit."
+                )))
+        return {"messages": messages} if messages else None
 
     @staticmethod
     def _available_after_budget(request: Any) -> Any:

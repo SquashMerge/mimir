@@ -441,7 +441,9 @@ def test_enabled_missing_binary_is_not_pause(monkeypatch):
         service.root_start({})
 
 
-def test_preparation_private_layout_and_socket_preservation(tmp_path, monkeypatch):
+def test_preparation_private_layout_and_socket_preservation(
+    tmp_path, monkeypatch, daemon_operator_home,
+):
     paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
     paths.run.mkdir()
     socket = paths.run / "socket"
@@ -454,9 +456,11 @@ def test_preparation_private_layout_and_socket_preservation(tmp_path, monkeypatc
     secret = "agent-" + "secret-only"
     previous_umask = os.umask(0o002)
     try:
-        env = service.prepare({"MIMIR_HOME": str(tmp_path),
-                               "GH_TOKEN": "bot-value", "OTHER_KEY": secret,
-                               "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot"}, ids, paths)
+        env = service.prepare(
+            {"MIMIR_HOME": str(daemon_operator_home), "CODEX_HOME": str(daemon_operator_home / ".codex"),
+             "GH_TOKEN": "bot-value", "OTHER_KEY": secret, "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot"},
+            ids, paths,
+        )
     finally:
         os.umask(previous_umask)
     assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == "bot-value"
@@ -485,16 +489,20 @@ def test_preparation_private_layout_and_socket_preservation(tmp_path, monkeypatc
     assert secret not in contents
 
 
-def test_preparation_writes_the_deployment_model_into_the_daemon_config(tmp_path, monkeypatch):
+def test_preparation_writes_the_deployment_model_into_the_daemon_config(
+    tmp_path, monkeypatch, daemon_operator_home,
+):
     """The daemon's container environment carries MIMIR_MODEL_SPEC; specialists must inherit that model."""
     paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
     paths.run.mkdir()
     monkeypatch.setattr(service.os, "fchown", lambda fd, uid, gid: None)
     monkeypatch.setattr(service, "protect_agent_paths", lambda env, identities: None)
-    service.prepare({"MIMIR_HOME": str(tmp_path),
-                     "GH_TOKEN": "bot-value", "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot",
-                     "MIMIR_MODEL_SPEC": "codex-plus:gpt-6.1-sol", "MIMIR_MODEL_REASONING_EFFORT": "high"},
-                    WorklinkIdentities(42001, 42002, 42003), paths)
+    service.prepare(
+        {"MIMIR_HOME": str(daemon_operator_home), "CODEX_HOME": str(daemon_operator_home / ".codex"),
+         "GH_TOKEN": "bot-value", "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot",
+         "MIMIR_MODEL_SPEC": "codex-plus:gpt-6.1-sol", "MIMIR_MODEL_REASONING_EFFORT": "high"},
+        WorklinkIdentities(42001, 42002, 42003), paths,
+    )
     config = json.loads((paths.daemon / "config/opencode/opencode.json").read_text())
     assert config["model"] == {"providerID": "openai", "model": "gpt-6.1-sol", "variant": "high"}
     assert config["plugins"][0]["options"] == {"profile": {"model": "openai/gpt-6.1-sol"}}

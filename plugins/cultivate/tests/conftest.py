@@ -32,6 +32,16 @@ from tests.isolation_fixtures import (  # noqa: F401  (autouse fixtures)
 
 
 @pytest.fixture
+def daemon_operator_home(tmp_path, monkeypatch):
+    home = tmp_path / "operator"
+    home.mkdir()
+    (home / "worklink.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    return home
+
+
+@pytest.fixture
 def memory_events(tmp_path, monkeypatch):
     from mimir_cultivate import oom
 

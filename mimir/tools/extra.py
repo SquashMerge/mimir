@@ -581,8 +581,9 @@ async def shell_exec(
     is executed with ``shell=False``. Recursive content reads are refused when
     their preflight exceeds 256 entries or 8 MiB, including inside declared
     read roots; use the typed ``grep`` tool for broad tree searches. Use ``cwd``
-    rather than a leading ``cd DIR &&``. Use async mode for jobs that may
-    exceed the sync limit, when authorized; configured project tests use sync.
+    rather than a leading ``cd DIR &&``. For longer jobs, use
+    ``shell_exec(mode="async")`` when authorized. Configured project tests
+    use sync mode.
 
     Args:
         command: The full shell command line (run via ``bash -lc`` for user/admin calls).

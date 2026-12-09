@@ -1536,13 +1536,31 @@ def test_default_work_order_and_epic_prompt_omit_tracker_identity() -> None:
         assert "#2064" not in prompt and "chainlink 2064" not in prompt.lower()
 
 
+def test_work_order_displays_configured_builder_ci_and_factory_budgets(monkeypatch) -> None:
+    from mimir_cultivate.worklink.backends.registry import WorklinkDefaults
+
+    monkeypatch.setenv("MIMIR_FACTORY_RUN_TIMEOUT_S", "12345")
+    issue = IssueContext(2064, "Improve builder prompts", "Build the feature", {"worklink:ready"})
+    template = Path(__file__).parent.parent / "plugins/cultivate/mimir_cultivate/prompt_templates/worklink-order.md"
+    order = render_work_order(
+        issue, template_path=template, backend_name="opencode", test_command="pytest", gate_mode="ci",
+        defaults=WorklinkDefaults(timeout_s=321, ci_wait_timeout_s=432),
+    )
+    assert "Base builder budget: 321 seconds" in order
+    assert "CI-wait budget: 432 seconds per published head" in order
+    assert "Factory run budget: 12345 seconds for an epic" in order
+
+
 def test_custom_work_order_can_still_use_issue_and_parent_ids(tmp_path: Path) -> None:
     template = tmp_path / "custom-order.md"
     template.write_text("Issue #{issue_id}; Parent: {parent_id}", encoding="utf-8")
     issue = IssueContext(2064, "Custom", "", set(), parent_id=1912)
-    assert render_work_order(
+    order = render_work_order(
         issue, template_path=template, backend_name="opencode", test_command="pytest",
-    ) == "Issue #2064; Parent: 1912"
+    )
+    assert order.startswith("Issue #2064; Parent: 1912\n\n")
+    assert "Base builder budget: 1800 seconds" in order
+    assert "CI-wait budget: not applicable to a local gate" in order
 
 
 def _orchestrator_runner(

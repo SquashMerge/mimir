@@ -2947,6 +2947,74 @@ async def test_soft_warning_fires_once_per_turn(
 
 
 @pytest.mark.asyncio
+async def test_tool_budget_nudges_reach_model_once_per_threshold_per_turn(
+    selected_budget_policy,
+) -> None:
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    observed_nudges = []
+
+    class RecordingModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            observed_nudges.append([
+                message.content for message in messages[1:] if isinstance(message, HumanMessage)
+            ])
+            return super()._generate(messages, *args, **kwargs)
+
+    def responses(batch_sizes):
+        for step, size in enumerate(batch_sizes):
+            yield AIMessage(content="", tool_calls=[
+                {"name": "example_counted", "args": {}, "id": f"call-{step}-{index}"}
+                for index in range(size)
+            ])
+        yield AIMessage(content="Done")
+
+    # Start at 14/20, then cross each threshold at its own model step on
+    # the first turn and in the same batch on the second. Reuse the graph.
+    model = RecordingModel(
+        messages=iter([*responses((1, 2, 1, 1, 2)), *responses((4, 2, 1))]),
+        disable_streaming=True,
+    )
+    graph = create_agent(
+        model,
+        tools=[selected_budget_policy.tools["example_counted"].factory()],
+        middleware=[BudgetGateMiddleware(selected_budget_policy)],
+        context_schema=AuthContext,
+    )
+
+    for first_count, nudges_per_step in [(15, [0, 1, 1, 2, 2, 2]), (18, [0, 2, 2, 2])]:
+        ctx = _make_ctx(budget=20)
+        ctx.tool_call_count = 14
+        observed_nudges.clear()
+        token = set_current_turn(ctx)
+        try:
+            result = await graph.ainvoke(
+                {"messages": [HumanMessage(content="Run the example.")]},
+                context=ctx.auth_context,
+            )
+        finally:
+            reset_current_turn(token)
+
+        assert [len(nudges) for nudges in observed_nudges] == nudges_per_step
+        nudge_75, nudge_90 = observed_nudges[-1]
+        assert "75%" in nudge_75 and f"{first_count}/20 calls used" in nudge_75
+        assert "90%" in nudge_90 and "18/20 calls used" in nudge_90
+        assert all(nudges == [nudge_75, nudge_90][:len(nudges)] for nudges in observed_nudges)
+
+        tool_results = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+        assert len(tool_results) == 7
+        refusals = [message for message in tool_results if message.status == "error"]
+        assert len(refusals) == 1
+        assert "Tool-call budget exhausted: 20/20 calls used" in refusals[0].content
+        assert ctx.tool_call_count == 20
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call_path", ["sync", "async"])
 async def test_authorized_file_write_ignores_legacy_ledger(
     tmp_path: Path,
