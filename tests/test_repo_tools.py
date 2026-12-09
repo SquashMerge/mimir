@@ -4401,6 +4401,8 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
     monkeypatch.setenv("MIMIR_HOME", str(home))
     diagnostic = "error: linking with `cc` failed: exit status: 1"
     secret = "private-diagnostic-value"
+    selector = f"{secret}.txt"
+    (state.checkout_lease.path / selector).touch()
     output = (
         "compiling dependency\n" * 200
         + diagnostic + "\n  = note: undefined reference to `missing_symbol`\n"
@@ -4410,7 +4412,8 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
     ).encode()
     assert len(output) > 20_000
 
-    async def runner(*args, **kwargs):
+    async def runner(argv, *args, **kwargs):
+        assert argv[-1] == selector
         kwargs["scrubber"].add_scalar(secret)
         return CollectedExecutionResult(
             101, output if stream == "stdout" else b"",
@@ -4425,9 +4428,10 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     report = await repo_module.repo_test.coroutine(
-        "owner/repo", 7, ("tracked.txt",), include_output=True,
+        "owner/repo", 7, (selector,), include_output=True,
     )
     assert report["code"] == "tests_failed"
+    assert report["command"] == report["legs"][0]["command"] == ("/usr/bin/true", "-q", "<redacted>.txt")
     assert diagnostic in report["diagnostics"]
     assert "= note: undefined reference" in report["diagnostics"]
     assert "<redacted>" in report["diagnostics"]
@@ -4460,19 +4464,23 @@ async def test_repo_test_failure_diagnostics_survive_giant_linker_line(
 
 
 @pytest.mark.asyncio
-async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, monkeypatch):
+async def test_repo_test_compact_pytest_summary_keeps_diagnostics_and_command(repo_tools, monkeypatch):
     from mimir_cultivate import repository as repo_module
 
     state = repo_tools[-2]
     monkeypatch.setattr(repo_module, "_state", lambda *args: state)
     diagnostic = "E   AssertionError: expected green\n"
+    command = ("/usr/bin/pytest", "-q", "tests/test_case.py")
 
     async def execute(self, selectors, *, suite):
         return ProjectTestResult(
-            False, "tests_failed", 1, diagnostics=diagnostic,
+            False, "tests_failed", 1, diagnostics=diagnostic, command=command, command_args_omitted=2,
             stdout_path="state/repo-test-logs/output.stdout.log",
             stderr_path="state/repo-test-logs/output.stderr.log",
-            legs=({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},),
+            legs=({
+                "name": "unit", "stdout_path": "stdout", "stderr_path": "stderr",
+                "command": command, "command_args_omitted": 2,
+            },),
             failure_summary={"failing": ["tests/test_case.py::test_case"]},
         )
 
@@ -4482,7 +4490,11 @@ async def test_repo_test_compact_pytest_summary_keeps_diagnostics(repo_tools, mo
     assert result["diagnostics"] == diagnostic
     assert result["stdout_path"] == "state/repo-test-logs/output.stdout.log"
     assert result["stderr_path"] == "state/repo-test-logs/output.stderr.log"
-    assert result["legs"] == ({"name": "unit", "stdout_path": "stdout", "stderr_path": "stderr"},)
+    assert result["command"] == command and result["command_args_omitted"] == 2
+    assert result["legs"] == ({
+        "name": "unit", "stdout_path": "stdout", "stderr_path": "stderr",
+        "command": command, "command_args_omitted": 2,
+    },)
 
 
 @pytest.mark.parametrize("marker", [

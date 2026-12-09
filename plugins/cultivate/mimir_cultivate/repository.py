@@ -6540,6 +6540,7 @@ _RETURN_STDERR_CHARS = 4_000
 _RETURN_LINE_CHARS = 1_000
 _RETURN_DIAGNOSTIC_BYTES = 8 * 1024
 _RETURN_DIAGNOSTIC_MATCHES = 20
+_RETURN_TEST_SELECTOR_ARG_BYTES = 2_048
 _DIAGNOSTIC_MARKER = re.compile(
     r"^error|^\s+= note:|undefined reference|\bld:|linker|panicked at"
     r"|^E\s|FAILED|not ok|Error:|process didn't exit successfully"
@@ -6783,6 +6784,7 @@ class ProjectTestResult:
     stdout: str = ""
     stderr: str = ""
     command: tuple[str, ...] = ()
+    command_args_omitted: int = field(default=0, kw_only=True)
     command_source: str = ""
     output_limited: bool = False
     stdout_dropped_bytes: int = 0
@@ -7491,6 +7493,21 @@ def _remap_command(root: Path, command: tuple[str, ...]) -> tuple[str, ...]:
     except ValueError:
         return command
     return (f"./{relative.as_posix()}", *command[1:])
+
+
+def _reported_test_argv(
+    argv: tuple[str, ...], command_length: int, scrubber: SensitiveMaterialScrubber,
+) -> tuple[tuple[str, ...], int]:
+    """Bound the added selector arguments without clipping an individual argument."""
+    reported = list(argv[:command_length])
+    remaining = _RETURN_TEST_SELECTOR_ARG_BYTES
+    for argument in argv[command_length:]:
+        safe = redact_text(scrubber.scrub_text(argument))
+        remaining -= len(json.dumps(safe)) + 2  # JSON argument and separator
+        if remaining < 0:
+            break
+        reported.append(safe)
+    return tuple(reported), len(argv) - len(reported)
 
 
 def _lease_test_command(
@@ -8301,6 +8318,8 @@ class RepoProjectTests:
         total_oom_killed = 0
         leg_summaries: list[dict[str, object]] = []
         setup_summaries: list[dict[str, object]] = []
+        reported_command: tuple[str, ...] = ()
+        command_args_omitted = 0
         deadline: float | None = None
         try:
             if focused_rust:
@@ -8312,6 +8331,7 @@ class RepoProjectTests:
             ):
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative, selections) = prepared_leg
+                executed_argv: tuple[str, ...] = ()
                 keep_output = False
                 leg_oom_killed = 0
                 try:
@@ -8331,6 +8351,7 @@ class RepoProjectTests:
                             result = CollectedExecutionResult(None, b"", b"", True, False, 0, 0)
                         else:
                             argv = (*command, *paths)
+                            executed_argv = argv
                             wait_timeout = remaining
                             if leased:
                                 argv = _lease_test_command(argv, environment, identifier, remaining)
@@ -8460,6 +8481,11 @@ class RepoProjectTests:
                         "stderr_path": stderr_relative if keep_output else "",
                         **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
+                    if not leg.is_setup:
+                        leg_command, omitted = _reported_test_argv(executed_argv, len(command), scrubber)
+                        summaries[-1].update(command=leg_command, command_args_omitted=omitted)
+                        if executed_argv:
+                            reported_command, command_args_omitted = leg_command, omitted
                     if failed:
                         break
                 finally:
@@ -8479,7 +8505,10 @@ class RepoProjectTests:
             if result.exit_code not in {None, 0} and not result.output_overflow and not result.timed_out
             else None
         )
-        truncation = {
+        result_fields = {
+            "command": command if leg.is_setup else reported_command,
+            "command_args_omitted": command_args_omitted,
+            "command_source": command_source,
             "suite": suite_name,
             "timeout_s": limit,
             "ci_gated": leg.ci_gated,
@@ -8503,24 +8532,24 @@ class RepoProjectTests:
             "failed_setup": leg.name if leg.is_setup else None,
         }
         if total_oom_killed:
-            truncation["diagnostics"] = oom_report(
+            result_fields["diagnostics"] = oom_report(
                 total_oom_killed, diagnostics=diagnostics,
             )["diagnostics"]
             if (leg_oom_killed and not _has_causal_failure_diagnostic(diagnostics)
                     and (result.exit_code != 0 or result.timed_out or result.output_overflow)):
                 return ProjectTestResult(
                     False, "test_oom", result.exit_code, stdout, stderr,
-                    command, command_source, **truncation, **setup_report,
+                    **result_fields, **setup_report,
                     legs=tuple(leg_summaries),
                     failed_leg=None if leg.is_setup else leg.name,
-                    failure_summary={"message": truncation["diagnostics"]},
+                    failure_summary={"message": result_fields["diagnostics"]},
                     hint=OOM_REMEDIATION, git_context=_git_execution_context(),
                 )
         if leg.is_setup:
             # Setup is never test evidence, even if its output resembles a test footer.
             return ProjectTestResult(
                 False, "test_setup_failed", result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **setup_report,
+                **result_fields, **setup_report,
                 legs=tuple(leg_summaries), git_context=_git_execution_context(),
             )
         leg_report = {"legs": tuple(leg_summaries), "failed_leg": (
@@ -8530,7 +8559,7 @@ class RepoProjectTests:
         if killed_signal is not None:
             return ProjectTestResult(
                 False, "test_killed", result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **leg_report,
+                **result_fields, **leg_report,
                 signal=killed_signal,
                 hint="Likely memory pressure, not a test failure. Check the shared per-home "
                      "compile concurrency bound (medium: one of two slots; large: both slots).",
@@ -8560,7 +8589,7 @@ class RepoProjectTests:
                 )
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
-                command, command_source, **truncation, **parsed, **leg_report,
+                **result_fields, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 timeout_phase="compile" if compile_timeout else ("test" if tests_started else "unknown"),
                 hint=hint,
@@ -8578,7 +8607,7 @@ class RepoProjectTests:
                 )
             return ProjectTestResult(
                 False, "test_selector_matched_nothing", result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **parsed, **leg_report,
+                **result_fields, **parsed, **leg_report,
                 hint=redact_text(scrubber.scrub_text(selector_failure)), git_context=_git_execution_context(),
             )
         if result.exit_code != 0 or result.output_overflow:
@@ -8591,7 +8620,7 @@ class RepoProjectTests:
                 code = "test_output_overflow" if result.exit_code == 0 else "tests_failed_output_overflow"
             return ProjectTestResult(
                 False, code, result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **parsed, **leg_report,
+                **result_fields, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 failure_summary=(failure_summary if code == "tests_failed" else None),
             )
@@ -8627,8 +8656,8 @@ class RepoProjectTests:
             and all_legs_passed and conflict_snapshot_matches
         )
         return ProjectTestResult(
-            True, "tests_passed", 0, stdout, stderr, command, command_source,
-            **truncation, **parsed, **leg_report, git_context=_git_execution_context(),
+            True, "tests_passed", 0, stdout, stderr,
+            **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
         )
 
@@ -9507,9 +9536,12 @@ async def _repo_test_unlocked(
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
                 "ci_gated": result["ci_gated"],
+                "command": result["command"], "command_args_omitted": result["command_args_omitted"],
                 "stdout_path": result["stdout_path"], "stderr_path": result["stderr_path"],
                 "legs": tuple({
-                    name: leg[name] for name in ("name", "stdout_path", "stderr_path")
+                    name: leg[name] for name in (
+                        "name", "command", "command_args_omitted", "stdout_path", "stderr_path",
+                    )
                 } for leg in result["legs"]),
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
@@ -9845,6 +9877,11 @@ async def repo_test(
     module (such as ``path.rs::test_name``) also works. If any selector matches
     no tests, the run reports ``test_selector_matched_nothing`` and names it.
     Suite setup runs once before the legs, without selectors or default paths.
+    Each test leg's ``command`` shows the argv run, including selected or default
+    paths (mapped filter arguments for nextest), without the lease wrapper.
+    The top-level ``command`` shows the last test leg run, or the failed setup
+    command if setup failed. ``command_args_omitted`` counts trailing arguments
+    left out of a long command report.
     Each setup step has its own 1800s bound; legs share the suite's timeout_s
     (default 1800s). Operator-set ci_gated suites are locally advisory: hosted
     CI covers the same lane. This is guidance, not permission to bypass policy.
