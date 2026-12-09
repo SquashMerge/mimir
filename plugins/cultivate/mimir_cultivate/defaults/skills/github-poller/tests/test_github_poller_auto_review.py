@@ -343,12 +343,13 @@ def _write_recovery(tmp_path, *, entries, settled=()):
     }))
 
 
-def _retry_driver(monkeypatch, tmp_path, capsys, *, pr=None, mode="requested-only"):
+def _retry_driver(monkeypatch, tmp_path, capsys, *, pr=None, mode="requested-only", ci_failure=False):
     pr = _pr(requested=True) if pr is None else pr
 
     def tick(minutes=0, **kwargs):
         now = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=minutes)).isoformat()
-        return _drive(monkeypatch, tmp_path, capsys, mode=mode, pr=pr, now=now, **kwargs)[0]
+        return _drive(monkeypatch, tmp_path, capsys, mode=mode, pr=pr, now=now,
+                      ci_failure=ci_failure, **kwargs)[0]
 
     return tick
 
@@ -562,17 +563,19 @@ def test_only_substantive_same_head_review_by_self_settles_recovery(monkeypatch,
 @pytest.mark.parametrize("marked", [False, True])
 def test_only_ci_deferred_current_head_review_gets_lightweight_followup(monkeypatch, tmp_path, capsys, marked):
     pr = _pr()
-    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all")
+    # Keep the real CI pass enabled from the first tick; a monkeypatch on
+    # an earlier tick otherwise remains active for the rest of this test.
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all", ci_failure=True)
     assert tick(check_state=None, run_state="in_progress") == []
     initial, = tick(60, check_state=None, status_state="pending")
     marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
     assert marker in initial["prompt"]
     review = _submitted(at="2026-10-27T19:31:00Z", body=marker if marked else "Unresolved questions")
-    completed = tick(75, ci_failure=True, check_state=None, status_state="success", reviews=[review])
+    completed = tick(75, check_state=None, status_state="success", reviews=[review])
     assert [event["event_type"] for event in completed] == (["pr_checks_completed"] if marked else [])
     if marked:
         assert "approve without a full re-review" in completed[0]["prompt"]
-    assert tick(90, ci_failure=True, check_state=None, status_state="success", reviews=[review]) == []
+    assert tick(90, check_state=None, status_state="success", reviews=[review]) == []
 
 def test_overlapping_tick_cannot_enter_cursor_transaction(monkeypatch, tmp_path):
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
