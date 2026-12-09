@@ -37,6 +37,7 @@ import time
 from typing import Callable, Sequence
 
 from mimir.event_logger import log_event_sync
+from .pr_owner_store import PROwnerStore
 from .backends.registry import WorklinkConfig, WorklinkDefaults, WorklinkDefaultsValidationError
 from .claims import (
     ChainlinkClaims,
@@ -360,6 +361,7 @@ def prune_stale_attempt_checkouts_for_home(
     *,
     repo: Path | str | None = None,
     runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+    owners: PROwnerStore | None = None,
 ) -> list[Path]:
     """Prune retained Worklink attempt checkouts past the reaper TTL (#613).
 
@@ -382,7 +384,10 @@ def prune_stale_attempt_checkouts_for_home(
     from .build_outputs import retained_build_outputs
 
     try:
-        retained_build_outputs(home, Path(repo_raw), remove=True, runner=runner)
+        if owners is None:
+            retained_build_outputs(home, Path(repo_raw), remove=True, runner=runner)
+        else:
+            retained_build_outputs(home, Path(repo_raw), remove=True, runner=runner, owners=owners)
     except (OSError, ValueError, RuntimeError) as exc:
         _log_best_effort("worklink_build_outputs_cleanup_failed", reason=str(exc))
     with factory_checkout_interlock(home, pruning=True) as acquired, _claim_mutex(home):
@@ -414,8 +419,11 @@ def prune_stale_attempt_checkouts_for_home(
         }
         from .ci_recovery import retained_checkouts
         try:
-            retained_run_paths.update(retained_checkouts(home))
-        except (OSError, ValueError, KeyError, TypeError):
+            if owners is None:
+                retained_run_paths.update(retained_checkouts(home))
+            else:
+                retained_run_paths.update(retained_checkouts(home, owners=owners))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             return []  # Unreadable ownership cannot authorize pruning.
         records = {Path(record.checkout).resolve(): record for record in list_orphan_block_records(home)}
         now = datetime.now(timezone.utc)

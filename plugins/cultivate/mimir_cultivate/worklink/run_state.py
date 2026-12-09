@@ -190,14 +190,19 @@ def run_state_path(home: Path, issue_id: int) -> Path:
     return runs_dir(home) / f"{issue_id}.json"
 
 
-def save_run_state(home: Path, state: WorklinkRunState) -> Path:
+def save_run_state(home: Path, state: WorklinkRunState, *, durable: bool = False) -> Path:
     """Persist ``state`` atomically (tmp + replace) so a crash mid-write can't
     leave a half-written file a startup reconcile would choke on."""
     path = run_state_path(home, state.issue_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state.to_json(), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    if durable:
+        from mimir._atomic import atomic_write_json
+
+        atomic_write_json(path, state.to_json())
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(state.to_json(), indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
     clear_orphan_block_record(home, state.issue_id)
     return path
 

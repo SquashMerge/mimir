@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -891,6 +892,244 @@ def test_claim_issue_enforces_max_active_locks_after_reservation() -> None:
     assert ["chainlink", "locks", "release", "8"] in calls
     assert not any(call[:3] == ["chainlink", "issue", "label"] for call in calls)
     assert not any(call[:3] == ["chainlink", "issue", "comment"] for call in calls)
+
+
+@pytest.fixture
+def shared_claims(tmp_path):
+    from mimir_cultivate.worklink.pr_owner_store import PROwnerStore, PRPosture
+
+    store = PROwnerStore(tmp_path)
+    store.initialize()
+    store.transition(PRPosture.SOAK, reconcile=lambda *_: ())
+    locks = {}
+    comments = {}
+
+    def runner(args):
+        if args[1:4] == ["locks", "list", "--json"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"locks": locks}), "")
+        if args[1:3] == ["locks", "claim"]:
+            locks[args[3]] = {"issue_id": int(args[3]), "agent_id": "agent"}
+        if args[1:3] == ["locks", "release"]:
+            locks.pop(args[3])
+        if args[1:3] == ["issue", "comment"]:
+            comments.setdefault(args[3], []).append(args[4])
+        if args[1:3] == ["issue", "list"]:
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+        return completed(args)
+
+    def client():
+        return ChainlinkClaims(
+            agent_id="agent", runner=runner, home_path=tmp_path, pr_owners=PROwnerStore(tmp_path),
+        )
+
+    return store, client, locks, comments
+
+
+def test_remediation_shared_claim_cap_generation_and_alternation(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PRRef, PRTriage
+
+    store, client, locks, comments = shared_claims
+    claims = client()
+    destination = PRRef("Example/Project", "refs/heads/fix")
+    event = PRTriage(PRKey("example/project", 22), "review", "42", "1", "a" * 40)
+    ticket = store.queue_remediation(event, destination)
+
+    def remediate(claims, owner_id):
+        return claims.try_claim_remediation(
+            ticket.sequence, event, destination, cap=1, owner_id=owner_id,
+            leaf_eligible=lambda: True, revalidate=lambda: True,
+        )
+
+    assert remediate(claims, "fix-1") is None  # Armed leaf starts the alternation.
+    assert claims.claim_issue(8, max_active_locks=1, exclude_active_label="worklink:epic").claimed
+    assert remediate(claims, "fix-1") is None  # Capacity blocked; no fresh turn consumed.
+    assert claims.release_issue(8)
+    claims = client()  # Separate store connection and controller client on the same state.
+    assert claims.claim_issue(9, max_active_locks=1, exclude_active_label="worklink:epic").reason == (
+        "waiting for remediation fresh-grant turn"
+    )
+    owner = remediate(claims, "fix-1")
+    assert owner is not None
+    assert claims.active_worklink_lock_count(exclude_label="worklink:epic") == 1
+    store.start_remediation(owner)
+    assert client().active_worklink_lock_count(exclude_label="worklink:epic") == 1
+    refused = claims.claim_issue(9, max_active_locks=1, exclude_active_label="worklink:epic")
+    assert not refused.claimed and "concurrency cap reached" in refused.reason
+    assert not locks and "9" not in comments
+    with pytest.raises(OwnershipRefused, match="unconfirmed"):
+        store.release(owner, proof="pending", verify=lambda _: False)
+    assert client().active_worklink_lock_count(exclude_label="worklink:epic") == 1
+    store.release(owner, proof="verified job retirement", verify=lambda _: True)
+    assert claims.claim_issue(9, max_active_locks=1, exclude_active_label="worklink:epic").claimed
+
+
+def test_remediation_fifo_distinct_reservations_and_epic_scope(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import PRKey, PRRef, PRTriage
+
+    store, client, _, _ = shared_claims
+    requests = []
+    for number in range(1, 4):
+        event = PRTriage(PRKey("example/project", number), "review", str(number), "1", "a" * 40)
+        destination = PRRef(event.pr.repo, f"refs/heads/fix-{number}")
+        disposition = store.queue_remediation(event, destination)
+        requests.append((disposition.sequence, event, destination))
+
+    def reserve(index):
+        return client().try_claim_remediation(
+            *requests[index], cap=2, owner_id=f"job-{index}",
+            leaf_eligible=lambda: False, revalidate=lambda: True,
+        )
+
+    assert reserve(1) is None
+    first, second = reserve(0), reserve(1)
+    assert first.pr != second.pr
+    assert reserve(2) is None
+    claims = client()
+    assert claims.claim_issue(8, max_active_locks=1, active_label="worklink:epic").claimed
+    claims.release_issue(8)
+    assert claims.claim_issue(9, exclude_active_label="worklink:epic").claimed  # Manual claim is uncapped.
+    claims.release_issue(9)
+    store.release(first, proof="terminal", verify=lambda _: True)
+    assert reserve(2) is not None
+
+
+def test_provisional_owner_retains_uncertainty_and_promotes_without_a_gap(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import (
+        OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRRef, PRTriage,
+    )
+
+    store, _, _, _ = shared_claims
+    ref = PRRef("Example/Project", "refs/heads/issue/42")
+    key = PRKey("example/project", 70)
+    event = PRTriage(key, "review", "1", "1", "b" * 40)
+    provisional = store.acquire(ref, None, kind=PROwnerKind.WORKLINK, owner_id="claim-42")
+
+    def lose_ack():
+        raise TimeoutError("fixture lost the create acknowledgment")
+
+    with pytest.raises(TimeoutError):
+        store.provisional_publication(provisional, lose_ack)
+    store = PROwnerStore(store.home)
+    assert store.find(ref, key).phase == "uncertain"
+    with pytest.raises(OwnershipRefused, match="needs reconciliation"):
+        store.provisional_publication(provisional, lambda: pytest.fail("uncertain create retried"))
+    with pytest.raises(OwnershipRefused, match="unresolved"):
+        store.queue_remediation(event, ref)
+    with pytest.raises(OwnershipRefused, match="already owned"):
+        store.acquire(ref, key, kind=PROwnerKind.LEGACY, owner_id="competing-lease")
+    with pytest.raises(OwnershipRefused, match="could not be reconciled"):
+        store.promote(provisional, key, verify=lambda: False)
+    owner = store.promote(provisional, key, verify=lambda: True)
+    assert owner.generation == provisional.generation
+    assert store.lookup(key).owner == owner
+    assert store.queue_remediation(event, ref).generation == owner.generation
+    with pytest.raises(OwnershipRefused, match="no longer current"):
+        store.release(provisional, proof="stale token", verify=lambda _: True)
+
+
+@pytest.mark.asyncio
+async def test_pr_effect_cancel_drains_before_posture_change_but_does_not_serialize_distinct_prs(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PROwnerKind, PRPosture, PRRef
+
+    store, _, _, _ = shared_claims
+    first, second = (
+        store.acquire(
+            PRRef("example/project", f"refs/heads/fix-{n}"), PRKey("example/project", n),
+            kind=PROwnerKind.LEGACY, owner_id=f"lease-{n}",
+        )
+        for n in (1, 2)
+    )
+    entered, finish = asyncio.Event(), asyncio.Event()
+    effects = []
+
+    async def delegate():
+        entered.set()
+        await finish.wait()
+        effects.append("finished")
+
+    task = asyncio.create_task(store.run_effect_async((first,), delegate))
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0)  # Deliver cancellation to the fence wrapper.
+    assert not task.done()
+    with pytest.raises(BlockingIOError):
+        with store._effect((first,), nonblocking=True):
+            pytest.fail("cancelled caller released its in-flight effect fence")
+    with pytest.raises(BlockingIOError):
+        with store._lock("posture", fcntl.LOCK_EX | fcntl.LOCK_NB):
+            pytest.fail("cancelled caller released the posture barrier before quiescence")
+    with store._effect((second,), nonblocking=True):
+        effects.append("independent")
+
+    def reconcile(*_):
+        assert effects == ["independent", "finished"]
+        return ()
+
+    transition = asyncio.create_task(asyncio.to_thread(store.transition, PRPosture.RETIRED, reconcile=reconcile))
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await transition
+    with pytest.raises(OwnershipRefused, match="disabled"):
+        with store.effect(first, second):
+            pytest.fail("retired batch reached effect")
+    with store.drain(first) as retained:
+        assert retained.owner == first
+
+
+def test_corrupt_selected_owner_state_fences_shared_admission_without_changing_manual_scope(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey
+
+    store, client, locks, comments = shared_claims
+    assert store.directory.stat().st_mode & 0o777 == 0o700
+    assert store.path.stat().st_mode & 0o777 == 0o600
+    store.path.write_bytes(b"not sqlite")
+    with pytest.raises(OwnershipRefused, match="unavailable"):
+        store.lookup(PRKey("example/project", 1))
+    claims = client()
+    with pytest.raises(OwnershipRefused, match="unavailable"):
+        claims.claim_issue(8, max_active_locks=1, exclude_active_label="worklink:epic")
+    assert not locks and not comments
+    assert claims.claim_issue(8).claimed
+
+
+def test_interrupted_fresh_leaf_grant_requires_restart_reconciliation(shared_claims):
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PRRef, PRTriage
+
+    store, client, locks, comments = shared_claims
+    claims = client()
+    run = claims.runner
+
+    def lose_ack(args):
+        result = run(args)
+        if args[1:3] == ["issue", "comment"]:
+            raise TimeoutError("fixture lost the claim acknowledgment")
+        return result
+
+    claims.runner = lose_ack
+    with pytest.raises(TimeoutError):
+        claims.claim_issue(8, max_active_locks=1, exclude_active_label="worklink:epic")
+    assert not locks
+    assert len(comments["8"]) == 1
+
+    claims = client()
+    key = PRKey("example/project", 1)
+    event = PRTriage(key, "review", "1", "1", "a" * 40)
+    destination = PRRef(key.repo, "refs/heads/fix")
+    ticket = store.queue_remediation(event, destination)
+
+    def reserve():
+        return claims.try_claim_remediation(
+            ticket.sequence, event, destination, cap=1, owner_id="repair",
+            leaf_eligible=lambda: True, revalidate=lambda: True,
+        )
+
+    with pytest.raises(OwnershipRefused, match="exact claim reconciliation"):
+        reserve()
+    with pytest.raises(OwnershipRefused, match="exact claim reconciliation"):
+        claims.pr_owners.reconcile_leaf_grant(lambda _: None)
+    claims.pr_owners.reconcile_leaf_grant(lambda pending: pending == comments["8"][0])
+    assert reserve() is not None
 
 
 @pytest.mark.parametrize("holders", [

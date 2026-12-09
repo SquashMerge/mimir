@@ -10,7 +10,10 @@ import re
 import shutil
 import stat
 import subprocess
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .pr_owner_store import PROwnerStore
 
 
 DEFAULT_BUILD_OUTPUT_DIRS = ("target", "node_modules")
@@ -301,7 +304,8 @@ def _terminal(home: Path, child: Path, records: list[Any], run: Any) -> bool:
 
 
 def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
-                           issue_id: int | None = None, runner: Any = None) -> dict[str, int]:
+                           issue_id: int | None = None, runner: Any = None,
+                           owners: PROwnerStore | None = None) -> dict[str, int]:
     """Sweep or measure ended attempts under the checkout recovery interlocks.
 
     Preservation's ls-files --cached --others --exclude-standard omits these
@@ -328,7 +332,10 @@ def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
             if len(list(runs_dir(home).glob("*.json"))) != len(states):
                 return {**totals, "unavailable": 1}
             protected = {Path(state.checkout).resolve() for state in states if state.checkout}
-            protected.update(retained_checkouts(home))
+            if owners is None:
+                protected.update(retained_checkouts(home))
+            else:
+                protected.update(retained_checkouts(home, owners=owners))
             records = [record for listing in listings for record in listing.records]
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             return {**totals, "unavailable": 1}

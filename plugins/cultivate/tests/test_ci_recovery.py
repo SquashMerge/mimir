@@ -63,6 +63,71 @@ def test_checkpoint_cannot_restore_readiness_without_builder_completion(recovery
         ci_recovery.load_checkpoint(path)
 
 
+def test_remediation_parked_owner_attach_restart_exact_release(recovery_rig):
+    from mimir_cultivate.worklink.claims import ChainlinkClaims
+    from mimir_cultivate.worklink.pr_owner_store import (
+        OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRPosture, PRRef, PRTriage,
+    )
+
+    home, claim, state, _, forge, _ = recovery_rig
+    owners = PROwnerStore(home)
+    owners.initialize()
+    claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired
+        owners.transition(PRPosture.SOAK, reconcile=lambda *_: [
+            ci_recovery.parked_pr_seed(home, claim.issue_id, claims=claims),
+        ])
+        owner = ci_recovery.adopt_parked_pr_owner(owners, claim.issue_id, claims=claims)
+        assert ci_recovery.adopt_parked_pr_owner(owners, claim.issue_id, claims=claims) == owner
+
+    owners = PROwnerStore(home)
+    key = PRKey("Acme/Widget", 1)
+    destination = PRRef(key.repo, f"refs/heads/{state.branch}")
+    event = PRTriage(key, "review", "10", "v1", B)
+    checkpoint = ci_recovery.checkpoint_path(home, claim.issue_id)
+    original = checkpoint.read_bytes()
+
+    def attach(triage):
+        return owners.queue_remediation(
+            triage, destination, check_parked=lambda record: ci_recovery.verify_parked_pr_owner(home, record),
+        )
+
+    parked = owners.lookup(key)
+    assert parked.owner == owner and parked.phase == "parked"
+    assert owners.remediation_slots() == 0
+    attached = attach(event)
+    assert attached.status == "attached" and attached.generation == owner.generation
+    assert attach(event) == attached
+    assert checkpoint.read_bytes() == original  # A changed event head did not rebind the checkpoint.
+    with pytest.raises(OwnershipRefused, match="must be active"):
+        with owners.effect(owner):
+            pytest.fail("parked attachment enabled a write")
+
+    checkpoint.unlink()
+    with pytest.raises(OwnershipRefused, match="checkpoint"):
+        attach(replace(event, event_id="11"))
+    with pytest.raises(OwnershipRefused, match="unverifiable checkpoint"):
+        ci_recovery.retained_checkouts(home, owners=owners)
+    checkpoint.write_bytes(original)
+
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired
+        with pytest.raises(OwnershipRefused, match="release is unconfirmed"):
+            ci_recovery.release_parked_pr_owner(owners, owner, proof="terminal", confirm_terminal=lambda: False)
+        assert checkpoint.read_bytes() == original
+        assert owners.lookup(key) == parked
+        ci_recovery.release_parked_pr_owner(owners, owner, proof="terminal", confirm_terminal=lambda: True)
+        replacement = owners.acquire(destination, key, kind=PROwnerKind.LEGACY, owner_id="legacy-2")
+        assert replacement.generation > owner.generation
+        assert owners.released(owner, "terminal")
+        assert not owners.released(owner, "other proof")
+        with pytest.raises(OwnershipRefused, match="no longer current"):
+            owners.release(owner, proof="other proof", verify=lambda _: True)
+        assert owners.lookup(key).owner == replacement
+        assert attach(event) == attached  # Replay doesn't attach to the replacement.
+
+
 def test_ci_checkpoint_restores_completed_builder_without_test_evidence(recovery_rig):
     home, _, _, _, _, _ = recovery_rig
     path = ci_recovery.checkpoint_path(home, 2050)

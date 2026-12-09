@@ -90,6 +90,44 @@ def test_release_closed_unmerged_publication_is_audited(tmp_path, release, statu
         pass
 
 
+def test_owned_publication_release_requires_the_exact_generation_and_durable_record(tmp_path, monkeypatch, release):
+    from mimir import _atomic
+    from mimir_cultivate.worklink.pr_owner_store import OwnershipRefused, PRKey, PROwnerKind, PROwnerStore, PRRef
+    from mimir_cultivate.worklink.pr_ownership import worklink_pr_owner_id
+    from mimir_cultivate.worklink.publication_release import activate_owned_publication_release
+
+    _, evidence, _, _, _ = release
+    owners = PROwnerStore(tmp_path)
+    owners.initialize()
+    claim = ClaimRecord(441, 1, "agent", datetime.now(UTC))
+    key = PRKey("example/project", 214)
+    destination = PRRef(key.repo, "refs/heads/issue/441")
+    owner_id = worklink_pr_owner_id(claim)
+    owner = owners.acquire(destination, key, kind=PROwnerKind.WORKLINK, owner_id=owner_id)
+    record = {"pr_url": PR_URL, "issue_id": 441, "attempt": 1, "reason": "verified closure"}
+
+    def unavailable(*_, **__):
+        raise OSError("release marker unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_atomic, "atomic_write_json", unavailable)
+        with pytest.raises(OSError, match="release marker unavailable"):
+            activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: True)
+    assert owners.lookup(key).owner == owner
+    with pytest.raises(OwnershipRefused, match="unconfirmed"):
+        activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: False)
+    activate_owned_publication_release(owners, owner, claim, evidence, record, confirm_terminal=lambda: True)
+    assert json.loads(publication_release_path(tmp_path, evidence).read_text()) == {
+        **record, "owner_generation": owner.generation,
+    }
+    replacement = owners.acquire(destination, key, kind=PROwnerKind.WORKLINK, owner_id=owner_id)
+    activate_owned_publication_release(
+        owners, owner, claim, evidence, record,
+        confirm_terminal=lambda: pytest.fail("a release replay revalidated the replacement"),
+    )
+    assert owners.lookup(key).owner == replacement
+
+
 @pytest.mark.parametrize("state,merged", [("open", False), ("closed", True)], ids=["open", "merged"])
 def test_release_publication_refuses_open_or_merged(tmp_path, release, state, merged):
     invoke, evidence, forge, calls, _ = release

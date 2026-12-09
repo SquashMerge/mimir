@@ -7,10 +7,23 @@ import json
 import os
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
 from mimir.github_identity import same_github_pr_url
+from .pr_owner_store import OwnershipRefused, PRKey, PROwnerStore, PRRef
 from .publication_release import publication_is_released
 from .run_state import WorklinkRunState, runs_dir
+
+if TYPE_CHECKING:
+    from .claims import ClaimRecord
+
+
+def worklink_pr_owner_id(claim: ClaimRecord) -> str:
+    """Stable claim identity, excluding heartbeats and mutable attempt accounting."""
+    return json.dumps(
+        [claim.issue_id, claim.attempt, claim.agent_id, claim.claimed_at.isoformat()],
+        separators=(",", ":"),
+    )
 
 
 def _review_handoff_path(home: Path, repository: str, pull_request: int) -> Path:
@@ -48,7 +61,9 @@ def review_handoff_at(repository: str, pull_request: int, head: str) -> datetime
     return None
 
 
-def remediation_ownership_refusal(repository: str, pull_request: int) -> str | None:
+def remediation_ownership_refusal(
+    repository: str, pull_request: int, *, owners: PROwnerStore | None = None, head_ref: str | None = None,
+) -> str | None:
     """Read live run pointers joined to their exact attempt's publication evidence.
 
     Evidence alone is historical, and ``status=completed`` is written *before*
@@ -59,6 +74,17 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
     Do not compare the event's head to the evidence head: repair can advance it,
     and a foreign push must not cause remediation to mask the gate's detection.
     """
+    if owners is not None:
+        try:
+            if head_ref is None:
+                raise OwnershipRefused("exact full head ref is required")
+            current = owners.find(PRRef(repository, head_ref), PRKey(repository, pull_request))
+            if current is not None:
+                return "PR or its head ref is already owned; do not start another writer."
+        except (OSError, OwnershipRefused, ValueError):
+            return "Worklink PR ownership could not be verified; remediation is withheld."
+        return None
+
     home_value = os.environ.get("MIMIR_HOME", "").strip()
     if not home_value:
         return None  # No configured Worklink state in this runtime.

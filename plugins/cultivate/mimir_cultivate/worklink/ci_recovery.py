@@ -14,12 +14,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import TYPE_CHECKING, Callable
 
 from mimir._atomic import atomic_write_json
 from .claims import ChainlinkClaims, ClaimRecord, _claim_is_newer, claim_records_from_comments
 from .evidence import CommandResult, TestCounts, TestResult, WorklinkEvidence, validate_evidence
+from .pr_owner_store import OwnerRecord, OwnerSeed, OwnershipRefused, PRKey, PROwner, PROwnerStore, PRRef
+from .pr_ownership import worklink_pr_owner_id
 from .run_state import WorklinkRunState
 from .safe_git import ControllerGitPublication, SafeGitError
 
@@ -230,11 +233,115 @@ def adopt_legacy_starved(
             load_checkpoint(checkpoint_path(home, issue_id))
 
 
-def retained_checkouts(home: Path) -> set[Path]:
-    return {
+def _checkpoint_seed(
+    state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
+) -> OwnerSeed:
+    from .ci_gate import _PR
+
+    match = _PR.fullmatch(evidence.pr_url or "")
+    remote = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([^/]+/[^/]+)", state.repo_url)
+    if (match is None or remote is None or remote[1].removesuffix(".git").lower() != match[1].lower()
+            or not state.checkout or not Path(state.checkout).is_absolute()
+            or state.handle_substrate != "controller" or state.phase not in {"ci_wait", "ci_slot_wait"}):
+        raise OwnershipRefused("CI checkpoint has no exact publication scope")
+    pr = PRKey(match[1], int(match[2]))
+    destination = PRRef(pr.repo, f"refs/heads/{state.branch}")
+    owner_id = worklink_pr_owner_id(claim)
+    # Rerun accounting and heartbeats can change without rebinding the checkpoint.
+    identity = hashlib.sha256(json.dumps(
+        [owner_id, pr.repo, pr.number, destination.ref, evidence.head_sha, state.checkout],
+        separators=(",", ":"),
+    ).encode()).hexdigest()
+    return OwnerSeed(destination, pr, owner_id, checkpoint=identity)
+
+
+def parked_pr_seed(home: Path, issue_id: int, *, claims: ChainlinkClaims) -> OwnerSeed:
+    """Read a migration seed while the issue writers are quiesced."""
+    from .publication_release import publication_is_released
+
+    state, claim, evidence = load_checkpoint(checkpoint_path(home, issue_id))
+    evidence_path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
+    if not same_ci_claim(latest_ci_claim(claims, issue_id), claim):
+        raise OwnershipRefused("CI checkpoint is not the latest exact claim")
+    if publication_is_released(home, evidence_path, evidence.pr_url):
+        raise OwnershipRefused("CI checkpoint publication was released")
+    return _checkpoint_seed(state, claim, evidence)
+
+
+def adopt_parked_pr_owner(owners: PROwnerStore, issue_id: int, *, claims: ChainlinkClaims) -> PROwner:
+    """Caller holds the issue lease. Recheck checkpoint and claim under the PR fence."""
+    seed = parked_pr_seed(owners.home, issue_id, claims=claims)
+    return owners.adopt_parked(seed, verify=lambda: parked_pr_seed(owners.home, issue_id, claims=claims) == seed)
+
+
+def park_pr_owner(
+    owners: PROwnerStore, owner: PROwner, claim: ClaimRecord, *,
+    claims: ChainlinkClaims, quiescent: Callable[[], bool],
+) -> None:
+    """Bind an already saved checkpoint to the current conventional owner."""
+    seed = parked_pr_seed(owners.home, claim.issue_id, claims=claims)
+    if (seed.owner_id, seed.destination, seed.pr) != (
+        owner.owner_id, owner.destination, owner.pr,
+    ) or seed.owner_id != worklink_pr_owner_id(claim) or seed.checkpoint is None:
+        raise OwnershipRefused("CI checkpoint does not belong to the current owner")
+    owners.park(owner, seed.checkpoint, verify=lambda: (
+        quiescent() is True and parked_pr_seed(owners.home, claim.issue_id, claims=claims) == seed
+    ))
+
+
+def verify_parked_pr_owner(home: Path, record: OwnerRecord) -> bool:
+    """Compare the current checkpoint with an owner already held under its PR fence."""
+    owner = record.owner
+    try:
+        issue_id, *_ = json.loads(owner.owner_id)
+        if type(issue_id) is not int or issue_id <= 0 or record.phase != "parked":
+            return False
+        seed = _checkpoint_seed(*load_checkpoint(checkpoint_path(home, issue_id)))
+    except (OSError, ValueError, KeyError, TypeError, OwnershipRefused):
+        return False
+    return (seed.owner_id, seed.destination, seed.pr, seed.checkpoint) == (
+        owner.owner_id, owner.destination, owner.pr, record.checkpoint,
+    )
+
+
+def release_parked_pr_owner(
+    owners: PROwnerStore, owner: PROwner, *, proof: str, confirm_terminal: Callable[[], bool],
+) -> None:
+    """Retire the exact generation before checkpoint removal, under the caller's issue lease.
+
+    The callback verifies terminal publication and physical claim release; a
+    missing claim or a successful command without confirmation is not proof.
+    """
+    def verify(record: OwnerRecord) -> bool:
+        return (verify_parked_pr_owner(owners.home, record) and confirm_terminal() is True
+                and verify_parked_pr_owner(owners.home, record))
+
+    owners.release(owner, proof=proof, verify=verify)
+
+
+def resume_parked_pr_owner(
+    owners: PROwnerStore, owner: PROwner, claim: ClaimRecord, *, claims: ChainlinkClaims, cap: int,
+) -> bool:
+    """Keep issue ordering, physical slot accounting and PR ownership on resume."""
+    if (owner.owner_id != worklink_pr_owner_id(claim) or claims.pr_owners is None
+            or claims.pr_owners.home != owners.home):
+        raise OwnershipRefused("CI resume requires the exact shared claim")
+    return owners.resume_parked(owner, verify=lambda record: (
+        verify_parked_pr_owner(owners.home, record) and claims.try_acquire_ci_slot(claim, cap=cap)
+    ))
+
+
+def retained_checkouts(home: Path, *, owners: PROwnerStore | None = None) -> set[Path]:
+    paths = {
         Path(load_checkpoint(path)[0].checkout).resolve()
         for path in (home / "state" / "worklink" / "ci-starved").glob("*.json")
     }
+    if owners is not None:
+        if home.resolve() != owners.home:
+            raise OwnershipRefused("CI retention requires the same Worklink home")
+        if any(not verify_parked_pr_owner(home, record) for record in owners.parked_worklink_owners()):
+            raise OwnershipRefused("parked PR owner has an unverifiable checkpoint")
+    return paths
 
 
 def _merged_head_contains_publication(

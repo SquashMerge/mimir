@@ -32,6 +32,7 @@ from .factory_state import (
     load_factory_record, load_factory_records_for_issue,
     _read_factory_record_path,
 )
+from .pr_owner_store import OwnershipRefused, ParkedCheck, PROwner, PROwnerStore, PRRef, PRTriage
 from .run_state import ci_wait_states, local_phase_lock_ids, load_run_state, run_state_path, save_run_state
 from mimir._atomic import atomic_write_json
 
@@ -547,6 +548,7 @@ class ChainlinkClaims:
         contention_max_attempts: int = CLAIM_CONTENTION_MAX_ATTEMPTS,
         contention_initial_backoff_s: float = CLAIM_CONTENTION_INITIAL_BACKOFF_S,
         sleeper: Callable[[float], None] = time.sleep,
+        pr_owners: PROwnerStore | None = None,
     ) -> None:
         self.chainlink_bin = chainlink_bin
         self.agent_id = agent_id
@@ -554,6 +556,9 @@ class ChainlinkClaims:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.max_attempts = max_attempts
         self.home_path = Path(home_path) if home_path is not None else None
+        if pr_owners is not None and (self.home_path is None or self.home_path.resolve() != pr_owners.home):
+            raise ValueError("shared PR slots require the same Worklink home")
+        self.pr_owners = pr_owners
         self.event_logger = event_logger
         self.contention_max_attempts = max(1, contention_max_attempts)
         self.contention_initial_backoff_s = max(0.0, contention_initial_backoff_s)
@@ -642,6 +647,9 @@ class ChainlinkClaims:
         legitimate reattach scenarios.
         """
         claim_home = Path(home_path) if home_path is not None else self.home_path
+        shared = self.pr_owners if max_active_locks is not None and active_label != WORKLINK_EPIC_LABEL else None
+        if shared is not None and (claim_home is None or claim_home.resolve() != shared.home):
+            raise OwnershipRefused("shared PR slots require the same claim mutex")
         # Chainlink writes the lock using its own tracker identity.
         worklink_lock_claimant(claim_home)
         comments = list(comments)
@@ -772,7 +780,7 @@ class ChainlinkClaims:
                     )
                     # A retained CI marker must never exempt a *new* reservation.
                     active_ids.add(issue_id)
-                    active = len(active_ids)
+                    active = len(active_ids) + (shared.remediation_slots() if shared is not None else 0)
                 except Exception:
                     self.release_issue(issue_id)
                     raise
@@ -799,6 +807,15 @@ class ChainlinkClaims:
                 if earlier_waiter:
                     self.release_issue(issue_id)
                     return ClaimResult(False, reason="earlier CI repair waiting for concurrency slot")
+                if shared is not None:
+                    try:
+                        leaf_turn = shared.leaf_turn()
+                    except Exception:
+                        self.release_issue(issue_id)
+                        raise
+                    if not leaf_turn:
+                        self.release_issue(issue_id)
+                        return ClaimResult(False, reason="waiting for remediation fresh-grant turn")
 
             record = ClaimRecord(
                 issue_id=issue_id,
@@ -808,9 +825,13 @@ class ChainlinkClaims:
                 budget_attempt=attempts_used + 1,
             )
             try:
+                comment = record.to_comment()
+                journaled = shared is not None and shared.begin_leaf_grant(comment)
                 self._run("issue", "unlabel", str(issue_id), "worklink:ready", check=False)
                 self._run("issue", "label", str(issue_id), "worklink:in-progress")
-                self._run("issue", "comment", str(issue_id), record.to_comment())
+                self._run("issue", "comment", str(issue_id), comment)
+                if journaled:
+                    shared.confirm_leaf_grant(comment)
             except Exception:
                 self.release_issue(issue_id)
                 raise
@@ -1081,14 +1102,40 @@ class ChainlinkClaims:
                 claimant=claimant, previous_claimed_at=previous_lock.get("claimed_at"),
             )
 
-    def _earlier_ci_slot_waiter(self, issue_id: int) -> bool:
+    def _earlier_ci_slot_waiter(self, issue_id: int | None) -> bool:
         """Use the ready poller's ascending issue-id order for pending repairs."""
         if self.home_path is None:
             return False
         locks = self._active_worklink_lock_ids(require_identity=True)
         return any(
-            key < issue_id and state.phase == "ci_slot_wait"
+            (issue_id is None or key < issue_id) and state.phase == "ci_slot_wait"
             for key, state in ci_wait_states(self.home_path, locks).items()
+        )
+
+    def try_claim_remediation(
+        self, sequence: int, event: PRTriage, destination: PRRef, *, owner_id: str, cap: int,
+        leaf_eligible: Callable[[], bool], revalidate: Callable[[], bool],
+        check_parked: ParkedCheck | None = None,
+    ) -> PROwner | None:
+        """Reserve a queued job under the same hard cap as autonomous leaves.
+
+        The caller supplies the current armed-leaf eligibility check (without
+        claiming or reordering leaves) and authoritative PR revalidation.
+        Both run under the claim mutex; neither may acquire another claim.
+        """
+        if self.pr_owners is None:
+            raise OwnershipRefused("shared PR slot accounting is not configured")
+
+        def capacity() -> tuple[int, bool, bool]:
+            active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
+            eligible = leaf_eligible()
+            if type(eligible) is not bool:
+                raise OwnershipRefused("armed leaf eligibility is unavailable")
+            return len(active), self._earlier_ci_slot_waiter(None), eligible
+
+        return self.pr_owners.reserve_remediation(
+            sequence, event, destination, owner_id=owner_id, cap=cap, capacity=capacity,
+            revalidate=revalidate, check_parked=check_parked,
         )
 
     def try_acquire_ci_slot(self, record: ClaimRecord, *, cap: int) -> bool:
@@ -1125,11 +1172,18 @@ class ChainlinkClaims:
             raise RuntimeError("CI slot admission lost its claim ownership")
         if state.phase != "ci_slot_wait":
             state = replace(state, phase="ci_slot_wait")
-            save_run_state(self.home_path, state)
+            if self.pr_owners is None:
+                save_run_state(self.home_path, state)
+            else:
+                save_run_state(self.home_path, state, durable=True)
         active = self._active_worklink_lock_ids_for_scope(exclude_label=WORKLINK_EPIC_LABEL)
-        if len(active) >= cap or self._earlier_ci_slot_waiter(record.issue_id):
+        remediation = self.pr_owners.remediation_slots() if self.pr_owners is not None else 0
+        if len(active) + remediation >= cap or self._earlier_ci_slot_waiter(record.issue_id):
             return False
-        save_run_state(self.home_path, replace(state, phase="ci_repair"))
+        if self.pr_owners is None:
+            save_run_state(self.home_path, replace(state, phase="ci_repair"))
+        else:
+            save_run_state(self.home_path, replace(state, phase="ci_repair"), durable=True)
         return True
 
     def _reconciliation_locks(self, result: subprocess.CompletedProcess[str]) -> dict[int, dict[str, Any]]:
@@ -1883,12 +1937,15 @@ class ChainlinkClaims:
         them avoids the label-based check-then-act window where a worker has
         been admitted but has not yet applied ``worklink:in-progress``.
         """
-        return len(
+        count = len(
             self._active_worklink_lock_ids_for_scope(
                 label=label,
                 exclude_label=exclude_label,
             )
         )
+        if self.pr_owners is not None and label != WORKLINK_EPIC_LABEL:
+            count += self.pr_owners.remediation_slots()
+        return count
 
     def _active_worklink_lock_ids_for_scope(
         self,
