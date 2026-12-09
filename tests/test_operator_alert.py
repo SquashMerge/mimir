@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 import json
 from pathlib import Path
 import time
@@ -34,6 +35,24 @@ from mimir.tools.operator_alert import (
     operator_alert,
     set_operator_alert_dependencies,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channel", "raw", "safe"), [
+    ("slack-C1234", "<@U1234> <!channel>", "&lt;@U1234> @channel"),
+    ("discord-1234", "<@1234> @everyone", "<@\u200b1234> @\u200beveryone"),
+])
+async def test_untrusted_operator_notice_does_not_activate_mentions(monkeypatch, channel, raw, safe):
+    alerts = import_module("mimir.tools.operator_alert")
+    sends = []
+
+    async def send(destination, text, *, final):
+        sends.append((destination, text, final))
+
+    monkeypatch.setattr(alerts, "_channel_registry", SimpleNamespace(send=send))
+    monkeypatch.setattr(alerts, "_config", SimpleNamespace(operator_alert_channel=channel))
+    assert await alerts.send_operator_notice(raw, integrity="untrusted")
+    assert sends == [(channel, safe, True)]
 
 
 @pytest.mark.asyncio

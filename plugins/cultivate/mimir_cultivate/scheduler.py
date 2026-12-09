@@ -90,6 +90,19 @@ def add_factory_park_alert_job(scheduler: Any, home: Path, channel: str | None, 
     )
 
 
+def add_builder_report_alert_job(scheduler: Any, home: Path) -> bool:
+    from .worklink.builder_reports import forward_builder_reports
+
+    async def fire() -> None:
+        await forward_builder_reports(home)
+
+    return scheduler.register_callable(
+        name="worklink-builder-report-alert", fn=fire,
+        default_cron="* * * * *", job_id="worklink-builder-report-alert",
+        max_instances=1, coalesce=True,
+    )
+
+
 def add_reaper_job(
     scheduler: Any, home: Path, cron_expr: str = "", *, job_id: str = "worklink-reaper",
 ) -> bool:

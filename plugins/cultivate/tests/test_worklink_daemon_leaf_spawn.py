@@ -167,7 +167,7 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
         boundary.issue_id = 441
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
-            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if kwargs else compute)
+            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if "client" in kwargs else compute)
         published = []
         def publish(*args, **kwargs):
             assert boundary.controller.record.cancellation_state == "verified"
@@ -518,7 +518,8 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         boundary.pause_after = 1 if phase == "initial" else 2
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
-                            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if kwargs else compute)
+                            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs)
+                            if "client" in kwargs else compute)
         backend = OpenCodeBackend(bash_allowlist=("git *", "uv *"))
         original_interpret = backend.interpret
 
