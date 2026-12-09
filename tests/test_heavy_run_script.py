@@ -1248,13 +1248,18 @@ def test_listed_older_ticket_blocks_admission_during_a_lookup_miss(tmp_path: Pat
     os.close(fd)
     mine = ticket.with_name("000000000002")
     real_open = os.open
+    real_exists = Path.exists
 
     def stale_lookup(path, *args, **kwargs):
         if path == ticket:
             raise FileNotFoundError(path)
         return real_open(path, *args, **kwargs)
 
+    def stale_exists(path, *args, **kwargs):
+        return path != ticket and real_exists(path, *args, **kwargs)
+
     monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "open": stale_lookup}))
+    monkeypatch.setattr(Path, "exists", stale_exists)
     assert not queue.at_head(mine)
     ticket.rmdir()
     assert queue.at_head(mine)

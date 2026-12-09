@@ -98,22 +98,22 @@ def _read_owner(fd: int) -> dict:
 
 
 def _identity(fd: int, owner: dict) -> str:
-    token = owner.get("token")
-    if isinstance(token, str) and token:
-        return "owner:" + token
+    generation_id = owner.get("token")
+    if isinstance(generation_id, str) and generation_id:
+        return "owner:" + generation_id
     # An old or initializing owner may have the same record and counter as
     # the previous generation. Give it a unique identity and its own window.
     # A symlink publishes the fallback token atomically at a fixed name;
     # its content is read with readlink and the link is never followed.
     try:
-        token = os.readlink("generation", dir_fd=fd)
+        generation_id = os.readlink("generation", dir_fd=fd)
     except FileNotFoundError:
-        token = uuid.uuid4().hex
+        generation_id = uuid.uuid4().hex
         try:
-            os.symlink(token, "generation", dir_fd=fd)
+            os.symlink(generation_id, "generation", dir_fd=fd)
         except FileExistsError:
-            token = os.readlink("generation", dir_fd=fd)
-    return "legacy:" + token
+            generation_id = os.readlink("generation", dir_fd=fd)
+    return "legacy:" + generation_id
 
 
 def _is_current(path: Path, identity: str) -> bool:
