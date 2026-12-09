@@ -127,6 +127,7 @@ def _executor_in_process(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="factory executor uses Linux subreaping")
 def test_factory_init_creates_worklink_owned_sandbox(tmp_path, monkeypatch, short_socket_dir):
+    from mimir_cultivate import contained_execution
     from mimir_cultivate.worklink.backends import feature_factory
 
     root = short_socket_dir / "attempts"
@@ -152,6 +153,7 @@ def test_factory_init_creates_worklink_owned_sandbox(tmp_path, monkeypatch, shor
     )
     # Stand in for the installed Node package with a credential-free fixture.
     # The real controller, worker launch, ownership transfer and Git still run.
+    monkeypatch.setattr(contained_execution, "WORKER_PYTHON", sys.executable)
     monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda *a, **kw: launcher)
     validate_command = worker_exec._validate_command
 

@@ -3,8 +3,13 @@
 Mimir creates the private outer checkout. The executor transfers that
 checkout before starting the worklink-owned driver, which creates the run
 sandbox. Factory control, park/snapshot, recovery and the operator session
-helper use the same worker uid. Preservation writes Git metadata privately
-as mimir and uses the shared group for reading the sandbox.
+helper use the same worker uid.
+
+The old publication reclaim path handed sandbox contents, including .git,
+back to mimir. Factory preservation now keeps the sandbox worker-owned and
+grants group access for reading; controller Git writes use a separate private
+Git directory. Automatic recovery repairs legacy ownership only after the
+previous driver is verified retired.
 """
 from __future__ import annotations
 
