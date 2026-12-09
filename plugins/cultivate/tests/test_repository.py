@@ -2630,7 +2630,105 @@ def test_preserved_notice_reaches_real_checkout_result(tmp_path: Path, monkeypat
     assert result["path"] != str(lease.path)
 
 
-def test_abandon_failed_maintenance_merge_from_framework_checkout(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("disposition", [
+    "turn_end", "next_checkout", "bundle", "authored", "edited_merge", "explicit_restore",
+])
+async def test_unpublished_maintenance_merge_disposition(tmp_path, monkeypatch, disposition):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    origin, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    auth = _lineage_turn(scope, state)
+    tools = repository.RepoGitTools(state, auth_context=auth)
+    assert tools.execute(repository.GitMerge()).ok
+    held = state.checkout_lease
+    if disposition == "authored":
+        (held.path / "fix.txt").write_text("Authored repair\n")
+        assert tools.execute(repository.GitCommit(("fix.txt",), "Authored repair")).ok
+    if disposition == "edited_merge":
+        # Same two parents, but an authored edit was included in the merge tree.
+        (held.path / "fix.txt").write_text("Authored repair\n")
+        _git(held.path, "add", "fix.txt")
+        _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+             "commit", "--amend", "--no-edit")
+        edited = _git(held.path, "rev-parse", "HEAD")
+        held = replace(held, head_sha=edited, lineage={edited: True})
+        state.attach_checkout_lease(held)
+        state.record_git_head(scope.scope_id, edited)
+        repository._write_recovery_record(held.path / repository._METADATA, repository._metadata(held))
+    candidate = _git(held.path, "rev-parse", "HEAD")
+    root = held.lease_root
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[
+        {"name": "checks", "default": True, "command": "/usr/bin/false"},
+    ])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    async def runner(*args, **kwargs):
+        return CollectedExecutionResult(1, b"", b"validation failed", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert not result.ok and result.code == "tests_failed" and result.failed_leg == "checks"
+    assert not result.full_suite_evidence and state.full_tested_head is None
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+    if disposition == "bundle":
+        bundle = repository._preserve_checkout_head(held, candidate, repository._default_runner)
+        repository._record_reclaimed_bundle(held, bundle, repository._default_runner)
+        held.path.rename(tmp_path / "pre-existing-bundle-source")
+        assert repository.list_pr_lease_recovery(root)[0]["status"] == "available"
+    elif disposition != "next_checkout":
+        repository.cleanup_deferred_pr_checkouts(auth)
+        if disposition in {"turn_end", "explicit_restore"}:
+            assert not held.path.exists()
+            assert state.checkout_lease.head_sha == scope.observed_head_sha
+            assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+            [entry] = repository.list_pr_lease_recovery(root)
+            assert entry["status"] == "superseded"
+            if disposition == "explicit_restore":
+                _, commits = repository._restore_reclaimed_bundles(
+                    state.checkout_lease, scope, review_state=state, runner=repository._default_runner,
+                    attest_resume=lambda lease: assert_lease_attested(auth, scope, lease),
+                    bundle_id=entry["bundle_id"],
+                )
+                assert commits == (candidate,)
+
+    later = replace(scope, event_type="pr_changes_requested_stale")
+    later_state = RepoReviewState(later)
+    later_auth = _lineage_turn(later, later_state)
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: later.observed_head_sha)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        later, owner=later.principal, lease_root=root, review_state=later_state,
+        attest_resume=lambda lease: assert_lease_attested(later_auth, later, lease),
+    )
+    if disposition == "explicit_restore":
+        assert candidates == (candidate,)
+        assert fresh.head_sha == _git(fresh.path, "rev-parse", "HEAD") == candidate
+    elif disposition in {"authored", "edited_merge"}:
+        assert candidates == (candidate,)
+        assert _git(fresh.path, "show", "HEAD:fix.txt") == "Authored repair"
+        assert repository.list_pr_lease_recovery(root) == []
+    else:
+        assert candidates == () and fresh.path != held.path
+        assert fresh.head_sha == _git(fresh.path, "rev-parse", "HEAD") == later.observed_head_sha
+        [entry] = [item for item in repository.list_pr_lease_recovery(root) if item["head"] == candidate]
+        assert entry["head"] == candidate and entry["status"] == "superseded"
+        assert repository.pending_pr_checkout_lease_wakes(root) == []
+        restored, commits = repository._restore_reclaimed_bundles(
+            fresh, later, review_state=later_state, runner=repository._default_runner,
+            attest_resume=lambda lease: assert_lease_attested(later_auth, later, lease),
+            bundle_id=entry["bundle_id"],
+        )
+        assert commits == (candidate,) and restored.head_sha == candidate
+
+
+def test_abandon_authored_candidate_from_framework_checkout(tmp_path, monkeypatch):
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
     from mimir.plugins.core import policy_scope
     from mimir_cultivate import forge, scheduler
@@ -2642,10 +2740,14 @@ def test_abandon_failed_maintenance_merge_from_framework_checkout(tmp_path, monk
     root = held.lease_root
     _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
          "merge", "--no-ff", "--no-edit", prior.observed_base_sha)
+    merge = _git(held.path, "rev-parse", "HEAD")
+    (held.path / "fix.txt").write_text("authored repair\n")
+    _git(held.path, "add", "fix.txt")
+    _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+         "commit", "-m", "authored repair")
     candidate = _git(held.path, "rev-parse", "HEAD")
-    # Validation did not pass: retain the bot's merge and leave publication at
-    # the reviewed head. No successful test evidence is handed to the new turn.
-    held = replace(held, head_sha=candidate, lineage={candidate: True})
+    # Authored work still requires explicit abandonment.
+    held = replace(held, head_sha=candidate, lineage={merge: True, candidate: True})
     repository._write_recovery_record(held.path / repository._METADATA, repository._metadata(held))
     scope = replace(prior, event_type="pr_changes_requested_stale")
     state = RepoReviewState(scope)

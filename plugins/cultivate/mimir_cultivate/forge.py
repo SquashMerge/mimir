@@ -719,6 +719,82 @@ class GitHubForgeClient:
             raise ForgeError(diagnostic)
         return True
 
+    def requires_up_to_date_branch(self, repository: str, branch: str, *, expected_tip: str) -> bool:
+        """Read classic protection and the active rulesets effective on this branch."""
+        if _REPOSITORY.fullmatch(repository) is None:
+            raise ForgeError("invalid repository selector")
+        owner, name = repository.split("/")
+        diagnostic = "forge returned unavailable branch protection metadata"
+        after = None
+        for _ in range(_MAX_PAGES):
+            response = self._request("POST", "/graphql", body={
+                "query": (
+                    "query($owner: String!, $name: String!, $ref: String!, $after: String) {"
+                    " repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) {"
+                    " name prefix target { oid }"
+                    " branchProtectionRule { requiresStatusChecks requiresStrictStatusChecks }"
+                    " rules(first: 100, after: $after) { pageInfo { hasNextPage endCursor }"
+                    " nodes { type parameters { ... on RequiredStatusChecksParameters {"
+                    " strictRequiredStatusChecksPolicy requiredStatusChecks { context }"
+                    " } } } } } } }"
+                ),
+                "variables": {
+                    "owner": owner, "name": name, "ref": f"refs/heads/{branch}", "after": after,
+                },
+            })
+            if not isinstance(response, Mapping) or response.get("errors"):
+                raise ForgeError(diagnostic)
+            data = response.get("data")
+            repo = data.get("repository") if isinstance(data, Mapping) else None
+            ref = repo.get("ref") if isinstance(repo, Mapping) else None
+            target = ref.get("target") if isinstance(ref, Mapping) else None
+            if (
+                not isinstance(target, Mapping) or target.get("oid") != expected_tip
+                or ref.get("name") != branch or ref.get("prefix") != "refs/heads/"
+                or "branchProtectionRule" not in ref
+            ):
+                raise ForgeError(diagnostic)
+            classic = ref["branchProtectionRule"]
+            if classic is not None:
+                if not isinstance(classic, Mapping) or any(
+                    type(classic.get(key)) is not bool
+                    for key in ("requiresStatusChecks", "requiresStrictStatusChecks")
+                ):
+                    raise ForgeError(diagnostic)
+                if classic["requiresStatusChecks"] and classic["requiresStrictStatusChecks"]:
+                    return True
+            rules = ref.get("rules")
+            if not isinstance(rules, Mapping) or not isinstance(rules.get("nodes"), list):
+                raise ForgeError(diagnostic)
+            for rule in rules["nodes"]:
+                if not isinstance(rule, Mapping) or not isinstance(rule.get("type"), str):
+                    raise ForgeError(diagnostic)
+                if rule["type"] != "REQUIRED_STATUS_CHECKS":
+                    continue
+                params = rule.get("parameters")
+                if (
+                    not isinstance(params, Mapping)
+                    or type(params.get("strictRequiredStatusChecksPolicy")) is not bool
+                    or not isinstance(params.get("requiredStatusChecks"), list)
+                ):
+                    raise ForgeError(diagnostic)
+                checks = params["requiredStatusChecks"]
+                if any(not isinstance(check, Mapping) or not isinstance(check.get("context"), str)
+                       or not check["context"] for check in checks):
+                    raise ForgeError(diagnostic)
+                if params["strictRequiredStatusChecksPolicy"] and checks:
+                    return True
+            page = rules.get("pageInfo")
+            if not isinstance(page, Mapping) or type(page.get("hasNextPage")) is not bool:
+                raise ForgeError(diagnostic)
+            if not page["hasNextPage"]:
+                return False
+            cursor = page.get("endCursor")
+            if not isinstance(cursor, str) or not cursor or cursor == after:
+                raise ForgeError(diagnostic)
+            after = cursor
+        raise ForgeError(diagnostic)
+
     def author_is_trusted(self, repository: str, author: str) -> bool | None:
         """Share poller collaborator/org attestation, not payload trust claims."""
         from mimir.pollers import _github_author_is_trusted
