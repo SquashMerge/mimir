@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -293,10 +294,13 @@ async def test_epic_reattach_refuses_invalid_deadline_authorization(tmp_path, mo
         assert path.read_bytes() == before
 
 
-async def test_deadline_instruction_rejects_invalid_session_id_before_transport():
+async def test_deadline_instruction_rejects_invalid_session_id_before_transport(monkeypatch):
     client = OpenCodeDaemonClient(base_url="http://127.0.0.1", username="test", password="test")
+    request = AsyncMock()
+    monkeypatch.setattr(client, "_request", request)
     with pytest.raises(ValueError, match="Invalid OpenCode identifier"):
         await client.set_worklink_deadline("invalid", "deadline")
+    request.assert_not_awaited()
 
 
 @pytest.mark.parametrize("live", [False, True])
