@@ -8,6 +8,22 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc28] — 2026-12-09
+
+- Let Cultivate abandon held PR checkout candidates and restart from the published head while keeping superseded work available for operator recovery.
+
+- Reap orphaned watchdog processes during Worklink builder jobs so repository checks can finish and release their heavy-run leases.
+
+- Only update behind-base PRs when GitHub requires up-to-date branches or the repository opts in with `base_update: always`. Archive unpublished mechanical base merges for explicit recovery so review and remediation can restart at the published head.
+
+- Worklink yields parked CI to trusted current-head review feedback, handles cancelled runner legs within its rerun budget, and lets operators release parked CI publications explicitly. Merge reconciliation closes the leaf when its yielded PR merges after remediation or when a CI ready/merge race ends at the published head.
+
+- Report the executed `repo_test` command and selector arguments for each test leg.
+
+- `repo_test` Rust selectors accept full-path integration node ids as nextest reports them, without doubling the module prefix. A selector that matches no tests fails the run with `test_selector_matched_nothing` instead of passing silently.
+
+- Cultivate project tools support architecture-specific archives, private release assets from the declaring repository, and installed command paths exported to OpenCode builders and `repo_test`.
+
 ## [1.0.0rc27] — 2026-12-08
 
 - Allow shipped poller definitions to declare a bounded prompt cap; give tracker triage 48,000 characters so normal spec threads reach it whole.
