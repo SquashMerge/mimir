@@ -1,6 +1,7 @@
 """Repository auto-review mode gates only unsolicited PR review turns."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import fcntl
 import json
 
@@ -99,7 +100,7 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
                 "html_url": f"https://github.com/{REPO}/runs/99",
             }]
             return {"check_runs": checks, "total_count": len(checks)}
-        if endpoint.endswith("/status?per_page=100"):
+        if endpoint.endswith(("/status?per_page=100", "/status")):
             return {"statuses": [{"state": status_state}] if status_state else [],
                     "sha": status_head or pr["head"]["sha"]}
         if "/actions/runs?" in endpoint:
@@ -146,9 +147,9 @@ def test_requested_only_request_and_later_push(monkeypatch, tmp_path, capsys):
     events, cursor = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=pr,
                             heads={"42": "new"})
     assert [e["event_type"] for e in events] == ["pr_review_requested"]
-    assert cursor["pr_review_heads"][REPO] == {"42:new": {
-        "reviewed_at": "2026-10-27T18:30:00+00:00",
-    }}
+    pending = cursor["pr_review_heads"][REPO]["42:new"]
+    assert pending["emitted_at"] == "2026-10-27T18:30:00+00:00"
+    assert "reviewed_at" not in pending
     pr["head"]["sha"] = "later"
     events, cursor = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=pr)
     assert [e["event_type"] for e in events] == ["pr_synchronize"]
@@ -158,6 +159,11 @@ def test_requested_only_request_and_later_push(monkeypatch, tmp_path, capsys):
 def test_default_all_coalesces_open_and_push(monkeypatch, tmp_path, capsys):
     events, _ = _drive(monkeypatch, tmp_path, capsys, mode=None, pr=_pr(), heads={"42": "old"})
     assert [e["event_type"] for e in events] == ["pr_opened"]
+
+
+def _submitted(head="new", *, at="2026-10-27T18:55:00Z", **changes):
+    return {"state": "COMMENTED", "commit_id": head, "user": {"login": BOT},
+            "submitted_at": at, **changes}
 
 
 def test_open_waits_for_all_ci_then_reviews_once(monkeypatch, tmp_path, capsys):
@@ -177,7 +183,7 @@ def test_open_waits_for_all_ci_then_reviews_once(monkeypatch, tmp_path, capsys):
     assert event["head_sha"] == "new"
     assert "CI has completed on this head" in event["prompt"]
     assert event["expected_tool_call"]["signal_on_missing"] == "poller_review_missed_submission"
-    assert tick("2026-10-27T19:00:00Z") == []
+    assert tick("2026-10-27T19:00:00Z", reviews=[_submitted()]) == []
 
 
 @pytest.mark.parametrize(("check_state", "limitation"), [
@@ -186,16 +192,16 @@ def test_open_waits_for_all_ci_then_reviews_once(monkeypatch, tmp_path, capsys):
 def test_bounded_ci_wait_and_no_followup(monkeypatch, tmp_path, capsys, check_state, limitation):
     pr = _pr()
 
-    def tick(now, check_state):
+    def tick(now, check_state, reviews=()):
         events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, now=now,
-                           check_state=check_state)
+                           check_state=check_state, reviews=reviews)
         return events
 
     assert tick(FIRST_POLL, check_state) == []
     assert tick("2026-10-27T19:29:59Z", check_state) == []
     event, = tick("2026-10-27T19:30:00Z", check_state)
     assert f"CI is {limitation}" in event["prompt"]
-    assert tick("2026-10-27T19:45:00Z", "completed") == []
+    assert tick("2026-10-27T19:45:00Z", "completed", [_submitted(at="2026-10-27T19:31:00Z")]) == []
 
 
 def _request(at, login="operator", actor_type="User", reviewer=BOT):
@@ -211,10 +217,9 @@ def test_duplicate_requests_do_not_spend_another_turn(monkeypatch, tmp_path, cap
     events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, timeline=requests)
     assert [e["event_type"] for e in events] == ["pr_review_requested"]
 
-    # GitHub may continue to list the reviewer even though a turn ran, e.g.
-    # if the turn missed submission. Only the persisted head marker knows.
+    # Listing can lag the submission; neither of these old requests reopens it.
     events, _ = _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr, timeline=requests,
-                       now="2026-10-27T18:45:00Z")
+                       now="2026-10-27T18:45:00Z", reviews=[_submitted(at="2026-10-27T18:32:00Z")])
     assert events == []
 
 
@@ -228,9 +233,9 @@ def test_only_newer_trusted_human_request_rearms_review(monkeypatch, tmp_path, c
              "submitted_at": submitted}
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
 
-    def tick(timeline, now="2026-10-27T18:45:00Z"):
+    def tick(timeline, now="2026-10-27T18:45:00Z", reviews=(prior,)):
         return _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr,
-                      timeline=timeline, reviews=[prior], now=now)[0]
+                      timeline=timeline, reviews=reviews, now=now)[0]
 
     assert tick(None) == []  # Timeline lookup failed.
     assert tick([_request(submitted)]) == []
@@ -253,7 +258,7 @@ def test_only_newer_trusted_human_request_rearms_review(monkeypatch, tmp_path, c
     assert event["event_type"] == "pr_review_requested"
     assert event["head_sha"] == "new"
     assert event["review_request_at"] == "2026-10-27T18:36:00+00:00"
-    assert tick([request], "2026-10-27T19:00:00Z") == []
+    assert tick([request], "2026-10-27T19:00:00Z", [prior, _submitted()]) == []
 
 
 def test_new_head_has_its_own_cycle_even_with_a_stale_request(monkeypatch, tmp_path, capsys):
@@ -269,7 +274,7 @@ def test_new_head_has_its_own_cycle_even_with_a_stale_request(monkeypatch, tmp_p
     assert event["event_type"] == "pr_synchronize"
     assert event["head_sha"] == "next"
     pr["head"]["sha"] = "new"
-    assert tick("2026-10-27T19:15:00Z") == []
+    assert tick("2026-10-27T19:15:00Z", reviews=[_submitted()]) == []
 
 
 def test_draft_becoming_ready_reviews_same_head(monkeypatch, tmp_path, capsys):
@@ -315,6 +320,202 @@ def test_only_same_head_queued_review_blocks_emission(monkeypatch, tmp_path, cap
         [] if queued_head == "new" else ["pr_review_requested"]
     )
 
+
+
+def _recovery_entry(event, *, at=None, reason="turn_completed_without_state_change", **fields):
+    return {
+        "event": {"extra": {"items": [event]}},
+        "attempts": int(at is not None),
+        **({"last_outcome_at": at, "attempt_reasons": [reason]} if at else {}),
+        **fields,
+    }
+
+
+def _write_recovery(tmp_path, *, entries, settled=()):
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / ".recovery.json").write_text(json.dumps({
+        "inflight": {str(i): entry for i, entry in enumerate(entries)},
+        "settled_refusals": {f"review:{key}": FIRST_POLL for key in settled},
+    }))
+
+
+def _retry_driver(monkeypatch, tmp_path, capsys, *, pr=None, mode="requested-only"):
+    pr = _pr(requested=True) if pr is None else pr
+
+    def tick(minutes=0, **kwargs):
+        now = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=minutes)).isoformat()
+        return _drive(monkeypatch, tmp_path, capsys, mode=mode, pr=pr, now=now, **kwargs)[0]
+
+    return tick
+
+
+@pytest.mark.parametrize("reason", ["turn_completed_without_state_change", "turn_failed"])
+def test_charged_completion_without_review_reemits_within_budget(monkeypatch, tmp_path, capsys, reason):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    entries = []
+    for attempt in (1, 2, 3):
+        event, = tick(15 * (attempt - 1))
+        assert event["event_type"] == "pr_review_requested"
+        assert event["expected_tool_call"]["head_sha"] == "new"
+        assert event["attempt"] == attempt
+        assert event["max_attempts"] == 3
+        at = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=15 * attempt - 5)).isoformat()
+        entries.append(_recovery_entry(event, at=at, reason=reason))
+        _write_recovery(tmp_path, entries=entries)
+    notice, = tick(45)
+    assert notice["signal"] == "pr_review_request_gave_up"
+    assert "prompt" not in notice
+    assert notice["attempts"] == 3
+    assert notice["infrastructure_failures"] == 0
+    assert notice["attempt_reasons"] == [reason] * 3
+    assert tick(60) == []
+    assert tick(75, timeline=[_request("2026-10-27T19:31:00Z")])[0]["attempt"] == 1
+
+
+def test_queued_review_request_does_not_spend_attempts_or_duplicate(monkeypatch, tmp_path, capsys):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    # No outcome yet. A clock restart or delayed handoff must not double-emit.
+    assert tick(1) == []
+    _write_recovery(tmp_path, entries=[_recovery_entry(first)])
+    assert tick(15) == []
+    _write_recovery(tmp_path, entries=[_recovery_entry(first, at="2026-10-27T18:50:00+00:00")])
+    second, = tick(30)
+    assert second["attempt"] == 2
+    _write_recovery(tmp_path, entries=[_recovery_entry(first, at="2026-10-27T18:50:00+00:00"),
+                                       _recovery_entry(second)])
+    assert tick(45) == []
+
+
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_framework_transport_retry_owns_head(monkeypatch, tmp_path, capsys, scheduled):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(
+        first, at="2026-10-27T18:32:00+00:00", outcome_disposition="transient_provider",
+        outcome_tool_call_count=0,
+        **({"transient_due_at": "2026-10-27T18:46:00+00:00"} if scheduled else
+           {"enqueued_at": "2026-10-27T18:44:00+00:00"}),
+    )])
+    assert tick(30) == []
+
+
+def test_review_requested_reviews_api_failure_preserves_retry(monkeypatch, tmp_path, capsys):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(first, at="2026-10-27T18:40:00+00:00")])
+    assert tick(15, reviews=None) == []
+    assert tick(30)[0]["attempt"] == 2
+
+
+def test_settled_refusal_suppresses_only_original_review_request(monkeypatch, tmp_path, capsys):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[], settled=[first["recovery_key"]])
+    assert tick(15) == []
+    original = _submitted(at="2026-10-27T18:33:00Z")
+    next_request = _request("2026-10-27T18:46:00Z")
+    second, = tick(30, reviews=[original], timeline=[next_request])
+    assert second["recovery_key"] != first["recovery_key"]
+    assert second["attempt"] == 1
+
+
+@pytest.mark.parametrize("phase, calls, disposition, expected", [
+    (None, 0, "transient_provider", 1),
+    ("pre_model_loop", None, "charge", 1),
+    (None, 1, "transient_provider", 2),
+    ("pre_model_loop", 1, "charge", 2),
+])
+def test_prework_infrastructure_does_not_charge(monkeypatch, tmp_path, capsys,
+                                                phase, calls, disposition, expected):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(
+        first, at="2026-10-27T18:40:00+00:00", reason="connect_error",
+        outcome_disposition=disposition, outcome_phase=phase, outcome_tool_call_count=calls,
+    )])
+    assert tick(30)[0]["attempt"] == expected
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_infrastructure_backoff_and_bound_record_cause(monkeypatch, tmp_path, capsys, recover):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    event, = tick()
+    entries = []
+    elapsed = 0
+    for i, delay in enumerate((15, 30, 60, 120, 120, 120), start=1):
+        failed_at = elapsed + 1
+        at = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=failed_at)).isoformat()
+        entries.append(_recovery_entry(event, at=at, reason="connect_error",
+                                       outcome_disposition="transient_provider",
+                                       outcome_tool_call_count=0))
+        _write_recovery(tmp_path, entries=entries)
+        elapsed = failed_at + delay
+        if recover and i == 3:
+            assert tick(elapsed - 1) == []
+            event, = tick(elapsed)
+            assert event["attempt"] == 1
+            assert tick(elapsed + 15, reviews=[_submitted(at=at)]) == []
+            return
+        if i == 6:
+            notice, = tick(failed_at + 5)
+            assert notice["signal"] == "pr_review_request_gave_up"
+            assert notice["attempts"] == 0
+            assert notice["infrastructure_failures"] == 6
+            assert notice["infrastructure_cause"] == "connect_error"
+            assert tick(elapsed) == []
+        else:
+            assert tick(elapsed - 1) == []
+            event, = tick(elapsed)
+            assert event["attempt"] == 1
+
+
+@pytest.mark.parametrize("reviewer", ["another-reviewer", ""])
+def test_review_requested_other_reviewer_does_not_trigger(monkeypatch, tmp_path, capsys, reviewer):
+    pr = _pr(requested=True)
+    if reviewer:
+        pr["requested_reviewers"] = [{"login": reviewer}]
+    else:
+        monkeypatch.setitem(globals(), "BOT", "")
+    assert _retry_driver(monkeypatch, tmp_path, capsys, pr=pr)() == []
+
+
+def test_review_request_removed_waits_then_rearms_after_rerequest(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all")
+    assert tick(check_state="queued") == []
+    pr["requested_reviewers"] = []
+    assert tick(15) == []
+    pr["requested_reviewers"] = [{"login": BOT}]
+    assert tick(30)[0]["event_type"] == "pr_review_requested"
+
+
+@pytest.mark.parametrize("rejected", [
+    {"state": "PENDING"}, {"user": {"login": "another-reviewer"}}, {"commit_id": "old"},
+])
+def test_only_substantive_same_head_review_by_self_settles_recovery(monkeypatch, tmp_path, capsys, rejected):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(first, at="2026-10-27T18:40:00+00:00")])
+    assert tick(15, reviews=[_submitted(**rejected)])[0]["attempt"] == 2
+    assert tick(30, reviews=[_submitted()]) == []
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_only_ci_deferred_current_head_review_gets_lightweight_followup(monkeypatch, tmp_path, capsys, marked):
+    pr = _pr()
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr, mode="all")
+    assert tick(check_state=None, run_state="in_progress") == []
+    initial, = tick(60, check_state=None, status_state="pending")
+    marker = poller._ci_pending_review_marker(REPO, 42, "new", BOT)
+    assert marker in initial["prompt"]
+    review = _submitted(at="2026-10-27T19:31:00Z", body=marker if marked else "Unresolved questions")
+    completed = tick(75, ci_failure=True, check_state=None, status_state="success", reviews=[review])
+    assert [event["event_type"] for event in completed] == (["pr_checks_completed"] if marked else [])
+    if marked:
+        assert "approve without a full re-review" in completed[0]["prompt"]
+    assert tick(90, ci_failure=True, check_state=None, status_state="success", reviews=[review]) == []
 
 def test_overlapping_tick_cannot_enter_cursor_transaction(monkeypatch, tmp_path):
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)

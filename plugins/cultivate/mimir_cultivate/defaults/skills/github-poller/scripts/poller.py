@@ -29,8 +29,9 @@ surface as content-free ``poller_stderr`` diagnostics, so operator audit can
 detect the failure without persisting an untrusted response or endpoint.
 
 Automatic review candidates survive the discovery window in a per-head cursor.
-They wait for CI, then emit once. A newer, trusted human review request can
-re-arm the same head; continued presence in requested_reviewers cannot.
+They wait for CI, then retry unsubmitted reviews within separate model and
+infrastructure budgets. A substantive review settles the head; only a newer,
+trusted human request can re-arm it.
 
 Environment variables:
     STATE_DIR                  - Persistent state dir (set by framework)
@@ -149,6 +150,7 @@ from mimir.pollers import (
 )
 from mimir.prompt_safety import sanitize_prompt_field
 from mimir.github_identity import own_conflict_pr_author
+from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
 from mimir_cultivate.forge import ForgeError, GitHubForgeClient
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
@@ -169,8 +171,17 @@ FIRST_RUN_LOOKBACK = timedelta(hours=1)
 BODY_PREVIEW_CHARS = 300
 
 AUTO_REVIEW_CI_WAIT = timedelta(hours=1)
-# Shared cap for own-PR changes-requested and mergeability remediation.
 REVIEW_REQUEST_MAX_ATTEMPTS = 3
+# Infrastructure failures before work have a separate, larger wedge guard.
+# Backoff starts at one poll interval and doubles up to two hours; six failed
+# turns exhaust in well under the recovery ledger's 48-hour stash TTL.
+REVIEW_REQUEST_MAX_INFRA_FAILURES = 6
+REVIEW_REQUEST_INFRA_BACKOFF = timedelta(minutes=15)
+REVIEW_REQUEST_INFRA_BACKOFF_CAP = timedelta(hours=2)
+
+# Give the framework time to stash a newly emitted event. A rejected handoff
+# becomes eligible again without charging a model attempt.
+REVIEW_ENQUEUE_GRACE = timedelta(minutes=5)
 
 _RECOVERY_STATE_FILE = ".recovery.json"
 _REVIEW_TURN_EVENT_TYPES = frozenset({
@@ -576,7 +587,8 @@ def _review_recovery_state(
     after: str = "",
     head_sha: str = "",
     base_sha: str = "",
-) -> tuple[int, bool, bool, list[str], str, list[str], int] | None:
+    request_at: str | None = None,
+) -> tuple[int, bool, bool, list[str], str, list[str], int, int, str, str] | None:
     """Return charged/pending/refusal details from framework recovery state.
 
     ``None`` means recovery state is unavailable, for example when this script is
@@ -602,6 +614,9 @@ def _review_recovery_state(
     latest_refusal_at = ""
     refusal_reasons: list[str] = []
     self_clearing_refusals = 0
+    infrastructure_failures = 0
+    latest_infrastructure_at = ""
+    infrastructure_cause = ""
     for entry in inflight.values():
         if not isinstance(entry, dict):
             continue
@@ -610,20 +625,39 @@ def _review_recovery_state(
         items = extra.get("items") if isinstance(extra, dict) else None
         if not isinstance(items, list):
             continue
-        if not any(
-            isinstance(item, dict)
-            and item.get("event_type") in event_types
-            and item.get("repo") == repo
-            and str(item.get("number")) == number
-            and (not head_sha or item.get("head_sha") == head_sha)
-            and (not base_sha or item.get("base_sha") == base_sha)
-            for item in items
+        matches = [
+            item for item in items
+            if (
+                isinstance(item, dict)
+                and item.get("event_type") in event_types
+                and item.get("repo") == repo
+                and str(item.get("number")) == number
+                and (not head_sha or item.get("head_sha") == head_sha)
+                and (not base_sha or item.get("base_sha") == base_sha)
+            )
+        ]
+        if not matches:
+            continue
+        outcome_at = entry.get("last_outcome_at")
+        # A scheduled transport retry still owns the head; do not race it.
+        enqueued_at = entry.get("enqueued_at")
+        auto_review = event_types == _REVIEW_TURN_EVENT_TYPES
+        if not outcome_at or (auto_review and (
+            entry.get("transient_due_at") or (
+                isinstance(enqueued_at, str) and enqueued_at > outcome_at
+            )
+        )):
+            pending = True
+            continue
+        if event_types == _REVIEW_TURN_EVENT_TYPES and not any(
+            item.get("event_type") != "pr_checks_completed"
+            and (request_at is None or item.get("review_request_at") == request_at)
+            for item in matches
         ):
             continue
-        found = True
-        outcome_at = entry.get("last_outcome_at")
         if after and isinstance(outcome_at, str) and outcome_at <= after:
             continue
+        found = True
         attempts = entry.get("attempts", 0)
         attempts = (
             attempts
@@ -642,6 +676,28 @@ def _review_recovery_state(
                     latest_refusal_at = outcome_at
                     refusal_reasons = [reason]
                 continue
+            # Only framework-authored classification/phase can exempt an
+            # attempt. An unknown or legacy outcome is charged, never inferred
+            # from error text (which can include model/tool output).
+            tool_calls = entry.get("outcome_tool_call_count")
+            no_work = (type(tool_calls) is int and tool_calls == 0) or (
+                entry.get("outcome_phase") == "pre_model_loop" and tool_calls is None
+            )
+            if (
+                event_types == _REVIEW_TURN_EVENT_TYPES
+                and no_work
+                and (entry.get("outcome_disposition") == "transient_provider"
+                     or entry.get("outcome_phase") == "pre_model_loop")
+            ):
+                infrastructure_failures += max(attempts, 1)
+                if isinstance(outcome_at, str) and outcome_at >= latest_infrastructure_at:
+                    latest_infrastructure_at = outcome_at
+                    reason = entry.get("outcome_reason")
+                    if not isinstance(reason, str) or not reason:
+                        reasons = entry.get("attempt_reasons")
+                        reason = reasons[-1] if isinstance(reasons, list) and reasons else "infrastructure_failure"
+                    infrastructure_cause = str(reason)[:240]
+                continue
             # Pre-fix persisted failures may still say attempts=0. The durable
             # outcome proves that turn started even when the old counter did not.
             started += max(attempts, 1)
@@ -650,12 +706,16 @@ def _review_recovery_state(
                 attempt_reasons.extend(str(reason)[:240] for reason in raw_reasons)
             else:
                 attempt_reasons.append(str(entry.get("outcome_reason") or "turn_failed")[:240])
-        else:
-            pending = True
     return (
         started, pending, found, attempt_reasons,
         latest_refusal_at, refusal_reasons, self_clearing_refusals,
+        infrastructure_failures, latest_infrastructure_at, infrastructure_cause,
     )
+
+
+def _review_has_pending_turn(repo: str, number: int, head: str) -> bool:
+    recovery = _review_recovery_state(repo, str(number), head_sha=head)
+    return bool(recovery is not None and recovery[1])
 
 
 def _review_recovery_key(extras: dict, reviewer: str) -> str:
@@ -1504,6 +1564,7 @@ def _emit_pr_synchronize(
     trust_cache: dict | None = None,
     tick_budget: TickBudget | None = None,
     ci_state: str = "",
+    attempt: int | None = None,
 ) -> bool | None:
     """Return None only when a real commit author's attestation is unavailable."""
     compare = _gh_api(
@@ -1585,6 +1646,8 @@ def _emit_pr_synchronize(
             else {"head_sha": current_head}
         ),
         related_comment=related_comment,
+        **({"attempt": attempt, "max_attempts": REVIEW_REQUEST_MAX_ATTEMPTS}
+           if attempt is not None else {}),
     )
 
 
@@ -2097,7 +2160,18 @@ def _check_pr_pushes(
             continue
         prev_sha = pr_heads.get(key)
         new_heads[key] = current_sha
-        if key in review_needed_pr_numbers or auto_review == "requested-only" and not explicitly_requested:
+        if key in review_needed_pr_numbers:
+            continue
+        if auto_review == "requested-only" and not explicitly_requested:
+            review_key = f"{number}:{current_sha}"
+            tracked = review_heads.get(review_key)
+            if (isinstance(tracked, dict) and tracked.get("event_type") == "pr_review_requested"
+                    and not tracked.get("reviewed_at")):
+                # Reconcile review submission before treating a removed
+                # request as cancelled. GitHub removes it on submission too.
+                if _review_pr_head(repo, token, me, pr, review_heads, now, origin="",
+                                   trust_cache=trust_cache, tick_budget=tick_budget):
+                    count += 1
             continue
         if prev_sha and prev_sha != current_sha and (auto_review == "all" or explicitly_requested):
             origin = "pr_synchronize"
@@ -2155,6 +2229,11 @@ def _head_ci_state(repo: str, head: str, token: str) -> str:
     return "completed"
 
 
+def _ci_pending_review_marker(repo: str, number: int, head: str, reviewer: str) -> str:
+    identity = f"{repo.casefold()}:{number}:{head}:{reviewer.casefold()}"
+    return "ci-pending:" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+
 def _review_pr_head(
     repo: str, token: str, me: str, pr: dict, review_heads: dict[str, dict], now: datetime,
     *, origin: str, previous_head: str | None = None, related_comment: str = "",
@@ -2172,23 +2251,93 @@ def _review_pr_head(
 
     reviewed_at = _parse_utc_datetime(entry.get("reviewed_at", ""))
     requested = _review_requested(pr, me)
-    requested_at = None
-    if reviewed_at is not None:
-        if requested:
-            requested_at = _latest_human_review_request(
-                repo, number, me, token, reviewed_at, trust_cache, tick_budget,
-            )
-        if requested_at is None:
-            return False
-        origin = "pr_review_requested"
-
-    if not entry.get("event_type") or reviewed_at and entry.get("request_at") != requested_at:
-        entry = {
-            **entry, "event_type": origin, "request_at": requested_at,
-            "previous_head": previous_head,
-        }
+    if reviewed_at is not None and not requested:
+        return False
+    if reviewed_at is None and not entry.get("event_type"):
+        entry = {"event_type": origin, "previous_head": previous_head}
         review_heads[key] = entry
     if pr.get("draft"):
+        return False
+    if reviewed_at is None:
+        entry.setdefault("waiting_since", now.isoformat())
+
+    reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token) if me else []
+    if not isinstance(reviews, list):
+        return False  # A failed lookup cannot establish that a retry is needed.
+    prior_review = _current_head_review(reviews, head, me)
+    requested_at = entry.get("request_at")
+    if prior_review:
+        submitted_at = _parse_utc_datetime(str(prior_review.get("submitted_at") or "")) or now
+        if reviewed_at is None or submitted_at > reviewed_at:
+            reviewed_at = submitted_at
+            # A real submission settles all earlier triggers, including a lost
+            # response from the submission tool. Keep no delivery state for them.
+            entry = {"reviewed_at": submitted_at.isoformat()}
+            review_heads[key] = entry
+    if reviewed_at is not None:
+        if not requested:
+            return False
+        requested_at = _latest_human_review_request(
+            repo, number, me, token, reviewed_at, trust_cache, tick_budget,
+        )
+        if requested_at is None:
+            return False
+        if entry.get("request_at") != requested_at:
+            entry = {"reviewed_at": reviewed_at.isoformat(), "request_at": requested_at,
+                     "event_type": "pr_review_requested"}
+            review_heads[key] = entry
+
+    refusal_key = _review_recovery_key({
+        "repo": repo, "number": number, "event_type": entry.get("event_type"),
+        "head_sha": head, "review_request_at": requested_at,
+    }, me)
+    settled_refusal = _review_refusal_settled(refusal_key)
+    if entry.get("gave_up") or settled_refusal:
+        give_up_at = _parse_utc_datetime(entry.get("gave_up") or entry.get("emitted_at", ""))
+        newer_request = _latest_human_review_request(
+            repo, number, me, token, give_up_at, trust_cache, tick_budget,
+        ) if requested and give_up_at is not None else None
+        if newer_request is None:
+            return False
+        requested_at = newer_request
+        entry = {**({"reviewed_at": reviewed_at.isoformat()} if reviewed_at else {}),
+                 "event_type": "pr_review_requested", "request_at": newer_request}
+        review_heads[key] = entry
+
+    # In requested-only mode the caller filters unrequested PRs. In all mode,
+    # an initial explicit request that is no longer active must not dispatch
+    # under that request's authority.
+    event_type = entry["event_type"]
+    if event_type == "pr_review_requested" and not requested:
+        if reviewed_at is None:
+            review_heads.pop(key, None)
+        return False
+    recovery = _review_recovery_state(repo, str(number), head_sha=head, request_at=requested_at)
+    charged, pending, found, reasons, _, _, _, infra, latest_infra, cause = (
+        recovery or (0, False, False, [], "", [], 0, 0, "", "")
+    )
+    if pending:
+        return False
+    last_emitted = _parse_utc_datetime(entry.get("emitted_at", ""))
+    if last_emitted is not None and now - last_emitted < REVIEW_ENQUEUE_GRACE:
+        return False
+    missing_handoffs = 0 if found else entry.get("unconfirmed_deliveries", 0)
+    if (charged >= REVIEW_REQUEST_MAX_ATTEMPTS or infra >= REVIEW_REQUEST_MAX_INFRA_FAILURES
+            or missing_handoffs >= REVIEW_REQUEST_MAX_INFRA_FAILURES):
+        _emit_signal(
+            "pr_review_request_gave_up", repo=repo, number=number,
+            url=pr.get("html_url", ""), head_sha=head, requested_reviewer=me,
+            attempts=charged, attempt_reasons=reasons,
+            infrastructure_failures=infra, infrastructure_cause=cause,
+            **({"reason": "review_handoff_unconfirmed", "unconfirmed_deliveries": missing_handoffs}
+               if missing_handoffs >= REVIEW_REQUEST_MAX_INFRA_FAILURES else {}),
+        )
+        entry["gave_up"] = now.isoformat()
+        return True
+    failed_at = _parse_utc_datetime(latest_infra)
+    if failed_at is not None and now - failed_at < min(
+        REVIEW_REQUEST_INFRA_BACKOFF * 2 ** (infra - 1), REVIEW_REQUEST_INFRA_BACKOFF_CAP,
+    ):
         return False
 
     waiting_since = _parse_utc_datetime(entry.get("waiting_since", ""))
@@ -2198,36 +2347,25 @@ def _review_pr_head(
     ci = _head_ci_state(repo, head, token)
     if ci != "completed" and now - waiting_since < AUTO_REVIEW_CI_WAIT:
         return False
-    recovery = _review_recovery_state(repo, str(number), head_sha=head)
-    if recovery is not None and recovery[1]:
-        return False  # A previously queued review at this head still owns the turn.
-
-    reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token) if me else []
-    if not isinstance(reviews, list):
-        return False  # Unknown review history cannot authorize another automatic turn.
-    prior_review = _current_head_review(reviews, head, me)
-    if prior_review:
-        submitted_at = _parse_utc_datetime(str(prior_review.get("submitted_at") or "")) or now
-        if reviewed_at is None or submitted_at > reviewed_at:
-            requested_at = _latest_human_review_request(
-                repo, number, me, token, submitted_at, trust_cache, tick_budget,
-            ) if requested else None
-            if requested_at is None:
-                review_heads[key] = {"reviewed_at": submitted_at.isoformat()}
-                return False
+    attempt = charged + 1
 
     ci_state = (
         "CI has completed on this head." if ci == "completed" else
         f"CI is {ci} on this head after waiting one hour. State this limitation in the review."
     )
-    event_type = "pr_review_requested" if requested_at else entry["event_type"]
+    if ci != "completed" and me:
+        marker = _ci_pending_review_marker(repo, number, head, me)
+        ci_state += (
+            f" If CI alone prevents approval and you submit COMMENTED, put {marker} on its own "
+            "line in the review body. Do not include it for unresolved code findings or questions."
+        )
     title = pr.get("title", "")
     url = pr.get("html_url", "")
     if event_type == "pr_synchronize":
         emitted = _emit_pr_synchronize(
             repo, number, title, url, entry["previous_head"], head, token, me,
             pr=pr, related_comment=related_comment, trust_cache=trust_cache,
-            tick_budget=tick_budget, ci_state=ci_state,
+            tick_budget=tick_budget, ci_state=ci_state, attempt=attempt,
         )
     else:
         author = (pr.get("user") or {}).get("login", "unknown")
@@ -2242,15 +2380,19 @@ def _review_pr_head(
             f"{headline} on {repo}: #{number} {title} (by @{author})\n{body}\n{url}\n{ci_state}",
             token=token, reviewer=me, current_head_reviewed=False, event_type=event_type,
             repo=repo, number=number, url=url, author=author, related_comment=related_comment,
+            attempt=attempt, max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
             **({"requested_reviewer": me, "review_request_at": requested_at}
                if event_type == "pr_review_requested" else {}),
             **_pr_scope_fields(pr, repo, token=token, me=me,
                                trust_cache=trust_cache, tick_budget=tick_budget),
         )
-    if emitted is not None:
-        # Consume the accepted request even if GitHub's clock is ahead of ours.
-        settled_at = max(now, _parse_utc_datetime(requested_at) if requested_at else now)
-        review_heads[key] = {"reviewed_at": settled_at.isoformat()}
+    if emitted is True:
+        if me:
+            entry["emitted_at"] = now.isoformat()
+            entry["unconfirmed_deliveries"] = missing_handoffs + 1
+        else:
+            # Without an identity there is no safe attribution for replay.
+            review_heads[key] = {"reviewed_at": now.isoformat()}
     return emitted is True
 
 
@@ -2311,7 +2453,9 @@ def _current_head_review(data: list, head_sha: str, reviewer: str) -> dict | Non
         login = user.get("login") if isinstance(user, dict) else None
         state = str(review.get("state") or "").upper()
         commit_id = review.get("commit_id")
-        if login == reviewer and state in substantive and commit_id == head_sha:
+        if reviewer and isinstance(login, str) and login.casefold() == reviewer.casefold() and (
+            state in substantive and commit_id == head_sha
+        ):
             matching.append(review)
     if not matching:
         return None
@@ -2940,7 +3084,7 @@ def _check_own_changes_requested(
         if recovery is not None:
             (
                 charged, pending, found, attempt_reasons,
-                latest_refusal_at, refusal_reasons, self_clearing_refusals,
+                latest_refusal_at, refusal_reasons, self_clearing_refusals, *_infra,
             ) = recovery
             if found and prior_attempts <= REVIEW_REQUEST_MAX_ATTEMPTS:
                 # Recovery is authoritative over legacy emission-count cursors.
@@ -3222,6 +3366,7 @@ def _check_pr_ci_failures(
     tick_budget: TickBudget | None = None,
     rotate_offset: int = 0,
     trust_cache: dict | None = None,
+    review_heads: dict[str, dict] | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Route newly completed check failures and unexplained cancellations.
 
@@ -3256,7 +3401,10 @@ def _check_pr_ci_failures(
             continue
         key = str(number)
         attention_key = f"{key}:attention"
-        # Preserve both delivery lanes until this PR's listings are complete.
+        review_ci_key = f"{key}:review_ci"
+        if review_ci_key in prior:
+            new[review_ci_key] = prior[review_ci_key]
+        # Preserve delivery cursors until this PR's listings are complete.
         if attention_key in prior:
             new[attention_key] = prior[attention_key]
         if _truncate_here(tick_budget, reconciled, "ci_failures"):
@@ -3275,6 +3423,7 @@ def _check_pr_ci_failures(
             continue
         if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
             new.pop(attention_key, None)
+            new.pop(review_ci_key, None)
             continue
         if not _trusted_pr(repo, token, pr, me, trust_cache, tick_budget,
                            "ci_pr_trust", since_window=False):
@@ -3328,6 +3477,157 @@ def _check_pr_ci_failures(
             )
             for run in cancelled if classify_cancelled_run(run, runs) == "UNKNOWN"
         ]
+        review_head = (review_heads or {}).get(f"{number}:{head_sha}")
+        # A submitted review may clear requested_reviewers. Retain completion
+        # markers for the PR's open lifetime, including across head changes.
+        checks_concluded = all(
+            isinstance(item, dict)
+            and item.get("status") == "completed"
+            and bool(item.get("conclusion"))
+            for item in [*checks, *runs]
+        )
+        # An unexplained cancellation is infrastructure attention, not a CI-only
+        # review result. Do not sneak a model turn in through the follow-up lane.
+        if me and not pr.get("draft") and checks_concluded and not attention:
+            entry = prior.get(review_ci_key)
+            completed_reviews = list(entry.get("completed_reviews", [])) if isinstance(entry, dict) else []
+            failed = [check for check in checks if check.get("conclusion") not in {
+                "success", "neutral", "skipped",
+            }]
+            failure_snapshot = sorted(
+                f"{check.get('id')}:{check.get('completed_at')}:{check.get('conclusion')}"
+                for check in failed
+            )
+            completion_key = (
+                f"{repo}:{number}:{head_sha}:{me}:"
+                f"{json.dumps(failure_snapshot, separators=(',', ':'))}:review_ci_completed"
+            )
+            legacy_completion_key = f"{repo}:{number}:{head_sha}:{me}:review_ci_completed"
+            if legacy_completion_key in completed_reviews:
+                # Old cursors covered the whole head, without a failure snapshot.
+                # Baseline the first observed snapshot silently, then retire the
+                # legacy key so later check changes can still trigger follow-ups.
+                completed_reviews.remove(legacy_completion_key)
+                if completion_key not in completed_reviews:
+                    completed_reviews.append(completion_key)
+                new[review_ci_key] = {**entry, "completed_reviews": completed_reviews}
+            if completion_key not in completed_reviews:
+                review = _latest_current_head_review(repo, number, head_sha, me, token)
+                state = str(review.get("state") or "").upper() if review else ""
+                ci_only_review = (
+                    state == "CHANGES_REQUESTED"
+                    and not failed
+                    and isinstance(entry, dict)
+                    and entry.get("head_sha") == head_sha
+                    and isinstance(entry.get("ci_failure_marker"), str)
+                    and entry["ci_failure_marker"] in str(review.get("body") or "")
+                )
+                pending_marker = _ci_pending_review_marker(repo, number, head_sha, me)
+                pending_ci_only = state == "COMMENTED" and (
+                    not isinstance(review_head, dict)
+                    or pending_marker in str(review.get("body") or "").splitlines()
+                )
+                if (pending_ci_only or ci_only_review) and not (
+                    isinstance(review_head, dict) and review_head.get("request_at")
+                    or _review_has_pending_turn(repo, number, head_sha)
+                ):
+                    status_data = _gh_api(f"repos/{repo}/commits/{head_sha}/status", token)
+                    if (
+                        isinstance(status_data, dict)
+                        and isinstance(status_data.get("statuses"), list)
+                        and all(
+                            isinstance(status, dict) and status.get("state") != "pending"
+                            for status in status_data["statuses"]
+                        )
+                    ):
+                        reason = approval_blocker(
+                            {"check_runs": checks, "total_count": len(checks)}, status_data,
+                        )
+                        if not reason or reason.startswith("CI checks not green:"):
+                            evidence = _remediation_logs(repo, pr, token, failed) if failed else ""
+                            infrastructure = any(
+                                check.get("conclusion") == "startup_failure" for check in failed
+                            ) or bool(re.search(r"toomanyrequests|HTTP 429|runner startup failure", evidence, re.I))
+                            rerun_attempted = bool(
+                                isinstance(entry, dict) and entry.get("head_sha") == head_sha
+                                and entry.get("rerun_attempted")
+                            )
+                            if (infrastructure and rerun_attempted
+                                    and entry.get("rerun_ok")
+                                    and entry.get("rerun_baseline") == failure_snapshot):
+                                continue  # GitHub has not reported the rerun's result yet.
+                            if infrastructure and not rerun_attempted:
+                                rerun_ok = _rerun_infrastructure_jobs(repo, failed, token)
+                                new[review_ci_key] = {
+                                    "completed_reviews": completed_reviews,
+                                    "rerun_attempted": True, "head_sha": head_sha,
+                                    "rerun_ok": rerun_ok, "rerun_baseline": failure_snapshot,
+                                }
+                                if rerun_ok:
+                                    continue
+                                rerun_attempted = True
+                            names = ", ".join(
+                                clean_log_tail(BytesIO(str(check.get("name") or "unknown").encode()), 200).decode()
+                                for check in failed
+                            )
+                            prompt = (
+                                f"CI follow-up for {repo} PR #{number} on unchanged reviewed head {head_sha}. "
+                                "This is not a fresh review. "
+                            )
+                            if infrastructure and rerun_attempted:
+                                prompt += (
+                                    "Infrastructure failure; the one permitted rerun for this head has "
+                                    "already been attempted. Post a PR comment flagging the failure "
+                                    "for the operator; do not rerun again. "
+                                )
+                            elif reason:
+                                prompt += (
+                                    f"Request changes naming failed checks ({names or reason}) and "
+                                    "the first failing test or log excerpt. "
+                                )
+                                if failed:
+                                    ci_failure_marker = (
+                                        "ci-only:" + hashlib.sha256(completion_key.encode()).hexdigest()[:16]
+                                    )
+                                    prompt += (
+                                        "If this review has no code findings, put the following marker "
+                                        "on its own line in the review body: "
+                                        f"{ci_failure_marker}. Do not include it for code findings. "
+                                    )
+                            else:
+                                prompt += "CI is green; approve without a full re-review. "
+                            review_extras = dict(
+                                repo=repo, number=number, event_type="pr_checks_completed",
+                                head_sha=head_sha, delivery_key=completion_key,
+                            )
+                            recovery_key = _review_recovery_key(review_extras, me)
+                            if _review_refusal_settled(recovery_key):
+                                continue
+                            _emit(
+                                prompt + f"\n{pr.get('html_url', '')}" + evidence,
+                                event_type="pr_checks_completed", reason="checks_concluded",
+                                repo=repo, number=number, url=pr.get("html_url", ""),
+                                **_pr_scope_fields(pr, repo, token=token, me=me,
+                                                   trust_cache=trust_cache, tick_budget=tick_budget),
+                                author=(pr.get("user") or {}).get("login"),
+                                followup_action=("operator_comment" if infrastructure and rerun_attempted
+                                                 else "review"),
+                                requested_reviewer=me, checks_concluded=True,
+                                delivery_key=completion_key, dedup_scope="head_sha,reviewer,failed_checks",
+                                recovery_key=recovery_key,
+                            )
+                            count += 1
+                            completed_reviews.append(completion_key)
+                            new[review_ci_key] = {
+                                "completed_reviews": completed_reviews,
+                                "rerun_attempted": rerun_attempted, "head_sha": head_sha,
+                                "rerun_ok": bool(isinstance(entry, dict) and entry.get("rerun_ok")),
+                                "rerun_baseline": (entry.get("rerun_baseline")
+                                                   if isinstance(entry, dict) else None),
+                                "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
+                                                      else None),
+                            }
+
         def belongs_to_cancelled(check: dict, candidates: list[dict]) -> bool:
             cancelled_ids = {str(run["id"]) for run in candidates if run.get("id")}
             cancelled_suites = {
@@ -4255,6 +4555,7 @@ def _poll() -> None:
             tick_budget=budget,
             rotate_offset=repo_offset,
             trust_cache=trust_cache,
+            review_heads=review_heads,
         )
         total += ci_count
         new_ci_failures_all[repo] = new_repo_ci

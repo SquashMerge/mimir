@@ -451,4 +451,4 @@ def test_main_threads_one_per_repo_coalescing_set_and_persists_review(
     poller.main()
 
     assert [event["event_type"] for event in emitted] == ["pr_synchronize"]
-    assert "reviewed_at" in saved[0]["pr_review_heads"]["o/r"]["42:new-sha"]
+    assert "emitted_at" in saved[0]["pr_review_heads"]["o/r"]["42:new-sha"]

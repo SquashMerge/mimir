@@ -188,8 +188,19 @@ For each repo in `GITHUB_REPOS`:
   review slot. After a review, GitHub's timeline must show a newer explicit
   request from a trusted human for the same reviewer. Duplicate or stale
   requests and requests from Mimir or the configured Worklink publisher leave
-  the head settled. The post-turn missed-submission check reports missing review
-  calls.
+  the head settled. An enqueued turn owns its head until an outcome is known;
+  GitHub's substantive review, not an emission or a tool attempt, settles it.
+  Missing submissions retry within three charged attempts. A separate six-failure
+  infrastructure bound backs off from 15 minutes to two hours for failures before
+  work. Exhaustion emits one `pr_review_request_gave_up` signal. The post-turn
+  missed-submission check still reports missing review calls.
+- **CI-only completion** (`pr_checks_completed`) — not a second code review.
+  If the bounded wait required a review before CI was ready, a `COMMENTED`
+  review marked as waiting on CI alone stays eligible for a targeted verdict.
+  Legacy deferred reviews retain their existing completion path. A finished
+  commit-status-only check set qualifies; unavailable or incomplete evidence
+  does not. A registry rate limit or runner startup failure still gets at most
+  one Actions rerun per head before operator escalation.
 - **Stale changes-requested on your own PRs** (`pr_changes_requested_stale`) —
   state-reconciling reminder (chainlink #449): reviews ON your PRs are otherwise
   edge-triggered only, so a turn that
@@ -462,9 +473,11 @@ Persists at `<home>/state/pollers/github-activity/cursor.json` (the framework-in
 The `pr_changes_requested` key maps `{repo: {pr_number: {"head_sha": sha, "last_reminded_at": ISO-8601 UTC timestamp, "attempts": count}}}`. It tracks unresolved own-PR stale states, the hourly reminder floor, and bounded attempt series while the live snapshot remains semantically blocked. Attempts are charged from framework-written turn outcomes, not reminder emission. Authorization and tool-boundary refusals are reported but exempt from the content-failure budget and retry only at the 24-hour backstop, preventing a permanent configuration fault from firing at poll cadence. At the cap it emits one `pr_changes_requested_gave_up` signal with the charged outcome reasons; a head change re-arms immediately, and an unchanged parked entry re-arms after the same 24-hour delivery-loss backstop. Closed, unblocked, or substantively changed PRs drop out. Pre-cadence bare-string and structured-without-`attempts` entries migrate quietly as attempt 1 with `last_reminded_at` set to that poll's time, preventing an upgrade-time emit storm.
 
 The `pr_review_heads` key maps `{repo: {"pr_number:head_sha": state}}`. Pending
-entries keep the trigger and when the CI wait began across poll runs. Settled
-entries keep the review timestamp across pushes, closes, and restarts. The
-poller also recognizes a review already submitted for the same head on GitHub.
+entries keep the trigger, CI wait, and last delivery time across poll runs.
+Charged and infrastructure outcomes come from the framework recovery ledger;
+queued turns are not charged. A bounded handoff grace allows a missing enqueue
+receipt to retry without charging the model. Settled entries store the
+substantive GitHub review timestamp across pushes, closes, and restarts.
 
 The `pr_feedback_seen` key maps `{repo: ["issue_comment:<id>",
 "pr_review_comment:<id>", "pr_review:<id>", ...]}`. IDs are recorded after
@@ -480,6 +493,8 @@ failure-set delivery key, and last emit time. Framework acknowledgements live in
 only after enqueue or external-signal logging succeeds. A missing receipt makes
 the same claim retry-eligible after five minutes, while atomic files under
 `.delivery-claims/` suppress concurrent poll overlap.
+The per-PR `:review_ci` entry dedupes CI-only completion by head, reviewer, and
+failure snapshot, and preserves its one infrastructure-rerun budget.
 The per-PR `:attention` entry records `head_sha`, `rerun_attempted`, `rerun_ok`,
 the original run attempt/update snapshot, and `notice_emitted` for trusted-author
 cancellations. These markers survive running, green, or superseded observations
