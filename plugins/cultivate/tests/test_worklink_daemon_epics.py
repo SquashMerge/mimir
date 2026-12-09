@@ -1932,7 +1932,7 @@ def test_factory_ownership_refusal_does_not_fall_back_to_preservation(tmp_path, 
     result, _, _, _ = _run_factory_preflight_case(
         tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "fixture-token"}, outcome="failed", terminal=refuse,
     )
-    assert result.status == "failed"
+    assert result.status == "failed", result.reason
     assert "factory_sandbox_ownership_invalid: sandbox identity changed" in result.reason
 
 
