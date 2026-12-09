@@ -720,12 +720,13 @@ class GitHubForgeClient:
         return True
 
     def requires_up_to_date_branch(self, repository: str, branch: str, *, expected_tip: str) -> bool:
-        """Read classic protection and the active rulesets effective on this branch."""
+        """Read effective strict checks; raise if neither required nor not required is known."""
         if _REPOSITORY.fullmatch(repository) is None:
             raise ForgeError("invalid repository selector")
         owner, name = repository.split("/")
         diagnostic = "forge returned unavailable branch protection metadata"
         after = None
+        classic_known = True
         for _ in range(_MAX_PAGES):
             response = self._request("POST", "/graphql", body={
                 "query": (
@@ -742,7 +743,17 @@ class GitHubForgeClient:
                     "owner": owner, "name": name, "ref": f"refs/heads/{branch}", "after": after,
                 },
             })
-            if not isinstance(response, Mapping) or response.get("errors"):
+            if not isinstance(response, Mapping):
+                raise ForgeError(diagnostic)
+            errors = response.get("errors", [])
+            # GitHub can deny access to classic protection and still return
+            # valid ref and ruleset data. Do not ignore errors on other fields.
+            if not isinstance(errors, list) or any(
+                not isinstance(error, Mapping)
+                or error.get("type") != "FORBIDDEN"
+                or error.get("path") != ["repository", "ref", "branchProtectionRule"]
+                for error in errors
+            ):
                 raise ForgeError(diagnostic)
             data = response.get("data")
             repo = data.get("repository") if isinstance(data, Mapping) else None
@@ -755,7 +766,14 @@ class GitHubForgeClient:
             ):
                 raise ForgeError(diagnostic)
             classic = ref["branchProtectionRule"]
-            if classic is not None:
+            if classic is None:
+                # A non-admin token can receive null without an error, even
+                # when the branch has a classic rule. Only explicit false
+                # flags can prove classic strict checks are not required.
+                classic_known = False
+            elif errors:
+                raise ForgeError(diagnostic)
+            else:
                 if not isinstance(classic, Mapping) or any(
                     type(classic.get(key)) is not bool
                     for key in ("requiresStatusChecks", "requiresStrictStatusChecks")
@@ -788,6 +806,8 @@ class GitHubForgeClient:
             if not isinstance(page, Mapping) or type(page.get("hasNextPage")) is not bool:
                 raise ForgeError(diagnostic)
             if not page["hasNextPage"]:
+                if not classic_known:
+                    raise ForgeError(diagnostic)
                 return False
             cursor = page.get("endCursor")
             if not isinstance(cursor, str) or not cursor or cursor == after:

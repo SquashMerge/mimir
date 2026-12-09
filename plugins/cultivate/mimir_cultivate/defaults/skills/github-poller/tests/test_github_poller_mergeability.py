@@ -35,7 +35,8 @@ def _pr(*, mergeable: bool | None, number: int = 42) -> dict:
 
 def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
                listed_author="mimir-bot", detail_author="mimir-bot",
-               base_tip=BASE, recorded_base=BASE, base_ref="main", protection="classic"):
+               base_tip=BASE, recorded_base=BASE, base_ref="main", protection="classic",
+               classic_visibility="visible"):
     listed = _pr(mergeable=None)
     detail = _pr(mergeable=mergeable)
     listed["user"]["login"] = listed_author
@@ -63,7 +64,7 @@ def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
         assert body["variables"]["ref"] == f"refs/heads/{base_ref}"
         if protection == "unavailable":
             raise poller.ForgeError("operation forbidden")
-        return {"data": {"repository": {"ref": {
+        result = {"data": {"repository": {"ref": {
             "name": "other" if protection == "wrong_branch" else base_ref,
             "prefix": "refs/tags/" if protection == "tag" else "refs/heads/",
             "target": {"oid": HEAD if protection == "moved" else base_tip},
@@ -82,6 +83,17 @@ def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
                 "pageInfo": {"hasNextPage": False},
             },
         }}}}
+        if classic_visibility != "visible":
+            result["data"]["repository"]["ref"]["branchProtectionRule"] = None
+        if classic_visibility in {"forbidden", "rules_forbidden"}:
+            result["errors"] = [{
+                "type": "FORBIDDEN",
+                "path": ["repository", "ref", "branchProtectionRule"],
+                "message": "Resource not accessible by personal access token",
+            }]
+            if classic_visibility == "rules_forbidden":
+                result["errors"].append({"type": "FORBIDDEN", "path": ["repository", "ref", "rules"]})
+        return result
 
     monkeypatch.setattr(poller.GitHubForgeClient, "_request", protection_request)
 
@@ -152,6 +164,45 @@ def test_behind_base_requires_positive_protection(monkeypatch, events, protectio
         assert "prompt" not in event
     else:
         assert events == []
+
+
+@pytest.mark.parametrize("classic_visibility", ["null", "forbidden"])
+def test_behind_base_hidden_classic_protection_is_unknown(monkeypatch, events, classic_visibility):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="none",
+               classic_visibility=classic_visibility)
+    budget = [1]
+    prior = {"42": {"head_sha": HEAD, "base_sha": BASE, "reason": "behind_base", "attempts": 1}}
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", prior, now=NOW, attempt_budget=budget,
+    ) == (0, prior)
+    assert budget == [1]
+    [event] = events
+    assert event["signal"] == "pr_mergeability_skipped"
+    assert event["reason"] == "branch_protection_unavailable"
+    assert "prompt" not in event
+
+
+@pytest.mark.parametrize("classic_visibility", ["null", "forbidden"])
+def test_behind_base_hidden_classic_rule_allows_readable_strict_ruleset(monkeypatch, events, classic_visibility):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="ruleset",
+               classic_visibility=classic_visibility)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    assert count == 1
+    assert cursor["42"]["attempts"] == 1
+    [event] = events
+    assert event["event_type"] == "pr_mergeability_rebase"
+    assert event["base_sha"] == BASE
+    assert event["head_sha"] == HEAD
+
+
+def test_behind_base_does_not_accept_ruleset_data_with_ruleset_error(monkeypatch, events):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="ruleset",
+               classic_visibility="rules_forbidden")
+    assert poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW) == (0, {})
+    [event] = events
+    assert event["signal"] == "pr_mergeability_skipped"
+    assert event["reason"] == "branch_protection_unavailable"
+    assert "prompt" not in event
 
 
 def test_base_update_opt_in_from_repository_yaml(monkeypatch, tmp_path, events):
