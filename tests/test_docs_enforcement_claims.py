@@ -1,4 +1,6 @@
-"""No shipped surface may claim a provider is incompatible with enforcement.
+"""Keep shipped enforcement claims and repository test guidance accurate.
+
+No shipped surface may claim a provider is incompatible with enforcement.
 
 Every provider supports ``MIMIR_ACCESS_CONTROL_ENFORCED``. The ``claude-code:``
 startup refusal was removed when #910 plumbed the per-turn ``AuthContext`` across
@@ -19,6 +21,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
 
@@ -92,3 +96,33 @@ def test_the_scan_actually_covers_the_surfaces_that_regressed():
         "README.md",                     # authorization paragraph
     ):
         assert required in covered, f"scan no longer covers {required}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "heading"),
+    [
+        ("AGENTS.md", "## Factory runs: targeted acceptance tests only"),
+        ("CLAUDE.md", "## Factory runs: targeted acceptance tests only"),
+        ("CONTRIBUTING.md", "### Heavy-run rule"),
+    ],
+)
+def test_factory_test_guidance_requires_direct_focused_pytest(filename: str, heading: str):
+    text = (_ROOT / filename).read_text(encoding="utf-8")
+    _, found, rest = text.partition(f"\n{heading}\n")
+    assert found, f"{filename} is missing {heading}"
+    section = re.split(r"^#{1,6} ", rest, maxsplit=1, flags=re.MULTILINE)[0]
+    prose = " ".join(section.split())
+
+    assert (
+        "Factory test plans and slice commands must use direct focused pytest commands, "
+        "without `scripts/heavy_run.sh` or `-n`." in prose
+    ), f"{filename}: require direct pytest in factory plans and slice commands"
+    assert (
+        "These commands are exempt from the heavy-run rule. "
+        "The wrapper is reserved for heavy operator commands and full-suite runs." in prose
+    ), f"{filename}: keep the explicit factory exception to the heavy-run rule"
+    assert (
+        "```bash\n"
+        "uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py\n"
+        "```" in section
+    ), f"{filename}: show a direct focused pytest command with xdist options cleared"

@@ -1,11 +1,28 @@
 # Working in this repository as an agent
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) first — scope, code style and the test
-conventions live there and apply to you unchanged. This file covers only what an
-automated contributor needs and a human reading CONTRIBUTING.md would not.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for scope, code style and general test
+conventions. For factory work, start with the rule below.
 
 Everything below is recorded because it has already cost a run, a false diagnosis,
 or a bad merge.
+
+## Factory runs: targeted acceptance tests only
+
+**Factory test plans and slice commands must use direct focused pytest commands,
+without `scripts/heavy_run.sh` or `-n`.** These commands are exempt from the
+heavy-run rule. The wrapper is reserved for heavy operator commands and
+full-suite runs.
+
+Name one or a few test files or a `-k` selection. Clear both inherited and
+configured pytest addopts so xdist stays off:
+
+```bash
+uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py
+```
+
+At Gate 3, the test-verifier runs only the targeted acceptance tests. Leave
+full-suite evidence to integration `verify` (CI) and the PR's own CI. If CI
+verify is unavailable (exit 75), pause; never fall back to a local full-suite run.
 
 ## UI design language
 
@@ -32,8 +49,8 @@ sh scripts/heavy_run.sh uv run pytest -q
 
 Run focused tests directly: one or a few files or `-k` selections, without `-n`.
 Clear inherited xdist options as in the examples (this repo defaults to `-n auto`).
-Run the whole suite, any `-n`/xdist run, loops, timing-sensitive runs, and other
-heavy commands (Docker, builds) through `scripts/heavy_run.sh`. When the
+Operators use `scripts/heavy_run.sh` for full-suite runs and other heavy commands
+(`-n`/xdist runs, loops, timing-sensitive runs, Docker, builds). When the
 host shares a heavy-run lease (`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes it
 to builders and gates), it waits for other agents' heavy runs instead of competing
 with them for CPU; when it is unset, it runs the command directly.
@@ -55,15 +72,6 @@ review, re-run it on the unmodified base and compare the dependency pin.
 **Never `uv run` or `uv sync` against a live deployment checkout.** In a sandbox
 or worktree it is correct and expected. Against a running deployment it recreates
 the venv underneath the live process. Use `.venv/bin/python` directly there.
-
-### Factory runs: targeted acceptance tests only
-
-For feature-factory runs, the test-verifier at Gate 3 runs only the targeted
-acceptance tests, directly, without `-n` or `scripts/heavy_run.sh`. Do not run the
-full suite locally. This overrides the local full-suite evidence rules above and
-in CONTRIBUTING.md: leave full-suite evidence to integration `verify` (CI) and
-the PR's own CI. If CI verify is unavailable (exit 75), pause; never fall back to
-the local heavy run.
 
 ## Reading outside the diff
 

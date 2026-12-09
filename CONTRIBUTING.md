@@ -9,8 +9,7 @@ contribution flow is still maturing. Below is what works today.
    substantial change. Small fixes (typos, obvious bugs, tightening a
    docstring) can go straight to a PR.
 2. Fork, branch off `main`, push, open a PR. Reference the issue.
-3. Run `uv run pytest` locally — CI is currently best-effort while the repo
-   moves to public Actions minutes.
+3. Follow the [test commands for your workflow](#heavy-run-rule).
 4. Sign your commits if you can; not required.
 
 ## What kind of change is in scope
@@ -54,22 +53,41 @@ generated versioned section and fragment removals with the version bump.
 
 ## Tests
 
+### Heavy-run rule
+
+**Factory test plans and slice commands must use direct focused pytest commands,
+without `scripts/heavy_run.sh` or `-n`.** These commands are exempt from the
+heavy-run rule. The wrapper is reserved for heavy operator commands and
+full-suite runs.
+
+For focused tests, name one or a few test files or a `-k` selection and clear
+both inherited and configured pytest addopts:
+
+```bash
+uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py
+```
+
+Factory runs and Worklink issue builds leave full-suite evidence to CI. When
+running the full suite locally outside those workflows, use the wrapper:
+
 ```bash
 uv sync
-uv run pytest                                          # full suite
-uv run pytest tests/test_specific_module.py            # one file
-uv run pytest --ignore=tests/test_bench_via_mimir.py   # skip slow integration
+sh scripts/heavy_run.sh uv run pytest -q
+sh scripts/heavy_run.sh uv run pytest -q --ignore=tests/test_bench_via_mimir.py
 ```
+
+### Agent-loop changes
 
 There is no executable agent-loop benchmark today. Chainlink #1758 was closed
 as WONT-BUILD on 2026-09-15: the project will not build an agent-loop benchmark.
 Before opening a PR for an agent-loop change, require the full suite to pass
 in both modes, plus the change's own discriminating integration tests that
-exercise the changed agent-loop behavior and fail if it regresses:
+exercise the changed agent-loop behavior and fail if it regresses. Operators
+running both modes locally use:
 
 ```bash
-env -u MIMIR_ACCESS_CONTROL_ENFORCED uv run --extra dev --extra bench pytest -q -n 6
-MIMIR_ACCESS_CONTROL_ENFORCED=1 uv run --extra dev --extra bench pytest -q -n 6
+sh scripts/heavy_run.sh env -u MIMIR_ACCESS_CONTROL_ENFORCED uv run --extra dev --extra bench pytest -q -n 6
+sh scripts/heavy_run.sh env MIMIR_ACCESS_CONTROL_ENFORCED=1 uv run --extra dev --extra bench pytest -q -n 6
 ```
 
 `benchmarks.longmemeval_via_memory.runner` is SagaStore-direct: it exercises
@@ -103,15 +121,10 @@ Audit slow tests with `uv run --extra dev pytest --durations=20`. If a test
 legitimately needs more than five minutes, add `@pytest.mark.timeout(seconds)`
 with a comment explaining why; do not raise or disable the default globally.
 
-For Worklink issue builds, run focused tests locally, directly without xdist
-or the heavy lease; PR CI (both legs, all checks) supplies full-suite evidence.
-Keep the PR draft until CI is green. Outside that CI-gated workflow, before
-submitting a test, run it alone **and** in the full suite:
-
-```bash
-uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_<file>.py
-sh scripts/heavy_run.sh uv run pytest -q # the whole suite
-```
+For Worklink issue builds, run only focused tests locally; PR CI (both legs, all
+checks) supplies full-suite evidence. Keep the PR draft until CI is green.
+Outside the factory and Worklink CI workflows, before submitting a test, run
+it alone **and** in the full suite using the [commands above](#heavy-run-rule).
 
 The shared autouse session fixture in `tests/isolation_fixtures.py` filters
 inherited `PATH` entries containing `opencode`, `codex`, `factory.js`,
