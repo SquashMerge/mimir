@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import nullcontext
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 import io
@@ -10,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from copy import deepcopy
 
 import pytest
 import yaml
@@ -19,9 +21,17 @@ pytest.importorskip("mimir_cultivate")
 
 from mimir.cli import main
 from mimir_cultivate import commands
+from mimir_cultivate.worklink.backends.base import LaunchHandle
 from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
-from mimir_cultivate.worklink.claims import ATTEMPT_GRANT_PREFIX, ChainlinkClaims, ClaimRecord
-from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
+from mimir_cultivate.worklink.claims import (
+    ATTEMPT_GRANT_PREFIX, WORKLINK_EPIC_LABEL, ChainlinkClaims, ClaimRecord,
+)
+from mimir_cultivate.worklink.dispatch_failures import (
+    clear_operator_incident, current_failure_record, dispatch_failure_state_dir, record_failure,
+)
+from mimir_cultivate.worklink.factory_state import (
+    FactoryRunRecord, factory_issue_resource_lock, factory_record_archive_dir, save_factory_record,
+)
 
 
 def write_config(tmp_path, overlay, base=None):
@@ -476,6 +486,9 @@ def grant_env(tmp_path, monkeypatch):
         stdout = ""
         if args[1:3] == ["locks", "list"]:
             stdout = json.dumps({"locks": locks})
+        elif args[1:3] == ["issue", "list"]:
+            label = args[args.index("--label") + 1]
+            stdout = json.dumps([{"id": issue_id} for issue_id, names in labels.items() if label in names])
         elif args[1:3] == ["issue", "show"]:
             issue_id = int(args[3])
             stdout = json.dumps({"labels": labels[issue_id], "comments": comments[issue_id]})
@@ -492,6 +505,100 @@ def grant_env(tmp_path, monkeypatch):
 
 def grant_cli(home, issue=1, reason="Infrastructure fault"):
     return commands._grant_attempt(argparse.Namespace(home=home, issue_id=issue, reason=reason))
+
+
+@pytest.fixture
+def stopped_factory(tmp_path):
+    return FactoryRunRecord(
+        run_id="chainlink-1", issue_id=1, attempt=3, repository="owner/repo",
+        base_ref="main", branch="feature/epic", launcher="/fixture/factory.js",
+        sandbox=str(tmp_path / ".factory-sandboxes/chainlink-1"), session=None,
+        handle=None, children_reaped=True, status=None, observed_at=None, controller_phase="parked",
+    )
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["dead", "archived"])
+def test_grant_attempt_admits_next_epic_claim(tmp_path, grant_env, stopped_factory, archived):
+    claims, comments, labels, _, calls = grant_env
+    labels[1] = [WORKLINK_EPIC_LABEL, "worklink:blocked"]
+    path = save_factory_record(tmp_path, stopped_factory)
+    if archived:
+        archive = factory_record_archive_dir(tmp_path)
+        archive.mkdir(mode=0o700)
+        path = path.rename(archive / "chainlink-1-attempt-3.json")
+    record_before_grant = path.read_bytes()
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    incident = record_failure(
+        state_dir, issue_id=1, attempt=3, exit_status=1, error="Infrastructure fault", log_path=None,
+    )
+
+    assert grant_cli(tmp_path) == 0
+
+    comment = comments[1][-1]
+    assert comment.startswith(ATTEMPT_GRANT_PREFIX)
+    grant = json.loads(comment[len(ATTEMPT_GRANT_PREFIX):])
+    assert grant["attempt"] == 4
+    assert grant["attempts"] == [4]
+    assert grant["reason"] == "Infrastructure fault"
+    saved = json.loads((tmp_path / "state/worklink/attempt-grants/1.json").read_text())
+    assert saved == grant
+    events = [json.loads(line) for line in (tmp_path / "logs/events.jsonl").read_text().splitlines()]
+    granted, = [event for event in events if event["type"] == "worklink_attempt_granted"]
+    assert all(granted[key] == value for key, value in grant.items())
+    assert {tuple(argv[1:3]) for argv in calls} == {
+        ("locks", "list"), ("issue", "show"), ("issue", "comment"),
+    }
+    assert labels[1] == [WORKLINK_EPIC_LABEL, "worklink:blocked"]
+    assert current_failure_record(state_dir, 1) == incident
+    assert path.read_bytes() == record_before_grant
+    assert grant_cli(tmp_path) == 1  # The next attempt is already covered.
+
+    # Re-arm explicitly, then exercise the same claim admission used by epic dispatch.
+    clear_operator_incident(state_dir, 1, reason="Infrastructure fault resolved")
+    labels[1] = [WORKLINK_EPIC_LABEL, "worklink:ready"]
+    result = claims.claim_issue(1, comments[1], max_active_locks=1, active_label=WORKLINK_EPIC_LABEL)
+    assert result.claimed and result.record.attempt == 4
+    claims.release_issue(1)
+    assert claims.claim_issue(1, comments[1], active_label=WORKLINK_EPIC_LABEL).attempts_exhausted
+
+
+@pytest.mark.parametrize(("condition", "message"), [
+    ("in-progress", "non-running leaf"),
+    ("configured-lock", "active claim"),
+    ("live-controller", "live controller"),
+    ("unverifiable-daemon", "run liveness is unknown"),
+    ("unverifiable-pid", "run liveness is unknown"),
+])
+def test_grant_attempt_refuses_active_or_unverifiable_epic(
+    tmp_path, grant_env, stopped_factory, monkeypatch, capsys, condition, message,
+):
+    _, comments, labels, locks, _ = grant_env
+    labels[1].append(WORKLINK_EPIC_LABEL)
+    record = stopped_factory
+    if condition == "in-progress":
+        labels[1].append("worklink:in-progress")
+    elif condition == "configured-lock":
+        monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "cultivate-worklink")
+        locks["1"] = {"issue_id": 1, "agent_id": "cultivate-worklink"}
+    elif condition == "unverifiable-daemon":
+        record = replace(
+            record, children_reaped=False, session="ses_epic", opencode_session_id="ses_epic",
+            handle=LaunchHandle(
+                "opencode_daemon", "ses_epic", opencode_session_id="ses_epic",
+                launch_generation="fixture-generation",
+            ),
+        )
+    elif condition == "unverifiable-pid":
+        # Missing PID alone is only accepted for the legacy leaf cleanup path.
+        record = replace(record, handle=LaunchHandle("local_subprocess", str(2**30)))
+    save_factory_record(tmp_path, record)
+    lease = factory_issue_resource_lock(tmp_path, 1) if condition == "live-controller" else nullcontext(True)
+    with lease as acquired:
+        assert acquired
+        assert grant_cli(tmp_path) == 1
+    assert message in capsys.readouterr().err
+    assert not any(comment.startswith(ATTEMPT_GRANT_PREFIX) for comment in comments[1])
+    assert not (tmp_path / "state/worklink/attempt-grants/1.json").exists()
 
 
 def test_grant_attempt_exhausted_once_accumulates_scoped_and_audited(tmp_path, grant_env):
@@ -563,11 +670,17 @@ def test_grant_attempt_requires_reason(tmp_path, grant_env, reason):
     assert not (tmp_path / "state/worklink/attempt-grants/1.json").exists()
 
 
-@pytest.mark.parametrize("label", ["worklink:in-progress", "worklink:epic"])
-def test_grant_attempt_refuses_running_or_epic(tmp_path, grant_env, label):
+def test_grant_attempt_refuses_running_leaf(tmp_path, grant_env):
     _, _, labels, _, _ = grant_env
-    labels[1].append(label)
+    labels[1].append("worklink:in-progress")
     assert grant_cli(tmp_path) == 1
+
+
+def test_grant_attempt_allows_legacy_dead_factory_record_for_plain_leaf(tmp_path, grant_env, stopped_factory):
+    save_factory_record(
+        tmp_path, replace(stopped_factory, handle=LaunchHandle("local_subprocess", str(2**30))),
+    )
+    assert grant_cli(tmp_path) == 0
 
 
 def test_grant_attempt_refuses_active_claim(tmp_path, grant_env):

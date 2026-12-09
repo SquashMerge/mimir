@@ -57,7 +57,9 @@ def add_argparse(
         help="Operator-owned nonsymlink 0600 GitHub token file (requires --deployment).",
     )
 
-    grant_p = worklink_sub.add_parser("grant-attempt", help="Grant one extra attempt to an exhausted leaf.")
+    grant_p = worklink_sub.add_parser(
+        "grant-attempt", help="Grant one extra claim attempt to an exhausted, inactive leaf or epic."
+    )
     grant_p.add_argument("issue_id", type=int)
     grant_p.add_argument("--reason", required=True, help="Why the operator is granting another attempt.")
     grant_p.add_argument("--home", type=Path, default=None, help="Agent home.")
@@ -486,7 +488,9 @@ def _grant_attempt(args: argparse.Namespace) -> int:
             if not acquired:
                 raise ValueError("issue has a live controller")
             with _claim_mutex(home):
-                _require_incident_quiescent(home, args.issue_id, run, binary)
+                _require_leaf_quiescent(home, args.issue_id)
+                # Unlike session recovery, a grant requires even our own lock to be absent.
+                _require_no_active_claim(args.issue_id, run, binary)
                 claims = ChainlinkClaims(
                     agent_id="operator", chainlink_bin=binary, runner=run, home_path=home,
                     max_attempts=config.defaults.max_claim_attempts,
@@ -565,10 +569,15 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _require_incident_quiescent(home: Path, issue_id: int, run: Runner, chainlink_bin: str) -> None:
+    from .worklink.claims import _require_factory_quiescent
+
+    _require_leaf_quiescent(home, issue_id)
+    _require_factory_quiescent(home, issue_id, allow_missing_start_ticks=True)
+    _require_no_active_claim(issue_id, run, chainlink_bin)
+
+
+def _require_leaf_quiescent(home: Path, issue_id: int) -> None:
     from .worklink.run_state import WorklinkRunState, process_is_alive, run_state_path
-    from .worklink.factory_state import (
-        factory_process_is_verified_dead, load_factory_records_for_issue,
-    )
 
     try:
         payload = run_state_path(home, issue_id).read_text(encoding="utf-8")
@@ -578,11 +587,6 @@ def _require_incident_quiescent(home: Path, issue_id: int, run: Runner, chainlin
         state = WorklinkRunState.from_json(json.loads(payload))
         if state.compute_name != "local_subprocess" or process_is_alive(state):
             raise ValueError("issue has an active run (or run liveness is unknown)")
-    for record in load_factory_records_for_issue(home, issue_id):
-        if not factory_process_is_verified_dead(record, allow_missing_start_ticks=True):
-            raise ValueError("issue has an active factory run (or run liveness is unknown)")
-
-    _require_no_active_claim(issue_id, run, chainlink_bin)
 
 
 def _require_no_active_claim(
