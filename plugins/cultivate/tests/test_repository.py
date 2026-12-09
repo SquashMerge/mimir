@@ -2728,6 +2728,152 @@ async def test_unpublished_maintenance_merge_disposition(tmp_path, monkeypatch, 
         assert commits == (candidate,) and restored.head_sha == candidate
 
 
+@pytest.fixture
+def mechanical_maintenance_merge(tmp_path, monkeypatch, repository_git_policy):
+    from mimir_cultivate import scheduler
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: set())
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    auth = _lineage_turn(scope, state)
+    assert repository.RepoGitTools(state, auth_context=auth).execute(repository.GitMerge()).ok
+    lease = state.checkout_lease
+    return scope, state, auth, lease
+
+
+def test_mechanical_maintenance_merge_requires_parent_order(mechanical_maintenance_merge):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+
+    scope, _, _, lease = mechanical_maintenance_merge
+    head, base = scope.observed_head_sha, scope.observed_base_sha
+    tree = _git(lease.path, "rev-parse", "HEAD^{tree}")
+    swapped = _git(
+        lease.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+        "commit-tree", tree, "-p", base, "-p", head, "-m", "Same tree, reversed parents",
+    )
+    assert _git(lease.path, "show", "-s", "--format=%P%n%T", swapped) == f"{base} {head}\n{tree}"
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, head)
+    assert not repository._maintenance_only_merge(lease.path, scope, swapped, head)
+
+
+def test_mechanical_merge_requires_maintenance_scope(mechanical_maintenance_merge):
+    scope, _, _, lease = mechanical_maintenance_merge
+    published = scope.observed_head_sha
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, published)
+    remediation_scope = replace(scope, event_type="pr_changes_requested_stale")
+    assert not repository._maintenance_only_merge(lease.path, remediation_scope, lease.head_sha, published)
+
+
+@pytest.mark.parametrize("path,content", [
+    ("tracked.txt", "Uncommitted tracked work\n"),
+    ("notes.txt", "Untracked work\n"),
+])
+def test_dirty_maintenance_checkout_stays_in_place(mechanical_maintenance_merge, path, content):
+    scope, _, _, lease = mechanical_maintenance_merge
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, scope.observed_head_sha)
+    edited = lease.path / path
+    edited.write_text(content, encoding="utf-8")
+
+    assert not repository.cleanup_pr_checkout_lease(lease, maintenance_only=True)
+    assert _git(lease.path, "rev-parse", "HEAD") == lease.head_sha
+    assert edited.read_text(encoding="utf-8") == content
+    assert repository.list_pr_lease_recovery(lease.lease_root) == []
+
+
+def test_live_maintenance_checkout_stays_in_place(mechanical_maintenance_merge, monkeypatch):
+    from mimir_cultivate import scheduler
+
+    scope, _, _, lease = mechanical_maintenance_merge
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, scope.observed_head_sha)
+    assert not _git(lease.path, "status", "--porcelain=v1", "--untracked-files=all")
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {lease.path})
+
+    # No review state is attached here: another turn holds the lease.
+    assert not repository.cleanup_pr_checkout_lease(lease, maintenance_only=True)
+    assert _git(lease.path, "rev-parse", "HEAD") == lease.head_sha
+    assert repository.list_pr_lease_recovery(lease.lease_root) == []
+
+
+def test_explicitly_restored_maintenance_merge_survives_reclaim(mechanical_maintenance_merge, monkeypatch):
+    scope, state, auth, original = mechanical_maintenance_merge
+    candidate = original.head_sha
+    root = original.lease_root
+    repository.cleanup_deferred_pr_checkouts(auth)
+    [archived] = repository.list_pr_lease_recovery(root)
+    assert (archived["head"], archived["status"]) == (candidate, "superseded")
+
+    restored, candidates = repository._restore_reclaimed_bundles(
+        state.checkout_lease, scope, review_state=state, runner=repository._default_runner,
+        attest_resume=lambda lease: assert_lease_attested(auth, scope, lease),
+        bundle_id=archived["bundle_id"],
+    )
+    assert candidates == (candidate,) and restored.explicit_restore_head == candidate
+    # Restore into the same maintenance scope; otherwise the event-type guard
+    # alone would protect the subsequent bundle.
+    assert repository._maintenance_only_merge(restored.path, scope, candidate, scope.observed_head_sha)
+    [reclaimed] = repository.reclaim_expired_pr_checkout_leases(
+        root, now=restored.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+    )
+    assert reclaimed.reclaimed and not restored.path.exists()
+    bundle = reclaimed.recovery_bundle
+    assert bundle is not None and not bundle.with_suffix(".worktree.tar.gz").exists()
+    record = repository._read_recovery_record(bundle, root)
+    assert record["head"] == record["lease"]["explicit_restore_head"] == candidate
+    assert record["lease"]["action_scope"]["event_type"] == scope.event_type
+
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    fresh_state = RepoReviewState(scope)
+    fresh_auth = _lineage_turn(scope, fresh_state)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=fresh_state,
+        attest_resume=lambda lease: assert_lease_attested(fresh_auth, scope, lease),
+    )
+    assert candidates == (candidate,)
+    assert _git(fresh.path, "rev-parse", "HEAD") == fresh.explicit_restore_head == candidate
+    assert repository._read_recovery_record(bundle, root)["consumed"] is True
+
+
+def test_maintenance_bundle_with_worktree_snapshot_is_not_superseded(mechanical_maintenance_merge, monkeypatch):
+    import tarfile
+
+    scope, _, _, original = mechanical_maintenance_merge
+    candidate = original.head_sha
+    root = original.lease_root
+    assert repository._maintenance_only_merge(original.path, scope, candidate, scope.observed_head_sha)
+    dirty_bytes = b"Unsaved review notes\n"
+    (original.path / "notes.txt").write_bytes(dirty_bytes)
+    [reclaimed] = repository.reclaim_expired_pr_checkout_leases(
+        root, now=original.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+    )
+    assert reclaimed.reclaimed and not original.path.exists()
+    bundle = reclaimed.recovery_bundle
+    assert bundle is not None
+    archive = bundle.with_suffix(".worktree.tar.gz")
+    [entry] = repository.list_pr_lease_recovery(root)
+    assert (entry["head"], entry["status"]) == (candidate, "available")
+    assert repository._read_recovery_record(bundle, root)["lease"]["explicit_restore_head"] is None
+
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    fresh_state = RepoReviewState(scope)
+    fresh_auth = _lineage_turn(scope, fresh_state)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=fresh_state,
+        attest_resume=lambda lease: assert_lease_attested(fresh_auth, scope, lease),
+    )
+    assert candidates == (candidate,)
+    assert _git(fresh.path, "rev-parse", "HEAD") == candidate
+    # Auto-resume restores the commit; dirty bytes remain in the private snapshot.
+    with tarfile.open(archive, "r:gz") as snapshot:
+        with snapshot.extractfile("worktree/notes.txt") as notes:
+            assert notes.read() == dirty_bytes
+    record = repository._read_recovery_record(bundle, root)
+    assert record["consumed"] is True and not record.get("superseded_by")
+
+
 def test_abandon_authored_candidate_from_framework_checkout(tmp_path, monkeypatch):
     from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
     from mimir.plugins.core import policy_scope
