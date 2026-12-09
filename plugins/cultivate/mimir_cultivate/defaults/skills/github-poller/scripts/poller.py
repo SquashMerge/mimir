@@ -2246,14 +2246,14 @@ def _review_pr_head(
     number = pr["number"]
     key = f"{number}:{head}"
     entry = review_heads.get(key, {})
-    if not origin and not entry.get("event_type"):
+    if not origin and not entry.get("event_type") and not entry.get("request_removed_at"):
         return False
 
     reviewed_at = _parse_utc_datetime(entry.get("reviewed_at", ""))
     requested = _review_requested(pr, me)
     if reviewed_at is not None and not requested:
         return False
-    if reviewed_at is None and not entry.get("event_type"):
+    if reviewed_at is None and not entry.get("event_type") and not entry.get("request_removed_at"):
         entry = {"event_type": origin, "previous_head": previous_head}
         review_heads[key] = entry
     if pr.get("draft"):
@@ -2287,6 +2287,22 @@ def _review_pr_head(
                      "event_type": "pr_review_requested"}
             review_heads[key] = entry
 
+    if reviewed_at is None:
+        removed_at = _parse_utc_datetime(entry.get("request_removed_at", ""))
+        if removed_at is not None:
+            requested_at = _latest_human_review_request(
+                repo, number, me, token, removed_at, trust_cache, tick_budget,
+            ) if requested else None
+            if requested_at is None:
+                return False
+            entry = {"event_type": "pr_review_requested", "request_at": requested_at}
+            review_heads[key] = entry
+        elif entry.get("event_type") == "pr_review_requested" and not requested:
+            # Keep the cancellation boundary so a re-added request starts a
+            # fresh activity without inheriting the removed request's attempts.
+            review_heads[key] = {"request_removed_at": now.isoformat()}
+            return False
+
     refusal_key = _review_recovery_key({
         "repo": repo, "number": number, "event_type": entry.get("event_type"),
         "head_sha": head, "review_request_at": requested_at,
@@ -2309,8 +2325,6 @@ def _review_pr_head(
     # under that request's authority.
     event_type = entry["event_type"]
     if event_type == "pr_review_requested" and not requested:
-        if reviewed_at is None:
-            review_heads.pop(key, None)
         return False
     recovery = _review_recovery_state(repo, str(number), head_sha=head, request_at=requested_at)
     charged, pending, found, reasons, _, _, _, infra, latest_infra, cause = (
@@ -3488,7 +3502,9 @@ def _check_pr_ci_failures(
         )
         # An unexplained cancellation is infrastructure attention, not a CI-only
         # review result. Do not sneak a model turn in through the follow-up lane.
-        if me and not pr.get("draft") and checks_concluded and not attention:
+        if (me and not pr.get("draft") and checks_concluded and not attention
+                and type(total_runs) is int and total_runs == len(runs)
+                and all(run.get("head_sha") == head_sha for run in runs)):
             entry = prior.get(review_ci_key)
             completed_reviews = list(entry.get("completed_reviews", [])) if isinstance(entry, dict) else []
             failed = [check for check in checks if check.get("conclusion") not in {
@@ -3520,7 +3536,7 @@ def _check_pr_ci_failures(
                     and isinstance(entry, dict)
                     and entry.get("head_sha") == head_sha
                     and isinstance(entry.get("ci_failure_marker"), str)
-                    and entry["ci_failure_marker"] in str(review.get("body") or "")
+                    and entry["ci_failure_marker"] in str(review.get("body") or "").splitlines()
                 )
                 pending_marker = _ci_pending_review_marker(repo, number, head_sha, me)
                 pending_ci_only = state == "COMMENTED" and (
@@ -3541,7 +3557,7 @@ def _check_pr_ci_failures(
                         )
                     ):
                         reason = approval_blocker(
-                            {"check_runs": checks, "total_count": len(checks)}, status_data,
+                            checks_data, status_data, expected_head=head_sha,
                         )
                         if not reason or reason.startswith("CI checks not green:"):
                             evidence = _remediation_logs(repo, pr, token, failed) if failed else ""

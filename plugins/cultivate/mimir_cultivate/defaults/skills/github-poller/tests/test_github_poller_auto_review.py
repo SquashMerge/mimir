@@ -101,7 +101,7 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
             }]
             return {"check_runs": checks, "total_count": len(checks)}
         if endpoint.endswith(("/status?per_page=100", "/status")):
-            return {"statuses": [{"state": status_state}] if status_state else [],
+            return {"statuses": [{"context": "legacy", "state": status_state}] if status_state else [],
                     "sha": status_head or pr["head"]["sha"]}
         if "/actions/runs?" in endpoint:
             runs = [] if run_state is None else [{
@@ -488,7 +488,25 @@ def test_review_request_removed_waits_then_rearms_after_rerequest(monkeypatch, t
     pr["requested_reviewers"] = []
     assert tick(15) == []
     pr["requested_reviewers"] = [{"login": BOT}]
-    assert tick(30)[0]["event_type"] == "pr_review_requested"
+    assert tick(30, timeline=[_request("2026-10-27T18:50:00Z")])[0]["event_type"] == "pr_review_requested"
+
+
+def test_removed_request_rearms_after_give_up(monkeypatch, tmp_path, capsys):
+    pr = _pr(requested=True)
+    tick = _retry_driver(monkeypatch, tmp_path, capsys, pr=pr)
+    event, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(
+        event, at="2026-10-27T18:40:00+00:00",
+    ) | {"attempts": 3}])
+    notice, = tick(15)
+    assert notice["signal"] == "pr_review_request_gave_up"
+    pr["requested_reviewers"] = []
+    assert tick(30) == []
+    pr["requested_reviewers"] = [{"login": BOT}]
+    assert tick(45, timeline=[_request("2026-10-27T18:55:00Z")]) == []
+    retried, = tick(60, timeline=[_request("2026-10-27T19:05:00Z")])
+    assert retried["attempt"] == 1
+    assert retried["recovery_key"] != event["recovery_key"]
 
 
 @pytest.mark.parametrize("rejected", [
