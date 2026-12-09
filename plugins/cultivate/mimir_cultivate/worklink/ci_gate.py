@@ -40,6 +40,18 @@ class _CIStateChanged(RuntimeError):
     """Consumed CI changed during a read; the next ordinary poll retries."""
 
 
+CI_YIELD_OUTCOMES = frozenset({"review_changes_requested", "ci_starved_exhausted"})
+CI_EXACT_HEAD_OUTCOMES = frozenset({"pr_closed_or_merged", "ready_actor_unattested"})
+
+
+class _CIMergeHandoff(RuntimeError):
+    """Stop CI mutation; only merge reconciliation may act on this observation."""
+
+    def __init__(self, outcome: str, reason: str):
+        super().__init__(reason)
+        self.outcome = outcome
+
+
 class _CIWaitExpired(RuntimeError):
     """The budget elapsed between reads, without a failed forge request."""
 
@@ -70,6 +82,7 @@ class CIResult:
     excerpt: str = ""
     rerun_ids: tuple[int, ...] = ()
     starved: tuple[StarvedCheck, ...] = ()
+    merge_handoff: str | None = None
 
 
 def _starved_reason(items: tuple[StarvedCheck, ...]) -> str:
@@ -111,21 +124,21 @@ def _ready_actor(run: Runner, pr_url: str) -> str:
     repo, number = match.groups()
     pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/timeline?per_page=100"])
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
-        raise RuntimeError("ready PR actor timeline unavailable")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor timeline unavailable")
     transitions = [event for page in pages for event in page
                    if isinstance(event, Mapping) and event.get("event") in {"ready_for_review", "convert_to_draft"}]
     if not transitions or transitions[-1].get("event") != "ready_for_review":
-        raise RuntimeError("ready PR actor could not be established")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor could not be established")
     actor = transitions[-1].get("actor")
     login = actor.get("login") if isinstance(actor, Mapping) else None
     if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}(?:\[bot\])?", login):
-        raise RuntimeError("ready PR actor could not be established")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor could not be established")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         auth = run(["gh", "auth", "token"], timeout=30)
         token = auth.stdout.strip() if auth.returncode == 0 else ""
     if _github_author_is_trusted(repo, login, token) is not True:
-        raise RuntimeError(f"ready PR actor {login} is not trusted or attestation unavailable")
+        raise _CIMergeHandoff("ready_actor_unattested", f"ready PR actor {login} is not trusted or attestation unavailable")
     return login
 
 
@@ -137,7 +150,7 @@ def _pr_state_data(run: Runner, pr_url: str, *, attest_ready: bool = True) -> Ma
     if not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED", "MERGED"):
         raise _TransientForgeReadError("CI PR state is unavailable")
     if data["state"] != "OPEN":
-        raise RuntimeError("CI PR is closed or merged")
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged")
     draft = data.get("isDraft")
     if not isinstance(draft, bool):
         raise _TransientForgeReadError("CI PR draft state is unavailable")
@@ -153,6 +166,8 @@ def _attest_ready_state(run: Runner, pr_url: str, data: Mapping) -> Mapping:
     _ready_actor(run, pr_url)
     # The attestation and the head must describe the same live PR state.
     live = _json(run, ["gh", "pr", "view", pr_url, "--json", _PR_FIELDS])
+    if isinstance(live, dict) and live.get("state") in ("CLOSED", "MERGED"):
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged during ready handoff")
     if not isinstance(live, dict) or live.get("state") != "OPEN" or live.get("isDraft") is not False:
         raise RuntimeError("CI PR state changed during ready handoff")
     if live.get("headRefOid") != data["headRefOid"]:
@@ -541,7 +556,8 @@ async def wait_for_ci(
             continue
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
             return CIResult("error", unobserved + redact_text(str(exc))[:500]
-                + "; operator action required: restore valid CI evidence and retry", latest.checks)
+                + "; operator action required: restore valid CI evidence and retry", latest.checks,
+                merge_handoff=exc.outcome if isinstance(exc, _CIMergeHandoff) else None)
         else:
             transient_failures = 0
         if latest.outcome == "no_checks":
@@ -654,6 +670,8 @@ async def ready_pr(run: Runner, pr_url: str, sha: str) -> None:
     if result.returncode != 0:
         raise RuntimeError("could not mark PR ready for review: " + redact_text((result.stderr or result.stdout)[:500]))
     live = await asyncio.to_thread(_json, run, ["gh", "pr", "view", pr_url, "--json", "headRefOid,state,isDraft"])
+    if isinstance(live, Mapping) and live.get("state") in ("CLOSED", "MERGED"):
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged while marking ready for review")
     if (not isinstance(live, Mapping) or live.get("headRefOid") != sha
             or live.get("state") != "OPEN" or live.get("isDraft") is not False):
         raise RuntimeError("PR head moved while marking ready for review")

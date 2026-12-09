@@ -31,7 +31,10 @@ from mimir._atomic import atomic_write_json
 from mimir.github_identity import same_github_pr_url, same_github_repo
 from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate.forge import GitHubForgeClient, GitHubIdentityVerificationError
-from .ci_gate import CIResult, StarvedReruns, _CIStateChanged, _TransientForgeReadError, ready_pr, rerun_infrastructure, wait_for_ci
+from .ci_gate import (
+    CI_YIELD_OUTCOMES, CIResult, StarvedReruns, _CIMergeHandoff, _CIStateChanged,
+    _TransientForgeReadError, ready_pr, rerun_infrastructure, wait_for_ci,
+)
 from .backends import (
     CheckoutShape,
     ToolBackend,
@@ -2557,6 +2560,8 @@ class WorklinkRunner:
                             ci_reason = str(exc) + "; next reaper tick retries live CI"
                         except (RuntimeError, ValueError) as exc:
                             ci_reason = redact_text(str(exc))[:500]
+                            if isinstance(exc, _CIMergeHandoff):
+                                ci_result = replace(ci_result, merge_handoff=exc.outcome)
                         break
                     if ci_result.outcome == "stopped":
                         ci_reason = "stopped by operator"
@@ -2582,7 +2587,7 @@ class WorklinkRunner:
                         from .ci_gate import _snapshot
                         try:
                             current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
-                        except (_CIStateChanged, _TransientForgeReadError):
+                        except (_CIStateChanged, _TransientForgeReadError, _CIMergeHandoff):
                             break
                         if current_ci.outcome not in {"red", "conflicting"}:
                             break
@@ -2598,6 +2603,10 @@ class WorklinkRunner:
                         current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
                     except (_CIStateChanged, _TransientForgeReadError):
                         continue
+                    except _CIMergeHandoff as exc:
+                        ci_result = replace(ci_result, merge_handoff=exc.outcome)
+                        ci_reason = redact_text(str(exc))[:500]
+                        break
                     if current_ci.outcome not in {"red", "conflicting"}:
                         continue
                     ci_result = current_ci
@@ -2747,6 +2756,8 @@ class WorklinkRunner:
                         _write_evidence(self.home, replace(validation.evidence, ci_repair_rounds=ci_rounds))
                     except Exception as exc:
                         ci_reason = "CI repair publication failed: " + redact_text(str(exc))[:500]
+                        if isinstance(exc, _CIMergeHandoff):
+                            ci_result = replace(ci_result, merge_handoff=exc.outcome)
                         break
             if ci_result is not None:
                 validation = replace(validation, evidence=replace(
@@ -2787,8 +2798,12 @@ class WorklinkRunner:
                     reasons=(ci_reason,), evidence=replace(
                         validation.evidence, status=status, blocked_reason=ci_reason if status == "blocked" else None,
                         failure_reason=ci_reason,
+                        ci_outcome=ci_result.merge_handoff if status == "blocked" and ci_result is not None else None,
                     ))
-            evidence_path = _write_evidence(self.home, validation.evidence)
+            evidence_path = _write_evidence(
+                self.home, validation.evidence,
+                review_ready=False if validation.evidence.ci_outcome is not None else None,
+            )
             if validation.status in {"ci_runner_starved", "ci_waiting"}:
                 from .ci_recovery import save_checkpoint
                 state = load_run_state(self.home, issue.issue_id)
@@ -3126,7 +3141,7 @@ class WorklinkRunner:
                 pass
             else:
                 outcome = recorded.get("ci_outcome")
-                if outcome in {"review_changes_requested", "ci_starved_exhausted"}:
+                if outcome in CI_YIELD_OUTCOMES:
                     if (recorded.get("issue"), recorded.get("attempt"), recorded.get("branch"),
                             recorded.get("pr_url"), recorded.get("head_sha")) != (
                             issue_id, claim.attempt, evidence.branch, evidence.pr_url, evidence.head_sha):

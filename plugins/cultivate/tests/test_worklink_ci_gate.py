@@ -808,8 +808,14 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         assert forge.ready_calls == 0
     if scenario == "untrusted_handoff":
         assert "reviewer" in result.reason and "not trusted" in result.reason
+        assert evidence["ci_outcome"] == "ready_actor_unattested"
+        assert evidence["review_ready"] is False
     if scenario in ("closed", "merged"):
-        assert "closed or merged" in result.reason
+        assert result.reason.startswith(f"CI was not observed for {PR} at head {A}: CI PR is closed or merged")
+        assert evidence["ci_outcome"] == "pr_closed_or_merged"
+        assert evidence["review_ready"] is False
+    if scenario == "moved":
+        assert evidence["ci_outcome"] is None
     if ci_race:
         assert not repair_prompts and evidence["ci_repair_rounds"] == 0
         assert pushed == [A]

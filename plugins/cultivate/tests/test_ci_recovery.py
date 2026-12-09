@@ -1210,6 +1210,35 @@ def test_parked_ci_keeps_pr_ownership_without_run_pointer(recovery_rig, monkeypa
     assert remediation_ownership_refusal("acme/widget", 2) is None
 
 
+def test_retired_ci_checkpoint_does_not_mask_others(recovery_rig, monkeypatch):
+    from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
+
+    home, claim, state, evidence, _, _ = recovery_rig
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    retired_id = claim.issue_id + 1
+    retired_branch = f"issue/{retired_id}-a1"
+    retired = ci_recovery.checkpoint_path(home, retired_id)
+    ci_recovery.save_checkpoint(
+        home, replace(state, issue_id=retired_id, branch=retired_branch), replace(claim, issue_id=retired_id),
+        replace(evidence, issue=retired_id, branch=retired_branch, pr_url="https://github.com/acme/widget/pull/2"),
+    )
+    still_parked = ci_recovery.checkpoint_path(home, claim.issue_id)
+    load_checkpoint = ci_recovery.load_checkpoint
+    visited = []
+
+    def retire_on_read(path):
+        visited.append(path)
+        if path == retired:
+            path.unlink()
+        return load_checkpoint(path)
+
+    monkeypatch.setattr(ci_recovery, "load_checkpoint", retire_on_read)
+    assert remediation_ownership_refusal("acme/widget", 3) is None
+    assert set(visited) == {retired, still_parked}
+    assert not retired.exists() and still_parked.exists()
+    assert "parked CI continuation" in remediation_ownership_refusal("acme/widget", 1)
+
+
 def test_parked_ci_ownership_mutant(recovery_rig, monkeypatch):
     from mimir_cultivate.worklink import pr_ownership
     mutate(monkeypatch, pr_ownership, "remediation_ownership_refusal",

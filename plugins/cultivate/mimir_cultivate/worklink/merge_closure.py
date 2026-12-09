@@ -22,6 +22,7 @@ from ..repository import RepositoryConfig, RepositoryInventory
 from ..tracker.lifecycle import request_merge_closure
 from .backends.registry import WorklinkConfig
 from .checkout import _default_runner
+from .ci_gate import CI_EXACT_HEAD_OUTCOMES, CI_YIELD_OUTCOMES
 from .dispatch_failures import (
     active_failure_identities,
     current_failure_identity,
@@ -42,6 +43,7 @@ _PR_URL = re.compile(
 )
 _EVIDENCE_NAME = re.compile(r"(?P<issue>[1-9][0-9]*)-(?P<attempt>[1-9][0-9]*)\.json")
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
+_CI_HEAD_SHA = re.compile(r"[0-9a-fA-F]{40}")
 _COMPETING_LABELS = frozenset({"worklink:ready", "worklink:in-progress", "worklink:blocked"})
 MAX_INCIDENT_RETIREMENTS_PER_SWEEP = 100
 
@@ -90,6 +92,7 @@ class AssociationDecision:
     reason: str | None = None
     ci_handoff_head: str | None = None
     ci_handoff_url: str | None = None
+    ci_yielded: bool = False
 
 
 @dataclass(frozen=True)
@@ -334,6 +337,7 @@ def discover_associations(home: Path, issue: IssueSnapshot) -> AssociationDecisi
     latest_ready = False
     ci_handoff_head: str | None = None
     ci_handoff_url: str | None = None
+    ci_yielded = False
     if evidence_dir.exists():
         if not evidence_dir.is_dir():
             raise ClosureReadError("evidence path is not a directory")
@@ -386,23 +390,24 @@ def discover_associations(home: Path, issue: IssueSnapshot) -> AssociationDecisi
                 latest_attempt = attempt
                 latest_url = url
                 latest_ready = qualifies
-                # Only a published CI head, waiting for review or blocked by
-                # this ready/merge race, can bypass the review lifecycle on merge.
+                # Terminal CI yields release the PR for remediation. Other CI
+                # handoffs still require the exact published head on merge.
                 head = payload.get("head_sha")
-                blocked_reason = payload.get("blocked_reason")
+                outcome = payload.get("ci_outcome")
+                terminal_block = status == "blocked" and ready is False and isinstance(outcome, str)
                 ci_handoff_head = head if (
                     url is not None and payload.get("gate_mode") == "ci"
-                    and isinstance(head, str) and re.fullmatch(r"[0-9a-fA-F]{40}", head)
+                    and isinstance(head, str) and _CI_HEAD_SHA.fullmatch(head) is not None
                     and (status == "completed" and ready is not False or
-                         status == "blocked" and ready is False and isinstance(blocked_reason, str)
-                         and blocked_reason.startswith(("ready PR actor", "CI PR is closed or merged")))
+                         terminal_block and outcome in CI_EXACT_HEAD_OUTCOMES | CI_YIELD_OUTCOMES)
                 ) else None
                 ci_handoff_url = url if ci_handoff_head is not None else None
+                ci_yielded = ci_handoff_head is not None and terminal_block and outcome in CI_YIELD_OUTCOMES
     return AssociationDecision(
         latest_url if latest_ready else None, tuple(paths), tuple(digests), tuple(completed),
         tuple(base_refs), None if latest_ready else (
             "missing_review_ready_publication" if latest_attempt else "missing_pr_association"
-        ), ci_handoff_head, ci_handoff_url,
+        ), ci_handoff_head, ci_handoff_url, ci_yielded,
     )
 
 
@@ -538,7 +543,9 @@ def _validate_qualification(
     association: AssociationDecision,
 ) -> str | None:
     ci_merged = (pr.merged and association.ci_handoff_head is not None
-                 and pr.head_sha == association.ci_handoff_head
+                 and (pr.head_sha == association.ci_handoff_head or
+                      association.ci_yielded and isinstance(pr.head_sha, str)
+                      and _CI_HEAD_SHA.fullmatch(pr.head_sha) is not None)
                  and issue.is_open and "worklink:epic" not in issue.labels
                  and bool(issue.labels & {"worklink:blocked", "worklink:in-progress"})
                  and "worklink:ready" not in issue.labels)
