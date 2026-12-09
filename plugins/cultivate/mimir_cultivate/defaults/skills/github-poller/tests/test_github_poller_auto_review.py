@@ -306,12 +306,15 @@ def test_review_history_lookup_failure_defers_instead_of_guessing(monkeypatch, t
 
 
 @pytest.mark.parametrize("queued_head", ["new", "old"])
-def test_only_same_head_queued_review_blocks_emission(monkeypatch, tmp_path, capsys, queued_head):
+@pytest.mark.parametrize("queued_origin", ["pr_review_requested", "pr_synchronize"])
+def test_only_same_head_queued_review_blocks_emission(
+    monkeypatch, tmp_path, capsys, queued_head, queued_origin,
+):
     state = tmp_path / "state"
     state.mkdir()
     (state / ".recovery.json").write_text(json.dumps({"inflight": {"review-turn": {
         "event": {"extra": {"items": [{
-            "event_type": "pr_review_requested", "repo": REPO, "number": 42,
+            "event_type": queued_origin, "repo": REPO, "number": 42,
             "head_sha": queued_head,
         }]}},
     }}}))
@@ -357,7 +360,11 @@ def test_charged_completion_without_review_reemits_within_budget(monkeypatch, tm
     for attempt in (1, 2, 3):
         event, = tick(15 * (attempt - 1))
         assert event["event_type"] == "pr_review_requested"
-        assert event["expected_tool_call"]["head_sha"] == "new"
+        marker = event["expected_tool_call"]
+        assert {k: marker[k] for k in ("repo", "number", "reviewer", "head_sha", "signal_on_missing")} == {
+            "repo": REPO, "number": 42, "reviewer": BOT, "head_sha": "new",
+            "signal_on_missing": "poller_review_missed_submission",
+        }
         assert event["attempt"] == attempt
         assert event["max_attempts"] == 3
         at = (datetime.fromisoformat(FIRST_POLL) + timedelta(minutes=15 * attempt - 5)).isoformat()
@@ -366,11 +373,43 @@ def test_charged_completion_without_review_reemits_within_budget(monkeypatch, tm
     notice, = tick(45)
     assert notice["signal"] == "pr_review_request_gave_up"
     assert "prompt" not in notice
+    assert notice["repo"] == REPO
+    assert notice["number"] == 42
+    assert notice["url"] == _pr()["html_url"]
+    assert notice["head_sha"] == "new"
+    assert notice["requested_reviewer"] == BOT
     assert notice["attempts"] == 3
     assert notice["infrastructure_failures"] == 0
     assert notice["attempt_reasons"] == [reason] * 3
     assert tick(60) == []
     assert tick(75, timeline=[_request("2026-10-27T19:31:00Z")])[0]["attempt"] == 1
+
+
+def test_current_head_review_suppresses_give_up(monkeypatch, tmp_path, capsys):
+    tick = _retry_driver(monkeypatch, tmp_path, capsys)
+    first, = tick()
+    _write_recovery(tmp_path, entries=[_recovery_entry(
+        first, at="2026-10-27T18:40:00+00:00",
+    ) | {"attempts": 3}])
+    review = _submitted(at="2026-10-27T18:42:00Z", state="CHANGES_REQUESTED")
+    assert tick(15, reviews=[review]) == []
+    assert tick(30, reviews=[review]) == []
+
+
+def test_synchronize_and_request_share_head_recovery(monkeypatch, tmp_path, capsys):
+    kwargs = dict(mode="all", pr=_pr(requested=True))
+    events, cursor = _drive(monkeypatch, tmp_path, capsys, heads={"42": "old"}, **kwargs)
+    first, = events
+    assert first["event_type"] == "pr_synchronize"
+    assert first["attempt"] == 1
+    assert cursor["pr_heads"][REPO] == {"42": "new"}
+    _write_recovery(tmp_path, entries=[_recovery_entry(first)])
+    assert _drive(monkeypatch, tmp_path, capsys, now="2026-10-27T18:45:00Z", **kwargs)[0] == []
+    _write_recovery(tmp_path, entries=[_recovery_entry(first, at="2026-10-27T18:48:00+00:00")])
+    retried, = _drive(monkeypatch, tmp_path, capsys, now="2026-10-27T19:00:00Z", **kwargs)[0]
+    assert retried["event_type"] == "pr_synchronize"
+    assert retried["head_sha"] == "new"
+    assert retried["attempt"] == 2
 
 
 def test_queued_review_request_does_not_spend_attempts_or_duplicate(monkeypatch, tmp_path, capsys):

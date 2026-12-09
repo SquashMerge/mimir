@@ -4111,11 +4111,9 @@ def test_github_activity_integrity_classification_is_total() -> None:
 
     # Attention deliberately uses the untrusted default, not actor attestation
     # or a trusted remediation trigger. It still queues a turn (tested below).
-    # Keep the legacy types classified for compatibility. CI completion now
-    # releases the deferred review instead of emitting a separate event.
-    assert emitted == (
-        _GITHUB_ACTIVITY_EVENT_TYPES - {"issue_opened", "pr_checks_completed"}
-    ) | {"pr_ci_attention"}
+    # The selected poller routes issues to notices and still emits CI-only
+    # completion after a review deferred approval solely for CI.
+    assert emitted == (_GITHUB_ACTIVITY_EVENT_TYPES - {"issue_opened"}) | {"pr_ci_attention"}
     assert "pr_ci_attention" not in _GITHUB_ACTIVITY_EVENT_TYPES
     assert not (_GITHUB_ACTOR_EVENT_TYPES.keys() & _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES.keys())
     assert all(_GITHUB_ACTOR_EVENT_TYPES.values())
