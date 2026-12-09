@@ -36,7 +36,8 @@ from mimir._atomic import atomic_write_json
 
 CLAIM_PREFIX = "WORKLINK_CLAIM "
 WORKLINK_EPIC_LABEL = "worklink:epic"
-WORKLINK_LOCK_CLAIMANT = "mimir-worklink"
+WORKLINK_AGENT_ID_ENV = "MIMIR_WORKLINK_AGENT_ID"
+WORKLINK_CLAIM_OWNER_ENV = "MIMIR_WORKLINK_CLAIM_OWNER"
 
 # Standalone callers without a Worklink config get the same finite safety
 # budget as a missing or malformed defaults.max_claim_attempts setting.
@@ -102,6 +103,36 @@ Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 EventLogger = Callable[..., None]
 
 log = logging.getLogger(__name__)
+
+
+def worklink_lock_claimant(home: Path | None) -> str | None:
+    """Resolve the tracker identity used by Chainlink's lock commands.
+
+    The owner in a Worklink claim comment is separate: it can identify a
+    particular server generation even though Chainlink's lock owner is stable.
+    """
+    configured = os.environ.get(WORKLINK_AGENT_ID_ENV)
+    if configured is not None and not configured.strip():
+        raise ValueError(f"{WORKLINK_AGENT_ID_ENV} must be a nonempty agent id")
+    if home is None:
+        return configured
+
+    path = home / ".chainlink" / "agent.json"
+    try:
+        agent = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return configured
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read Chainlink agent identity from {path}: {exc}") from exc
+    agent_id = agent.get("id") if isinstance(agent, dict) else None
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        raise ValueError(f"Chainlink agent identity in {path} must have a nonempty string id")
+    if configured is not None and configured != agent_id:
+        raise ValueError(
+            f"Worklink agent identity mismatch: {WORKLINK_AGENT_ID_ENV}={configured!r} "
+            f"does not match Chainlink agent id {agent_id!r} in {path}"
+        )
+    return agent_id
 
 
 @dataclass(frozen=True)
@@ -597,6 +628,9 @@ class ChainlinkClaims:
         labels have drifted. ``worklink:in-progress`` remains admissible for
         legitimate reattach scenarios.
         """
+        claim_home = Path(home_path) if home_path is not None else self.home_path
+        # Chainlink writes the lock using its own tracker identity.
+        worklink_lock_claimant(claim_home)
         comments = list(comments)
         label_set = self._issue_labels(issue_id)
         if labels is not None:
@@ -604,7 +638,6 @@ class ChainlinkClaims:
         if "worklink:review" in label_set:
             return ClaimResult(False, reason="lifecycle_state_incompatible")
 
-        claim_home = Path(home_path) if home_path is not None else self.home_path
         if issue_id in ci_wait_states(claim_home, {issue_id}):
             # Heartbeat expiry is not permission to overwrite a published
             # waiter's recovery pointer. Reattach/reaping owns its retirement.
@@ -992,7 +1025,8 @@ class ChainlinkClaims:
         lock = locks.get(issue_id)
         if lock is None:
             return None
-        if lock.get("agent_id") != WORKLINK_LOCK_CLAIMANT:
+        claimant = worklink_lock_claimant(self.home_path)
+        if claimant is None or lock.get("agent_id") != claimant:
             raise ValueError("retained claim has another or unknown claimant")
         latest = None
         for candidate in claim_records_from_comments(self._issue_comments(issue_id, strict=True)):
@@ -1014,11 +1048,13 @@ class ChainlinkClaims:
         ownership on every release retry; never force-release a changed claim.
         No new attempt comment is posted for this retained session.
         """
+        claimant = worklink_lock_claimant(self.home_path)
+
         def verify() -> None:
             current = self._reconciliation_locks(self.runner([
                 self.chainlink_bin, "locks", "list", "--json",
             ])).get(issue_id, {})
-            if current.get("agent_id") != WORKLINK_LOCK_CLAIMANT or current != previous_lock:
+            if claimant is None or current.get("agent_id") != claimant or current != previous_lock:
                 raise ValueError("issue has an active claim")
 
         result = self._run_with_retry(
@@ -1029,7 +1065,7 @@ class ChainlinkClaims:
         if self.event_logger is not None:
             self.event_logger(
                 "worklink_epic_lock_reclaimed", issue_id=issue_id, attempt=attempt,
-                previous_claimed_at=previous_lock.get("claimed_at"),
+                claimant=claimant, previous_claimed_at=previous_lock.get("claimed_at"),
             )
 
     def _earlier_ci_slot_waiter(self, issue_id: int) -> bool:
@@ -1115,6 +1151,9 @@ class ChainlinkClaims:
         if self.home_path is None:
             return []
         home = self.home_path
+        claimant = worklink_lock_claimant(home)
+        if claimant is None:
+            return []
         released: list[int] = []
         try:
             candidates = self._reconciliation_locks(self._run("locks", "list", "--json"))
@@ -1123,7 +1162,7 @@ class ChainlinkClaims:
         for issue_id, lock in candidates.items():
             if should_stop():
                 break
-            if lock.get("agent_id") != WORKLINK_LOCK_CLAIMANT:
+            if lock.get("agent_id") != claimant:
                 continue
             try:
                 with factory_issue_resource_lock(home, issue_id) as acquired:
@@ -1135,7 +1174,7 @@ class ChainlinkClaims:
                         current = self._reconciliation_locks(self.runner([
                             self.chainlink_bin, "locks", "list", "--json",
                         ])).get(issue_id, {})
-                        if current.get("agent_id") != WORKLINK_LOCK_CLAIMANT:
+                        if current.get("agent_id") != claimant:
                             raise _OrphanLockProtected("claimant_changed")
                         _require_safe_directory(run_state_path(home, issue_id).parent, create=False)
                         try:
@@ -1156,10 +1195,10 @@ class ChainlinkClaims:
                     released.append(issue_id)
                     reason = "no_run_state_or_live_controller_factory_absent_or_terminal"
                     log.info("Worklink orphan lock released: issue_id=%s claimant=%s reason=%s",
-                             issue_id, WORKLINK_LOCK_CLAIMANT, reason)
+                             issue_id, claimant, reason)
                     if self.event_logger is not None:
                         self.event_logger("worklink_lock_reconciled", issue_id=issue_id,
-                                          claimant=WORKLINK_LOCK_CLAIMANT, reason=reason)
+                                          claimant=claimant, reason=reason)
             except (OSError, RuntimeError, ValueError) as exc:
                 log.debug("Worklink orphan lock reconciliation skipped: issue_id=%s reason=%s", issue_id, exc)
         return released

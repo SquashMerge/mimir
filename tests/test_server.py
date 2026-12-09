@@ -502,8 +502,8 @@ def test_production_global_writers_are_confined() -> None:
 
     server_source = (root / "mimir" / "server.py").read_text(encoding="utf-8")
     provider_source = (root / "plugins" / "cultivate" / "mimir_cultivate" / "server.py").read_text(encoding="utf-8")
-    assert 'os.environ["MIMIR_WORKLINK_AGENT_ID"] =' in provider_source
-    assert 'os.environ["MIMIR_WORKLINK_AGENT_ID"] =' not in server_source
+    assert 'os.environ[WORKLINK_CLAIM_OWNER_ENV] =' in provider_source
+    assert 'MIMIR_WORKLINK_CLAIM_OWNER' not in server_source
     assert "_access_log.addFilter(_MaskApiKeyInAccessLog())" in server_source
 
     server_tree = ast.parse(
@@ -2763,19 +2763,38 @@ async def test_part_b_startup_summary_emits_when_nothing_dispatched(
 
 
 @pytest.mark.asyncio
+async def test_server_startup_refuses_mismatched_worklink_agent_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mimir_cultivate")
+    monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "mimir-worklink")
+    monkeypatch.setenv("MIMIR_WORKLINK_CLAIM_OWNER", "previous-generation")
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text('{"id": "cultivate-worklink"}')
+
+    with pytest.raises(ValueError, match=r"identity mismatch: MIMIR_WORKLINK_AGENT_ID='mimir-worklink'.*'cultivate-worklink'"):
+        _controlled_server_app(tmp_path, monkeypatch)
+    assert os.environ["MIMIR_WORKLINK_CLAIM_OWNER"] == "previous-generation"
+
+
+@pytest.mark.asyncio
 async def test_part_c_server_shutdown_summary_includes_released_and_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("mimir_cultivate")
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
-    import mimir_cultivate.worklink.autonomy as autonomy
+    monkeypatch.setenv("MIMIR_WORKLINK_CLAIM_OWNER", "previous-generation")
+    from mimir_cultivate.worklink import autonomy, daemon_gate
     from mimir_cultivate.worklink.claims import ShutdownClaimFailure
 
+    monkeypatch.setattr(daemon_gate, "wait_for_daemon", lambda _: {"daemon_enabled": False})
     app, control = _controlled_server_app(tmp_path, monkeypatch)
     await _run_startup(app)
-    issued_agent_id = os.environ["MIMIR_WORKLINK_AGENT_ID"]
-    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "mimir-worklink:another-generation")
+    issued_agent_id = os.environ["MIMIR_WORKLINK_CLAIM_OWNER"]
+    monkeypatch.setenv("MIMIR_WORKLINK_CLAIM_OWNER", "mimir-worklink:another-generation")
     observed: list[str] = []
 
     def release(*args: Any, **kwargs: Any) -> tuple[list[Any], list[Any]]:

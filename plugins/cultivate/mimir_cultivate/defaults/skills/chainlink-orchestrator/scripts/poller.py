@@ -681,6 +681,9 @@ def main() -> int:
     )
     try:
         claims.reconcile_orphan_locks(should_stop=tick_budget.hard_exhausted)
+    except ValueError as exc:
+        _emit({"signal": "worklink_poller_misconfigured", "reason": str(exc)})
+        return 0
     except (OSError, subprocess.SubprocessError) as exc:
         _emit({"signal": "worklink_lock_reconciliation_degraded", "reason": str(exc)})
     # Detached workers and this reader must resolve the ledger from the same trusted home.
