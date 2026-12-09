@@ -42,7 +42,7 @@ from .backends import (
     checkout_shape_for_backend,
 )
 from .backends.opencode import OpenCodeBackend
-from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkPublication
+from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
     ComputeLaunchError,
     ComputeResult,
@@ -1083,8 +1083,21 @@ def _demote_template_invalid_ready_leaf(
 def render_work_order(
     issue: IssueContext, *, template_path: Path, backend_name: str, test_command: str,
     prior_attempts: str | None = None, gate_mode: str = "local",
+    defaults: WorklinkDefaults | None = None,
 ) -> str:
     template = template_path.read_text(encoding="utf-8")
+    defaults = defaults or WorklinkDefaults()
+    ci_budget = (
+        f"CI-wait budget: {defaults.ci_wait_timeout_s} seconds per published head; Worklink handles this wait."
+        if gate_mode == "ci" else "CI-wait budget: not applicable to a local gate."
+    )
+    time_budgets = (
+        f"Base builder budget: {defaults.timeout_s} seconds. Plan without assuming extra time "
+        "for heavy-job queueing.\n"
+        f"{ci_budget}\n"
+        f"Factory run budget: {_epic_run_timeout_s():g} seconds for an epic, separate from this leaf session.\n"
+        "Use the time you need to complete and verify the leaf, leaving time to report the result."
+    )
     gate_instructions = (
         "- Gate: PR CI (no local gate). Run focused tests for the code you changed "
         "(touched test files or a `-k` selection), directly, without `-n` or "
@@ -1107,7 +1120,10 @@ def render_work_order(
         backend=backend_name,
         test_command=test_command,
         gate_instructions=gate_instructions,
+        time_budgets=time_budgets,
     )
+    if "{time_budgets}" not in template:
+        rendered = f"{rendered.rstrip()}\n\n{time_budgets}\n"
     # After the spec: reference only, never part of what the leaf must do.
     return f"{rendered.rstrip()}\n\n{prior_attempts}\n" if prior_attempts else rendered
 
@@ -1322,6 +1338,7 @@ class WorklinkRunner:
                 backend_name=selected_name,
                 test_command=(test_cmd or "PR CI (no local gate)") if gate_mode == "ci" else test_cmd,
                 gate_mode=gate_mode,
+                defaults=config.defaults,
             )
             order = WorkOrder(
                 issue_id=issue.issue_id,
@@ -1572,6 +1589,7 @@ class WorklinkRunner:
                 backend_name=selected_name,
                 test_command=(test_cmd or "PR CI (no local gate)") if gate_mode == "ci" else test_cmd,
                 gate_mode=gate_mode,
+                defaults=config.defaults,
                 prior_attempts=_prior_attempts(self.home, issue, record.attempt),
             )
             order = WorkOrder(
@@ -3290,7 +3308,7 @@ class WorklinkRunner:
                     issue_id=issue_id, checkout=lease.path,
                     prompt=render_work_order(issue, template_path=_template_path(self.home),
                         backend_name=backend.name, test_command=state.test_command or "PR CI (no local gate)",
-                        gate_mode="ci"),
+                        gate_mode="ci", defaults=config.defaults),
                     rules=None, timeout_s=config.defaults.timeout_s,
                     env={"MIMIR_HOME": str(self.home)},
                     transcript_root=self.home / "state" / "worklink" / "transcripts",
@@ -3739,6 +3757,7 @@ class WorklinkRunner:
                 template_path=_template_path(self.home),
                 backend_name=backend.name,
                 test_command=test_cmd or "",
+                defaults=config.defaults,
             )
             order = WorkOrder(
                 issue_id=issue_id,

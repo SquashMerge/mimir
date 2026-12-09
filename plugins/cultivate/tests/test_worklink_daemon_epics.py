@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -232,10 +233,14 @@ async def test_epic_reattach_deadline_at_dispatch(tmp_path, monkeypatch, operato
         peer = wire_retained_executor(tmp_path, monkeypatch, daemon, boundary)
         compute = OpenCodeDaemonComputeBackend(client=peer)
         controller = boundary.controller
+        sid = handle.identifier
+        instructions = daemon.sessions[sid].instructions
+        assert instructions["worklink-deadline"] == (
+            "Session deadline: 1970-01-01T00:17:10.000+00:00 (30 seconds remaining at this update)."
+        )
         dispatch_at = clock[0] + 120
         deadline_base = clock[0] if old_budget < 0 else dispatch_at
         controller._persist(deadline_at_ms=int((deadline_base + old_budget) * 1000))
-        sid = handle.identifier
         if operator == "rearm":
             daemon.finish(sid, outcome="interrupted")
             shell = daemon.start_shell(sid, record.sandbox)
@@ -257,6 +262,15 @@ async def test_epic_reattach_deadline_at_dispatch(tmp_path, monkeypatch, operato
         outcome = await recovered.observe()
         assert outcome.execution_state == "started" and outcome.error is None
         assert recovered.record.deadline_at_ms == int((dispatch_at + new_budget) * 1000)
+        if operator is not None:
+            date = datetime.fromtimestamp(dispatch_at + new_budget, UTC).isoformat(timespec="milliseconds")
+            assert instructions["worklink-deadline"] == (
+                f"Session deadline: {date} ({new_budget} seconds remaining at this update)."
+            )
+        assert len([1 for method, route, _, _ in daemon.requests
+                    if method == "POST" and route.endswith("/command")]) == 1
+        assert len([1 for method, route, _, _ in daemon.requests if method == "POST"
+                    and route.endswith("/prompt")]) == (1 if expected_recovery == "continued" else 0)
 
         # A second automatic probe cannot spend the same authorization again.
         clock[0] += new_budget - 1
@@ -288,6 +302,15 @@ async def test_epic_reattach_refuses_invalid_deadline_authorization(tmp_path, mo
         with pytest.raises(ValueError, match=error):
             await peer.session_rearm(handle, reattach_timeout_s=timeout)
         assert path.read_bytes() == before
+
+
+async def test_deadline_instruction_rejects_invalid_session_id_before_transport(monkeypatch):
+    client = OpenCodeDaemonClient(base_url="http://127.0.0.1", username="test", password="test")
+    request = AsyncMock()
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(ValueError, match="Invalid OpenCode identifier"):
+        await client.set_worklink_deadline("invalid", "deadline")
+    request.assert_not_awaited()
 
 
 @pytest.mark.parametrize("live", [False, True])

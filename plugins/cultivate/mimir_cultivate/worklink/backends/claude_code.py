@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+import time
 from typing import Sequence
 import uuid
 
@@ -15,6 +16,7 @@ from mimir.redaction import redact_text
 from ...claude_code import bash_rules, leaf_argv, leaf_environment, parse_stream, resolve_model, secret_scrubber
 from ..compute import ComputeResult, WorkSpec
 from ..execution_policy import CLAUDE_LEAF
+from ..order_timing import render_session_deadline
 from .base import Caps, CheckoutShape, RawResult, WorkOrder
 
 
@@ -48,6 +50,12 @@ class ClaudeCodeBackend:
         worker_home = Path("/var/lib/mimir-worklink/homes") / identifier
         prompt = order.prompt + (f"\n\n{order.rules}" if order.rules else "")
         prompt = scrubber.scrub_text(prompt)
+        now = time.time()
+        deadline = render_session_deadline(
+            int(now * 1000) + order.timeout_s * 1000,
+            now_s=now, label="Session planning deadline (estimated from the base budget)",
+        )
+        prompt = f"{deadline}\n\n{prompt}"
         return WorkSpec(
             issue_id=order.issue_id, attempt=attempt, repo_url=repo_url, base_ref=base_ref,
             branch=branch, prompt=prompt, rules=None, test_command=test_command,

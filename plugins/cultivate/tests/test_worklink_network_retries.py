@@ -63,10 +63,12 @@ def test_order_prompt_home_override_still_wins(tmp_path):
     custom.parent.mkdir()
     custom.write_text("Operator order: {title}")
     assert _template_path(tmp_path) == custom
-    assert render_work_order(
+    prompt = render_work_order(
         IssueContext(1, "Custom", "", set()), template_path=_template_path(tmp_path),
         backend_name="opencode", test_command="pytest",
-    ) == "Operator order: Custom"
+    )
+    assert prompt.startswith("Operator order: Custom\n\n")
+    assert "Base builder budget:" in prompt
 
 
 @pytest.mark.parametrize("kind,source", [

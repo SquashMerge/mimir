@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 from dataclasses import asdict, dataclass, field, replace
 import json
+import logging
 import math
 import os
 import posixpath
@@ -18,7 +19,10 @@ import uuid
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
 from .factory_ownership import FactorySandboxOwnershipError
+from .lease_wait import SOCKET_ENV
+from .order_timing import render_session_deadline
 
+log = logging.getLogger(__name__)
 
 # Leave ample time for the operation itself before the executor kills the helper.
 CONTROLLER_LOCK_TIMEOUT_S = 10.0
@@ -264,6 +268,13 @@ class SessionController:
             raise TimeoutError("session deadline exceeded")
         return result
 
+    async def _publish_epic_deadline(self) -> None:
+        note = render_session_deadline(self.record.deadline_at_ms, now_s=time.time())
+        try:
+            await self._bounded(self.client.set_worklink_deadline(self.record.opencode_session_id, note))
+        except (DaemonClientError, TimeoutError):
+            log.warning("Could not display Worklink factory deadline for issue %s", self.record.issue_id)
+
     def _error(self, raw: dict) -> SessionError:
         raw = _structured_error(raw)
         retry = raw.get("retryAfterMs")
@@ -405,9 +416,19 @@ class SessionController:
         controller._persist(admission_state="dispatching")
         try:
             if request.kind == "epic":
+                await controller._publish_epic_deadline()
                 await controller._bounded(client.command(sid, name="feature", text=request.text))
             else:
-                admitted = await controller._bounded(client.prompt(sid, request.text, resume=True))
+                text = request.text
+                if request.kind == "leaf":
+                    note = render_session_deadline(deadline, now_s=time.time())
+                    if SOCKET_ENV in environment:
+                        note += (
+                            " This is the daemon ceiling. Plan around the base builder budget; "
+                            "the controller only credits time actually spent waiting for a heavy-job lease."
+                        )
+                    text = f"{note}\n\n{text}"
+                admitted = await controller._bounded(client.prompt(sid, text, resume=True))
                 _message(admitted["data"], session_id=sid)
                 controller._persist(input_id=admitted["data"]["id"], admission_state="admitted")
         except TimeoutError:
@@ -980,8 +1001,8 @@ class SessionController:
         finally:
             self._cancelling = False
 
-    def _reattach_epic(self, *, operator_rearm: bool, timeout_s: float | None,
-                       continued: bool = False) -> dict[str, str]:
+    async def _reattach_epic(self, *, operator_rearm: bool, timeout_s: float | None,
+                             continued: bool = False) -> dict[str, str]:
         decision = {"recovery": "continued" if continued else "reattach"}
         if operator_rearm:
             # A pending resume already carries operator intent. Leave it for
@@ -1001,6 +1022,8 @@ class SessionController:
             changes["operator_reattach_pending"] = False
         if changes:
             self._persist(**changes)
+        if "deadline_at_ms" in changes:
+            await self._publish_epic_deadline()
         return decision
 
     async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False,
@@ -1016,7 +1039,7 @@ class SessionController:
             raise DaemonClientError("retained_already_released: use rearm-session --sync-base")
         # A dispatched resume is never replayed, including after a lost ACK.
         if action == "session_rearm" and self.record.operator_resume != "none":
-            return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
+            return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s, continued=True)
         if action == "session_resume" and self.record.operator_resume != "none":
             raise DaemonClientError("retained_resume_already_dispatched")
         try:
@@ -1024,11 +1047,11 @@ class SessionController:
         except DaemonClientError as exc:
             if action == "session_rearm" and exc.reason in {
                     "retained_running_shells", "retained_pending_resume", "retained_pending_input"}:
-                return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
+                return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
             raise
         if reason:
             if action == "session_rearm":
-                return self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
+                return await self._reattach_epic(operator_rearm=operator_rearm, timeout_s=reattach_timeout_s)
             raise DaemonClientError(reason)
         if action == "session_resume":
             from .session_base_sync import require_retained_checkout_access
@@ -1053,6 +1076,7 @@ class SessionController:
                           execution_state="pending", stop_requested=False, cancellation_state="none",
                           deadline_at_ms=int(time.time() * 1000) + 86400000,
                           operator_resume="dispatching")
+            await self._publish_epic_deadline()
             text = (f"Continue the persisted factory run {self.record.factory_run_id or f'chainlink-{issue}'} using factory resume semantics. "
                     "Resume its saved state and next step; do not create a new run or story.")
             admitted = await self.client.prompt(self.record.opencode_session_id, text, resume=True)

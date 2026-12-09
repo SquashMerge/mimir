@@ -468,12 +468,10 @@ def test_factory_profiles_missing_worklink_file(tmp_path):
     assert WorklinkConfig.load(tmp_path / "worklink.yaml").factory_profiles == {}
 
 
-def _prepare_factory_daemon(tmp_path, monkeypatch, opencode=None):
+def _prepare_factory_daemon(tmp_path, monkeypatch, home, opencode=None):
     from mimir_cultivate.worklink import daemon_service as service
     from mimir_cultivate.worklink.identities import WorklinkIdentities
 
-    home = tmp_path / "operator"
-    home.mkdir()
     if opencode is not None:
         _worklink_config(home, opencode)
     checkout = tmp_path / "checkout"
@@ -488,25 +486,30 @@ def _prepare_factory_daemon(tmp_path, monkeypatch, opencode=None):
     paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
     monkeypatch.setattr(service.os, "fchown", lambda *args: None)
     monkeypatch.setattr(service, "protect_agent_paths", lambda *args: None)
-    env = service.prepare({"MIMIR_HOME": str(home), "MIMIR_MODEL_SPEC": "codex-plus:gpt-6.1-sol"},
-                          WorklinkIdentities(42001, 42002, 42003), paths)
+    env = service.prepare(
+        {"MIMIR_HOME": str(home), "CODEX_HOME": str(home / ".codex"),
+         "MIMIR_MODEL_SPEC": "codex-plus:gpt-6.1-sol"},
+        WorklinkIdentities(42001, 42002, 42003), paths,
+    )
     config = json.loads((paths.daemon / "config/opencode/opencode.json").read_text())
     return env, config
 
 
 @pytest.mark.parametrize("profiles", [None, COMBINE_PROFILES])
-def test_factory_profiles_preparation_uses_only_operator_home(tmp_path, monkeypatch, profiles):
+def test_factory_profiles_preparation_uses_only_operator_home(
+    tmp_path, monkeypatch, daemon_operator_home, profiles,
+):
     setting = {"factory_profiles": profiles} if profiles is not None else None
-    env, config = _prepare_factory_daemon(tmp_path, monkeypatch, setting)
+    env, config = _prepare_factory_daemon(tmp_path, monkeypatch, daemon_operator_home, setting)
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
     options = config["plugins"][0]["options"]
     assert options == {"profile": {"model": "openai/gpt-6.1-sol"},
                        **({"profiles": profiles} if profiles is not None else {})}
 
 
-def test_factory_profiles_preparation_rejects_before_writing(tmp_path, monkeypatch):
+def test_factory_profiles_preparation_rejects_before_writing(tmp_path, monkeypatch, daemon_operator_home):
     with pytest.raises(DaemonConfigError, match="unknown agent or role"):
-        _prepare_factory_daemon(tmp_path, monkeypatch, {"factory_profiles": {"unknown": {}}})
+        _prepare_factory_daemon(tmp_path, monkeypatch, daemon_operator_home, {"factory_profiles": {"unknown": {}}})
     assert not (tmp_path / "daemon").exists()
 
 

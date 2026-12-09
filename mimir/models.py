@@ -20,9 +20,11 @@ from pydantic import PlainSerializer
 
 if TYPE_CHECKING:
     from .channel_audience import ChannelAudienceProvider
+    from .prompts import TurnTimeoutDisplay
     from .proposals import PollerProposalScope
 else:
     ChannelAudienceProvider = Any
+    TurnTimeoutDisplay = Any
     PollerProposalScope = Any
 
 
@@ -1509,10 +1511,10 @@ class TurnContext:
     # learning uniformly (defeating activation ranking). Populated
     # best-effort; empty when no skill loads this turn.
     injected_skill_atom_ids: list[str] = field(default_factory=list)
+    turn_timeout_display: TurnTimeoutDisplay | None = None
     # Tool-call budget tracking (SPEC §4.5 follow-on / FUTURE_WORK).
-    # Incremented on every ALLOWED PreToolUse; the budget hook denies
-    # once at-cap (without incrementing) and warns once when the soft
-    # threshold is first crossed. 0 = no budget enforced.
+    # Count allowed, non-exempt calls. At the cap, refuse further counted
+    # calls without incrementing. 0 = no budget enforced.
     tool_call_count: int = 0
     tool_call_budget: int = 0
     # Durable hard-denial markers for continuation/recovery paths.
@@ -1543,6 +1545,10 @@ class TurnContext:
     # flag means the warning fires exactly once per turn at the first
     # crossing.
     _tool_call_soft_warning_emitted: bool = False
+    # Model-facing nudges are separate from the 75% telemetry event:
+    # tool batches can cross either threshold before the next model call.
+    _tool_call_warn_75_injected: bool = False
+    _tool_call_warn_90_injected: bool = False
     # chainlink #511: per-turn model-iteration ceiling — 3-tier, belt-and-
     # suspenders alongside the tool-call budget + homeostat.
     # ``IterationGateMiddleware`` counts model iterations (before_model) and
