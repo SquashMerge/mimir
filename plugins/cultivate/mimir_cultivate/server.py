@@ -149,6 +149,7 @@ async def configure_worklink(scheduler: Any, home: Path, alert_channel: str | No
             scheduler, home, cron_expr=os.environ.get("MIMIR_WORKLINK_REAPER_CRON", "*/30 * * * *"))),
         ("worklink-factory-park-alert", lambda: jobs.add_factory_park_alert_job(
             scheduler, home, alert_channel, channels)),
+        ("worklink-builder-report-alert", lambda: jobs.add_builder_report_alert_job(scheduler, home)),
     ):
         if job == "worklink-reaper" and not (home / "worklink.yaml").is_file():
             continue

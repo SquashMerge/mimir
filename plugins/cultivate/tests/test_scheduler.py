@@ -45,6 +45,9 @@ async def test_fresh_worklink_home_registers_reaper_and_lease(
     monkeypatch.delenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", raising=False)
     await server.configure_worklink(sched, tmp_path, "operator", object(), record)
     assert sched._scheduler.get_job("worklink-factory-park-alert") is not None
+    reports = sched._scheduler.get_job("worklink-builder-report-alert")
+    assert reports is not None
+    assert str(next(field for field in reports.trigger.fields if field.name == "minute")) == "*"
     reaper = sched._scheduler.get_job("worklink-reaper")
     assert reaper is not None
     assert "minute='*/30'" in str(reaper.trigger)

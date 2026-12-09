@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 import logging
 import uuid
 
@@ -19,7 +19,9 @@ _config: Any = None
 _log = logging.getLogger(__name__)
 
 
-async def send_operator_notice(text: str) -> bool:
+async def send_operator_notice(
+    text: str, *, integrity: Literal["trusted", "untrusted"] = "trusted",
+) -> bool:
     """Server-owned alert using the configured destination, without a model turn."""
     channel = (getattr(_config, "operator_alert_channel", "") or "").strip()
     if not channel or _channel_registry is None:
@@ -32,7 +34,7 @@ async def send_operator_notice(text: str) -> bool:
             raise RuntimeError("operator alert history unavailable")
         record = buffer.make_message(
             channel_id=channel, kind="assistant_message", content=text,
-            msg_id=uuid.uuid4().hex[:12], source="web", integrity="trusted",
+            msg_id=uuid.uuid4().hex[:12], source="web", integrity=integrity,
         )
         await buffer.append(record, require_disk=True)
         try:
@@ -40,6 +42,10 @@ async def send_operator_notice(text: str) -> bool:
         except Exception:
             _log.warning("operator alert persisted; live web fan-out failed")
     else:
+        if integrity == "untrusted":
+            from ..bridges._mentions import neutralize_decline_text
+
+            text = neutralize_decline_text(channel.partition("-")[0], text)
         result = await _channel_registry.send(channel, text, final=True)
         if not getattr(result, "sent", True):
             raise RuntimeError("operator alert not delivered")
