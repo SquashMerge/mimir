@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,6 +104,12 @@ def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) 
     owner = json.loads((_lease(tmp_path) / "owner").read_text())
     assert owner["host"] and owner["pid"] > 0 and owner["start_time"] > 0
     assert owner["timeout"] == "60"
+    assert len(owner["token"]) == 32
+    if sys.platform == "darwin" or Path("/proc/sys/kernel/random/boot_id").is_file():
+        assert owner["boot_id"]
+    assert owner["heartbeat_interval"] == 0.03
+    other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
+    assert other_owner["token"] != owner["token"] and other_owner["boot_id"] == owner["boot_id"]
     release.touch()
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == status
     assert not _lease(tmp_path).exists()
@@ -269,6 +276,10 @@ def _helper():
     return module
 
 
+def _observe(module, fd):
+    return module._observation(fd, module._read_owner(fd))
+
+
 def test_stale_lease_has_single_winner_among_process_waiters(tmp_path: Path, start) -> None:
     _frozen(tmp_path, timestamp=10**12)  # future owner time must not prevent recovery
     payload = ("from pathlib import Path; import time; "
@@ -284,16 +295,17 @@ def test_retired_cleanup_races_losing_waiter_without_failing_run(tmp_path: Path,
     module = _helper()
     lease = _frozen(tmp_path)
     loser_fd = os.open(lease, os.O_RDONLY | os.O_DIRECTORY)
+    observation = _observe(module, loser_fd)
     claimed, resume = threading.Event(), threading.Event()
     real_current, real_rmdir = module._is_current, module.os.rmdir
     retired = []
     loser = None
 
-    def pause_loser(path, fd):
-        if fd == loser_fd:
+    def pause_loser(path, identity):
+        if threading.current_thread() is not threading.main_thread():
             claimed.set()  # _break_stale has created breaking through its fd.
             assert resume.wait(10)
-        return real_current(path, fd)
+        return real_current(path, identity)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         def race_final_rmdir(path, *, dir_fd=None):
@@ -301,7 +313,7 @@ def test_retired_cleanup_races_losing_waiter_without_failing_run(tmp_path: Path,
             if dir_fd is None and Path(path).name.startswith(lease.name + ".retired-") and not retired:
                 retired.append(Path(path))
                 assert not (Path(path) / "breaking").exists()
-                loser = pool.submit(module._break_stale, lease, loser_fd, "7\n")
+                loser = pool.submit(module._break_stale, lease, loser_fd, observation)
                 assert claimed.wait(10)
                 assert (Path(path) / "breaking").is_dir()
                 # Real rmdir now raises ENOTEMPTY, with the loser still paused.
@@ -415,6 +427,7 @@ def test_stale_break_single_winner_preserves_replacement(tmp_path: Path, monkeyp
     module = _helper()
     lease = _frozen(tmp_path)
     fds = [os.open(lease, os.O_RDONLY | os.O_DIRECTORY) for _ in range(8)]
+    observation = _observe(module, fds[0])
     real_delete = module.shutil.rmtree
 
     def delete_detached(path):
@@ -425,7 +438,7 @@ def test_stale_break_single_winner_preserves_replacement(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(module.shutil, "rmtree", delete_detached)
     try:
-        winners = [module._break_stale(lease, fd, "7\n") for fd in fds]
+        winners = [module._break_stale(lease, fd, observation) for fd in fds]
         assert winners == [True] + [False] * 7
         assert (lease / "heartbeat").read_text() == "new-holder\n"
     finally:
@@ -447,7 +460,7 @@ def test_failed_stale_rename_does_not_delete(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(Path, "rename", lost_rename)
     monkeypatch.setattr(module.shutil, "rmtree", unexpected_delete)
     try:
-        assert module._break_stale(lease, fd, "7\n") is False
+        assert module._break_stale(lease, fd, _observe(module, fd)) is False
         assert (lease / "heartbeat").read_text() == "7\n"
     finally:
         os.close(fd)
@@ -483,20 +496,32 @@ def test_abandoned_empty_lease_gets_full_monotonic_grace(tmp_path: Path, monkeyp
         os.close(fd)
 
 
-@pytest.mark.parametrize("change", ["counter", "generation"])
-def test_break_revalidates_observed_generation_and_counter(tmp_path: Path, change: str) -> None:
+@pytest.mark.parametrize("change", ["counter", "generation", "owner", "missing"])
+def test_break_revalidates_observed_generation_and_counter(tmp_path: Path, monkeypatch, change: str) -> None:
     module = _helper()
     lease = _frozen(tmp_path)
     fd = os.open(lease, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if change == "generation":
-            lease.rename(tmp_path / "old-generation")
-            _frozen(tmp_path)  # same counter, different generation
+        observation = _observe(module, fd)
+        displaced = tmp_path / "old-generation"
+        if change in ("generation", "missing"):
+            lease.rename(displaced)
+            if change == "generation":
+                _frozen(tmp_path)  # Identical legacy contents, different generation.
+            else:
+                def unexpected_retire(path):
+                    pytest.fail("a missing path must not be renamed; it could have a new holder")
+
+                monkeypatch.setattr(module, "_retire", unexpected_retire)
+        elif change == "owner":
+            module._hold(fd, "medium", "slot1")
+            (lease / "heartbeat").write_text("7\n")
         else:
             (lease / "heartbeat").write_text("8\n")
-        assert module._break_stale(lease, fd, "7\n") is False
-        assert lease.is_dir()
+        assert module._break_stale(lease, fd, observation) is False
+        assert lease.is_dir() == (change != "missing")
         assert not (lease / "breaking").exists()
+        assert not (displaced / "breaking").exists()
     finally:
         os.close(fd)
 
@@ -526,7 +551,7 @@ def test_normal_release_coordinates_with_inflight_stale_break(tmp_path: Path, mo
     monkeypatch.setattr(module.time, "sleep", observe_wait)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            breaker = pool.submit(module._break_stale, lease, fd, "7\n")
+            breaker = pool.submit(module._break_stale, lease, fd, _observe(module, fd))
             assert renaming.wait(10)
 
             def release():
@@ -561,6 +586,29 @@ def test_displaced_holder_never_updates_or_releases_replacement(tmp_path: Path, 
     release.touch()
     assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     assert (lease / "heartbeat").read_text() == "7\n"
+
+
+def test_release_rechecks_generation_after_claim(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    lease = _lease(tmp_path)
+    fd = _acquire_slot1(module, lease)
+    displaced = tmp_path / "displaced"
+    mkdir = module.os.mkdir
+
+    def replace_before_claim(path, mode=0o777, *, dir_fd=None):
+        if path == "breaking" and dir_fd == fd:
+            # Another waiter retired the old generation; its cleanup is delayed.
+            lease.rename(displaced)
+            _frozen(tmp_path)
+        return mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(module.os, "mkdir", replace_before_claim)
+    try:
+        module._release(lease, fd)
+        assert (lease / "heartbeat").read_text() == "7\n"
+        assert not (displaced / "breaking").exists()
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("timestamp", [0, 10**12])
@@ -1049,6 +1097,167 @@ def test_jobs_start_in_arrival_order(tmp_path: Path, start) -> None:
         release[name].touch()
     for child in children:
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def _remap_inode_view(module, monkeypatch, *, stable: bool) -> None:
+    # Use an independent filesystem view for only this helper, so the other
+    # observer and filesystem assertions keep seeing the underlying values.
+    def remap(info, offset):
+        return SimpleNamespace(st_dev=info.st_dev + offset, st_ino=info.st_ino + offset)
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(
+        **{**vars(os), "stat": lambda *args, **kwargs: remap(os.stat(*args, **kwargs), 100),
+           "fstat": lambda fd: remap(os.fstat(fd), 100 if stable else 200)},
+    ))
+
+
+@pytest.mark.parametrize("metadata", ["current", "legacy", "unparseable"])
+def test_cross_host_queue_waits_for_a_lagging_older_ticket(tmp_path: Path, monkeypatch,
+                                                         metadata: str) -> None:
+    host, guest = _helper(), _helper()
+    base = str(tmp_path / "heavy.lock")
+    ticket, fd = host.Queue(base, 2).enqueue()
+    host._hold(fd, "medium", "ticket")
+    if metadata == "legacy":
+        (ticket / "owner").write_text('{"host": "macOS", "pid": 123, "role": "ticket"}\n')
+    elif metadata == "unparseable":
+        (ticket / "owner").write_bytes(b"\xff")
+    heartbeat = host.Heartbeat()
+    heartbeat.held[ticket] = fd
+    now = [0.0]
+    _remap_inode_view(guest, monkeypatch, stable=True)
+    assert guest.os.stat(ticket).st_ino != host.os.stat(ticket).st_ino
+    host_slot = _lease(tmp_path)
+    host_slot_fds = []
+    guest_held = guest.Heartbeat()
+
+    def advance(_delay):
+        now[0] += 0.5
+        if now[0] <= 4 and now[0].is_integer():
+            heartbeat.beat()
+        if now[0] == 4:
+            slot_fd = host.Lease(host_slot, 2).try_take()
+            assert slot_fd is not None, "the guest took the older host ticket's slot"
+            host_slot_fds.append(slot_fd)
+            host._hold(slot_fd, "medium", "slot1")
+            host._release(ticket, fd)
+        assert now[0] <= 5, "the guest did not make progress after the host entered"
+
+    real_read = guest._read
+
+    def lagged_read(open_fd, name):
+        value = real_read(open_fd, name)
+        # A heartbeat arrives 1.5 seconds late: the first visible advance is
+        # at t=2.5, beyond the old two-second stale threshold.
+        if name == "heartbeat" and value is not None and os.path.sameopenfile(fd, open_fd):
+            return f"{max(0, int(now[0] - 1.5))}\n"
+        return value
+
+    monkeypatch.setattr(guest, "_read", lagged_read)
+    monkeypatch.setattr(guest, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance,
+                                                      time=time.time))
+    try:
+        # A guest that beats faster must still use the known owner's interval;
+        # with an unknown owner it falls back to its own interval.
+        interval = 0.5 if metadata == "current" else 1
+        guest._acquire(base, "medium", 2, interval, guest_held)
+        assert list(guest_held.held) == [_slot(tmp_path, "lease2")], (
+            "the guest overtook the older live host ticket"
+        )
+    finally:
+        for path, held_fd in guest_held.held.items():
+            guest._release(path, held_fd)
+            os.close(held_fd)
+        for slot_fd in host_slot_fds:
+            host._release(host_slot, slot_fd)
+            os.close(slot_fd)
+        host._release(ticket, fd)
+        os.close(fd)
+
+
+def test_crashed_ticket_is_reclaimed_across_an_inode_remap(tmp_path: Path, monkeypatch) -> None:
+    host, guest = _helper(), _helper()
+    base = str(tmp_path / "heavy.lock")
+    host_queue = host.Queue(base, 3)
+    ticket, fd = host_queue.enqueue()
+    # The owner advertises a slower heartbeat; its floor is 6 seconds.
+    host._hold(fd, "medium", "ticket", 2)
+    host._write(fd, "heartbeat", "7\n")
+    os.close(fd)  # Crashed before it could release.
+    guest_queue = guest.Queue(base, 3)
+    mine, mine_fd = guest_queue.enqueue()
+    guest._hold(mine_fd, "medium", "ticket")
+    now = [0]
+    monkeypatch.setattr(guest, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    read = guest._read
+
+    def read_with_older_sample(fd, name):
+        return "3\n" if now[0] == 5 and name == "heartbeat" else read(fd, name)
+
+    monkeypatch.setattr(guest, "_read", read_with_older_sample)
+    _remap_inode_view(guest, monkeypatch, stable=True)
+    try:
+        assert not guest_queue.at_head(mine)
+        # Simulate a remap after the initial observation; an fd and the path
+        # can now report different numbers for the same shared directory.
+        _remap_inode_view(guest, monkeypatch, stable=False)
+        now[0] = 5
+        assert not guest_queue.at_head(mine)
+        assert ticket.is_dir()
+        now[0] = 6
+        guest_queue.at_head(mine)  # Retires the ticket; re-lists on the next pass.
+        assert not ticket.exists()
+        assert guest_queue.at_head(mine)
+        guest._release(mine, mine_fd)
+        assert not mine.exists()
+    finally:
+        os.close(mine_fd)
+
+
+def test_reused_ticket_with_unparseable_owner_gets_its_own_stale_window(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    queue = module.Queue(str(tmp_path / "heavy.lock"), 3)
+    now = [0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    ticket, fd = queue.enqueue()
+    os.close(fd)
+    mine = ticket.with_name("000000000002")
+
+    def publish_counter():
+        (ticket / "owner").write_bytes(b"\xff")
+        (ticket / "heartbeat").write_text("0\n")
+
+    publish_counter()
+    assert not queue.at_head(mine)
+    shutil.rmtree(ticket)
+    ticket.mkdir()  # A delayed enqueuer publishes the same ticket number.
+    publish_counter()
+    now[0] = 3
+    assert not queue.at_head(mine)
+    assert ticket.is_dir(), "the new generation must not inherit the old stale timer"
+    now[0] = 6
+    queue.at_head(mine)
+    assert not ticket.exists()
+    assert queue.at_head(mine)
+
+
+def test_listed_older_ticket_blocks_admission_during_a_lookup_miss(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    queue = module.Queue(str(tmp_path / "heavy.lock"), 3)
+    ticket, fd = queue.enqueue()
+    os.close(fd)
+    mine = ticket.with_name("000000000002")
+    real_open = os.open
+
+    def stale_lookup(path, *args, **kwargs):
+        if path == ticket:
+            raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "open": stale_lookup}))
+    assert not queue.at_head(mine)
+    ticket.rmdir()
+    assert queue.at_head(mine)
 
 
 def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, start) -> None:
