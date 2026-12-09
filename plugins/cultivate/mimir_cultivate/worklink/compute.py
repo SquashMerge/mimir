@@ -197,14 +197,15 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
     name = "opencode_daemon"
 
     def __init__(self, checkout: CheckoutCapability | None = None, *, client: WorkerClient | None = None,
-                 stdout_limit: int | None = None) -> None:
+                 stdout_limit: int | None = None, report_home: Path | None = None) -> None:
         if stdout_limit is not None and (type(stdout_limit) is not int or not 0 < stdout_limit <= 64 * 1024 * 1024):
             raise ValueError("invalid session stdout limit")
         self._stdout_limit = stdout_limit
+        self._report_home = report_home
         self._bind_on_launch = client is None and checkout is None
         if client is None:
             from .worker_client import WorkerClient
-            client = WorkerClient(checkout)
+            client = WorkerClient(checkout, report_home=report_home)
         self._client = client
         self._deadlines: dict[str, float] = {}
         self._quiescent: set[str] = set()
@@ -227,7 +228,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
 
         if self._bind_on_launch:
             self._client = WorkerClient.for_path_checkout(checkout, issue_id=issue_id,
-                attempt=attempt, run_uid=get_identities().worklink_uid)
+                attempt=attempt, run_uid=get_identities().worklink_uid, report_home=self._report_home)
             self._bind_on_launch = False
         elif isinstance(self._client, WorkerClient) and self._client.path_checkout is not None:
             if (self._client.path_checkout, self._client.issue_id, self._client.attempt) != (checkout, issue_id, attempt):
@@ -251,7 +252,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
             from .identities import get_identities
             self._client = WorkerClient.for_path_checkout(
                 spec.local_checkout, issue_id=spec.issue_id, attempt=spec.attempt,
-                run_uid=get_identities().worklink_uid)
+                run_uid=get_identities().worklink_uid, report_home=self._report_home)
             self._bind_on_launch = False
         if isinstance(self._client, WorkerClient):
             if self._client.path_checkout is not None and (

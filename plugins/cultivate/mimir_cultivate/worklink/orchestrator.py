@@ -1302,7 +1302,7 @@ class WorklinkRunner:
         execution = execution_for_backend(backend)
         if execution.substrate == "opencode_daemon":
             from .compute import OpenCodeDaemonComputeBackend
-            compute = OpenCodeDaemonComputeBackend()
+            compute = OpenCodeDaemonComputeBackend(report_home=self.home)
         elif execution.home_projection_profile != "none":
             from .identities import get_identities
             compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
@@ -3277,7 +3277,7 @@ class WorklinkRunner:
                 execution = execution_for_backend(backend)
                 if execution.substrate == "opencode_daemon":
                     from .compute import OpenCodeDaemonComputeBackend
-                    compute = OpenCodeDaemonComputeBackend()
+                    compute = OpenCodeDaemonComputeBackend(report_home=self.home)
                 elif execution.home_projection_profile != "none":
                     compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
                 issue = ChainlinkIssueReader(chainlink_bin=self.chainlink_bin, runner=runner).read(issue_id)
@@ -3687,7 +3687,7 @@ class WorklinkRunner:
             from .worker_client import WorkerClient
             compute = OpenCodeDaemonComputeBackend(client=WorkerClient.for_path_checkout(
                 Path(state.checkout), issue_id=state.issue_id, attempt=state.attempt,
-                run_uid=get_identities().worklink_uid))
+                run_uid=get_identities().worklink_uid, report_home=self.home))
             if state.phase == "admission_uncertain":
                 try:
                     recovered = await compute.recover_admission(state.launch_generation)

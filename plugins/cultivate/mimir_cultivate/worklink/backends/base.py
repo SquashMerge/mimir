@@ -88,6 +88,7 @@ class SessionOutcome:
     error: SessionError | None = None
     stdout: str = ""
     output_overflow: bool = False
+    builder_reports: list[dict[str, str]] = field(default_factory=list, repr=False)
 
 
 @dataclass(frozen=True)

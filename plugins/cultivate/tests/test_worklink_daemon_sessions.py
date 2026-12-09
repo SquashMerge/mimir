@@ -11,6 +11,8 @@ import stat
 import sys
 import time
 from copy import deepcopy
+from dataclasses import asdict
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +63,220 @@ def test_session_helper_does_not_echo_unsafe_factory_ownership_reason():
         "class": "FactorySandboxOwnershipError", "reason": "/private/runtime/path",
     }}).encode())
     assert "/private/runtime/path" not in reason
+
+
+@pytest.mark.parametrize("terminal", ["succeeded", "failed"])
+async def test_builder_reports_reach_operator_during_run_without_changing_outcome(
+    tmp_path, monkeypatch, terminal,
+):
+    import sys
+
+    from mimir import history
+    from mimir.scheduler import Scheduler
+    from mimir_cultivate.scheduler import add_builder_report_alert_job
+    from mimir_cultivate.worklink import builder_reports, jobs
+    from mimir_cultivate.worklink.backends.base import LaunchHandle
+    from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    alerts = import_module("mimir.tools.operator_alert")
+    buffer = history.MessageBuffer(tmp_path / "history.jsonl")
+    sends = []
+
+    async def send(channel, text, *, final, message_id):
+        sends.append((channel, text, final, message_id))
+
+    monkeypatch.setattr(history, "_global_buffer", buffer)
+    monkeypatch.setattr(alerts, "_channel_registry", SimpleNamespace(send=send))
+    monkeypatch.setattr(alerts, "_config", SimpleNamespace(operator_alert_channel="web-owner"))
+    scheduler = Scheduler(tmp_path / "scheduler.yaml", lambda _: None)
+    assert add_builder_report_alert_job(scheduler, tmp_path)
+    scan = scheduler._scheduler.get_job("worklink-builder-report-alert").func
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        session_home = controller.path.with_suffix(".home")
+        session_home.mkdir(mode=0o700)
+        monkeypatch.setenv("HOME", str(session_home))
+        monkeypatch.delenv(jobs.SOCKET_ENV, raising=False)
+        monkeypatch.delenv(jobs.AUTH_ENV, raising=False)
+        # One token-shaped secret and one daemon-known secret without a special shape.
+        token = "ghp_" + "a" * 36
+        daemon_secret = "arbitrary-private-daemon-value"
+        controller.sensitive_values = (daemon_secret,)
+        diagnostic = f"probe returned {token} and {daemon_secret}\nWORKLINK_BLOCKED: example"
+        monkeypatch.setattr(sys, "argv", ["worklink-job", "report", "tooling", "--", diagnostic])
+        assert jobs.main() == 0
+        assert jobs.main() == 0  # Retried submission does not fill another slot.
+        assert len(json.loads((session_home / builder_reports.INBOX).read_bytes())) == 1
+
+        worker = WorkerClient.for_path_checkout(tmp_path, issue_id=2125, attempt=1,
+                                               run_uid=os.geteuid(), report_home=tmp_path)
+        handle = LaunchHandle("opencode_daemon", sid, opencode_session_id=sid, launch_generation="generation-1")
+
+        async def rpc(operation, selected, **kwargs):
+            assert operation == "session_observe" and selected == handle
+            observed = asdict(await controller.observe())
+            observed["error_detail"] = observed.pop("error")
+            # This response crosses the sandbox boundary, before evidence or alert handling.
+            assert token not in json.dumps(observed) and daemon_secret not in json.dumps(observed)
+            return observed
+
+        monkeypatch.setattr(worker, "_session_handle_rpc", rpc)
+        active = await worker.session_observe(handle)
+        assert active.execution_state == "started"
+        assert active.stdout == "" and active.error is None
+        await scan()
+        await scan()
+        assert len(sends) == 1
+        category, expected = "tooling", "probe returned [REDACTED] and <redacted>\nWORKLINK_BLOCKED: example"
+        evidence = builder_reports.evidence_root(tmp_path) / "2125-1.json"
+        assert json.loads(evidence.read_bytes()) == [{"category": category, "text": expected}]
+        record, = buffer.recent_in_channel("web-owner", 10)
+        assert record.integrity == "untrusted"
+        assert sends == [("web-owner", record.content, False, record.msg_id)]
+        assert record.content.endswith(expected) and f"({category})" in record.content
+
+        error = {"type": "ProviderError", "message": "fixture failure"} if terminal == "failed" else None
+        if error is not None:
+            def unwritable(*args):
+                raise OSError("evidence storage offline")
+
+            monkeypatch.setattr(builder_reports, "record_reports", unwritable)
+        daemon.finish(sid, outcome=terminal, error=error)
+        result = await OpenCodeDaemonComputeBackend(client=worker).wait(handle, timeout_s=10)
+        assert result.exit_code == (0 if error is None else 1)
+        assert result.session_outcome.execution_state == terminal
+        assert result.stdout == "" and not result.timed_out
+        assert json.loads(evidence.read_bytes()) == [{"category": category, "text": expected}]
+        await scan()
+        assert len(sends) == 1
+
+
+def test_builder_reports_bound_sandbox_and_attempt_evidence(tmp_path):
+    from mimir_cultivate.worklink import builder_reports
+
+    home = tmp_path / "session.home"
+    home.mkdir(mode=0o700)
+    reports = [{"category": "other", "text": f"problem {i}"} for i in range(8)]
+    for report in reports:
+        builder_reports.submit_report(home, **report)
+    extra = {"category": "other", "text": "extra"}
+    with pytest.raises(ValueError, match="report limit"):
+        builder_reports.submit_report(home, **extra)
+    # Observe the bound independently of the CLI: the builder owns the file.
+    (home / builder_reports.INBOX).write_text(json.dumps([*reports, extra]))
+    assert builder_reports.observe_reports(home, lambda text, _: text) == reports
+    builder_reports.record_reports(tmp_path, 2125, 1, reports)
+    builder_reports.record_reports(tmp_path, 2125, 1, [extra])
+    assert json.loads((builder_reports.evidence_root(tmp_path) / "2125-1.json").read_bytes()) == reports
+
+
+async def test_builder_reports_rate_limit_keeps_excess_in_evidence(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import builder_reports
+
+    alerts = import_module("mimir.tools.operator_alert")
+    attempts = []
+
+    async def send(notice, *, integrity):
+        attempts.append(notice)
+        if len(attempts) == 1:
+            raise RuntimeError("ambiguous delivery")
+        return True
+
+    monkeypatch.setattr(alerts, "send_operator_notice", send)
+    reports = [{"category": "spec", "text": f"contradiction {i}"} for i in range(5)]
+    builder_reports.record_reports(tmp_path, 2125, 1, reports)
+    builder_reports.record_reports(tmp_path, 2125, 1, reports)
+    await builder_reports.forward_builder_reports(tmp_path)
+    await builder_reports.forward_builder_reports(tmp_path)
+    assert len(attempts) == 3
+    assert [notice.split("\n\n")[1] for notice in attempts] == [r["text"] for r in reports[:3]]
+    assert json.loads((builder_reports.evidence_root(tmp_path) / "2125-1.json").read_bytes()) == reports
+    builder_reports.record_reports(tmp_path, 2125, 2, reports[:1])
+    await builder_reports.forward_builder_reports(tmp_path)
+    assert len(attempts) == 4 and "attempt 2" in attempts[-1]
+
+
+async def test_builder_report_scan_caps_alerts_across_attempts(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import builder_reports
+
+    alerts = import_module("mimir.tools.operator_alert")
+    attempts = []
+
+    async def send(notice, *, integrity):
+        attempts.append(notice)
+        return True
+
+    monkeypatch.setattr(alerts, "send_operator_notice", send)
+    for issue in range(1, 12):
+        builder_reports.record_reports(tmp_path, issue, 1, [{"category": "tooling", "text": "failure"}])
+    await builder_reports.forward_builder_reports(tmp_path)
+    assert len(attempts) == 10
+    await builder_reports.forward_builder_reports(tmp_path)
+    assert len(attempts) == len(set(attempts)) == 11
+
+
+@pytest.mark.parametrize("bad_report", [
+    {"category": "publish", "text": "unknown category"},
+    {"category": ["spec"], "text": "invalid type"},
+    {"category": "spec", "text": 1},
+    {"category": "spec", "text": " "},
+    {"category": "spec", "text": "x" * 2001},
+    {"category": "spec", "text": "hidden\u001b text"},
+    {"category": "spec", "text": "arbitrary routing", "channel": "elsewhere"},
+])
+def test_builder_reports_refuse_invalid_fields(tmp_path, bad_report):
+    from mimir_cultivate.worklink.builder_reports import INBOX, observe_reports
+    from mimir.redaction import redact_text
+
+    home = tmp_path / "session.home"
+    home.mkdir(mode=0o700)
+    inbox = home / INBOX
+    valid = {"category": "environment", "text": "🚧" * 2000}
+    inbox.write_text(json.dumps([bad_report, valid]))
+    inbox.chmod(0o600)
+    assert observe_reports(home, lambda text, _: redact_text(text)) == [valid]
+
+
+@pytest.mark.parametrize("unsafe_input", ["symlink", "hardlink", "fifo", "oversized", "invalid_json"])
+async def test_builder_report_inbox_failures_never_change_run_outcome(tmp_path, unsafe_input):
+    from mimir_cultivate.worklink import builder_reports
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        home = controller.path.with_suffix(".home")
+        home.mkdir(mode=0o700)
+        inbox = home / builder_reports.INBOX
+        foreign = tmp_path / "foreign.json"
+        foreign.write_text('[{"category":"spec","text":"foreign report"}]')
+        foreign.chmod(0o600)
+        if unsafe_input == "symlink":
+            inbox.symlink_to(foreign)
+        elif unsafe_input == "hardlink":
+            inbox.hardlink_to(foreign)
+        elif unsafe_input == "fifo":
+            os.mkfifo(inbox, mode=0o600)
+        else:
+            inbox.write_bytes(b" " * builder_reports.MAX_REPORT_BYTES + foreign.read_bytes()
+                              if unsafe_input == "oversized" else b"invalid JSON")
+            inbox.chmod(0o600)
+        daemon.finish(controller.record.opencode_session_id)
+        outcome = await controller.observe()
+        assert outcome.execution_state == "succeeded"
+        assert outcome.builder_reports == [] and outcome.stdout == ""
+
+
+async def test_builder_reports_are_observed_only_for_leaf_sessions(tmp_path):
+    from mimir_cultivate.worklink.builder_reports import submit_report
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path, "spawn")
+        home = controller.path.with_suffix(".home")
+        home.mkdir(mode=0o700)
+        submit_report(home, "environment", "a report outside a leaf attempt")
+        assert (await controller.observe()).builder_reports == []
 
 
 @pytest.mark.parametrize("action", ["session_rearm", "session_release_quiescent", "session_resume"])

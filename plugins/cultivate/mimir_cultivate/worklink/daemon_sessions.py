@@ -777,15 +777,21 @@ class SessionController:
         try:
             if self.record.job_service_failure is not None:
                 raise JobServiceIdle(self.record.job_service_failure)
-            return await self._bounded(self._observe(stdout_limit=stdout_limit))
+            outcome = await self._bounded(self._observe(stdout_limit=stdout_limit))
         except TimeoutError:
             await self.cancel()
-            return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
-                                   SessionError("timeout", "Worklink session deadline exceeded"))
+            outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
+                                     SessionError("timeout", "Worklink session deadline exceeded"))
         except JobServiceIdle as exc:
             await self.cancel()
-            return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
-                                  SessionError("job_service_idle", str(exc)))
+            outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
+                                     SessionError("job_service_idle", str(exc)))
+        if self.record.kind == "leaf":
+            from .builder_reports import observe_reports
+
+            outcome = replace(outcome, builder_reports=observe_reports(
+                self.path.with_suffix(".home"), self._redacted))
+        return outcome
 
     async def _pending_question(self) -> SessionError | None:
         """Read-only backstop for old sessions or a daemon permission regression.

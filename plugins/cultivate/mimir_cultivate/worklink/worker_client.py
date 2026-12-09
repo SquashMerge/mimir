@@ -476,6 +476,15 @@ class WorkerClient:
             raise SessionTransportLostError("session observation transport lost")
         if response.get("opencode_session_id") != handle.identifier:
             raise RuntimeError("session executor identity mismatch")
+        if self.report_home is not None and response.get("builder_reports"):
+            from .builder_reports import record_reports
+
+            identity = self.checkout if self.checkout is not None else self
+            try:
+                await asyncio.to_thread(record_reports, self.report_home, identity.issue_id,
+                                        identity.attempt, response["builder_reports"])
+            except (OSError, ValueError, RecursionError):
+                logging.getLogger(__name__).warning("Worklink builder report evidence could not be recorded")
         error = response.get("error_detail")
         return SessionOutcome(response["opencode_session_id"], response["execution_state"],
                               response["cancellation_state"], SessionError(**error) if error else None,
@@ -567,6 +576,7 @@ class WorkerClient:
         issue_id: int | None = None,
         attempt: int | None = None,
         run_uid: int | None = None,
+        report_home: Path | None = None,
     ) -> None:
         self.checkout = checkout
         self.socket_path = socket_path or DEFAULT_EXECUTOR_SOCKET
@@ -574,6 +584,7 @@ class WorkerClient:
         self.issue_id = issue_id
         self.attempt = attempt
         self.run_uid = run_uid
+        self.report_home = report_home
         self._socket_timeout_s: float | None = None
         self._launch_op = "launch_path" if path_checkout is not None else "launch"
         if getattr(checkout, "_pr_formatter", False):
@@ -621,6 +632,7 @@ class WorkerClient:
         attempt: int,
         run_uid: int,
         socket_path: Path | None = None,
+        report_home: Path | None = None,
     ) -> WorkerClient:
         if issue_id < 1 or attempt < 1 or run_uid < 0:
             raise ValueError("path-addressed worker launch identity is invalid")
@@ -631,6 +643,7 @@ class WorkerClient:
             issue_id=issue_id,
             attempt=attempt,
             run_uid=run_uid,
+            report_home=report_home,
         )
 
     @classmethod

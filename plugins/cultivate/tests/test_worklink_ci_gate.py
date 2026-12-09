@@ -946,7 +946,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         Backend.capabilities = lambda self: SimpleNamespace(execution=OPENCODE_LEAF)
         reconstructed = []
         monkeypatch.setattr(compute_module, "OpenCodeDaemonComputeBackend",
-            lambda: reconstructed.append(True) or Compute())
+            lambda *, report_home: reconstructed.append(report_home) or Compute())
         monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *a: issue)
         reclaims = []
         monkeypatch.setattr(ci_recovery, "reattach_publication",
@@ -973,7 +973,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             assert len(repair_prompts) == (1 if recovery == "red" else 0)
         assert bool(reclaims) is (recovery == "red")
         assert len(opened) == 1 and forge.reruns == 2
-        assert reconstructed == [True]
+        assert reconstructed == [tmp_path]
         monkeypatch.setattr(StarvationForge, "__call__", original_call)
 
 

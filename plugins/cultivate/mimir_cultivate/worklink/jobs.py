@@ -839,11 +839,16 @@ async def serve(config: dict) -> None:
 
 
 def main() -> int:
+    from .builder_reports import submit_report
+
     parser = argparse.ArgumentParser(prog="worklink-job")
     sub = parser.add_subparsers(dest="op", required=True)
     start = sub.add_parser("start")
     start.add_argument("--tier", choices=("medium", "large"), default="medium")
     start.add_argument("argv", nargs=argparse.REMAINDER)
+    report = sub.add_parser("report", help="Record a builder problem for the operator")
+    report.add_argument("category")
+    report.add_argument("text")
     for op in ("wait", "log", "cancel"):
         item = sub.add_parser(op)
         item.add_argument("id")
@@ -853,6 +858,15 @@ def main() -> int:
             item.add_argument("--tail", type=int, default=80)
     args = vars(parser.parse_args())
     op = args.pop("op")
+    if op == "report":
+        try:
+            submit_report(Path(os.environ["HOME"]), **args)
+        except (KeyError, OSError, ValueError, RecursionError):
+            print("worklink-job: builder report refused (check the category, text and report limit)",
+                  file=sys.stderr)
+            return 1
+        print("Builder report queued for Worklink to observe.")
+        return 0
     if op == "start":
         args["argv"] = args["argv"][1:] if args["argv"][:1] == ["--"] else args["argv"]
         args["cwd"] = os.getcwd()

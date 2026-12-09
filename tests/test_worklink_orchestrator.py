@@ -3145,7 +3145,12 @@ def test_worker_attempt_removes_private_basetemp_via_worker_command(
             return RawResult(1, order.transcript_root / "fake.json", "failed", "build failed")
 
     bound = WorkerCompute(shared_filesystem=True)
-    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", lambda: bound)
+
+    def daemon_compute(*, report_home=None):
+        assert report_home is None or report_home == tmp_path
+        return bound
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", daemon_compute)
     monkeypatch.setattr(orch, "OpenCodeBackend", WorkerBackend)
     monkeypatch.setattr(LocalSubprocessComputeBackend, "for_path_checkout", classmethod(lambda cls, uid: bound))
     registry = BackendRegistry(WorklinkConfig())
@@ -15347,7 +15352,12 @@ def test_authorized_runner_closes_real_attempt_capabilities(
     daemon.name = "opencode_daemon"
     # A daemon double must not advertise the contained gate-launch capability.
     daemon._launch_contained = None
-    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", lambda: daemon)
+
+    def daemon_compute(*, report_home=None):
+        assert report_home is None or report_home == tmp_path
+        return daemon
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", daemon_compute)
 
     class WorkerBackend(FakeBackend):
         name = "opencode"
