@@ -457,6 +457,7 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     from mimir_cultivate.worklink import orchestrator as orch
     from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
     from mimir_cultivate.worklink.checkout import CheckoutLease
+    from mimir_cultivate.worklink.ci_gate import CIResult
     from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
     from mimir_cultivate.worklink.run_state import load_run_state
     from tests.test_worklink_orchestrator import _orchestrator_runner
@@ -500,14 +501,14 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
             pr_url=None, status="completed" if succeeded else "failed", head_sha="abc123"))
 
     async def red_ci(*args, **kwargs):
-        return SimpleNamespace(outcome="red", reason="test failed", excerpt="bounded log", checks=())
+        return CIResult(outcome="red", reason="test failed", excerpt="bounded log")
 
     monkeypatch.setattr(orch, "observe_evidence", observe)
     monkeypatch.setattr(orch, "wait_for_ci", red_ci)
     # #2304 re-derives live CI before starting a repair; it agrees with the wait.
     monkeypatch.setattr(
         "mimir_cultivate.worklink.ci_gate._snapshot",
-        lambda *args, **kwargs: SimpleNamespace(outcome="red", reason="test failed", excerpt="bounded log", checks=()),
+        lambda *args, **kwargs: CIResult(outcome="red", reason="test failed", excerpt="bounded log"),
     )
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         boundary = AdmissionBoundary(daemon, client, checkout, lost_ack=failure == "lost_ack")
@@ -574,7 +575,8 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
                 pytest.fail(f"expected interruption, got {task.result()}; cancellation={boundary.controller.record.cancellation_state}")
         else:
             result = await task
-            assert result.status == ("stopped" if failure == "stop" else "blocked" if failure == "lost_ack" else "failed")
+            expected_status = "stopped" if failure == "stop" else "blocked" if failure == "lost_ack" else "failed"
+            assert result.status == expected_status, result.reason
             if failure == "lost_ack":
                 assert boundary.recoveries == 1
             if failure == "stop":
