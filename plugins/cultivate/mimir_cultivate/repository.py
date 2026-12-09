@@ -12,7 +12,7 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Iterable, Mapping
+from typing import Annotated, Any, AsyncIterator, Iterable, Literal, Mapping
 
 import yaml
 
@@ -70,6 +70,7 @@ class RepositoryConfig:
     format_env: tuple[tuple[str, str], ...] = ()
     test_timeout_s: int | None = None
     build_output_dirs: tuple[str, ...] = ("target", "node_modules")
+    base_update: Literal["required", "always"] = "required"
 
 
 @dataclass(frozen=True)
@@ -416,6 +417,9 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         auto_review = item.get("auto_review", "all")
         if type(auto_review) is not str or auto_review not in ("all", "requested-only"):
             raise ValueError(f"{label}.auto_review must be 'all' or 'requested-only'")
+        base_update = item.get("base_update", "required")
+        if type(base_update) is not str or base_update not in ("required", "always"):
+            raise ValueError(f"{label}.base_update must be 'required' or 'always'")
         worklink_base = (
             _parse_absolute_root(item["worklink_base"], f"{label}.worklink_base")
             if "worklink_base" in item else None
@@ -423,7 +427,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         from .worklink.build_outputs import validate_build_output_dirs
 
         build_output_dirs = validate_build_output_dirs(item.get("build_output_dirs", ["target", "node_modules"]))
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "base_update", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -444,6 +448,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 worklink_base=worklink_base,
                 review_tests=review_tests,
                 auto_review=auto_review,
+                base_update=base_update,
                 worklink_gate=worklink_gate,
                 quick_gate_command=quick_gate_command,
                 format_command=format_command,
@@ -1177,6 +1182,8 @@ class PRCheckoutLease:
     review_only: bool = False
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
+    # An explicit restore can select a previously superseded candidate.
+    explicit_restore_head: str | None = None
 
     def recovery_checkout_state(self, scope: RepoPRActionScope) -> tuple[str, str] | None:
         return recovery_checkout_state(self, scope)
@@ -1404,6 +1411,7 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "last_turn_id": lease.last_turn_id,
         "review_only": lease.review_only,
         "action_scope": _scope_metadata(lease.action_scope),
+        "explicit_restore_head": lease.explicit_restore_head,
     }
 
 
@@ -1814,6 +1822,7 @@ def _recover_pr_checkout_lease_unlocked(
             action_scope=replace(scope),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
             review_only=_review_only_scope(scope),
+            explicit_restore_head=_recorded_explicit_restore_head(raw),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease recovery metadata is invalid") from exc
@@ -1931,6 +1940,7 @@ def _lease_from_recorded_metadata(path: Path, root: Path) -> PRCheckoutLease:
             action_scope=_recorded_action_scope(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
             review_only=raw.get("review_only") is True,
+            explicit_restore_head=_recorded_explicit_restore_head(raw),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease reclamation metadata is invalid") from exc
@@ -2451,6 +2461,11 @@ def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
     }
 
 
+def _recorded_explicit_restore_head(raw: dict[str, Any]) -> str | None:
+    head = raw.get("explicit_restore_head")
+    return head if isinstance(head, str) and _SHA_RE.fullmatch(head) else None
+
+
 def _restore_reclaimed_bundles(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *,
     review_state: RepoReviewState | None, runner: Runner,
@@ -2574,6 +2589,11 @@ def _restore_reclaimed_bundles(
                 stranded(bundle, record, "work_not_descendant")
             elif record["head"] == published:
                 stranded(bundle, record, "no_unpublished_commits")
+            elif (bundle_id is None and
+                  not bundle.with_suffix(".worktree.tar.gz").exists() and
+                  _recorded_explicit_restore_head(record["lease"]) != record["head"] and
+                  _maintenance_only_merge(lease.path, prior, record["head"], record["published_head"])):
+                _supersede_recovery_bundle(bundle, record, _MAINTENANCE_SUPERSEDED)
             elif not ancestor(current, record["head"]):
                 stranded(bundle, record, "lease_head_not_ancestor")
             elif not scope_matches:
@@ -2626,6 +2646,10 @@ def _restore_reclaimed_bundles(
     candidate = replace(
         lease, head_sha=record["head"], recovered=True,
         lineage=_recorded_lineage(record["lease"]),
+        explicit_restore_head=(
+            record["head"] if bundle_id is not None and record.get("superseded_by")
+            else _recorded_explicit_restore_head(record["lease"])
+        ),
     )
     if record["lease"].get("base_sha") != lease.base_sha:
         # Keep the base whose commits were excluded from producing-turn lineage.
@@ -2929,6 +2953,83 @@ def _supersede_recovery_bundle(bundle: Path, record: dict[str, Any], reason: str
     _write_recovery_record(bundle.with_suffix(".json"), {
         **record, "superseded_by": reason, "wake_pending": False, "consumed": False,
     })
+
+
+_MAINTENANCE_EVENT = "pr_mergeability_rebase"
+_MAINTENANCE_SUPERSEDED = "unpublished base update"
+
+
+def _maintenance_only_merge(
+    path: Path, scope: RepoPRActionScope | None, head: str, published: str | None,
+) -> bool:
+    """Prove the candidate is exactly the mechanical merge of the scoped heads."""
+    if (scope is None or scope.event_type != _MAINTENANCE_EVENT
+            or published != scope.observed_head_sha.lower()):
+        return False
+    base = scope.observed_base_sha.lower()
+    if not all(_SHA_RE.fullmatch(sha) for sha in (head, published, base)):
+        return False
+    # Parents alone cannot distinguish a mechanical merge from one with manual
+    # edits. Replay without checkout-local config, attributes overrides or refs.
+    import tempfile
+
+    objects = path / ".git" / "objects"
+    if objects.resolve() != objects or not objects.is_dir():
+        return False
+    with tempfile.TemporaryDirectory(prefix=".pr-merge-proof-", dir=path.parent) as scratch:
+        initialized = hardened_git_command(Path(scratch), ("init", "--bare", "--template="))
+        if initialized.returncode != 0:
+            return False
+        # Quoting keeps Git from treating a colon in this path as a separator.
+        env = {
+            **_sanitized_git_env(),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": json.dumps(str(objects), ensure_ascii=False),
+        }
+
+        def inspect_git(*args: str) -> str:
+            result = _bounded_subprocess_runner(
+                (str(_DEFAULT_GIT), "-C", scratch, *args), env=env,
+                timeout=_DEFAULT_TIMEOUT_SECONDS, output_limit=_DEFAULT_OUTPUT_BYTES,
+            )
+            return "" if result.returncode or result.timed_out or result.output_limited else result.stdout.strip()
+
+        lines = inspect_git("show", "-s", "--format=%P%n%T", head).splitlines()
+        return (
+            len(lines) == 2
+            and lines[0].split() == [published, base]
+            and inspect_git("merge-tree", "--write-tree", published, base) == lines[1]
+        )
+
+
+def _supersede_maintenance_checkout(
+    lease: PRCheckoutLease, *, runner: Runner, attached: bool = False,
+) -> dict[str, str] | None:
+    """Retire one abandoned checkout under the lease-root lock."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    scope = lease.action_scope
+    if (scope is None or scope.event_type != _MAINTENANCE_EVENT
+            or lease.head_sha == scope.observed_head_sha or _pending_pr_checkout_job(lease)
+            or (not attached and lease.path in active_pr_checkout_lease_paths())):
+        return None
+    git = ["git", "-C", str(lease.path)]
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"],
+                "maintenance checkout HEAD unavailable")
+    published = runner([*git, "rev-parse", "--verify", f"{PUBLISHED_HEAD_REF}^{{commit}}"])
+    if published.returncode != 0 or head != lease.head_sha or head == lease.explicit_restore_head:
+        return None
+    if not _maintenance_only_merge(lease.path, scope, head, published.stdout.strip()):
+        return None
+    if (interrupted_pr_checkout(lease, scope, runner=runner) is not None
+            or _run(runner, [*git, "status", "--porcelain=v1", "--untracked-files=all"],
+                    "maintenance checkout status unavailable")):
+        return None
+    notice = _archive_superseded_lease(
+        lease, reason=_MAINTENANCE_SUPERSEDED, runner=runner, attached=lease if attached else None,
+    )
+    _release_repo_test_reservation(lease)
+    lease.revoke()
+    return notice
 
 
 def _archive_superseded_lease(
@@ -4115,6 +4216,7 @@ def acquire_pr_checkout_lease(
             _report_lease_acquired(lease, acquisition="fresh", runner=runner)
             return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
+        recovery_identity = _recovery_identity(scope)
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
         retained_pr_paths: list[Path] = []
@@ -4165,6 +4267,16 @@ def acquire_pr_checkout_lease(
                         "pr_checkout_lease_retained", scope, [(path, "<unverifiable>")],
                     )
                     continue
+                prior_scope = _recorded_action_scope(raw)
+                if (same_pr and prior_scope is not None and prior_scope.event_type == _MAINTENANCE_EVENT
+                        and all(raw.get(key) == value for key, value in recovery_identity.items())):
+                    retained = _lease_from_recorded_metadata(path, root)
+                    notice = _supersede_maintenance_checkout(retained, runner=runner)
+                    if notice is not None:
+                        if review_state is not None:
+                            review_state.checkout_recovery_notices.append(notice)
+                        retained_pr_paths.remove(path)
+                        continue
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
@@ -4458,6 +4570,7 @@ def cleanup_pr_checkout_lease(
     runner: Runner = _default_runner,
     deleter: Callable[[PRCheckoutLease], None] | None = None,
     before_bundle: Callable[[], None] | None = None,
+    maintenance_only: bool = False,
 ) -> bool:
     """Reclaim a checkout without racing an active repository handler."""
     if lease.lease_root.is_symlink():
@@ -4470,6 +4583,7 @@ def cleanup_pr_checkout_lease(
         return _cleanup_pr_checkout_lease_unlocked(
             lease, base_ref=base_ref, review_state=review_state,
             runner=runner, deleter=deleter, before_bundle=before_bundle,
+            maintenance_only=maintenance_only,
         )
     finally:
         fcntl.flock(directory_fd, fcntl.LOCK_UN)
@@ -4484,6 +4598,7 @@ def _cleanup_pr_checkout_lease_unlocked(
     runner: Runner = _default_runner,
     deleter: Callable[[PRCheckoutLease], None] | None = None,
     before_bundle: Callable[[], None] | None = None,
+    maintenance_only: bool = False,
 ) -> bool:
     """Remove an exact lease, preserving any work not proven published."""
     if not lease.path.exists() and not lease.path.is_symlink():
@@ -4517,6 +4632,25 @@ def _cleanup_pr_checkout_lease_unlocked(
                 f"PR checkout lease cleanup metadata {key} mismatch: "
                 f"expected {value!r}; actual {raw[key]!r}"
             )
+    attached = review_state is not None and review_state.checkout_lease is lease
+    notice = _supersede_maintenance_checkout(lease, runner=runner, attached=attached)
+    if notice is not None:
+        if review_state is not None:
+            review_state.checkout_recovery_notices.append(notice)
+            review_state.revoke_checkout_lease(lease)
+            if maintenance_only:
+                # Re-establish a lease only after the candidate is safely out
+                # of circulation. If the remote moved, ordinary checkout will
+                # create it under a fresh scope instead.
+                scope = review_state.action_scope
+                fresh = create_pr_checkout_lease(
+                    scope, owner=scope.principal, lease_root=lease.lease_root,
+                    review_state=review_state, runner=runner,
+                )
+                review_state.record_git_head(scope.scope_id, fresh.head_sha)
+        return True
+    if maintenance_only:
+        return False
     head = _run(
         runner,
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
@@ -4611,7 +4745,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Iterator, Literal, Protocol, TypeAlias
+from typing import Any, Iterator, Protocol, TypeAlias
 import uuid
 from urllib.parse import urlsplit
 
@@ -9385,11 +9519,7 @@ def repo_cleanup(
 
 
 def cleanup_deferred_pr_checkouts(context: AuthContext) -> None:
-    """Drain delegate requests only after the parent finishes using its grants.
-
-    Reuse exact-lease cleanup, including unpublished-work preservation. Leases
-    with no cleanup request keep their existing recovery/reaper lifecycle.
-    """
+    """Drain delegate requests and retire unpublished base updates at turn end."""
     states = [context.repo_review_state]
     for registry in (context.repo_pr_scope_registry, context.server_discovered_pr_states):
         if registry is not None:
@@ -9399,9 +9529,19 @@ def cleanup_deferred_pr_checkouts(context: AuthContext) -> None:
         if state is None or id(state) in seen:
             continue
         seen.add(id(state))
-        if state.checkout_cleanup_deferred and state.checkout_lease is not None:
+        lease = state.checkout_lease
+        if lease is None:
+            continue
+        maintenance = (
+            state.action_scope.event_type == _MAINTENANCE_EVENT
+            and lease.head_sha != state.action_scope.observed_head_sha
+            and not _pending_pr_checkout_job(lease)
+        )
+        if state.checkout_cleanup_deferred or maintenance:
             try:
-                cleanup_pr_checkout_lease(state.checkout_lease, review_state=state)
+                cleanup_pr_checkout_lease(
+                    lease, review_state=state, maintenance_only=not state.checkout_cleanup_deferred,
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 # Leave the lease/request for the unchanged expiry reaper.
                 # One failure must not strand the other deferred requests.

@@ -111,7 +111,9 @@ def test_queued_pr_emits_no_checkout_test_or_push_turn(
 ])
 def test_unqueued_pr_still_authorizes_remediation(monkeypatch, poller, mergeable, event):
     _patch_reads(monkeypatch, poller, _queue_response(None), mergeable=mergeable)
-    count, cursor = poller._check_own_mergeability("o/r", "token", "bot", {}, now=NOW)
+    count, cursor = poller._check_own_mergeability(
+        "o/r", "token", "bot", {}, now=NOW, base_update="always",
+    )
     assert count == 1
     assert cursor["42"]["attempts"] == 1
     assert poller._emit.call_args.kwargs["event_type"] == event
