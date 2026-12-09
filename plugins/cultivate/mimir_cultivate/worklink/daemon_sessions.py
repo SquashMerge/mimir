@@ -17,6 +17,7 @@ import uuid
 
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
+from .factory_ownership import FactorySandboxOwnershipError
 
 
 # Leave ample time for the operation itself before the executor kills the helper.
@@ -1340,6 +1341,9 @@ def main() -> int:
         response = asyncio.run(_executor_operation(json.loads(raw)))
         sys.stdout.write(json.dumps(response, allow_nan=False))
         return 0
+    except FactorySandboxOwnershipError as exc:
+        sys.stdout.write(json.dumps({"failure": {"class": type(exc).__name__, "reason": exc.reason}}))
+        return 1
     except DaemonClientError as exc:
         if exc.reason in {"transport failure", "missing log watermark"}:
             sys.stdout.write('{"transport_lost":true}')

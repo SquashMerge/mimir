@@ -228,7 +228,7 @@ def test_contained_ingress_drops_sensitive_endpoint_without_safe_override(name: 
 
 
 def test_worker_protocol_matches_executor_image_contract() -> None:
-    expected_protocol = "worklink-executor-v30-repo-test-tree"
+    expected_protocol = "worklink-executor-v31-factory-ownership"
     assert worker_client.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_exec.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_client.MAX_REQUEST_BYTES == worker_exec.MAX_REQUEST_BYTES == 256 * 1024
@@ -238,12 +238,30 @@ def test_worker_protocol_matches_executor_image_contract() -> None:
     )
 
 
+@pytest.mark.parametrize("defect", ["unknown-field", "non-bool-repair", "unexpected-fd", "stale-executor"])
+def test_factory_ownership_rpc_refuses_invalid_contract(monkeypatch, defect):
+    request = {
+        "version": 1, "op": "factory_sandbox_ownership", "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+        "issue": 1, "attempt": 1, "path": "/unused/checkout", "run_id": "chainlink-1",
+        "device": 1, "inode": 2, "repair": True,
+    }
+    if defect == "unknown-field":
+        request["extra"] = True
+    elif defect == "non-bool-repair":
+        request["repair"] = "true"
+    elif defect == "stale-executor":
+        request["executor_identity"] = "stale"
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: pytest.fail("unsafe request passed contract checks"))
+    with pytest.raises(RuntimeError, match="stale root executor image" if defect == "stale-executor" else "invalid factory sandbox ownership contract"):
+        worker_exec._handle_factory_sandbox_ownership(None, request, [0] if defect == "unexpected-fd" else [])
+
+
 @pytest.mark.parametrize("operation", ["session_rearm", "session_release_quiescent", "session_resume"])
 @pytest.mark.parametrize("stale_side", ["executor", "controller"])
 def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
     operation: str, stale_side: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current_identity = "worklink-executor-v30-repo-test-tree"
+    current_identity = "worklink-executor-v31-factory-ownership"
     old_identity = "worklink-executor-v27-review-exec"
     request = {
         "version": 1, "op": operation, "executor_identity": current_identity,

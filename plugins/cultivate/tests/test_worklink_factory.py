@@ -125,6 +125,55 @@ def _executor_in_process(
             assert not errors
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="factory executor uses Linux subreaping")
+def test_factory_init_creates_worklink_owned_sandbox(tmp_path, monkeypatch, short_socket_dir):
+    from mimir_cultivate.worklink.backends import feature_factory
+
+    root = short_socket_dir / "attempts"
+    checkout = root / "repo/7-1/checkout"
+    checkout.mkdir(parents=True)
+    root.chmod(0o750)
+    checkout.parents[1].chmod(0o750)
+    checkout.parent.chmod(0o2700)
+    checkout.chmod(0o2770)
+    launcher = tmp_path / "factory.js"
+    launcher.write_text(
+        "import json, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "op, run = sys.argv[1:3]\n"
+        "repo = Path(sys.argv[sys.argv.index('--repo') + 1])\n"
+        "if op == 'init':\n"
+        "    sandbox = repo / '.factory-sandboxes' / run\n"
+        "    sandbox.mkdir(parents=True)\n"
+        "    subprocess.run(['git', 'init', '-q', str(sandbox)], check=True)\n"
+        "    (sandbox / 'work.txt').write_text('factory init')\n"
+        "else:\n"
+        "    print(json.dumps(dict(run_id=run, valid=True, sandbox_path=str(repo))))\n"
+    )
+    # Stand in for the installed Node package with a credential-free fixture.
+    # The real controller, worker launch, ownership transfer and Git still run.
+    monkeypatch.setattr(feature_factory, "resolve_factory_entrypoint", lambda *a, **kw: launcher)
+    validate_command = worker_exec._validate_command
+
+    def fixture_command(request):
+        return [sys.executable if arg == "node" else arg for arg in validate_command(request)]
+
+    monkeypatch.setattr(worker_exec, "_validate_command", fixture_command)
+    with _executor_in_process(tmp_path, monkeypatch, root, short_socket_dir) as requests:
+        status = FeatureFactoryBackend(entrypoint=str(launcher)).initialize(
+            "chainlink-7", operator_checkout=checkout, base_ref="main", publishing_identity="fixture-bot",
+            credentials={"GITHUB_TOKEN": "fixture-token"}, max_retries=2,
+        )
+        assert status.valid
+        assert [request["op"] for request in requests] == ["launch_factory", "launch_factory_control"]
+        assert requests[0]["run_uid"] == worker_exec.get_identities().worklink_uid
+        sandbox = Path(status.sandbox_path)
+        for path in (sandbox, sandbox / ".git", sandbox / ".git/HEAD", sandbox / "work.txt"):
+            assert path.stat().st_uid == worker_exec.get_identities().worklink_uid
+            assert path.stat().st_gid == worker_exec.get_identities().worklink_gid
+        assert checkout.parent.stat().st_mode & 0o7777 == 0o2750
+
+
 def test_provider_renders_default_work_order_without_override(tmp_path: Path) -> None:
     issue = orchestrator.IssueContext(1949, "Move coding", "Implement the factory", {"worklink:ready"})
     rendered = orchestrator.render_work_order(

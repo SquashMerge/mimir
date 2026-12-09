@@ -5,8 +5,10 @@ import json
 import asyncio
 import errno
 import hashlib
+import io
 import os
 import stat
+import sys
 import time
 from copy import deepcopy
 from types import SimpleNamespace
@@ -22,9 +24,11 @@ from tests.rmtree_fixtures import readonly_tree  # noqa: F401
 
 async def create(client, tmp_path, kind="leaf"):
     if kind == "epic":
-        state = tmp_path / ".factory-sandboxes/chainlink-2125/.factory/chainlink-2125/run.json"
+        sandbox = tmp_path / ".factory-sandboxes/chainlink-2125"
+        state = sandbox / ".factory/chainlink-2125/run.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text("{}")
+        (sandbox / ".git").mkdir(exist_ok=True)
     return await SessionController.create(
         client, tmp_path / "controller.json", request=SessionRequest(
             kind, {"providerID": "openai", "id": "gpt-5", "variant": "high"},
@@ -33,6 +37,30 @@ async def create(client, tmp_path, kind="leaf"):
         ), issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
         environment={"PATH": "/usr/bin:/bin"}, timeout_s=60,
     )
+
+
+def test_session_helper_preserves_factory_ownership_refusal(monkeypatch, capsys):
+    from mimir_cultivate.worklink import daemon_sessions, worker_exec
+    from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
+
+    async def refuse(request):
+        raise FactorySandboxOwnershipError("sandbox or .git belongs to a different uid")
+
+    monkeypatch.setattr(daemon_sessions, "_executor_operation", refuse)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"{}")))
+    assert daemon_sessions.main() == 1
+    reason = worker_exec._helper_failure(capsys.readouterr().out.encode())
+    assert "factory_sandbox_ownership_invalid" in reason
+    assert "restore worklink:worklink ownership" in reason
+
+
+def test_session_helper_does_not_echo_unsafe_factory_ownership_reason():
+    from mimir_cultivate.worklink import worker_exec
+
+    reason = worker_exec._helper_failure(json.dumps({"failure": {
+        "class": "FactorySandboxOwnershipError", "reason": "/private/runtime/path",
+    }}).encode())
+    assert "/private/runtime/path" not in reason
 
 
 @pytest.mark.parametrize("action", ["session_rearm", "session_release_quiescent", "session_resume"])
