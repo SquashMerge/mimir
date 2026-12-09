@@ -40,6 +40,18 @@ class _CIStateChanged(RuntimeError):
     """Consumed CI changed during a read; the next ordinary poll retries."""
 
 
+CI_YIELD_OUTCOMES = frozenset({"review_changes_requested", "ci_starved_exhausted"})
+CI_EXACT_HEAD_OUTCOMES = frozenset({"pr_closed_or_merged", "ready_actor_unattested"})
+
+
+class _CIMergeHandoff(RuntimeError):
+    """Stop CI mutation; only merge reconciliation may act on this observation."""
+
+    def __init__(self, outcome: str, reason: str):
+        super().__init__(reason)
+        self.outcome = outcome
+
+
 class _CIWaitExpired(RuntimeError):
     """The budget elapsed between reads, without a failed forge request."""
 
@@ -64,18 +76,19 @@ class StarvedReruns:
 
 @dataclass(frozen=True)
 class CIResult:
-    outcome: str  # green, red, conflicting, no_checks, no_workflows, infrastructure, runner_starved, timeout, moved, stopped, error
+    outcome: str  # Includes the terminal review_changes_requested and ci_starved_exhausted outcomes.
     reason: str
     checks: tuple[tuple[str, str], ...] = ()
     excerpt: str = ""
     rerun_ids: tuple[int, ...] = ()
     starved: tuple[StarvedCheck, ...] = ()
+    merge_handoff: str | None = None
 
 
 def _starved_reason(items: tuple[StarvedCheck, ...]) -> str:
     return "; ".join(
-        f"{item.name} (run {item.run_id}, queued "
-        + (f"{item.queued_duration_s:g}s" if item.queued_duration_s is not None else "duration unavailable")
+        f"{item.name} (run {item.run_id}, cancelled"
+        + (f" after being queued {item.queued_duration_s:g}s" if item.queued_duration_s is not None else "")
         + ")" for item in items
     )
 
@@ -111,47 +124,55 @@ def _ready_actor(run: Runner, pr_url: str) -> str:
     repo, number = match.groups()
     pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/timeline?per_page=100"])
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
-        raise RuntimeError("ready PR actor timeline unavailable")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor timeline unavailable")
     transitions = [event for page in pages for event in page
                    if isinstance(event, Mapping) and event.get("event") in {"ready_for_review", "convert_to_draft"}]
     if not transitions or transitions[-1].get("event") != "ready_for_review":
-        raise RuntimeError("ready PR actor could not be established")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor could not be established")
     actor = transitions[-1].get("actor")
     login = actor.get("login") if isinstance(actor, Mapping) else None
     if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}(?:\[bot\])?", login):
-        raise RuntimeError("ready PR actor could not be established")
+        raise _CIMergeHandoff("ready_actor_unattested", "ready PR actor could not be established")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
         auth = run(["gh", "auth", "token"], timeout=30)
         token = auth.stdout.strip() if auth.returncode == 0 else ""
     if _github_author_is_trusted(repo, login, token) is not True:
-        raise RuntimeError(f"ready PR actor {login} is not trusted or attestation unavailable")
+        raise _CIMergeHandoff("ready_actor_unattested", f"ready PR actor {login} is not trusted or attestation unavailable")
     return login
 
 
-def _pr_state_data(run: Runner, pr_url: str) -> Mapping:
-    fields = "headRefOid,state,isDraft,mergeable,mergeStateStatus,baseRefName"
-    data = _json(run, ["gh", "pr", "view", pr_url, "--json", fields])
+_PR_FIELDS = "headRefOid,state,isDraft,mergeable,mergeStateStatus,baseRefName"
+
+
+def _pr_state_data(run: Runner, pr_url: str, *, attest_ready: bool = True) -> Mapping:
+    data = _json(run, ["gh", "pr", "view", pr_url, "--json", _PR_FIELDS])
     if not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED", "MERGED"):
         raise _TransientForgeReadError("CI PR state is unavailable")
     if data["state"] != "OPEN":
-        raise RuntimeError("CI PR is closed or merged")
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged")
     draft = data.get("isDraft")
     if not isinstance(draft, bool):
         raise _TransientForgeReadError("CI PR draft state is unavailable")
     sha = data.get("headRefOid")
     if not isinstance(sha, str) or not _SHA.fullmatch(sha):
         raise _TransientForgeReadError("CI PR head is unavailable")
-    if not draft:
-        _ready_actor(run, pr_url)
-        # The attestation and the head must describe the same live PR state.
-        live = _json(run, ["gh", "pr", "view", pr_url, "--json", fields])
-        if not isinstance(live, dict) or live.get("state") != "OPEN" or live.get("isDraft") is not False:
-            raise RuntimeError("CI PR state changed during ready handoff")
-        if live.get("headRefOid") != sha:
-            raise RuntimeError("PR head moved by another actor")
-        data = live
-    return data
+    return _attest_ready_state(run, pr_url, data) if attest_ready else data
+
+
+def _attest_ready_state(run: Runner, pr_url: str, data: Mapping) -> Mapping:
+    if data["isDraft"]:
+        return data
+    _ready_actor(run, pr_url)
+    # The attestation and the head must describe the same live PR state.
+    live = _json(run, ["gh", "pr", "view", pr_url, "--json", _PR_FIELDS])
+    if isinstance(live, dict) and live.get("state") in ("CLOSED", "MERGED"):
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged during ready handoff")
+    if not isinstance(live, dict) or live.get("state") != "OPEN" or live.get("isDraft") is not False:
+        raise RuntimeError("CI PR state changed during ready handoff")
+    if live.get("headRefOid") != data["headRefOid"]:
+        raise RuntimeError("PR head moved by another actor")
+    return live
 
 
 def _pr_state(run: Runner, pr_url: str) -> tuple[str, bool]:
@@ -161,6 +182,44 @@ def _pr_state(run: Runner, pr_url: str) -> tuple[str, bool]:
 
 def _head(run: Runner, pr_url: str) -> str:
     return _pr_state(run, pr_url)[0]
+
+
+def _changes_requested_at_head(run: Runner, repo: str, number: str, sha: str) -> bool:
+    """Attest the latest substantive review per reviewer on the published head."""
+    try:
+        pages = _json(run, ["gh", "api", "--paginate", "--slurp",
+                            f"repos/{repo}/pulls/{number}/reviews?per_page=100"])
+        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+            return False
+        latest: dict[str, Mapping] = {}
+        # GitHub lists reviews chronologically, including across pages.
+        for page in pages:
+            for review in page:
+                if not isinstance(review, Mapping):
+                    return False
+                if review.get("state") not in ("APPROVED", "CHANGES_REQUESTED"):
+                    continue
+                user = review.get("user")
+                login = user.get("login") if isinstance(user, Mapping) else None
+                if isinstance(login, str) and login:
+                    latest[login.casefold()] = review
+        reviewers = [
+            login for login, review in latest.items()
+            if review["state"] == "CHANGES_REQUESTED" and review.get("commit_id") == sha
+        ]
+        if not reviewers:
+            return False
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if not token:
+            auth = run(["gh", "auth", "token"], timeout=30)
+            token = auth.stdout.strip() if auth.returncode == 0 else ""
+        return any(_github_author_is_trusted(repo, login, token) is True for login in reviewers)
+    except _CIWaitExpired:
+        raise
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        # An unavailable review read confers no authority to yield. Ordinary CI
+        # observation remains available and the next poll rechecks reviews.
+        return False
 
 
 def _actions_job_evidence(run: Runner, repo: str, sha: str, check: Mapping) -> tuple[Mapping, Mapping]:
@@ -269,6 +328,7 @@ def _head_has_workflow_runs(run: Runner, repo: str, sha: str) -> bool:
 def _snapshot(
     run: Runner, repo: str, pr_url: str, sha: str, *,
     previous_sha: str | None = None, settle_deadline: float = 0,
+    recover_cancelled: bool = False,
 ) -> CIResult:
     if not _SHA.fullmatch(sha) or not _SLUG.fullmatch(repo):
         raise RuntimeError("invalid CI repository or pushed head")
@@ -276,9 +336,16 @@ def _snapshot(
     if match is None or match[1].casefold() != repo.casefold():
         raise RuntimeError("CI PR repository does not match pushed head repository")
 
-    def head_change() -> CIResult | None:
-        data = _pr_state_data(run, pr_url)
+    def head_change(*, check_reviews: bool = False) -> CIResult | None:
+        data = _pr_state_data(run, pr_url, attest_ready=not check_reviews)
         head = data["headRefOid"]
+        if check_reviews:
+            if head == sha and _changes_requested_at_head(run, repo, match[2], sha):
+                # Review authority is independent of who marked the PR ready.
+                if _pr_state_data(run, pr_url, attest_ready=False)["headRefOid"] != sha:
+                    return CIResult("moved", "PR head moved while reading reviews")
+                return CIResult("review_changes_requested", "Trusted reviewer requested changes at the published head")
+            data = _attest_ready_state(run, pr_url, data)
         if head == sha:
             # Mergeability is consumed live, but only for our authorized head.
             mergeable, state = data.get("mergeable"), data.get("mergeStateStatus")
@@ -299,7 +366,7 @@ def _snapshot(
             return CIResult("pending", "PR head push has not yet propagated")
         return CIResult("moved", "PR head moved by another actor; operator action required: reconcile the authorized head")
 
-    if changed := head_change():
+    if changed := head_change(check_reviews=True):
         return changed
     pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
     status_pages = _json(run, ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/statuses?per_page=100"])
@@ -358,21 +425,18 @@ def _snapshot(
             # Unlike log collection, classification cannot silently downgrade
             # an unavailable job API to a code failure and start a repair.
             job, workflow = _actions_job_evidence(run, repo, sha, row)
-            if _runner_starved(run, repo, row, job):
+            if recover_cancelled or _runner_starved(run, repo, row, job):
                 starved_rows.append(row)
                 starved.append(StarvedCheck(
                     redact_text(str(row["name"]))[:150], job["run_id"], job["id"],
-                    _queued_duration(row, job, workflow),
+                    None if recover_cancelled else _queued_duration(row, job, workflow),
                 ))
                 continue
         repairable.append(row)
     failed = repairable
     if starved:
-        starved_names = {item.name for item in starved}
-        names = tuple((name, "runner_starved" if redact_text(name)[:150] in starved_names else state)
-            for name, state in names)
-        # Repair prompts must name only real failures, not ask a builder to
-        # "repair" missing hosted runners. Keep the full check list in evidence.
+        # Repair prompts must name only real failures. Keep cancellations in
+        # the full evidence list even when recovery handles them separately.
         blocker = approval_blocker(
             {"check_runs": [row for row in checks if row not in starved_rows],
              "total_count": len(checks) - len(starved)},
@@ -432,6 +496,7 @@ async def wait_for_ci(
     stopped: Callable[[], bool], poll_s: float = 10, previous_sha: str | None = None,
     ci_starved_reruns: int = 2, event_logger: Callable[..., None] | None = None,
     starved_reruns: StarvedReruns | None = None,
+    save_starved_reruns: Callable[[], None] | None = None,
     no_checks_grace_s: float = 600,
 ) -> CIResult:
     started = time.monotonic()
@@ -491,7 +556,8 @@ async def wait_for_ci(
             continue
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
             return CIResult("error", unobserved + redact_text(str(exc))[:500]
-                + "; operator action required: restore valid CI evidence and retry", latest.checks)
+                + "; operator action required: restore valid CI evidence and retry", latest.checks,
+                merge_handoff=exc.outcome if isinstance(exc, _CIMergeHandoff) else None)
         else:
             transient_failures = 0
         if latest.outcome == "no_checks":
@@ -527,11 +593,9 @@ async def wait_for_ci(
                 if time.monotonic() >= deadline:
                     return CIResult("runner_starved", "CI wait timed out: " + latest.reason,
                         latest.checks, starved=latest.starved)
-                if not await rerun_infrastructure(run, repo, pr_url, sha, (item.job_id,)):
+                if not await rerun_starved_check(run, repo, pr_url, sha, item, retries, save_starved_reruns):
                     return CIResult("runner_starved", "CI starved rerun unavailable: " + latest.reason,
                         latest.checks, starved=latest.starved)
-                retries.counts[item.name] = retries.counts.get(item.name, 0) + 1
-                retries.rerun_jobs.add(item.job_id)
                 if event_logger:
                     event_logger("worklink_ci_starved_rerun", check_name=item.name,
                         run_id=item.run_id, queued_duration_s=item.queued_duration_s,
@@ -544,6 +608,19 @@ async def wait_for_ci(
         if remaining <= 0:
             return timed_out()
         await asyncio.sleep(min(poll_s, remaining))
+
+
+async def rerun_starved_check(
+    run: Runner, repo: str, pr_url: str, sha: str, item: StarvedCheck,
+    retries: StarvedReruns, save: Callable[[], None] | None,
+) -> bool:
+    # Reserve before POST so a crash or ambiguous response cannot spend the
+    # same allowance twice. A failed POST remains an attempted rerun.
+    retries.counts[item.name] = retries.counts.get(item.name, 0) + 1
+    retries.rerun_jobs.add(item.job_id)
+    if save is not None:
+        save()
+    return await rerun_infrastructure(run, repo, pr_url, sha, (item.job_id,))
 
 
 async def rerun_infrastructure(run: Runner, repo: str, pr_url: str, sha: str, ids: tuple[int, ...]) -> bool:
@@ -593,6 +670,8 @@ async def ready_pr(run: Runner, pr_url: str, sha: str) -> None:
     if result.returncode != 0:
         raise RuntimeError("could not mark PR ready for review: " + redact_text((result.stderr or result.stdout)[:500]))
     live = await asyncio.to_thread(_json, run, ["gh", "pr", "view", pr_url, "--json", "headRefOid,state,isDraft"])
+    if isinstance(live, Mapping) and live.get("state") in ("CLOSED", "MERGED"):
+        raise _CIMergeHandoff("pr_closed_or_merged", "CI PR is closed or merged while marking ready for review")
     if (not isinstance(live, Mapping) or live.get("headRefOid") != sha
             or live.get("state") != "OPEN" or live.get("isDraft") is not False):
         raise RuntimeError("PR head moved while marking ready for review")

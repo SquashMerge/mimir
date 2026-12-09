@@ -1,8 +1,8 @@
 """Durable same-attempt CI holds, resumed by the scheduled Worklink reaper.
 
-The checkpoint binds ownership and the pushed head, never a CI conclusion.
-Recovery is deliberately passive until live checks are green or truly failing:
-it cannot reset a spent rerun allowance.
+The checkpoint binds publication and rerun accounting to the pushed head.
+Live checks and reviews decide how the continuation proceeds; recovery cannot
+reset a spent rerun allowance.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .run_state import WorklinkRunState
 from .safe_git import ControllerGitPublication, SafeGitError
 
 if TYPE_CHECKING:
+    from .ci_gate import StarvedReruns
     from .orchestrator import WorklinkRunResult
 
 
@@ -31,9 +32,24 @@ def checkpoint_path(home: Path, issue_id: int) -> Path:
     return home / "state" / "worklink" / "ci-starved" / f"{issue_id}.json"
 
 
+def latest_ci_claim(claims: ChainlinkClaims, issue_id: int) -> ClaimRecord | None:
+    latest = None
+    for candidate in claim_records_from_comments(claims._issue_comments(issue_id, strict=True)):
+        if candidate.issue_id == issue_id and (latest is None or _claim_is_newer(candidate, latest)):
+            latest = candidate
+    return latest
+
+
+def same_ci_claim(latest: ClaimRecord | None, claim: ClaimRecord) -> bool:
+    return latest is not None and (latest.attempt, latest.agent_id, latest.claimed_at) == (
+        claim.attempt, claim.agent_id, claim.claimed_at,
+    )
+
+
 def save_checkpoint(
     home: Path, state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
     *, publication: ControllerGitPublication | None = None,
+    starved_reruns: StarvedReruns | None = None,
 ) -> None:
     from .orchestrator import _evidence_json
 
@@ -43,9 +59,47 @@ def save_checkpoint(
         "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
         "evidence": _evidence_json(evidence),
         "publication": publication.recovery_state() if publication is not None else None,
+        "starved_reruns": _rerun_record(starved_reruns) if starved_reruns is not None else None,
     })
     if publication is not None:
         publication.preserve_metadata = True
+
+
+def _rerun_record(reruns: StarvedReruns) -> dict:
+    return {"counts": reruns.counts, "jobs": sorted(reruns.rerun_jobs)}
+
+
+def load_starved_reruns(path: Path) -> StarvedReruns | None:
+    from .ci_gate import StarvedReruns
+
+    record = json.loads(path.read_text(encoding="utf-8")).get("starved_reruns")
+    if record is None:
+        return None  # Legacy checkpoints cannot prove an unspent allowance.
+    counts, jobs = record["counts"], record["jobs"]
+    if (not isinstance(counts, dict) or any(type(n) is not int or n < 0 for n in counts.values())
+            or not isinstance(jobs, list) or any(type(job) is not int or job < 1 for job in jobs)):
+        raise ValueError("invalid CI checkpoint rerun accounting")
+    return StarvedReruns(counts=counts, rerun_jobs=set(jobs))
+
+
+def save_starved_reruns(path: Path, reruns: StarvedReruns) -> None:
+    """Update only accounting, under the same issue lease as CI observation."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["starved_reruns"] = _rerun_record(reruns)
+    atomic_write_json(path, payload)
+
+
+def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:
+    """Fence new dispatch before releasing a CI continuation."""
+    labels = claims._issue_labels(issue_id, strict=True)
+    if "worklink:blocked" not in labels:
+        claims._run("issue", "label", str(issue_id), "worklink:blocked")
+    active = {"worklink:ready", "worklink:in-progress", "worklink:ci-waiting", "worklink:ci-runner-starved"}
+    for label in sorted(active & labels):
+        claims._run("issue", "unlabel", str(issue_id), label, check=False)
+    labels = claims._issue_labels(issue_id, strict=True)
+    if "worklink:blocked" not in labels or labels.intersection(active):
+        raise RuntimeError("CI continuation labels were not retired")
 
 
 def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:
@@ -136,40 +190,44 @@ def adopt_legacy_starved(
     """Adopt deployed starvation evidence for the latest exact claim only."""
     from .autonomy import make_claims
     from .ci_gate import _PR
+    from .factory_state import factory_issue_resource_lock
+    from .publication_release import publication_is_released
 
     repo_raw = repo or os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
     if not repo_raw or not (home / "state" / "worklink" / "evidence").is_dir():
         return
     claims = claims or make_claims(home)
     for issue_id in claims._list_issue_ids("worklink:ci-runner-starved"):
-        if checkpoint_path(home, issue_id).exists():
-            continue
-        claim = None
-        for candidate in claim_records_from_comments(claims._issue_comments(issue_id, strict=True)):
-            if candidate.issue_id == issue_id and (claim is None or _claim_is_newer(candidate, claim)):
-                claim = candidate
-        if claim is None:
-            raise ValueError("legacy starvation claim unavailable")
-        path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        evidence = _evidence(data)
-        match = _PR.fullmatch(evidence.pr_url or "")
-        if (evidence.issue != issue_id or evidence.attempt != claim.attempt
-                or evidence.status != "ci_runner_starved" or evidence.gate_mode != "ci"
-                or not evidence.head_sha or match is None):
-            raise ValueError("legacy starvation evidence identity unavailable")
-        evidence = _restore_legacy_ci_hold(data, evidence)
-        state = WorklinkRunState(
-            issue_id=issue_id, attempt=claim.attempt, backend=evidence.backend,
-            compute_name="local_subprocess", handle_substrate="controller", handle_identifier="0",
-            branch=evidence.branch, base_ref=evidence.base_ref, local_base=evidence.base_ref,
-            repo=str(repo_raw), repo_url=f"https://github.com/{match[1]}.git",
-            test_command=evidence.tests.cmd if evidence.tests else None,
-            started_at=evidence.started_at, checkout=evidence.checkout, phase="ci_wait",
-            test_env=evidence.test_env,
-        )
-        save_checkpoint(home, state, claim, evidence)
-        load_checkpoint(checkpoint_path(home, issue_id))
+        with factory_issue_resource_lock(home, issue_id) as acquired:
+            if not acquired or checkpoint_path(home, issue_id).exists():
+                continue
+            if "worklink:ci-runner-starved" not in claims._issue_labels(issue_id, strict=True):
+                continue  # The label list may predate a terminal transition.
+            claim = latest_ci_claim(claims, issue_id)
+            if claim is None:
+                raise ValueError("legacy starvation claim unavailable")
+            path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            evidence = _evidence(data)
+            if publication_is_released(home, path, evidence.pr_url):
+                continue
+            match = _PR.fullmatch(evidence.pr_url or "")
+            if (evidence.issue != issue_id or evidence.attempt != claim.attempt
+                    or evidence.status != "ci_runner_starved" or evidence.gate_mode != "ci"
+                    or not evidence.head_sha or match is None):
+                raise ValueError("legacy starvation evidence identity unavailable")
+            evidence = _restore_legacy_ci_hold(data, evidence)
+            state = WorklinkRunState(
+                issue_id=issue_id, attempt=claim.attempt, backend=evidence.backend,
+                compute_name="local_subprocess", handle_substrate="controller", handle_identifier="0",
+                branch=evidence.branch, base_ref=evidence.base_ref, local_base=evidence.base_ref,
+                repo=str(repo_raw), repo_url=f"https://github.com/{match[1]}.git",
+                test_command=evidence.tests.cmd if evidence.tests else None,
+                started_at=evidence.started_at, checkout=evidence.checkout, phase="ci_wait",
+                test_env=evidence.test_env,
+            )
+            save_checkpoint(home, state, claim, evidence)
+            load_checkpoint(checkpoint_path(home, issue_id))
 
 
 def retained_checkouts(home: Path) -> set[Path]:

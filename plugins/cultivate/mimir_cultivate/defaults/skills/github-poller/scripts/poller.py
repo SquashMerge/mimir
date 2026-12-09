@@ -1042,10 +1042,10 @@ def _eprint(*args: object, **kwargs: object) -> None:
     print(*args, file=sys.stderr, **kwargs)
 
 
-def _emit(prompt: str, **extras: object) -> None:
+def _emit(prompt: str, **extras: object) -> bool:
     """One JSONL event line — framework parses + delivers as
     AgentEvent. ``source_platform`` flows through for prompt
-    rendering.
+    rendering. Return false when Worklink ownership defers delivery.
 
     For ``event_type`` values in ``REVIEW_NEEDED_EVENT_TYPES`` the
     function appends a submission rule (always) and, when
@@ -1074,7 +1074,7 @@ def _emit(prompt: str, **extras: object) -> None:
                     "pr_remediation_worklink_owned", repo=repo, number=number,
                     reason=refusal, event_type=event_type,
                 )
-                return
+                return False
     if (extras.get("repo") and extras.get("number")
             and event_type not in REVIEW_NEEDED_EVENT_TYPES):
         prompt = _PR_STATE_GUIDANCE + "\n\n" + prompt
@@ -1162,6 +1162,7 @@ def _emit(prompt: str, **extras: object) -> None:
         **extras,
     }
     print(json.dumps(event), flush=True)
+    return True
 
 
 def _emit_signal(signal_type: str, **extras: object) -> None:
@@ -2920,6 +2921,8 @@ def _check_own_changes_requested(
     """
     if not me:
         return 0, {}
+    from mimir_cultivate.worklink.pr_ownership import review_handoff_at
+
     observed_at = now or datetime.now(timezone.utc)
     if observed_at.tzinfo is None:
         observed_at = observed_at.replace(tzinfo=timezone.utc)
@@ -3025,6 +3028,14 @@ def _check_own_changes_requested(
                 continue
 
         prior_entry = prior.get(key)
+        handoff_at = review_handoff_at(repo, number, head_sha)
+        rearmed_for_handoff = False
+        if handoff_at is not None:
+            raw_rearm = prior_entry.get("rearmed_at") if isinstance(prior_entry, dict) else None
+            previous_rearm = _parse_utc_datetime(raw_rearm) if isinstance(raw_rearm, str) else None
+            if previous_rearm is None or previous_rearm < handoff_at:
+                prior_entry = None
+                rearmed_for_handoff = True
         if isinstance(prior_entry, str):
             # Pre-cadence cursor. Treat its prior one-shot reminder as attempt
             # one now so migration cannot fan out across every tracked PR.
@@ -3040,7 +3051,7 @@ def _check_own_changes_requested(
         last_reminded: datetime | None = None
         prior_attempts = 0
         attempt_reasons: list[str] = []
-        recovery_after = ""
+        recovery_after = handoff_at.isoformat() if handoff_at is not None else ""
         head_changed = False
         if isinstance(prior_entry, dict):
             prior_head = prior_entry.get("head_sha")
@@ -3180,7 +3191,7 @@ def _check_own_changes_requested(
                 **({"rearmed_at": recovery_after} if recovery_after else {}),
             }
             continue
-        if key in prior and last_reminded is None and not head_changed:
+        if key in prior and not rearmed_for_handoff and last_reminded is None and not head_changed:
             # Quietly repair malformed structured state just like a legacy
             # entry rather than turning cursor corruption into an emit storm.
             new[key] = {
@@ -3240,7 +3251,7 @@ def _check_own_changes_requested(
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )
         prompt += _remediation_logs(repo, pr, token)
-        _emit(
+        dispatched = _emit(
             prompt,
             event_type="pr_changes_requested_stale",
             repo=repo,
@@ -3266,6 +3277,12 @@ def _check_own_changes_requested(
                 if refusal_reasons else None
             ),
         )
+        if dispatched is False:
+            # Worklink's fence deferred the turn. Do not debounce or charge it;
+            # the next poll can emit as soon as Worklink retires the wait.
+            if key in prior:
+                new[key] = prior[key]
+            continue
         count += 1
         new[key] = {
             "head_sha": head_sha,

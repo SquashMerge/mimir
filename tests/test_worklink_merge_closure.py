@@ -127,7 +127,8 @@ class Tracker:
 
 
 def forge(issue_id: int, *, body: str | None = None, state: str = "closed", merged: bool = True,
-          base: str = "main", slug: str = "example/project", merge_sha: str | None = None):
+          base: str = "main", slug: str = "example/project", merge_sha: str | None = None,
+          head_sha: str = "a" * 40):
     payload = {
         "number": 42,
         "html_url": PR_URL,
@@ -138,7 +139,7 @@ def forge(issue_id: int, *, body: str | None = None, state: str = "closed", merg
         "merged_at": MERGED_AT if merged else None,
         "merge_commit_sha": MERGE_SHA if merged else merge_sha,
         "base": {"repo": {"full_name": slug}, "ref": base},
-        "head": {"sha": "a" * 40},
+        "head": {"sha": head_sha},
     }
 
     def run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -508,20 +509,23 @@ def test_unready_latest_attempt_cannot_close(
     assert tracker.status == "open"
 
 
-@pytest.mark.parametrize(("status", "label", "reason"), [
-    ("completed", "worklink:in-progress", None),
-    ("blocked", "worklink:blocked", "ready PR actor reviewer is not trusted or attestation unavailable"),
-    ("blocked", "worklink:blocked", "CI PR is closed or merged"),
+@pytest.mark.parametrize(("status", "label", "outcome", "reason"), [
+    ("completed", "worklink:in-progress", None, None),
+    ("blocked", "worklink:blocked", "ready_actor_unattested",
+     "CI was not observed: ready PR actor reviewer is not trusted or attestation unavailable"),
+    ("blocked", "worklink:blocked", "pr_closed_or_merged",
+     f"CI was not observed for {PR_URL} at head {'a' * 40}: CI PR is closed or merged"),
 ])
 def test_merged_ci_phase_leaf_closes_and_clears_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, label: str, reason: str | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, label: str,
+    outcome: str | None, reason: str | None,
 ) -> None:
     home, repo = configured_home(tmp_path, monkeypatch)
     path = evidence(home, 2069, status=status, review_ready=False if status == "blocked" else None)
     payload = json.loads(path.read_text())
     payload.update(gate_mode="ci", head_sha="a" * 40)
-    if reason:
-        payload["blocked_reason"] = reason
+    if outcome:
+        payload.update(ci_outcome=outcome, blocked_reason=reason)
     path.write_text(json.dumps(payload))
     tracker = Tracker(2069, labels={label})
     assert [outcome.issue_id for outcome in closure.reconcile_merged_leaves(
@@ -532,19 +536,62 @@ def test_merged_ci_phase_leaf_closes_and_clears_lifecycle(
     assert unresolved_reasons(home) == []
 
 
-@pytest.mark.parametrize("defect", ["not_merged", "head", "reason", "gate", "other_label", "competing_label"])
+@pytest.mark.parametrize("outcome", ["review_changes_requested", "ci_starved_exhausted"])
+def test_ci_yielded_publication_closes_after_head_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    home, repo = configured_home(tmp_path, monkeypatch)
+    path = evidence(home, 2069, status="blocked", review_ready=False)
+    payload = json.loads(path.read_text())
+    path.write_text(json.dumps({**payload, "gate_mode": "ci", "head_sha": "a" * 40,
+                                "ci_outcome": outcome, "blocked_reason": "CI hold yielded"}))
+    tracker = Tracker(2069, labels={"worklink:blocked"})
+    run = git_runner(repo)
+    assert closure.reconcile_merged_leaves(
+        home, chainlink_runner=tracker, gh_runner=forge(2069, state="open", merged=False, head_sha="b" * 40),
+        git_runner=run,
+    ) == []
+    assert tracker.status == "open" and "worklink:blocked" in tracker.labels
+
+    assert [outcome.issue_id for outcome in closure.reconcile_merged_leaves(
+        home, chainlink_runner=tracker, gh_runner=forge(2069, head_sha="b" * 40), git_runner=run,
+    )] == [2069]
+    assert tracker.status == "closed" and "worklink:blocked" not in tracker.labels
+
+
+def test_ci_yield_does_not_qualify_different_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, repo = configured_home(tmp_path, monkeypatch)
+    path = evidence(home, 2069, url="https://github.com/example/project/pull/43", status="blocked", review_ready=False)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "gate_mode": "ci", "head_sha": "b" * 40,
+                                "ci_outcome": "review_changes_requested"}))
+    tracker = Tracker(2069, labels={"worklink:blocked"})
+    with pytest.raises(closure.ClosureReadError, match="^association_changed$"):
+        closure._revalidate(
+            home, 2069, PR_URL, repository=closure.resolve_completion_repository(home, runner=git_runner(repo)),
+            gh_bin="gh", chainlink_runner=tracker, gh_runner=forge(2069),
+        )
+    assert tracker.status == "open" and "worklink:blocked" in tracker.labels
+
+
+@pytest.mark.parametrize("defect", [
+    "not_merged", "head", "missing_outcome", "unrelated_outcome", "review_ready", "gate", "other_label", "competing_label",
+])
 def test_ci_phase_merge_refuses_unqualified_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str,
 ) -> None:
     home, repo = configured_home(tmp_path, monkeypatch)
     path = evidence(home, 2069, status="blocked", review_ready=False)
     payload = json.loads(path.read_text())
-    payload.update(gate_mode="ci", head_sha="a" * 40,
+    payload.update(gate_mode="ci", head_sha="a" * 40, ci_outcome="ready_actor_unattested",
                    blocked_reason="ready PR actor reviewer is not trusted or attestation unavailable")
     if defect == "head":
         payload["head_sha"] = "b" * 40
-    if defect == "reason":
-        payload["blocked_reason"] = "different failure"
+    if defect == "missing_outcome":
+        del payload["ci_outcome"]
+    if defect == "unrelated_outcome":
+        payload.update(ci_outcome="error", blocked_reason="Unrelated failure")
+    if defect == "review_ready":
+        payload["review_ready"] = True
     if defect == "gate":
         payload["gate_mode"] = "local"
     path.write_text(json.dumps(payload))

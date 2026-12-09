@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,48 @@ from .publication_release import publication_is_released
 from .run_state import WorklinkRunState, runs_dir
 
 
+def _review_handoff_path(home: Path, repository: str, pull_request: int) -> Path:
+    return home / "state/worklink/review-handoffs" / f"{repository.lower().replace('/', '@')}@{pull_request}.json"
+
+
+def record_review_handoff(home: Path, pr_url: str, head: str, finished_at: str) -> None:
+    from mimir._atomic import atomic_write_json
+    from .ci_gate import _PR
+
+    match = _PR.fullmatch(pr_url)
+    if match is None:
+        raise ValueError("invalid CI review handoff PR")
+    path = _review_handoff_path(home, match[1], int(match[2]))
+    atomic_write_json(path, {"head": head, "finished_at": finished_at})
+
+
+def review_handoff_at(repository: str, pull_request: int, head: str) -> datetime | None:
+    """Rearm a reminder series when Worklink yields this exact PR head."""
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if not home:
+        return None
+    from .ci_gate import _PR
+
+    if not _PR.fullmatch(f"https://github.com/{repository}/pull/{pull_request}"):
+        return None
+    try:
+        payload = json.loads(_review_handoff_path(Path(home), repository, pull_request).read_text(encoding="utf-8"))
+        if payload["head"] == head:
+            finished_at = datetime.fromisoformat(payload["finished_at"])
+            if finished_at.tzinfo is not None:
+                return finished_at
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def remediation_ownership_refusal(repository: str, pull_request: int) -> str | None:
     """Read live run pointers joined to their exact attempt's publication evidence.
 
     Evidence alone is historical, and ``status=completed`` is written *before*
     the CI gate. Neither that status, PID liveness, nor the PR author releases
-    ownership. The controller clears its run pointer when it finishes (including
-    a block); an explicit operator publication release also permits remediation.
+    ownership. The controller clears its run pointer and any CI checkpoint when
+    it finishes; an explicit operator publication release also permits remediation.
 
     Do not compare the event's head to the evidence head: repair can advance it,
     and a foreign push must not cause remediation to mask the gate's detection.
@@ -31,7 +67,10 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
     try:
         from .ci_recovery import load_checkpoint
         for path in (home / "state" / "worklink" / "ci-starved").glob("*.json"):
-            _, claim, evidence = load_checkpoint(path)
+            try:
+                _, claim, evidence = load_checkpoint(path)
+            except FileNotFoundError:
+                continue  # Terminal routing retired the checkpoint during this read.
             if same_github_pr_url(evidence.pr_url, target) and not publication_is_released(
                 home, home / "state" / "worklink" / "evidence" / f"{claim.issue_id}-{claim.attempt}.json",
                 evidence.pr_url,

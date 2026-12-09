@@ -31,7 +31,10 @@ from mimir._atomic import atomic_write_json
 from mimir.github_identity import same_github_pr_url, same_github_repo
 from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate.forge import GitHubForgeClient, GitHubIdentityVerificationError
-from .ci_gate import StarvedReruns, _CIStateChanged, _TransientForgeReadError, ready_pr, rerun_infrastructure, wait_for_ci
+from .ci_gate import (
+    CI_YIELD_OUTCOMES, CIResult, StarvedReruns, _CIMergeHandoff, _CIStateChanged,
+    _TransientForgeReadError, ready_pr, rerun_infrastructure, wait_for_ci,
+)
 from .backends import (
     CheckoutShape,
     ToolBackend,
@@ -610,6 +613,12 @@ class _TerminalClaimRelease:
                 state_retained=load_run_state(self.home, self.issue_id) is not None,
             )
         return self.confirmed
+
+
+def _ci_checks_evidence(result: CIResult) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (redact_text(name)[:150], redact_text(state)[:60]) for name, state in result.checks[:100]
+    )
 
 
 class WorklinkError(RuntimeError):
@@ -2033,6 +2042,7 @@ class WorklinkRunner:
         gate_mode: str = "local",
         on_session_state: Callable[[LaunchHandle | None, bool], None] | None = None,
         ci_resume: WorklinkEvidence | None = None,
+        ci_resume_reruns: StarvedReruns | None = None,
         ci_publication_error: str | None = None,
         ci_deadline_at: str | None = None,
     ) -> WorklinkRunResult:
@@ -2479,13 +2489,15 @@ class WorklinkRunner:
                 rerun_heads: set[str] = set()
                 starved_reruns: dict[str, StarvedReruns] = {}
                 if ci_resume is not None:
-                    # A parked probe never resets an earlier rerun allowance.
-                    # A repaired/new head gets the ordinary bounded budget.
                     rerun_heads.add(sha)
+                    if ci_resume_reruns is not None:
+                        starved_reruns[sha] = ci_resume_reruns
                 previous_sha: str | None = None
                 while True:
-                    from .ci_recovery import save_checkpoint
+                    from .ci_recovery import checkpoint_path, save_checkpoint, save_starved_reruns
 
+                    legacy_resume = ci_resume is not None and sha == ci_resume.head_sha and ci_resume_reruns is None
+                    retries = starved_reruns.setdefault(sha, StarvedReruns())
                     if ci_deadline_at is None:
                         ci_deadline_at = (datetime.now(UTC) + timedelta(
                             seconds=config.defaults.ci_wait_timeout_s,
@@ -2507,7 +2519,7 @@ class WorklinkRunner:
                     save_checkpoint(self.home, ci_state, claim_record, replace(
                         validation.evidence, status="ci_waiting", head_sha=sha,
                         pr_url=pr_url, ci_repair_rounds=ci_rounds,
-                    ), publication=publication)
+                    ), publication=publication, starved_reruns=None if legacy_resume else retries)
                     save_run_state(self.home, ci_state)
                     terminal_release.retain_for_recovery = True
                     ci_result = await wait_for_ci(
@@ -2515,8 +2527,10 @@ class WorklinkRunner:
                         timeout_s=max(0.0, (datetime.fromisoformat(ci_deadline_at) - datetime.now(UTC)).total_seconds()),
                         stopped=lambda: operator_stop_requested(self.home, issue.issue_id, attempt),
                         previous_sha=previous_sha,
-                        ci_starved_reruns=0 if ci_resume is not None and sha == ci_resume.head_sha else config.defaults.ci_starved_reruns,
-                        starved_reruns=starved_reruns.setdefault(sha, StarvedReruns()),
+                        ci_starved_reruns=0 if legacy_resume else config.defaults.ci_starved_reruns,
+                        starved_reruns=retries,
+                        save_starved_reruns=lambda: save_starved_reruns(
+                            checkpoint_path(self.home, issue.issue_id), retries),
                         event_logger=lambda event, **fields: _log_event(
                             event, issue_id=issue.issue_id, attempt=attempt, head_sha=sha, **fields),
                     )
@@ -2542,11 +2556,12 @@ class WorklinkRunner:
                         except _CIStateChanged:
                             continue  # Re-derive CI; publication did not happen.
                         except _TransientForgeReadError as exc:
-                            from .ci_gate import CIResult
                             ci_result = CIResult("timeout", str(exc))
                             ci_reason = str(exc) + "; next reaper tick retries live CI"
                         except (RuntimeError, ValueError) as exc:
                             ci_reason = redact_text(str(exc))[:500]
+                            if isinstance(exc, _CIMergeHandoff):
+                                ci_result = replace(ci_result, merge_handoff=exc.outcome)
                         break
                     if ci_result.outcome == "stopped":
                         ci_reason = "stopped by operator"
@@ -2572,7 +2587,7 @@ class WorklinkRunner:
                         from .ci_gate import _snapshot
                         try:
                             current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
-                        except (_CIStateChanged, _TransientForgeReadError):
+                        except (_CIStateChanged, _TransientForgeReadError, _CIMergeHandoff):
                             break
                         if current_ci.outcome not in {"red", "conflicting"}:
                             break
@@ -2588,6 +2603,10 @@ class WorklinkRunner:
                         current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
                     except (_CIStateChanged, _TransientForgeReadError):
                         continue
+                    except _CIMergeHandoff as exc:
+                        ci_result = replace(ci_result, merge_handoff=exc.outcome)
+                        ci_reason = redact_text(str(exc))[:500]
+                        break
                     if current_ci.outcome not in {"red", "conflicting"}:
                         continue
                     ci_result = current_ci
@@ -2737,15 +2756,21 @@ class WorklinkRunner:
                         _write_evidence(self.home, replace(validation.evidence, ci_repair_rounds=ci_rounds))
                     except Exception as exc:
                         ci_reason = "CI repair publication failed: " + redact_text(str(exc))[:500]
+                        if isinstance(exc, _CIMergeHandoff):
+                            ci_result = replace(ci_result, merge_handoff=exc.outcome)
                         break
             if ci_result is not None:
                 validation = replace(validation, evidence=replace(
                     validation.evidence, pr_url=pr_url, head_sha=sha,
                     opencode_session_id=current_session_handle.opencode_session_id if current_session_handle else None,
                     ci_repair_rounds=ci_rounds,
-                    ci_checks=tuple((redact_text(name)[:150], redact_text(state)[:60])
-                        for name, state in ci_result.checks[:100]),
+                    ci_checks=_ci_checks_evidence(ci_result),
                 ))
+                if ci_result.outcome == "review_changes_requested":
+                    result = self._finish_ci_hold(validation.evidence, ci_result, terminal_release)
+                    if publication is not None and result.status == ci_result.outcome:
+                        publication.preserve_metadata = False
+                    return result
             if ci_reason:
                 status = (
                     "stopped" if ci_reason == "stopped by operator" else
@@ -2773,14 +2798,19 @@ class WorklinkRunner:
                     reasons=(ci_reason,), evidence=replace(
                         validation.evidence, status=status, blocked_reason=ci_reason if status == "blocked" else None,
                         failure_reason=ci_reason,
+                        ci_outcome=ci_result.merge_handoff if status == "blocked" and ci_result is not None else None,
                     ))
-            evidence_path = _write_evidence(self.home, validation.evidence)
+            evidence_path = _write_evidence(
+                self.home, validation.evidence,
+                review_ready=False if validation.evidence.ci_outcome is not None else None,
+            )
             if validation.status in {"ci_runner_starved", "ci_waiting"}:
                 from .ci_recovery import save_checkpoint
                 state = load_run_state(self.home, issue.issue_id)
                 if state is None:
                     raise RuntimeError("CI continuation state unavailable; operator action required: restore attempt state")
-                save_checkpoint(self.home, state, claim_record, validation.evidence, publication=publication)
+                save_checkpoint(self.home, state, claim_record, validation.evidence, publication=publication,
+                                starved_reruns=None if legacy_resume else retries)
         post_publication_errors: list[str] = []
 
         def run_bookkeeping(name: str, action: Callable[[], Any]) -> Any | None:
@@ -3011,13 +3041,51 @@ class WorklinkRunner:
             incident_recorded=incident_recorded,
         )
 
+    def _finish_ci_hold(
+        self, evidence: WorklinkEvidence, result: CIResult, release: _TerminalClaimRelease,
+    ) -> WorklinkRunResult:
+        """Route a terminal CI decision before retiring the publication fence."""
+        from .ci_recovery import block_ci_redispatch, checkpoint_path
+        from .pr_ownership import record_review_handoff
+
+        issue_id, attempt = evidence.issue, evidence.attempt
+        status, reason = result.outcome, redact_text(result.reason)[:2000]
+        terminal = replace(
+            evidence, status="blocked", ci_outcome=status, blocked_reason=reason,
+            failure_reason=reason, finished_at=datetime.now(UTC).isoformat(),
+            ci_checks=_ci_checks_evidence(result),
+        )
+        evidence_path = None
+        release.retain_for_recovery = True
+        try:
+            evidence_path = _write_evidence(self.home, terminal, review_ready=False)
+            block_ci_redispatch(release.claims, issue_id)
+            release.label_transition_applied = True
+            release.retain_for_recovery = False
+            if not release():
+                raise RuntimeError("Chainlink lock release unconfirmed")
+            if result.outcome == "review_changes_requested":
+                record_review_handoff(self.home, terminal.pr_url, terminal.head_sha, terminal.finished_at)
+            checkpoint_path(self.home, issue_id).unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            status = "ci_waiting"
+            reason = f"CI terminal transition incomplete: {exc}; next reaper tick retries"
+        _log_event("worklink_ci_terminal", issue_id=issue_id, attempt=attempt, status=status,
+                   outcome=result.outcome, reason=reason, head_sha=evidence.head_sha)
+        return WorklinkRunResult(
+            issue_id, attempt, status, pr_url=evidence.pr_url, evidence_path=evidence_path,
+            checkout=Path(evidence.checkout), branch=evidence.branch, reason=reason,
+        )
+
     async def resume_starved_ci(
         self, issue_id: int, *, _restart_state: WorklinkRunState | None = None,
     ) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
-        from .ci_recovery import checkpoint_path, load_checkpoint, merged_checkpoint_commit, reattach_publication
-        from .ci_gate import _snapshot, _PR
-        from .claims import _claim_is_newer
+        from .ci_recovery import (
+            checkpoint_path, latest_ci_claim, load_checkpoint, load_starved_reruns, merged_checkpoint_commit,
+            reattach_publication, same_ci_claim, save_starved_reruns,
+        )
+        from .ci_gate import _pr_state_data, _snapshot, _PR, rerun_starved_check
         from .publication_release import publication_is_released
 
         def refused(reason: str) -> WorklinkRunResult:
@@ -3033,6 +3101,10 @@ class WorklinkRunner:
                 )
             path = checkpoint_path(self.home, issue_id)
             state, claim, evidence = load_checkpoint(path)
+            evidence_path = self.home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
+            if publication_is_released(self.home, evidence_path, evidence.pr_url):
+                path.unlink(missing_ok=True)  # Interrupted after durable operator release.
+                return WorklinkRunResult(issue_id, claim.attempt, "publication_released", pr_url=evidence.pr_url)
             runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
             config = WorklinkConfig.load(self.home / "worklink.yaml")
             claims = ChainlinkClaims(
@@ -3040,10 +3112,7 @@ class WorklinkRunner:
                 runner=_list_runner(runner), home_path=self.home, event_logger=_log_event,
                 max_attempts=config.defaults.max_claim_attempts,
             )
-            latest = None
-            for candidate in claim_records_from_comments(claims._issue_comments(issue_id, strict=True)):
-                if candidate.issue_id == issue_id and (latest is None or _claim_is_newer(candidate, latest)):
-                    latest = candidate
+            latest = latest_ci_claim(claims, issue_id)
             labels = claims._issue_labels(issue_id, strict=True)
             if _restart_state is not None:
                 if (state != _restart_state or state.phase != "ci_wait"
@@ -3053,28 +3122,53 @@ class WorklinkRunner:
             if _restart_state is not None:
                 waiting_labels.add("worklink:in-progress")
             if (
-                latest is None or latest.attempt != claim.attempt or latest.agent_id != claim.agent_id
-                or latest.claimed_at != claim.claimed_at or Path(state.repo).resolve() != self.repo.resolve()
-                or not labels.intersection(waiting_labels)
-                or labels.intersection({"worklink:blocked", "worklink:ready", "worklink:review"})
+                not same_ci_claim(latest, claim) or Path(state.repo).resolve() != self.repo.resolve()
+                or labels.intersection({"worklink:ready", "worklink:review"})
                 or operator_stop_requested(self.home, issue_id, claim.attempt)
-                or publication_is_released(self.home,
-                    self.home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json",
-                    evidence.pr_url)
             ):
                 return refused("CI continuation revoked; operator action required: reconcile exact claim and publication ownership")
             retained = load_run_state(self.home, issue_id)
-            if _restart_state is None and retained is not None and _state_session_handle(retained) is not None:
+            if _restart_state is None and retained is not None and (
+                retained.attempt != claim.attempt or _state_session_handle(retained) is not None
+            ):
                 return refused("CI repair session recovery retained; operator action required: verify cancellation through Worklink reattach")
+            # A failed label change or lock release may have left a recorded
+            # terminal decision with the fence still up. Finish that transition.
+            terminal = None
+            try:
+                recorded = json.loads(evidence_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            else:
+                outcome = recorded.get("ci_outcome")
+                if outcome in CI_YIELD_OUTCOMES:
+                    if (recorded.get("issue"), recorded.get("attempt"), recorded.get("branch"),
+                            recorded.get("pr_url"), recorded.get("head_sha")) != (
+                            issue_id, claim.attempt, evidence.branch, evidence.pr_url, evidence.head_sha):
+                        return refused("CI terminal evidence does not match the checkpoint publication")
+                    terminal = CIResult(outcome, recorded["blocked_reason"], tuple(map(tuple, recorded["ci_checks"])))
+            if terminal is None and ("worklink:blocked" in labels or not labels.intersection(waiting_labels)):
+                return refused("CI continuation revoked; operator action required: reconcile exact claim and publication ownership")
+            retries = load_starved_reruns(path)
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
             # Restart recovery requires an OPEN PR, unlike parked/merged recovery.
-            merged_sha = (None if _restart_state is not None else
+            merged_sha = (None if _restart_state is not None or terminal is not None else
                 await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo))
-            if merged_sha is None:
-                live = await asyncio.to_thread(_snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha)
+            live_terminal = None
+            if merged_sha is None and terminal is None:
+                parked = _restart_state is None
+                live = await asyncio.to_thread(
+                    _snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha,
+                    recover_cancelled=parked and evidence.status == "ci_runner_starved",
+                )
                 if _restart_state is not None and live.outcome == "moved":
                     return refused("CI restart PR head moved by another actor")
-                if _restart_state is None and live.outcome in {"pending", "runner_starved", "infrastructure"}:
+                if live.outcome == "review_changes_requested":
+                    live_terminal = live
+                elif parked and live.outcome == "runner_starved":
+                    live_terminal = CIResult("ci_starved_exhausted",
+                        "CI cancellation persists with no further rerun available: " + live.reason, live.checks)
+                elif parked and live.outcome in {"pending", "infrastructure"}:
                     return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
                         reason=live.reason + "; next reaper tick rechecks live CI")
             # Do not steal an active controller's issue reservation.
@@ -3093,9 +3187,30 @@ class WorklinkRunner:
             try:
                 if not claims._lock_still_held_by(claim):
                     return refused("CI issue reservation unavailable; next reaper tick retries")
+                if terminal is not None:
+                    return self._finish_ci_hold(evidence, terminal, terminal_release)
+                if live_terminal is not None:
+                    if live.outcome == "runner_starved" and retries is not None:
+                        rerun_started = False
+                        for item in live.starved:
+                            if (retries.counts.get(item.name, 0) >= config.defaults.ci_starved_reruns
+                                    or item.job_id in retries.rerun_jobs):
+                                continue
+                            if await rerun_starved_check(runner, repo_slug, evidence.pr_url, evidence.head_sha,
+                                                        item, retries, lambda: save_starved_reruns(path, retries)):
+                                rerun_started = True
+                        if rerun_started:
+                            return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
+                                reason=live.reason + "; rerun requested; next reaper tick rechecks live CI")
+                    live_pr = await asyncio.to_thread(
+                        _pr_state_data, runner, evidence.pr_url,
+                        attest_ready=live.outcome != "review_changes_requested",
+                    )
+                    if live_pr["headRefOid"] != evidence.head_sha:
+                        raise _CIStateChanged("PR head changed before retiring the CI hold")
+                    return self._finish_ci_hold(evidence, live_terminal, terminal_release)
                 if merged_sha is not None:
                     # Re-verify after reservation; cached CI is never merge authority.
-                    from .ci_gate import _CIStateChanged
                     if await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo) != merged_sha:
                         raise _CIStateChanged("merged CI PR changed during finalization")
                     completed = replace(
@@ -3191,6 +3306,7 @@ class WorklinkRunner:
                     spec=spec, started=started, test_cmd=state.test_command,
                     root_dirty_before=_dirty_paths(self.repo, runner=runner), runner=runner, publication=publication,
                     terminal_release=terminal_release, gate_mode="ci", ci_resume=evidence,
+                    ci_resume_reruns=retries,
                     ci_publication_error=publication_error,
                     # Parked checkpoints are live one-shot probes; only an
                     # interrupted, still-owned wait inherits its old deadline.
@@ -3206,6 +3322,10 @@ class WorklinkRunner:
             finally:
                 if publication is not None:
                     publication.close()
+                if _restart_state is None and load_run_state(self.home, issue_id) is None:
+                    # A parked probe has no worker pointer to retain. Leave a
+                    # failed terminal transition retryable on the next tick.
+                    terminal_release.retain_for_recovery = False
                 terminal_release()
 
     async def reattach(

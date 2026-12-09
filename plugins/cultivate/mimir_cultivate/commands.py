@@ -67,11 +67,12 @@ def add_argparse(
     stop_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
     release_p = worklink_sub.add_parser(
-        "release-publication", help="Release an attempt's closed, unmerged PR publication."
+        "release-publication", help="Release an attempt's closed, unmerged PR or parked CI publication."
     )
     release_p.add_argument("issue_id", type=int)
     release_p.add_argument("--attempt", type=int, required=True)
     release_p.add_argument("--reason", required=True, help="Why this publication is being released.")
+    release_p.add_argument("--from-ci-wait", action="store_true", help="Retire a parked CI continuation.")
     release_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
     reconcile_p = worklink_sub.add_parser(
@@ -375,7 +376,10 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     )
     if result.evidence_path:
         print(f"evidence: {result.evidence_path}")
-    return 0 if result.status in {"completed", "blocked", "ci_runner_starved", "ci_waiting"} else 1
+    return 0 if result.status in {
+        "completed", "blocked", "ci_runner_starved", "ci_waiting",
+        "review_changes_requested", "ci_starved_exhausted",
+    } else 1
 
 
 def _config_describe(args: argparse.Namespace) -> int:
@@ -774,31 +778,56 @@ def _emit_work_item(args: argparse.Namespace) -> int:
 
 
 def _release_publication(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
     from datetime import UTC, datetime
 
-    from mimir._atomic import atomic_write_json
     from mimir.event_logger import init_logger
     from .worklink.autonomy import chainlink_bin
+    from .worklink.ci_recovery import (
+        block_ci_redispatch, checkpoint_path, latest_ci_claim, load_checkpoint, same_ci_claim,
+    )
+    from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
     from .worklink.control import _claim_mutex, _runner
+    from .worklink.factory_state import factory_issue_resource_lock
     from .worklink.merge_closure import read_pr_snapshot
-    from .worklink.publication_release import publication_release_path
+    from .worklink.publication_release import activate_publication_release
+    from .worklink.run_state import load_run_state, run_state_path
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
     run, binary = _runner(home), chainlink_bin()
     try:
         if args.issue_id < 1 or args.attempt < 1 or not args.reason.strip():
             raise ValueError("positive issue/attempt and a nonempty --reason are required")
-        with _claim_mutex(home):
+        with factory_issue_resource_lock(home, args.issue_id) as acquired, ExitStack() as locks:
+            if not acquired:
+                raise ValueError("issue resource lock unavailable")
+            locks.enter_context(_claim_mutex(home))
+            locks.callback(_CLAIM_CRITICAL_SECTION.reset, _CLAIM_CRITICAL_SECTION.set(True))
             _require_incident_quiescent(home, args.issue_id, run, binary)
             evidence_path = home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}.json"
-            payload = json.loads(evidence_path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict) or payload.get("status") not in {
-                "completed", "failed", "blocked", "stopped",
-            }:
-                raise ValueError("terminal publication evidence is required")
-            pr_url = payload.get("pr_url")
+            checkpoint = checkpoint_path(home, args.issue_id)
+            if args.from_ci_wait:
+                state, claim, evidence = load_checkpoint(checkpoint)
+                if claim.attempt != args.attempt:
+                    raise ValueError("CI checkpoint does not match the requested attempt")
+                claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+                if not same_ci_claim(latest_ci_claim(claims, args.issue_id), claim):
+                    raise ValueError("CI checkpoint does not match the latest claim")
+                retained = load_run_state(home, args.issue_id)
+                if retained is not None and (retained != state or retained.opencode_session_id is not None):
+                    raise ValueError("CI checkpoint has retained worker state; reconcile it before release")
+                pr_url = evidence.pr_url
+            else:
+                if checkpoint.exists():
+                    raise ValueError("parked CI publication requires --from-ci-wait")
+                payload = json.loads(evidence_path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict) or payload.get("status") not in {
+                    "completed", "failed", "blocked", "stopped",
+                }:
+                    raise ValueError("terminal publication evidence is required")
+                pr_url = payload.get("pr_url")
             snapshot = read_pr_snapshot(pr_url, gh_bin="gh", runner=run)
-            if snapshot.state != "closed":
+            if not args.from_ci_wait and snapshot.state != "closed":
                 raise ValueError("recorded PR is not CLOSED")
             if snapshot.merged:
                 raise ValueError("recorded PR is merged")
@@ -816,7 +845,12 @@ def _release_publication(args: argparse.Namespace) -> int:
             ])
             if comment.returncode != 0:
                 raise RuntimeError("Chainlink release comment failed")
-            atomic_write_json(publication_release_path(home, evidence_path), record)
+            if args.from_ci_wait:
+                block_ci_redispatch(claims, args.issue_id)
+                run_state_path(home, args.issue_id).unlink(missing_ok=True)
+            activate_publication_release(
+                home, evidence_path, record, checkpoint=checkpoint if args.from_ci_wait else None,
+            )
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         print(f"release-publication refused: {exc}", file=sys.stderr)
         return 1
