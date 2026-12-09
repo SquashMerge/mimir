@@ -305,6 +305,73 @@ def test_provider_pr_metadata_bounds_body_and_preserves_merged_at(monkeypatch) -
     assert result.body and result.body.endswith("é")
 
 
+def _branch_protection_response(*, classic, nodes=(), end_cursor=None):
+    return {"data": {"repository": {"ref": {
+        "name": "main", "prefix": "refs/heads/", "target": {"oid": "b" * 40},
+        "branchProtectionRule": classic,
+        "rules": {"nodes": list(nodes), "pageInfo": {
+            "hasNextPage": end_cursor is not None, "endCursor": end_cursor,
+        }},
+    }}}}
+
+
+_LOOSE_CLASSIC_RULE = {"requiresStatusChecks": True, "requiresStrictStatusChecks": False}
+_STRICT_STATUS_RULE = {
+    "type": "REQUIRED_STATUS_CHECKS",
+    "parameters": {
+        "strictRequiredStatusChecksPolicy": True,
+        "requiredStatusChecks": [{"context": "ci"}],
+    },
+}
+_CLASSIC_RULE_PATH = ["repository", "ref", "branchProtectionRule"]
+
+
+def test_branch_protection_rejects_non_forbidden_classic_error(monkeypatch):
+    response = _branch_protection_response(classic=None, nodes=[_STRICT_STATUS_RULE])
+    response["errors"] = [{"type": "INTERNAL", "path": _CLASSIC_RULE_PATH}]
+    monkeypatch.setattr(forge.GitHubForgeClient, "_request", lambda *a, **kw: response)
+
+    with pytest.raises(forge.ForgeError, match="unavailable branch protection metadata"):
+        forge.GitHubForgeClient(token="token").requires_up_to_date_branch(
+            "owner/repo", "main", expected_tip="b" * 40,
+        )
+
+
+def test_branch_protection_rejects_forbidden_error_with_visible_classic_rule(monkeypatch):
+    strict_classic = {**_LOOSE_CLASSIC_RULE, "requiresStrictStatusChecks": True}
+    response = _branch_protection_response(classic=strict_classic)
+    response["errors"] = [{"type": "FORBIDDEN", "path": _CLASSIC_RULE_PATH}]
+    monkeypatch.setattr(forge.GitHubForgeClient, "_request", lambda *a, **kw: response)
+
+    with pytest.raises(forge.ForgeError, match="unavailable branch protection metadata"):
+        forge.GitHubForgeClient(token="token").requires_up_to_date_branch(
+            "owner/repo", "main", expected_tip="b" * 40,
+        )
+
+
+def test_branch_protection_finds_strict_ruleset_on_second_page(monkeypatch):
+    pages = {
+        None: _branch_protection_response(
+            classic=_LOOSE_CLASSIC_RULE, nodes=[{"type": "DELETION"}], end_cursor="page-1",
+        ),
+        "page-1": _branch_protection_response(classic=_LOOSE_CLASSIC_RULE, nodes=[_STRICT_STATUS_RULE]),
+    }
+    cursors = []
+
+    def request(self, method, endpoint, *, body):
+        assert (method, endpoint) == ("POST", "/graphql")
+        assert "rules(first: 100, after: $after)" in body["query"]
+        after = body["variables"]["after"]
+        cursors.append(after)
+        return pages[after]
+
+    monkeypatch.setattr(forge.GitHubForgeClient, "_request", request)
+    assert forge.GitHubForgeClient(token="token").requires_up_to_date_branch(
+        "owner/repo", "main", expected_tip="b" * 40,
+    ) is True
+    assert cursors == [None, "page-1"]
+
+
 def test_non_pr_number_refusal_names_issue_remedy() -> None:
     class Session:
         def request(self, *args, **kwargs):

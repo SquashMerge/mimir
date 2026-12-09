@@ -35,7 +35,8 @@ def _pr(*, mergeable: bool | None, number: int = 42) -> dict:
 
 def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
                listed_author="mimir-bot", detail_author="mimir-bot",
-               base_tip=BASE, recorded_base=BASE, base_ref="main"):
+               base_tip=BASE, recorded_base=BASE, base_ref="main", protection="classic",
+               classic_visibility="visible"):
     listed = _pr(mergeable=None)
     detail = _pr(mergeable=mergeable)
     listed["user"]["login"] = listed_author
@@ -57,6 +58,45 @@ def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
 
     monkeypatch.setattr(poller, "_gh_api", fake_api)
 
+    def protection_request(self, method, endpoint, *, body):
+        assert mergeable is True  # The conflicting path does not read protection.
+        assert (method, endpoint) == ("POST", "/graphql")
+        assert body["variables"]["ref"] == f"refs/heads/{base_ref}"
+        if protection == "unavailable":
+            raise poller.ForgeError("operation forbidden")
+        result = {"data": {"repository": {"ref": {
+            "name": "other" if protection == "wrong_branch" else base_ref,
+            "prefix": "refs/tags/" if protection == "tag" else "refs/heads/",
+            "target": {"oid": HEAD if protection == "moved" else base_tip},
+            "branchProtectionRule": {
+                "requiresStatusChecks": protection != "disabled",
+                "requiresStrictStatusChecks": protection in {"classic", "disabled"},
+            },
+            "rules": {
+                "nodes": [{
+                    "type": "REQUIRED_STATUS_CHECKS",
+                    "parameters": {
+                        "strictRequiredStatusChecksPolicy": protection != "loose",
+                        "requiredStatusChecks": [] if protection == "empty" else [{"context": "ci"}],
+                    },
+                }] if protection in {"ruleset", "loose", "empty"} else [],
+                "pageInfo": {"hasNextPage": False},
+            },
+        }}}}
+        if classic_visibility != "visible":
+            result["data"]["repository"]["ref"]["branchProtectionRule"] = None
+        if classic_visibility in {"forbidden", "rules_forbidden"}:
+            result["errors"] = [{
+                "type": "FORBIDDEN",
+                "path": ["repository", "ref", "branchProtectionRule"],
+                "message": "Resource not accessible by personal access token",
+            }]
+            if classic_visibility == "rules_forbidden":
+                result["errors"].append({"type": "FORBIDDEN", "path": ["repository", "ref", "rules"]})
+        return result
+
+    monkeypatch.setattr(poller.GitHubForgeClient, "_request", protection_request)
+
 
 @pytest.fixture
 def events(monkeypatch):
@@ -72,8 +112,9 @@ def events(monkeypatch):
 
 
 @pytest.mark.parametrize("base_ref", ["main", "feature/integration"])
-def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, events, base_ref):
-    _patch_api(monkeypatch, mergeable=True, behind=12, base_ref=base_ref)
+@pytest.mark.parametrize("protection", ["classic", "ruleset"])
+def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, events, base_ref, protection):
+    _patch_api(monkeypatch, mergeable=True, behind=12, base_ref=base_ref, protection=protection)
 
     count, cursor = poller._check_own_mergeability(
         "o/r", "tok", "mimir-bot", {}, now=NOW,
@@ -103,6 +144,101 @@ def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, event
     assert f"starting head {HEAD}" in event["prompt"]
     assert "if the lease is stale, do not retry or overwrite the concurrent push" in event["prompt"]
     assert "Do not merge the PR" in event["prompt"]
+
+
+@pytest.mark.parametrize("protection", [
+    "none", "disabled", "loose", "empty", "unavailable", "moved", "wrong_branch", "tag",
+])
+def test_behind_base_requires_positive_protection(monkeypatch, events, protection):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection=protection)
+    budget = [1]
+    prior = {"42": {"head_sha": HEAD, "base_sha": BASE, "reason": "behind_base", "attempts": 1}}
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", prior, now=NOW, attempt_budget=budget,
+    ) == (0, prior)
+    assert budget == [1]
+    if protection in {"unavailable", "moved", "wrong_branch", "tag"}:
+        [event] = events
+        assert event["signal"] == "pr_mergeability_skipped"
+        assert event["reason"] == "branch_protection_unavailable"
+        assert "prompt" not in event
+    else:
+        assert events == []
+
+
+@pytest.mark.parametrize("classic_visibility", ["null", "forbidden"])
+def test_behind_base_hidden_classic_protection_is_unknown(monkeypatch, events, classic_visibility):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="none",
+               classic_visibility=classic_visibility)
+    budget = [1]
+    prior = {"42": {"head_sha": HEAD, "base_sha": BASE, "reason": "behind_base", "attempts": 1}}
+    assert poller._check_own_mergeability(
+        "o/r", "tok", "mimir-bot", prior, now=NOW, attempt_budget=budget,
+    ) == (0, prior)
+    assert budget == [1]
+    [event] = events
+    assert event["signal"] == "pr_mergeability_skipped"
+    assert event["reason"] == "branch_protection_unavailable"
+    assert "prompt" not in event
+
+
+@pytest.mark.parametrize("classic_visibility", ["null", "forbidden"])
+def test_behind_base_hidden_classic_rule_allows_readable_strict_ruleset(monkeypatch, events, classic_visibility):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="ruleset",
+               classic_visibility=classic_visibility)
+    count, cursor = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
+    assert count == 1
+    assert cursor["42"]["attempts"] == 1
+    [event] = events
+    assert event["event_type"] == "pr_mergeability_rebase"
+    assert event["base_sha"] == BASE
+    assert event["head_sha"] == HEAD
+
+
+def test_behind_base_does_not_accept_ruleset_data_with_ruleset_error(monkeypatch, events):
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="ruleset",
+               classic_visibility="rules_forbidden")
+    assert poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW) == (0, {})
+    [event] = events
+    assert event["signal"] == "pr_mergeability_skipped"
+    assert event["reason"] == "branch_protection_unavailable"
+    assert "prompt" not in event
+
+
+def test_base_update_opt_in_from_repository_yaml(monkeypatch, tmp_path, events):
+    (tmp_path / "repositories.yaml").write_text(f"""repositories:
+  - slug: o/r
+    root: {tmp_path / "checkout"}
+    mode: rw
+    origin: https://github.com/o/r.git
+    base_branch: main
+    base_update: always
+""")
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOS", "o/r")
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "mimir-bot")
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(poller, "CURSOR_FILE", tmp_path / "state" / "cursor.json")
+    monkeypatch.setattr(poller, "_PROCESS_START", poller.time.monotonic())
+    monkeypatch.setattr(poller, "_resolve_token", lambda: "token")
+    _patch_api(monkeypatch, mergeable=True, behind=2, protection="none")
+    api = poller._gh_api
+    monkeypatch.setattr(
+        poller, "_gh_api", lambda ep, tok: [] if "/issues" in ep or "/pulls/comments" in ep else api(ep, tok),
+    )
+    monkeypatch.setattr(
+        poller, "_base_update_required",
+        lambda *_: pytest.fail("an opted-in repository does not need a protection lookup"),
+    )
+    for name, result in (
+        ("_check_prs", 0),
+        ("_check_own_changes_requested", (0, {})),
+        ("_check_pr_ci_failures", (0, {})),
+    ):
+        monkeypatch.setattr(poller, name, lambda *a, _result=result, **kw: _result)
+    poller.main()
+    [event] = events
+    assert event["event_type"] == "pr_mergeability_rebase"
 
 
 def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypatch, events):

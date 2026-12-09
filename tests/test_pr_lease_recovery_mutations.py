@@ -46,7 +46,7 @@ _MUTATIONS = [
      "if not eligible or len(eligible) > 1:",
      "duplicate", None),
     ("_restore_reclaimed_bundles", 'if bundle_id is None and record.get("superseded_by"):',
-     "if False:", "superseded", None),
+     "if False:", "discard", "bundle"),
     ("_restore_reclaimed_bundles", 'if bundle_id is None and record.get("superseded_by"):',
      'if record.get("superseded_by"):', "superseded", None),
     ("_restore_reclaimed_bundles", "if result.returncode not in {0, 1}:",
@@ -96,6 +96,28 @@ _MUTATIONS = [
      "attestation", "lineage"),
     ("_attest_resume_candidate", "if attest_resume is None:", "if True:",
      "attestation", "author"),
+    ("discard_pr_lease_recovery", 'if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", target_id):',
+     "if False:", "discard_boundary", "traversal"),
+    ("discard_pr_lease_recovery", "if lease_root is not None and lease_root.is_symlink():",
+     "if False:", "discard_boundary", "lease_root_symlink"),
+    ("discard_pr_lease_recovery", "os.getuid() != owner or ", "", "discard_boundary", "uid"),
+    ("discard_pr_lease_recovery", "os.geteuid() != owner or ", "", "discard_boundary", "euid"),
+    ("discard_pr_lease_recovery", " or get_current_turn() is not None", "", "discard_boundary", "turn"),
+    ("_archive_superseded_lease", "and attached is None", "and False", "discard_boundary", "active"),
+    ("_archive_superseded_lease", "assert_retained()\n    archive =", "archive =",
+     "discard_live_race", None),
+    ("_archive_superseded_lease", "_assert_pr_checkout_unreserved(lease.canonical_repo, lease.pr_number)",
+     "pass", "discard_boundary", "reserved"),
+    ("_archive_superseded_lease", 'f"refs/heads/{branch}" != lease.destination_ref or ',
+     "", "discard_boundary", "branch"),
+    ("_archive_superseded_lease", " or origin != lease.canonical_origin",
+     "", "discard_boundary", "origin"),
+    ("_disposition_lease_record", "metadata.is_symlink() or ", "", "discard_boundary", "metadata_symlink"),
+    ("_disposition_lease_record", " or metadata.parent.is_symlink()", "", "discard_boundary", "git_symlink"),
+    ("_disposition_lease_record", ' and raw.get("path") == str(path)', "", "discard_boundary", "metadata_path"),
+    ("_disposition_lease_record", ' and raw.get("lease_root") == str(root)', "", "discard_boundary", "metadata_root"),
+    ("_safe_lease_path", " or path.is_symlink()", "", "discard_boundary", "lease_symlink"),
+    ("_checkout_from_published", "attached.scope_id != scope.scope_id or ", "", "abandon_attached", None),
 ]
 
 for field in ("version", "producer", "bundle_id", "home", "home_id", "lease_root", "sha256"):
@@ -120,8 +142,10 @@ for field, expression in (
 ):
     # Remove BOTH identity and the corresponding composite-scope equality:
     # either alone still refuses (defence in depth), not a permissive mutant.
-    _MUTATIONS.append(("_restore_reclaimed_bundles",
+    _MUTATIONS.append(("_recovery_identity",
                        f'"{field}": {expression},', "", "identity_pair", field))
+    _MUTATIONS.append(("_recovery_identity",
+                       f'"{field}": {expression},', "", "abandon_identity", field))
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
@@ -163,6 +187,18 @@ def test_recovery_guard_mutant_is_killed(
             cases.test_recovery_bundle_superseded_skipped_but_operator_can_restore(
                 tmp_path, monkeypatch, capsys,
             )
+        elif regression == "discard":
+            cases.test_recovery_discard_stays_superseded_until_explicit_restore(
+                tmp_path, monkeypatch, capsys, boundary,
+            )
+        elif regression == "discard_boundary":
+            cases.test_recovery_discard_refuses_unsafe_targets(tmp_path, monkeypatch, boundary)
+        elif regression == "abandon_identity":
+            cases.test_abandon_does_not_supersede_foreign_leases_or_bundles(tmp_path, boundary)
+        elif regression == "discard_live_race":
+            cases.test_recovery_discard_rechecks_lease_liveness_before_archival(tmp_path, monkeypatch)
+        elif regression == "abandon_attached":
+            cases.test_abandon_cannot_replace_another_scopes_attached_lease(tmp_path)
         elif regression == "target":
             cases.test_recovery_bundle_target_refusals(tmp_path, monkeypatch, boundary)
         elif regression == "artifact":

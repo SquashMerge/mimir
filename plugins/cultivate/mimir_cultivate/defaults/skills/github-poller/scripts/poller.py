@@ -3911,6 +3911,21 @@ def _pr_merge_queue_status(repo: str, number: int, head: str, token: str) -> boo
         return None
 
 
+def _base_update_required(repo: str, ref: str, tip: str, token: str) -> bool | None:
+    budget = _ACTIVE_TICK_BUDGET
+    timeout = budget.call_timeout() if budget is not None else float(GH_API_TIMEOUT_SECONDS)
+    if timeout is None:
+        budget.note_truncation("branch_protection_read_refused", 1)
+        return None
+    try:
+        with _wall_clock_deadline(timeout):
+            return GitHubForgeClient(token=token, timeout=timeout).requires_up_to_date_branch(
+                repo, ref, expected_tip=tip,
+            )
+    except (ForgeError, _DeadlineExceeded):
+        return None
+
+
 def _check_own_mergeability(
     repo: str,
     token: str,
@@ -3923,6 +3938,7 @@ def _check_own_mergeability(
     tick_budget: TickBudget | None = None,
     rotate_offset: int = 0,
     trust_cache: dict | None = None,
+    base_update: str = "required",
 ) -> tuple[int, dict[str, object]]:
     """Reconcile non-review merge failures on the agent's own open PRs.
 
@@ -3949,6 +3965,7 @@ def _check_own_mergeability(
 
     count = 0
     new: dict[str, object] = {}
+    protection: dict[tuple[str, str], bool | None] = {}
     reconciled = 0
     prs = _rotate(list(prs), rotate_offset)
     for listed_pr in prs:
@@ -4088,6 +4105,21 @@ def _check_own_mergeability(
             elif entry is not None:
                 new[key] = entry
             continue
+        if reason == "behind_base" and base_update != "always":
+            ref_at_tip = (base_ref, base_sha)
+            if ref_at_tip not in protection:
+                protection[ref_at_tip] = _base_update_required(repo, base_ref, base_sha, token)
+            required = protection[ref_at_tip]
+            if required is not True:
+                if required is None:
+                    _emit_signal(
+                        "pr_mergeability_skipped", reason="branch_protection_unavailable",
+                        repo=repo, number=number, base_ref=base_ref, base_sha=base_sha,
+                        head_sha=head_sha,
+                    )
+                if entry is not None:
+                    new[key] = entry
+                continue
         if attempts == REVIEW_REQUEST_MAX_ATTEMPTS:
             _emit_signal(
                 "pr_mergeability_rebase_gave_up",
@@ -4140,7 +4172,8 @@ def _check_own_mergeability(
                 "If it merges cleanly, run the repository tests, then repo_push. The "
                 f"push must retain its lease against starting head {head_sha}; if the "
                 "lease is stale, do not retry or overwrite the concurrent push. Do not "
-                f"merge the PR.\n{url}"
+                "merge the PR. If validation fails, report the failure and leave the "
+                f"published head unchanged; the unpublished mechanical merge will be archived.\n{url}"
             )
             # Keep the historical wire name and its integrity classification.
             event_type = "pr_mergeability_rebase"
@@ -4520,12 +4553,14 @@ def main() -> None:
         total += cr_count
         new_cr_all[repo] = new_repo_cr
         repo_mergeability = mergeability_all.get(repo, {}) or {}
+        repo_config = inventory.repository(repo)
         mergeability_count, new_repo_mergeability = _check_own_mergeability(
             repo, token, me, repo_mergeability,
             attempt_budget=mergeability_attempt_budget,
             tick_budget=budget,
             rotate_offset=repo_offset,
             trust_cache=trust_cache,
+            base_update=repo_config.base_update if repo_config is not None else "required",
         )
         total += mergeability_count
         new_mergeability_all[repo] = new_repo_mergeability

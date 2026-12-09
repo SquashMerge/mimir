@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -2629,6 +2630,388 @@ def test_preserved_notice_reaches_real_checkout_result(tmp_path: Path, monkeypat
     assert result["path"] != str(lease.path)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("disposition", [
+    "turn_end", "next_checkout", "bundle", "authored", "edited_merge", "explicit_restore",
+])
+async def test_unpublished_maintenance_merge_disposition(tmp_path, monkeypatch, disposition):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    origin, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    auth = _lineage_turn(scope, state)
+    tools = repository.RepoGitTools(state, auth_context=auth)
+    assert tools.execute(repository.GitMerge()).ok
+    held = state.checkout_lease
+    if disposition == "authored":
+        (held.path / "fix.txt").write_text("Authored repair\n")
+        assert tools.execute(repository.GitCommit(("fix.txt",), "Authored repair")).ok
+    if disposition == "edited_merge":
+        # Same two parents, but an authored edit was included in the merge tree.
+        (held.path / "fix.txt").write_text("Authored repair\n")
+        _git(held.path, "add", "fix.txt")
+        _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+             "commit", "--amend", "--no-edit")
+        edited = _git(held.path, "rev-parse", "HEAD")
+        held = replace(held, head_sha=edited, lineage={edited: True})
+        state.attach_checkout_lease(held)
+        state.record_git_head(scope.scope_id, edited)
+        repository._write_recovery_record(held.path / repository._METADATA, repository._metadata(held))
+    candidate = _git(held.path, "rev-parse", "HEAD")
+    root = held.lease_root
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[
+        {"name": "checks", "default": True, "command": "/usr/bin/false"},
+    ])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+
+    async def runner(*args, **kwargs):
+        return CollectedExecutionResult(1, b"", b"validation failed", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert not result.ok and result.code == "tests_failed" and result.failed_leg == "checks"
+    assert not result.full_suite_evidence and state.full_tested_head is None
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+    if disposition == "bundle":
+        bundle = repository._preserve_checkout_head(held, candidate, repository._default_runner)
+        repository._record_reclaimed_bundle(held, bundle, repository._default_runner)
+        held.path.rename(tmp_path / "pre-existing-bundle-source")
+        assert repository.list_pr_lease_recovery(root)[0]["status"] == "available"
+    elif disposition != "next_checkout":
+        repository.cleanup_deferred_pr_checkouts(auth)
+        if disposition in {"turn_end", "explicit_restore"}:
+            assert not held.path.exists()
+            assert state.checkout_lease.head_sha == scope.observed_head_sha
+            assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+            [entry] = repository.list_pr_lease_recovery(root)
+            assert entry["status"] == "superseded"
+            if disposition == "explicit_restore":
+                _, commits = repository._restore_reclaimed_bundles(
+                    state.checkout_lease, scope, review_state=state, runner=repository._default_runner,
+                    attest_resume=lambda lease: assert_lease_attested(auth, scope, lease),
+                    bundle_id=entry["bundle_id"],
+                )
+                assert commits == (candidate,)
+
+    later = replace(scope, event_type="pr_changes_requested_stale")
+    later_state = RepoReviewState(later)
+    later_auth = _lineage_turn(later, later_state)
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: later.observed_head_sha)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        later, owner=later.principal, lease_root=root, review_state=later_state,
+        attest_resume=lambda lease: assert_lease_attested(later_auth, later, lease),
+    )
+    if disposition == "explicit_restore":
+        assert candidates == (candidate,)
+        assert fresh.head_sha == _git(fresh.path, "rev-parse", "HEAD") == candidate
+    elif disposition in {"authored", "edited_merge"}:
+        assert candidates == (candidate,)
+        assert _git(fresh.path, "show", "HEAD:fix.txt") == "Authored repair"
+        assert repository.list_pr_lease_recovery(root) == []
+    else:
+        assert candidates == () and fresh.path != held.path
+        assert fresh.head_sha == _git(fresh.path, "rev-parse", "HEAD") == later.observed_head_sha
+        [entry] = [item for item in repository.list_pr_lease_recovery(root) if item["head"] == candidate]
+        assert entry["head"] == candidate and entry["status"] == "superseded"
+        assert repository.pending_pr_checkout_lease_wakes(root) == []
+        restored, commits = repository._restore_reclaimed_bundles(
+            fresh, later, review_state=later_state, runner=repository._default_runner,
+            attest_resume=lambda lease: assert_lease_attested(later_auth, later, lease),
+            bundle_id=entry["bundle_id"],
+        )
+        assert commits == (candidate,) and restored.head_sha == candidate
+
+
+@pytest.fixture
+def mechanical_maintenance_merge(tmp_path, monkeypatch, repository_git_policy):
+    from mimir_cultivate import scheduler
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: set())
+    _, _, scope, state = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    auth = _lineage_turn(scope, state)
+    assert repository.RepoGitTools(state, auth_context=auth).execute(repository.GitMerge()).ok
+    lease = state.checkout_lease
+    return scope, state, auth, lease
+
+
+def test_mechanical_maintenance_merge_requires_parent_order(mechanical_maintenance_merge):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+
+    scope, _, _, lease = mechanical_maintenance_merge
+    head, base = scope.observed_head_sha, scope.observed_base_sha
+    tree = _git(lease.path, "rev-parse", "HEAD^{tree}")
+    swapped = _git(
+        lease.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+        "commit-tree", tree, "-p", base, "-p", head, "-m", "Same tree, reversed parents",
+    )
+    assert _git(lease.path, "show", "-s", "--format=%P%n%T", swapped) == f"{base} {head}\n{tree}"
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, head)
+    assert not repository._maintenance_only_merge(lease.path, scope, swapped, head)
+
+
+def test_mechanical_merge_requires_maintenance_scope(mechanical_maintenance_merge):
+    scope, _, _, lease = mechanical_maintenance_merge
+    published = scope.observed_head_sha
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, published)
+    remediation_scope = replace(scope, event_type="pr_changes_requested_stale")
+    assert not repository._maintenance_only_merge(lease.path, remediation_scope, lease.head_sha, published)
+
+
+@pytest.mark.parametrize("path,content", [
+    ("tracked.txt", "Uncommitted tracked work\n"),
+    ("notes.txt", "Untracked work\n"),
+])
+def test_dirty_maintenance_checkout_stays_in_place(mechanical_maintenance_merge, path, content):
+    scope, _, _, lease = mechanical_maintenance_merge
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, scope.observed_head_sha)
+    edited = lease.path / path
+    edited.write_text(content, encoding="utf-8")
+
+    assert not repository.cleanup_pr_checkout_lease(lease, maintenance_only=True)
+    assert _git(lease.path, "rev-parse", "HEAD") == lease.head_sha
+    assert edited.read_text(encoding="utf-8") == content
+    assert repository.list_pr_lease_recovery(lease.lease_root) == []
+
+
+def test_live_maintenance_checkout_stays_in_place(mechanical_maintenance_merge, monkeypatch):
+    from mimir_cultivate import scheduler
+
+    scope, _, _, lease = mechanical_maintenance_merge
+    assert repository._maintenance_only_merge(lease.path, scope, lease.head_sha, scope.observed_head_sha)
+    assert not _git(lease.path, "status", "--porcelain=v1", "--untracked-files=all")
+    monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {lease.path})
+
+    # No review state is attached here: another turn holds the lease.
+    assert not repository.cleanup_pr_checkout_lease(lease, maintenance_only=True)
+    assert _git(lease.path, "rev-parse", "HEAD") == lease.head_sha
+    assert repository.list_pr_lease_recovery(lease.lease_root) == []
+
+
+def test_explicitly_restored_maintenance_merge_survives_reclaim(mechanical_maintenance_merge, monkeypatch):
+    scope, state, auth, original = mechanical_maintenance_merge
+    candidate = original.head_sha
+    root = original.lease_root
+    repository.cleanup_deferred_pr_checkouts(auth)
+    [archived] = repository.list_pr_lease_recovery(root)
+    assert (archived["head"], archived["status"]) == (candidate, "superseded")
+
+    restored, candidates = repository._restore_reclaimed_bundles(
+        state.checkout_lease, scope, review_state=state, runner=repository._default_runner,
+        attest_resume=lambda lease: assert_lease_attested(auth, scope, lease),
+        bundle_id=archived["bundle_id"],
+    )
+    assert candidates == (candidate,) and restored.explicit_restore_head == candidate
+    # Restore into the same maintenance scope; otherwise the event-type guard
+    # alone would protect the subsequent bundle.
+    assert repository._maintenance_only_merge(restored.path, scope, candidate, scope.observed_head_sha)
+    [reclaimed] = repository.reclaim_expired_pr_checkout_leases(
+        root, now=restored.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+    )
+    assert reclaimed.reclaimed and not restored.path.exists()
+    bundle = reclaimed.recovery_bundle
+    assert bundle is not None and not bundle.with_suffix(".worktree.tar.gz").exists()
+    record = repository._read_recovery_record(bundle, root)
+    assert record["head"] == record["lease"]["explicit_restore_head"] == candidate
+    assert record["lease"]["action_scope"]["event_type"] == scope.event_type
+
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    fresh_state = RepoReviewState(scope)
+    fresh_auth = _lineage_turn(scope, fresh_state)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=fresh_state,
+        attest_resume=lambda lease: assert_lease_attested(fresh_auth, scope, lease),
+    )
+    assert candidates == (candidate,)
+    assert _git(fresh.path, "rev-parse", "HEAD") == fresh.explicit_restore_head == candidate
+    assert repository._read_recovery_record(bundle, root)["consumed"] is True
+
+
+def test_maintenance_bundle_with_worktree_snapshot_is_not_superseded(mechanical_maintenance_merge, monkeypatch):
+    import tarfile
+
+    scope, _, _, original = mechanical_maintenance_merge
+    candidate = original.head_sha
+    root = original.lease_root
+    assert repository._maintenance_only_merge(original.path, scope, candidate, scope.observed_head_sha)
+    dirty_bytes = b"Unsaved review notes\n"
+    (original.path / "notes.txt").write_bytes(dirty_bytes)
+    [reclaimed] = repository.reclaim_expired_pr_checkout_leases(
+        root, now=original.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+    )
+    assert reclaimed.reclaimed and not original.path.exists()
+    bundle = reclaimed.recovery_bundle
+    assert bundle is not None
+    archive = bundle.with_suffix(".worktree.tar.gz")
+    [entry] = repository.list_pr_lease_recovery(root)
+    assert (entry["head"], entry["status"]) == (candidate, "available")
+    assert repository._read_recovery_record(bundle, root)["lease"]["explicit_restore_head"] is None
+
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    fresh_state = RepoReviewState(scope)
+    fresh_auth = _lineage_turn(scope, fresh_state)
+    fresh, candidates = repository.acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=fresh_state,
+        attest_resume=lambda lease: assert_lease_attested(fresh_auth, scope, lease),
+    )
+    assert candidates == (candidate,)
+    assert _git(fresh.path, "rev-parse", "HEAD") == candidate
+    # Auto-resume restores the commit; dirty bytes remain in the private snapshot.
+    with tarfile.open(archive, "r:gz") as snapshot:
+        with snapshot.extractfile("worktree/notes.txt") as notes:
+            assert notes.read() == dirty_bytes
+    record = repository._read_recovery_record(bundle, root)
+    assert record["consumed"] is True and not record.get("superseded_by")
+
+
+def test_abandon_authored_candidate_from_framework_checkout(tmp_path, monkeypatch):
+    from mimir.git_bootstrap import DEFAULT_USER_EMAIL, DEFAULT_USER_NAME
+    from mimir.plugins.core import policy_scope
+    from mimir_cultivate import forge, scheduler
+
+    origin, _, prior, before = _repo_scope_and_state(
+        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+    )
+    held = before.checkout_lease
+    root = held.lease_root
+    _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+         "merge", "--no-ff", "--no-edit", prior.observed_base_sha)
+    merge = _git(held.path, "rev-parse", "HEAD")
+    (held.path / "fix.txt").write_text("authored repair\n")
+    _git(held.path, "add", "fix.txt")
+    _git(held.path, "-c", f"user.name={DEFAULT_USER_NAME}", "-c", f"user.email={DEFAULT_USER_EMAIL}",
+         "commit", "-m", "authored repair")
+    candidate = _git(held.path, "rev-parse", "HEAD")
+    # Authored work still requires explicit abandonment.
+    held = replace(held, head_sha=candidate, lineage={merge: True, candidate: True})
+    repository._write_recovery_record(held.path / repository._METADATA, repository._metadata(held))
+    scope = replace(prior, event_type="pr_changes_requested_stale")
+    state = RepoReviewState(scope)
+    selected = load_plugins(enable="cultivate").policy
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal, canonical_principal=scope.principal,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), repo_review_state=state,
+        repo_pr_action_scope=scope,
+    )
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: scope.observed_head_sha)
+    client = SimpleNamespace(get_pull_request_snapshot=lambda *_: SimpleNamespace(
+        state="open", head_sha=scope.observed_head_sha,
+    ))
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: client)
+    monkeypatch.setattr(forge, "_client", lambda _: client)
+    monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+
+    args = {"repository": scope.canonical_repo, "pull_request": scope.pr_number}
+    with policy_scope(selected):
+        prechecked = repository.checkout_scoped_pr(**args, runtime=SimpleNamespace(context=auth))
+        assert prechecked["status"] == "resumed"
+        assert prechecked["candidate_head"] == candidate
+        assert prechecked["published_head"] == scope.observed_head_sha
+        assert "from_published_head=true" in prechecked["abandon"]
+        resumed = state.checkout_lease
+        assert resumed.path == held.path
+        auth = _repo_granted_auth(auth, scope, state, follow_on=True, policy=selected)
+        identity = (str(resumed.path), resumed.recovery_id)
+        auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (identity, (candidate,))
+        monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {resumed.path})
+        (resumed.path / "local-draft.txt").write_text("preserve the checkout, including drafts\n")
+
+        abandon = {**args, "from_published_head": True}
+
+        def handler(request):
+            result = repository.repo_checkout.func(**abandon, runtime=SimpleNamespace(context=auth))
+            return ToolMessage(content=json.dumps(result), tool_call_id=request.tool_call["id"])
+
+        turn = set_current_turn(_ifc_turn(auth))
+        try:
+            result = BudgetGateMiddleware(policy=selected).wrap_tool_call(
+                _make_request("repo_checkout", "abandon-merge", auth, abandon), handler,
+            )
+        finally:
+            reset_current_turn(turn)
+    assert result.status == "success", result.content
+    checkout = json.loads(result.content)
+    assert checkout["status"] == "checked_out"
+    assert checkout["head_sha"] == state.git_expected_head == scope.observed_head_sha
+    assert (checkout["path"], state.checkout_lease.recovery_id) == identity
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+    notice, = checkout["preserved_prior_work"]
+    archive = Path(notice["archive"])
+    assert _git(archive, "rev-parse", "HEAD") == candidate
+    assert (archive / "local-draft.txt").read_text() == "preserve the checkout, including drafts\n"
+    entry, = repository.list_pr_lease_recovery(root)
+    assert entry["head"] == candidate and entry["status"] == "superseded"
+
+
+@pytest.mark.parametrize("boundary", ["foreign_pr", "principal", "delegate"])
+def test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary):
+    from mimir import access_control
+    from mimir_cultivate import forge
+
+    _origin, _, scope, state = _repo_scope_and_state(tmp_path)
+    lease = state.checkout_lease
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal, canonical_principal=scope.principal,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)), repo_review_state=state,
+        repo_pr_action_scope=scope,
+    )
+    pull_request = scope.pr_number
+    if boundary == "foreign_pr":
+        pull_request += 1
+        monkeypatch.setattr(access_control, "is_configured_github_repo", lambda _: False)
+        error = "not configured"
+    else:
+        monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+        monkeypatch.setattr(forge, "_client", lambda _: object())
+        monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+        if boundary == "principal":
+            auth = replace(auth, canonical_principal="someone-else")
+            error = "principal does not match"
+        else:
+            monkeypatch.setattr("mimir._deepagents_subagent_auth.is_delegated_execution", lambda: True)
+            state.revoke_checkout_lease(lease)
+            auth = replace(auth, repo_review_state=state)
+            error = "only the parent turn"
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
+    with pytest.raises(repository.ToolPolicyRefusal, match=error):
+        repository.repo_checkout.func(
+            scope.canonical_repo, pull_request, runtime=SimpleNamespace(context=auth),
+            from_published_head=True,
+        )
+    assert lease.path.is_dir()
+    assert not repository.list_pr_lease_recovery(lease.lease_root)
+
+
+@pytest.mark.parametrize("boundary,guard,mutant", [
+    ("principal", 'if from_published_head and scope.principal != getattr(context, "canonical_principal", None):',
+     "if False:"),
+    ("delegate", "if from_published_head:\n            raise ToolPolicyRefusal(",
+     "if False:\n            raise ToolPolicyRefusal("),
+])
+def test_checkout_abandon_scope_guard_mutation(tmp_path, monkeypatch, boundary, guard, mutant):
+    import inspect
+
+    original = repository.checkout_scoped_pr
+    source = inspect.getsource(original)
+    assert guard in source
+    monkeypatch.setattr(repository, "checkout_scoped_pr", original)
+    exec("from __future__ import annotations\n" + source.replace(guard, mutant, 1), vars(repository))
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary)
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("operation", ["repo_checkout", "repo_status"])
 @pytest.mark.parametrize("expiry_point", [None, "handler", "classification", "label_merge"])
@@ -3204,7 +3587,10 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
         'echo "${MIMIR_PLUGINS-unset}"\n'
     )
     cargo = binaries / "cargo"
-    cargo.write_text('#!/bin/sh\ntest -f tests/mcp/node_modules/ajv || exit 43\necho tests-ok\n')
+    cargo.write_text(
+        '#!/bin/sh\ntest -f tests/mcp/node_modules/ajv || exit 43\n'
+        'echo "        PASS [   0.001s] fixture::native_records native_records" >&2\n'
+    )
     for executable in (npm, cargo):
         executable.chmod(0o755)
     monkeypatch.setattr(repository, "_PATH", f"{binaries}:{repository._PATH}")
@@ -3304,6 +3690,8 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
     assert result.ok and result.code == "tests_passed" and result.suite == "focused"
     assert [step["name"] for step in result.setup] == ["node", "ready"]
     assert [leg["name"] for leg in result.legs] == ["core", "second"]
+    assert result.command == expected_leg
+    assert [leg["command"] for leg in result.legs] == [expected_leg, expected_leg]
     assert result.setup[0]["stdout"] == "cultivate\n"
     assert not (root / "tests/mcp/node_modules").exists()
     assert not issued[0].exists()
@@ -3402,6 +3790,8 @@ async def test_repo_test_setup_has_own_timeout_budget(tmp_path, monkeypatch, ela
     assert len(set(workers)) == 3
     assert [step["name"] for step in result.setup] == ["node"]
     assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
+    assert [leg["command"] for leg in result.legs] == [argv[10:] for argv in commands[1:]]
+    assert result.command == commands[-1][10:]
 
 
 @pytest.mark.asyncio
@@ -3478,6 +3868,8 @@ async def test_repo_test_setup_command_suite_background_completion(tmp_path, mon
     assert state.full_tested_head == (state.git_expected_head if passed else None)
     assert len(job.record["workers"]) == (1 if setup_exit else 2)
     assert len(result["legs"]) == (0 if setup_exit else 1)
+    if not setup_exit:
+        assert result["command"] == result["legs"][0]["command"] == ["/usr/bin/true", "--lane", "checks"]
 
 
 @pytest.mark.asyncio
@@ -3515,7 +3907,7 @@ async def test_repo_test_missing_setup_cannot_supply_full_suite_evidence(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
+@pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py", "tests/test_related.py")])
 async def test_repo_test_legs_process_env_and_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selectors: tuple[str, ...],
 ) -> None:
@@ -3529,11 +3921,13 @@ async def test_repo_test_legs_process_env_and_selectors(
     script.chmod(0o755)
     (root / "tests").mkdir()
     (root / "tests/test_changed.py").write_text("def test_changed(): pass\n")
+    (root / "tests/test_related.py").write_text("def test_related(): pass\n")
     (root / "plugins/cultivate/tests").mkdir(parents=True)
     home = tmp_path / "home"
     _configure_test_suites(home, state, test_suites=_two_leg_suites("./tools/verify"))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_PLUGINS", "ambient")
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
     calls = []
 
     async def runner(argv, capability, environment, projections, **kwargs):
@@ -3549,11 +3943,44 @@ async def test_repo_test_legs_process_env_and_selectors(
     expected = selectors or ()
     assert calls[0] == ("./tools/verify", *expected)
     assert calls[1] == ("./tools/verify", *(selectors or ("tests", "plugins/cultivate/tests")))
+    assert result.command == calls[1]
+    assert [leg["command"] for leg in result.legs] == calls
+    assert result.command_args_omitted == 0
+    assert [leg["command_args_omitted"] for leg in result.legs] == [0, 0]
     assert result.legs[0]["stdout"] == f"unset|{' '.join(expected)}\n"
     assert result.legs[1]["stdout"] == (
         f"cultivate|{' '.join(selectors or ('tests', 'plugins/cultivate/tests'))}\n"
     )
     assert state.full_tested_head == (state.git_expected_head if not selectors else None)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_command_reports_omitted_selector_arguments(tmp_path, monkeypatch):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=False)
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
+    selectors = tuple(f"tests/test_{index:02d}_{'x' * 210}.py" for index in range(16))
+    for selector in selectors:
+        (state.checkout_lease.path / selector).touch()
+    calls = []
+
+    async def runner(argv, *args, **kwargs):
+        calls.append(argv)
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute(selectors)
+    executed = ("/usr/bin/true", *selectors)
+    assert result.ok and calls == [executed, executed]
+    assert 1 < len(result.command) < len(executed)
+    assert result.command == executed[:len(result.command)]
+    assert len(json.dumps(result.command[1:])) <= repository._RETURN_TEST_SELECTOR_ARG_BYTES
+    assert result.command_args_omitted == len(executed) - len(result.command)
+    for leg in result.legs:
+        assert leg["command"] == result.command
+        assert leg["command_args_omitted"] == result.command_args_omitted
 
 
 @pytest.mark.asyncio
@@ -3565,6 +3992,7 @@ async def test_repo_test_legs_stop_at_first_failure(tmp_path: Path, monkeypatch:
     _configure_test_suites(home, state, test_suites=_two_leg_suites("/usr/bin/false"))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     (state.checkout_lease.path / "tests").mkdir()
+    (state.checkout_lease.path / "tests/test_changed.py").touch()
     (state.checkout_lease.path / "plugins/cultivate/tests").mkdir(parents=True)
     calls = []
 
@@ -3574,10 +4002,12 @@ async def test_repo_test_legs_stop_at_first_failure(tmp_path: Path, monkeypatch:
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
-    ).execute()
+    ).execute(("tests/test_changed.py",))
     assert result.code == "tests_failed" and result.failed_leg == "core"
     assert [leg["name"] for leg in result.legs] == ["core"]
-    assert len(calls) == 1 and state.full_tested_head is None
+    assert calls == [("/usr/bin/false", "tests/test_changed.py")]
+    assert result.command == result.legs[0]["command"] == calls[0]
+    assert state.full_tested_head is None
 
 
 @pytest.mark.asyncio
@@ -3617,6 +4047,13 @@ async def test_repo_test_legs_share_timeout_budget(
     assert result.failed_leg == "cultivate"
     assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
     assert [leg["timed_out"] for leg in result.legs] == [False, True]
+    if first_elapsed == 6.0:
+        assert result.command == result.legs[1]["command"] == (
+            "/usr/bin/true", "tests", "plugins/cultivate/tests",
+        )
+    else:
+        assert result.legs[1]["command"] == ()
+        assert result.command == result.legs[0]["command"] == ("/usr/bin/true",)
     assert state.full_tested_head is None
 
 
@@ -3819,7 +4256,9 @@ async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occu
                 observed.set()
             await release.wait()
             assert kwargs["timeout_s"] > 0
-            return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+            return CollectedExecutionResult(
+                0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+            )
         return run
 
     def checkpoint(**updates):
@@ -3889,7 +4328,9 @@ async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypa
 
     async def run(*args, **kwargs):
         entered.set()
-        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        return CollectedExecutionResult(
+            0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+        )
 
     def checkpoint(**updates):
         if updates.get("state") == "queued":
@@ -3936,7 +4377,9 @@ async def test_repo_test_local_queue_excluded_from_suite_timeout(tmp_path, monke
     async def runner(*args, timeout_s, **kwargs):
         timeouts.append(timeout_s)
         now[0] += 1
-        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        return CollectedExecutionResult(
+            0, b"", b"        PASS [   0.001s] fixture::core works\n", False, False, 0, 0,
+        )
 
     executor = repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory, timeout=7,
@@ -4395,8 +4838,10 @@ async def test_repo_test_oom_diagnostic(tmp_path, monkeypatch, memory_events, co
     async def runner(*args, **kwargs):
         if counter == "increased":
             memory_events.write_text("oom_kill 5\n")
-        return CollectedExecutionResult(exit_code, b"", b"sccache rustc (exit status: 254)",
-                                        False, False, 0, 0)
+        stderr = b"sccache rustc (exit status: 254)\n"
+        if exit_code == 0:
+            stderr += b"        PASS [   0.001s] fixture::core works\n"
+        return CollectedExecutionResult(exit_code, b"", stderr, False, False, 0, 0)
 
     if counter == "missing":
         memory_events.unlink()
@@ -4646,6 +5091,8 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         calls.append(dict(environment))
         stderr = (_lease_start(kwargs["identifier"], repository.time.monotonic())
                   if argv[0] == "sh" else b"")
+        if argv[1:3] == ("nextest", "run"):
+            stderr += b"        PASS [   0.001s] fixture::core works\n"
         return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
 
     result = await repository.RepoProjectTests(
@@ -4991,9 +5438,13 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     async def runner(argv, capability, env, projections, **kwargs):
         calls.append((argv, env))
         leased = argv[0] == 'sh'
+        stderr = (
+            _lease_start(kwargs['identifier'], repository.time.monotonic()) if leased else
+            b'        PASS [   0.001s] fixture::native_records native_records\n'
+            b'        PASS [   0.001s] fixture::other other\n'
+        )
         return CollectedExecutionResult(
-            0, b'ok', _lease_start(kwargs['identifier'], repository.time.monotonic()) if leased else b'',
-            False, False, 0, 0,
+            0, b'ok', stderr, False, False, 0, 0,
         )
 
     result = await repository.RepoProjectTests(
@@ -5008,6 +5459,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
             expected_filter += ' | (package(=fixture) & kind(test) & binary(=other))'
         assert argv == (str(cargo), 'nextest', 'run', '--locked', '-p', 'fixture', '-E', expected_filter)
         assert not any(key.startswith('MIMIR_HEAVY_') for key in env)
+        assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
     else:
         assert argv[:2] == ('sh', './scripts/heavy_run.sh')
         expected = ('./tools/verify',) if selection == 'default' else (
@@ -5028,6 +5480,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('tests/native_records.rs::native_records', '(package(=fixture) & kind(test) & binary(=native_records) & test(=native_records))'),
     ('src/records.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/records.rs::tests::works', '(package(=fixture) & kind(lib) & test(=records::tests::works))'),
+    ('src/records.rs::records::tests::works', '(package(=fixture) & kind(lib) & test(=records::tests::works))'),
     ('src/records/mod.rs', '(package(=fixture) & kind(lib) & test(/^records::/))'),
     ('src/lib.rs', '(package(=fixture) & kind(lib))'),
     ('src/lib.rs::native_records::borrowed_witness_tests::checksum', '(package(=fixture) & kind(lib) & test(=native_records::borrowed_witness_tests::checksum))'),
@@ -5036,8 +5489,11 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('tests/core/nested/deep.rs', '(package(=fixture) & kind(test) & binary(=core))'),
     ('tests/core/main.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=works))'),
     ('tests/core/architecture_view.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'),
+    ('tests/core/architecture_view.rs::architecture_view::works', '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'),
     ('tests/core/nested/mod.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::works))'),
     ('tests/core/nested/deep.rs::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::works))'),
+    ('tests/core/nested/deep.rs::nested::deep::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::works))'),
+    ('tests/core/nested/deep.rs::inner::works', '(package(=fixture) & kind(test) & binary(=core) & test(=nested::deep::inner::works))'),
     ('src/main.rs', '(package(=fixture) & kind(bin) & binary(=fixture))'),
     ('src/main.rs::tests::works', '(package(=fixture) & kind(bin) & binary(=fixture) & test(=tests::works))'),
     ('src/bin/tool.rs', '(package(=fixture) & kind(bin) & binary(=tool))'),
@@ -5045,6 +5501,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     ('src/bin/worker/main.rs', '(package(=fixture) & kind(bin) & binary(=worker))'),
     ('src/bin/worker/main.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=works))'),
     ('src/bin/worker/nested.rs::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=nested::works))'),
+    ('src/bin/worker/nested.rs::nested::works', '(package(=fixture) & kind(bin) & binary(=worker) & test(=nested::works))'),
     ('crates/dir-name/tests/native_records.rs', '(package(=actual-package) & kind(test) & binary(=native_records))'),
     ('crates/dir-name/src/records.rs::works', '(package(=actual-package) & kind(lib) & test(=records::works))'),
     ('crates/dir-name/src/main.rs', '(package(=actual-package) & kind(bin) & binary(=actual-package))'),
@@ -5130,19 +5587,15 @@ def test_nextest_target_declarations_only_affect_selected_kind(
         if allowed:
             assert repository._nextest_selector_arguments(tmp_path, (selector,)) == ('-p', 'fixture', '-E', expression)
         else:
-            widened = []
-            assert repository._nextest_selector_arguments(
-                tmp_path, (selector,), widened_files=widened,
-            ) == ('-p', 'fixture')
-            assert widened == [selector.partition('::')[0]]
+            with pytest.raises(repository.ProjectTestRefusal, match=re.escape(selector)):
+                repository._nextest_selector_arguments(tmp_path, (selector,))
 
 
 @pytest.mark.parametrize('selector', [
     'tests/nested/helpers.rs', 'src/bin/missing/helpers.rs', 'examples/demo.rs',
-    'tests/native.rs::bad-name', 'tests/native.rs::foo)|all(',
-    'src/bad-name.rs', 'src/lib.rs::', 'src/nested/lib.rs', 'src/nested/main.rs',
+    'src/bad-name.rs', 'src/nested/lib.rs', 'src/nested/main.rs',
     'src/nested/bin/mod.rs', 'README.md',
-    'tests/bad-name.rs', 'tests/core/bad-name.rs::works',
+    'tests/bad-name.rs', 'tests/core/bad-name.rs',
     'tests/bad-name/main.rs', 'src/bin/bad+name.rs',
 ])
 def test_nextest_unmappable_selector_widens(tmp_path, selector):
@@ -5154,11 +5607,23 @@ def test_nextest_unmappable_selector_widens(tmp_path, selector):
     assert widened == [selector.partition('::')[0]]
 
 
+@pytest.mark.parametrize('selector', [
+    'tests/native.rs::bad-name', 'tests/native.rs::foo)|all(',
+    'src/lib.rs::', 'tests/core/bad-name.rs::works', 'custom.rs::works',
+])
+def test_nextest_unmappable_node_selector_is_named_and_refused(tmp_path, selector):
+    _nextest_fixture(tmp_path)
+    with pytest.raises(repository.ProjectTestRefusal, match=re.escape(selector)) as refusal:
+        repository._nextest_selector_arguments(tmp_path, (selector,))
+    assert refusal.value.code == 'test_selector_invalid'
+    assert not refusal.value.execution_started
+
+
 @pytest.mark.parametrize('declaration,selector', [
     ('autotests = false\n', 'tests/core/main.rs'),
     ('[[test]]\nname = "core"\npath = "custom.rs"\n', 'tests/core/architecture_view.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/main.rs"\n', 'tests/core/main.rs'),
-    ('[[test]]\nname = "renamed"\npath = "./tests/core/main.rs"\n', 'tests/core/nested/deep.rs::works'),
+    ('[[test]]\nname = "renamed"\npath = "./tests/core/main.rs"\n', 'tests/core/nested/deep.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/main.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/../core/main.rs"\n', 'tests/core/nested/deep.rs'),
     ('[[test]]\nname = "renamed"\npath = "tests/core/architecture_view.rs"\n', 'tests/core/architecture_view.rs'),
@@ -5233,8 +5698,8 @@ def test_nextest_multiple_widened_packages_list_each_file_once(tmp_path):
     _nextest_fixture(tmp_path / 'components/member', name='member')
     widened = []
     assert repository._nextest_selector_arguments(
-        tmp_path, ('custom.rs::first', 'components/member/custom.rs', 'other.rs',
-                   'custom.rs::second', 'tests/core/main.rs'), widened_files=widened,
+        tmp_path, ('custom.rs', 'components/member/custom.rs', 'other.rs',
+                   'custom.rs', 'tests/core/main.rs'), widened_files=widened,
     ) == ('-p', 'fixture', '-p', 'member')
     assert widened == ['custom.rs', 'components/member/custom.rs', 'other.rs']
 
@@ -5273,7 +5738,7 @@ def test_nextest_target_root_must_be_conventional_file(tmp_path, target, selecto
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout'])
+@pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout', 'missing'])
 @pytest.mark.parametrize('same_package', [False, True])
 async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, outcome, same_package):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -5299,9 +5764,13 @@ async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, 
 
     async def runner(argv, *args, **kwargs):
         calls.append(argv)
+        name = b'different_test' if outcome == 'missing' else b'works'
+        passed = b'        PASS [   0.001s] fixture::core ' + name + b'\n'
+        if not same_package:
+            passed += b'        PASS [   0.001s] member::custom works\n'
         return CollectedExecutionResult(
             None if outcome == 'timeout' else int(outcome == 'fail'),
-            b'worker output', b'worker error', outcome == 'timeout', False, 0, 0)
+            b'worker output', passed + b'worker error', outcome == 'timeout', False, 0, 0)
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
@@ -5315,6 +5784,10 @@ async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, 
             '-p', 'fixture', '-p', 'member', '-E',
             '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))')
     assert result.ok is (outcome == 'pass')
+    if outcome == 'missing':
+        assert result.code == 'test_selector_matched_nothing'
+        assert 'tests/core/main.rs::works' in result.hint
+        assert custom not in result.hint
     assert f'Rust selectors widened to whole-package scope: {custom}\n' in result.stderr
     assert custom in result.legs[0]['stderr']
     assert 'worker error' in result.stderr
@@ -5393,12 +5866,133 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch, selector, de
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ).execute((selector,))
     assert not result.ok and result.returncode == 4
-    assert result.code == 'tests_failed'
+    assert result.code == 'test_selector_matched_nothing'
     assert 'No tests matched the selectors' in result.stderr
+    assert selector in result.stderr
     assert ('derived module path matched no tests' in result.stderr) is derived
     if derived:
         assert 'src/lib.rs::<module::path::test_name>' in result.stderr
         assert 'failing test names CI reports' in result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('integration_node,runs', [
+    ('architecture_view::works', True),
+    ('works', True),
+    ('architecture_view::works', False),
+])
+async def test_nextest_checks_each_selector_in_the_union(tmp_path, monkeypatch, integration_node, runs):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    library = 'src/lib.rs::architecture_view::works'
+    integration = 'tests/core/architecture_view.rs::' + integration_node
+    calls = []
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        calls.append(argv)
+        assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
+        assert argv[argv.index('-E') + 1] == (
+            '(package(=fixture) & kind(lib) & test(=architecture_view::works)) | '
+            '(package(=fixture) & kind(test) & binary(=core) & test(=architecture_view::works))'
+        )
+        # A matching lib test cannot stand in for a skipped integration test
+        # with the same name in a different target.
+        stderr = b'        PASS [   0.001s] fixture architecture_view::works\n'
+        if runs:
+            stderr += b'  TRY 2 PASS [   0.001s] (  2/2) fixture::core architecture_view::works\n'
+        else:
+            stderr += b'        SKIP [          ] fixture::core architecture_view::works\n'
+        return CollectedExecutionResult(0, b'', stderr, False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((library, integration))
+    assert result.returncode == 0
+    assert result.ok is runs
+    assert result.command == calls[-1]
+    assert [leg['command'] for leg in result.legs] == calls
+    if runs:
+        assert result.code == 'tests_passed'
+    else:
+        assert result.code == 'test_selector_matched_nothing'
+        assert result.failed_leg == 'first'
+        assert integration in result.hint and library not in result.hint
+        assert len(result.legs) == 1
+    assert not result.full_suite_evidence
+
+
+@pytest.fixture
+def nextest_match_state(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mimir_cultivate.worklink import jobs
+
+    state = _focused_compile_fixture(tmp_path, monkeypatch)
+    # These tests exercise selector attribution, not the scheduler daemon.
+    monkeypatch.setattr(jobs, 'LocalJobSlot', lambda _key, _tier: SimpleNamespace(
+        acquire=AsyncMock(), close=lambda: None,
+    ))
+    return state
+
+
+@pytest.mark.asyncio
+async def test_nextest_widened_selector_requires_pass_from_its_package(nextest_match_state):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = nextest_match_state
+    root = state.checkout_lease.path
+    member = root / 'crates/member'
+    _nextest_fixture(member, name='member', declaration='[[test]]\nname = "custom"\npath = "custom.rs"\n')
+    with (root / 'Cargo.toml').open('a') as manifest:
+        manifest.write('[workspace]\nmembers = ["crates/member"]\n')
+    (member / 'custom.rs').write_text('')
+    matched = 'tests/core.rs'
+    unmatched = 'crates/member/custom.rs'
+
+    async def runner(argv, *args, **kwargs):
+        assert argv[4:] == (
+            '-p', 'fixture', '-p', 'member', '-E',
+            '(package(=fixture) & kind(test) & binary(=core)) | (package(=member))',
+        )
+        return CollectedExecutionResult(
+            0, b'', b'        PASS [   0.001s] fixture::core works\n', False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((matched, unmatched))
+    assert result.returncode == 0 and not result.ok
+    assert result.code == 'test_selector_matched_nothing'
+    assert result.hint == f'No tests matched the selectors: {unmatched}'
+
+
+@pytest.mark.asyncio
+async def test_nextest_file_only_selector_requires_pass_from_its_module(nextest_match_state):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = nextest_match_state
+    matched = 'src/lib.rs::foo::other::works'
+    unmatched = 'src/foo/bar.rs'
+    module = state.checkout_lease.path / unmatched
+    module.parent.mkdir()
+    module.write_text('')
+
+    async def runner(argv, *args, **kwargs):
+        assert argv[4:] == (
+            '-p', 'fixture', '-E',
+            '(package(=fixture) & kind(lib) & test(=foo::other::works)) | '
+            '(package(=fixture) & kind(lib) & test(/^foo::bar::/))',
+        )
+        return CollectedExecutionResult(
+            0, b'', b'        PASS [   0.001s] fixture foo::other::works\n', False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((matched, unmatched))
+    assert result.returncode == 0 and not result.ok
+    assert result.code == 'test_selector_matched_nothing'
+    assert result.hint == f'No tests matched the selectors: {unmatched}'
 
 
 @pytest.mark.asyncio
@@ -5481,6 +6075,7 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         'src/lib.rs::native_records::borrowed_witness_tests::checksum',
         'crates/member/tests/native_records.rs', 'crates/member/src/records.rs::selected',
         'tests/core/main.rs::selected', 'tests/core/architecture_view.rs::selected',
+        'tests/core/architecture_view.rs::architecture_view::selected',
         'tests/core/nested/deep.rs::selected', 'src/main.rs', 'src/bin/plain.rs',
         'src/bin/worker/main.rs::selected', 'src/bin/worker/nested.rs::selected',
     ):
@@ -5508,8 +6103,14 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
         assert '3 tests run: 3 passed' in output, output
         assert 'unselected' not in output, output
     result = await executor.execute(('tests/native_records.rs::missing',), suite='focused')
-    assert not result.ok and result.returncode == 4
+    assert not result.ok and result.returncode == 4 and result.code == 'test_selector_matched_nothing'
     assert 'No tests matched the selectors' in result.stderr
+    matched = 'src/lib.rs::native_records::borrowed_witness_tests::checksum'
+    missing = 'tests/core/architecture_view.rs::architecture_view::missing'
+    result = await executor.execute((matched, missing), suite='focused')
+    assert not result.ok and result.returncode == 0 and result.code == 'test_selector_matched_nothing'
+    assert '1 test run: 1 passed' in result.stderr
+    assert missing in result.hint and matched not in result.hint
     result = await executor.execute(('src/native_records_borrowed_witness_tests.rs',), suite='focused')
     assert not result.ok and result.returncode == 4
     assert 'derived module path matched no tests' in result.stderr
@@ -7630,6 +8231,7 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
     from unittest.mock import AsyncMock
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     delivered = AsyncMock(return_value=True)
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", delivered)
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
@@ -7652,7 +8254,7 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     queued = await repository.repo_test.coroutine(
-        state.repo, state.pr_number,
+        state.repo, state.pr_number, ("tests/test_changed.py",),
         runtime=SimpleNamespace(context=replace(_untainted_ifc_auth(), channel_id="repo-test-outcome")),
     )
     await registry.jobs[queued["job_id"]].task
@@ -7663,6 +8265,9 @@ async def test_repo_test_async_completion_preserves_refusal_and_failure_nodes(tm
         assert result["code"] == "repo_test_lease_wait_timeout"
     else:
         assert result["code"] == "tests_failed"
+        assert result["command"] == result["legs"][0]["command"] == [
+            "/usr/bin/true", "tests/test_changed.py",
+        ]
         assert result["legs"][0]["failing_node_ids"] == ["tests/test_changed.py::test_changed"]
         assert result["failing_node_ids"] == ["tests/test_changed.py::test_changed"]
 

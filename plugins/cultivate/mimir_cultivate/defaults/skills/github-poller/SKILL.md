@@ -270,9 +270,18 @@ For each repo in `GITHUB_REPOS`:
   requirement below is unchanged.
 - **Mergeability of your own PRs** — GitHub's per-PR `mergeable` result is
   reconciled with the declared base/head comparison. A clean branch behind its
-  base emits `pr_mergeability_rebase`, which uses the existing scoped checkout,
-  merges the event's exact declared base with `repo_merge`, runs tests, and
-  pushes with a lease against the observed head, without rewriting history.
+  base emits `pr_mergeability_rebase` only when strict required status checks
+  apply to the base branch, or the repository sets `base_update: always` in
+  `repositories.yaml`. GitHub can hide classic branch protection from non-admin
+  tokens. A null or forbidden classic rule is unknown, but readable strict
+  ruleset checks still authorize an update. If strict checks cannot be established
+  and protection is unknown, record `branch_protection_unavailable` without
+  starting a turn or charging its retry budget. Repositories that require updates
+  but hide their classic rule can explicitly opt in with `base_update: always`.
+  Use the scoped checkout to merge the event's exact declared base with
+  `repo_merge`, run tests, and push with a lease against the observed head.
+  An unpublished mechanical merge is archived as `superseded` and can be
+  restored explicitly; ordinary checkout starts at the published head.
   Once a conflict is observed, its routing and retry budget remain latched to
   that head across base moves and temporary clean/blocked snapshots until the
   head changes; do not retry it as a clean behind-base update.

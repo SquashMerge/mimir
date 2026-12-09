@@ -12,7 +12,7 @@ import hashlib
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Iterable, Mapping
+from typing import Annotated, Any, AsyncIterator, Iterable, Literal, Mapping
 
 import yaml
 
@@ -70,6 +70,7 @@ class RepositoryConfig:
     format_env: tuple[tuple[str, str], ...] = ()
     test_timeout_s: int | None = None
     build_output_dirs: tuple[str, ...] = ("target", "node_modules")
+    base_update: Literal["required", "always"] = "required"
 
 
 @dataclass(frozen=True)
@@ -416,6 +417,9 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         auto_review = item.get("auto_review", "all")
         if type(auto_review) is not str or auto_review not in ("all", "requested-only"):
             raise ValueError(f"{label}.auto_review must be 'all' or 'requested-only'")
+        base_update = item.get("base_update", "required")
+        if type(base_update) is not str or base_update not in ("required", "always"):
+            raise ValueError(f"{label}.base_update must be 'required' or 'always'")
         worklink_base = (
             _parse_absolute_root(item["worklink_base"], f"{label}.worklink_base")
             if "worklink_base" in item else None
@@ -423,7 +427,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
         from .worklink.build_outputs import validate_build_output_dirs
 
         build_output_dirs = validate_build_output_dirs(item.get("build_output_dirs", ["target", "node_modules"]))
-        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
+        if set(item) - {"slug", "root", "mode", "origin", "base_branch", "test_command", "test_timeout_s", "test_suites", "worklink_base", "review_tests", "auto_review", "base_update", "worklink_gate", "quick_gate_command", "format_command", "format_env", "build_output_dirs"}:
             raise ValueError(f"{label} contains unknown fields")
         if slug in slugs:
             raise ValueError(f"duplicate repository slug: {slug}")
@@ -444,6 +448,7 @@ def _parse_repositories(value: Any) -> tuple[RepositoryConfig, ...]:
                 worklink_base=worklink_base,
                 review_tests=review_tests,
                 auto_review=auto_review,
+                base_update=base_update,
                 worklink_gate=worklink_gate,
                 quick_gate_command=quick_gate_command,
                 format_command=format_command,
@@ -1177,6 +1182,8 @@ class PRCheckoutLease:
     review_only: bool = False
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
+    # An explicit restore can select a previously superseded candidate.
+    explicit_restore_head: str | None = None
 
     def recovery_checkout_state(self, scope: RepoPRActionScope) -> tuple[str, str] | None:
         return recovery_checkout_state(self, scope)
@@ -1404,6 +1411,7 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "last_turn_id": lease.last_turn_id,
         "review_only": lease.review_only,
         "action_scope": _scope_metadata(lease.action_scope),
+        "explicit_restore_head": lease.explicit_restore_head,
     }
 
 
@@ -1814,6 +1822,7 @@ def _recover_pr_checkout_lease_unlocked(
             action_scope=replace(scope),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
             review_only=_review_only_scope(scope),
+            explicit_restore_head=_recorded_explicit_restore_head(raw),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease recovery metadata is invalid") from exc
@@ -1931,6 +1940,7 @@ def _lease_from_recorded_metadata(path: Path, root: Path) -> PRCheckoutLease:
             action_scope=_recorded_action_scope(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
             review_only=raw.get("review_only") is True,
+            explicit_restore_head=_recorded_explicit_restore_head(raw),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("PR checkout lease reclamation metadata is invalid") from exc
@@ -2202,7 +2212,9 @@ def _bundle_digest(bundle: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runner) -> None:
+def _record_reclaimed_bundle(
+    lease: PRCheckoutLease, bundle: Path, runner: Runner, *, superseded_by: str | None = None,
+) -> None:
     """Bind verified reclaim output to this home before deleting its source."""
     refs = dict(
         (ref, sha.lower()) for sha, ref in (
@@ -2232,7 +2244,8 @@ def _record_reclaimed_bundle(lease: PRCheckoutLease, bundle: Path, runner: Runne
         "sha256": _bundle_digest(bundle), "lease": _metadata(lease),
         "branch": branch, "head": head, "published_head": refs.get(PUBLISHED_HEAD_REF),
         "created_at": datetime.now(UTC).isoformat(),
-        "consumed": False, "wake_pending": True,
+        "consumed": False, "wake_pending": superseded_by is None,
+        **({"superseded_by": superseded_by} if superseded_by else {}),
     })
 
 
@@ -2437,6 +2450,22 @@ def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bo
     )
 
 
+def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
+    return {
+        "canonical_repo": scope.canonical_repo,
+        "canonical_origin": scope.canonical_origin,
+        "source_root": str(Path(scope.canonical_root).resolve(strict=True)),
+        "owner": scope.principal,
+        "pr_number": scope.pr_number,
+        "destination_ref": scope.destination_ref,
+    }
+
+
+def _recorded_explicit_restore_head(raw: dict[str, Any]) -> str | None:
+    head = raw.get("explicit_restore_head")
+    return head if isinstance(head, str) and _SHA_RE.fullmatch(head) else None
+
+
 def _restore_reclaimed_bundles(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *,
     review_state: RepoReviewState | None, runner: Runner,
@@ -2478,12 +2507,7 @@ def _restore_reclaimed_bundles(
             review_state.checkout_recovery_notices.append(notice)
         _report_retained_candidates("recovery_bundle_stranded", scope, [], **notice)
 
-    expected = {
-        "canonical_repo": scope.canonical_repo,
-        "canonical_origin": scope.canonical_origin, "owner": scope.principal,
-        "source_root": str(Path(scope.canonical_root).resolve(strict=True)),
-        "pr_number": scope.pr_number, "destination_ref": scope.destination_ref,
-    }
+    expected = _recovery_identity(scope)
     for bundle in sorted(recovery.glob("*.bundle")):
         if bundle_id is not None and bundle.stem != bundle_id:
             continue
@@ -2565,6 +2589,11 @@ def _restore_reclaimed_bundles(
                 stranded(bundle, record, "work_not_descendant")
             elif record["head"] == published:
                 stranded(bundle, record, "no_unpublished_commits")
+            elif (bundle_id is None and
+                  not bundle.with_suffix(".worktree.tar.gz").exists() and
+                  _recorded_explicit_restore_head(record["lease"]) != record["head"] and
+                  _maintenance_only_merge(lease.path, prior, record["head"], record["published_head"])):
+                _supersede_recovery_bundle(bundle, record, _MAINTENANCE_SUPERSEDED)
             elif not ancestor(current, record["head"]):
                 stranded(bundle, record, "lease_head_not_ancestor")
             elif not scope_matches:
@@ -2617,6 +2646,10 @@ def _restore_reclaimed_bundles(
     candidate = replace(
         lease, head_sha=record["head"], recovered=True,
         lineage=_recorded_lineage(record["lease"]),
+        explicit_restore_head=(
+            record["head"] if bundle_id is not None and record.get("superseded_by")
+            else _recorded_explicit_restore_head(record["lease"])
+        ),
     )
     if record["lease"].get("base_sha") != lease.base_sha:
         # Keep the base whose commits were excluded from producing-turn lineage.
@@ -2914,6 +2947,244 @@ def restore_pr_lease_recovery(
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _supersede_recovery_bundle(bundle: Path, record: dict[str, Any], reason: str) -> None:
+    _write_recovery_record(bundle.with_suffix(".json"), {
+        **record, "superseded_by": reason, "wake_pending": False, "consumed": False,
+    })
+
+
+_MAINTENANCE_EVENT = "pr_mergeability_rebase"
+_MAINTENANCE_SUPERSEDED = "unpublished base update"
+
+
+def _maintenance_only_merge(
+    path: Path, scope: RepoPRActionScope | None, head: str, published: str | None,
+) -> bool:
+    """Prove the candidate is exactly the mechanical merge of the scoped heads."""
+    if (scope is None or scope.event_type != _MAINTENANCE_EVENT
+            or published != scope.observed_head_sha.lower()):
+        return False
+    base = scope.observed_base_sha.lower()
+    if not all(_SHA_RE.fullmatch(sha) for sha in (head, published, base)):
+        return False
+    # Parents alone cannot distinguish a mechanical merge from one with manual
+    # edits. Replay without checkout-local config, attributes overrides or refs.
+    import tempfile
+
+    objects = path / ".git" / "objects"
+    if objects.resolve() != objects or not objects.is_dir():
+        return False
+    with tempfile.TemporaryDirectory(prefix=".pr-merge-proof-", dir=path.parent) as scratch:
+        initialized = hardened_git_command(Path(scratch), ("init", "--bare", "--template="))
+        if initialized.returncode != 0:
+            return False
+        # Quoting keeps Git from treating a colon in this path as a separator.
+        env = {
+            **_sanitized_git_env(),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": json.dumps(str(objects), ensure_ascii=False),
+        }
+
+        def inspect_git(*args: str) -> str:
+            result = _bounded_subprocess_runner(
+                (str(_DEFAULT_GIT), "-C", scratch, *args), env=env,
+                timeout=_DEFAULT_TIMEOUT_SECONDS, output_limit=_DEFAULT_OUTPUT_BYTES,
+            )
+            return "" if result.returncode or result.timed_out or result.output_limited else result.stdout.strip()
+
+        lines = inspect_git("show", "-s", "--format=%P%n%T", head).splitlines()
+        return (
+            len(lines) == 2
+            and lines[0].split() == [published, base]
+            and inspect_git("merge-tree", "--write-tree", published, base) == lines[1]
+        )
+
+
+def _supersede_maintenance_checkout(
+    lease: PRCheckoutLease, *, runner: Runner, attached: bool = False,
+) -> dict[str, str] | None:
+    """Retire one abandoned checkout under the lease-root lock."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    scope = lease.action_scope
+    if (scope is None or scope.event_type != _MAINTENANCE_EVENT
+            or lease.head_sha == scope.observed_head_sha or _pending_pr_checkout_job(lease)
+            or (not attached and lease.path in active_pr_checkout_lease_paths())):
+        return None
+    git = ["git", "-C", str(lease.path)]
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"],
+                "maintenance checkout HEAD unavailable")
+    published = runner([*git, "rev-parse", "--verify", f"{PUBLISHED_HEAD_REF}^{{commit}}"])
+    if published.returncode != 0 or head != lease.head_sha or head == lease.explicit_restore_head:
+        return None
+    if not _maintenance_only_merge(lease.path, scope, head, published.stdout.strip()):
+        return None
+    if (interrupted_pr_checkout(lease, scope, runner=runner) is not None
+            or _run(runner, [*git, "status", "--porcelain=v1", "--untracked-files=all"],
+                    "maintenance checkout status unavailable")):
+        return None
+    notice = _archive_superseded_lease(
+        lease, reason=_MAINTENANCE_SUPERSEDED, runner=runner, attached=lease if attached else None,
+    )
+    _release_repo_test_reservation(lease)
+    lease.revoke()
+    return notice
+
+
+def _archive_superseded_lease(
+    lease: PRCheckoutLease, *, reason: str, runner: Runner,
+    attached: PRCheckoutLease | None = None,
+) -> dict[str, str]:
+    """Archive under the recovery directory, outside every live lease scan."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    def assert_retained() -> None:
+        if (lease.path in {path.resolve() for path in active_pr_checkout_lease_paths()}
+                and attached is None):
+            raise RuntimeError("cannot discard a lease attached to a live turn")
+        _assert_pr_checkout_unreserved(lease.canonical_repo, lease.pr_number)
+
+    assert_retained()
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    branch = _retained_branch(lease.path, runner)
+    origin = _run(runner, ["git", "-C", str(lease.path), "config", "--get", "remote.origin.url"],
+                  "retained checkout origin unavailable")
+    if f"refs/heads/{branch}" != lease.destination_ref or origin != lease.canonical_origin:
+        raise RuntimeError("retained checkout Git identity does not match its lease")
+    head = _run(runner, ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
+                "retained checkout HEAD unavailable")
+    # A framework lease can retain its identity across several restarts. Each
+    # archive needs its own name; the checkout itself is moved without edits.
+    archive_lease = replace(lease, recovery_id=uuid.uuid4().hex)
+    bundle = _preserve_checkout_head(archive_lease, head, runner)
+    _record_reclaimed_bundle(archive_lease, bundle, runner, superseded_by=reason)
+    assert_retained()
+    archive = bundle.with_suffix(".checkout")
+    os.rename(lease.path, archive)
+    return {
+        "status": "superseded", "bundle_id": bundle.stem, "head": head, "archive": str(archive),
+        "recovery": f"mimir cultivate pr-lease recovery restore {bundle.stem}",
+    }
+
+
+def discard_pr_lease_recovery(
+    target_id: str, lease_root: Path | None = None, *, runner: Runner = _default_runner,
+) -> dict[str, Any]:
+    """Stop automatic resumption without deleting a bundle or checkout."""
+    from mimir._context import get_current_turn
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", target_id):
+        raise ValueError("invalid recovery bundle or lease id")
+    if lease_root is not None and lease_root.is_symlink():
+        raise RuntimeError("PR checkout lease root may not be a symlink")
+    root = (lease_root.resolve(strict=True) if lease_root is not None
+            else configured_pr_checkout_lease_root())
+    # Run as the lease-root owner so new recovery files remain readable and
+    # writable by the daemon. The operator has the same filesystem authority.
+    owner = root.stat().st_uid
+    if os.getuid() != owner or os.geteuid() != owner or get_current_turn() is not None:
+        raise RuntimeError("run recovery discard as the lease-root owner outside an agent turn")
+    fd = os.open(root, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        bundle = root / _RECOVERY_DIRECTORY / f"{target_id}.bundle"
+        if bundle.parent.is_symlink():
+            raise RuntimeError("PR checkout lease recovery directory may not be a symlink")
+        if bundle.exists() or bundle.is_symlink():
+            record = _read_recovery_record(bundle, root)
+            _supersede_recovery_bundle(bundle, record, "operator discard")
+            return {
+                "status": "superseded", "bundle_id": target_id, "head": record["head"],
+                "recovery": f"mimir cultivate pr-lease recovery restore {target_id}",
+            }
+        path = _safe_lease_path(root, root / target_id, must_exist=True)
+        if _disposition_lease_record(path, root) is None:
+            raise RuntimeError("PR checkout lease disposition metadata is invalid")
+        lease = _lease_from_recorded_metadata(path, root)
+        return _archive_superseded_lease(lease, reason="operator discard", runner=runner)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _disposition_lease_record(path: Path, root: Path) -> dict[str, Any] | None:
+    metadata = path / _METADATA
+    if metadata.is_symlink() or metadata.parent.is_symlink():
+        return None
+    try:
+        raw = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict) and raw.get("path") == str(path) and raw.get("lease_root") == str(root):
+        return raw
+    return None
+
+
+def _checkout_from_published(
+    scope: RepoPRActionScope, root: Path, *, ttl: timedelta, runner: Runner,
+    review_state: RepoReviewState | None, attached: PRCheckoutLease | None,
+) -> PRCheckoutLease:
+    """Start from the verified remote head and supersede this PR's retained work."""
+    expected = _recovery_identity(scope)
+    recovery = root / _RECOVERY_DIRECTORY
+    if recovery.is_symlink():
+        raise RuntimeError("PR checkout lease recovery directory may not be a symlink")
+    leases = []
+    for path in sorted(root.iterdir()):
+        if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
+            continue
+        raw = _disposition_lease_record(path, root)
+        if raw is not None and all(raw.get(key) == value for key, value in expected.items()):
+            leases.append(_lease_from_recorded_metadata(path, root))
+    if attached is not None:
+        assert_live_pr_checkout_lease(attached)
+        if attached.scope_id != scope.scope_id or not any(lease.path == attached.path for lease in leases):
+            raise RuntimeError("attached PR checkout does not match abandonment scope")
+    bundles = []
+    for bundle in sorted(recovery.glob("*.bundle")):
+        try:
+            record = _read_recovery_record(bundle, root)
+        except RuntimeError:
+            continue  # Unverified artifacts are already ineligible for automatic resume.
+        if (not record["consumed"] and not record.get("superseded_by")
+                and all(record["lease"].get(key) == value for key, value in expected.items())):
+            bundles.append((bundle, record))
+
+    # Fetch and verify the exact scoped PR head before changing disposition.
+    fresh = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, ttl=ttl, runner=runner)
+    try:
+        for lease in leases:
+            current = attached if attached is not None and lease.path == attached.path else None
+            notice = _archive_superseded_lease(
+                lease, reason="checkout from published head", runner=runner, attached=current,
+            )
+            if review_state is not None:
+                review_state.checkout_recovery_notices.append(notice)
+        for bundle, record in bundles:
+            _supersede_recovery_bundle(bundle, record, "checkout from published head")
+        if attached is not None:
+            # Framework follow-on grants bind the path and recovery id. The
+            # archived directory is intact, and the fresh tree inherits only
+            # that identity and the original lease timing.
+            replacement = replace(
+                fresh, path=attached.path, recovery_id=attached.recovery_id,
+                created_at=attached.created_at, expires_at=attached.expires_at,
+            )
+            _write_recovery_record(fresh.path / _METADATA, _metadata(replacement))
+            os.rename(fresh.path, replacement.path)
+            attached.revoke()
+            if review_state is not None:
+                review_state.revoke_checkout_lease(attached)
+            fresh = replacement
+    except BaseException:
+        # Only the unused clone can be removed; archived checkouts stay intact.
+        rmtree_missing_ok(fresh.path)
+        raise
+    if review_state is not None:
+        review_state.attach_checkout_lease(fresh)
+        review_state.record_git_head(scope.scope_id, fresh.head_sha)
+    return fresh
 
 
 def _recover_retained_checkout(
@@ -3916,6 +4187,8 @@ def acquire_pr_checkout_lease(
     review_state: RepoReviewState | None = None,
     runner: Runner = _default_runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    from_published_head: bool = False,
+    attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
@@ -3936,7 +4209,14 @@ def acquire_pr_checkout_lease(
     try:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        if from_published_head:
+            lease = _checkout_from_published(
+                scope, root, ttl=ttl, runner=runner, review_state=review_state, attached=attached,
+            )
+            _report_lease_acquired(lease, acquisition="fresh", runner=runner)
+            return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
+        recovery_identity = _recovery_identity(scope)
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
         retained_pr_paths: list[Path] = []
@@ -3987,6 +4267,16 @@ def acquire_pr_checkout_lease(
                         "pr_checkout_lease_retained", scope, [(path, "<unverifiable>")],
                     )
                     continue
+                prior_scope = _recorded_action_scope(raw)
+                if (same_pr and prior_scope is not None and prior_scope.event_type == _MAINTENANCE_EVENT
+                        and all(raw.get(key) == value for key, value in recovery_identity.items())):
+                    retained = _lease_from_recorded_metadata(path, root)
+                    notice = _supersede_maintenance_checkout(retained, runner=runner)
+                    if notice is not None:
+                        if review_state is not None:
+                            review_state.checkout_recovery_notices.append(notice)
+                        retained_pr_paths.remove(path)
+                        continue
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
@@ -4280,6 +4570,7 @@ def cleanup_pr_checkout_lease(
     runner: Runner = _default_runner,
     deleter: Callable[[PRCheckoutLease], None] | None = None,
     before_bundle: Callable[[], None] | None = None,
+    maintenance_only: bool = False,
 ) -> bool:
     """Reclaim a checkout without racing an active repository handler."""
     if lease.lease_root.is_symlink():
@@ -4292,6 +4583,7 @@ def cleanup_pr_checkout_lease(
         return _cleanup_pr_checkout_lease_unlocked(
             lease, base_ref=base_ref, review_state=review_state,
             runner=runner, deleter=deleter, before_bundle=before_bundle,
+            maintenance_only=maintenance_only,
         )
     finally:
         fcntl.flock(directory_fd, fcntl.LOCK_UN)
@@ -4306,6 +4598,7 @@ def _cleanup_pr_checkout_lease_unlocked(
     runner: Runner = _default_runner,
     deleter: Callable[[PRCheckoutLease], None] | None = None,
     before_bundle: Callable[[], None] | None = None,
+    maintenance_only: bool = False,
 ) -> bool:
     """Remove an exact lease, preserving any work not proven published."""
     if not lease.path.exists() and not lease.path.is_symlink():
@@ -4339,6 +4632,25 @@ def _cleanup_pr_checkout_lease_unlocked(
                 f"PR checkout lease cleanup metadata {key} mismatch: "
                 f"expected {value!r}; actual {raw[key]!r}"
             )
+    attached = review_state is not None and review_state.checkout_lease is lease
+    notice = _supersede_maintenance_checkout(lease, runner=runner, attached=attached)
+    if notice is not None:
+        if review_state is not None:
+            review_state.checkout_recovery_notices.append(notice)
+            review_state.revoke_checkout_lease(lease)
+            if maintenance_only:
+                # Re-establish a lease only after the candidate is safely out
+                # of circulation. If the remote moved, ordinary checkout will
+                # create it under a fresh scope instead.
+                scope = review_state.action_scope
+                fresh = create_pr_checkout_lease(
+                    scope, owner=scope.principal, lease_root=lease.lease_root,
+                    review_state=review_state, runner=runner,
+                )
+                review_state.record_git_head(scope.scope_id, fresh.head_sha)
+        return True
+    if maintenance_only:
+        return False
     head = _run(
         runner,
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "HEAD"],
@@ -4433,7 +4745,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Iterator, Literal, Protocol, TypeAlias
+from typing import Any, Iterator, Protocol, TypeAlias
 import uuid
 from urllib.parse import urlsplit
 
@@ -6362,6 +6674,7 @@ _RETURN_STDERR_CHARS = 4_000
 _RETURN_LINE_CHARS = 1_000
 _RETURN_DIAGNOSTIC_BYTES = 8 * 1024
 _RETURN_DIAGNOSTIC_MATCHES = 20
+_RETURN_TEST_SELECTOR_ARG_BYTES = 2_048
 _DIAGNOSTIC_MARKER = re.compile(
     r"^error|^\s+= note:|undefined reference|\bld:|linker|panicked at"
     r"|^E\s|FAILED|not ok|Error:|process didn't exit successfully"
@@ -6605,6 +6918,7 @@ class ProjectTestResult:
     stdout: str = ""
     stderr: str = ""
     command: tuple[str, ...] = ()
+    command_args_omitted: int = field(default=0, kw_only=True)
     command_source: str = ""
     output_limited: bool = False
     stdout_dropped_bytes: int = 0
@@ -7096,21 +7410,51 @@ def _validated_selectors(
     return tuple(validated)
 
 
+@dataclass(frozen=True)
+class _NextestSelection:
+    package: str
+    binary_id: str | None = None
+    test_name: str = ""
+    module_prefix: str = ""
+
+    def matches(self, binary_id: str, test_name: str) -> bool:
+        if self.binary_id is None:
+            return binary_id.partition("::")[0] == self.package
+        return (
+            binary_id == self.binary_id
+            and (not self.test_name or test_name == self.test_name)
+            and test_name.startswith(self.module_prefix)
+        )
+
+
+def _nextest_passed_tests(stderr: bytes) -> set[tuple[str, str]]:
+    # Match completion records, including retries, passing leaks/timeouts, and
+    # nextest's optional progress counter. Skipped tests aren't run evidence.
+    output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", stderr).decode("utf-8", errors="replace")
+    return set(re.findall(
+        r"(?m)^[ \t]*(?:PASS|TRY \d+ PASS|LEAK|TIMEOUT-PASS) +\[\s*\d+(?:\.\d+)?s\] +"
+        r"(?:\(\s*\d+/\s*\d+\) +)?(\S+) ([^\r\n]+)\r?$", output,
+    ))
+
+
 def _nextest_selector_arguments(
     root: Path, selectors: tuple[str, ...], *, widened_files: list[str] | None = None,
+    selections: list[_NextestSelection] | None = None,
 ) -> tuple[str, ...]:
     """Map conventional Rust source paths to a union of nextest filtersets.
 
     Never treat a file path as a test-name substring. Only Rust identifiers
     enter regexes; package/target names use exact matchers with a narrow alphabet.
-    Custom targets and unknown layouts widen to their owning package, never to
-    guessed target or test names. Callers validate selector containment first.
+    For custom targets and unknown layouts, file-only selectors widen to their
+    owning package. Node ids require a known target. Callers validate selector
+    containment first.
     """
     import tomllib
 
-    def refuse() -> None:
+    def refuse(selector: str) -> None:
         raise ProjectTestRefusal(
-            "test_selector_invalid", "Rust selector cannot be mapped to a conventional nextest target",
+            "test_selector_invalid",
+            f"Rust selector cannot be mapped to a conventional nextest target: {selector}",
             execution_started=False,
         )
 
@@ -7139,7 +7483,7 @@ def _nextest_selector_arguments(
 
     def target_expression(
         config: dict, package_root: Path, parts: list[str], node: str, separator: str, package: str,
-    ) -> str | None:
+    ) -> tuple[str, _NextestSelection] | None:
         if separator and (not node or not all(identifier(segment) for segment in node.split("::"))):
             return None
         if len(parts) < 2 or not parts[-1].endswith(".rs"):
@@ -7176,6 +7520,7 @@ def _nextest_selector_arguments(
             if not identifier(name) or not conventional_target(config, "test", name, target_path):
                 return None
             expression = f"package(={package}) & kind(test) & binary(={name})"
+            binary_id = f"{package}::{name}"
         elif parts == ["src", "main.rs"] or parts[:2] == ["src", "bin"]:
             if parts == ["src", "main.rs"]:
                 name, target_path = package, "src/main.rs"
@@ -7196,6 +7541,7 @@ def _nextest_selector_arguments(
             ):
                 return None
             expression = f"package(={package}) & kind(bin) & binary(={name})"
+            binary_id = f"{package}::bin/{name}"
         elif parts[0] == "src" and source_root(package_root, "src/lib.rs"):
             library = config.get("lib", {})
             if not isinstance(library, dict) or "name" in library or "path" in library:
@@ -7204,15 +7550,19 @@ def _nextest_selector_arguments(
             if stem == "main" or "bin" in module or (stem == "lib" and len(parts) != 2):
                 return None
             expression = f"package(={package}) & kind(lib)"
+            binary_id = package
         else:
             return None
         if not all(identifier(segment) for segment in module):
             return None
+        module_prefix = "::".join(module) + "::" if module else ""
         if separator:
-            expression += f" & test(={'::'.join([*module, node])})"
-        elif module and parts[0] == "src":
-            expression += f" & test(/^{'::'.join(module)}::/)"
-        return expression
+            test_name = node if node.startswith(module_prefix) else module_prefix + node
+            return f"{expression} & test(={test_name})", _NextestSelection(package, binary_id, test_name)
+        if module_prefix and parts[0] == "src":
+            expression += f" & test(/^{module_prefix}/)"
+            return expression, _NextestSelection(package, binary_id, module_prefix=module_prefix)
+        return expression, _NextestSelection(package, binary_id)
 
     expressions: list[tuple[str, str]] = []
     packages: list[str] = []
@@ -7232,21 +7582,27 @@ def _nextest_selector_arguments(
                 break
         manifest = package_root / "Cargo.toml"
         if manifest.is_symlink() or not manifest.is_file():
-            refuse()
+            refuse(selector)
         try:
             config = tomllib.loads(manifest.read_text(encoding="utf-8"))
             package = config["package"]["name"]
         except (OSError, ValueError, KeyError, TypeError):
-            refuse()
+            refuse(selector)
         if not isinstance(package, str) or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) is None:
-            refuse()
-        expression = target_expression(config, package_root, parts, node, separator, package)
-        if expression is None:
+            refuse(selector)
+        target = target_expression(config, package_root, parts, node, separator, package)
+        if target is None:
+            if separator:
+                refuse(selector)
             widened_packages.add(package)
             if widened_files is not None and path not in widened_files:
                 widened_files.append(path)
+            selection = _NextestSelection(package)
         else:
+            expression, selection = target
             expressions.append((package, f"({expression})"))
+        if selections is not None:
+            selections.append(selection)
         if package not in packages:
             packages.append(package)
     # Filtersets select tests only from binaries Cargo actually builds. Explicitly
@@ -7271,6 +7627,21 @@ def _remap_command(root: Path, command: tuple[str, ...]) -> tuple[str, ...]:
     except ValueError:
         return command
     return (f"./{relative.as_posix()}", *command[1:])
+
+
+def _reported_test_argv(
+    argv: tuple[str, ...], command_length: int, scrubber: SensitiveMaterialScrubber,
+) -> tuple[tuple[str, ...], int]:
+    """Bound the added selector arguments without clipping an individual argument."""
+    reported = list(argv[:command_length])
+    remaining = _RETURN_TEST_SELECTOR_ARG_BYTES
+    for argument in argv[command_length:]:
+        safe = redact_text(scrubber.scrub_text(argument))
+        remaining -= len(json.dumps(safe)) + 2  # JSON argument and separator
+        if remaining < 0:
+            break
+        reported.append(safe)
+    return tuple(reported), len(argv) - len(reported)
 
 
 def _lease_test_command(
@@ -7632,6 +8003,7 @@ class _PreparedProjectTest:
     legs: tuple[_ResolvedTestLeg, ...]
     paths_by_leg: tuple[tuple[str, ...], ...]
     widened_files_by_leg: tuple[tuple[str, ...], ...]
+    nextest_selections_by_leg: tuple[tuple[_NextestSelection, ...], ...]
     nextest_legs: tuple[bool, ...]
     lease_environment: dict[str, str]
     command_source: str
@@ -7812,13 +8184,18 @@ class RepoProjectTests:
             )
             mapped_paths = []
             widened_files_by_leg = []
+            nextest_selections_by_leg = []
             for nextest, paths in zip(nextest_legs, paths_by_leg):
                 widened_files: list[str] = []
+                selections: list[_NextestSelection] = []
                 mapped_paths.append(
-                    _nextest_selector_arguments(root, paths, widened_files=widened_files)
+                    _nextest_selector_arguments(
+                        root, paths, widened_files=widened_files, selections=selections,
+                    )
                     if nextest and paths else paths
                 )
                 widened_files_by_leg.append(tuple(widened_files))
+                nextest_selections_by_leg.append(tuple(selections))
             paths_by_leg = tuple(mapped_paths)
         except ProjectTestRefusal as exc:
             raise ProjectTestRefusal(
@@ -7944,7 +8321,8 @@ class RepoProjectTests:
                 _COMPILE_SCHEDULER_FAILURES = 0
         return _PreparedProjectTest(
             checkout, root, scope, repository, issue, selectors, selected, legs,
-            paths_by_leg, tuple(widened_files_by_leg), nextest_legs, lease_environment,
+            paths_by_leg, tuple(widened_files_by_leg), tuple(nextest_selections_by_leg),
+            nextest_legs, lease_environment,
             command_source, suite_name, is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
             node_inventory, scrubber, local_slot,
         )
@@ -8030,7 +8408,7 @@ class RepoProjectTests:
         prepared_legs = []
         sweep_repo_test_outputs(Path(os.environ["MIMIR_HOME"]))
         lease = None if retained else self._state.checkout_lease
-        for leg in legs:
+        for leg, selections in zip(legs, prepared.nextest_selections_by_leg):
             identifier = str(uuid.uuid4())
             stdout_path, stderr_path, stdout_relative, stderr_relative = _live_output_paths(
                 os.environ["MIMIR_HOME"], identifier,
@@ -8042,6 +8420,11 @@ class RepoProjectTests:
                 for name in lease_environment:
                     environment.pop(name, None)
             environment.update(leg.env)
+            if selections:
+                # Keep nextest's per-test completion records even for quiet
+                # profiles, without including captured output from passing tests.
+                environment["NEXTEST_STATUS_LEVEL"] = "pass"
+                environment["NEXTEST_SUCCESS_OUTPUT"] = "never"
             environment.pop("HOME", None)
             environment.update({
                 "GIT_CONFIG_COUNT": "1",
@@ -8064,11 +8447,13 @@ class RepoProjectTests:
                     execution_started=True, fixed_message=True,
                 )
             prepared_legs.append((command, environment, identifier, stdout_path, stderr_path,
-                                  stdout_relative, stderr_relative))
+                                  stdout_relative, stderr_relative, selections))
         result: CollectedExecutionResult | None = None
         total_oom_killed = 0
         leg_summaries: list[dict[str, object]] = []
         setup_summaries: list[dict[str, object]] = []
+        reported_command: tuple[str, ...] = ()
+        command_args_omitted = 0
         deadline: float | None = None
         try:
             if focused_rust:
@@ -8079,7 +8464,8 @@ class RepoProjectTests:
                 legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
             ):
                 (command, environment, identifier, stdout_path, stderr_path,
-                 stdout_relative, stderr_relative) = prepared_leg
+                 stdout_relative, stderr_relative, selections) = prepared_leg
+                executed_argv: tuple[str, ...] = ()
                 keep_output = False
                 leg_oom_killed = 0
                 try:
@@ -8099,6 +8485,7 @@ class RepoProjectTests:
                             result = CollectedExecutionResult(None, b"", b"", True, False, 0, 0)
                         else:
                             argv = (*command, *paths)
+                            executed_argv = argv
                             wait_timeout = remaining
                             if leased:
                                 argv = _lease_test_command(argv, environment, identifier, remaining)
@@ -8175,8 +8562,23 @@ class RepoProjectTests:
                     if widened_files:
                         notice = "Rust selectors widened to whole-package scope: " + ", ".join(widened_files) + "\n"
                         result = replace(result, stderr=notice.encode() + result.stderr)
+                    selector_failure = ""
+                    if selections and result.exit_code in (0, 4) and not (result.timed_out or result.output_overflow):
+                        # Exit 4 means the whole union was empty. For a successful
+                        # exit, each arm needs its own evidence, even if a widened
+                        # arm from the same package subsumed it in the run filter.
+                        passed = _nextest_passed_tests(result.stderr) if result.exit_code == 0 else set()
+                        unmatched = [
+                            selector for selector, selection in zip(
+                                selectors or leg.default_paths, selections, strict=True,
+                            )
+                            if not any(selection.matches(binary_id, name) for binary_id, name in passed)
+                        ]
+                        if unmatched:
+                            selector_failure = "No tests matched the selectors: " + ", ".join(unmatched)
+                            result = replace(result, stderr=selector_failure.encode() + b"\n" + result.stderr)
                     killed_signal = _test_killed_signal(result)
-                    failed = result.exit_code != 0 or result.timed_out or result.output_overflow
+                    failed = bool(selector_failure) or result.exit_code != 0 or result.timed_out or result.output_overflow
                     if failed:
                         capture_limit = min(self._output_limit, _CAPTURE_BYTES)
                         _retain_live_output(
@@ -8213,7 +8615,12 @@ class RepoProjectTests:
                         "stderr_path": stderr_relative if keep_output else "",
                         **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
-                    if result.exit_code != 0 or result.timed_out or result.output_overflow:
+                    if not leg.is_setup:
+                        leg_command, omitted = _reported_test_argv(executed_argv, len(command), scrubber)
+                        summaries[-1].update(command=leg_command, command_args_omitted=omitted)
+                        if executed_argv:
+                            reported_command, command_args_omitted = leg_command, omitted
+                    if failed:
                         break
                 finally:
                     if not keep_output:
@@ -8232,7 +8639,10 @@ class RepoProjectTests:
             if result.exit_code not in {None, 0} and not result.output_overflow and not result.timed_out
             else None
         )
-        truncation = {
+        result_fields = {
+            "command": command if leg.is_setup else reported_command,
+            "command_args_omitted": command_args_omitted,
+            "command_source": command_source,
             "suite": suite_name,
             "timeout_s": limit,
             "ci_gated": leg.ci_gated,
@@ -8256,35 +8666,34 @@ class RepoProjectTests:
             "failed_setup": leg.name if leg.is_setup else None,
         }
         if total_oom_killed:
-            truncation["diagnostics"] = oom_report(
+            result_fields["diagnostics"] = oom_report(
                 total_oom_killed, diagnostics=diagnostics,
             )["diagnostics"]
             if (leg_oom_killed and not _has_causal_failure_diagnostic(diagnostics)
                     and (result.exit_code != 0 or result.timed_out or result.output_overflow)):
                 return ProjectTestResult(
                     False, "test_oom", result.exit_code, stdout, stderr,
-                    command, command_source, **truncation, **setup_report,
+                    **result_fields, **setup_report,
                     legs=tuple(leg_summaries),
                     failed_leg=None if leg.is_setup else leg.name,
-                    failure_summary={"message": truncation["diagnostics"]},
+                    failure_summary={"message": result_fields["diagnostics"]},
                     hint=OOM_REMEDIATION, git_context=_git_execution_context(),
                 )
         if leg.is_setup:
             # Setup is never test evidence, even if its output resembles a test footer.
             return ProjectTestResult(
                 False, "test_setup_failed", result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **setup_report,
+                **result_fields, **setup_report,
                 legs=tuple(leg_summaries), git_context=_git_execution_context(),
             )
         leg_report = {"legs": tuple(leg_summaries), "failed_leg": (
-            leg.name
-            if result.exit_code != 0 or result.timed_out or result.output_overflow else None
+            leg.name if failed else None
         ), **setup_report}
         killed_signal = _test_killed_signal(result)
         if killed_signal is not None:
             return ProjectTestResult(
                 False, "test_killed", result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **leg_report,
+                **result_fields, **leg_report,
                 signal=killed_signal,
                 hint="Likely memory pressure, not a test failure. Check the shared per-home "
                      "compile concurrency bound (medium: one of two slots; large: both slots).",
@@ -8314,25 +8723,30 @@ class RepoProjectTests:
                 )
             return ProjectTestResult(
                 False, "test_timeout", None, stdout, stderr,
-                command, command_source, **truncation, **parsed, **leg_report,
+                **result_fields, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 timeout_phase="compile" if compile_timeout else ("test" if tests_started else "unknown"),
                 hint=hint,
             )
+        if selector_failure:
+            if any(
+                (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
+                and "/src/" in f"/{path}" and not path.endswith("/lib.rs")
+                for selector in unmatched
+            ):
+                stderr += (
+                    "\nThe derived module path matched no tests; #[path]-mounted modules may use a different path. "
+                    "Select library tests by full test path using src/lib.rs::<module::path::test_name> "
+                    "(prefix crates/<crate>/ for workspace members), using the failing test names CI reports.\n"
+                )
+            return ProjectTestResult(
+                False, "test_selector_matched_nothing", result.exit_code, stdout, stderr,
+                **result_fields, **parsed, **leg_report,
+                hint=redact_text(scrubber.scrub_text(selector_failure)), git_context=_git_execution_context(),
+            )
         if result.exit_code != 0 or result.output_overflow:
             if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
-                diagnostic = "No tests matched the selectors (cargo nextest exit 4).\n"
-                if any(
-                    (path := selector.partition("::")[0]).startswith(("src/", "crates/"))
-                    and "/src/" in f"/{path}" and not path.endswith("/lib.rs")
-                    for selector in selected
-                ):
-                    diagnostic += (
-                        "The derived module path matched no tests; #[path]-mounted modules may use a different path. "
-                        "Select library tests by full test path using src/lib.rs::<module::path::test_name> "
-                        "(prefix crates/<crate>/ for workspace members), using the failing test names CI reports.\n"
-                    )
-                stderr = diagnostic + stderr
+                stderr = "No tests matched the selectors (cargo nextest exit 4).\n" + stderr
             code = "tests_failed"
             if result.output_overflow:
                 # Preserve the exit distinction without treating truncated evidence
@@ -8340,7 +8754,7 @@ class RepoProjectTests:
                 code = "test_output_overflow" if result.exit_code == 0 else "tests_failed_output_overflow"
             return ProjectTestResult(
                 False, code, result.exit_code, stdout, stderr,
-                command, command_source, **truncation, **parsed, **leg_report,
+                **result_fields, **parsed, **leg_report,
                 git_context=_git_execution_context(),
                 failure_summary=(failure_summary if code == "tests_failed" else None),
             )
@@ -8376,8 +8790,8 @@ class RepoProjectTests:
             and all_legs_passed and conflict_snapshot_matches
         )
         return ProjectTestResult(
-            True, "tests_passed", 0, stdout, stderr, command, command_source,
-            **truncation, **parsed, **leg_report, git_context=_git_execution_context(),
+            True, "tests_passed", 0, stdout, stderr,
+            **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
         )
 
@@ -8762,8 +9176,13 @@ def repo_checkout(
     repository: str,
     pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+    *,
+    from_published_head: bool = False,
 ) -> dict[str, Any]:
     """Create the exact checkout lease bound to this turn's immutable PR scope.
+
+    Set from_published_head=true to archive this PR's retained unpublished work
+    as superseded and start from the exact published head.
 
     Prior-turn drafts are automatically archived privately under state/pr-lease-drafts
     before reset and cleanup; preserved_prior_work names the artifact. A
@@ -8778,7 +9197,7 @@ def repo_checkout(
     """
     if _retained_scope(runtime, repository, pull_request) is not None:
         raise _retained_refusal("repo_checkout")
-    return checkout_scoped_pr(repository, pull_request, runtime)
+    return checkout_scoped_pr(repository, pull_request, runtime, from_published_head=from_published_head)
 
 
 class LeaseAttestationRefusal(ToolPolicyRefusal):
@@ -8795,9 +9214,21 @@ class LeaseAttestationRefusal(ToolPolicyRefusal):
         super().__init__(f"repository checkout rejected: {detail} ({self.reason})")
 
 
+def _resumed_candidate_details(scope: RepoPRActionScope, candidate: str | None) -> dict[str, str]:
+    published = scope.observed_head_sha.lower()
+    if candidate is None or candidate == published:
+        return {}
+    return {
+        "candidate_head": candidate,
+        "published_head": published,
+        "abandon": "Call repo_checkout with from_published_head=true for this PR to archive retained work.",
+    }
+
+
 def checkout_scoped_pr(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext],
+    *, from_published_head: bool = False,
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
@@ -8810,7 +9241,9 @@ def checkout_scoped_pr(
     # shared state. Only the identical host binding may enter completion resume;
     # it still faces all of the identity/liveness/attestation checks below.
     try:
-        _assert_pr_checkout_unreserved(repository, pull_request, continuation=continuation)
+        _assert_pr_checkout_unreserved(
+            repository, pull_request, continuation=None if from_published_head else continuation,
+        )
     except RepoTestPendingRefusal as exc:
         if getattr(runtime, "pre_turn_checkout", False):
             # The existing host no-work path keeps the turn and non-lease tools
@@ -8819,6 +9252,8 @@ def checkout_scoped_pr(
             return {"status": "stopped", "code": exc.code, "job_id": exc.job_id, "message": str(exc)}
         raise
     if is_delegated_execution() and context is not None:
+        if from_published_head:
+            raise ToolPolicyRefusal("repository checkout rejected: only the parent turn can abandon retained work")
         # Check every shared carrier before preflight can remint a scope or
         # acquisition can replace/revoke an existing lease. First acquisition
         # remains available to a delegate; its lease belongs to the shared turn.
@@ -8849,13 +9284,18 @@ def checkout_scoped_pr(
     if state is None:
         raise ToolPolicyRefusal("repository checkout rejected: no authorized pull request state")
     scope = state.action_scope
+    if from_published_head and scope.principal != getattr(context, "canonical_principal", None):
+        raise ToolPolicyRefusal("repository checkout rejected: abandonment principal does not match scope")
     existing = state.checkout_lease
     framework = (
         context.ifc_state.framework_pr_checkouts.get(scope.scope_id)
         if context is not None and context.ifc_state is not None else None
     )
-    if (existing is not None and framework is not None
-            and framework[0] == (str(existing.path), existing.recovery_id)):
+    framework_match = (
+        existing is not None and framework is not None
+        and framework[0] == (str(existing.path), existing.recovery_id)
+    )
+    if framework_match and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
 
         attestation = pr_checkout_lease_attestation(context, scope, existing)
@@ -8873,6 +9313,7 @@ def checkout_scoped_pr(
             "status": "resumed", "path": str(existing.path), "scope_id": existing.scope_id,
             "head_sha": existing.head_sha,
             "candidate_commits": framework[1],
+            **_resumed_candidate_details(scope, state.git_expected_head),
             **({"preserved_prior_work": state.checkout_recovery_notices}
                if state.checkout_recovery_notices else {}),
         }
@@ -8938,17 +9379,22 @@ def checkout_scoped_pr(
         return {
             "status": "resumed", "path": str(existing.path), "scope_id": scope.scope_id,
             "head_sha": existing.head_sha, "candidate_commits": (),
+            **_resumed_candidate_details(scope, state.git_expected_head),
         }
 
     try:
-        if continuation is not None:
+        if continuation is not None and not from_published_head:
             return resume_completion()
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
+            **({"from_published_head": True, "attached": existing if framework_match else None}
+               if from_published_head else {}),
         )
+        if framework_match and from_published_head:
+            context.ifc_state.framework_pr_checkouts[scope.scope_id] = (framework[0], ())
     except DirtyPRCheckoutLeaseRefusal as exc:
         if context is not None and context.ifc_state is not None:
             context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
@@ -9025,6 +9471,7 @@ def checkout_scoped_pr(
         return {
             "status": "recovery", "path": str(lease.path), "scope_id": lease.scope_id,
             "head_sha": lease.head_sha, "candidate_commits": candidates,
+            **_resumed_candidate_details(scope, candidates[-1] if candidates else None),
             "interrupted_operation": asdict(interrupted), "repo_unmerged": unmerged,
             "message": (
                 f"Interrupted {interrupted.kind} on {interrupted.branch}; "
@@ -9038,6 +9485,7 @@ def checkout_scoped_pr(
         "scope_id": lease.scope_id,
         "head_sha": lease.head_sha,
         "candidate_commits": candidates,
+        **_resumed_candidate_details(scope, candidates[-1] if candidates else None),
         "preserved_prior_work": state.checkout_recovery_notices,
     }
 
@@ -9071,11 +9519,7 @@ def repo_cleanup(
 
 
 def cleanup_deferred_pr_checkouts(context: AuthContext) -> None:
-    """Drain delegate requests only after the parent finishes using its grants.
-
-    Reuse exact-lease cleanup, including unpublished-work preservation. Leases
-    with no cleanup request keep their existing recovery/reaper lifecycle.
-    """
+    """Drain delegate requests and retire unpublished base updates at turn end."""
     states = [context.repo_review_state]
     for registry in (context.repo_pr_scope_registry, context.server_discovered_pr_states):
         if registry is not None:
@@ -9085,9 +9529,19 @@ def cleanup_deferred_pr_checkouts(context: AuthContext) -> None:
         if state is None or id(state) in seen:
             continue
         seen.add(id(state))
-        if state.checkout_cleanup_deferred and state.checkout_lease is not None:
+        lease = state.checkout_lease
+        if lease is None:
+            continue
+        maintenance = (
+            state.action_scope.event_type == _MAINTENANCE_EVENT
+            and lease.head_sha != state.action_scope.observed_head_sha
+            and not _pending_pr_checkout_job(lease)
+        )
+        if state.checkout_cleanup_deferred or maintenance:
             try:
-                cleanup_pr_checkout_lease(state.checkout_lease, review_state=state)
+                cleanup_pr_checkout_lease(
+                    lease, review_state=state, maintenance_only=not state.checkout_cleanup_deferred,
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 # Leave the lease/request for the unchanged expiry reaper.
                 # One failure must not strand the other deferred requests.
@@ -9222,9 +9676,12 @@ async def _repo_test_unlocked(
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
                 "ci_gated": result["ci_gated"],
+                "command": result["command"], "command_args_omitted": result["command_args_omitted"],
                 "stdout_path": result["stdout_path"], "stderr_path": result["stderr_path"],
                 "legs": tuple({
-                    name: leg[name] for name in ("name", "stdout_path", "stderr_path")
+                    name: leg[name] for name in (
+                        "name", "command", "command_args_omitted", "stdout_path", "stderr_path",
+                    )
                 } for leg in result["legs"]),
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
@@ -9554,7 +10011,17 @@ async def repo_test(
     suite (e.g. ``suite="checks"`` or ``suite="lint"``). An undeclared name
     returns ``test_suite_selection_refused`` with the missing lane and the
     operator configuration gap; PR CI validates anything not declared.
+    For Rust nextest, use ``path.rs::full::test::name``, where the node id is the
+    full test path within its library, binary, or integration-test target as
+    reported by nextest and CI. A name relative to the file's conventional
+    module (such as ``path.rs::test_name``) also works. If any selector matches
+    no tests, the run reports ``test_selector_matched_nothing`` and names it.
     Suite setup runs once before the legs, without selectors or default paths.
+    Each test leg's ``command`` shows the argv run, including selected or default
+    paths (mapped filter arguments for nextest), without the lease wrapper.
+    The top-level ``command`` shows the last test leg run, or the failed setup
+    command if setup failed. ``command_args_omitted`` counts trailing arguments
+    left out of a long command report.
     Each setup step has its own 1800s bound; legs share the suite's timeout_s
     (default 1800s). Operator-set ci_gated suites are locally advisory: hosted
     CI covers the same lane. This is guidance, not permission to bypass policy.
