@@ -1728,7 +1728,7 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
     from mimir_cultivate import commands
     from mimir_cultivate.worklink import autonomy, control
-    from mimir_cultivate.worklink.claims import ClaimRecord, WORKLINK_LOCK_CLAIMANT
+    from mimir_cultivate.worklink.claims import ClaimRecord
     from mimir_cultivate.worklink.daemon_sessions import _executor_operation
     from mimir_cultivate.worklink.dispatch_failures import (
         current_failure_record, dispatch_failure_state_dir, record_failure,
@@ -1737,6 +1737,12 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
     session = release_session
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     args = argparse.Namespace(home=tmp_path, issue_id=2266, attempt=1,
                               confirm_quiescent=True, worklink_action="release-session")
     state = WorklinkRunState(
@@ -1759,12 +1765,12 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
         work_path=str(session.checkout), preserved_ref=state.branch,
     )
     claim = ClaimRecord(
-        issue_id=2266, attempt=1, agent_id="mimir-worklink:dead-owner",
+        issue_id=2266, attempt=1, agent_id="cultivate-worklink:dead-owner",
         claimed_at=datetime.now(UTC) - timedelta(hours=1),
         heartbeat_at=datetime.now(UTC) - timedelta(minutes=11),
     )
     fixture = SimpleNamespace(
-        session=session, args=args, claim=claim, claimant=WORKLINK_LOCK_CLAIMANT,
+        session=session, args=args, claim=claim, claimant="cultivate-worklink",
         lock_present=True, release_failures=0, calls=[], rpc_calls=[], incident=incident,
         state_path=run_state_path(tmp_path, 2266), comments_available=True, factory_records=[],
     )
@@ -1810,7 +1816,7 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("condition", [
     "dead-owner", "live-owner", "another-attempt", "another-issue", "fresh-heartbeat", "future-heartbeat",
-    "other-claimant", "unknown-claimant", "missing-claim", "comments-unavailable",
+    "other-claimant", "unknown-claimant", "unconfigured-claimant", "missing-claim", "comments-unavailable",
     "wrong-retained-attempt", "wrong-retained-attempt-no-lock", "unconfirmed", "no-lock", "wrong-state-issue",
     "factory-backend", "other-compute", "other-substrate", "missing-checkout", "factory-record",
     "unsafe-owner-lock", "malformed-run-state",
@@ -1849,8 +1855,10 @@ async def test_release_session_retained_leaf_claim(retained_leaf_release, condit
                     seconds=60 if condition == "future-heartbeat" else -60))
         elif condition == "other-claimant":
             fixture.claimant = "another-agent"
-        elif condition == "unknown-claimant":
+        elif condition in {"unknown-claimant", "unconfigured-claimant"}:
             fixture.claimant = None
+            if condition == "unconfigured-claimant":
+                (tmp_path / ".chainlink/agent.json").unlink()
         elif condition == "missing-claim":
             fixture.claim = None
         elif condition == "comments-unavailable":

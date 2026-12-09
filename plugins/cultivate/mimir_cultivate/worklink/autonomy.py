@@ -43,7 +43,9 @@ from .claims import (
     ClaimRecord,
     ReapResult,
     ShutdownClaimFailure,
+    WORKLINK_CLAIM_OWNER_ENV,
     WORKLINK_EPIC_LABEL,
+    worklink_lock_claimant,
 )
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
@@ -69,10 +71,8 @@ from .run_state import (
     list_orphan_block_records,
 )
 
-#: Chainlink agent identity the executor + reaper claim under. Mirrors
-#: ``WorklinkRunner.agent_id`` so reaped/dispatched records line up.
-DEFAULT_AGENT_ID = "mimir-worklink"
-WORKLINK_AGENT_ID_ENV = "MIMIR_WORKLINK_AGENT_ID"
+# Fallback for claim comments from standalone callers without an identity.
+DEFAULT_CLAIM_OWNER = "mimir-worklink"
 FACTORY_MAX_CONCURRENT_DEFAULT = 1
 
 log = logging.getLogger(__name__)
@@ -156,15 +156,16 @@ def worklink_repo() -> str:
     return repo
 
 
-def current_agent_id() -> str:
-    return os.environ.get(WORKLINK_AGENT_ID_ENV) or DEFAULT_AGENT_ID
+def current_agent_id(home: Path) -> str:
+    claimant = worklink_lock_claimant(home)
+    return os.environ.get(WORKLINK_CLAIM_OWNER_ENV) or claimant or DEFAULT_CLAIM_OWNER
 
 
 def make_claims(home: Path, *, agent_id: str | None = None) -> ChainlinkClaims:
     defaults = worklink_defaults(home)
     return ChainlinkClaims(
         chainlink_bin=chainlink_bin(),
-        agent_id=agent_id or current_agent_id(),
+        agent_id=agent_id or current_agent_id(home),
         runner=_home_runner(home),
         home_path=home,
         event_logger=log_event_sync,

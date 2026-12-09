@@ -58,7 +58,7 @@ from .claims import (
     claim_records_from_comments,
 )
 from .control import operator_stop_requested
-from .autonomy import chainlink_bin
+from .autonomy import chainlink_bin, current_agent_id
 from .evidence import (
     _gate_tmp_directory,
     _configured_gate_tmp_root,
@@ -1116,15 +1116,17 @@ class WorklinkRunner:
     home: Path
     repo: Path
     chainlink_bin: str = "chainlink"
-    agent_id: str = field(
-        default_factory=lambda: os.environ.get("MIMIR_WORKLINK_AGENT_ID") or "mimir-worklink"
-    )
+    agent_id: str = ""
     runner: Runner | None = None
     registry: BackendRegistry | None = None
     _incident_owner: _IncidentOwner | None = field(
         default=None, repr=False, compare=False
     )
     _factory_lease_held: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.agent_id:
+            object.__setattr__(self, "agent_id", current_agent_id(self.home))
 
     def _begin_incident_invocation(self, autonomous: bool) -> _IncidentOwner:
         owner = self._incident_owner

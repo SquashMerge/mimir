@@ -95,3 +95,18 @@ def test_claim_contention_during_publication_repair_is_not_deferred(tmp_path, mo
     monkeypatch.setattr(client, "transition_issue", contended_repair)
     with pytest.raises(_ChainlinkContentionExhausted):
         client.claim_issue(2307)
+
+
+def test_claim_refuses_mismatched_tracker_identity_before_chainlink(tmp_path, monkeypatch):
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "mimir-worklink")
+    claims = ChainlinkClaims(
+        agent_id="worklink-process", home_path=tmp_path,
+        runner=lambda argv: pytest.fail(f"mismatched identity reached Chainlink: {argv}"),
+    )
+    with pytest.raises(ValueError, match="Worklink agent identity mismatch"):
+        claims.claim_issue(2307)

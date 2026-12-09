@@ -71,7 +71,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mimir_cultivate.worklink.autonomy import DEFAULT_AGENT_ID  # noqa: E402
+from mimir_cultivate.worklink.autonomy import current_agent_id  # noqa: E402
 from mimir_cultivate.worklink.backends.feature_factory import FactoryContractError, parse_factory_status, resolve_factory_entrypoint  # noqa: E402
 from mimir_cultivate.opencode import redact_daemon_output  # noqa: E402
 from mimir_cultivate.worklink.claims import (  # noqa: E402
@@ -545,7 +545,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--agent-id",
-        default=os.environ.get("MIMIR_WORKLINK_AGENT_ID") or DEFAULT_AGENT_ID,
         help=(
             "identity that must own the claim being released; resolved the same way the "
             "controller resolves it, so it matches by default"
@@ -557,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="report the plan and refuse to change anything")
     args = parser.parse_args(argv)
+    if not args.agent_id:
+        args.agent_id = current_agent_id(args.home)
 
     sandbox = args.sandbox.resolve()
     root = operator_root(sandbox)

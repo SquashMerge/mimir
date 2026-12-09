@@ -1196,7 +1196,7 @@ def build_app(config: Config) -> web.Application:
     )
 
     server_generation = {
-        owner: hook(process_session_id)
+        owner: hook(process_session_id, config.home)
         for (owner, phase), hook in config.plugin_manager.policy.server_hooks.items()
         if phase == "process_identity"
     }
