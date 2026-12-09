@@ -406,7 +406,7 @@ class TestConfigFromEnv:
         monkeypatch.delenv("MIMIR_TOOL_CALL_BUDGET", raising=False)
         from mimir.config import Config
         cfg = Config.from_env()
-        assert cfg.tool_call_budget == 200
+        assert cfg.tool_call_budget == 400
 
     def test_turn_timeout_default_matches_documented_default(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -424,13 +424,13 @@ class TestConfigFromEnv:
         cfg = Config.from_env()
         assert cfg.turn_timeout_seconds == 1800
 
-    def test_tool_call_budget_zero_disables(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Setting MIMIR_TOOL_CALL_BUDGET=0 disables the cap entirely."""
+    @pytest.mark.parametrize("budget", [0, 123])
+    def test_tool_call_budget_override(self, monkeypatch: pytest.MonkeyPatch, budget: int) -> None:
         self._base(monkeypatch)
-        monkeypatch.setenv("MIMIR_TOOL_CALL_BUDGET", "0")
+        monkeypatch.setenv("MIMIR_TOOL_CALL_BUDGET", str(budget))
         from mimir.config import Config
         cfg = Config.from_env()
-        assert cfg.tool_call_budget == 0
+        assert cfg.tool_call_budget == budget
 
     def test_activity_panel_channels_off_by_default_and_parsed(
         self, monkeypatch: pytest.MonkeyPatch,
