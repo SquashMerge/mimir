@@ -18,7 +18,7 @@ from mimir_cultivate.worklink import (
     autonomy, control, daemon_config, daemon_health, daemon_service, daemon_sessions, identities,
 )
 from mimir_cultivate.worklink.backends.base import LaunchHandle
-from mimir_cultivate.worklink.claims import ChainlinkClaims, WORKLINK_LOCK_CLAIMANT, _CLAIM_CRITICAL_SECTION
+from mimir_cultivate.worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
 from mimir_cultivate.worklink.factory_state import (
     FactoryRecordError, FactoryRunRecord, factory_issue_resource_lock, factory_process_is_verified_dead,
@@ -30,6 +30,12 @@ from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon, SyntheticFault
 
 @pytest.fixture
 def retained_epic(tmp_path, monkeypatch):
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
     handle = LaunchHandle("opencode_daemon", "ses_epic", opencode_session_id="ses_epic",
                           launch_generation="fixture-generation")
     record = FactoryRunRecord(
@@ -41,7 +47,7 @@ def retained_epic(tmp_path, monkeypatch):
         status=None, observed_at=None, controller_phase="parked",
     )
     save_factory_record(tmp_path, record)
-    lock = {"issue_id": 17, "agent_id": WORKLINK_LOCK_CLAIMANT,
+    lock = {"issue_id": 17, "agent_id": "cultivate-worklink",
             "claimed_at": "2026-12-07T14:10:00Z"}
     calls, operations, events = [], [], []
     state = SimpleNamespace(lock=lock, release_code=0, record=record,
@@ -118,7 +124,8 @@ def test_dead_epic_own_claim_recovery(tmp_path, retained_epic, action, table_sha
     assert len(state.operations) == 1
     assert state.lock is None
     assert state.events == [("worklink_epic_lock_reclaimed", {
-        "issue_id": 17, "attempt": 3, "previous_claimed_at": "2026-12-07T14:10:00Z",
+        "issue_id": 17, "attempt": 3, "claimant": "cultivate-worklink",
+        "previous_claimed_at": "2026-12-07T14:10:00Z",
     })]
     assert [argv[1:] for argv in state.calls if argv[1:3] == ["locks", "release"]] == [
         ["locks", "release", "17"],
@@ -130,16 +137,18 @@ def test_dead_epic_own_claim_recovery(tmp_path, retained_epic, action, table_sha
 @pytest.mark.parametrize("action", ["resume-session", "rearm-session"])
 @pytest.mark.parametrize("condition", [
     "live-controller", "unsafe-lease", "foreign", "unknown-claimant", "unknown-factory",
-    "wrong-attempt", "unconfirmed",
+    "wrong-attempt", "unconfirmed", "unconfigured-claimant",
 ])
 def test_epic_claim_recovery_refuses_without_mutation(
     tmp_path, retained_epic, capsys, action, condition,
 ):
     state = retained_epic
     if condition == "foreign":
-        state.lock["agent_id"] = "another-worker"
-    elif condition == "unknown-claimant":
+        state.lock["agent_id"] = "mimir-worklink"
+    elif condition in {"unknown-claimant", "unconfigured-claimant"}:
         state.lock.pop("agent_id")
+        if condition == "unconfigured-claimant":
+            (tmp_path / ".chainlink/agent.json").unlink()
     elif condition == "unknown-factory":
         save_factory_record(tmp_path, replace(state.record, children_reaped=False))
     elif condition == "unsafe-lease":
@@ -371,9 +380,16 @@ def test_epic_claim_release_revalidates_under_mutex(tmp_path, retained_epic, cap
     )
 
 
-def test_epic_claim_release_helper_never_releases_foreign_claim(tmp_path):
-    """The helper must deny even when its caller supplied a foreign snapshot."""
-    foreign = {"issue_id": 17, "agent_id": "another-worker", "claimed_at": "prior"}
+@pytest.mark.parametrize("configured, claimant", [("cultivate-worklink", "another-worker"), (None, None)])
+def test_epic_claim_release_helper_never_releases_foreign_claim(
+    tmp_path, monkeypatch, configured, claimant,
+):
+    """The helper must deny even when its caller supplied a foreign or unknown snapshot."""
+    if configured is None:
+        monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    else:
+        monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", configured)
+    foreign = {"issue_id": 17, "agent_id": claimant, "claimed_at": "prior"}
     calls = []
 
     def run(argv):
@@ -392,13 +408,14 @@ def test_epic_claim_release_helper_never_releases_foreign_claim(tmp_path):
 
 
 @pytest.mark.parametrize("locks", [
-    [{"issue_id": 17, "agent_id": WORKLINK_LOCK_CLAIMANT}] * 2,
-    [{"issue_id": 17, "agent_id": WORKLINK_LOCK_CLAIMANT}, {"issue_id": "unknown"}],
+    [{"issue_id": 17, "agent_id": "cultivate-worklink"}] * 2,
+    [{"issue_id": 17, "agent_id": "cultivate-worklink"}, {"issue_id": "unknown"}],
     [{"issue_id": 17}],
+    {"17": True},
 ])
 def test_epic_claim_recovery_rejects_ambiguous_lock_table(locks):
     def run(argv):
         return subprocess.CompletedProcess(argv, 0, json.dumps({"locks": locks}), "")
 
     with pytest.raises(ValueError):
-        commands._require_no_active_claim(17, run, "chainlink", allow_worklink_claim=True)
+        commands._require_no_active_claim(17, run, "chainlink", allowed_claimant="cultivate-worklink")

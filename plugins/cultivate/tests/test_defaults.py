@@ -29,7 +29,7 @@ DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2381-ci-review-handoff-and-base-updates"
 CI_WATCH_RELEASE = "2331-lease-shell"
 TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
-ORCHESTRATOR_RELEASE = "2284-ci-wait-local-slots"
+ORCHESTRATOR_RELEASE = "2383-configured-lock-claimant"
 REVIEW_RELEASE = "2332-review-shell"
 
 # The identity cleanup from #2024 is integrated; no exceptions are allowed.
@@ -179,6 +179,12 @@ def test_tracker_poller_skill_publication_guidance() -> None:
     assert "adds the tracker closing line" in text
     assert "Worklink notes" in text and "`.worklink-pr-body.md`" in text
     assert "do not make them checklist items" in text
+
+
+def test_worklink_ready_queue_receives_configured_lock_claimant():
+    manifest = json.loads((SKILLS / "chainlink-orchestrator/pollers.json").read_text())
+    [queue] = [poller for poller in manifest["pollers"] if poller["name"] == "worklink-ready-queue"]
+    assert "MIMIR_WORKLINK_AGENT_ID" in queue["pass_env"]
 
 
 def test_current_chainlink_orchestrator_release_inventory_is_complete():

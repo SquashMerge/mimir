@@ -451,7 +451,8 @@ class WorkerClient:
             raise SessionAdmissionError(uncertain=True, generation=generation) from None
 
     async def _session_handle_rpc(self, operation: str, handle: LaunchHandle, *,
-                                  stdout_limit: int | None = None) -> dict[str, Any]:
+                                   stdout_limit: int | None = None,
+                                   reattach_timeout_s: float | None = None) -> dict[str, Any]:
         if (handle.substrate != "opencode_daemon" or handle.identifier != handle.opencode_session_id
                 or not handle.launch_generation):
             raise ValueError("invalid daemon session handle")
@@ -462,6 +463,8 @@ class WorkerClient:
             if operation != "session_observe":
                 raise ValueError("only session observation accepts an output limit")
             payload["stdout_limit"] = stdout_limit
+        if reattach_timeout_s is not None:
+            payload["reattach_timeout_s"] = reattach_timeout_s
         return await self._session_rpc(operation, payload)
 
     async def session_observe(self, handle: LaunchHandle, *, stdout_limit: int | None = None) -> SessionOutcome:
@@ -505,8 +508,9 @@ class WorkerClient:
         if response != {"released": True}:
             raise RuntimeError("session release unverified; retain checkout")
 
-    async def session_rearm(self, handle: LaunchHandle) -> str:
-        response = await self._session_handle_rpc("session_rearm", handle)
+    async def session_rearm(self, handle: LaunchHandle, *, reattach_timeout_s: float | None = None) -> str:
+        """With a timeout, consume any operator rearm during attempt dispatch."""
+        response = await self._session_handle_rpc("session_rearm", handle, reattach_timeout_s=reattach_timeout_s)
         if response not in ({"recovery": "fresh"}, {"recovery": "reattach"}, {"recovery": "continued"}):
             raise RuntimeError("retained_recovery_unverified")
         return response["recovery"]

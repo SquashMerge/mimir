@@ -3819,6 +3819,7 @@ def test_leaf_controller_refuses_busy_issue_lock(tmp_path, monkeypatch, operatio
 
 @pytest.mark.parametrize("operation", ["run", "reattach"])
 def test_leaf_controller_holds_issue_lock_before_run_state(tmp_path, monkeypatch, operation):
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "mimir-worklink")
     claims = ChainlinkClaims(
         agent_id="poller", home_path=tmp_path,
         runner=lambda args: subprocess.CompletedProcess(args, 0, json.dumps({

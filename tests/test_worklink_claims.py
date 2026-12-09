@@ -35,8 +35,14 @@ def completed(args: Sequence[str], returncode: int = 0) -> subprocess.CompletedP
 
 
 @pytest.fixture
-def orphan_claims(tmp_path):
-    locks = {"2152": {"issue_id": 2152, "agent_id": "mimir-worklink"}}
+def orphan_claims(tmp_path, monkeypatch):
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
+    locks = {"2152": {"issue_id": 2152, "agent_id": "cultivate-worklink"}}
     releases, events = [], []
 
     def runner(args):
@@ -60,16 +66,32 @@ def test_orphan_lock_reconciliation_releases_and_logs_own_lock(orphan_claims, ca
         assert claims.reconcile_orphan_locks() == [2152]
     assert not locks and releases == [2152]
     assert events == [("worklink_lock_reconciled", {
-        "issue_id": 2152, "claimant": "mimir-worklink",
+        "issue_id": 2152, "claimant": "cultivate-worklink",
         "reason": "no_run_state_or_live_controller_factory_absent_or_terminal",
     })]
-    assert "issue_id=2152 claimant=mimir-worklink reason=" in caplog.text
+    assert "issue_id=2152 claimant=cultivate-worklink reason=" in caplog.text
 
 
-@pytest.mark.parametrize("claimant", ["human", "another-agent", None, ""])
+@pytest.mark.parametrize("claimant", ["human", "mimir-worklink", None, ""])
 def test_orphan_lock_reconciliation_foreign_claimant_untouched(orphan_claims, claimant):
     claims, locks, releases, _ = orphan_claims
     locks["2152"]["agent_id"] = claimant
+    runner, reads = claims.runner, []
+
+    def list_once(args):
+        reads.append(args[1:3])
+        return runner(args)
+
+    claims.runner = list_once
+    assert claims.reconcile_orphan_locks() == []
+    assert reads == [["locks", "list"]]
+    assert releases == [] and "2152" in locks
+
+
+def test_orphan_lock_reconciliation_needs_configured_claimant(tmp_path, orphan_claims):
+    claims, locks, releases, _ = orphan_claims
+    (tmp_path / ".chainlink/agent.json").unlink()
+    locks["2152"].pop("agent_id")
     assert claims.reconcile_orphan_locks() == []
     assert releases == [] and "2152" in locks
 

@@ -591,10 +591,8 @@ def _require_incident_quiescent(home: Path, issue_id: int, run: Runner, chainlin
 
 
 def _require_no_active_claim(
-    issue_id: int, run: Runner, chainlink_bin: str, *, allow_worklink_claim: bool = False,
+    issue_id: int, run: Runner, chainlink_bin: str, *, allowed_claimant: str | None = None,
 ) -> dict | None:
-    from .worklink.claims import WORKLINK_LOCK_CLAIMANT
-
     result = run([chainlink_bin, "locks", "list", "--json"])
     if result.returncode != 0:
         raise ValueError("cannot verify active claims: chainlink locks list failed")
@@ -612,8 +610,8 @@ def _require_no_active_claim(
         if isinstance(raw_id, bool) or not str(raw_id).isascii() or not str(raw_id).isdecimal():
             raise ValueError("cannot verify active claims: invalid issue identity")
         if int(raw_id) == issue_id:
-            if (not allow_worklink_claim or not isinstance(value, dict)
-                    or value.get("agent_id") != WORKLINK_LOCK_CLAIMANT or retained is not None):
+            if (allowed_claimant is None or not isinstance(value, dict)
+                    or value.get("agent_id") != allowed_claimant or retained is not None):
                 raise ValueError("issue has an active claim")
             retained = value
     return retained
@@ -625,7 +623,7 @@ def _recover_session(args: argparse.Namespace) -> int:
     from dataclasses import replace
     from mimir.event_logger import init_logger
     from .worklink.autonomy import chainlink_bin
-    from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION
+    from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION, worklink_lock_claimant
     from .worklink.control import _claim_mutex, _runner, release_worklink_leaf_session
     from .worklink.dispatch_failures import (
         clear_operator_incident, current_failure_record, dispatch_failure_state_dir,
@@ -643,6 +641,7 @@ def _recover_session(args: argparse.Namespace) -> int:
     try:
         if not args.confirm_quiescent:
             raise ValueError("operator_confirmation_required")
+        claimant = worklink_lock_claimant(home)
         if args.worklink_action == "release-session" and release_worklink_leaf_session(
             home, args.issue_id, args.attempt, runner=run, chainlink_bin=binary,
         ):
@@ -656,7 +655,7 @@ def _recover_session(args: argparse.Namespace) -> int:
             if not acquired:
                 raise ValueError("issue has an active claim")
             retained_claim = _require_no_active_claim(
-                args.issue_id, run, binary, allow_worklink_claim=recovering,
+                args.issue_id, run, binary, allowed_claimant=claimant if recovering else None,
             )
             records = load_factory_records_for_issue(home, args.issue_id)
             if len(records) != 1:

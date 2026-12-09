@@ -579,12 +579,22 @@ def test_shutdown_release_timeout_is_fail_soft(
     assert "shutdown claim discovery failed" in caplog.text
 
 
-def test_worklink_runner_uses_process_scoped_agent_id(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("owner", [None, "cultivate-worklink:process-a"])
+def test_worklink_runner_uses_process_scoped_agent_id(tmp_path, monkeypatch, owner) -> None:
     from mimir_cultivate.worklink.orchestrator import WorklinkRunner
 
-    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "mimir-worklink:process-a")
-    runner = WorklinkRunner(home=Path("/tmp/home"), repo=Path("/tmp/repo"))
-    assert runner.agent_id == "mimir-worklink:process-a"
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(
+        '{"agent_id": "cultivate-worklink", "machine_id": "test-machine", "description": ""}'
+    )
+    if owner is None:
+        monkeypatch.delenv("MIMIR_WORKLINK_CLAIM_OWNER", raising=False)
+    else:
+        monkeypatch.setenv("MIMIR_WORKLINK_CLAIM_OWNER", owner)
+    runner = WorklinkRunner(home=tmp_path, repo=tmp_path)
+    assert runner.agent_id == (owner or "cultivate-worklink")
 
 
 def test_issue_ids_with_label_tolerates_bad_json() -> None:
@@ -2988,15 +2998,24 @@ def test_poller_retries_claim_contention_after_backoff(tmp_path, monkeypatch):
     assert dispatch_failures.load_failure_state(state_dir)["issues"] == {}
 
 
-def test_stale_worklink_lock_released_on_next_tick(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_stale_worklink_lock_released_on_next_tick(tmp_path, monkeypatch, mismatch):
     poller = _load_poller_module()
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "cultivate-worklink")
+    agent = tmp_path / ".chainlink/agent.json"
+    agent.parent.mkdir()
+    agent.write_text(json.dumps({
+        "agent_id": "mimir-worklink" if mismatch else "cultivate-worklink",
+        "machine_id": "test-machine",
+        "description": "",
+    }))
     monkeypatch.setattr(poller, "BackendRegistry", lambda _: None)
     monkeypatch.setattr(poller.WorklinkConfig, "load", lambda _: object())
     monkeypatch.setattr(poller, "pending_failure_alerts", lambda _: (set(), []))
     # Reconciliation must run even when incident delivery suppresses ready dispatch.
     monkeypatch.setattr(poller, "_deliver_failure_alerts", lambda *args: False)
-    locks = {"2152": {"issue_id": 2152, "agent_id": "mimir-worklink"}}
+    locks = {"2152": {"issue_id": 2152, "agent_id": "cultivate-worklink"}}
     calls, events = [], []
 
     def run(args, **kwargs):
@@ -3011,9 +3030,15 @@ def test_stale_worklink_lock_released_on_next_tick(tmp_path, monkeypatch):
     monkeypatch.setattr(poller.subprocess, "run", run)
     monkeypatch.setattr(poller, "_emit", events.append)
     assert poller.main() == 0
+    if mismatch:
+        assert not calls and locks
+        assert len(events) == 1 and events[0]["signal"] == "worklink_poller_misconfigured"
+        assert "Worklink agent identity mismatch" in events[0]["reason"]
+        return
     assert not locks
     assert len([c for c in calls if c[1:3] == ["locks", "release"]]) == 1
-    assert any(e.get("signal") == "worklink_lock_reconciled" and e["issue_id"] == 2152 for e in events)
+    assert any(e.get("signal") == "worklink_lock_reconciled" and e["issue_id"] == 2152
+               and e["claimant"] == "cultivate-worklink" for e in events)
 
 
 def _run_poller(tmp: Path, env_extra: dict[str, str]) -> list[dict]:

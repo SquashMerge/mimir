@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import threading
 from types import SimpleNamespace
@@ -98,8 +99,10 @@ async def test_daemon_observation_backs_off_to_a_bounded_interval(monkeypatch):
     assert max(sleeps) == compute._OBSERVE_INTERVAL_CAP_S
 
 
-@pytest.mark.parametrize("sync_base", [False, True])
-def test_session_helper_timeout_outlasts_its_bounded_work(tmp_path, monkeypatch, sync_base):
+@pytest.mark.parametrize(("operation", "sync_base"), [
+    ("session_resume", False), ("session_resume", True), ("session_rearm", False),
+])
+def test_session_helper_timeout_outlasts_its_bounded_work(tmp_path, monkeypatch, operation, sync_base):
     """Ordinary helpers keep their backstop; explicit base sync gets its longer budget."""
     from mimir_cultivate.worklink import daemon_config, daemon_service, worker_exec
     from mimir_cultivate.worklink.worker_client import SESSION_BASE_SYNC_TIMEOUT_S
@@ -120,18 +123,21 @@ def test_session_helper_timeout_outlasts_its_bounded_work(tmp_path, monkeypatch,
     run = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"resumed":true}'))
     monkeypatch.setattr(worker_exec.subprocess, "run", run)
     request = {
-        "version": 1, "op": "session_resume", "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
+        "version": 1, "op": operation, "executor_identity": worker_exec.EXECUTOR_PROTOCOL_IDENTITY,
         "path": str(checkout), "issue": 7, "attempt": 6, "device": info.st_dev, "inode": info.st_ino,
         "generation": generation, "opencode_session_id": "ses_fixture",
     }
     if sync_base:
         request["sync_base"] = True
+    if operation == "session_rearm":
+        request["reattach_timeout_s"] = 90
     fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
     try:
         worker_exec._handle_session(Mock(), request, [fd])
     finally:
         os.close(fd)
     run.assert_called_once()
+    assert json.loads(run.call_args.kwargs["input"]) == request
     assert run.call_args.kwargs["timeout"] == (
         SESSION_BASE_SYNC_TIMEOUT_S if sync_base else daemon_config.SESSION_HELPER_TIMEOUT_S
     )
