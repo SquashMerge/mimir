@@ -407,6 +407,17 @@ def test_resume_session_rejects_caller_supplied_input_at_executor_boundary(field
         _handle_session(None, request, [123])
 
 
+@pytest.mark.parametrize("operation,flag", [("session_resume", True), ("session_rearm", 1)])
+def test_daemon_exit_rpc_requires_explicit_rearm(operation, flag):
+    from mimir_cultivate.worklink.worker_exec import _handle_session
+
+    request = dict.fromkeys(("version", "executor_identity", "issue", "attempt", "device", "inode",
+                             "path", "generation", "opencode_session_id"), "fixture")
+    request.update(op=operation, require_daemon_exit=flag)
+    with pytest.raises(RuntimeError, match="exact contract"):
+        _handle_session(None, request, [])
+
+
 def test_resume_session_cli_has_no_free_text_option():
     import argparse
     from mimir_cultivate.commands import add_argparse
@@ -1833,6 +1844,7 @@ async def test_session_exists_is_true_for_a_known_session_and_false_only_on_404(
 @pytest.mark.parametrize("case,expected", [
     ("orphaned", True), ("same_generation", False), ("session_present", False),
     ("record_present", False), ("retired_present", False), ("no_current_generation", False),
+    ("no_previous_generation", False), ("operator_attested_restart", True),
 ])
 async def test_ended_with_previous_daemon_requires_every_proof(tmp_path, case, expected):
     from mimir_cultivate.worklink.daemon_sessions import _ended_with_previous_daemon
@@ -1848,9 +1860,11 @@ async def test_ended_with_previous_daemon_requires_every_proof(tmp_path, case, e
         if case == "retired_present":
             path.with_name(f"{path.stem}.{sid}.retired.json").write_text("{}")
         current = {"same_generation": "generation-old", "no_current_generation": None}.get(case, "generation-new")
+        legacy = case in {"no_previous_generation", "operator_attested_restart"}
         assert await _ended_with_previous_daemon(
-            client, path, session_id=sid, request_generation="generation-old",
-            current_generation=current) is expected
+            client, path, session_id=sid, request_generation=None if legacy else "generation-old",
+            current_generation=current, operator_attested_restart=case == "operator_attested_restart",
+        ) is expected
 
 
 async def test_ended_with_previous_daemon_fails_closed_on_daemon_error(tmp_path):
