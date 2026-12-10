@@ -388,19 +388,23 @@ def test_conflict_queued_or_unknown_pr_has_no_resolution_authority(monkeypatch, 
     assert count == 0 and events == []
 
 
-@pytest.mark.parametrize("where", ["listing", "detail"])
-def test_conflict_ineligible_author_has_no_resolution_authority(monkeypatch, events, where):
+def test_conflict_ineligible_live_author_has_no_resolution_authority(monkeypatch, events):
     _patch_api(
         monkeypatch, mergeable=False, behind=2,
-        listed_author="outsider" if where == "listing" else "mimir-bot",
-        detail_author="outsider" if where == "detail" else "mimir-bot",
+        listed_author="mimir-bot", detail_author="outsider",
     )
     count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
     assert count == 0 and events == []
 
 
-def test_conflict_worklink_publication_identity_is_eligible(monkeypatch, events):
+def test_conflict_verified_worklink_publication_is_eligible(monkeypatch, tmp_path, events):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+    evidence = tmp_path / "state/worklink/evidence/42-1.json"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps({
+        "pr_url": "https://github.com/o/r/pull/42", "branch": "worklink/42", "head_sha": "c" * 40,
+    }))
     _patch_api(monkeypatch, mergeable=False, behind=2,
                listed_author="worklink-bot", detail_author="worklink-bot")
     count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)

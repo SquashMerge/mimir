@@ -263,6 +263,14 @@ saves it in the manifest and `repositories.yaml`, and preserves it on upgrade.
 An existing repository declaration without `auto_review` defaults to `all`;
 setup back-fills the field. Explicit conflicting values require `--force` or
 manual reconciliation.
+GitHub PR remediation has a fixed ownership rule independent of `auto_review`:
+the bot must have authored the PR, Worklink must have published it, or a
+repository collaborator must have assigned the bot or explicitly asked it to
+take on the change in an @-mention. A review request alone does not count.
+Unassigning the bot revokes assignment-based eligibility; a separate explicit
+mention handoff still applies. `base_update: always` only controls when to
+update an already eligible PR. Look for `pr_remediation_skipped_not_owned`
+in poller signals for per-tick counts of bypassed remediation candidates.
 Factory epics default on. Use `--factory-epics` / `--no-factory-epics` to set
 `MIMIR_FACTORY_EPICS_ENABLED=1` / `0` in the agent environment. Setup records
 `factory_epics` in the deployment manifest; omitting the flag preserves a saved

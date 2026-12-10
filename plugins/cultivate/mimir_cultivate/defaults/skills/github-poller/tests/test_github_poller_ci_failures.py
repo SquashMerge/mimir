@@ -129,6 +129,8 @@ def test_deferred_review_resumes_once_when_checks_conclude(
     assert "prompt" in event and "signal" not in event
     assert "CI follow-up" in event["prompt"]
     assert ("approve without a full re-review" if conclusion != "failure" else "Request changes") in event["prompt"]
+    assert "This is a review-only turn" in event["prompt"]
+    assert all(tool not in event["prompt"] for tool in ("repo_commit", "repo_push", "pr_edit_body"))
     assert event["head_sha"] == HEAD
     assert event["requested_reviewer"] == "mimir-bot"
     assert event["dedup_scope"] == "head_sha,reviewer,failed_checks"
