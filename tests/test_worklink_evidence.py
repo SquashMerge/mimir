@@ -265,7 +265,12 @@ async def test_worklink_runner_filters_retry_environment_after_order_merge(tmp_p
 
     backend = Backend()
     compute = Compute()
-    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", lambda: compute)
+
+    def daemon_compute(*, report_home):
+        assert report_home == tmp_path
+        return compute
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", daemon_compute)
 
     class Registry:
         def get(self, name):

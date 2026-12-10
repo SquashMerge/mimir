@@ -171,10 +171,10 @@ Tarball SHA-256 values:
 
 ## #2230: published factory 0.14.3 metadata refresh (2026-11-26)
 
-`factory-result.json`'s package version and exact core dependency are refreshed
-from the published `opencode2-feature-factory@0.14.3/package.json`. Its engines
-and peer dependencies are unchanged; the OpenCode agent/permission/registration
-observations remain the original capture, not a new daemon or provider run.
+The November check updated the then-current `factory-result.json` with the
+published `opencode2-feature-factory@0.14.3` version and exact core dependency.
+Its engines and peer dependencies were unchanged, and the check kept the prior
+OpenCode agent/permission/registration observations.
 
 Rechecked with `npm pack feature-factory@0.14.2 feature-factory@0.14.3
 opencode2-feature-factory@0.14.2 opencode2-feature-factory@0.14.3
@@ -210,3 +210,10 @@ each tarball into a separate scratch directory and comparing every file:
 | feature-factory | 0.14.3 | `7950c05eff8d71cf0e0087d572868aeada945077d623fe9c2fe78315cff6f4a0` |
 | opencode2-feature-factory | 0.14.3 | `85ccf689ae3ce51dd9afcb7d7cfae9cd31813a1a3472976a16e44c54f82f967d` |
 | claude-code-feature-factory | 0.14.3 | `3348421a0176d9811190ce8c7121f2b293916e585da460bffea7fc933c7c8936` |
+
+## Factory 0.15.0 registration refresh
+
+The current `factory-result.json` comes from rerunning `probe.py` on OpenCode
+2.3.0 with the published 0.15.0 pair. Both drivers and ten specialists
+registered, without `story-reader`, and the replacement-permission check
+passed. Scratch paths were normalized.

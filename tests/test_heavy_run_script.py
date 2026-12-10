@@ -15,12 +15,15 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "heavy_run.sh"
+SMALL_SCRIPT = SCRIPT.with_name("heavy-small.sh")
+REPORT_SCRIPT = SCRIPT.with_name("heavy-run-report.py")
 TIMEOUT_HELPER = Path(__file__).with_name("heavy_timeout.py")
 
 
@@ -59,9 +62,10 @@ def _lease(tmp_path: Path) -> Path:
     return tmp_path / "heavy.lock.lease"
 
 
-def _run(tmp_path: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([shutil.which("sh"), str(SCRIPT), *args], env=_env(tmp_path, **extra),
-                          capture_output=True, text=True, timeout=90)
+def _run(tmp_path: Path, *args: str, script: Path = SCRIPT,
+         **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([shutil.which("sh"), str(script), *args],
+                          env=_env(tmp_path, **extra), capture_output=True, text=True, timeout=90)
 
 
 def _wait(predicate, seconds: float = 15) -> None:
@@ -75,8 +79,8 @@ def _wait(predicate, seconds: float = 15) -> None:
 def start(tmp_path: Path):
     children = []
 
-    def launch(*args: str, **extra: str):
-        child = subprocess.Popen(["sh", str(SCRIPT), *args], env=_env(tmp_path, **extra),
+    def launch(*args: str, script: Path = SCRIPT, **extra: str):
+        child = subprocess.Popen(["sh", str(script), *args], env=_env(tmp_path, **extra),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         children.append(child)
         return child
@@ -103,6 +107,12 @@ def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) 
     owner = json.loads((_lease(tmp_path) / "owner").read_text())
     assert owner["host"] and owner["pid"] > 0 and owner["start_time"] > 0
     assert owner["timeout"] == "60"
+    assert len(owner["token"]) == 32
+    if sys.platform == "darwin" or Path("/proc/sys/kernel/random/boot_id").is_file():
+        assert owner["boot_id"]
+    assert owner["heartbeat_interval"] == 0.03
+    other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
+    assert other_owner["token"] != owner["token"] and other_owner["boot_id"] == owner["boot_id"]
     release.touch()
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == status
     assert not _lease(tmp_path).exists()
@@ -269,6 +279,10 @@ def _helper():
     return module
 
 
+def _observe(module, fd):
+    return module._observation(fd, module._read_owner(fd))
+
+
 def test_stale_lease_has_single_winner_among_process_waiters(tmp_path: Path, start) -> None:
     _frozen(tmp_path, timestamp=10**12)  # future owner time must not prevent recovery
     payload = ("from pathlib import Path; import time; "
@@ -284,16 +298,17 @@ def test_retired_cleanup_races_losing_waiter_without_failing_run(tmp_path: Path,
     module = _helper()
     lease = _frozen(tmp_path)
     loser_fd = os.open(lease, os.O_RDONLY | os.O_DIRECTORY)
+    observation = _observe(module, loser_fd)
     claimed, resume = threading.Event(), threading.Event()
     real_current, real_rmdir = module._is_current, module.os.rmdir
     retired = []
     loser = None
 
-    def pause_loser(path, fd):
-        if fd == loser_fd:
+    def pause_loser(path, identity):
+        if threading.current_thread() is not threading.main_thread():
             claimed.set()  # _break_stale has created breaking through its fd.
             assert resume.wait(10)
-        return real_current(path, fd)
+        return real_current(path, identity)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         def race_final_rmdir(path, *, dir_fd=None):
@@ -301,7 +316,7 @@ def test_retired_cleanup_races_losing_waiter_without_failing_run(tmp_path: Path,
             if dir_fd is None and Path(path).name.startswith(lease.name + ".retired-") and not retired:
                 retired.append(Path(path))
                 assert not (Path(path) / "breaking").exists()
-                loser = pool.submit(module._break_stale, lease, loser_fd, "7\n")
+                loser = pool.submit(module._break_stale, lease, loser_fd, observation)
                 assert claimed.wait(10)
                 assert (Path(path) / "breaking").is_dir()
                 # Real rmdir now raises ENOTEMPTY, with the loser still paused.
@@ -415,6 +430,7 @@ def test_stale_break_single_winner_preserves_replacement(tmp_path: Path, monkeyp
     module = _helper()
     lease = _frozen(tmp_path)
     fds = [os.open(lease, os.O_RDONLY | os.O_DIRECTORY) for _ in range(8)]
+    observation = _observe(module, fds[0])
     real_delete = module.shutil.rmtree
 
     def delete_detached(path):
@@ -425,7 +441,7 @@ def test_stale_break_single_winner_preserves_replacement(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(module.shutil, "rmtree", delete_detached)
     try:
-        winners = [module._break_stale(lease, fd, "7\n") for fd in fds]
+        winners = [module._break_stale(lease, fd, observation) for fd in fds]
         assert winners == [True] + [False] * 7
         assert (lease / "heartbeat").read_text() == "new-holder\n"
     finally:
@@ -447,7 +463,7 @@ def test_failed_stale_rename_does_not_delete(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(Path, "rename", lost_rename)
     monkeypatch.setattr(module.shutil, "rmtree", unexpected_delete)
     try:
-        assert module._break_stale(lease, fd, "7\n") is False
+        assert module._break_stale(lease, fd, _observe(module, fd)) is False
         assert (lease / "heartbeat").read_text() == "7\n"
     finally:
         os.close(fd)
@@ -483,20 +499,32 @@ def test_abandoned_empty_lease_gets_full_monotonic_grace(tmp_path: Path, monkeyp
         os.close(fd)
 
 
-@pytest.mark.parametrize("change", ["counter", "generation"])
-def test_break_revalidates_observed_generation_and_counter(tmp_path: Path, change: str) -> None:
+@pytest.mark.parametrize("change", ["counter", "generation", "owner", "missing"])
+def test_break_revalidates_observed_generation_and_counter(tmp_path: Path, monkeypatch, change: str) -> None:
     module = _helper()
     lease = _frozen(tmp_path)
     fd = os.open(lease, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if change == "generation":
-            lease.rename(tmp_path / "old-generation")
-            _frozen(tmp_path)  # same counter, different generation
+        observation = _observe(module, fd)
+        displaced = tmp_path / "old-generation"
+        if change in ("generation", "missing"):
+            lease.rename(displaced)
+            if change == "generation":
+                _frozen(tmp_path)  # Identical legacy contents, different generation.
+            else:
+                def unexpected_retire(path):
+                    pytest.fail("a missing path must not be renamed; it could have a new holder")
+
+                monkeypatch.setattr(module, "_retire", unexpected_retire)
+        elif change == "owner":
+            module._hold(fd, "medium", "slot1")
+            (lease / "heartbeat").write_text("7\n")
         else:
             (lease / "heartbeat").write_text("8\n")
-        assert module._break_stale(lease, fd, "7\n") is False
-        assert lease.is_dir()
+        assert module._break_stale(lease, fd, observation) is False
+        assert lease.is_dir() == (change != "missing")
         assert not (lease / "breaking").exists()
+        assert not (displaced / "breaking").exists()
     finally:
         os.close(fd)
 
@@ -526,7 +554,7 @@ def test_normal_release_coordinates_with_inflight_stale_break(tmp_path: Path, mo
     monkeypatch.setattr(module.time, "sleep", observe_wait)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            breaker = pool.submit(module._break_stale, lease, fd, "7\n")
+            breaker = pool.submit(module._break_stale, lease, fd, _observe(module, fd))
             assert renaming.wait(10)
 
             def release():
@@ -561,6 +589,29 @@ def test_displaced_holder_never_updates_or_releases_replacement(tmp_path: Path, 
     release.touch()
     assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     assert (lease / "heartbeat").read_text() == "7\n"
+
+
+def test_release_rechecks_generation_after_claim(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    lease = _lease(tmp_path)
+    fd = _acquire_slot1(module, lease)
+    displaced = tmp_path / "displaced"
+    mkdir = module.os.mkdir
+
+    def replace_before_claim(path, mode=0o777, *, dir_fd=None):
+        if path == "breaking" and dir_fd == fd:
+            # Another waiter retired the old generation; its cleanup is delayed.
+            lease.rename(displaced)
+            _frozen(tmp_path)
+        return mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(module.os, "mkdir", replace_before_claim)
+    try:
+        module._release(lease, fd)
+        assert (lease / "heartbeat").read_text() == "7\n"
+        assert not (displaced / "breaking").exists()
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("timestamp", [0, 10**12])
@@ -1051,6 +1102,172 @@ def test_jobs_start_in_arrival_order(tmp_path: Path, start) -> None:
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 
+def _remap_inode_view(module, monkeypatch, *, stable: bool) -> None:
+    # Use an independent filesystem view for only this helper, so the other
+    # observer and filesystem assertions keep seeing the underlying values.
+    def remap(info, offset):
+        return SimpleNamespace(st_dev=info.st_dev + offset, st_ino=info.st_ino + offset)
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(
+        **{**vars(os), "stat": lambda *args, **kwargs: remap(os.stat(*args, **kwargs), 100),
+           "fstat": lambda fd: remap(os.fstat(fd), 100 if stable else 200)},
+    ))
+
+
+@pytest.mark.parametrize("metadata", ["current", "legacy", "unparseable"])
+def test_cross_host_queue_waits_for_a_lagging_older_ticket(tmp_path: Path, monkeypatch,
+                                                         metadata: str) -> None:
+    host, guest = _helper(), _helper()
+    base = str(tmp_path / "heavy.lock")
+    ticket, fd = host.Queue(base, 2).enqueue()
+    host._hold(fd, "medium", "ticket")
+    if metadata == "legacy":
+        (ticket / "owner").write_text('{"host": "macOS", "pid": 123, "role": "ticket"}\n')
+    elif metadata == "unparseable":
+        (ticket / "owner").write_bytes(b"\xff")
+    heartbeat = host.Heartbeat()
+    heartbeat.held[ticket] = fd
+    now = [0.0]
+    _remap_inode_view(guest, monkeypatch, stable=True)
+    assert guest.os.stat(ticket).st_ino != host.os.stat(ticket).st_ino
+    host_slot = _lease(tmp_path)
+    host_slot_fds = []
+    guest_held = guest.Heartbeat()
+
+    def advance(_delay):
+        now[0] += 0.5
+        if now[0] <= 4 and now[0].is_integer():
+            heartbeat.beat()
+        if now[0] == 4:
+            slot_fd = host.Lease(host_slot, 2).try_take()
+            assert slot_fd is not None, "the guest took the older host ticket's slot"
+            host_slot_fds.append(slot_fd)
+            host._hold(slot_fd, "medium", "slot1")
+            host._release(ticket, fd)
+        assert now[0] <= 5, "the guest did not make progress after the host entered"
+
+    real_read = guest._read
+
+    def lagged_read(open_fd, name):
+        value = real_read(open_fd, name)
+        # A heartbeat arrives 1.5 seconds late: the first visible advance is
+        # at t=2.5, beyond the old two-second stale threshold.
+        if name == "heartbeat" and value is not None and os.path.sameopenfile(fd, open_fd):
+            return f"{max(0, int(now[0] - 1.5))}\n"
+        return value
+
+    monkeypatch.setattr(guest, "_read", lagged_read)
+    monkeypatch.setattr(guest, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=advance,
+                                                      time=time.time))
+    try:
+        # A guest that beats faster must still use the known owner's interval;
+        # with an unknown owner it falls back to its own interval.
+        interval = 0.5 if metadata == "current" else 1
+        guest._acquire(base, "medium", 2, interval, guest_held)
+        assert list(guest_held.held) == [_slot(tmp_path, "lease2")], (
+            "the guest overtook the older live host ticket"
+        )
+    finally:
+        for path, held_fd in guest_held.held.items():
+            guest._release(path, held_fd)
+            os.close(held_fd)
+        for slot_fd in host_slot_fds:
+            host._release(host_slot, slot_fd)
+            os.close(slot_fd)
+        host._release(ticket, fd)
+        os.close(fd)
+
+
+def test_crashed_ticket_is_reclaimed_across_an_inode_remap(tmp_path: Path, monkeypatch) -> None:
+    host, guest = _helper(), _helper()
+    base = str(tmp_path / "heavy.lock")
+    host_queue = host.Queue(base, 3)
+    ticket, fd = host_queue.enqueue()
+    # The owner advertises a slower heartbeat; its floor is 6 seconds.
+    host._hold(fd, "medium", "ticket", 2)
+    host._write(fd, "heartbeat", "7\n")
+    os.close(fd)  # Crashed before it could release.
+    guest_queue = guest.Queue(base, 3)
+    mine, mine_fd = guest_queue.enqueue()
+    guest._hold(mine_fd, "medium", "ticket")
+    now = [0]
+    monkeypatch.setattr(guest, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    read = guest._read
+
+    def read_with_older_sample(fd, name):
+        return "3\n" if now[0] == 5 and name == "heartbeat" else read(fd, name)
+
+    monkeypatch.setattr(guest, "_read", read_with_older_sample)
+    _remap_inode_view(guest, monkeypatch, stable=True)
+    try:
+        assert not guest_queue.at_head(mine)
+        # Simulate a remap after the initial observation; an fd and the path
+        # can now report different numbers for the same shared directory.
+        _remap_inode_view(guest, monkeypatch, stable=False)
+        now[0] = 5
+        assert not guest_queue.at_head(mine)
+        assert ticket.is_dir()
+        now[0] = 6
+        guest_queue.at_head(mine)  # Retires the ticket; re-lists on the next pass.
+        assert not ticket.exists()
+        assert guest_queue.at_head(mine)
+        guest._release(mine, mine_fd)
+        assert not mine.exists()
+    finally:
+        os.close(mine_fd)
+
+
+def test_reused_ticket_with_unparseable_owner_gets_its_own_stale_window(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    queue = module.Queue(str(tmp_path / "heavy.lock"), 3)
+    now = [0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    ticket, fd = queue.enqueue()
+    os.close(fd)
+    mine = ticket.with_name("000000000002")
+
+    def publish_counter():
+        (ticket / "owner").write_bytes(b"\xff")
+        (ticket / "heartbeat").write_text("0\n")
+
+    publish_counter()
+    assert not queue.at_head(mine)
+    shutil.rmtree(ticket)
+    ticket.mkdir()  # A delayed enqueuer publishes the same ticket number.
+    publish_counter()
+    now[0] = 3
+    assert not queue.at_head(mine)
+    assert ticket.is_dir(), "the new generation must not inherit the old stale timer"
+    now[0] = 6
+    queue.at_head(mine)
+    assert not ticket.exists()
+    assert queue.at_head(mine)
+
+
+def test_listed_older_ticket_blocks_admission_during_a_lookup_miss(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    queue = module.Queue(str(tmp_path / "heavy.lock"), 3)
+    ticket, fd = queue.enqueue()
+    os.close(fd)
+    mine = ticket.with_name("000000000002")
+    real_open = os.open
+    real_exists = Path.exists
+
+    def stale_lookup(path, *args, **kwargs):
+        if path == ticket:
+            raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
+
+    def stale_exists(path, *args, **kwargs):
+        return path != ticket and real_exists(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(**{**vars(os), "open": stale_lookup}))
+    monkeypatch.setattr(Path, "exists", stale_exists)
+    assert not queue.at_head(mine)
+    ticket.rmdir()
+    assert queue.at_head(mine)
+
+
 def test_a_dead_waiters_ticket_goes_stale_and_does_not_block(tmp_path: Path, start) -> None:
     queue = _slot(tmp_path, "queue")
     queue.mkdir()
@@ -1184,7 +1401,7 @@ def test_helper_source_parses_at_the_python39_floor() -> None:
     ast.parse(SCRIPT.with_suffix(".py").read_text(), feature_version=(3, 9))
 
 
-@pytest.mark.parametrize("tier", ["medium", "large"])
+@pytest.mark.parametrize("tier", ["medium", "large", "small"])
 def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
     # Regression: Path.stat(follow_symlinks=...) is 3.10+. Under the system 3.9 the
     # helper ran its command, then raised in _release and left the lease held.
@@ -1199,4 +1416,327 @@ def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
     assert not _slot(tmp_path, "lease").exists() and not _slot(tmp_path, "lease2").exists()
     queue = _slot(tmp_path, "queue")
     assert not queue.exists() or not any(queue.iterdir())
+    small_queue = _slot(tmp_path, "small.queue")
+    assert not small_queue.exists() or not any(small_queue.iterdir())
+    assert not _slot(tmp_path, "small.lease").exists()
     assert not list(tmp_path.glob("*.retired-*"))
+
+
+def _tickets(queue: Path) -> list[Path]:
+    return sorted(path for path in queue.glob("*") if path.name.isdigit())
+
+
+def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
+    first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
+    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT)
+    _wait(first_in.exists)
+    assert _slot(tmp_path, "small.lease").is_dir()
+    assert not _slot(tmp_path, "queue").exists()
+    assert not _slot(tmp_path, "lease2").exists()
+    # A v1 helper takes this exact directory and knows nothing about the small lane.
+    module = _helper()
+    legacy = module.Lease(_lease(tmp_path), 600)
+    fd = legacy.try_take()
+    assert fd is not None, "a small job took the v1/main slot"
+    try:
+        module._release(legacy.path, fd)
+    finally:
+        os.close(fd)
+
+    large_in, large_go = tmp_path / "large-in", tmp_path / "large-go"
+    large = start(sys.executable, "-c", _marking_payload(large_in, large_go))
+    _wait(large_in.exists)
+    assert _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
+    medium_in = tmp_path / "medium-in"
+    medium = start("touch", str(medium_in), MIMIR_HEAVY_TIER="medium")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 1)
+
+    next_in = tmp_path / "next-in"
+    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
+    first_go.touch()
+    _wait(next_in.exists)
+    assert large.poll() is None and not medium_in.exists()
+    large_go.touch()
+    for child in (small, next_small, large, medium):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert medium_in.exists()
+
+
+def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
+    queue = _slot(tmp_path, "small.queue")
+    children = []
+    entered = [tmp_path / f"in-{i}" for i in range(3)]
+    release = [tmp_path / f"release-{i}" for i in range(3)]
+    children.append(start(sys.executable, "-c", _marking_payload(entered[0], release[0]),
+                          script=SMALL_SCRIPT))
+    _wait(entered[0].exists)
+    for i in (1, 2):
+        children.append(start(sys.executable, "-c", _marking_payload(entered[i], release[i]),
+                              script=SMALL_SCRIPT))
+        _wait(lambda: len(_tickets(queue)) == i)
+    ticket_beat = _tickets(queue)[0] / "heartbeat"
+    _wait(lambda: ticket_beat.exists() and int(ticket_beat.read_text()) >= 3)
+    assert not any(path.exists() for path in entered[1:])
+    assert not any(_slot(tmp_path, name).exists() for name in ("lease", "lease2", "queue"))
+    for i in (0, 1):
+        release[i].touch()
+        _wait(entered[i + 1].exists)
+        assert not any(path.exists() for path in entered[i + 2:])
+    release[2].touch()
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert not _tickets(queue)
+
+
+def test_small_slot_count_is_configurable(tmp_path: Path, start) -> None:
+    release = tmp_path / "release"
+    children = [start(sys.executable, "-c", _marking_payload(tmp_path / f"in-{i}", release),
+                      script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="2") for i in range(3)]
+    _wait(lambda: sum(path.exists() for path in tmp_path.glob("in-*")) == 2)
+    _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
+    assert _slot(tmp_path, "small.lease2").is_dir()
+    release.touch()
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert len(list(tmp_path.glob("in-*"))) == 3
+
+
+def test_small_cap_terms_then_kills_group_but_leaves_identical_command_alive(
+        tmp_path: Path, start) -> None:
+    grandchild = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: print('grandchild got TERM', flush=True))\n"
+        "print('grandchild ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    payload = (
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "if 'UNRELATED' in os.environ:\n"
+        "    print('unrelated ready', flush=True)\n"
+        "else:\n"
+        "    Path(sys.argv[1]).write_text(str(os.getpgrp()))\n"
+        f"    subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        "time.sleep(60)\n"
+    )
+    # A separate group with the exact same argv detects pattern matching.
+    group_id = tmp_path / "unique-command"
+    command = [sys.executable, "-c", payload, str(group_id)]
+    unrelated = subprocess.Popen(command, env={**os.environ, "UNRELATED": "1"},
+                                 start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        assert unrelated.stdout.readline().strip() == "unrelated ready"
+        holder = start(*command, script=SMALL_SCRIPT,
+                       MIMIR_HEAVY_SMALL_MAX_S="1.5", MIMIR_HEAVY_SMALL_GRACE_S="0.3")
+        # The grandchild keeps stdout open even after the leader exits on TERM.
+        # EOF within this guard proves the TERM-resistant grandchild was killed.
+        try:
+            assert holder.wait(timeout=12) == 125
+            assert unrelated.poll() is None, "cap signalled an unrelated process with identical argv"
+            out, err = holder.communicate(timeout=12)
+        except (AssertionError, subprocess.TimeoutExpired):
+            if group_id.exists():
+                try:
+                    os.killpg(int(group_id.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+        assert out.splitlines() == ["grandchild ready", "grandchild got TERM"]
+        assert err.strip() == (
+            "small-lane cap exceeded after 1.5 s; rerun as medium; "
+            "a killed cargo/nextest run may leave the target dir inconsistent: "
+            "`cargo clean -p <pkg>` if you see link errors"
+        )
+        assert not _slot(tmp_path, "small.lease").exists()
+        record = json.loads(_slot(tmp_path, "metrics").read_text())
+        assert record["cap_killed"] is True
+        assert record["run_s"] >= 1.8  # The full grace is measured after the cap.
+    finally:
+        unrelated.kill()
+        unrelated.communicate(timeout=10)
+
+
+def test_unleased_small_still_enforces_cap(tmp_path: Path) -> None:
+    result = _run(tmp_path, "sleep", "2", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_FILE="",
+                  MIMIR_HEAVY_TIMEOUT_TOOL="/absent", MIMIR_HEAVY_SMALL_MAX_S="0.1",
+                  MIMIR_HEAVY_SMALL_GRACE_S="0.1")
+    assert result.returncode == 125, result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("args,addopts", [
+    (["-n", "2"], ""), (["-nauto"], ""), (["--numprocesses=2"], ""),
+    (["--dist", "load"], ""), (["--tx=popen"], ""), ([], "-n auto"),
+    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""),
+])
+def test_small_refuses_xdist_before_running(
+        tmp_path: Path, args: list[str], addopts: str) -> None:
+    pytest_script = tmp_path / "pytest"
+    pytest_script.write_text("print('unexpectedly ran')\n")
+    result = _run(tmp_path, sys.executable, str(pytest_script), *args, script=SMALL_SCRIPT,
+                  PYTEST_ADDOPTS=addopts)
+    assert result.returncode != 0 and "small lane refuses pytest -n/xdist" in result.stderr
+    assert result.stdout == ""
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> None:
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\naddopts = -n auto\n")
+    selection = tmp_path / "test_serial.py"
+    selection.write_text(
+        "import os\n"
+        "def test_small_limits(pytestconfig):\n"
+        "    assert pytestconfig.pluginmanager.is_blocked('xdist')\n"
+        "    for name in ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS'):\n"
+        "        assert os.environ[name] == '4'\n"
+        "    assert os.getpriority(os.PRIO_PROCESS, 0) == min(19, "
+        + str(os.getpriority(os.PRIO_PROCESS, 0) + 10) + ")\n"
+    )
+    result = _run(tmp_path, sys.executable, "-m", "pytest", "-c", str(config), "-q", str(selection),
+                  script=SMALL_SCRIPT, CARGO_BUILD_JOBS="32", NEXTEST_TEST_THREADS="32",
+                  UV_CONCURRENT_BUILDS="32", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    assert result.returncode == 0 and "1 passed" in result.stdout, result
+
+
+def test_small_non_pytest_job_can_run_with_ambient_xdist_defaults(tmp_path: Path) -> None:
+    result = _run(tmp_path, sys.executable, "-c", "import os; print(os.environ['PYTEST_ADDOPTS'])",
+                  script=SMALL_SCRIPT, PYTEST_ADDOPTS="-n auto")
+    assert result.returncode == 0 and result.stdout.strip() == "-o addopts= -p no:xdist"
+
+
+@pytest.mark.parametrize("name,value", [
+    ("MIMIR_HEAVY_SMALL_SLOTS", "0"), ("MIMIR_HEAVY_SMALL_MAX_S", "nan"),
+    ("MIMIR_HEAVY_SMALL_MAX_S", "0"), ("MIMIR_HEAVY_SMALL_GRACE_S", "inf"),
+])
+def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: str) -> None:
+    result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')", script=SMALL_SCRIPT,
+                  **{name: value})
+    assert result.returncode != 0 and name in result.stderr
+    assert result.stdout == "" and not _slot(tmp_path, "small.queue").exists()
+
+
+def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
+    monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
+    monkeypatch.setattr(module, "_relay_run", lambda command: pytest.fail("relayed a small job"))
+    with pytest.raises(ValueError, match="relay does not support the small lane"):
+        module.run(["true"])
+
+
+def test_nested_small_wrapper_skips_relay_and_reacquisition(tmp_path: Path) -> None:
+    result = _run(tmp_path, "sh", "-c", "echo nested", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_LOCK_HELD="1", WORKLINK_LEASE_SOCKET=str(tmp_path / "absent"),
+                  MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 0 and result.stdout.strip() == "nested", result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_configures_quota_and_enrolls_child(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    read_text = Path.read_text
+    mkdir = Path.mkdir
+
+    def publish_controls(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if path.parent == tmp_path:
+            (path / "cpu.max").touch()
+            (path / "cgroup.procs").touch()
+
+    monkeypatch.setattr(Path, "mkdir", publish_controls)
+    monkeypatch.setattr(Path, "read_text", lambda path: (
+        "0::/test\n" if path == Path("/proc/self/cgroup") else read_text(path)
+    ))
+    monkeypatch.setenv("MIMIR_HEAVY_SMALL_CGROUP", str(tmp_path))
+    group = module._small_cgroup()
+    assert group.parent == tmp_path and (group / "cpu.max").read_text() == "400000 100000"
+    monkeypatch.setattr(module.os, "nice", lambda value: None)
+    module._small_child(group)
+    assert (group / "cgroup.procs").read_text() == str(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_missing_quota_controller_falls_back(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    parent = tmp_path / "delegated"
+    parent.mkdir()
+    monkeypatch.setattr(Path, "read_text", lambda path: "0::/test\n")
+    monkeypatch.setenv("MIMIR_HEAVY_SMALL_CGROUP", str(parent))
+    assert module._small_cgroup() is None
+    assert not list(parent.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_does_not_use_cgroup_membership_outside_mount(monkeypatch) -> None:
+    module = _helper()
+    monkeypatch.delenv("MIMIR_HEAVY_SMALL_CGROUP", raising=False)
+    monkeypatch.setattr(Path, "read_text", lambda path: "0::/../../outside-mount\n")
+    monkeypatch.setattr(Path, "mkdir", lambda path: pytest.fail("tried to use cgroup outside mount"))
+    assert module._small_cgroup() is None
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_small_group_permission_error_is_only_ignored_on_macos(monkeypatch, platform: str) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+
+    def refused(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(module.os, "killpg", refused)
+    if platform == "darwin":
+        assert not module._signal_small_group(42, signal.SIGKILL)
+    else:
+        with pytest.raises(PermissionError):
+            module._signal_small_group(42, signal.SIGKILL)
+
+
+def test_metrics_appended_by_all_tiers_and_reported(tmp_path: Path, start) -> None:
+    children = [start("true", MIMIR_HEAVY_TIER=tier) for tier in ("small", "medium", "large")]
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    metrics = _slot(tmp_path, "metrics")
+    records = [json.loads(line) for line in metrics.read_text().splitlines()]
+    assert stat.S_IMODE(metrics.stat().st_mode) == 0o666
+    assert sorted(record["tier"] for record in records) == ["large", "medium", "small"]
+    for record in records:
+        assert record["wait_s"] >= 0 and record["run_s"] > 0 and record["cap_killed"] is False
+    with metrics.open("a") as output:
+        output.write(json.dumps({"tier": "small", "time": time.time(), "wait_s": 42,
+                                 "run_s": 901, "cap_killed": True}) + "\n")
+    report = subprocess.run([sys.executable, str(REPORT_SCRIPT), "--days", "7",
+                             str(tmp_path / "heavy.lock")], text=True, capture_output=True, timeout=10)
+    assert report.returncode == 0, report.stderr
+    assert "small: 2 jobs, p95 wait 42.00s, p95 run 901.00s" in report.stdout
+    assert "medium: 1 jobs, p95 wait" in report.stdout
+    assert "large: 1 jobs, p95 wait" in report.stdout
+    assert "small cap-hit rate: 1/2 (50.0%)" in report.stdout
+
+
+def test_metrics_never_follow_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "untouched"
+    target.write_text("keep\n")
+    metrics = _slot(tmp_path, "metrics")
+    metrics.symlink_to(target)
+    result = _run(tmp_path, "true")
+    assert result.returncode == 0 and "metrics append failed" in result.stderr
+    assert target.read_text() == "keep\n"
+
+
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_metrics_never_write_to_a_fifo(tmp_path: Path, with_reader: bool) -> None:
+    metrics = _slot(tmp_path, "metrics")
+    os.mkfifo(metrics)
+    reader = os.open(metrics, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+    try:
+        result = subprocess.run([sys.executable, str(SCRIPT.with_suffix(".py")), "true"],
+                                env=_env(tmp_path), text=True, capture_output=True, timeout=10)
+        assert result.returncode == 0 and "metrics append failed" in result.stderr
+        if reader is not None:
+            assert os.read(reader, 1) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)

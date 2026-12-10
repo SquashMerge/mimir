@@ -51,6 +51,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Callable, Mapping
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
@@ -121,7 +122,13 @@ from .access_control import (
     get_trusted_service_from_auth_context,
     record_ingested_urls,
 )
-from .prompts import ENFORCEMENT_GUIDANCE, build_system_prompt, build_turn_prompt
+from .prompts import (
+    ENFORCEMENT_GUIDANCE,
+    TurnTimeoutDisplay,
+    TurnTimeoutDisplayMiddleware,
+    build_system_prompt,
+    build_turn_prompt,
+)
 from . import prompt_sources
 from .rate_limits import RateLimitStore
 from .saga_client import SagaClient
@@ -1559,9 +1566,12 @@ class Agent:
         turn_event_bus: Any = None,
         chat_skill_registry: ChatSkillRegistry | None = None,
         trace_controller: Any = None,
+        *,
+        turn_timeout_display_clock: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._trace_controller = trace_controller
+        self._turn_timeout_display_clock = turn_timeout_display_clock
         self._turn_logger = turn_logger
         self._buffer = message_buffer
         self._identity_resolver = getattr(message_buffer, "resolver", None)
@@ -2200,6 +2210,7 @@ class Agent:
                     FetchedContentReminderMiddleware(self._config.home),
                     SkillMemoryInjectionMiddleware(skill_sources),
                     MidTurnInjectionMiddleware(),
+                    TurnTimeoutDisplayMiddleware(),
                 )
 
             for middleware in (*self._agent_middleware, self._agent_skills_middleware):
@@ -3679,6 +3690,7 @@ class Agent:
         # commitments, Self-state, etc. Synthesis turns
         # (saga_session_end) get a dedicated template instead.
         stable_prefix_out: list[str] = []
+        resource_usage_offset_out: list[int] = []
         turn_prompt, recent = await self._build_turn_prompt(
             ctx, event,
             saga_block=memory_block,
@@ -3686,6 +3698,7 @@ class Agent:
             saga_labels=memory_labels,
             saga_query_task=saga_query_task,
             stable_prefix_out=stable_prefix_out,
+            resource_usage_offset_out=resource_usage_offset_out,
         )
 
         # Protected loaders merge their authoritative provenance into the turn
@@ -3754,6 +3767,28 @@ class Agent:
         deferred_records: list[tuple[AgentEvent, str]] = []
         try:
             async with _timeout_ctx:
+                # An injected display clock supplies both samples. The actual
+                # timeout still uses asyncio's deadline and event-loop clock.
+                display_clock = self._turn_timeout_display_clock
+                if display_clock is None:
+                    display_clock = asyncio.get_running_loop().time
+                    stream_started = _timeout_ctx.when() - timeout if timeout > 0 else display_clock()
+                else:
+                    stream_started = display_clock()
+                stable_prefix = stable_prefix_out[0] if stable_prefix_out else ""
+                turn_message = _turn_human_message(turn_prompt, stable_prefix, self._agent_model)
+                # Assign the message ID before LangGraph so the request-only
+                # display can find it without matching content from history.
+                message_id = str(uuid4())
+                turn_message.id = message_id
+                ctx.turn_timeout_display = TurnTimeoutDisplay(
+                    limit_s=timeout,
+                    started_at=stream_started,
+                    message_id=message_id,
+                    usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
+                    stable_prefix_chars=len(stable_prefix),
+                    clock=display_clock,
+                )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is
                 # the canonical message list. We drain the stream to drive the
@@ -3801,10 +3836,7 @@ class Agent:
                 # when stream_mode is a list; the fallback keeps working if a
                 # backend ignores the list and yields bare snapshots.
                 async for item in agent.astream(
-                    {"messages": [_turn_human_message(
-                        turn_prompt, stable_prefix_out[0] if stable_prefix_out else "",
-                        self._agent_model,
-                    )]},
+                    {"messages": [turn_message]},
                     config=invoke_config,
                     context=ctx.auth_with_plugin_state(),
                     stream_mode=["values", "messages"],
@@ -5556,6 +5588,7 @@ class Agent:
             tuple[str | None, InformationFlowLabels]
         ] | None = None,
         stable_prefix_out: list[str] | None = None,
+        resource_usage_offset_out: list[int] | None = None,
     ) -> tuple[str, list]:
         """Assemble the per-turn user-side prompt + the recent-message
         list. Synthesis turns get a dedicated synthesis prompt; everything
@@ -5973,6 +6006,7 @@ class Agent:
             prechecked_pr_stops=getattr(ctx, "prechecked_pr_stops", ()),
             prechecked_pr_refusals=getattr(ctx, "prechecked_pr_refusals", ()),
             stable_prefix_out=stable_prefix_out,
+            resource_usage_offset_out=resource_usage_offset_out,
         )
         ctx.ifc_labels = _merge_ifc_labels(
             ctx.ifc_labels, *(block.labels for block in source_blocks),

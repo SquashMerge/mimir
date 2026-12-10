@@ -13,13 +13,98 @@ from __future__ import annotations
 
 import os
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterable, Mapping
+from typing import Awaitable, Callable, Iterable, Mapping
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
+from langchain_core.messages import SystemMessage
 
 from .history import Message, render_identity_context, render_recent_activity
 from .core_blocks import CoreBlock, render_core_section
 from .models import AgentEvent
 from .prompt_safety import prefix_prompt_body, sanitize_prompt_field
+
+_RESOURCE_USAGE_HEADER = "## Resource usage\n\n"
+
+
+@dataclass(frozen=True)
+class TurnTimeoutDisplay:
+    limit_s: int
+    started_at: float
+    message_id: str
+    usage_offset: int
+    stable_prefix_chars: int
+    clock: Callable[[], float]
+
+    def render(self) -> str:
+        elapsed = int(max(0, self.clock() - self.started_at))
+        if self.limit_s <= 0:
+            return f"Turn timeout: disabled ({elapsed} s elapsed in the model stream)."
+        return (
+            f"Turn timeout: {elapsed} s elapsed / {self.limit_s} s limit for the model stream. "
+            "Use the time needed for the task and leave time to finish or hand off before the limit."
+        )
+
+    def insert(self, content: str, line: str, *, prefix_chars: int = 0) -> str:
+        offset = self.usage_offset - prefix_chars
+        if content.startswith(_RESOURCE_USAGE_HEADER, offset):
+            offset += len(_RESOURCE_USAGE_HEADER)
+            insert = line + "\n"
+        else:
+            insert = _RESOURCE_USAGE_HEADER + line + "\n\n"
+        return content[:offset] + insert + content[offset:]
+
+
+class TurnTimeoutDisplayMiddleware(AgentMiddleware):
+    """Refresh the clock in the model request without storing it in message history."""
+
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        from ._context import get_current_turn
+
+        turn = get_current_turn()
+        display = turn.turn_timeout_display if turn is not None else None
+        if display is None:
+            return await handler(request)
+        line = display.render()
+        for index, message in enumerate(request.messages):
+            if message.id != display.message_id:
+                continue
+            content = message.content
+            if isinstance(content, str):
+                content = display.insert(content, line)
+            elif (
+                len(content) == 2
+                and isinstance(content[1], dict)
+                and isinstance(content[1].get("text"), str)
+            ):
+                # The only structured turn prompt has a cacheable prefix and
+                # a separate live text block. Preserve the prefix verbatim.
+                stable, live = content
+                text = display.insert(live["text"], line, prefix_chars=display.stable_prefix_chars)
+                content = [stable, {**live, "text": text}]
+            else:
+                break
+            messages = list(request.messages)
+            messages[index] = message.model_copy(update={"content": content})
+            return await handler(request.override(messages=messages))
+
+        # Context compaction may remove the original turn message.
+        note = _RESOURCE_USAGE_HEADER + line
+        system = request.system_message
+        if system is None:
+            system = SystemMessage(content=note)
+        else:
+            blocks = (
+                [{"type": "text", "text": system.content}]
+                if isinstance(system.content, str) else system.content
+            )
+            system = system.model_copy(update={"content": [*blocks, {"type": "text", "text": note}]})
+        return await handler(request.override(system_message=system))
+
 
 _DEFAULT_PERSONA = """You are Mimir, a memory-centric agent. You communicate through
 channels (Slack, Discord, web, benchmark stdout).
@@ -281,6 +366,7 @@ def build_turn_prompt(
     prechecked_pr_stops: Iterable[Mapping[str, object]] = (),
     prechecked_pr_refusals: Iterable[Mapping[str, object]] = (),
     stable_prefix_out: list[str] | None = None,
+    resource_usage_offset_out: list[int] | None = None,
 ) -> str:
     """Assemble stable channel/session context before live context and event.
 
@@ -294,7 +380,9 @@ def build_turn_prompt(
     names. None falls back to the no-identity-reconciliation rendering.
 
     ``stable_prefix_out`` receives the exact byte prefix ending after the
-    reusable sections (including the separator before live sections)."""
+    reusable sections (including the separator before live sections).
+    ``resource_usage_offset_out`` receives the character offset where
+    request-local telemetry belongs, even if rolling stats are absent."""
     stable_sections: list[str] = []
     sections: list[str] = []
     # Per-section size tracking (chars). Surfaced as a ~token breakdown
@@ -491,6 +579,7 @@ def build_turn_prompt(
     # ``section_sizes``) is appended to this block at the end of
     # assembly, so the resource-usage entry's tracked size doesn't
     # include the breakdown itself.
+    usage_section_index = len(sections)
     if usage_block:
         _add_labeled("Resource usage", usage_block)
     _add_plugins("usage")
@@ -651,10 +740,26 @@ def build_turn_prompt(
             f", saga_session_id: {sanitize_prompt_field(saga_session_id)}"
             if saga_session_id else ""
         )
+        poller_part = ""
+        if event.trigger == "poller":
+            poller_extra = event.extra or {}
+            cap = poller_extra.get("prompt_chars")
+            if type(cap) is int and cap > 0:
+                poller_part = f", prompt_chars: {cap:,}, payload_chars: {len(event.content or ''):,}"
+            notice = poller_extra.get("prompt_truncation")
+            if isinstance(notice, str) and notice:
+                body = (
+                    prefix_prompt_body("Poller payload truncated — " + notice + ".")
+                    + "\nRead the rest from the original source using the poller's available tools. "
+                    "Use the item link or identifier and the poller skill's source instructions "
+                    "(for example, `pr_comments` or `pr_job_log` for the relevant PR). "
+                    "If the source cannot be read in this turn, report the missing context."
+                    + f"\n\n{body}"
+                )
         sections.append(
             f"## ▶ Current message — respond to this\n\n"
             f"[event_kind: {header_trigger}, channel: {header_channel}, "
-            f"author: {header_author}, ts: {ts}{msg_id_part}{saga_part}]\n\n"
+            f"author: {header_author}, ts: {ts}{msg_id_part}{saga_part}{poller_part}]\n\n"
             f"{body}"
         )
 
@@ -680,6 +785,10 @@ def build_turn_prompt(
         stable_prefix += "\n\n"
     if stable_prefix_out is not None:
         stable_prefix_out.append(stable_prefix)
+    if resource_usage_offset_out is not None:
+        resource_usage_offset_out.append(
+            len(stable_prefix) + sum(len(section) + 2 for section in sections[:usage_section_index]),
+        )
     return stable_prefix + "\n\n".join(sections)
 
 

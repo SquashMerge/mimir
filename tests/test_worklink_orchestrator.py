@@ -1536,13 +1536,31 @@ def test_default_work_order_and_epic_prompt_omit_tracker_identity() -> None:
         assert "#2064" not in prompt and "chainlink 2064" not in prompt.lower()
 
 
+def test_work_order_displays_configured_builder_ci_and_factory_budgets(monkeypatch) -> None:
+    from mimir_cultivate.worklink.backends.registry import WorklinkDefaults
+
+    monkeypatch.setenv("MIMIR_FACTORY_RUN_TIMEOUT_S", "12345")
+    issue = IssueContext(2064, "Improve builder prompts", "Build the feature", {"worklink:ready"})
+    template = Path(__file__).parent.parent / "plugins/cultivate/mimir_cultivate/prompt_templates/worklink-order.md"
+    order = render_work_order(
+        issue, template_path=template, backend_name="opencode", test_command="pytest", gate_mode="ci",
+        defaults=WorklinkDefaults(timeout_s=321, ci_wait_timeout_s=432),
+    )
+    assert "Base builder budget: 321 seconds" in order
+    assert "CI-wait budget: 432 seconds per published head" in order
+    assert "Factory run budget: 12345 seconds for an epic" in order
+
+
 def test_custom_work_order_can_still_use_issue_and_parent_ids(tmp_path: Path) -> None:
     template = tmp_path / "custom-order.md"
     template.write_text("Issue #{issue_id}; Parent: {parent_id}", encoding="utf-8")
     issue = IssueContext(2064, "Custom", "", set(), parent_id=1912)
-    assert render_work_order(
+    order = render_work_order(
         issue, template_path=template, backend_name="opencode", test_command="pytest",
-    ) == "Issue #2064; Parent: 1912"
+    )
+    assert order.startswith("Issue #2064; Parent: 1912\n\n")
+    assert "Base builder budget: 1800 seconds" in order
+    assert "CI-wait budget: not applicable to a local gate" in order
 
 
 def _orchestrator_runner(
@@ -3127,7 +3145,12 @@ def test_worker_attempt_removes_private_basetemp_via_worker_command(
             return RawResult(1, order.transcript_root / "fake.json", "failed", "build failed")
 
     bound = WorkerCompute(shared_filesystem=True)
-    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", lambda: bound)
+
+    def daemon_compute(*, report_home=None):
+        assert report_home is None or report_home == tmp_path
+        return bound
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", daemon_compute)
     monkeypatch.setattr(orch, "OpenCodeBackend", WorkerBackend)
     monkeypatch.setattr(LocalSubprocessComputeBackend, "for_path_checkout", classmethod(lambda cls, uid: bound))
     registry = BackendRegistry(WorklinkConfig())
@@ -9222,6 +9245,7 @@ def test_every_epic_claim_uses_factory_concurrency_cap(
         ("stale", "incident occurrence is stale"),
         ("ambiguous", "target is ambiguous"),
         ("replaced", "target was replaced"),
+        ("journal", "finish or discard this run on 0.14.3 first"),
     ],
 )
 def test_expected_factory_recovery_rechecks_identity_inside_claim_without_launch(
@@ -9323,6 +9347,16 @@ def test_expected_factory_recovery_rechecks_identity_inside_claim_without_launch
     monkeypatch.setattr(failures, "current_failure_record", current_incident)
     monkeypatch.setattr(orchestrator.ChainlinkClaims, "claim_issue", claim_issue)
     monkeypatch.setattr(orchestrator.LocalSubprocessComputeBackend, "launch", launch)
+    if mutation == "journal":
+        journal = sandbox / ".factory" / retained.run_id / "artifacts/post-merge-repairs.md"
+        journal.parent.mkdir(parents=True)
+        journal.write_text("legacy repair journal")
+        monkeypatch.setattr(orchestrator, "_verify_factory_recovery_target", lambda **kwargs: sandbox)
+
+        def unexpected_status(*args, **kwargs):
+            raise AssertionError("journal recovery tried to invoke a factory control")
+
+        monkeypatch.setattr(FeatureFactoryBackend, "status", unexpected_status)
 
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, agent_id="agent").run_epic(
@@ -13540,6 +13574,9 @@ print(json.dumps([str(path) for path in pruned]))
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
+        ("retired_journal", []),
+        ("dangling_journal", []),
+        ("linked_artifacts", []),
         ("fresh_foreign", ["status"]),
         ("changed_owner", ["status"]),
         ("changed_history", ["status"]),
@@ -13576,6 +13613,20 @@ def test_factory_recovery_rejection_command_matrix(
 
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
+    artifacts = sandbox / ".factory/700/artifacts"
+    if case in {"retired_journal", "dangling_journal", "linked_artifacts"}:
+        artifacts.parent.mkdir(parents=True)
+        journal = artifacts / "post-merge-repairs.md"
+        if case == "linked_artifacts":
+            other = tmp_path / "other"
+            other.mkdir()
+            artifacts.symlink_to(other, target_is_directory=True)
+        else:
+            artifacts.mkdir()
+            if case == "retired_journal":
+                journal.write_text("legacy repair journal")
+            else:
+                journal.symlink_to("missing-journal")
     history = {"reason": "opaque"}
 
     def status(
@@ -13714,7 +13765,15 @@ def test_factory_recovery_rejection_command_matrix(
                 work_item_json=orchestrator.render_work_item(IssueContext(700, "epic", "build", {"worklink:epic"})),
         )
 
-    with pytest.raises(WorklinkError, match="legacy factory host"):
+    if case == "linked_artifacts":
+        error, message = orchestrator.FactoryRecordError, "could not inspect the retained repair journal"
+    elif case in {"retired_journal", "dangling_journal"}:
+        from mimir_cultivate.worklink.factory_state import FactoryRepairJournalRetired
+
+        error, message = FactoryRepairJournalRetired, r"finish or discard this run on 0\.14\.3 first"
+    else:
+        error, message = WorklinkError, "legacy factory host"
+    with pytest.raises(error, match=message):
         asyncio.run(recover())
     assert events == expected
     assert load_factory_record(tmp_path, "700") == retained
@@ -15329,7 +15388,12 @@ def test_authorized_runner_closes_real_attempt_capabilities(
     daemon.name = "opencode_daemon"
     # A daemon double must not advertise the contained gate-launch capability.
     daemon._launch_contained = None
-    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", lambda: daemon)
+
+    def daemon_compute(*, report_home=None):
+        assert report_home is None or report_home == tmp_path
+        return daemon
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend", daemon_compute)
 
     class WorkerBackend(FakeBackend):
         name = "opencode"

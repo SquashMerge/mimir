@@ -17,8 +17,11 @@ from types import SimpleNamespace
 import pytest
 
 from mimir_cultivate.worklink import (
-    checkout as checkout_mod, orchestrator, preserved, publication_checkout, worker_client, worker_exec,
+    checkout as checkout_mod, factory_ownership, orchestrator, preserved, publication_checkout,
+    worker_client, worker_exec,
 )
+from mimir_cultivate.worklink.factory_state import FactoryRunRecord
+from mimir_cultivate.worklink.identities import WorklinkIdentities
 from mimir_cultivate.worklink.safe_git import ControllerGitPublication, SafeGitError
 
 
@@ -149,6 +152,240 @@ def rig(monkeypatch):
         for thread in threads:
             thread.join(10)
             assert not thread.is_alive()
+
+
+@pytest.fixture
+def factory_ownership_rig(rig, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip("factory ownership repair uses Linux O_PATH and AT_EMPTY_PATH")
+    operator, sandbox = seed(rig, "sandbox")
+    sandbox = sandbox.rename(sandbox.with_name("chainlink-7"))
+    outer = sandbox.parent.parent
+    outer.chmod(0o2770)
+    outer.parent.chmod(0o2750)
+    uid, gid = os.getuid(), os.getgid()
+    accounts = WorklinkIdentities(mimir_uid=uid + 10, worklink_uid=uid, worklink_gid=gid)
+    for module in (worker_client.identities, worker_exec, publication_checkout, orchestrator):
+        monkeypatch.setattr(module, "get_identities", lambda: accounts)
+
+    # The local executor lacks CAP_CHOWN. Overlay only ownership metadata for
+    # the test's inodes; retain real path traversal, O_PATH, chown and Git.
+    overrides = {}
+    stat_path, stat_link, stat_fd = os.stat, os.lstat, os.fstat
+    chown_open_entry = factory_ownership._chown_open_entry
+
+    def key(info):
+        return info.st_dev, info.st_ino
+
+    def overlay(info):
+        fields = overrides.get(key(info))
+        if fields is None:
+            return info
+        values = list(info)
+        values[2], values[4], values[5] = fields
+        return os.stat_result(values)
+
+    def set_metadata(path, *, owner=accounts.mimir_uid, group=gid, device=None):
+        info = stat_path(path, follow_symlinks=False)
+        overrides[key(info)] = (info.st_dev if device is None else device, owner, group)
+
+    def transfer(fd, owner, group):
+        chown_open_entry(fd, owner, group)
+        overrides.pop(key(stat_fd(fd)), None)
+
+    for ancestor in outer.parents:
+        if stat_path(ancestor).st_uid == uid and ancestor != Path("/"):
+            set_metadata(ancestor)
+    client = worker_client.WorkerClient.for_factory_checkout(outer, issue_id=7, attempt=1)
+    with monkeypatch.context() as metadata:
+        metadata.setattr(os, "fstat", lambda fd: overlay(stat_fd(fd)))
+        metadata.setattr(os, "stat", lambda *a, **kw: overlay(stat_path(*a, **kw)))
+        metadata.setattr(os, "lstat", lambda *a, **kw: overlay(stat_link(*a, **kw)))
+        metadata.setattr(factory_ownership, "_chown_open_entry", transfer)
+        yield operator, sandbox, client, accounts, set_metadata
+
+
+@pytest.mark.parametrize("stage", ["retired", "live", "post-claim"])
+def test_factory_recovery_normalizes_legacy_preservation_before_git(factory_ownership_rig, stage):
+    from datetime import UTC, datetime
+    from mimir_cultivate.worklink.claims import ClaimRecord
+
+    operator, sandbox, _, accounts, set_metadata = factory_ownership_rig
+    for repo in (operator, sandbox):
+        git(repo, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    outside = operator / "outside"
+    outside.write_text("unrelated\n")
+    set_metadata(outside)
+    link = sandbox / "tracked-link"
+    link.symlink_to(outside)
+    mixed = (sandbox, sandbox / ".git", sandbox / ".git/HEAD", sandbox / "tracked.json", link)
+    for path in mixed:
+        set_metadata(path)
+    record = FactoryRunRecord(
+        run_id=sandbox.name, issue_id=7, attempt=1, repository="owner/repo", base_ref="main",
+        branch="issue/7-a1", launcher="/fixture/factory.js", sandbox=str(sandbox), session="fixture",
+        children_reaped=stage != "live", handle=None, status=None, observed_at=None, controller_phase="parked",
+    )
+
+    def run(argv, **kwargs):
+        if argv[2] == str(sandbox):
+            assert stage == "retired", "the read-only ownership check must refuse a mixed sandbox"
+            assert all(path.lstat().st_uid == accounts.worklink_uid for path in mixed)
+        return subprocess.run(argv, capture_output=True, text=True, **kwargs)
+
+    recovery = dict(
+        runner=orchestrator.WorklinkRunner(home=operator, repo=operator, agent_id="fixture"),
+        issue=orchestrator.IssueContext(7, "Epic", "", {"worklink:epic"}), retained=record,
+        launcher=Path(record.launcher), repo_slug="owner/repo", base="main", command_runner=run,
+    )
+    if stage == "retired":
+        assert orchestrator._verify_factory_recovery_target(**recovery) == sandbox
+    else:
+        with pytest.raises(factory_ownership.FactorySandboxOwnershipError, match="different uid"):
+            if stage == "live":
+                orchestrator._verify_factory_recovery_target(**recovery)
+            else:
+                orchestrator._verify_factory_recovery_binding(
+                    **recovery, claim_record=ClaimRecord(7, 2, "fixture", datetime.now(UTC)),
+                    claims=SimpleNamespace(agent_id="fixture", _lock_still_held_by=lambda claim: True),
+                )
+        assert all(path.lstat().st_uid == accounts.mimir_uid for path in mixed)
+    assert link.readlink() == outside
+    assert outside.lstat().st_uid == accounts.mimir_uid
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("live", "different uid"),
+    ("live-root", "different uid"),
+    ("owner", "unexpected owner"),
+    ("group", "unexpected filesystem or group"),
+    ("device", "unexpected filesystem or group"),
+    ("hardlink", "foreign-owned hard link"),
+    ("fifo", "special entry"),
+    ("git-link", "real directory"),
+    ("nested-git-link", "symlink or special .git"),
+    ("sandbox-link", "cannot open or repair"),
+    ("parent-link", "cannot open or repair"),
+    ("parent-owner", "unexpected ownership"),
+    ("parent-group", "unexpected ownership"),
+    ("parent-device", "unexpected ownership"),
+    ("sandbox-device", "identity or filesystem changed"),
+    ("sandbox-replaced", "identity or filesystem changed"),
+    ("wrong-run", "not the admitted run"),
+    ("private-boundary", "cannot open or repair"),
+])
+def test_factory_ownership_refuses_unsafe_repair(factory_ownership_rig, monkeypatch, case, reason):
+    operator, sandbox, client, accounts, set_metadata = factory_ownership_rig
+    foreign = sandbox / ".git"
+    set_metadata(foreign)
+    entry = sandbox / "tracked.json"
+    if case == "live-root":
+        foreign = sandbox
+        set_metadata(sandbox / ".git", owner=accounts.worklink_uid)
+        set_metadata(foreign)
+    elif case == "owner":
+        set_metadata(entry, owner=accounts.mimir_uid + 1)
+    elif case == "group":
+        set_metadata(entry, group=accounts.worklink_gid + 1)
+    elif case == "device":
+        set_metadata(entry, device=entry.stat().st_dev + 1)
+    elif case == "hardlink":
+        outside = operator / "shared"
+        os.link(entry, outside)
+        set_metadata(outside)
+    elif case == "fifo":
+        os.mkfifo(sandbox / "unsupported")
+    elif case in {"git-link", "sandbox-link", "parent-link"}:
+        link = {"git-link": foreign, "sandbox-link": sandbox, "parent-link": sandbox.parent}[case]
+        original = link.rename(link.with_name(link.name + "-original"))
+        foreign = original / foreign.relative_to(link)
+        link.symlink_to(original, target_is_directory=True)
+        if case == "sandbox-link":
+            lstat = Path.lstat
+            monkeypatch.setattr(Path, "lstat", lambda path: lstat(original if path == sandbox else path))
+    elif case == "nested-git-link":
+        (sandbox / "nested").mkdir()
+        (sandbox / "nested/.git").symlink_to(operator / ".git", target_is_directory=True)
+    elif case == "parent-owner":
+        set_metadata(sandbox.parent, owner=accounts.mimir_uid + 1)
+    elif case == "parent-group":
+        set_metadata(sandbox.parent, group=accounts.worklink_gid + 1)
+    elif case in {"parent-device", "sandbox-device"}:
+        device = sandbox.stat().st_dev + 1
+        for path in (sandbox, *sandbox.rglob("*")):
+            set_metadata(path, owner=path.stat().st_uid, device=device)
+        if case == "parent-device":
+            set_metadata(sandbox.parent, device=device)
+    elif case == "sandbox-replaced":
+        info = sandbox.lstat()
+        lstat = Path.lstat
+        monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(
+            st_dev=info.st_dev, st_ino=info.st_ino + 1,
+        ) if path == sandbox else lstat(path))
+    elif case == "wrong-run":
+        sandbox = sandbox.rename(sandbox.with_name("another-run"))
+        foreign = sandbox / ".git"
+    elif case == "private-boundary":
+        sandbox.parents[2].chmod(0o2700)
+        set_metadata(sandbox.parents[1])
+    with pytest.raises(factory_ownership.FactorySandboxOwnershipError, match=reason) as failure:
+        client.ensure_factory_sandbox_owner(sandbox, repair=case not in {"live", "live-root"})
+    assert "factory_sandbox_ownership_invalid" in str(failure.value)
+    assert "restore worklink:worklink" in str(failure.value)
+    assert foreign.lstat().st_uid == accounts.mimir_uid
+
+
+def test_factory_preservation_keeps_worker_ownership(factory_ownership_rig):
+    _, sandbox, client, accounts, _ = factory_ownership_rig
+    builder_write(sandbox)
+    fd = os.open(sandbox, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert client.reclaim_checkout(fd, issue=7, attempt=1) == []
+    finally:
+        os.close(fd)
+    for path in (sandbox, sandbox / ".git", sandbox / ".git/index", sandbox / "captures/native.json"):
+        assert path.stat().st_uid == accounts.worklink_uid
+        assert path.stat().st_mode & stat.S_IRGRP
+
+
+def test_factory_sandbox_ownership_accepts_bound_source_run(factory_ownership_rig):
+    _, sandbox, client, accounts, set_metadata = factory_ownership_rig
+    sandbox = sandbox.rename(sandbox.with_name("external-run"))
+    source = sandbox.parents[2] / "factory-source.json"
+    source.write_text(json.dumps({"issue_id": 7, "attempt": 1, "run_id": sandbox.name,
+                                  "source_reference": "https://github.com/source/repo/issues/17"}))
+    source.chmod(0o640)
+    set_metadata(source)
+    set_metadata(sandbox / ".git")
+    client.ensure_factory_sandbox_owner(sandbox, repair=True)
+    assert (sandbox / ".git").stat().st_uid == accounts.worklink_uid
+    assert source.stat().st_uid == accounts.mimir_uid
+
+
+def test_factory_git_only_uses_controller_for_private_outer_clone(factory_ownership_rig, monkeypatch):
+    _, sandbox, _, _, _ = factory_ownership_rig
+    outer = sandbox.parent.parent
+    worker_calls = []
+    controller_calls = []
+
+    def worker(path, argv, **kwargs):
+        worker_calls.append((path, argv))
+        return subprocess.CompletedProcess(argv, 0, b"worker", b"")
+
+    def controller(argv):
+        controller_calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "controller", "")
+
+    monkeypatch.setattr(worker_client, "run_factory_control", worker)
+    git_run = orchestrator._factory_git_runner(controller)
+    outer_args = ["git", "-C", str(outer), "status"]
+    sandbox_args = ["git", "-C", str(sandbox), "status"]
+    assert git_run(outer_args).stdout == "worker"
+    outer.parent.chmod(0o2700)
+    assert git_run(outer_args).stdout == "controller"
+    assert git_run(sandbox_args).stdout == "worker"
+    assert worker_calls == [(outer, outer_args), (outer, sandbox_args)]
+    assert controller_calls == [outer_args]
 
 
 @pytest.mark.parametrize("operation", ["publication", "preservation"])
@@ -521,7 +758,7 @@ def test_reclaim_client_rejects_unconfirmed_repair(rig, monkeypatch):
 def test_reclaim_failure_report_is_bounded_without_silently_dropping_the_rest(rig, monkeypatch):
     _, path = seed(rig)
     paths = [f"captures/{number}/" + "\u2603" * 200 for number in range(400)]
-    monkeypatch.setattr(publication_checkout, "reclaim_directory", lambda fd: paths)
+    monkeypatch.setattr(publication_checkout, "reclaim_directory", lambda fd, **kwargs: paths)
     responses = []
     monkeypatch.setattr(worker_exec, "_send", lambda connection, response: responses.append(response))
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)

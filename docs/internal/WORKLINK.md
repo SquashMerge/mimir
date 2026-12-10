@@ -20,7 +20,7 @@ The image pins OpenCode **2.4.3** (latest stable checked 2026-12-02; published
 `plugins/cultivate/mimir_cultivate/docker/base.sh` in step with that script,
 including the mimirbot Dockerfile mirror. Rebuild and recreate the container;
 an in-container npm update is not a persistent deployment upgrade. Preserve the
-daemon volume. The managed factory pair remains **0.14.3**: published peer/engine
+daemon volume. The managed factory pair is **0.15.0**: published peer/engine
 constraints and a credential-free 2.4.3 registration probe are compatible.
 See `tests/fixtures/worklink/opencode_2_4_3/PROVENANCE.md` for the API/source and
 2.3.1–2.4.3 changelog review.
@@ -273,22 +273,32 @@ The in-mimir integrated-epic runner — brief → `work-decomposer` → `decompo
 `integration-validator` → one final draft PR — **was removed in #830** after the
 epic #783 arc concluded (every failure was distribution tax in that layer).
 
-Epics are built by `feature-factory@0.14.3` through the lockstep
-`opencode2-feature-factory@0.14.3` adapter. OpenCode's `/feature` workflow owns
+Epics are built by `feature-factory@0.15.0` through the lockstep
+`opencode2-feature-factory@0.15.0` adapter. OpenCode's `/feature` workflow owns
 factory transitions. Worklink owns the outer Chainlink claim, isolated attempt
 checkout, OpenCode process, restart record, status observation, repository tests,
 and final PR identity verification.
 
-In 0.14.3, slice builders run targeted slice tests; by default the full repository
+In 0.15.0, slice builders run targeted slice tests; by default the full repository
 verification runs once per attempt in the factory's `observe` step, shared
 rather than duplicated when both name the same shell-free executable command.
 Worklink's independent final repository gate still runs before publication acceptance.
 
-Version 0.14.3 accepts optional `.factory.json` keys `verify_unavailable_exit`
+The factory accepts optional `.factory.json` keys `verify_unavailable_exit`
 (integer 1–255, classified as unavailable rather than failed) and `verify_scope`
 (`"slice"` by default, or `"integration"` to run post-merge verify once after all
 slices are merged). Adopting these keys here is a separate change after deployment;
 this pin bump does not change the repository's `.factory.json`.
+
+For the 0.15.0 upgrade, remove the retired `story-reader` profile from the
+deployment's `worklink.yaml`. Park retained 0.14.3 runs with a published snapshot
+before redeploying. They keep their gates, slices and next action; a successful
+`factory resume` replaces the staged workflow with the installed version. The
+[upstream release notes](https://github.com/jasoncarreira/feature-factory/blob/prime-agent-feature-factory-v0.15.0/CHANGELOG.md#0150)
+identify `artifacts/post-merge-repairs.md` as the exception: the journal and
+`factory reverify-repair` were retired. Worklink refuses recovery of a run
+with that journal. Finish or discard the run on 0.14.3 first, using the prior
+lockstep factory/adapter installation if already upgraded.
 
 Local factory attempts use
 `/workspace/.worklink/<repo>/<issue>-<attempt>/checkout` (#1618). The enclosing
@@ -347,8 +357,8 @@ executor together by rebuilding the executor image before enabling this layout.
   rather than one being preferred, and a missing `GITHUB_TOKEN` fails naming that
   variable - in both cases without disclosing values.
 - **Controls**: Every control is `node <absolute feature-factory/bin/factory.js>`.
-  Worklink admits the launcher only after package/adapter 0.14.3 verification and
-  all 17 nonmutating structural command probes. Status is read with `status
+  Worklink admits the launcher only after package/adapter 0.15.0 verification and
+  all 16 nonmutating structural command probes. Status is read with `status
   <run-id> --repo <sandbox> --json`; resume uses the retained session, while
   heartbeat uses the newly claimed session after recovery; lock actions use
   `lock <run-id> <claim|steal|release> --session <session> --repo <sandbox>`.
@@ -888,7 +898,7 @@ require touching the orchestrator.
 | Adapter | Invocation sketch | Notes |
 |---|---|---|
 | `opencode` | `opencode run --dir <checkout> -- <prompt>` | Sole coding backend for leaf issues; provider and model are selected by opencode configuration/arguments. |
-| `feature_factory` | daemon command `feature`, text `--autonomous --max-retries 5 chainlink-<id>` | Epic adapter with session-supervised OpenCode and absolute 0.14.3 controls. |
+| `feature_factory` | daemon command `feature`, text `--autonomous --max-retries 5 chainlink-<id>` | Epic adapter with session-supervised OpenCode and absolute 0.15.0 controls. |
 
 Selection is config, not code (§7): per repo / label / issue-type, with
 a per-category default. The executor consults `Caps` rather than

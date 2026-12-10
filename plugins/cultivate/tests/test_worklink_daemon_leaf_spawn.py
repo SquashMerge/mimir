@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,7 +71,10 @@ async def leaf(tmp_path, daemon, client, *, text="done", error=None):
 
 
 async def test_leaf_production_create_prompt_model_and_permissions(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import daemon_sessions
+
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright")
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: 1000))
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         spec, result, raw = await leaf(tmp_path, daemon, client)
         create = next(body for method, route, _, body in daemon.requests if method == "POST" and route == "/api/session")
@@ -85,7 +89,11 @@ async def test_leaf_production_create_prompt_model_and_permissions(tmp_path, mon
                 {"action": "shell", "resource": "uv *", "effect": "allow"}],
         }
         prompt = next(body for _, route, _, body in daemon.requests if route.endswith("/prompt"))
-        assert prompt == {"text": spec.session_request.text, "resume": True}
+        assert prompt == {
+            "text": "Session deadline: 1970-01-01T00:17:10.000+00:00 "
+                    "(30 seconds remaining at this update).\n\n" + spec.session_request.text,
+            "resume": True,
+        }
         assert prompt["text"].endswith("rules first\n\nbuild")
         listed_patterns = [
             line.removeprefix("- `").removesuffix("`")
@@ -167,7 +175,7 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
         boundary.issue_id = 441
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
-            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if kwargs else compute)
+            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if "client" in kwargs else compute)
         published = []
         def publish(*args, **kwargs):
             assert boundary.controller.record.cancellation_state == "verified"
@@ -518,7 +526,8 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
         boundary.pause_after = 1 if phase == "initial" else 2
         compute = OpenCodeDaemonComputeBackend(client=boundary)
         monkeypatch.setattr("mimir_cultivate.worklink.compute.OpenCodeDaemonComputeBackend",
-                            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs) if kwargs else compute)
+                            lambda **kwargs: OpenCodeDaemonComputeBackend(**kwargs)
+                            if "client" in kwargs else compute)
         backend = OpenCodeBackend(bash_allowlist=("git *", "uv *"))
         original_interpret = backend.interpret
 

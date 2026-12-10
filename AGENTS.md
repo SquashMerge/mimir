@@ -1,11 +1,35 @@
 # Working in this repository as an agent
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) first — scope, code style and the test
-conventions live there and apply to you unchanged. This file covers only what an
-automated contributor needs and a human reading CONTRIBUTING.md would not.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for scope, code style and general test
+conventions. For factory work, start with the rule below.
 
 Everything below is recorded because it has already cost a run, a false diagnosis,
 or a bad merge.
+
+## Factory runs: targeted acceptance tests only
+
+**Factory test plans and slice commands must use direct focused pytest commands,
+without `scripts/heavy_run.sh` or `-n`.** This exception to the heavy-run rule
+applies to factory acceptance commands as written in plans and slices.
+
+Run the approved commands exactly as written. When the host's pytest guard
+admits a command through the heavy-run lease, that is host admission of the
+same command, consistent with this rule. In epic #2379, the Worklink pytest
+guard classified direct acceptance commands that selected a directory or more
+than five files as non-focused and admitted them through the medium lease. That
+admission did not violate the plan's direct-command rule. The same distinction
+applies when `repo_test` takes a lease to run an approved command.
+
+Prefer at most five test files or a `-k` selection for slice and Gate 3
+commands. Clear both inherited and configured pytest addopts so xdist stays off:
+
+```bash
+uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py
+```
+
+At Gate 3, the test-verifier runs only the targeted acceptance tests. Leave
+full-suite evidence to integration `verify` (CI) and the PR's own CI. If CI
+verify is unavailable (exit 75), pause; never fall back to a local full-suite run.
 
 ## UI design language
 
@@ -32,11 +56,19 @@ sh scripts/heavy_run.sh uv run pytest -q
 
 Run focused tests directly: one or a few files or `-k` selections, without `-n`.
 Clear inherited xdist options as in the examples (this repo defaults to `-n auto`).
-Run the whole suite, any `-n`/xdist run, loops, timing-sensitive runs, and other
-heavy commands (Docker, builds) through `scripts/heavy_run.sh`. When the
-host shares a heavy-run lease (`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes it
-to builders and gates), it waits for other agents' heavy runs instead of competing
-with them for CPU; when it is unset, it runs the command directly.
+All contributors, including Worklink builders, must run the whole suite, any
+`-n`/xdist run, loops, timing-sensitive runs, and other heavy commands (Docker,
+builds) through `scripts/heavy_run.sh`. When the host shares a heavy-run lease
+(`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes it to builders and gates), the
+wrapper waits for other agents' heavy runs instead of competing with them for
+CPU; when it is unset, the wrapper runs the command directly.
+
+For operator heavy runs, use `sh scripts/heavy-small.sh` for lint, focused
+serial pytest, focused `cargo nextest` with explicit selectors on a warm
+target, and mutation-rig runs. The small lane has its own FIFO and a 15-minute
+default run cap. Use the medium or large lane for full suites, browser lanes,
+release builds, cold cargo builds, and measurements. See
+[Heavy-run lanes](docs/configuration.md#heavy-run-lanes).
 
 A test that passes alone and fails in the full suite is **not flaky** — it is
 asserting ambient state it does not own. See *Don't assert on ambient state you
@@ -55,15 +87,6 @@ review, re-run it on the unmodified base and compare the dependency pin.
 **Never `uv run` or `uv sync` against a live deployment checkout.** In a sandbox
 or worktree it is correct and expected. Against a running deployment it recreates
 the venv underneath the live process. Use `.venv/bin/python` directly there.
-
-### Factory runs: targeted acceptance tests only
-
-For feature-factory runs, the test-verifier at Gate 3 runs only the targeted
-acceptance tests, directly, without `-n` or `scripts/heavy_run.sh`. Do not run the
-full suite locally. This overrides the local full-suite evidence rules above and
-in CONTRIBUTING.md: leave full-suite evidence to integration `verify` (CI) and
-the PR's own CI. If CI verify is unavailable (exit 75), pause; never fall back to
-the local heavy run.
 
 ## Reading outside the diff
 

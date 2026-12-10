@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from typing import TYPE_CHECKING, Callable
 
 from mimir._atomic import atomic_write_json
@@ -281,11 +282,10 @@ def merged_checkpoint_commit(
     Equality is the fast path; remediation/base-merge descendants must contain
     the authorized publication in the PR branch's history, even for squash merges.
     """
-    from .ci_gate import _json, _SHA
+    from .ci_gate import _pr_json, _SHA
 
     recovery = f"mimir worklink reconcile-ci-checkpoint {evidence.issue}"
-    data = _json(runner, ["gh", "pr", "view", evidence.pr_url, "--json",
-                         "headRefOid,state,mergeCommit"])
+    data = _pr_json(runner, evidence.pr_url, "headRefOid state mergeCommit { oid }")
     if not isinstance(data, dict) or data.get("state") not in {"OPEN", "CLOSED", "MERGED"}:
         raise RuntimeError(f"CI PR state is unavailable; operator action required: verify live PR state before `{recovery}`")
     if data["state"] == "OPEN":
@@ -339,12 +339,17 @@ def _log_refusal(home: Path, path: Path, reason: str) -> None:
 async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
     """Shared operator/reaper entrypoint: always re-read live authority and PR."""
     from .orchestrator import WorklinkRunner, WorklinkRunResult, _log_event
-    from .ci_gate import _TransientForgeReadError, _CIStateChanged
+    from .ci_budget import ci_rate_limit_until
+    from .ci_gate import _TransientForgeReadError, _CIStateChanged, _RateLimited
 
     path = checkpoint_path(home, issue_id)
     try:
         from .run_state import load_run_state, process_is_alive
         retained = load_run_state(home, issue_id)
+        retry_at = ci_rate_limit_until(home)
+        if retry_at > time.time() and path.is_file():
+            return WorklinkRunResult(issue_id, retained.attempt if retained else None, "ci_waiting",
+                                     reason=str(_RateLimited(retry_at)))
         if (retained is not None and retained.handle_substrate == "controller"
                 and retained.phase == "ci_wait" and retained.ci_deadline_at is not None):
             if process_is_alive(retained):
@@ -359,6 +364,8 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
         )
     except (_TransientForgeReadError, _CIStateChanged) as exc:
         reason = f"{exc}; next reaper tick retries live CI"
+        if isinstance(exc, _RateLimited):
+            _log_event("worklink_ci_rate_limited", issue_id=issue_id, reset_at=exc.reset_at, retry_at=exc.retry_time)
         _log_event("worklink_ci_resume_wait", checkpoint=path.name, reason=reason)
         return WorklinkRunResult(issue_id, None, "ci_waiting", reason=reason)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:

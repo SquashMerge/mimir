@@ -10,6 +10,7 @@ import hmac
 import json
 import re
 import unicodedata
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
@@ -29,10 +30,10 @@ class DaemonConfigError(ValueError):
     """Invalid policy input, with a fixed credential-free diagnostic."""
 
 
-# Closed inventory from opencode2-feature-factory@0.14.3/plugin/agents.js and
-# feature-factory@0.14.3/agents/*.md. Review alongside the adapter pin.
+# Closed inventory from opencode2-feature-factory@0.15.0/plugin/agents.js and
+# feature-factory@0.15.0/agents/*.md. Review alongside the adapter pin.
 FACTORY_PROFILE_KEYS = frozenset({
-    "feature-factory", "run-orchestrator", "story-reader", "story-writer",
+    "feature-factory", "run-orchestrator", "story-writer",
     "codebase-researcher", "design-interpreter", "spec-writer", "work-decomposer",
     "work-reviewer", "test-verifier", "implementation-validator",
     "backend-builder", "frontend-builder",
@@ -49,6 +50,14 @@ def parse_factory_profiles(value: object) -> dict[str, dict[str, str]]:
         raise DaemonConfigError(f"{label} must be a mapping")
     result = {}
     for key, profile in value.items():
+        if key == "story-reader":
+            # Keep the warning at this fixed location so repeated config loads
+            # in the same process report it only once under the default filter.
+            warnings.warn(
+                f"{label}.story-reader was removed in feature-factory 0.15.0; "
+                "the profile is ignored and can be removed from worklink.yaml"
+            )
+            continue
         if not isinstance(key, str) or key not in FACTORY_PROFILE_KEYS:
             raise DaemonConfigError(f"{label} has an unknown agent or role; choose from "
                                     + ", ".join(sorted(FACTORY_PROFILE_KEYS)))
@@ -324,7 +333,7 @@ def daemon_configuration(
             "disabledTraces": [] if capture else ["session", "llm", "tool"],
             "capturePromptInLogs": capture, "captureModelContext": capture,
         }
-    factory: dict[str, object] = {"package": "opencode2-feature-factory@0.14.3"}
+    factory: dict[str, object] = {"package": "opencode2-feature-factory@0.15.0"}
     config: dict[str, object] = {"plugins": [
         factory, {"package": "@devtheops/opencode-plugin-otel@2.1.0", "options": options},
     ]}
@@ -334,7 +343,7 @@ def daemon_configuration(
                 or not all(isinstance(value, str) for value in model.values())):
             raise DaemonConfigError("invalid daemon model")
         # Model only: the adapter ranks a profile variant above each agent's own
-        # declared effort, so a variant here would flatten story-reader's "low"
+        # declared effort, so a variant here would flatten backend-builder's "medium"
         # and the drivers' "xhigh" into one setting.
         factory["options"] = {"profile": {"model": f"{provider}/{name}"}}
         config["model"] = {"providerID": provider, "model": name, **({"variant": variant} if variant else {})}

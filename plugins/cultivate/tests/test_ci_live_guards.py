@@ -11,7 +11,7 @@ import textwrap
 import pytest
 
 from mimir_cultivate.worklink import ci_gate
-from test_worklink_ci_gate import A, B, PR, Forge, check
+from test_worklink_ci_gate import A, B, PR, Forge, api_page, check
 
 
 @pytest.fixture(autouse=True)
@@ -62,15 +62,13 @@ async def test_changing_pagination_recovers_next_poll():
     forge = Forge({A: [check("success")]})
     reads = []
     def run(args, **kwargs):
-        result = forge(args, **kwargs)
         if "/check-runs?" in args[-1]:
+            if args[-1].endswith("&page=2"):
+                return api_page(args, {"total_count": 2, "check_runs": [check("success")]})
             reads.append(True)
             if len(reads) == 1:
-                result.stdout = json.dumps([
-                    {"total_count": 1, "check_runs": [check("success")]},
-                    {"total_count": 2, "check_runs": [check("success")]},
-                ])
-        return result
+                return api_page(args, {"total_count": 1, "check_runs": [check("success")]}, next_page=True)
+        return forge(args, **kwargs)
     result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
         timeout_s=1, poll_s=0, stopped=lambda: False)
     assert result.outcome == "green" and len(reads) == 2

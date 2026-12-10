@@ -2411,6 +2411,99 @@ def test_recovery_discard_stays_superseded_until_explicit_restore(
     assert _git(fresh.path, "rev-parse", "HEAD") == head
 
 
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize(("case", "refusal"), [
+    ("remediation", None),
+    ("review_only", "abandonment requires a remediation scope"),
+    ("other_pr", "outside this turn's scope"),
+    ("other_repo", "outside this turn's scope"),
+    ("no_scope", "live scope discovery requires an authenticated operator user turn"),
+    ("active_lease", "cannot discard a lease attached to a live turn"),
+])
+def test_repo_checkout_abandonment_uses_bound_poller_remediation_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, refusal: str | None,
+) -> None:
+    from langchain_core.tools import ToolException
+
+    from mimir import access_control
+    from mimir.models import AgentEvent
+    from mimir_cultivate import forge, repository, scheduler
+
+    source, prior, root, retained, candidate = _reclaimed_repair(
+        tmp_path, base_merge=True, reclaim=False, event_type="pr_mergeability_conflicting",
+    )
+    _git(source, "commit", "--allow-empty", "-qm", "advance base again")
+    _git(source, "push", "origin", "main")
+    origin = Path(prior.canonical_origin)
+    base = _git(origin, "rev-parse", "refs/heads/main")
+    assert base != retained.base_sha
+    # A review scope can check out this PR and sees the same retained work.
+    _git(origin, "update-ref", f"refs/pull/{prior.pr_number}/head", prior.observed_head_sha)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
+    monkeypatch.setenv("GITHUB_REPOS", f"{prior.canonical_repo},owner/other")
+    monkeypatch.setattr(
+        access_control, "_canonical_repo_binding_resolution",
+        lambda _repo: access_control.RepoBindingResolution(
+            (prior.canonical_root, prior.canonical_origin), (prior.canonical_root,), 1,
+        ),
+    )
+    monkeypatch.setattr(forge, "_client", lambda _scope: object())
+    if case == "active_lease":
+        monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {retained.path})
+
+    # Use actual poller ingress and scope issuance, with no standing discovery capability.
+    service = build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout",),
+        creation_path="mimir.pollers.run_poller", poller_owner="cultivate",
+    )
+    item = dict(
+        event_type="pr_opened" if case == "review_only" else prior.event_type,
+        repo=prior.canonical_repo, number=prior.pr_number, author=prior.principal,
+        head_repo=prior.head_repo, head_remote=prior.head_remote, head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref=prior.base_ref, base_sha=base,
+    )
+    context = access_control.create_auth_context(
+        AgentEvent(
+            trigger="poller", source="poller", channel_id=service.canonical,
+            service_principal="poller:github-activity", service_authority=service,
+            extra={"poller_name": "github-activity", "items": [] if case == "no_scope" else [item]},
+        ),
+        enforce=True,
+    )
+    scope = context.repo_pr_action_scope
+    assert context.is_service and context.canonical_principal == "poller:github-activity"
+    assert (scope is None) == (case == "no_scope")
+    if scope is not None:
+        assert scope.principal == "mimir-bot"
+        assert scope.scope_id != prior.scope_id
+
+    def abandon():
+        return repository.repo_checkout.func(
+            repository="owner/other" if case == "other_repo" else prior.canonical_repo,
+            pull_request=prior.pr_number + 1 if case == "other_pr" else prior.pr_number,
+            runtime=SimpleNamespace(context=context), from_published_head=True,
+        )
+
+    if refusal is not None:
+        with pytest.raises(ToolException, match=refusal):
+            abandon()
+        assert _git(retained.path, "rev-parse", "HEAD") == candidate
+        assert list(root.iterdir()) == [retained.path]
+        return
+
+    result = abandon()
+    assert result["status"] == "checked_out"
+    assert result["scope_id"] == scope.scope_id
+    assert result["candidate_commits"] == ()
+    assert _git(Path(result["path"]), "rev-parse", "HEAD") == prior.observed_head_sha
+    assert not retained.path.exists()
+    notice, = result["preserved_prior_work"]
+    assert notice["status"] == "superseded" and notice["head"] == candidate
+    assert _git(Path(notice["archive"]), "rev-parse", "HEAD") == candidate
+
+
 @pytest.mark.parametrize("field", [
     "canonical_repo", "canonical_origin", "source_root", "owner", "pr_number", "destination_ref",
 ])

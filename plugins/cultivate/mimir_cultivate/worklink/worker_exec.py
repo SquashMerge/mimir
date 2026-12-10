@@ -45,7 +45,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v30-repo-test-tree"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v31-factory-ownership"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -518,7 +518,7 @@ def _open_factory_checkout(
         ):
             raise RuntimeError("factory checkout ownership or mode is invalid")
         if mode == 0o2700 and request.get("op") in {
-            "launch_factory_control", "write_file", "edit_file", "replace_file",
+            "launch_factory_control", "write_file", "edit_file", "replace_file", "factory_sandbox_ownership",
         }:
             raise RuntimeError("factory control requires an already transferred checkout")
         # Keep contract guards platform-independent, but refuse unsupported
@@ -527,7 +527,7 @@ def _open_factory_checkout(
             raise RuntimeError("worklink_factory_reap_refused: PR_SET_CHILD_SUBREAPER requires Linux")
         if mode == 0o2700:
             # No worker can reach this new tree until the last chmod. Recovery
-            # must never repeat a privileged walk of an already exposed tree.
+            # never repeats this full ownership transfer on an exposed checkout.
             _normalize_checkout_fd(
                 checkout_fd, owner_uid=identities.worklink_uid, group_gid=identities.worklink_gid,
             )
@@ -1286,8 +1286,10 @@ def _handle_reclaim_checkout(
     if set(request) != _IDENTITY_FIELDS | {"issue", "attempt", "device", "inode"} or len(fds) != 1:
         raise RuntimeError("publication reclaim requires the exact contract and one FD")
     _validate_executor_identity(request)
-    validate_reclaim_checkout(fds[0], request)
-    failed = reclaim_directory(fds[0])
+    factory = validate_reclaim_checkout(fds[0], request)
+    # Preservation stages via the controller's private Git directory. Grant
+    # group access here without handing the resumable repository to mimir.
+    failed = reclaim_directory(fds[0], factory=factory)
     # Bound both the path count and encoded bytes, including hostile filenames.
     sample = []
     budget = 60_000
@@ -1300,6 +1302,57 @@ def _handle_reclaim_checkout(
     if len(sample) < len(failed):
         sample.append(f"[{len(failed) - len(sample)} additional unreclaimed paths]")
     _send(connection, {"status": "reclaimed", "failed_paths": sample})
+
+
+def _handle_factory_sandbox_ownership(
+    connection: socket.socket, request: dict[str, Any], fds: list[int],
+) -> None:
+    from .factory_intake import admitted_source_run
+    from .factory_ownership import FactorySandboxOwnershipError, normalize_sandbox
+
+    if (fds or set(request) != _IDENTITY_FIELDS | {
+        "path", "issue", "attempt", "run_id", "device", "inode", "repair",
+    } or type(request["repair"]) is not bool):
+        raise RuntimeError("invalid factory sandbox ownership contract")
+    _validate_executor_identity(request)
+    identities = get_identities()
+    issue = _positive_integer(request, "issue")
+    attempt = _positive_integer(request, "attempt")
+    observed = (_identity_integer(request, "device"), _identity_integer(request, "inode"))
+    run_id = request["run_id"]
+    outer = Path(request["path"])
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        outer_fd, boundary_fd = _open_factory_checkout(
+            {**request, "run_uid": identities.worklink_uid}, hold_boundary=True,
+        )
+        fds.extend((outer_fd, boundary_fd))
+        if run_id not in (str(issue), f"chainlink-{issue}") and not admitted_source_run(
+            outer, issue, attempt, run_id,
+        ):
+            raise FactorySandboxOwnershipError("sandbox is not the admitted run for this attempt")
+        parent_fd = os.open(".factory-sandboxes", flags, dir_fd=outer_fd)
+        fds.append(parent_fd)
+        parent = os.fstat(parent_fd)
+        if (parent.st_dev != os.fstat(outer_fd).st_dev
+                or parent.st_uid not in {identities.mimir_uid, identities.worklink_uid}
+                or parent.st_gid != identities.worklink_gid):
+            raise FactorySandboxOwnershipError("sandbox parent has unexpected ownership or filesystem")
+        sandbox_fd = os.open(run_id, flags, dir_fd=parent_fd)
+        fds.append(sandbox_fd)
+        sandbox = os.fstat(sandbox_fd)
+        if (sandbox.st_dev, sandbox.st_ino) != observed or sandbox.st_dev != parent.st_dev:
+            raise FactorySandboxOwnershipError("sandbox identity or filesystem changed")
+        normalize_sandbox(sandbox_fd, identities, repair=request["repair"])
+    except FactorySandboxOwnershipError as exc:
+        _send(connection, {"status": exc.code, "reason": exc.reason})
+        return
+    except (OSError, RuntimeError) as exc:
+        detail = f" ({exc.strerror})" if isinstance(exc, OSError) and exc.strerror else ""
+        _send(connection, {"status": FactorySandboxOwnershipError.code,
+                           "reason": "cannot open or repair the exact sandbox" + detail})
+        return
+    _send(connection, {"status": "factory_sandbox_owned"})
 
 
 def _handle_build_outputs(
@@ -1941,12 +1994,18 @@ def _open_epic_session_checkout(request: dict[str, Any], *, for_launch: bool) ->
 
 def _helper_failure(stdout: bytes) -> str:
     """The helper's bounded failure label: an exception class and a code-literal reason."""
+    from .factory_ownership import FactorySandboxOwnershipError
+
     try:
         failure = json.loads(stdout[:1024]).get("failure")
     except (ValueError, AttributeError):
         return ""
     if not isinstance(failure, dict):
         return ""
+    reason = failure.get("reason")
+    if (failure.get("class") == FactorySandboxOwnershipError.__name__
+            and isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_ .:-]{1,80}", reason)):
+        return f" ({FactorySandboxOwnershipError(reason)})"
     label = [str(failure.get(key))[:80] for key in ("class", "reason", "status") if key in failure]
     cleaned = " ".join(part for part in label if re.fullmatch(r"[A-Za-z0-9_ .:-]{1,80}", part))
     return f" ({cleaned})" if cleaned else ""
@@ -2108,6 +2167,8 @@ def handle_connection(connection: socket.socket) -> None:
             _handle_close_repo_test(connection, request, fds)
         elif request.get("op") == "reclaim_checkout":
             _handle_reclaim_checkout(connection, request, fds)
+        elif request.get("op") == "factory_sandbox_ownership":
+            _handle_factory_sandbox_ownership(connection, request, fds)
         elif request.get("op") == "build_outputs":
             _handle_build_outputs(connection, request, fds)
         elif request.get("op") in {"write_file", "edit_file", "replace_file"}:

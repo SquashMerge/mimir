@@ -8378,6 +8378,8 @@ def test_prompt_chars_cannot_be_overridden(tmp_path: Path) -> None:
 async def test_prompt_chars_final_truncation(
     tmp_path: Path, home: Path, declared, oversized: bool,
 ) -> None:
+    from mimir.prompts import build_turn_prompt
+
     cap = POLLER_PROMPT_CHARS if declared is None else declared
     # Exercise discovery through dispatch, including both sides of the cap.
     size = cap + 5000 if oversized else cap
@@ -8397,10 +8399,17 @@ print(json.dumps({{"prompt": "A" * {size}}}))
 
     [event] = enq.events
     assert len(event.content) == cap
+    rendered = build_turn_prompt(event)
+    assert f"prompt_chars: {cap:,}, payload_chars: {cap:,}]" in rendered
+    assert ("Poller payload truncated" in rendered) == oversized
     if not oversized:
         assert event.content == "A" * size
     elif cap > 1:
         assert "truncated by poller framework" in event.content
+    if oversized:
+        assert f"rendered batch: shortened from {size:,} to {cap:,} characters" in rendered
+        assert "Read the rest from the original source" in rendered
+        assert "`pr_comments` or `pr_job_log`" in rendered
     truncs = [e for e in _read_events(home) if e["type"] == "poller_prompt_truncated"]
     assert [e["scope"] for e in truncs] == (["batch"] if oversized else [])
 
@@ -8410,6 +8419,8 @@ print(json.dumps({{"prompt": "A" * {size}}}))
 async def test_prompt_chars_batch_splitting_and_per_item_cap(
     tmp_path: Path, home: Path, cap: int,
 ) -> None:
+    from mimir.prompts import build_turn_prompt
+
     per_item = cap // 2 - 50
     records = [{"prompt": f"item-{n} " + "x" * cap + f" tail-{n}", "id": n} for n in range(3)]
     events = await _fire_context_items(tmp_path, records, batch_size=2, prompt_chars=cap)
@@ -8423,16 +8434,32 @@ async def test_prompt_chars_batch_splitting_and_per_item_cap(
         + "\n[…truncated by poller framework…]\n" + records[2]["prompt"][-600:]
     )
     assert "tail-0" in events[0].content and "tail-1" in events[0].content
+    omitted_per_item = len(records[0]["prompt"]) - per_item + len("\n[…truncated by poller framework…]\n")
+    assert (
+        f"item bodies: {2 * omitted_per_item:,} characters omitted across 2 of 2 items"
+        in build_turn_prompt(events[0])
+    )
+    assert (
+        f"item bodies: {omitted_per_item:,} characters omitted across 1 of 1 items"
+        in build_turn_prompt(events[1])
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [1, 64, 8000, 48000])
 async def test_prompt_chars_context_cap(tmp_path: Path, home: Path, cap: int) -> None:
+    from mimir.prompts import build_turn_prompt
+
     [event] = await _fire_context_items(tmp_path, [
         {"prompt": "item", "batch_context": "R" * (cap + 1000)},
     ], batch_size=1, prompt_chars=cap)
 
     assert len(event.content) <= cap
+    retained = max(0, cap // 2 - len("\n[…truncated by poller framework…]\n"))
+    assert (
+        f"shared batch context: {cap + 1000 - retained:,} characters omitted"
+        in build_turn_prompt(event)
+    )
     if cap >= 64:
         context, prompt = event.content.rsplit("\n\n", 1)
         assert len(context) == cap // 2
@@ -8442,6 +8469,8 @@ async def test_prompt_chars_context_cap(tmp_path: Path, home: Path, cap: int) ->
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [8000, 48000])
 async def test_prompt_chars_batch_final_fit(tmp_path: Path, home: Path, cap: int) -> None:
+    from mimir.prompts import build_turn_prompt
+
     # Context plus two near-soft-cap items forces the final, assembled cap.
     tails = ["T" * 590 + f"tail-{n}" for n in range(2)]
     [event] = await _fire_context_items(tmp_path, [
@@ -8455,6 +8484,7 @@ async def test_prompt_chars_batch_final_fit(tmp_path: Path, home: Path, cap: int
     assert all(tail in event.content for tail in tails)
     assert "batch" in [e.get("scope") for e in _read_events(home)
                        if e["type"] == "poller_prompt_truncated"]
+    assert "item bodies shortened" in build_turn_prompt(event)
 
 
 @pytest.mark.parametrize("cap", [8000, 48000])
@@ -8463,10 +8493,13 @@ def test_prompt_chars_final_fallback_caps_batch_framing(cap: int) -> None:
 
     # No item can shrink: the numbered framing alone exceeds either cap.
     batch = [{"prompt": "x"} for _ in range(10000)]
-    expected = _render_batch("cap-test", batch, 0, 1)[:cap]
+    rendered = _render_batch("cap-test", batch, 0, 1)
+    expected = rendered[:cap]
+    cuts = []
 
-    assert _fit_batch("cap-test", batch, 0, 1, cap) == expected
+    assert _fit_batch("cap-test", batch, 0, 1, cap, cuts_out=cuts) == expected
     assert len(expected) == cap
+    assert cuts == [f"{len(rendered) - cap:,} characters cut from the batch tail"]
 
 
 @pytest.mark.asyncio

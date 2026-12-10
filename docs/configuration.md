@@ -227,7 +227,7 @@ unless your collector and retention policy are approved for that data.
 | `MIMIR_POST_TURN_TIMEOUT_SECONDS` | int | `180` | Ceiling for finalize hooks after the model loop. Zero or negative values use the 180-second default, not an immediate timeout or an unlimited wait. Worklink continuation recovery uses a separate ceiling of 30 seconds, reduced to this value when positive and smaller. |
 | `MIMIR_DRAIN_TIMEOUT_SECONDS` | int | `30` | Graceful-drain bound on SIGTERM for in-flight turns. `0` = unbounded. Keep HTTP shutdown timeout + drain timeout + cleanup margin below the supervisor stop grace. |
 | `MIMIR_HTTP_SHUTDOWN_TIMEOUT_SECONDS` | float | `5` | Finite, positive aiohttp handler shutdown bound in seconds; zero, negative and non-finite values are rejected. HTTP timeout + drain timeout + cleanup margin must be below the supervisor stop grace. |
-| `MIMIR_TOOL_CALL_BUDGET` | int | `200` | Per-turn tool-call budget; caps panic-search loops. `0` disables. |
+| `MIMIR_TOOL_CALL_BUDGET` | int | `400` | Per-turn tool-call budget. Nudges the model once at 75% and once at 90%; refuses further counted calls once the cap is reached. `0` disables the cap and nudges. |
 | `MIMIR_MAX_TURN_ITERATIONS` | int | `200` | Per-turn model-iteration ceiling; nudges at 75%/90%, hard-stops at 100%. `0` disables. |
 | `MIMIR_SEND_LOOP_SOFT_LIMIT` | int | `5` | `send_message` circuit-breaker soft limit. |
 | `MIMIR_SEND_LOOP_HARD_LIMIT` | int | `10` | `send_message` circuit-breaker hard limit. |
@@ -386,13 +386,63 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_POLLER_ENV_ALLOWLIST` | csv-list | `""` | Extra env-var names (beyond the builtin allowlist) forwarded into poller subprocess environments; does not bypass secret-name or `MIMIR_` denies. |
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
-| `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Lease tier, `medium` or `large`. Implicitly forwarded to pollers; Worklink validates and carries it to workers only with a configured lease path. These three exact non-credential names are the only implicit exception to the poller `MIMIR_` deny; explicit manifest forwarding and framework-injected names are unchanged. |
+| `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_SMALL_SLOTS` | int | `1` | Number of small-lane slots. Use the same positive value on every participant sharing the lease. |
+| `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
+| `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped small command group. Must be finite and positive. |
+| `MIMIR_HEAVY_SMALL_CGROUP` | path | unset | Optional delegated cgroup v2 parent on Linux, with the CPU controller enabled for its children and permission to migrate the command into a child. Defaults to trying the helper's current cgroup. |
 | `MIMIR_HEAVY_HEARTBEAT_SECONDS` | float | `1` | Shared heavy-run helper heartbeat interval in seconds; must be finite, positive, and less than the stale threshold. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_STALE_SECONDS` | float | `600` | Shared heavy-run helper stale threshold in seconds: a lease identity and heartbeat must remain unchanged for this interval before stale recovery. Must be finite, positive, and greater than the heartbeat interval. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_LOCK_HELD` | internal marker | unset | Set to `1` by the lease helper for its child and by the controller for a gate running under its owned lease. Any non-empty value makes `heavy_run.sh` skip reacquisition. Do not set manually to bypass lease acquisition; this is not an operator tuning knob and is not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_REPORT_FD` | internal fd | unset | Set by the Worklink lease relay for the helper it runs on a builder's behalf: a private controller pipe on which `heavy_run` reports `queued`/acquired transitions, so builder deadlines are credited only for real queue time. It is never read from worker stdout. Do not set manually; this is not an operator tuning knob. |
 | `WORKLINK_LEASE_SOCKET` | internal path | unset | Set by Worklink in a builder's environment when a heavy-run lease is configured: the controller-owned Unix socket through which `heavy_run.sh` asks the controller to acquire the shared lease for the builder's command. Without it, `heavy_run` acquires the lease directly as before. Do not set manually. |
 | `WORKLINK_LEASE_AUTH` | internal token | unset | Per-run secret Worklink generates and passes to its builder with `WORKLINK_LEASE_SOCKET`; the relay refuses requests without it. Never set, log or reuse it manually. |
+
+### Heavy-run lanes
+
+- **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
+  `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
+- **Medium or large** (`sh scripts/heavy_run.sh`): full suites, browser lanes,
+  release builds, cold cargo builds, and measurements. Medium uses one of two
+  main slots; large (the default) uses both. When measuring a quiet machine,
+  arrange for the small lane to be idle as well.
+
+Small jobs use `<lock>.small.lease`, `<lock>.small.lease2` (if configured), etc.,
+and the separate FIFO at `<lock>.small.queue/`. They never borrow main slots
+or enter the main queue. Older v1 and v2 helpers ignore these paths. The Worklink
+controller-owned relay remains medium/large only; the small lane is for
+standalone invocations such as the operator's mutation rig.
+
+The 15-minute default cap starts when the command is launched. At the cap the
+helper sends TERM to the command's process group, then KILL after the grace
+period, and exits `125`. Rerun as medium. If a killed cargo/nextest run leaves
+link errors, run `cargo clean -p <pkg>`. The overall queue-and-run timeout still
+applies to leased runs.
+
+Small commands run at `nice +10` with `CARGO_BUILD_JOBS=4`,
+`NEXTEST_TEST_THREADS=4`, and `UV_CONCURRENT_BUILDS=4`. On Linux, the helper also
+uses a four-CPU quota where the cgroup CPU controller is writable and migration
+is allowed. macOS and Linux hosts without that delegation still get the
+priority and tool limits. When launching pytest, small refuses `-n`/xdist
+options in the command or `PYTEST_ADDOPTS`. Other payloads can run with
+ambient xdist defaults, which the helper strips before launch. The helper clears
+configured pytest `addopts` and disables the xdist plugin. Pass any needed
+serial test options explicitly. These limits apply
+without a configured lease too; a wrapper invoked inside an already-held lease
+executes directly to avoid a nested lease.
+
+Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
+seconds, run seconds (including any cap grace), and whether the cap fired. A
+job that never started has a null run duration and is excluded from the report's
+percentiles and cap rate. Review the first week before raising the small slot
+count:
+
+```bash
+python3 scripts/heavy-run-report.py --days 7 /shared/heavy.lock
+```
+
+The report shows per-tier p95 wait and run times and the small cap-hit rate.
+The small-lane p95 wait target is under two minutes.
 
 ### Codex quota-pause recovery
 
@@ -540,7 +590,7 @@ repository files and model-generated values never add permission entries.
 | `MIMIR_SCRATCH_JANITOR_ROOTS` | list | `scratch` | Comma-separated home-relative roots to sweep (nested paths allowed, e.g. `state/worklink/transcripts`); absolute or `..` entries are rejected. |
 | `MIMIR_CHAINLINK_AUTOINIT` | bool | `1` (on) | Auto-run `chainlink init` on boot if `.chainlink` absent and the CLI is present. |
 | `MIMIR_FACTORY_EPICS_ENABLED` | bool | on | Factory epic dispatch in the chainlink-orchestrator poller (`worklink:epic`). Only explicit `0`/`false`/`no`/`off` (case-insensitive) disables it; unset and other values enable it. |
-| `MIMIR_FACTORY_ENTRYPOINT` | absolute path | `/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` | Package-bound feature-factory 0.14.3 launcher. Worklink rejects relative, missing, unpinned, or adapter-version-mismatched entrypoints. |
+| `MIMIR_FACTORY_ENTRYPOINT` | absolute path | `/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` | Package-bound feature-factory 0.15.0 launcher. Worklink rejects relative, missing, unpinned, or adapter-version-mismatched entrypoints. |
 | `MIMIR_FACTORY_MAX_CONCURRENT` | positive int | `1` | Factory-only concurrent Chainlink claim cap. The ordinary leaf cap remains `defaults.max_concurrent` with default `2`. |
 | `MIMIR_FACTORY_MAX_RETRIES` | ASCII decimal integer | `5` | Factory `/feature` retry budget. Accepts exactly ASCII `[0-9]+` valued from `1` through `9007199254740991`; absent or invalid values fall back to `5`. |
 | `MIMIR_FACTORY_RUN_TIMEOUT_S` | float | `43200` (12h) | OpenCode process liveness backstop. Expiry cancels only the verified process group. |
@@ -610,8 +660,11 @@ Homes without an overlay keep their existing behavior.
 Only these keys are allowed:
 
 - `defaults.timeout_s`, `defaults.reaper_ttl_s`, `defaults.max_claim_attempts`,
-  `defaults.ci_wait_timeout_s`, and `defaults.max_concurrent`: positive integers
+  `defaults.ci_wait_timeout_s`, `defaults.ci_requests_per_hour`, and
+  `defaults.max_concurrent`: positive integers
   overriding the generated values.
+  The CI request budget defaults to 1,800 per hour, shared by Worklink waits and
+  recovery probes in this home.
 - `backends.<name>.bash_allowlist_extra`: a list appended to that backend's
   configured (or derived) allowlist. Supported allowlist backends are `opencode`
   and `claude_code`; entries use each backend's existing permission grammar.
@@ -982,14 +1035,14 @@ bypass that gate; the default Python suite remains required.
 | `defaults.max_concurrent` | positive int | `2` | Caps claims across autonomous poller/tool dispatch; the operator CLI is uncapped. | `max_concurrent: 4` |
 | `defaults.reaper_ttl_s` | positive int | `86400` | Lost-heartbeat recovery grace in seconds. Minimum `2 * timeout_s` (3600 for a 1800-second leaf); lower values warn and are raised at load. Backend waiting and finalization, including gate reruns, heartbeat throughout; this is not a total-runtime bound or atomic publication fence. Factory claims are excluded from the leaf reaper. | `reaper_ttl_s: 86400` |
 | `defaults.allow_autonomous_local_subprocess` | bool | `false` | Allows autonomous use of `local_subprocess`, which has shared filesystem access and no network isolation. This accepts that blast radius; the operator CLI is unaffected. | `allow_autonomous_local_subprocess: true` |
-| `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.14.3 runtime consumes it. | `epic_branch_prefix: "epic/"` |
-| `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.14.3 runtime consumes it. | `max_review_retries: 3` |
-| `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.14.3 runtime consumes it. | `max_claim_attempts: 5` |
-| `defaults.reviewer_backend` | backend name | value of `defaults.backend` | Compatibility-only parsed field from integrated epic review; no 0.14.3 runtime consumes it. | `reviewer_backend: opencode` |
+| `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.15.0 runtime consumes it. | `epic_branch_prefix: "epic/"` |
+| `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.0 runtime consumes it. | `max_review_retries: 3` |
+| `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.15.0 runtime consumes it. | `max_claim_attempts: 5` |
+| `defaults.reviewer_backend` | backend name | value of `defaults.backend` | Compatibility-only parsed field from integrated epic review; no 0.15.0 runtime consumes it. | `reviewer_backend: opencode` |
 | `defaults.tiered_review` | mapping | framework defaults | Compatibility-only parsed review classifier; its child keys are described below. | `tiered_review: {multi_vote_reviewer_count: 5}` |
 
 `defaults.trusted_test_retries` is **retired**, not an operator setting in
-0.14.3. It belonged to the removed distributed trusted-test runner. A value in
+0.15.0. It belonged to the removed distributed trusted-test runner. A value in
 YAML has no effect and must not be used as a retry guarantee; for example,
 remove `trusted_test_retries: 1` from an older deployment file.
 
@@ -1041,7 +1094,7 @@ routes:
 ### Backend blocks
 
 `backends` defaults to `{}`. Only `opencode` and `feature_factory` ship in
-0.14.3. An unknown referenced backend fails configuration loading; stale settings
+0.15.0. An unknown referenced backend fails configuration loading; stale settings
 for an unreferenced backend are warned and dropped.
 
 | Key | Type | Default | Effect | Example |
@@ -1052,7 +1105,7 @@ for an unreferenced backend are warned and dropped.
 | `backends.opencode.bash_allowlist` | list[str] | `["git *", "uv *"]` | Replaces the deny-first shell command grants sent through `OPENCODE_PERMISSION`. Empty denies all shell commands; catch-all `*` is rejected. This is not a process sandbox. | `bash_allowlist: ["git *", "npm test*"]` |
 | `backends.feature_factory.entrypoint` | absolute path | `MIMIR_FACTORY_ENTRYPOINT` or the fixed image path | Exact `feature-factory/bin/factory.js` used by every `node` control command and retained recovery record. | `entrypoint: /opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` |
 
-The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.14.3` and `opencode2-feature-factory@0.14.3` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
+The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.15.0` and `opencode2-feature-factory@0.15.0` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
 
 ### OpenCode factory profiles
 
@@ -1077,12 +1130,16 @@ Each entry accepts only `model` and `variant`, either optional:
   the pinned plugin drops variants a model's advertised variant list does not offer.
 
 Allowed keys are the agent IDs `feature-factory`, `run-orchestrator`,
-`story-reader`, `story-writer`, `codebase-researcher`, `design-interpreter`,
+`story-writer`, `codebase-researcher`, `design-interpreter`,
 `spec-writer`, `work-decomposer`, `work-reviewer`, `test-verifier`,
 `implementation-validator`, `backend-builder`, and `frontend-builder`;
 the roles `story`, `research`, `design`, `planning`, `reviewer`, `test`, and
 `builder`; and `default`. Unknown keys, fields and invalid values fail daemon
 preparation with a config error.
+
+Feature-factory 0.15.0 removed `story-reader`; the driver now writes the story
+for an existing issue. Worklink drops a legacy `story-reader` profile with one
+migration warning per process. Remove that entry from `worklink.yaml`.
 
 The plugin selects the first nonempty profile in this order: agent ID → role →
 `default` → deployment `profile`. Profiles are **not merged field by field**.
@@ -1100,7 +1157,6 @@ Example combine project allocation:
 | Both drivers, spec-writer, work-decomposer, implementation-validator | `openai/gpt-6.2-sol` | `xhigh` |
 | Both builders, work-reviewer, story-writer, design-interpreter | `openai/gpt-6.2-sol` | `high` |
 | codebase-researcher, test-verifier | `openai/gpt-6.1-terra` | `high` |
-| story-reader | `openai/gpt-6-luna` | `medium` |
 
 ```yaml
 # <MIMIR_HOME>/worklink.yaml (deployment configuration, not the combine checkout)
@@ -1114,7 +1170,6 @@ opencode:
     design: {model: openai/gpt-6.2-sol, variant: high}
     research: {model: openai/gpt-6.1-terra, variant: high}
     test: {model: openai/gpt-6.1-terra, variant: high}
-    story-reader: {model: openai/gpt-6-luna, variant: medium}
 ```
 
 ### Backend test environment

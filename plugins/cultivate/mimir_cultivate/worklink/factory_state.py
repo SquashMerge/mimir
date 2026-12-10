@@ -1097,15 +1097,59 @@ def factory_manifest_candidates(record: FactoryRunRecord) -> tuple[Path, Path]:
     return repository / ".factory" / record.run_id, sandbox / ".factory" / record.run_id
 
 
-def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
-    """Read diagnostic facts only, without following worker-controlled symlinks."""
+class FactoryRepairJournalRetired(FactoryRecordError):
+    """A retained 0.14.3 run has a journal with no 0.15.0 publication path."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "factory repair journal post-merge-repairs.md is unsupported in 0.15.0; "
+            "finish or discard this run on 0.14.3 first"
+        )
+
+
+@contextmanager
+def _open_evidence_directory(sandbox: Path, parts: tuple[str, ...]) -> Iterator[int]:
+    """Open a worker-owned directory without following symlinks inside the sandbox."""
     directory = os.open(sandbox, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        for part in parts[:-1]:
+        for part in parts:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                             dir_fd=directory)
             os.close(directory)
             directory = child
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def require_no_factory_repair_journal_at(run_directory: int) -> None:
+    """Check the journal entry relative to an already-open factory run directory."""
+    try:
+        artifacts = os.open("artifacts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=run_directory)
+        try:
+            os.stat("post-merge-repairs.md", dir_fd=artifacts, follow_symlinks=False)
+        finally:
+            os.close(artifacts)
+    except FileNotFoundError:
+        return
+    raise FactoryRepairJournalRetired()
+
+
+def require_no_factory_repair_journal(sandbox: Path, run_id: str) -> None:
+    """Refuse recovery on even an unreadable journal entry; its contents are immaterial."""
+    try:
+        with _open_evidence_directory(sandbox, (".factory", run_id)) as directory:
+            require_no_factory_repair_journal_at(directory)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise FactoryRecordError("factory recovery could not inspect the retained repair journal") from exc
+
+
+def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
+    """Read diagnostic facts only, without following worker-controlled symlinks."""
+    with _open_evidence_directory(sandbox, parts[:-1]) as directory:
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=directory)
         try:
@@ -1115,8 +1159,6 @@ def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]
             raw = os.read(fd, _STATUS_MAX_BYTES + 1)
         finally:
             os.close(fd)
-    finally:
-        os.close(directory)
     if len(raw) > _STATUS_MAX_BYTES or b"\x00" in raw:
         raise ValueError("unbounded factory stop evidence")
     payload = json.loads(raw)
@@ -1154,7 +1196,7 @@ def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
             or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is None
             or manifest.get("run_id") != record.run_id
             or manifest.get("branch") != record.branch
-            # Factory 0.14.3 manifests use "." for the sandbox root; verifier
+            # Factory manifests use "." for the sandbox root; verifier
             # evidence uses its absolute path and is checked separately above.
             or manifest.get("worktree") not in (".", record.sandbox)
             or not isinstance(rows, list)

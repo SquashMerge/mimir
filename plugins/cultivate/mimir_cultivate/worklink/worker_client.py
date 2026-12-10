@@ -22,6 +22,7 @@ from mimir_cultivate import install_identity
 from . import identities
 from .compute import LaunchHandle
 from .backends.base import SessionOutcome, SessionRequest, SessionTransportLostError
+from .factory_ownership import FactorySandboxOwnershipError
 
 DEFAULT_EXECUTOR_SOCKET = Path("/run/mimir-worklink/socket/worklink-execd.sock")
 ENABLED_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/checkouts")
@@ -34,7 +35,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v30-repo-test-tree"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v31-factory-ownership"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -475,6 +476,15 @@ class WorkerClient:
             raise SessionTransportLostError("session observation transport lost")
         if response.get("opencode_session_id") != handle.identifier:
             raise RuntimeError("session executor identity mismatch")
+        if self.report_home is not None and response.get("builder_reports"):
+            from .builder_reports import record_reports
+
+            identity = self.checkout if self.checkout is not None else self
+            try:
+                await asyncio.to_thread(record_reports, self.report_home, identity.issue_id,
+                                        identity.attempt, response["builder_reports"])
+            except (OSError, ValueError, RecursionError):
+                logging.getLogger(__name__).warning("Worklink builder report evidence could not be recorded")
         error = response.get("error_detail")
         return SessionOutcome(response["opencode_session_id"], response["execution_state"],
                               response["cancellation_state"], SessionError(**error) if error else None,
@@ -598,6 +608,7 @@ class WorkerClient:
         issue_id: int | None = None,
         attempt: int | None = None,
         run_uid: int | None = None,
+        report_home: Path | None = None,
     ) -> None:
         self.checkout = checkout
         self.socket_path = socket_path or DEFAULT_EXECUTOR_SOCKET
@@ -605,6 +616,7 @@ class WorkerClient:
         self.issue_id = issue_id
         self.attempt = attempt
         self.run_uid = run_uid
+        self.report_home = report_home
         self._socket_timeout_s: float | None = None
         self._launch_op = "launch_path" if path_checkout is not None else "launch"
         if getattr(checkout, "_pr_formatter", False):
@@ -652,6 +664,7 @@ class WorkerClient:
         attempt: int,
         run_uid: int,
         socket_path: Path | None = None,
+        report_home: Path | None = None,
     ) -> WorkerClient:
         if issue_id < 1 or attempt < 1 or run_uid < 0:
             raise ValueError("path-addressed worker launch identity is invalid")
@@ -662,6 +675,7 @@ class WorkerClient:
             issue_id=issue_id,
             attempt=attempt,
             run_uid=run_uid,
+            report_home=report_home,
         )
 
     @classmethod
@@ -768,6 +782,30 @@ class WorkerClient:
                 or not all(isinstance(path, str) for path in response["failed_paths"])):
             raise RuntimeError(f"worker executor publication reclaim failed: {response}")
         return response["failed_paths"]
+
+    def ensure_factory_sandbox_owner(self, sandbox: Path, *, repair: bool) -> None:
+        """Check or repair one retained run, using the executor's private boundary."""
+        try:
+            info = sandbox.lstat()
+            request = {
+                "version": 1, "op": "factory_sandbox_ownership",
+                "executor_identity": EXECUTOR_PROTOCOL_IDENTITY,
+                "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
+                "run_id": sandbox.name, "device": info.st_dev, "inode": info.st_ino, "repair": repair,
+            }
+            with self._connect(120) as sock:
+                sock.send(json.dumps(request, separators=(",", ":")).encode())
+                response = json.loads(sock.recv(4096))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise FactorySandboxOwnershipError("ownership check could not complete") from exc
+        if response != {"status": "factory_sandbox_owned"}:
+            if isinstance(response, dict):
+                if (response.get("status") == FactorySandboxOwnershipError.code
+                        and isinstance(response.get("reason"), str)):
+                    raise FactorySandboxOwnershipError(response["reason"])
+                if response.get("error") == STALE_EXECUTOR_DIAGNOSTIC:
+                    raise FactorySandboxOwnershipError(STALE_EXECUTOR_DIAGNOSTIC)
+            raise FactorySandboxOwnershipError("executor did not confirm sandbox ownership")
 
     def build_outputs(
         self, fd: int, *, issue: int, attempt: int,

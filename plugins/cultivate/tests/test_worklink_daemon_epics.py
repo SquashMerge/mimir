@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -88,6 +89,7 @@ class EpicBoundary:
 async def admit(tmp_path, daemon, client):
     sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-2125"
     sandbox.mkdir(parents=True)
+    (sandbox / ".git").mkdir()
     # The synthetic daemon does not execute factory, which normally creates
     # this state before an operator can resume the retained run.
     manifest = sandbox / ".factory/chainlink-2125/run.json"
@@ -152,7 +154,8 @@ def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
 
 @pytest.mark.parametrize("action", ["release-session", "resume-session"])
 @pytest.mark.parametrize("condition", ["success", "shell", "pending-resume", "question", "form", "wrong-attempt",
-                                       "wrong-issue", "leaf", "active-claim", "unconfirmed", "missing-run-state"])
+                                       "wrong-issue", "leaf", "active-claim", "unconfirmed", "missing-run-state",
+                                       "linked-git-dir"])
 async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, capsys, action, condition):
     import argparse
     from contextlib import nullcontext
@@ -177,6 +180,9 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ca
             boundary.controller._persist(kind="leaf", factory_run_id=None)
         elif condition == "missing-run-state":
             (Path(record.sandbox) / ".factory/chainlink-2125/run.json").unlink()
+        elif condition == "linked-git-dir":
+            git_dir = Path(record.sandbox) / ".git"
+            git_dir.symlink_to(git_dir.rename(tmp_path / "outside-git"), target_is_directory=True)
         before = boundary.controller.path.read_bytes()
         calls = []
         def run(argv):
@@ -190,10 +196,15 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ca
             attempt=2 if condition == "wrong-attempt" else 1, confirm_quiescent=condition != "unconfirmed",
             worklink_action=action)
         result = await asyncio.to_thread(commands.dispatch, args, argparse.ArgumentParser())
-        success = condition == "success" or condition == "missing-run-state" and action == "release-session"
+        success = condition == "success" or (
+            condition in {"missing-run-state", "linked-git-dir"} and action == "release-session"
+        )
         assert result == (0 if success else 1)
         if condition == "missing-run-state" and action == "resume-session":
             assert "retained_checkout_access_invalid: run_state" in capsys.readouterr().err
+            assert boundary.controller.path.read_bytes() == before
+        if condition == "linked-git-dir" and action == "resume-session":
+            assert "factory_sandbox_ownership_invalid: sandbox .git must be a real directory" in capsys.readouterr().err
             assert boundary.controller.path.read_bytes() == before
         prompts = [body for method, route, _, body in daemon.requests if method == "POST" and route.endswith("/prompt")]
         assert len(prompts) == (1 if success and action == "resume-session" else 0)
@@ -222,10 +233,14 @@ async def test_epic_reattach_deadline_at_dispatch(tmp_path, monkeypatch, operato
         peer = wire_retained_executor(tmp_path, monkeypatch, daemon, boundary)
         compute = OpenCodeDaemonComputeBackend(client=peer)
         controller = boundary.controller
+        sid = handle.identifier
+        instructions = daemon.sessions[sid].instructions
+        assert instructions["worklink-deadline"] == (
+            "Session deadline: 1970-01-01T00:17:10.000+00:00 (30 seconds remaining at this update)."
+        )
         dispatch_at = clock[0] + 120
         deadline_base = clock[0] if old_budget < 0 else dispatch_at
         controller._persist(deadline_at_ms=int((deadline_base + old_budget) * 1000))
-        sid = handle.identifier
         if operator == "rearm":
             daemon.finish(sid, outcome="interrupted")
             shell = daemon.start_shell(sid, record.sandbox)
@@ -247,6 +262,15 @@ async def test_epic_reattach_deadline_at_dispatch(tmp_path, monkeypatch, operato
         outcome = await recovered.observe()
         assert outcome.execution_state == "started" and outcome.error is None
         assert recovered.record.deadline_at_ms == int((dispatch_at + new_budget) * 1000)
+        if operator is not None:
+            date = datetime.fromtimestamp(dispatch_at + new_budget, UTC).isoformat(timespec="milliseconds")
+            assert instructions["worklink-deadline"] == (
+                f"Session deadline: {date} ({new_budget} seconds remaining at this update)."
+            )
+        assert len([1 for method, route, _, _ in daemon.requests
+                    if method == "POST" and route.endswith("/command")]) == 1
+        assert len([1 for method, route, _, _ in daemon.requests if method == "POST"
+                    and route.endswith("/prompt")]) == (1 if expected_recovery == "continued" else 0)
 
         # A second automatic probe cannot spend the same authorization again.
         clock[0] += new_budget - 1
@@ -278,6 +302,15 @@ async def test_epic_reattach_refuses_invalid_deadline_authorization(tmp_path, mo
         with pytest.raises(ValueError, match=error):
             await peer.session_rearm(handle, reattach_timeout_s=timeout)
         assert path.read_bytes() == before
+
+
+async def test_deadline_instruction_rejects_invalid_session_id_before_transport(monkeypatch):
+    client = OpenCodeDaemonClient(base_url="http://127.0.0.1", username="test", password="test")
+    request = AsyncMock()
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(ValueError, match="Invalid OpenCode identifier"):
+        await client.set_worklink_deadline("invalid", "deadline")
+    request.assert_not_awaited()
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -1861,8 +1894,22 @@ async def test_factory_idle_uses_session_tree_activity(
             assert result.status == "completed" and reasons == []
 
 
-def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_daemon", [False, True])
+def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monkeypatch, native_daemon):
     from tests.test_worklink_orchestrator import _run_factory_preflight_case
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.backends.registry import BackendRegistry
+
+    if native_daemon:
+        monkeypatch.setattr(BackendRegistry, "select_compute", lambda *a, **kw: OpenCodeDaemonComputeBackend())
+    git_runners = []
+    real_git_runner = orchestrator._factory_git_runner
+
+    def use_worker(runner):
+        git_runners.append(runner)
+        return real_git_runner(runner)
+
+    monkeypatch.setattr(orchestrator, "_factory_git_runner", use_worker)
 
     async def launch(compute, spec):
         checkout = tmp_path / "factory-checkout"
@@ -1878,6 +1925,27 @@ def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monk
     result, launched, _, _ = _run_factory_preflight_case(tmp_path, monkeypatch,
         credentials={"GITHUB_TOKEN": "fixture-token"}, compute_launch=launch)
     assert result.reason == "driver owns init" and len(launched) == 1
+    assert len(git_runners) == 1
+
+
+def test_factory_ownership_refusal_does_not_fall_back_to_preservation(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
+    from tests.test_worklink_orchestrator import _run_factory_preflight_case
+
+    async def refuse(**kwargs):
+        raise FactorySandboxOwnershipError("sandbox identity changed")
+
+    def preserve(*args, **kwargs):
+        pytest.fail("ownership refusal must prevent preservation from touching this sandbox")
+
+    monkeypatch.setattr(orchestrator, "_preserve_failed_factory_run", preserve)
+    monkeypatch.setattr(WorklinkRunner, "_preserve_factory_attempt", preserve)
+    result, _, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "fixture-token"}, outcome="failed", terminal=refuse,
+    )
+    assert result.status == "failed", result.reason
+    assert "factory_sandbox_ownership_invalid: sandbox identity changed" in result.reason
 
 
 @pytest.mark.parametrize("missing", ["absent-directory", "uninitialized-status"])

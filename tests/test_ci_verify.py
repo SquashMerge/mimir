@@ -559,4 +559,4 @@ def test_factory_evidence_instructions_are_identical() -> None:
     agents = (ROOT / "AGENTS.md").read_text()
     claude = (ROOT / "CLAUDE.md").read_text()
     assert agents == claude
-    assert "### Factory runs: targeted acceptance tests only" in agents
+    assert "## Factory runs: targeted acceptance tests only" in agents.splitlines()
