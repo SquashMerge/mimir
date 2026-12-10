@@ -2955,12 +2955,17 @@ def test_abandon_authored_candidate_from_framework_checkout(tmp_path, monkeypatc
     assert entry["head"] == candidate and entry["status"] == "superseded"
 
 
-@pytest.mark.parametrize("boundary", ["foreign_pr", "principal", "delegate"])
-def test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary):
+@pytest.mark.parametrize("boundary", ["foreign_pr", "review_only", "delegate"])
+def test_checkout_abandon_requires_remediation_scope_and_parent_turn(tmp_path, monkeypatch, boundary):
     from mimir import access_control
     from mimir_cultivate import forge
 
-    _origin, _, scope, state = _repo_scope_and_state(tmp_path)
+    review_only = boundary == "review_only"
+    _origin, _, scope, state = _repo_scope_and_state(
+        tmp_path,
+        event_type="pr_opened" if review_only else "pr_changes_requested_stale",
+        allowed_operations=_REVIEW_ACTIONS if review_only else None,
+    )
     lease = state.checkout_lease
     auth = replace(
         _untainted_ifc_auth(), principal=scope.principal, canonical_principal=scope.principal,
@@ -2972,18 +2977,15 @@ def test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatc
         pull_request += 1
         monkeypatch.setattr(access_control, "is_configured_github_repo", lambda _: False)
         error = "not configured"
+    elif review_only:
+        error = "abandonment requires a remediation scope"
     else:
         monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
         monkeypatch.setattr(forge, "_client", lambda _: object())
         monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
-        if boundary == "principal":
-            auth = replace(auth, canonical_principal="someone-else")
-            error = "principal does not match"
-        else:
-            monkeypatch.setattr("mimir._deepagents_subagent_auth.is_delegated_execution", lambda: True)
-            state.revoke_checkout_lease(lease)
-            auth = replace(auth, repo_review_state=state)
-            error = "only the parent turn"
+        monkeypatch.setattr("mimir._deepagents_subagent_auth.is_delegated_execution", lambda: True)
+        state.revoke_checkout_lease(lease)
+        error = "only the parent turn"
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
     with pytest.raises(repository.ToolPolicyRefusal, match=error):
         repository.repo_checkout.func(
@@ -2995,7 +2997,7 @@ def test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("boundary,guard,mutant", [
-    ("principal", 'if from_published_head and scope.principal != getattr(context, "canonical_principal", None):',
+    ("review_only", "if from_published_head and RepoPRAction.WRITE.value not in scope.allowed_operations:",
      "if False:"),
     ("delegate", "if from_published_head:\n            raise ToolPolicyRefusal(",
      "if False:\n            raise ToolPolicyRefusal("),
@@ -3009,7 +3011,7 @@ def test_checkout_abandon_scope_guard_mutation(tmp_path, monkeypatch, boundary, 
     monkeypatch.setattr(repository, "checkout_scoped_pr", original)
     exec("from __future__ import annotations\n" + source.replace(guard, mutant, 1), vars(repository))
     with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
-        test_checkout_abandon_requires_current_pr_and_principal(tmp_path, monkeypatch, boundary)
+        test_checkout_abandon_requires_remediation_scope_and_parent_turn(tmp_path, monkeypatch, boundary)
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
