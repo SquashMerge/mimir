@@ -260,6 +260,12 @@ def test_review_needed_event_carries_brief_and_marker(monkeypatch):
     assert positions == sorted(positions)
     assert "`pr_reviews`" not in prompt
     assert "gh pr review" not in prompt  # service turns use the typed submission tool
+    assert "This is a review-only turn" in prompt
+    assert "`unpublished_own_commits`" in prompt
+    assert "discard with `repo_cleanup` only if safe" in prompt
+    assert "obtain a new review scope for the published head; otherwise report the blockage" in prompt
+    assert "Do not bypass checkout refusal with web or direct HTTP reads" in prompt
+    assert "`repo_push`" not in prompt
     assert "fetch_url" not in prompt
     marker = ev.get("expected_tool_call")
     assert isinstance(marker, dict)

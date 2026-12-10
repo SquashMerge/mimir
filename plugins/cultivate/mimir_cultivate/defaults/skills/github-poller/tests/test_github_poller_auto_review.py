@@ -667,7 +667,8 @@ def test_requested_only_comment_scope_and_cursor(monkeypatch, tmp_path, capsys, 
                       heads={"42": "new"}, kind=kind, item=item, reply_root=root)
 
     events, cursor = poll("requested-only", _activity(kind, "please fix the UI"))
-    assert events == []
+    assert [event["signal"] for event in events] == ["pr_remediation_skipped_not_owned"]
+    assert events[0]["by_event_type"] == {kind: 1}
     assert cursor["last_checked"] != SINCE
     # The same item is no longer in the since window after a mode switch.
     events, _ = poll("all", _activity(kind, "please fix the UI"))

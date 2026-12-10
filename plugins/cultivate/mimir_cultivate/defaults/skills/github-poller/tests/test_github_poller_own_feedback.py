@@ -223,7 +223,8 @@ def test_other_authors_pr_comment_still_requests_review(monkeypatch, tmp_path, c
     [event] = [item for item in events if "prompt" in item]
     assert event["event_type"] == "issue_comment"
     assert "New comment" in event["prompt"]
-    assert "Trusted feedback on your open PR" not in event["prompt"]
+    assert "Trusted feedback on open PR" not in event["prompt"]
+    assert "This is a review-only turn" in event["prompt"]
 
 
 def test_requested_reviewer_on_own_pr_never_starts_review(monkeypatch, tmp_path, capsys):
@@ -261,7 +262,7 @@ def test_forked_own_pr_cannot_get_a_push_scope(monkeypatch, tmp_path, capsys):
 def test_missing_feedback_id_cannot_enter_remediation():
     pending = {}
     poller._queue_own_feedback(
-        pending, set(), REPO, BOT, _pr(), _feedback("issue_comment", id=None),
+        pending, set(), REPO, _pr(), _feedback("issue_comment", id=None),
         "issue_comment", "fix README",
     )
     assert pending == {}

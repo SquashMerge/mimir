@@ -36,7 +36,7 @@ def test_remediation_dispatch_dropped_with_visible_ownership_note(tmp_path, monk
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     run = _own_pr(tmp_path)
     extras = dict(
-        event_type=event_type, repo="owner/repo", number=7, head_sha="b" * 40,
+        remediation=True, event_type=event_type, repo="owner/repo", number=7, head_sha="b" * 40,
         author="same-bot-as-worklink", pr_state="open",
     )
     poller._emit("rebase, test and push", **extras)
@@ -54,11 +54,20 @@ def test_remediation_dispatch_dropped_with_visible_ownership_note(tmp_path, monk
     assert event["event_type"] == event_type
 
 
-def test_unowned_pr_remediation_dispatch_is_unchanged(tmp_path, monkeypatch, capsys):
+def test_inactive_worklink_run_does_not_fence_other_pr(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     _own_pr(tmp_path, number=8)
-    poller._emit("unowned remediation", event_type="pr_ci_failure", repo="owner/repo", number=7, head_sha="a" * 40)
-    assert "unowned remediation" in json.loads(capsys.readouterr().out)["prompt"]
+    poller._emit("remediation", remediation=True, event_type="pr_ci_failure",
+                 repo="owner/repo", number=7, head_sha="a" * 40)
+    assert "remediation" in json.loads(capsys.readouterr().out)["prompt"]
+
+
+def test_active_worklink_run_does_not_fence_review_conversation(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    _own_pr(tmp_path)
+    poller._emit("Reply to the thread", event_type="pr_review_comment", repo="owner/repo",
+                 number=7, head_sha="a" * 40)
+    assert "Reply to the thread" in json.loads(capsys.readouterr().out)["prompt"]
 
 
 @pytest.mark.parametrize("previously_debounced", [False, True])
