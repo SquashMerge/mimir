@@ -143,6 +143,7 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
     assert "## Installation" not in prompt
     assert "SKILL.md (pre-loaded)" not in prompt
     assert "read `/skills/cultivate-github-poller/SKILL.md` with `read_file`" in prompt
+    assert "Avoid broad home reads and reading other turns' records" in prompt
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "exact log paths returned by `repo_test` or `pr_job_log`" in prompt
     if event_type != "github_issue_notice":
