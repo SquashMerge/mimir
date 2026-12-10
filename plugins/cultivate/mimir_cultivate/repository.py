@@ -7354,7 +7354,8 @@ def _validated_selectors(
             not item
             or len(item) > _MAX_SELECTOR_LENGTH
             or not item.isascii()
-            or _SELECTOR_PATTERN.fullmatch(item) is None
+            or _SELECTOR_PATTERN.fullmatch(path_text) is None
+            or (separator and _PYTEST_NODE_ID.fullmatch(node_id) is None)
             or item.startswith(("-", "@"))
             or "\\" in path_text
         ):
