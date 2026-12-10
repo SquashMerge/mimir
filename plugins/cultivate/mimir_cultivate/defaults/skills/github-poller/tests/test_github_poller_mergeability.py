@@ -417,23 +417,39 @@ def test_failed_turn_only_retries_when_framework_classifies_it_as_a_refusal(
     assert len(tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE)) == int(exempt)
 
 
-@pytest.mark.parametrize(("prior_verdict", "live_verdict"), [
-    (True, True), (True, False), (True, None), (None, None),
+def _record_worklink_publication(home, pr):
+    evidence = home / "state/worklink/evidence" / f"{pr['number']}-1.json"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_text(json.dumps({
+        "pr_url": pr["html_url"], "branch": pr["head"]["ref"], "head_sha": pr["head"]["sha"],
+    }))
+    return evidence
+
+
+@pytest.mark.parametrize(("prior_verdict", "live_verdict", "eligible"), [
+    (True, True, True), (True, False, True), (True, None, True), (None, None, True),
+    (True, True, False),
 ])
 def test_base_advance_rechecks_the_same_worklink_author_trust(
-    mergeability_ticks, monkeypatch, prior_verdict, live_verdict,
+    mergeability_ticks, monkeypatch, tmp_path, prior_verdict, live_verdict, eligible,
 ):
     tick, complete = mergeability_ticks
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
     author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
+    evidence = _record_worklink_publication(tmp_path / "home", _pr(mergeable=False))
     [event] = tick(NOW, **author)
     assert event["pr_author_is_trusted"] is True
     complete(_completed_turn(
         {**event, "pr_author_is_trusted": prior_verdict}, NOW + timedelta(minutes=1),
     ))
+    if not eligible:
+        evidence.unlink()
     monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (live_verdict, None))
-    retried = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
-    if live_verdict is True:
+    retried = [
+        item for item in tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
+        if "prompt" in item
+    ]
+    if eligible and live_verdict is True:
         [retry] = retried
         assert retry["author"] == event["author"]
         assert retry["pr_author_is_trusted"] is True
@@ -441,7 +457,29 @@ def test_base_advance_rechecks_the_same_worklink_author_trust(
         assert retried == []
 
 
-@pytest.mark.parametrize("case", ["advanced", "rewritten", "unverified", "other_poller", "other_trigger"])
+def test_consumed_base_advance_refusal_survives_ownership_gap(
+    mergeability_ticks, monkeypatch, tmp_path,
+):
+    tick, complete = mergeability_ticks
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+    author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
+    pr = _pr(mergeable=False)
+    evidence = _record_worklink_publication(tmp_path / "home", pr)
+    [event] = tick(NOW, **author)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1)))
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
+    assert retry["base_sha"] == NEXT_BASE
+
+    evidence.unlink()
+    [notice] = tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, **author)
+    assert notice["signal"] == "pr_remediation_skipped_not_owned"
+    _record_worklink_publication(tmp_path / "home", pr)
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, **author) == []
+
+
+@pytest.mark.parametrize("case", [
+    "advanced", "worklink_author", "rewritten", "unverified", "other_poller", "other_trigger",
+])
 def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
     tmp_path, monkeypatch, mergeability_ticks, repository_policy, case,
 ):
@@ -452,16 +490,25 @@ def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
     from tests.test_repo_tools import _git, _lineage_turn, _repo_scope_and_state
 
     tick, complete = mergeability_ticks
+    worklink_author = "worklink-bot" if case == "worklink_author" else None
+    mergeable = worklink_author is None
+    event_type = "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
     origin, source, scope, state = _repo_scope_and_state(
-        tmp_path, event_type="pr_mergeability_rebase", advance_base=True,
+        tmp_path, event_type=event_type, advance_base=True, pull_request_author=worklink_author,
     )
     monkeypatch.setenv("GITHUB_REPOS", scope.canonical_repo)
-    pr = _pr(mergeable=True, number=scope.pr_number)
+    pr = _pr(mergeable=mergeable, number=scope.pr_number)
+    pr["html_url"] = f"https://github.com/{scope.canonical_repo}/pull/{scope.pr_number}"
     pr["head"] = {
         "sha": scope.observed_head_sha, "ref": scope.head_ref,
         "repo": {"full_name": scope.canonical_repo},
     }
-    [event] = tick(NOW, base_tip=scope.observed_base_sha, mergeable=True, snapshot=pr)
+    author = worklink_author or scope.principal
+    if worklink_author:
+        monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", worklink_author)
+        _record_worklink_publication(tmp_path / "home", pr)
+    snapshot = dict(mergeable=mergeable, snapshot=pr, listed_author=author, detail_author=author)
+    [event] = tick(NOW, base_tip=scope.observed_base_sha, **snapshot)
     auth = _lineage_turn(scope, state)
     tools = repository.RepoGitTools(state, auth_context=auth)
     assert tools.execute(repository.GitMerge()).ok
@@ -506,7 +553,7 @@ def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
         "rewritten": "base_history_rewritten", "unverified": "unverified_base",
     }.get(case, "base_advanced_since_event")
     assert refusal.value.code == expected_code
-    if case != "advanced":
+    if case not in {"advanced", "worklink_author"}:
         assert not turn.hard_boundary_denials
         assert held.explicit_restore_head is None
         return
@@ -514,7 +561,9 @@ def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
     assert held.path.exists()
     assert repository.list_pr_lease_recovery(held.lease_root) == []
 
-    [fresh_event] = tick(NOW + timedelta(minutes=15), base_tip=live_base, mergeable=True, snapshot=pr)
+    [fresh_event] = tick(NOW + timedelta(minutes=15), base_tip=live_base, **snapshot)
+    assert fresh_event["author"] == event["author"] == author
+    assert fresh_event.get("pr_author_is_trusted") == event.get("pr_author_is_trusted")
     fresh_scope = replace(scope, observed_base_sha=fresh_event["base_sha"])
     fresh_state = repository.RepoReviewState(fresh_scope)
     fresh_auth = _lineage_turn(fresh_scope, fresh_state)
@@ -660,19 +709,19 @@ def test_conflict_queued_or_unknown_pr_has_no_resolution_authority(monkeypatch, 
     assert count == 0 and events == []
 
 
-@pytest.mark.parametrize("where", ["listing", "detail"])
-def test_conflict_ineligible_author_has_no_resolution_authority(monkeypatch, events, where):
+def test_conflict_ineligible_live_author_has_no_resolution_authority(monkeypatch, events):
     _patch_api(
         monkeypatch, mergeable=False, behind=2,
-        listed_author="outsider" if where == "listing" else "mimir-bot",
-        detail_author="outsider" if where == "detail" else "mimir-bot",
+        listed_author="mimir-bot", detail_author="outsider",
     )
     count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
     assert count == 0 and events == []
 
 
-def test_conflict_worklink_publication_identity_is_eligible(monkeypatch, events):
+def test_conflict_verified_worklink_publication_is_eligible(monkeypatch, tmp_path, events):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+    _record_worklink_publication(tmp_path, _pr(mergeable=False))
     _patch_api(monkeypatch, mergeable=False, behind=2,
                listed_author="worklink-bot", detail_author="worklink-bot")
     count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)

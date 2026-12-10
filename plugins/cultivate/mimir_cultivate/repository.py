@@ -6131,7 +6131,7 @@ class RepoGitTools:
             "head_sha": scope.observed_head_sha,
             "base_ref": scope.base_ref,
             "base_sha": bound,
-            "author": scope.principal,
+            "author": scope.pull_request_author or scope.principal,
         })
 
     def execute(self, operation: GitOperation) -> GitOperationResult:

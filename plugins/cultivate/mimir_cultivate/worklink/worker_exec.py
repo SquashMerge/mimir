@@ -2020,6 +2020,8 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     common = {"version", "op", "executor_identity", "issue", "attempt", "device", "inode", "path", "generation"}
     create = request["op"] == "session_create"
     expected = common | ({"request", "timeout_s", "pass_env", "git_settings"} if create else {"opencode_session_id"})
+    if request["op"] == "session_rearm" and request.get("require_daemon_exit") is True:
+        expected |= {"require_daemon_exit"}
     sync_base = request["op"] in {"session_resume", "session_rearm"} and request.get("sync_base") is True
     if sync_base:
         expected |= {"sync_base"}

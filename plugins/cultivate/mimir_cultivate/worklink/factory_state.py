@@ -297,6 +297,10 @@ class FactoryRunRecord:
     launch_generation: str | None = None
     source_reference: str | None = None
     source_unresolved: bool = False
+    # Generation that confirmed an absent session after replacement. The old
+    # generation is in the handle; a missing old generation denotes an
+    # operator-attested restart with the same executor absence check.
+    reaped_by_daemon_generation: str | None = None
 
     def __post_init__(self) -> None:
         from .factory_control_output import parse_mcp_servers
@@ -348,6 +352,17 @@ class FactoryRunRecord:
             raise FactoryRecordError("factory record lock identity does not match the OpenCode host")
         if type(self.children_reaped) is not bool:
             raise FactoryRecordError("factory record children_reaped is invalid")
+        if self.reaped_by_daemon_generation is not None:
+            generation = self.reaped_by_daemon_generation
+            if (not self.children_reaped or self.handle is None
+                    or self.handle.substrate != "opencode_daemon"
+                    or not isinstance(generation, str) or generation == self.handle.launch_generation):
+                raise FactoryRecordError("factory record daemon retirement evidence is invalid")
+            try:
+                if str(UUID(generation)) != generation:
+                    raise ValueError
+            except ValueError as exc:
+                raise FactoryRecordError("factory record daemon retirement generation is invalid") from exc
         if self.version != FACTORY_RECORD_VERSION:
             raise FactoryRecordError("unsupported factory record version")
         if not _valid_record_run_id(self.run_id):
@@ -401,7 +416,7 @@ class FactoryRunRecord:
             raise FactoryRecordError("factory record transcript path is invalid")
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "version": self.version,
             "run_id": self.run_id,
             "issue_id": self.issue_id,
@@ -428,6 +443,9 @@ class FactoryRunRecord:
             "source_reference": self.source_reference,
             "source_unresolved": self.source_unresolved,
         }
+        if self.reaped_by_daemon_generation is not None:
+            payload["reaped_by_daemon_generation"] = self.reaped_by_daemon_generation
+        return payload
 
     @classmethod
     def from_json(cls, data: object) -> FactoryRunRecord:
@@ -458,6 +476,7 @@ class FactoryRunRecord:
         launch_generation = data.pop("launch_generation", None)
         source_reference = data.pop("source_reference", None)
         source_unresolved = data.pop("source_unresolved", False)
+        reaped_by_daemon_generation = data.pop("reaped_by_daemon_generation", None)
         session_checkout = data.pop("session_checkout", None)
         from .factory_control_output import parse_mcp_servers
 
@@ -506,7 +525,6 @@ class FactoryRunRecord:
                 raise FactoryRecordError("factory record session handle is invalid")
             if daemon and (
                 handle_data["identifier"] != handle_data["opencode_session_id"]
-                or not handle_data.get("launch_generation")
                 or handle_data["shim_pid"] is not None
                 or handle_data["process_start_ticks"] is not None
             ):
@@ -547,6 +565,7 @@ class FactoryRunRecord:
             launch_generation=launch_generation,
             source_reference=source_reference,
             source_unresolved=source_unresolved,
+            reaped_by_daemon_generation=reaped_by_daemon_generation,
             run_id=str(data["run_id"]),
             issue_id=int(data["issue_id"]),
             attempt=int(data["attempt"]),
@@ -1281,7 +1300,8 @@ def factory_process_is_verified_dead(
         return False
     if handle is not None and handle.substrate == "opencode_daemon":
         return bool(record.children_reaped and record.opencode_session_id == handle.opencode_session_id
-                    and record.session == handle.opencode_session_id)
+                    and record.session == handle.opencode_session_id
+                    and (handle.launch_generation is not None or record.reaped_by_daemon_generation is not None))
     if handle is None:
         return bool(record.children_reaped and record.opencode_session_id is None)
     if (
