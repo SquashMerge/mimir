@@ -1838,7 +1838,7 @@ class WorklinkRunner:
                         deferred_comment = candidate
                         failure_status = "refused"
                 try:
-                    incident = incident_owner.record(
+                    incident_owner.record(
                         producer="leaf_exception",
                         home=self.home,
                         issue_id=issue.issue_id,
@@ -1869,7 +1869,7 @@ class WorklinkRunner:
                     review_ready=False,
                     attempt=None if base_fetch_deferred else record.budget_attempt or record.attempt,
                     reason=None if base_fetch_deferred else preserve_reason,
-                    incident_fenced=bool(incident and incident.get("active")),
+                    check_leaf_incident=True,
                 )
                 transition_applied = True
                 terminal_release.label_transition_applied = True
@@ -2114,7 +2114,7 @@ class WorklinkRunner:
             exit_status=result.exit_code or 124, autonomous=False, preserved_ref=ref,
             failure_kind="lease_wait_timeout", builder_timeout=timeout, lease_signature=signature,
         )
-        claims.transition_issue(issue_id, status="lease_wait", review_ready=False)
+        claims.transition_issue(issue_id, status="lease_wait", review_ready=False, check_leaf_incident=True)
         terminal_release.label_transition_applied = True
         terminal_release.retain_for_recovery = False
         if not terminal_release():
@@ -3021,7 +3021,7 @@ class WorklinkRunner:
                     review_ready=validation.review_ready,
                     attempt=None if quota_hold else claim_record.budget_attempt or attempt,
                     reason=transition_reason,
-                    incident_fenced=bool(transition_status in {"failed", "quota_hold"} and incident_owner.incident),
+                    check_leaf_incident=transition_status in {"failed", "quota_hold"},
                 )
             except Exception as exc:
                 transition_error = str(exc)
@@ -3540,7 +3540,7 @@ class WorklinkRunner:
             fence_failure(reason)
             claims.transition_issue(issue_id, status="failed", review_ready=False,
                                     attempt=state.attempt, reason=reason,
-                                    incident_fenced=bool(incident_owner.incident))
+                                    check_leaf_incident=True)
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = False
             terminal_release()
@@ -3588,7 +3588,7 @@ class WorklinkRunner:
                 review_ready=False,
                 attempt=state.attempt,
                 reason=reason,
-                incident_fenced=bool(incident_owner.incident),
+                check_leaf_incident=True,
             )
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = state.opencode_session_id is not None and not cleanup_verified
@@ -3622,7 +3622,7 @@ class WorklinkRunner:
                                                   state.branch, state.checkout, session_handle, RuntimeError(reason))
                 claims.transition_issue(issue_id, status="failed", review_ready=False,
                                          attempt=state.attempt, reason=reason,
-                                         incident_fenced=bool(incident_owner.incident))
+                                         check_leaf_incident=True)
                 terminal_release.label_transition_applied = True
                 terminal_release.retain_for_recovery = False
                 terminal_release()
@@ -3885,7 +3885,7 @@ class WorklinkRunner:
                     review_ready=False,
                     attempt=state.attempt,
                     reason="reattach: worker lost after controller restart",
-                    incident_fenced=bool(incident_owner.incident),
+                    check_leaf_incident=True,
                 )
                 terminal_release.label_transition_applied = True
                 terminal_release.retain_for_recovery = False
@@ -3942,7 +3942,7 @@ class WorklinkRunner:
                     review_ready=False,
                     attempt=state.attempt,
                     reason=f"reattach failed: {reason}",
-                    incident_fenced=bool(incident_owner.incident),
+                    check_leaf_incident=True,
                 )
             except Exception:
                 pass

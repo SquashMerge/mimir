@@ -149,7 +149,9 @@ async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_pa
             return super()._generate(messages, *args, **kwargs)
 
     def sample_clock():
-        return get_current_turn().turn_timeout_display.started_at + 19 * len(requests)
+        # Keep the second sample away from the whole-second truncation boundary
+        # regardless of the real monotonic clock's floating-point origin.
+        return get_current_turn().turn_timeout_display.started_at + 19.5 * len(requests)
 
     monkeypatch.setattr(prompts, "asyncio", SimpleNamespace(
         get_running_loop=lambda: SimpleNamespace(time=sample_clock),

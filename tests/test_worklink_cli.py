@@ -1952,7 +1952,7 @@ def test_reconcile_releases_orphan_slot_routes_label_and_leaves_live_lock(
     concurrency = check_concurrency(tmp_path, claims=claims)
     assert (concurrency.active, concurrency.cap, concurrency.allowed) == (1, 2, True)
     rows = worklink_status(tmp_path, issue_ids=[11], runner=runner)
-    assert rows[0].classification == "clean"
+    assert rows[0].classification == "incident"
     assert rows[0].disagreement is None
 
 

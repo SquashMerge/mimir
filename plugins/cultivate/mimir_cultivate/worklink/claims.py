@@ -1340,16 +1340,27 @@ class ChainlinkClaims:
         review_ready: bool,
         attempt: int | None = None,
         reason: str | None = None,
-        incident_fenced: bool = False,
+        check_leaf_incident: bool = False,
     ) -> None:
         """Move Worklink labels after evidence validation."""
         stopped = status in {"failed", "stopped"} and operator_stop_requested(self.home_path, issue_id, attempt)
         exhausted = attempt is not None and attempt >= self.max_attempts
-        if incident_fenced and not stopped and not exhausted and self.home_path is not None:
-            from .dispatch_failures import dispatch_failure_state_dir, failure_state_transaction
+        incident_fenced = False
+        if check_leaf_incident and not stopped and self.home_path is not None:
+            from .dispatch_failures import (
+                _incident_blocks_dispatch, dispatch_failure_state_dir, failure_state_transaction,
+            )
 
             with failure_state_transaction(dispatch_failure_state_dir(self.home_path)) as state:
-                state["issues"][str(issue_id)]["label_fenced"] = True
+                # A manual retry may leave a prior incident active without
+                # writing a new record. Its label must still reflect that fence.
+                entry = state["issues"].get(str(issue_id))
+                incident_fenced = (
+                    isinstance(entry, dict) and entry.get("active") is True
+                    and not entry.get("run_id") and _incident_blocks_dispatch(entry, datetime.now(UTC))
+                )
+                if incident_fenced and not exhausted:
+                    entry["label_fenced"] = True
         self._run("issue", "unlabel", str(issue_id), "worklink:in-progress", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:ready", check=incident_fenced)
         self._run("issue", "unlabel", str(issue_id), "worklink:review", check=False)

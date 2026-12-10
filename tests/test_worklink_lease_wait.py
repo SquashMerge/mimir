@@ -84,6 +84,20 @@ def spec(tmp_path):
 async def test_wait_beyond_original_deadline_then_brief_command_completes(
     tmp_path, monkeypatch, lease_environment,
 ):
+    from mimir_cultivate.worklink import lease_wait
+
+    now = 0.0
+    waiting = None
+    checked_past_base = asyncio.Event()
+
+    def monotonic():
+        if now > 1 and asyncio.current_task() is waiting:
+            checked_past_base.set()
+        return now
+
+    # Use real lease queue/acquire signals with a controlled deadline clock.
+    # Loading the test host must not consume the simulated builder's budget.
+    monkeypatch.setattr(lease_wait, "time", SimpleNamespace(monotonic=monotonic))
     monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment",
                         lambda: {k: v for k, v in lease_environment.items() if k != "MIMIR_HEAVY_REPORT_FD"})
     occupying = await holder(lease_environment)
@@ -94,8 +108,8 @@ async def test_wait_beyond_original_deadline_then_brief_command_completes(
     waiting = asyncio.create_task(builder.wait(handle, 1))
     try:
         await eventually(lambda: relay.queued_since is not None)
-        # Lease deliberately stays held past the original one-second deadline.
-        await asyncio.sleep(1.2)
+        now = 1.2
+        await asyncio.wait_for(checked_past_base.wait(), 5)
         assert not waiting.done()
         occupying.stdin.close()
         await occupying.wait()

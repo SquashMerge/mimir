@@ -5275,7 +5275,7 @@ def test_base_fetch_contention_defers_without_consuming_attempt(
                         assert ref_lock.read_text() == "external lock"
                     break
                 assert sum(c.startswith(BASE_FETCH_DEFERRED_PREFIX) for c in comments) == 2
-                assert labels == ({"worklink:blocked"} if ordinal == 5 else {"worklink:ready"})
+                assert labels == {"worklink:blocked"}
                 if ordinal == 3:
                     comments_before = list(comments)
                     fetch_count_before = len(fetches)
