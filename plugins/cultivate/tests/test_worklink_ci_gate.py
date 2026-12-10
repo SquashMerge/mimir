@@ -1656,15 +1656,51 @@ def test_403_and_429_are_transient_at_each_read_boundary(rate_clock, status, rea
     assert error.value.retry_at == 1060.5
 
 
-def test_graphql_rate_limit_in_http_200(rate_clock):
-    def run(args, **kwargs):
-        return subprocess.CompletedProcess(args, 1,
-            'HTTP/2.0 200 OK\nX-RateLimit-Reset: 1004\r\n\r\n{"errors":[{"type":"RATE_LIMITED"}]}',
-            "gh: API rate limit exceeded")
+def graphql_rate_limit_response(args, returncode):
+    # On success there is no stderr or rate-limit status; only the body signals it.
+    return subprocess.CompletedProcess(
+        args, returncode,
+        'HTTP/2.0 200 OK\r\nX-RateLimit-Reset: 1004\r\n\r\n{"errors":[{"type":"RATE_LIMITED"}]}',
+        "gh: API rate limit exceeded" if returncode else "",
+    )
 
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_graphql_rate_limit_in_http_200(tmp_path, rate_clock, returncode):
+    def run(args, **kwargs):
+        return graphql_rate_limit_response(args, returncode)
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
     with pytest.raises(ci_gate._RateLimited) as error:
-        ci_gate._pr_state_data(run, PR)
+        ci_gate._pr_state_data(session, PR)
     assert error.value.retry_at == 1004.5
+    assert ci_budget.CIPollBudget(tmp_path, 1800).reserve() == (0, 1004.5)
+
+
+@pytest.mark.asyncio
+async def test_wait_backs_off_for_graphql_rate_limit_in_successful_http_200(tmp_path, rate_clock):
+    forge = Forge({A: [check("success")]})
+    hits = []
+    events = []
+
+    def run(args, **kwargs):
+        if is_pr_query(args):
+            hits.append(rate_clock[0])
+            if len(hits) == 1:
+                return graphql_rate_limit_response(args, 0)
+        return forge(args, **kwargs)
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    result = await ci_gate.wait_for_ci(session, "acme/widget", PR, A,
+        timeout_s=10, poll_s=1, stopped=lambda: False,
+        event_logger=lambda event, **fields: events.append((event, fields)))
+    assert result.outcome == "green"
+    assert len(hits) >= 2 and hits[0] == 1000
+    assert all(at == 1004.5 for at in hits[1:])
+    assert events == [("worklink_ci_rate_limited", {
+        "reset_at": datetime.fromtimestamp(1004, UTC).isoformat(),
+        "retry_at": datetime.fromtimestamp(1004.5, UTC).isoformat(),
+    })]
 
 
 def test_rate_limit_during_review_trust_is_transient(rate_clock):
