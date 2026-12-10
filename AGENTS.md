@@ -9,12 +9,19 @@ or a bad merge.
 ## Factory runs: targeted acceptance tests only
 
 **Factory test plans and slice commands must use direct focused pytest commands,
-without `scripts/heavy_run.sh` or `-n`.** These commands are exempt from the
-heavy-run rule. The wrapper is reserved for heavy operator commands and
-full-suite runs.
+without `scripts/heavy_run.sh` or `-n`.** This exception to the heavy-run rule
+applies to factory acceptance commands as written in plans and slices.
 
-Name one or a few test files or a `-k` selection. Clear both inherited and
-configured pytest addopts so xdist stays off:
+Run the approved commands exactly as written. When the host's pytest guard
+admits a command through the heavy-run lease, that is host admission of the
+same command, consistent with this rule. In epic #2379, the Worklink pytest
+guard classified direct acceptance commands that selected a directory or more
+than five files as non-focused and admitted them through the medium lease. That
+admission did not violate the plan's direct-command rule. The same distinction
+applies when `repo_test` takes a lease to run an approved command.
+
+Prefer at most five test files or a `-k` selection for slice and Gate 3
+commands. Clear both inherited and configured pytest addopts so xdist stays off:
 
 ```bash
 uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py
@@ -49,11 +56,12 @@ sh scripts/heavy_run.sh uv run pytest -q
 
 Run focused tests directly: one or a few files or `-k` selections, without `-n`.
 Clear inherited xdist options as in the examples (this repo defaults to `-n auto`).
-Operators use `scripts/heavy_run.sh` for full-suite runs and other heavy commands
-(`-n`/xdist runs, loops, timing-sensitive runs, Docker, builds). When the
-host shares a heavy-run lease (`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes it
-to builders and gates), it waits for other agents' heavy runs instead of competing
-with them for CPU; when it is unset, it runs the command directly.
+All contributors, including Worklink builders, must run the whole suite, any
+`-n`/xdist run, loops, timing-sensitive runs, and other heavy commands (Docker,
+builds) through `scripts/heavy_run.sh`. When the host shares a heavy-run lease
+(`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes it to builders and gates), the
+wrapper waits for other agents' heavy runs instead of competing with them for
+CPU; when it is unset, the wrapper runs the command directly.
 
 A test that passes alone and fails in the full suite is **not flaky** — it is
 asserting ambient state it does not own. See *Don't assert on ambient state you

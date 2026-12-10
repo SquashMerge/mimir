@@ -118,11 +118,26 @@ def test_factory_test_guidance_requires_direct_focused_pytest(filename: str, hea
         "without `scripts/heavy_run.sh` or `-n`." in prose
     ), f"{filename}: require direct pytest in factory plans and slice commands"
     assert (
-        "These commands are exempt from the heavy-run rule. "
-        "The wrapper is reserved for heavy operator commands and full-suite runs." in prose
+        "This exception to the heavy-run rule applies to factory acceptance "
+        "commands as written in plans and slices." in prose
     ), f"{filename}: keep the explicit factory exception to the heavy-run rule"
+    assert (
+        "Run the approved commands exactly as written. When the host's pytest guard "
+        "admits a command through the heavy-run lease, that is host admission of the "
+        "same command, consistent with this rule." in prose
+    ), f"{filename}: distinguish host lease admission from rewriting the command"
     assert (
         "```bash\n"
         "uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py\n"
         "```" in section
     ), f"{filename}: show a direct focused pytest command with xdist options cleared"
+
+
+@pytest.mark.parametrize("filename", ["AGENTS.md", "CONTRIBUTING.md"])
+def test_heavy_run_rule_includes_worklink_builders(filename: str) -> None:
+    prose = " ".join((_ROOT / filename).read_text(encoding="utf-8").split())
+    assert (
+        "All contributors, including Worklink builders, must run the whole suite, any "
+        "`-n`/xdist run, loops, timing-sensitive runs, and other heavy commands (Docker, "
+        "builds) through `scripts/heavy_run.sh`." in prose
+    ), f"{filename}: apply the general heavy-run rule to all contributors"

@@ -56,12 +56,24 @@ generated versioned section and fragment removals with the version bump.
 ### Heavy-run rule
 
 **Factory test plans and slice commands must use direct focused pytest commands,
-without `scripts/heavy_run.sh` or `-n`.** These commands are exempt from the
-heavy-run rule. The wrapper is reserved for heavy operator commands and
-full-suite runs.
+without `scripts/heavy_run.sh` or `-n`.** This exception to the heavy-run rule
+applies to factory acceptance commands as written in plans and slices.
 
-For focused tests, name one or a few test files or a `-k` selection and clear
-both inherited and configured pytest addopts:
+Run the approved commands exactly as written. When the host's pytest guard
+admits a command through the heavy-run lease, that is host admission of the
+same command, consistent with this rule. In epic #2379, the Worklink pytest
+guard classified direct acceptance commands that selected a directory or more
+than five files as non-focused and admitted them through the medium lease. That
+admission did not violate the plan's direct-command rule. The same distinction
+applies when `repo_test` takes a lease to run an approved command.
+
+All contributors, including Worklink builders, must run the whole suite, any
+`-n`/xdist run, loops, timing-sensitive runs, and other heavy commands (Docker,
+builds) through `scripts/heavy_run.sh`.
+
+For slice and Gate 3 commands, prefer at most five test files or a `-k`
+selection. For direct focused runs, clear both inherited and configured pytest
+addopts:
 
 ```bash
 uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py
@@ -82,8 +94,8 @@ There is no executable agent-loop benchmark today. Chainlink #1758 was closed
 as WONT-BUILD on 2026-09-15: the project will not build an agent-loop benchmark.
 Before opening a PR for an agent-loop change, require the full suite to pass
 in both modes, plus the change's own discriminating integration tests that
-exercise the changed agent-loop behavior and fail if it regresses. Operators
-running both modes locally use:
+exercise the changed agent-loop behavior and fail if it regresses. When
+running both modes locally, use:
 
 ```bash
 sh scripts/heavy_run.sh env -u MIMIR_ACCESS_CONTROL_ENFORCED uv run --extra dev --extra bench pytest -q -n 6
