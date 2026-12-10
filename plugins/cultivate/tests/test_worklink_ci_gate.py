@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
@@ -9,11 +10,13 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import threading
+from types import SimpleNamespace
 
 import pytest
 
 from mimir_cultivate.repository import RepositoryConfig, RepositoryInventory
-from mimir_cultivate.worklink import ci_gate, control, merge_closure, orchestrator
+from mimir_cultivate.worklink import ci_budget, ci_gate, control, merge_closure, orchestrator
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
 from mimir_cultivate.worklink.backends.base import WorkOrder
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
@@ -26,6 +29,30 @@ from mimir_cultivate.worklink.run_state import load_run_state
 
 
 A, B, PR = "a" * 40, "b" * 40, "https://github.com/acme/widget/pull/1"
+
+
+def is_pr_query(args):
+    return args[:2] == ["gh", "api"] and "graphql" in args
+
+
+def api_page(args, data, *, next_page=False):
+    link = 'Link: <https://api.github.com/example?page=2>; rel="next"\r\n' if next_page else ""
+    return subprocess.CompletedProcess(args, 0, f"HTTP/2.0 200 OK\n{link}\r\n{json.dumps(data)}", "")
+
+
+def rate_response(args, status, headers):
+    return subprocess.CompletedProcess(args, 1, f"HTTP/2.0 {status}\n{headers}\r\n{{}}", "")
+
+
+def fast_budget(monkeypatch):
+    """Keep synthetic one-second publication deadlines focused on CI transitions."""
+    def make_budget(home, requests_per_hour):
+        budget = ci_budget.CIPollBudget(home, requests_per_hour)
+        budget.capacity = 1000
+        budget.interval = lambda minimum: minimum
+        return budget
+
+    monkeypatch.setattr(orchestrator, "CIPollBudget", make_budget)
 
 
 class Forge:
@@ -71,7 +98,7 @@ class Forge:
             result = []
         elif args[1:3] == ["issue", "comment"]:
             self.comments.append(args[-1])
-        elif args[:3] == ["gh", "pr", "view"]:
+        elif is_pr_query(args) or args[:3] == ["gh", "pr", "view"]:
             if "headRefOid" in args[-1]:
                 self.reads += 1
                 if self.ready_at is not None and self.reads >= self.ready_at:
@@ -91,17 +118,17 @@ class Forge:
                 index = min(self.current[sha], len(rows) - 1)
                 check = rows[index]
                 # A pair of reads (check-runs and statuses) constitutes one poll.
-                result = [{"total_count": 1, "check_runs": [check]}]
+                result = {"total_count": 1, "check_runs": [check]}
             elif "/timeline?" in path:
-                result = [[{"event": "ready_for_review", "actor": {"login": self.actor}}]]
+                result = [{"event": "ready_for_review", "actor": {"login": self.actor}}]
             elif path == "repos/acme/widget/pulls/1/reviews?per_page=100":
-                result = [self.reviews]
+                result = self.reviews
             elif "/statuses?" in path:
                 sha = path.split("/commits/")[1].split("/")[0]
                 self.current[sha] += 1
-                result = [[]]
+                result = []
             elif "/actions/runs?" in path:
-                result = [{"total_count": 0, "workflow_runs": []}]
+                result = {"total_count": 0, "workflow_runs": []}
             elif path == "repos/acme/widget/actions/jobs/34":
                 rows = self.heads[self.head]
                 row = rows[min(max(self.current[self.head] - 1, 0), len(rows) - 1)]
@@ -160,7 +187,7 @@ def test_changes_requested_ci_authority(monkeypatch, review_head, trust, advance
     forge = Forge({A: [check("success")]})
     forge.reviews = [changes_requested(review_head)]
 
-    def attest(repo, login, token):
+    def attest(repo, login, token, **kwargs):
         assert (repo, login) == ("acme/widget", "reviewer")
         if advance:
             forge.head = B
@@ -172,14 +199,14 @@ def test_changes_requested_ci_authority(monkeypatch, review_head, trust, advance
 
 @pytest.mark.parametrize("old,new,review_head,trust,advance,expected", [
     (' and review.get("commit_id") == sha', "", B, True, False, "green"),
-    ("is True for login", "is not False for login", A, None, False, "green"),
-    ("is True for login", "is not None for login", A, False, False, "green"),
+    ("is True", "is not False", A, None, False, "green"),
+    ("is True", "is not None", A, False, False, "green"),
     ('if _pr_state_data(run, pr_url, attest_ready=False)["headRefOid"] != sha:', "if False:", A, True, True, "moved"),
 ])
 def test_changes_requested_authority_mutants(monkeypatch, old, new, review_head, trust, advance, expected):
     from test_ci_live_guards import mutate
 
-    function = "_snapshot" if advance else "_changes_requested_at_head"
+    function = "_snapshot" if advance else "_trusted" if old == "is True" else "_changes_requested_at_head"
     mutate(monkeypatch, ci_gate, function, old, new)
     with pytest.raises(AssertionError):
         test_changes_requested_ci_authority(monkeypatch, review_head, trust, advance, expected)
@@ -188,7 +215,7 @@ def test_changes_requested_authority_mutants(monkeypatch, old, new, review_head,
 def test_changes_requested_superseded_by_approval(monkeypatch):
     forge = Forge({A: [check("success")]})
     forge.reviews = [changes_requested(), {**changes_requested(), "state": "APPROVED"}]
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == "green"
 
 
@@ -197,13 +224,13 @@ def test_changes_requested_does_not_require_trust_in_ready_actor(monkeypatch):
     forge.ready = True
     forge.actor = "unknown"
     forge.reviews = [changes_requested()]
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token: login == "reviewer")
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token, **kw: login == "reviewer")
     assert ci_gate._snapshot(forge, "acme/widget", PR, A).outcome == "review_changes_requested"
 
 
 @pytest.mark.parametrize("payload,guard", [
-    ("{}", "if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):\n            return False"),
-    ("[[null]]", "if not isinstance(review, Mapping):\n                    return False"),
+    ("{}", "if any(not isinstance(page, list) for page in pages):\n            return False"),
+    ("[null]", "if not isinstance(review, Mapping):\n                    return False"),
     ("gateway error", "except (RuntimeError, OSError, subprocess.SubprocessError):"),
 ])
 def test_unavailable_changes_requested_cannot_yield(monkeypatch, payload, guard):
@@ -250,7 +277,7 @@ class StarvationForge(Forge):
             return subprocess.CompletedProcess(args, 0, json.dumps(job), "")
         result = super().__call__(args, **kwargs)
         if args[:2] == ["gh", "api"] and f"/commits/{A}/check-runs?" in path:
-            pages = json.loads(result.stdout)
+            page = json.loads(result.stdout)
             starved = {
                 **check("success" if self.recover and self.reruns else "cancelled"),
                 "id": 1000 + self.reruns,
@@ -258,11 +285,11 @@ class StarvationForge(Forge):
             }
             if self.mixed:
                 starved["name"] = "starved macos"
-                pages[0]["check_runs"].append(starved)
-                pages[0]["total_count"] += 1
+                page["check_runs"].append(starved)
+                page["total_count"] += 1
             else:
-                pages[0]["check_runs"] = [starved]
-            result.stdout = json.dumps(pages)
+                page["check_runs"] = [starved]
+            result.stdout = json.dumps(page)
         return result
 
 
@@ -300,7 +327,7 @@ def test_cancelled_classification_uses_acquisition_annotation(annotation) -> Non
         if args[-1].endswith("/annotations?per_page=100"):
             reads.append(args[-1])
             message = "The job was not acquired by runner of type hosted" if annotation else "Cancelled by user"
-            return subprocess.CompletedProcess(args, 0, json.dumps([[{"message": message}]]), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps([{"message": message}]), "")
         return forge(args, **kwargs)
 
     result = ci_gate._snapshot(run, "acme/widget", PR, A)
@@ -353,11 +380,11 @@ async def test_multiple_starved_checks_each_get_their_own_rerun_budget() -> None
         result = forge(args, **kwargs)
         if "check-runs?" in args[-1]:
             data = json.loads(result.stdout)
-            data[0]["check_runs"].append({
+            data["check_runs"].append({
                 **check("cancelled"), "id": 2000 + forge.reruns, "name": "second macos",
                 "details_url": f"https://github.com/acme/widget/actions/runs/56/job/{200 + forge.reruns}",
             })
-            data[0]["total_count"] += 1
+            data["total_count"] += 1
             result.stdout = json.dumps(data)
         return result
 
@@ -372,7 +399,7 @@ async def test_multiple_starved_checks_each_get_their_own_rerun_budget() -> None
 @pytest.mark.asyncio
 async def test_zero_starved_budget_leaves_operator_ready_pr_untouched(monkeypatch) -> None:
     forge = StarvationForge({A: [check("cancelled")]}, ready_at=1)
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *args: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *args, **kw: True)
     body = forge.body
     result = await ci_gate.wait_for_ci(forge, "acme/widget", PR, A,
         timeout_s=60, stopped=lambda: False, poll_s=0, ci_starved_reruns=0)
@@ -402,7 +429,7 @@ async def test_starvation_wait_preserves_deadline_and_does_not_repeat_stale_job(
         result = forge(args, **kwargs)
         if forge.reruns and "check-runs?" in args[-1]:
             data = json.loads(result.stdout)
-            row = data[0]["check_runs"][0]
+            row = data["check_runs"][0]
             if pending_after_rerun:
                 row.update(status="queued", conclusion=None)
             else:
@@ -531,13 +558,14 @@ _CI_MERGE_HANDOFF_CASES = {
 }
 
 
-@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests", "changes_requested"])
+@pytest.mark.parametrize("scenario", ["green", "repair", "repair_slot", "green_full", "exhausted", "infrastructure", "registry", "timeout", "rate_limit", "moved", "stopped", "quick_failure", "local", "trusted_handoff", "trusted_repair", "untrusted_handoff", "closed", "merged", "starved", "starved_exhausted", "cancelled_repair", "mixed_starved", "builder_incomplete", "tests_missing", "continued", "no_tests", "changes_requested"])
 @pytest.mark.asyncio
 async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, recovery=None, ci_race=False) -> None:
     import asyncio
     from types import SimpleNamespace
 
     tmp_path = tmp_path.resolve()
+    fast_budget(monkeypatch)
     started = datetime.now(UTC)
     # These scenarios exercise state transitions, not checkpoint IO latency.
     # Own both deadline clocks: slow CI disks must not consume the one-second
@@ -558,7 +586,8 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         elapsed[0] += delay
 
     monkeypatch.setattr(orchestrator, "datetime", WallClock)
-    monkeypatch.setattr(ci_gate, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(ci_gate, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], time=lambda: WallClock.now(UTC).timestamp()))
     monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
     handoff = _CI_MERGE_HANDOFF_CASES.get(scenario)
     repair_handoff = scenario in {"merged_at_repair_snapshot", "merged_during_repair_publication"}
@@ -583,20 +612,22 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         heads = {A: [check("success")], B: [check("success")]}
     class HandoffForge(Forge):
         def __call__(self, args, **kwargs):
+            if scenario == "rate_limit" and is_pr_query(args):
+                return rate_response(args, 403, "Retry-After: 45\r\n")
             response = super().__call__(args, **kwargs)
             if args[:2] == ["gh", "api"] and "/timeline?" in args[-1]:
                 if scenario == "closed_during_ready_attestation":
                     assert self.state == "OPEN"
                     self.state = "CLOSED"
                 elif scenario == "ready_timeline_unavailable":
-                    return subprocess.CompletedProcess(args, 0, "[]", "")
+                    return subprocess.CompletedProcess(args, 0, "{}", "")
             if args[:3] == ["gh", "pr", "ready"] and scenario == "merged_after_mark_ready":
                 assert self.state == "OPEN"
                 self.state = "MERGED"
             return response
 
     forge_type = (
-        HandoffForge if handoff else
+        HandoffForge if handoff or scenario == "rate_limit" else
         StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
     )
     forge = forge_type(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
@@ -605,7 +636,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         forge.mixed = scenario == "mixed_starved"
     if scenario in {"closed_during_ready_attestation", "ready_timeline_unavailable"}:
         forge.ready = True  # Externally transitioned before the attestation read.
-        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     events = []
     monkeypatch.setattr(orchestrator, "_log_event", lambda event, **fields: events.append((event, fields)))
     if scenario in ("starved", "starved_exhausted", "mixed_starved"):
@@ -616,9 +647,9 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     if scenario in ("closed", "merged"):
         forge.state = "CLOSED" if scenario == "closed" else "MERGED"
     if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff"):
-        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, actor, token: scenario != "untrusted_handoff")
+        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, actor, token, **kw: scenario != "untrusted_handoff")
     if scenario == "changes_requested":
-        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+        monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     claim = ClaimRecord(2050, 1, "agent", started)
     forge.comments.append(claim.to_comment())
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=forge)
@@ -809,7 +840,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         gate_mode="local" if scenario == "local" else "ci",
     )
     expected = {"builder_incomplete": "failed", "tests_missing": "completed", "continued": "completed", "no_tests": "completed",
-                "green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
+                 "green": "completed", "green_full": "completed", "repair": "completed", "repair_slot": "completed", "trusted_handoff": "completed", "trusted_repair": "completed", "local": "completed", "quick_failure": "failed", "starved": "completed", "starved_exhausted": "ci_runner_starved", "cancelled_repair": "ci_waiting", "timeout": "ci_waiting", "rate_limit": "ci_waiting", "infrastructure": "ci_waiting", "registry": "ci_waiting", "mixed_starved": "completed",
                  "stopped": "stopped", "changes_requested": "review_changes_requested"}.get(scenario, "blocked")
     assert result.status == expected, result.reason
     assert result.review_ready is (expected == "completed")
@@ -817,6 +848,17 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
     if not handoff:
         assert forge.ready is ((expected == "completed" and scenario != "local") or scenario == "untrusted_handoff")
     evidence = json.loads(result.evidence_path.read_text())
+    if scenario == "rate_limit":
+        from mimir_cultivate.worklink.ci_recovery import checkpoint_path
+
+        assert "rate-limited" in result.reason and evidence["blocked_reason"] is None
+        assert not any("status=blocked" in comment for comment in forge.comments)
+        assert forge.labels == {"worklink:ci-waiting"}
+        assert checkpoint_path(tmp_path, 2050).exists()
+        assert elapsed[0] == 1
+        assert any(name == "worklink_ci_rate_limited" and fields["reset_at"] == (
+            started + timedelta(seconds=45)
+        ).isoformat() for name, fields in events)
     if handoff:
         outcome, reason = handoff
         assert reason in result.reason
@@ -994,7 +1036,7 @@ async def test_reaper_snapshot_binding_mutant(tmp_path, monkeypatch):
     from test_ci_live_guards import mutate
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
         'live = await asyncio.to_thread(\n'
-        '                _snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha,\n'
+        '                _snapshot, ci_runner, repo_slug, evidence.pr_url, evidence.head_sha,\n'
         '                recover_cancelled=parked and evidence.status == "ci_runner_starved",\n'
         '            )',
         'live = CIResult("runner_starved", "cached starvation verdict")')
@@ -1248,12 +1290,17 @@ def test_ci_gate_inventory_and_defaults(tmp_path: Path) -> None:
             WorklinkDefaults(max_ci_repair_rounds=bad)
         with pytest.raises(ValueError, match="ci_starved_reruns"):
             WorklinkDefaults(ci_starved_reruns=bad)
+        with pytest.raises(ValueError, match="ci_requests_per_hour"):
+            WorklinkDefaults(ci_requests_per_hour=bad)
     assert WorklinkDefaults().ci_starved_reruns == 2
+    assert WorklinkDefaults().ci_requests_per_hour == 1800
     config_path = tmp_path / "worklink.yaml"
     config_path.write_text("defaults:\n  max_ci_repair_rounds: 0\n  ci_wait_timeout_s: 90\n  ci_starved_reruns: 0\n")
     defaults = WorklinkConfig.load(config_path).defaults
     assert (defaults.max_ci_repair_rounds, defaults.ci_wait_timeout_s) == (0, 90)
     assert defaults.ci_starved_reruns == 0
+    (tmp_path / "worklink.local.yaml").write_text("defaults:\n  ci_requests_per_hour: 1200\n")
+    assert WorklinkConfig.load(config_path).defaults.ci_requests_per_hour == 1200
 
 
 @pytest.mark.asyncio
@@ -1283,7 +1330,7 @@ async def test_absent_ci_checks_never_count_as_green() -> None:
 
     def empty_checks(args, **kwargs):
         if args[:2] == ["gh", "api"] and "check-runs?" in args[-1]:
-            return subprocess.CompletedProcess(args, 0, json.dumps([{"total_count": 0, "check_runs": []}]), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps({"total_count": 0, "check_runs": []}), "")
         return forge(args, **kwargs)
 
     result = await ci_gate.wait_for_ci(empty_checks, "acme/widget", PR, A,
@@ -1333,11 +1380,11 @@ async def test_ready_actor_requires_current_attested_transition(
     monkeypatch: pytest.MonkeyPatch, events: list[dict], trust: bool | None, reason: str,
 ) -> None:
     forge = Forge({A: [check("success")]}, ready_at=1)
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token: trust)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token, **kw: trust)
 
     def run(args, **kwargs):
         if args[:2] == ["gh", "api"] and "/timeline?" in args[-1]:
-            return subprocess.CompletedProcess(args, 0, json.dumps([events]), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps(events), "")
         return forge(args, **kwargs)
 
     result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A, timeout_s=1, stopped=lambda: False)
@@ -1348,7 +1395,7 @@ async def test_ready_actor_requires_current_attested_transition(
 @pytest.mark.asyncio
 async def test_ready_head_change_during_attestation_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     forge = Forge({A: [check("success")], B: [check("success")]}, ready_at=1)
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda repo, login, token, **kw: True)
 
     def run(args, **kwargs):
         if args[:2] == ["gh", "api"] and "/timeline?" in args[-1]:
@@ -1502,7 +1549,7 @@ class ReadFailureForge(Forge):
         self.pr_read = pr_read
 
     def __call__(self, args, **kwargs):
-        if (self.pr_read and args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1]) or (
+        if (self.pr_read and is_pr_query(args) and "headRefOid" in args[-1]) or (
             not self.pr_read and args[:2] == ["gh", "api"] and "check-runs?" in args[-1]
         ):
             self.polls += 1
@@ -1528,7 +1575,6 @@ class ReadFailureForge(Forge):
     "502 Bad Gateway",
     "503 Service Unavailable",
     "504 Gateway Timeout",
-    "gh: HTTP 429 Too Many Requests",
     "GraphQL: Something went wrong while executing your query (DADD:1085FD)",
     "gh: unknown API failure",
     subprocess.TimeoutExpired(["gh", "api"], 30),
@@ -1545,6 +1591,409 @@ async def test_transient_forge_read_recovers_to_green(failure) -> None:
     assert forge.polls == 2
     await ci_gate.ready_pr(forge, PR, A)
     assert forge.ready and forge.ready_calls == 1
+
+
+@pytest.fixture
+def rate_clock(monkeypatch):
+    now = [1_000.0]
+
+    async def sleep(delay):
+        now[0] += delay
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0])
+    monkeypatch.setattr(ci_gate, "time", clock)
+    monkeypatch.setattr(ci_budget, "time", clock)
+    monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
+    monkeypatch.setattr(ci_gate.random, "uniform", lambda *_: 0.5)
+    return now
+
+
+@pytest.mark.parametrize("status,headers", [
+    (403, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1004\r\n"),
+    (403, "Retry-After: 4\r\n"),
+    (429, "Retry-After: 4\r\n"),
+])
+@pytest.mark.parametrize("read", ["pr", "/check-runs?", "/statuses?", "/reviews?", "/timeline?", "/actions/jobs/"])
+@pytest.mark.asyncio
+async def test_rate_limited_reads_back_off_and_recover(tmp_path, monkeypatch, rate_clock, status, headers, read):
+    forge = Forge({A: [check("failure")] if read == "/actions/jobs/" else [check("success")]})
+    forge.ready = read == "/timeline?"
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
+    monkeypatch.setattr(ci_gate, "capture_job_log", lambda *a, **kw: (b"fixture failure", ""))
+    hits = []
+    events = []
+
+    def run(args, **kwargs):
+        if (is_pr_query(args) if read == "pr" else read in args[-1]):
+            hits.append(rate_clock[0])
+            assert "--include" in args
+            if len(hits) == 1:
+                return rate_response(args, status, headers)
+        return forge(args, **kwargs)
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    result = await ci_gate.wait_for_ci(session, "acme/widget", PR, A,
+        timeout_s=10, stopped=lambda: False,
+        event_logger=lambda event, **fields: events.append((event, fields)))
+    assert result.outcome == ("red" if read == "/actions/jobs/" else "green")
+    assert hits[0] == 1000 and all(at == 1004.5 for at in hits[1:])
+    assert len(hits) >= 2 and rate_clock[0] == 1004.5
+    assert events == [("worklink_ci_rate_limited", {
+        "reset_at": datetime.fromtimestamp(1004, UTC).isoformat(),
+        "retry_at": datetime.fromtimestamp(1004.5, UTC).isoformat(),
+    })]
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("read", [ci_gate._pr_state_data, ci_gate._changes_requested_at_head])
+def test_403_and_429_are_transient_at_each_read_boundary(rate_clock, status, read):
+    def run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, "", f"gh: API rate limit exceeded (HTTP {status})")
+
+    args = (PR,) if read is ci_gate._pr_state_data else ("acme/widget", "1", A)
+    with pytest.raises(ci_gate._TransientForgeReadError, match="rate-limited") as error:
+        read(run, *args)
+    assert error.value.retry_at == 1060.5
+
+
+def graphql_rate_limit_response(args, returncode):
+    # On success there is no stderr or rate-limit status; only the body signals it.
+    return subprocess.CompletedProcess(
+        args, returncode,
+        'HTTP/2.0 200 OK\r\nX-RateLimit-Reset: 1004\r\n\r\n{"errors":[{"type":"RATE_LIMITED"}]}',
+        "gh: API rate limit exceeded" if returncode else "",
+    )
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_graphql_rate_limit_in_http_200(tmp_path, rate_clock, returncode):
+    def run(args, **kwargs):
+        return graphql_rate_limit_response(args, returncode)
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    with pytest.raises(ci_gate._RateLimited) as error:
+        ci_gate._pr_state_data(session, PR)
+    assert error.value.retry_at == 1004.5
+    assert ci_budget.CIPollBudget(tmp_path, 1800).reserve() == (0, 1004.5)
+
+
+@pytest.mark.asyncio
+async def test_wait_backs_off_for_graphql_rate_limit_in_successful_http_200(tmp_path, rate_clock):
+    forge = Forge({A: [check("success")]})
+    hits = []
+    events = []
+
+    def run(args, **kwargs):
+        if is_pr_query(args):
+            hits.append(rate_clock[0])
+            if len(hits) == 1:
+                return graphql_rate_limit_response(args, 0)
+        return forge(args, **kwargs)
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    result = await ci_gate.wait_for_ci(session, "acme/widget", PR, A,
+        timeout_s=10, poll_s=1, stopped=lambda: False,
+        event_logger=lambda event, **fields: events.append((event, fields)))
+    assert result.outcome == "green"
+    assert len(hits) >= 2 and hits[0] == 1000
+    assert all(at == 1004.5 for at in hits[1:])
+    assert events == [("worklink_ci_rate_limited", {
+        "reset_at": datetime.fromtimestamp(1004, UTC).isoformat(),
+        "retry_at": datetime.fromtimestamp(1004.5, UTC).isoformat(),
+    })]
+
+
+def test_rate_limit_during_review_trust_is_transient(rate_clock):
+    forge = Forge({A: [check("success")]})
+    forge.reviews = [changes_requested()]
+
+    def run(args, **kwargs):
+        if args[-1] == "repos/acme/widget/collaborators/reviewer":
+            return rate_response(args, 429, "Retry-After: 4\r\n")
+        return forge(args, **kwargs)
+
+    with pytest.raises(ci_gate._RateLimited):
+        ci_gate._changes_requested_at_head(run, "acme/widget", "1", A)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_uses_wall_deadline_and_never_becomes_terminal(rate_clock):
+    attempts = []
+
+    def run(args, **kwargs):
+        attempts.append(rate_clock[0])
+        return rate_response(args, 403, "Retry-After: 1\r\n")
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A, timeout_s=16,
+                                      stopped=lambda: False)
+    assert result.outcome == "timeout"
+    assert "rate-limited" in result.reason
+    assert len(attempts) == 11  # More than the ordinary transient failure cap.
+    assert rate_clock[0] == 1016
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_starved_rerun_preflight_keeps_its_allowance(rate_clock):
+    forge = StarvationForge({A: [check("cancelled")]})
+    forge.recover = True
+    reruns = ci_gate.StarvedReruns()
+    job_reads = 0
+    persisted = []
+
+    def run(args, **kwargs):
+        nonlocal job_reads
+        if args[-1] == "repos/acme/widget/actions/jobs/100":
+            job_reads += 1
+            if job_reads == 2:
+                return rate_response(args, 429, "Retry-After: 4\r\n")
+        if args[-1].endswith("/100/rerun"):
+            assert rate_clock[0] == 1004.5
+            assert persisted == [{100}]  # Durable reservation before POST.
+        return forge(args, **kwargs)
+
+    result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A, timeout_s=10, poll_s=0,
+        stopped=lambda: False, ci_starved_reruns=1, starved_reruns=reruns,
+        save_starved_reruns=lambda: persisted.append(set(reruns.rerun_jobs)))
+    assert result.outcome == "green"
+    assert forge.posts == [100] and job_reads == 5
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_as_terminal_mutation_fails(monkeypatch, rate_clock):
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "wait_for_ci", "await back_off_rate_limit(exc)\n            continue",
+           'return CIResult("error", str(exc))')
+    with pytest.raises(AssertionError, match="timeout"):
+        await test_rate_limit_uses_wall_deadline_and_never_becomes_terminal(rate_clock)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_waits_share_request_budget(tmp_path, monkeypatch):
+    requests = []
+    forge = Forge({A: [check("success")]})
+    forge.head = B  # A moved head consumes only the first request.
+    count = 8
+    arrived = 0
+    now = [1000.0]
+    all_waiting_or_admitted = asyncio.Event()
+    advance_clock = threading.Event()
+    lock = threading.Lock()
+    loop = asyncio.get_running_loop()
+
+    def arrive():
+        nonlocal arrived
+        with lock:
+            arrived += 1
+            if arrived == count:
+                loop.call_soon_threadsafe(all_waiting_or_admitted.set)
+
+    def run(args, **kwargs):
+        requests.append(args)
+        arrive()
+        return forge(args, **kwargs)
+
+    def sleep(_delay):
+        arrive()
+        assert advance_clock.wait(10)
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(ci_gate, "time", clock)
+    monkeypatch.setattr(ci_budget, "time", clock)
+    # Independent controller/reaper instances use the same on-disk bucket.
+    sessions = [ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 40)) for _ in range(count)]
+    waits = asyncio.gather(*(ci_gate.wait_for_ci(session, "acme/widget", PR, A,
+        timeout_s=1, stopped=lambda: False, poll_s=0) for session in sessions))
+    try:
+        await asyncio.wait_for(all_waiting_or_admitted.wait(), 10)
+    finally:
+        now[0] += 1
+        advance_clock.set()
+        results = await waits
+    assert len(requests) == 4
+    assert sorted(row.outcome for row in results) == ["moved"] * 4 + ["timeout"] * 4
+
+
+@pytest.mark.asyncio
+async def test_dropping_shared_budget_mutation_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci_budget.CIPollBudget, "reserve", lambda *a, **kw: (0, 0))
+    with pytest.raises(AssertionError):
+        await test_concurrent_waits_share_request_budget(tmp_path, monkeypatch)
+
+
+def test_budget_refills_at_configured_rate_and_spaces_active_waits(tmp_path, monkeypatch, rate_clock):
+    from mimir_cultivate.worklink import run_state
+
+    budget = ci_budget.CIPollBudget(tmp_path, 1800)
+    active = [SimpleNamespace(phase="ci_wait")]
+    monkeypatch.setattr(run_state, "list_run_states", lambda home: active)
+    monkeypatch.setattr(run_state, "process_is_alive", lambda state: True)
+    interval = budget.interval(10)
+    active *= 7
+    assert budget.interval(10) == pytest.approx(7 * interval)
+    for _ in range(30):
+        assert budget.reserve() == (0, 0)
+    delay, cooldown = budget.reserve()
+    assert not cooldown and delay == pytest.approx(3600 / (1800 - 30))
+    rate_clock[0] += delay + 0.001
+    assert ci_budget.CIPollBudget(tmp_path, 1800).reserve() == (0, 0)
+    assert budget.reserve()[0] > 2
+
+
+def test_validated_etag_reuses_each_page_and_refunds_the_request(tmp_path, rate_clock):
+    endpoints = []
+    forge = Forge({A: [check("success")]})
+
+    def run(args, **kwargs):
+        path = args[-1]
+        if not any(fragment in path for fragment in ("/reviews?", "/check-runs?", "/statuses?")):
+            return forge(args, **kwargs)
+        second = path.endswith("&page=2")
+        etag = f'"{path}"'
+        if path in endpoints and not second:
+            assert f"If-None-Match: {etag}" in args
+            return subprocess.CompletedProcess(args, 1, "HTTP/2.0 304 Not Modified\n\r\n", "gh: HTTP 304")
+        endpoints.append(path)
+        if "/check-runs?" in path:
+            data, link = {"total_count": 1, "check_runs": [check("success")]}, ""
+        elif "/statuses?" in path:
+            data, link = [], ""
+        elif not second:
+            data, link = [], 'Link: <https://api.github.com/example?page=2>; rel="next"\r\n'
+        else:
+            if endpoints.count(path) == 2:
+                assert f"If-None-Match: {etag}" in args
+            # The second page has changed even though the first is 304.
+            data, link = ([] if endpoints.count(path) == 1
+                          else [{"state": "COMMENTED", "user": {"login": "reviewer"}}]), ""
+        return subprocess.CompletedProcess(args, 0, f"HTTP/2.0 200 OK\nETag: {etag}\r\n{link}\r\n{json.dumps(data)}", "")
+
+    budget = ci_budget.CIPollBudget(tmp_path, 1800)
+    session = ci_gate.CIReadSession(run, budget)
+    for _ in range(2):
+        assert ci_gate._snapshot(session, "acme/widget", PR, A).outcome == "green"
+    assert endpoints.count("repos/acme/widget/pulls/1/reviews?per_page=100&page=2") == 2
+    assert json.loads(budget.path.read_text())["tokens"] == budget.capacity - 9  # 6 initial + 3 changed or unconditional.
+
+
+def test_review_at_pagination_boundary_cannot_be_hidden_by_a_304(tmp_path, rate_clock):
+    reviews = "repos/acme/widget/pulls/1/reviews?per_page=100"
+    first_page = [{"state": "COMMENTED"}] * 100
+    attempts = []
+
+    def run(args, **kwargs):
+        attempts.append(args[-1])
+        if args[-1] == reviews:
+            if any(arg.startswith("If-None-Match:") for arg in args):
+                return subprocess.CompletedProcess(args, 1, "HTTP/2.0 304 Not Modified\n\r\n", "")
+            if len(attempts) == 1:
+                return subprocess.CompletedProcess(args, 0,
+                    f'HTTP/2.0 200 OK\nETag: "unchanged"\r\n\r\n{json.dumps(first_page)}', "")
+            return api_page(args, first_page, next_page=True)
+        if args[-1] == reviews + "&page=2":
+            return api_page(args, [changes_requested()])
+        assert args[-1] == "repos/acme/widget/collaborators/reviewer"
+        return subprocess.CompletedProcess(args, 0, "HTTP/2.0 204 No Content\n\r\n", "")
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    assert not ci_gate._changes_requested_at_head(session, "acme/widget", "1", A)
+    assert ci_gate._changes_requested_at_head(session, "acme/widget", "1", A)
+
+
+def test_full_last_page_cache_mutation_hides_review(tmp_path, monkeypatch, rate_clock):
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "_pages", "if not full_last_page and re.fullmatch", "if re.fullmatch")
+    with pytest.raises(AssertionError):
+        test_review_at_pagination_boundary_cannot_be_hidden_by_a_304(tmp_path, rate_clock)
+
+
+def test_unsolicited_304_cannot_supply_ci_evidence(tmp_path, rate_clock):
+    def run(args, **kwargs):
+        assert not any(arg.startswith("If-None-Match:") for arg in args)
+        return subprocess.CompletedProcess(args, 1, "HTTP/2.0 304 Not Modified\n\r\n", "")
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    with pytest.raises(ci_gate._TransientForgeReadError, match="without a matching conditional request"):
+        ci_gate._pages(session, f"repos/acme/widget/commits/{A}/statuses?per_page=100", conditional=True)
+    # Removing the guard would only crash on unpacking None; there is no
+    # permissive cached verdict available for an unsolicited 304.
+
+
+def test_wildcard_etag_cannot_hide_changed_checks(tmp_path, rate_clock):
+    endpoint = f"repos/acme/widget/commits/{A}/check-runs?per_page=100"
+    calls = []
+
+    def run(args, **kwargs):
+        if "If-None-Match: *" in args:
+            return subprocess.CompletedProcess(args, 1, "HTTP/2.0 304 Not Modified\n\r\n", "")
+        calls.append(args)
+        data = {"check_runs": [check("success" if len(calls) == 1 else "failure")]}
+        return subprocess.CompletedProcess(args, 0, f"HTTP/2.0 200 OK\nETag: *\r\n\r\n{json.dumps(data)}", "")
+
+    session = ci_gate.CIReadSession(run, ci_budget.CIPollBudget(tmp_path, 1800))
+    assert ci_gate._pages(session, endpoint, conditional=True) == [{"check_runs": [check("success")]}]
+    assert ci_gate._pages(session, endpoint, conditional=True) == [{"check_runs": [check("failure")]}]
+
+
+def test_etag_validation_mutation_hides_changed_checks(tmp_path, monkeypatch, rate_clock):
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "_pages",
+           """not full_last_page and re.fullmatch(r'(?:W/)?"[^"\\r\\n]+"', etag)""",
+           "not full_last_page and etag")
+    with pytest.raises(AssertionError):
+        test_wildcard_etag_cannot_hide_changed_checks(tmp_path, rate_clock)
+
+
+def test_attested_job_log_rate_limit_and_headers(tmp_path, monkeypatch, rate_clock):
+    from mimir_cultivate.ci import capture_job_log
+
+    monkeypatch.setattr(ci_gate, "capture_job_log", capture_job_log)
+    forge = Forge({A: [check("failure")]})
+    requests = iter([
+        (1, b"HTTP/2.0 429 Too Many Requests\nRetry-After: 4\r\n\r\n{}", b"gh: HTTP 429"),
+        (0, b"HTTP/2.0 200 OK\nX-Example: do not include\r\n\r\nfixture log", b""),
+    ])
+
+    def run(args, **kwargs):
+        assert "--include" in args and args[-1].endswith("/actions/jobs/34/logs")
+        code, stdout, stderr = next(requests)
+        kwargs["stdout"].write(stdout)
+        kwargs["stderr"].write(stderr)
+        return subprocess.CompletedProcess(args, code, None, None)
+
+    monkeypatch.setattr("mimir_cultivate.ci.subprocess.run", run)
+    session = ci_gate.CIReadSession(forge, ci_budget.CIPollBudget(tmp_path, 1800))
+    with pytest.raises(ci_gate._RateLimited):
+        ci_gate._snapshot(session, "acme/widget", PR, A)
+    rate_clock[0] = 1004.5
+    result = ci_gate._snapshot(session, "acme/widget", PR, A)
+    assert result.outcome == "red" and "fixture log" in result.excerpt
+    assert "X-Example" not in result.excerpt
+
+
+def test_malformed_log_headers_are_not_included_in_evidence(tmp_path, monkeypatch, rate_clock):
+    from mimir_cultivate.ci import capture_job_log
+
+    def run(args, **kwargs):
+        kwargs["stdout"].write(b"HTTP/2.0 200 OK\nX-Example: unparsed header\nfixture log")
+        return subprocess.CompletedProcess(args, 0, None, None)
+
+    monkeypatch.setattr(ci_gate, "capture_job_log", capture_job_log)
+    monkeypatch.setattr("mimir_cultivate.ci.subprocess.run", run)
+    session = ci_gate.CIReadSession(Forge({A: [check("failure")]}), ci_budget.CIPollBudget(tmp_path, 1800))
+    result = ci_gate._snapshot(session, "acme/widget", PR, A)
+    assert result.outcome == "red"
+    assert "CI log limitation" in result.excerpt and "X-Example" not in result.excerpt
+
+
+def test_malformed_log_headers_guard_mutation_fails(tmp_path, monkeypatch, rate_clock):
+    from test_ci_live_guards import mutate
+
+    mutate(monkeypatch, ci_gate, "_job_log", "if status is None:", "if False:")
+    with pytest.raises(AssertionError):
+        test_malformed_log_headers_are_not_included_in_evidence(tmp_path, monkeypatch, rate_clock)
 
 
 @pytest.mark.parametrize("failure", [
@@ -1590,9 +2039,9 @@ async def test_invalid_forge_json_retries_are_bounded() -> None:
     "not JSON",
     json.dumps({"errors": [{"message": "GraphQL query failed"}], "data": None}),
     json.dumps({}),
-    json.dumps([{"total_count": 1, "check_runs": "truncated"}]),
-    json.dumps([{"total_count": 2, "check_runs": [check("success")]}]),
-    json.dumps([{"total_count": 1, "check_runs": [{**check("success"), "name": None}]}]),
+    json.dumps({"total_count": 1, "check_runs": "truncated"}),
+    json.dumps({"total_count": 2, "check_runs": [check("success")]}),
+    json.dumps({"total_count": 1, "check_runs": [{**check("success"), "name": None}]}),
 ])
 @pytest.mark.asyncio
 async def test_malformed_forge_read_recovers_to_green(response) -> None:
@@ -1606,7 +2055,7 @@ async def test_malformed_forge_read_recovers_to_green(response) -> None:
 @pytest.mark.parametrize("partial_data", [False, True])
 @pytest.mark.asyncio
 async def test_graphql_errors_exit_zero_retries_to_green(monkeypatch, partial_data) -> None:
-    # gh pr view performs a GraphQL read. Exit zero alone does not establish
+    # Exit zero alone does not establish
     # success, even if an errors payload also contains usable partial fields.
     partial = {"state": "OPEN", "isDraft": True, "headRefOid": A,
                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}
@@ -1880,7 +2329,8 @@ async def test_graphql_retry_removal_mutation_fails(tmp_path, monkeypatch) -> No
 async def test_permanent_forge_guard_mutation_fails(monkeypatch) -> None:
     from test_ci_live_guards import mutate
 
-    mutate(monkeypatch, ci_gate, "_json", "if not _PERMANENT_FORGE_READ.search(detail):", "if True:")
+    mutate(monkeypatch, ci_gate, "_response",
+           "if status not in (401, 403, 404) and not _PERMANENT_FORGE_READ.search(detail):", "if True:")
     with pytest.raises(AssertionError):
         await test_permanent_forge_read_fails_immediately("gh: Forbidden (HTTP 403)")
 
@@ -1899,7 +2349,7 @@ async def test_forge_read_backoff_is_capped_and_resets(monkeypatch) -> None:
     monkeypatch.setattr(ci_gate, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(ci_gate, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
     pending = {**check("success"), "status": "in_progress", "conclusion": None}
-    forge = ReadFailureForge(["HTTP 429"] * 5 + [None, "GraphQL: unavailable", None],
+    forge = ReadFailureForge(["HTTP 503"] * 5 + [None, "GraphQL: unavailable", None],
         rows=[pending, check("success")])
     result = await ci_gate.wait_for_ci(
         forge, "acme/widget", PR, A, timeout_s=1000, stopped=lambda: False, poll_s=10,
@@ -1961,7 +2411,7 @@ async def test_repair_push_propagates_before_green_and_ready(
             result = super().__call__(args, **kwargs)
             if args[-1] == "repos/acme/widget/actions/jobs/34/rerun":
                 self.heads[B] = [{**check("success"), "head_sha": B}]
-            if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.head == B:
+            if is_pr_query(args) and "headRefOid" in args[-1] and self.head == B:
                 if self.lag_reads == 0:
                     data = json.loads(result.stdout)
                     data["headRefOid"] = A
@@ -2002,7 +2452,7 @@ def test_propagation_head_checks_remain_exact(
 
     def run(args, **kwargs):
         result = forge(args, **kwargs)
-        if args[:3] == ["gh", "pr", "view"] and forge.reads == head_read:
+        if is_pr_query(args) and forge.reads == head_read:
             data = json.loads(result.stdout)
             data["headRefOid"] = observed
             result.stdout = json.dumps(data)
@@ -2050,7 +2500,7 @@ def test_settle_deadline_is_checked_on_every_head_read(propagation_clock, head_r
 
     def run(args, **kwargs):
         result = forge(args, **kwargs)
-        if args[:3] == ["gh", "pr", "view"] and forge.reads == head_read:
+        if is_pr_query(args) and forge.reads == head_read:
             propagation_clock[0] = 1120
             data = json.loads(result.stdout)
             data["headRefOid"] = A
@@ -2081,7 +2531,7 @@ async def test_foreign_move_before_repair_push_is_not_overwritten(tmp_path, monk
         def __call__(self, args, **kwargs):
             # Wait and effect-time repair verification each read three times;
             # the seventh read is the pre-push authorized-head check.
-            if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.reads == 6:
+            if is_pr_query(args) and "headRefOid" in args[-1] and self.reads == 6:
                 self.head = "c" * 40
             return super().__call__(args, **kwargs)
 
@@ -2099,13 +2549,13 @@ class MixedChecksForge(Forge):
     def __call__(self, args, **kwargs):
         result = super().__call__(args, **kwargs)
         if args[:2] == ["gh", "api"] and f"/commits/{A}/check-runs?" in args[-1]:
-            pages = json.loads(result.stdout)
-            pages[0]["check_runs"].append({
+            page = json.loads(result.stdout)
+            page["check_runs"].append({
                 **check("success"), "id": 13, "name": "candidate (macos)",
                 "status": "queued", "conclusion": None, "details_url": None,
             })
-            pages[0]["total_count"] += 1
-            result.stdout = json.dumps(pages)
+            page["total_count"] += 1
+            result.stdout = json.dumps(page)
         return result
 
 
@@ -2149,7 +2599,7 @@ def test_pending_commit_status_prevents_green() -> None:
     def run(args, **kwargs):
         result = forge(args, **kwargs)
         if args[:2] == ["gh", "api"] and "/statuses?" in args[-1]:
-            result.stdout = json.dumps([[{"context": "external-ci", "state": "pending"}]])
+            result.stdout = json.dumps([{"context": "external-ci", "state": "pending"}])
         return result
 
     result = ci_gate._snapshot(run, "acme/widget", PR, A)
@@ -2163,9 +2613,9 @@ def test_all_completed_passing_checks_are_green(conclusion) -> None:
     def run(args, **kwargs):
         result = forge(args, **kwargs)
         if args[:2] == ["gh", "api"] and "check-runs?" in args[-1]:
-            pages = json.loads(result.stdout)
-            pages[0]["check_runs"][-1].update(status="completed", conclusion="success")
-            result.stdout = json.dumps(pages)
+            page = json.loads(result.stdout)
+            page["check_runs"][-1].update(status="completed", conclusion="success")
+            result.stdout = json.dumps(page)
         return result
 
     result = ci_gate._snapshot(run, "acme/widget", PR, A)
@@ -2198,7 +2648,7 @@ async def test_early_red_repairs_once_then_waits_for_new_head(tmp_path, monkeypa
 
         def __call__(self, args, **kwargs):
             result = super().__call__(args, **kwargs)
-            if args[:3] == ["gh", "pr", "view"] and "headRefOid" in args[-1] and self.head == B:
+            if is_pr_query(args) and "headRefOid" in args[-1] and self.head == B:
                 if self.lag_reads == 0:
                     data = json.loads(result.stdout)
                     data["headRefOid"] = A
@@ -2229,8 +2679,8 @@ def test_mergeability_is_read_at_entry_and_during_poll(head_read, mergeable) -> 
     forge = Forge({A: [check("success")]})
 
     def run(args, **kwargs):
-        if args[:3] == ["gh", "pr", "view"] and forge.reads + 1 == head_read:
-            assert {"mergeable", "mergeStateStatus"} <= set(args[-1].split(","))
+        if is_pr_query(args) and forge.reads + 1 == head_read:
+            assert {"mergeable", "mergeStateStatus"} <= set(args[-1].split())
             forge.mergeable = mergeable
             forge.merge_state = "DIRTY" if mergeable == "CONFLICTING" else "UNKNOWN"
         return forge(args, **kwargs)
@@ -2284,7 +2734,7 @@ async def test_mergeability_missing_fails_closed(bad_field, propagation_clock) -
 
     def run(args, **kwargs):
         result = forge(args, **kwargs)
-        if args[:3] == ["gh", "pr", "view"]:
+        if is_pr_query(args):
             data = json.loads(result.stdout)
             data.pop(bad_field)
             result.stdout = json.dumps(data)
@@ -2304,7 +2754,7 @@ async def test_no_checks_grace_reports_workflow_recovery(propagation_clock) -> N
     def run(args, **kwargs):
         result = forge(args, **kwargs)
         if "check-runs?" in args[-1]:
-            result.stdout = json.dumps([{"total_count": 0, "check_runs": []}])
+            result.stdout = json.dumps({"total_count": 0, "check_runs": []})
         return result
 
     result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
@@ -2330,15 +2780,12 @@ class WorkflowRunsForge(Forge):
 
     def __call__(self, args, **kwargs):
         if args[:2] == ["gh", "api"] and "/actions/runs?" in args[-1]:
-            assert args == ["gh", "api", "--paginate", "--slurp",
-                f"repos/acme/widget/actions/runs?head_sha={A}&per_page=100"]
+            assert args[-1] == f"repos/acme/widget/actions/runs?head_sha={A}&per_page=100"
             self.run_reads += 1
-            return subprocess.CompletedProcess(args, 0, json.dumps([
-                {"total_count": 1, "workflow_runs": [self.workflow]},
-            ]), "")
+            return api_page(args, {"total_count": 1, "workflow_runs": [self.workflow]})
         result = super().__call__(args, **kwargs)
         if "check-runs?" in args[-1] and self.clock[0] < self.checks_at:
-            result.stdout = json.dumps([{"total_count": 0, "check_runs": []}])
+            result.stdout = json.dumps({"total_count": 0, "check_runs": []})
         return result
 
 
@@ -2401,14 +2848,12 @@ def test_workflow_runs_pagination_and_live_head_binding(propagation_clock) -> No
     forge = WorkflowRunsForge(clock=propagation_clock)
 
     def run(args, **kwargs):
-        result = forge(args, **kwargs)
         if "/actions/runs?" in args[-1]:
-            assert "--paginate" in args and "--slurp" in args
-            result.stdout = json.dumps([
-                {"total_count": 2, "workflow_runs": [{**forge.workflow, "head_sha": B}]},
-                {"total_count": 2, "workflow_runs": [forge.workflow]},
-            ])
-        return result
+            first = not args[-1].endswith("&page=2")
+            return api_page(args, {"total_count": 2, "workflow_runs": [
+                {**forge.workflow, "head_sha": B} if first else forge.workflow,
+            ]}, next_page=first)
+        return forge(args, **kwargs)
 
     assert ci_gate._snapshot(run, "acme/widget", PR, A).outcome == "pending"
     forge.head = A
@@ -2430,18 +2875,21 @@ async def test_workflow_run_read_failure_retries_to_green(propagation_clock, fai
     forge = WorkflowRunsForge(checks_at=1720, clock=propagation_clock)
 
     def run(args, **kwargs):
+        if failure == "changing" and args[-1].endswith("&page=2"):
+            return api_page(args, {"total_count": 2, "workflow_runs": []})
         result = forge(args, **kwargs)
         if "/actions/runs?" in args[-1] and forge.run_reads == 1:
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(args, kwargs["timeout"])
             if failure == "http502":
                 return subprocess.CompletedProcess(args, 1, "", "HTTP 502 Bad Gateway")
+            if failure == "changing":
+                return api_page(args, {"total_count": 1, "workflow_runs": []}, next_page=True)
             result.stdout = {
-                "json": "{", "empty": "[]", "page": "[{}]",
-                "row": '[{"total_count":1,"workflow_runs":[{}]}]',
-                "incomplete": '[{"total_count":1,"workflow_runs":[]}]',
-                "changing": '[{"total_count":1,"workflow_runs":[]},{"total_count":2,"workflow_runs":[]}]',
-            }.get(failure, "")
+                "json": "{", "empty": "[]", "page": "{}",
+                "row": '{"total_count":1,"workflow_runs":[{}]}',
+                "incomplete": '{"total_count":1,"workflow_runs":[]}',
+            }[failure]
         return result
 
     result = await ci_gate.wait_for_ci(run, "acme/widget", PR, A,
@@ -2504,6 +2952,7 @@ async def test_workflow_run_identity_mutations_fail(monkeypatch, propagation_clo
 @pytest.mark.parametrize("budget", [0, 1])
 @pytest.mark.asyncio
 async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, private, budget, slot_full) -> None:
+    fast_budget(monkeypatch)
     """A real conflicting base advance while waiting must reach ready in this attempt.
 
     With every local repair slot taken, a live conflicting head stays in the
@@ -2587,9 +3036,9 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
             # descendant receives a successful hosted check.
             rows = [] if len(pushed) == 1 else [{**check("success"), "head_sha": forge.head}]
             return subprocess.CompletedProcess(args, 0,
-                json.dumps([{"total_count": len(rows), "check_runs": rows}]), "")
+                json.dumps({"total_count": len(rows), "check_runs": rows}), "")
         if args[:2] == ["gh", "api"] and "/statuses?" in args[-1]:
-            return subprocess.CompletedProcess(args, 0, "[[]]", "")
+            return subprocess.CompletedProcess(args, 0, "[]", "")
         return forge(args, **kwargs)
 
     async def wait(*args, **kwargs):
@@ -2746,7 +3195,7 @@ def test_base_integration_live_binding_fails_closed(case) -> None:
             elif operation == "merge" and case == "merge_failure":
                 code = 128
             return subprocess.CompletedProcess(args, code, output, "")
-        if args[:2] == ["gh", "api"]:
+        if "/git/ref/heads/" in args[-1]:
             reads.append(args)
             data = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": B}}
             if case == "ref_identity":
@@ -2822,6 +3271,14 @@ async def test_ignoring_conflicting_mutation_fails_liveness(tmp_path, monkeypatc
     namespace = dict(vars(ci_gate))
     exec(compile(source.replace(needle, "if False:", 1), "<ignored-conflict>", "exec"), namespace)
     monkeypatch.setattr(ci_gate, "_snapshot", namespace["_snapshot"])
+    wait = ci_gate.wait_for_ci
+
+    async def short_wait(*args, **kwargs):
+        # A few pending polls distinguish this mutant; no need to spend the
+        # fixture's entire three-hour virtual budget on requests.
+        return await wait(*args, **{**kwargs, "timeout_s": 30})
+
+    monkeypatch.setattr(ci_gate, "wait_for_ci", short_wait)
     with pytest.raises(AssertionError):
         await test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagation_clock, True, 1, False)
 

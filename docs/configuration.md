@@ -386,13 +386,63 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_POLLER_ENV_ALLOWLIST` | csv-list | `""` | Extra env-var names (beyond the builtin allowlist) forwarded into poller subprocess environments; does not bypass secret-name or `MIMIR_` denies. |
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
-| `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Lease tier, `medium` or `large`. Implicitly forwarded to pollers; Worklink validates and carries it to workers only with a configured lease path. These three exact non-credential names are the only implicit exception to the poller `MIMIR_` deny; explicit manifest forwarding and framework-injected names are unchanged. |
+| `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_SMALL_SLOTS` | int | `1` | Number of small-lane slots. Use the same positive value on every participant sharing the lease. |
+| `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
+| `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped small command group. Must be finite and positive. |
+| `MIMIR_HEAVY_SMALL_CGROUP` | path | unset | Optional delegated cgroup v2 parent on Linux, with the CPU controller enabled for its children and permission to migrate the command into a child. Defaults to trying the helper's current cgroup. |
 | `MIMIR_HEAVY_HEARTBEAT_SECONDS` | float | `1` | Shared heavy-run helper heartbeat interval in seconds; must be finite, positive, and less than the stale threshold. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_STALE_SECONDS` | float | `600` | Shared heavy-run helper stale threshold in seconds: a lease identity and heartbeat must remain unchanged for this interval before stale recovery. Must be finite, positive, and greater than the heartbeat interval. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_LOCK_HELD` | internal marker | unset | Set to `1` by the lease helper for its child and by the controller for a gate running under its owned lease. Any non-empty value makes `heavy_run.sh` skip reacquisition. Do not set manually to bypass lease acquisition; this is not an operator tuning knob and is not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_REPORT_FD` | internal fd | unset | Set by the Worklink lease relay for the helper it runs on a builder's behalf: a private controller pipe on which `heavy_run` reports `queued`/acquired transitions, so builder deadlines are credited only for real queue time. It is never read from worker stdout. Do not set manually; this is not an operator tuning knob. |
 | `WORKLINK_LEASE_SOCKET` | internal path | unset | Set by Worklink in a builder's environment when a heavy-run lease is configured: the controller-owned Unix socket through which `heavy_run.sh` asks the controller to acquire the shared lease for the builder's command. Without it, `heavy_run` acquires the lease directly as before. Do not set manually. |
 | `WORKLINK_LEASE_AUTH` | internal token | unset | Per-run secret Worklink generates and passes to its builder with `WORKLINK_LEASE_SOCKET`; the relay refuses requests without it. Never set, log or reuse it manually. |
+
+### Heavy-run lanes
+
+- **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
+  `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
+- **Medium or large** (`sh scripts/heavy_run.sh`): full suites, browser lanes,
+  release builds, cold cargo builds, and measurements. Medium uses one of two
+  main slots; large (the default) uses both. When measuring a quiet machine,
+  arrange for the small lane to be idle as well.
+
+Small jobs use `<lock>.small.lease`, `<lock>.small.lease2` (if configured), etc.,
+and the separate FIFO at `<lock>.small.queue/`. They never borrow main slots
+or enter the main queue. Older v1 and v2 helpers ignore these paths. The Worklink
+controller-owned relay remains medium/large only; the small lane is for
+standalone invocations such as the operator's mutation rig.
+
+The 15-minute default cap starts when the command is launched. At the cap the
+helper sends TERM to the command's process group, then KILL after the grace
+period, and exits `125`. Rerun as medium. If a killed cargo/nextest run leaves
+link errors, run `cargo clean -p <pkg>`. The overall queue-and-run timeout still
+applies to leased runs.
+
+Small commands run at `nice +10` with `CARGO_BUILD_JOBS=4`,
+`NEXTEST_TEST_THREADS=4`, and `UV_CONCURRENT_BUILDS=4`. On Linux, the helper also
+uses a four-CPU quota where the cgroup CPU controller is writable and migration
+is allowed. macOS and Linux hosts without that delegation still get the
+priority and tool limits. When launching pytest, small refuses `-n`/xdist
+options in the command or `PYTEST_ADDOPTS`. Other payloads can run with
+ambient xdist defaults, which the helper strips before launch. The helper clears
+configured pytest `addopts` and disables the xdist plugin. Pass any needed
+serial test options explicitly. These limits apply
+without a configured lease too; a wrapper invoked inside an already-held lease
+executes directly to avoid a nested lease.
+
+Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
+seconds, run seconds (including any cap grace), and whether the cap fired. A
+job that never started has a null run duration and is excluded from the report's
+percentiles and cap rate. Review the first week before raising the small slot
+count:
+
+```bash
+python3 scripts/heavy-run-report.py --days 7 /shared/heavy.lock
+```
+
+The report shows per-tier p95 wait and run times and the small cap-hit rate.
+The small-lane p95 wait target is under two minutes.
 
 ### Codex quota-pause recovery
 
@@ -610,8 +660,11 @@ Homes without an overlay keep their existing behavior.
 Only these keys are allowed:
 
 - `defaults.timeout_s`, `defaults.reaper_ttl_s`, `defaults.max_claim_attempts`,
-  `defaults.ci_wait_timeout_s`, and `defaults.max_concurrent`: positive integers
+  `defaults.ci_wait_timeout_s`, `defaults.ci_requests_per_hour`, and
+  `defaults.max_concurrent`: positive integers
   overriding the generated values.
+  The CI request budget defaults to 1,800 per hour, shared by Worklink waits and
+  recovery probes in this home.
 - `backends.<name>.bash_allowlist_extra`: a list appended to that backend's
   configured (or derived) allowlist. Supported allowlist backends are `opencode`
   and `claude_code`; entries use each backend's existing permission grammar.

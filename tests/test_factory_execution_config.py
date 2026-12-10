@@ -236,22 +236,28 @@ def test_factory_git_recovery_uses_owner_not_safe_directory(tmp_path, monkeypatc
     calls = []
     def controller(args, cwd=None, *, text=True):
         assert cwd is None
-        calls.append("controller")
+        calls.append(("controller", args))
         return subprocess.CompletedProcess(args, 0, "initial" if text else b"initial", "" if text else b"")
     def worker(root, args, **kwargs):
         assert root == checkout and "GIT_CONFIG_COUNT" not in kwargs["env"]
         assert not any("safe.directory" in arg for arg in args)
-        calls.append("worker")
+        calls.append(("worker", args))
         return subprocess.CompletedProcess(args, 0, b"retained", b"")
     monkeypatch.setattr(worker_client, "run_factory_control", worker)
     run = orchestrator._factory_git_runner(controller)
-    args = ["git", "-C", str(checkout / ".factory-sandboxes/run"), "rev-parse", "HEAD"]
+    checkout_args = ["git", "-C", str(checkout), "rev-parse", "HEAD"]
+    sandbox_args = ["git", "-C", str(checkout / ".factory-sandboxes/run"), "rev-parse", "HEAD"]
     os.chown(checkout.parent, -1, os.getgid())
     checkout.parent.chmod(0o2700)
-    assert run(args, text=text).stdout == ("initial" if text else b"initial")
+    assert run(checkout_args, text=text).stdout == ("initial" if text else b"initial")
+    assert run(sandbox_args, text=text).stdout == ("retained" if text else b"retained")
     checkout.parent.chmod(0o2750)
-    assert run(args, text=text).stdout == ("retained" if text else b"retained")
-    assert calls == ["controller", "worker"]
+    assert run(checkout_args, text=text).stdout == ("retained" if text else b"retained")
+    assert run(sandbox_args, text=text).stdout == ("retained" if text else b"retained")
+    assert calls == [
+        ("controller", checkout_args), ("worker", sandbox_args),
+        ("worker", checkout_args), ("worker", sandbox_args),
+    ]
 
 
 @pytest.mark.parametrize("command", ["status", "resume", "heartbeat", "lock"])

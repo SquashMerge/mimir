@@ -1113,19 +1113,26 @@ async def test_resume_reclaimed_permissions(reclaimed_repo, monkeypatch, sync_ba
 
 
 @pytest.mark.parametrize("sync_base", [False, True])
-@pytest.mark.parametrize("failure", ["access", "retired_journal"])
+@pytest.mark.parametrize("failure", ["access", "sandbox_owner", "retired_journal"])
 async def test_resume_refusal_is_state_free(reclaimed_repo, monkeypatch, sync_base, failure):
+    from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
+
     repo = reclaimed_repo
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
         restore_reclaimed(repo)
-        # A controller-protected manifest in an otherwise transferred tree
-        # cannot be silently opened up or bypassed by either resume mode.
+        error = DaemonClientError
         if failure == "access":
+            # A controller-protected manifest cannot be silently opened up.
             info = repo.manifest.stat()
             repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
             repo.manifest.chmod(0o600)
             reason = "retained_checkout_access_invalid: run_state"
+        elif failure == "sandbox_owner":
+            info = (repo.sandbox / ".git").stat()
+            repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid)
+            error = FactorySandboxOwnershipError
+            reason = "sandbox or .git belongs to a different uid"
         else:
             journal = repo.manifest.parent / "artifacts/post-merge-repairs.md"
             journal.parent.mkdir(exist_ok=True)
@@ -1136,7 +1143,7 @@ async def test_resume_refusal_is_state_free(reclaimed_repo, monkeypatch, sync_ba
         calls = Mock(side_effect=AssertionError("sync started before access check"))
         monkeypatch.setattr(feature_factory, "_run_bounded", calls)
         repo.role[0] = "worker"
-        with pytest.raises(DaemonClientError, match=reason):
+        with pytest.raises(error, match=reason):
             await controller.recover_epic(issue=7, attempt=6, action="session_resume", sync_base=sync_base)
         assert controller.path.read_bytes() == before
         assert controller.record == record
