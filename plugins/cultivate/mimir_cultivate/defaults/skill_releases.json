@@ -2173,7 +2173,7 @@
       "tests/test_github_poller_pr_pushes.py": "fb034aeb36e13dc41e5d336547dfb15a9885e7ad97a4b56e2957b4430c8f323b",
       "tests/test_github_poller_pr_scope_snapshot.py": "eaf83aace6055a96d059677f8801440d91eb985c204167970c997aa457e7f38e",
       "tests/test_github_poller_pr_trust.py": "6f355b079ff51fffc327989433964c0e25c4e8a8129b1882ceb16ddc5f67787f",
-      "tests/test_github_poller_turn_budget.py": "0d41a3f16b4516c7e32cfdd1770d9479bd4d50776864292b5c797c93efd8518a",
+      "tests/test_github_poller_turn_budget.py": "164b764fa89e21d1d7b3afe8510ba131b86f3b3637ac3d4b668a1fc43fdf6fcc",
       "tests/test_github_poller_windows.py": "6137357e7d82133fe9d026f29952b994e21fe5d9ba3b6c59ce2ea274e574e604",
       "tests/test_github_poller_withhold.py": "2e3b3c218df313463d7241acf0a995d99085bd19b4bb27f433d613b978ee76ed",
       "tests/test_github_poller_worklink_ownership.py": "4534bde775957f88fed8e00f7d907990bff5243c2fb9800a746e3475dae008f1",
