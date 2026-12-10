@@ -26,7 +26,11 @@ env:
 
 ## Review-only turns on others' PRs
 
-On a PR you do not own, a review-only scope has no `repo.commit` grant.
+The poller marks review and review-conversation events as review-only.
+`auto_review` still controls unsolicited review (`all`, the default, or
+`requested-only`). A review request, thread reply, or tag asking for a review
+does not hand off remediation. On a PR you do not own, a review-only scope
+has no `repo.commit` grant.
 The turn reviews: read, test and comment; never edit, write or commit files
 in the checkout lease, and never push. Do not call `edit_file`, `write_file`
 or shell commands to make fixes. Put requested fixes in review comments for
@@ -40,6 +44,27 @@ acquisition discards uncommitted review edits; they are not a repair to resume.
 
 ## Start PR remediation and test continuations
 
+Use these instructions only for a PR remediation turn or a test continuation
+from that remediation. Review-only turns use the instructions above, including
+when CI is red or a comment describes a requested change.
+
+The poller can start remediation for a PR the bot authored, a PR recorded as
+published by Worklink's configured publishing identity, or a PR explicitly
+handed to the bot by a GitHub repository collaborator. A live assignment to the
+bot must match an assignment by a collaborator in the PR timeline. Removing
+that assignment ends eligibility from that source. A direct request in prose,
+such as `@your-bot-login, please fix the failing test` or
+`@your-bot-login, please take this PR on`, applies to that PR from then on.
+A mention in a quote or code block, a request to review, or a mention by a
+non-collaborator grants no remediation eligibility. Review trust settings,
+including allowlisted bot logins, cannot widen remediation eligibility.
+
+An eligible poller event still needs a scoped tool grant. The poller preserves
+the actual PR author; it does not mint a write grant for another author's
+branch. Report a checkout or publication refusal without bypassing it.
+The content-free `pr_remediation_skipped_not_owned` signal reports the number
+of skipped remediation candidates per tick, broken down by event type.
+
 Use `repo_exec` with argv `["bash", "-lc", "<script>"]` in the PR lease for
 reading, searching, inspecting merge stages (`git show :3:<path>`), and bulk
 edits. Pass `heavy=True` for builds and tests; ordinary calls serialize only on
@@ -52,7 +77,7 @@ An active Worklink leaf owns its published PR through CI and repair rounds.
 The poller drops remediation for that PR with a `pr_remediation_worklink_owned`
 operator notice; checkout and git writes also recheck durable ownership.
 Do not work around an ownership refusal. Base drift belongs to Worklink or CI/the
-merge queue until the run releases the PR. Comments do not grant git-write authority.
+merge queue until the run releases the PR.
 
 1. Start with `repo_checkout(repository, pull_request)` for the bound PR.
 2. Use typed PR and repository tools for state: `pr_metadata`, `pr_reviews`,
@@ -158,7 +183,7 @@ For each repo in `GITHUB_REPOS`:
 - **New PR review comments** (inline diff comments — distinct from conversation comments)
 - **New PR reviews** (approve / changes-requested / commented with body)
   Trusted conversation comments, inline review comments, and non-empty COMMENTED
-  reviews on the bot's own open PRs produce one remediation turn per PR per poll.
+  reviews on eligible open PRs produce one remediation turn per PR per poll.
   It quotes the feedback, asks the bot to decide whether changes are needed,
   make and test requested fixes, push to the PR branch and reply. A comment
   needing no change may receive a brief reply or end without a push. These
@@ -172,7 +197,7 @@ For each repo in `GITHUB_REPOS`:
   regression also records a separate current limitation: with the real trusted
   poller channel ingress labels, checkout authorization returns
   `ifc_label_blocked:forge`. Routing alone does not fix that core IFC boundary;
-  this PR must not be treated as proof of live end-to-end remediation until it
+  poller routing must not be treated as proof of live end-to-end remediation until it
   is resolved. No trust or IFC rule is relaxed by the poller.
 - **PR opens and pushes** (`pr_opened`, `pr_synchronize`) — eligible heads wait
   for their check runs, Actions workflows, and commit statuses to finish before
@@ -201,11 +226,11 @@ For each repo in `GITHUB_REPOS`:
   commit-status-only check set qualifies; unavailable or incomplete evidence
   does not. A registry rate limit or runner startup failure still gets at most
   one Actions rerun per head before operator escalation.
-- **Stale changes-requested on your own PRs** (`pr_changes_requested_stale`) —
+- **Stale changes-requested on eligible PRs** (`pr_changes_requested_stale`) —
   state-reconciling reminder (chainlink #449): reviews ON your PRs are otherwise
   edge-triggered only, so a turn that
   reads a request-changes review without pushing fixes loses the work signal
-  when the cursor advances. Each poll, your open PRs whose latest substantive
+  when the cursor advances. Each poll, eligible open PRs whose latest substantive
   review per reviewer is `CHANGES_REQUESTED` **and** whose reviewed diff has
   not materially changed are reminded on an hourly elapsed-time cadence, with a
   one-minute allowance for per-run timestamp jitter. Polls before the interval
@@ -262,7 +287,7 @@ For each repo in `GITHUB_REPOS`:
   not authorization, branch protection, required checks, or required review on
   main. It does not apply to `pr_mergeability_conflicting`, whose full-suite
   requirement below is unchanged.
-- **Mergeability of your own PRs** — GitHub's per-PR `mergeable` result is
+- **Mergeability of eligible PRs** — GitHub's per-PR `mergeable` result is
   reconciled with the declared base/head comparison. A clean branch behind its
   base emits `pr_mergeability_rebase` only when strict required status checks
   apply to the base branch, or the repository sets `base_update: always` in
@@ -296,8 +321,7 @@ For each repo in `GITHUB_REPOS`:
   `conflict_resolution_outside_pr_paths` requires escalation, not a workaround.
   After a successful push, post a PR comment listing each conflicted path and
   how both sides were resolved and verified, then re-request review.
-  Conflict resolution is restricted to deployment-owned authors (mimir or the
-  configured Worklink publication identity), no blocking `CHANGES_REQUESTED`,
+  Conflict remediation turns require ownership or an explicit handoff, no blocking `CHANGES_REQUESTED`,
   and verified absence from the merge queue. Ineligible or unverifiable PRs stay
   escalation-only; abort and escalate uncertain resolutions. Use merge commits
   for conflicts, never rebase or force-push history rewrites. A `null` mergeability result
@@ -310,11 +334,11 @@ For each repo in `GITHUB_REPOS`:
   test or push work. The merge queue already tests the current base. Requested
   reviews and operator asks still run.
 - **Completed check failures on open PRs** (`pr_ci_failure`) — a newly failed
-  check set on a PR authored by `MIMIR_GITHUB_SELF_LOGIN` starts one remediation
+  check set on a PR eligible when the failure completed starts one remediation
   turn bound to the repository, PR number, immutable head SHA, failed check IDs,
   names, conclusions, and log URLs. The repository checkout preflight re-fetches
   the PR and checks and stops before mutation when the PR closed, the head was
-  superseded, or a rerun is green. Failures on external contributors' PRs emit a
+  superseded, or a rerun is green. Failures without ownership or a handoff emit a
   `pr_ci_failure_external` notification signal only and never receive repository
   mutation authority. CI remediation retains `pr_comment` authority so blocked
   or failed repairs can leave an operator-visible trace, but excludes `pr_edit`
@@ -479,9 +503,13 @@ queued turns are not charged. A bounded handoff grace allows a missing enqueue
 receipt to retry without charging the model. Settled entries store the
 substantive GitHub review timestamp across pushes, closes, and restarts.
 
+The `pr_remediation_handoffs` key records verified mention handoffs by
+repository and PR number, with the bot login and timestamp. Assignment is
+checked live each tick and is not stored as persistent permission.
+
 The `pr_feedback_seen` key maps `{repo: ["issue_comment:<id>",
 "pr_review_comment:<id>", "pr_review:<id>", ...]}`. IDs are recorded after
-emitting the own-PR remediation turn, survive restarts, and suppress duplicate
+queuing the remediation feedback, survive restarts, and suppress duplicate
 turns if a poll window is replayed. Several trusted items on one PR in the same
 window are included in one turn.
 

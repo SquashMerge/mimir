@@ -272,8 +272,9 @@ def test_review_needed_event_carries_submission_rule_and_marker(monkeypatch):
         in prompt
     )
     assert "`unpublished_own_commits`" in prompt
-    assert "push your unpublished commits with `repo_push`" in prompt
-    assert "or discard them with `repo_cleanup`, then re-scope" in prompt
+    assert "report the blocked checkout" in prompt
+    assert "`repo_push`" not in prompt
+    assert "use `repo_cleanup` to discard the local draft only if it is safe" in prompt
     assert "normal review path for the published head before retrying checkout" in prompt
     assert "Do not bypass a checkout refusal with web or direct HTTP reads of PR data" in prompt
     assert "fetch_url" not in prompt

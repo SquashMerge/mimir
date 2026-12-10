@@ -272,7 +272,7 @@ def test_forked_own_pr_cannot_get_a_push_scope(monkeypatch, tmp_path, capsys):
 def test_missing_feedback_id_cannot_enter_remediation():
     pending = {}
     poller._queue_own_feedback(
-        pending, set(), REPO, BOT, _pr(), _feedback("issue_comment", id=None),
+        pending, set(), REPO, _pr(), _feedback("issue_comment", id=None),
         "issue_comment", "fix README",
     )
     assert pending == {}
