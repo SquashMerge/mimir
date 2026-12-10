@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from github_poller_test_support import poller
+
+pytestmark = pytest.mark.usefixtures("completed_review_ci")
 from mimir import poller_recovery
 from mimir.models import AgentEvent
 

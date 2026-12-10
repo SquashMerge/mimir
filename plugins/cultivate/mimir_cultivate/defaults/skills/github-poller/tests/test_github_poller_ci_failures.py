@@ -318,7 +318,8 @@ def test_completion_dedup_is_per_head_and_reviewer(monkeypatch, captured_emits):
 
 
 @pytest.mark.parametrize("reason", ["wrong_head", "wrong_reviewer", "workflow_running",
-                                          "check_unknown", "malformed_check", "incomplete_checks", "draft", "no_checks"])
+                                          "check_unknown", "malformed_check", "incomplete_checks", "draft", "no_checks",
+                                          "check_wrong_head", "status_wrong_head", "run_wrong_head"])
 def test_deferred_review_completion_requires_evidence(monkeypatch, captured_emits, reason):
     pr = _pr("contributor")
     pr["requested_reviewers"] = [{"login": "mimir-bot"}]
@@ -336,11 +337,17 @@ def test_deferred_review_completion_requires_evidence(monkeypatch, captured_emit
         checks[0]["conclusion"] = None
     if reason == "malformed_check":
         checks = [None]
+    if reason == "check_wrong_head":
+        checks[0]["head_sha"] = "c" * 40
     runs = [_run(status="in_progress", conclusion=None)] if reason == "workflow_running" else []
+    if reason == "run_wrong_head":
+        runs = [dict(_run(), head_sha="c" * 40)]
     api = _api(pr, checks, runs, reviews=[review])
     monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: (
         {"check_runs": checks, "total_count": 2}
-        if reason == "incomplete_checks" and "/check-runs?" in endpoint else api(endpoint, token)
+        if reason == "incomplete_checks" and "/check-runs?" in endpoint else
+        {"sha": "c" * 40, "statuses": []}
+        if reason == "status_wrong_head" and endpoint.endswith("/status") else api(endpoint, token)
     ))
     count, _ = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
     assert count == 0 and captured_emits == []
