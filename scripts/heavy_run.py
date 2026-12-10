@@ -8,8 +8,16 @@ v2 (2026-11-21): two slots and two tiers.
   Use it for measurements and anything that needs a quiet machine.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
-``<file>.lease2`` (slot 2). Every lease directory uses the v1 protocol: atomic
-mkdir, a heartbeat counter for staleness, and per-generation breaker claims.
+``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
+for identity, a heartbeat counter for staleness, and per-generation breaker
+claims. Device/inode numbers and filesystem timestamps are not portable.
+
+``MIMIR_HEAVY_STALE_SECONDS`` (default 600) sets the unchanged-counter window.
+The window is at least three heartbeat intervals, including the owner's interval
+when advertised. Set it above expected heartbeat visibility delays and suspends.
+Older or unreadable owner records get the same counter grace period. Older
+observers still use their original stale policy; update all participants to get
+the new protection on every host.
 
 Compatibility: a v1 helper knows only slot 1 and writes no ``tier`` in its owner
 file. A slot-1 holder whose tier is missing or unreadable counts as large, and a
@@ -36,6 +44,7 @@ fails mid-release leaves the lease held until stale-breaking clears it.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import math
 import os
@@ -53,6 +62,7 @@ import uuid
 _pending_signal: int | None = None
 
 TIERS = ("medium", "large")
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class Interrupted(Exception):
@@ -79,16 +89,40 @@ def _seconds(name: str, default: str) -> float:
     return value
 
 
-def _identity(fd: int) -> tuple[int, int]:
-    stat = os.fstat(fd)
-    return stat.st_dev, stat.st_ino
-
-
-def _is_current(path: Path, fd: int) -> bool:
+def _read_owner(fd: int) -> dict:
     try:
-        # os.stat, not Path.stat: Path.stat takes follow_symlinks only from 3.10.
-        stat = os.stat(path, follow_symlinks=False)
-        return (stat.st_dev, stat.st_ino) == _identity(fd)
+        record = json.loads(_read(fd, "owner") or "null")
+    except (ValueError, RecursionError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _identity(fd: int, owner: dict) -> str:
+    generation_id = owner.get("token")
+    if isinstance(generation_id, str) and generation_id:
+        return "owner:" + generation_id
+    # An old or initializing owner may have the same record and counter as
+    # the previous generation. Give it a unique identity and its own window.
+    # A symlink publishes the fallback token atomically at a fixed name;
+    # its content is read with readlink and the link is never followed.
+    try:
+        generation_id = os.readlink("generation", dir_fd=fd)
+    except FileNotFoundError:
+        generation_id = uuid.uuid4().hex
+        try:
+            os.symlink(generation_id, "generation", dir_fd=fd)
+        except FileExistsError:
+            generation_id = os.readlink("generation", dir_fd=fd)
+    return "legacy:" + generation_id
+
+
+def _is_current(path: Path, identity: str) -> bool:
+    try:
+        fd = os.open(path, _DIRECTORY_FLAGS)
+        try:
+            return _identity(fd, _read_owner(fd)) == identity
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return False
 
@@ -105,16 +139,22 @@ def _write(fd: int, name: str, value: str) -> None:
 
 def _read(fd: int, name: str) -> str | None:
     try:
-        with open(os.open(name, os.O_RDONLY, dir_fd=fd)) as source:
+        with open(os.open(name, os.O_RDONLY, dir_fd=fd),
+                  encoding="utf-8", errors="surrogateescape") as source:
             return source.read()
     except FileNotFoundError:
         return None
 
 
-def _counter(fd: int) -> str | None:
-    # A creator may not yet have written its initial counter. Give it the
-    # same full monotonic grace period as a frozen heartbeat.
-    return _read(fd, "heartbeat")
+def _observation(fd: int, owner: dict) -> tuple[str, str | None]:
+    return _identity(fd, owner), _read(fd, "heartbeat")
+
+
+def _counter(heartbeat: str | None) -> int | None:
+    try:
+        return int(heartbeat) if heartbeat is not None else None
+    except ValueError:
+        return None
 
 
 def _cleanup_warning(path: Path, exc: OSError) -> None:
@@ -155,22 +195,26 @@ def _retire(path: Path) -> None:
     _remove_retired(retired)
 
 
-def _break_stale(path: Path, fd: int, observed: str | None) -> bool:
-    # Claim in the observed generation. Rename alone permits a delayed second
-    # waiter to steal a NEW holder after the first rename and re-acquisition.
+def _unclaim(fd: int) -> None:
+    try:
+        os.rmdir("breaking", dir_fd=fd)
+    except FileNotFoundError:
+        pass  # Retired-generation cleanup is already in progress.
+
+
+def _break_stale(path: Path, fd: int, observed: tuple[str, str | None]) -> bool:
+    # Claim in the observed generation using the same name as older helpers.
     try:
         os.mkdir("breaking", dir_fd=fd)
     except (FileExistsError, FileNotFoundError):
         return False
-    if not _is_current(path, fd) or _counter(fd) != observed:
-        try:
-            os.rmdir("breaking", dir_fd=fd)
-        except FileNotFoundError:
-            pass  # A retired-generation cleanup removed our claim already.
+    if not _is_current(path, observed[0]) or _read(fd, "heartbeat") != observed[1]:
+        _unclaim(fd)
         return False
     try:
         _retire(path)
     except FileNotFoundError:
+        _unclaim(fd)
         return False
     print(f"heavy_run: retired stale lease {path}", file=sys.stderr, flush=True)
     return True
@@ -178,9 +222,13 @@ def _break_stale(path: Path, fd: int, observed: str | None) -> bool:
 
 def _release(path: Path, fd: int) -> None:
     _sweep_retired(path)
+    try:
+        identity = _identity(fd, _read_owner(fd))
+    except FileNotFoundError:
+        return  # Retired, with its owner and fallback token already removed.
     # Release and stale breaking arbitrate on the SAME generation. Otherwise a
     # resuming holder can release/reacquire between a breaker's check and rename.
-    while _is_current(path, fd):
+    while _is_current(path, identity):
         try:
             os.mkdir("breaking", dir_fd=fd)
         except FileExistsError:
@@ -188,8 +236,10 @@ def _release(path: Path, fd: int) -> None:
             continue
         except FileNotFoundError:
             return
-        if _is_current(path, fd):
+        if _is_current(path, identity):
             _retire(path)
+        else:
+            _unclaim(fd)
         return
 
 
@@ -210,14 +260,24 @@ def _publish_generation(path: Path) -> None:
         os.umask(previous)
 
 
+def _stale_window(stale: float, owner: dict) -> float:
+    try:
+        interval = float(owner.get("heartbeat_interval", 0))
+    except (ValueError, TypeError, OverflowError):
+        return stale
+    window = 3 * interval
+    return max(stale, window) if math.isfinite(window) else stale
+
+
 class Lease:
     """One lease directory: non-blocking take, stale tracking, holder inspection."""
 
     def __init__(self, path: Path, stale: float):
         self.path = path
         self.stale = stale
-        self._previous: tuple[tuple[int, int], str | None] | None = None
+        self._previous: tuple[str, int | None] | None = None
         self._unchanged_since = time.monotonic()
+        self._window = stale
 
     def try_take(self) -> int | None:
         """Return an fd for a freshly created generation, or None if held."""
@@ -226,46 +286,76 @@ class Lease:
         except FileExistsError:
             pass
         else:
-            return os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            return os.open(self.path, _DIRECTORY_FLAGS)
+        self.probe_stale()
+        return None
+
+    def probe_stale(self) -> None:
+        """Observe a generation without trying to take it."""
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
         except FileNotFoundError:
-            return None  # Released between mkdir and open: retry next round.
+            self._previous = None
+            return
         try:
-            observation = (_identity(fd), _counter(fd))
+            owner = _read_owner(fd)
+            observation = _observation(fd, owner)
+            identity, heartbeat = observation
+            counter = _counter(heartbeat)
             now = time.monotonic()
-            if observation != self._previous:
-                self._previous, self._unchanged_since = observation, now
-            elif now - self._unchanged_since >= self.stale:
-                if _break_stale(self.path, fd, observation[1]):
-                    self._previous = None
+            previous = self._previous
+            if previous is None or identity != previous[0]:
+                # Missing owner/heartbeat can mean mkdir won but has not yet
+                # published its files. Start a full observation window anyway.
+                self._window = _stale_window(self.stale, owner)
+            elif counter is None or (previous[1] is not None and counter <= previous[1]):
+                # A lagging view can also read backwards. Only progress
+                # beyond the highest observed counter restarts the window.
+                if now - self._unchanged_since >= self._window:
+                    if _break_stale(self.path, fd, observation):
+                        self._previous = None
+                return
+            self._previous = identity, counter
+            self._unchanged_since = now
+        except FileNotFoundError:
+            self._previous = None  # The generation was retired during observation.
         finally:
             os.close(fd)
-        return None
 
     def holder_tier(self) -> str | None:
         """None if free; the holder's tier if held. Unknown counts as large."""
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
         except FileNotFoundError:
             return None
         try:
-            owner = _read(fd, "owner")
+            tier = _read_owner(fd).get("tier")
         finally:
             os.close(fd)
-        try:
-            tier = json.loads(owner).get("tier") if owner else None
-        except (ValueError, AttributeError):
-            tier = None
         return tier if tier in TIERS else "large"
 
 
-def _hold(fd: int, tier: str, role: str) -> None:
+@lru_cache(maxsize=1)
+def _boot_id() -> str | None:
+    try:
+        if sys.platform == "darwin":
+            return subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1,
+            ).strip() or None
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except (OSError, subprocess.SubprocessError):
+        # Diagnostics only. The owner token is unique even without a boot ID.
+        return None
+
+
+def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
     _write(fd, "owner", json.dumps({
+        "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
-        "tier": tier, "role": role,
+        "tier": tier, "role": role, "heartbeat_interval": interval,
     }) + "\n")
     _write(fd, "heartbeat", "0\n")
 
@@ -302,7 +392,7 @@ class Queue:
     def __init__(self, base: str, stale: float):
         self.dir = Path(base + ".queue").absolute()
         self.stale = stale
-        self.leases: dict[str, Lease] = {}
+        self._ahead: Lease | None = None
 
     def _ensure_dir(self) -> None:
         try:
@@ -336,22 +426,25 @@ class Queue:
             except FileNotFoundError:
                 self._ensure_dir()
                 continue
-            return path, os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            return path, os.open(path, _DIRECTORY_FLAGS)
 
     def at_head(self, mine: Path) -> bool:
         """True when no live ticket is ahead of ours. Breaks stale ones."""
-        for name in self._waiting():
-            if name >= mine.name:
-                return True
-            lease = self.leases.setdefault(name, Lease(self.dir / name, self.stale))
-            _probe_stale(lease)
-            if lease.path.exists():
-                return False
-            self.leases.pop(name, None)
-        return True
+        waiting = self._waiting()
+        if not waiting or waiting[0] >= mine.name:
+            self._ahead = None
+            return True
+        path = self.dir / waiting[0]
+        if self._ahead is None or self._ahead.path != path:
+            self._ahead = Lease(path, self.stale)
+        self._ahead.probe_stale()
+        # A separate existence lookup may disagree with the listing. Wait
+        # for the oldest name to leave the queue before trying to take slots.
+        return False
 
 
 def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat) -> None:
+    stale = max(stale, 3 * interval)
     slot1 = Lease(Path(base + ".lease").absolute(), stale)
     slot2 = Lease(Path(base + ".lease2").absolute(), stale)
     for lease in (slot1, slot2):
@@ -362,7 +455,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, tier, "ticket")
+    _hold(tfd, tier, "ticket", interval)
     _report("queued")
     next_beat = time.monotonic() + interval
 
@@ -371,7 +464,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
         if fd is None:
             return False
         hb.held[lease.path] = fd
-        _hold(fd, tier, role)
+        _hold(fd, tier, role, interval)
         return True
 
     def done() -> None:
@@ -409,7 +502,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             # cycle with it, so stand aside until it runs. A dead waiter's
             # intent expires through the stale probe.
             give_back()
-            _probe_stale(legacy_intent)
+            legacy_intent.probe_stale()
         elif tier == "large":
             if slot1.path not in hb.held:
                 take(slot1, "slot1")
@@ -427,30 +520,8 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             if slot1.holder_tier() == "medium" and take(slot2, "slot2"):
                 done()
                 return
-            _probe_stale(slot2)
+            slot2.probe_stale()
         time.sleep(min(interval, 0.1))
-
-
-def _probe_stale(lease: Lease) -> None:
-    """Track a lease we are not trying to take, so a dead holder is broken.
-
-    Only reached when slot 1 is held by a large or unknown job, so slot 2 must
-    not be taken; but a SIGKILLed medium on slot 2 must still go stale.
-    """
-    try:
-        fd = os.open(lease.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return
-    try:
-        observation = (_identity(fd), _counter(fd))
-        now = time.monotonic()
-        if observation != lease._previous:
-            lease._previous, lease._unchanged_since = observation, now
-        elif now - lease._unchanged_since >= lease.stale:
-            if _break_stale(lease.path, fd, observation[1]):
-                lease._previous = None
-    finally:
-        os.close(fd)
 
 
 def _report(event: str) -> None:
