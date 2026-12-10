@@ -35,16 +35,13 @@ from mimir.tools.extra import shell_exec
 @pytest.fixture(autouse=True)
 def reset_shell_state(monkeypatch, tmp_path):
     old_cwds = dict(extra._SHELL_STATE["cwd_by_session"])
-    old_timeout = extra._SHELL_STATE["timeout_s"]
     extra._SHELL_STATE["cwd_by_session"].clear()
-    extra._SHELL_STATE["timeout_s"] = 60.0
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     try:
         yield
     finally:
         extra._SHELL_STATE["cwd_by_session"].clear()
         extra._SHELL_STATE["cwd_by_session"].update(old_cwds)
-        extra._SHELL_STATE["timeout_s"] = old_timeout
 
 
 @contextmanager
@@ -69,6 +66,31 @@ def test_shell_exec_description_names_sync_timeout_and_async_mode():
     assert "code and times out after 60 seconds" in shell_exec.description
     assert '``shell_exec(mode="async")`` when authorized' in shell_exec.description
     assert "``bash_async``" not in shell_exec.description
+
+
+@pytest.mark.parametrize("project_test", [False, True], ids=["shell", "project-test"])
+def test_shell_exec_enforces_advertised_sync_timeout(monkeypatch, tmp_path, project_test):
+    observed = []
+
+    def run(_argv, *, timeout, **_kwargs):
+        observed.append(timeout)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    def unexpected_run(*_args, **_kwargs):
+        pytest.fail("shell_exec selected the wrong sync runner")
+
+    monkeypatch.setattr(extra, "_run_shell_command", unexpected_run if project_test else run)
+    monkeypatch.setattr(extra, "_run_bounded_project_test", run if project_test else unexpected_run)
+    args = {"command": "echo timeout check", "cwd": str(tmp_path)}
+    if project_test:
+        monkeypatch.setattr(
+            "mimir.access_control.configured_project_test_cwd", lambda _argv: tmp_path,
+        )
+        args["mimir_direct_argv"] = [sys.executable, "--version"]
+
+    assert "exit=0" in shell_exec.invoke(args)
+    assert len(observed) == 1
+    assert f"times out after {observed[0]:g} seconds" in shell_exec.description
 
 
 def test_shell_exec_runs_arbitrary_command_in_default_state():
