@@ -131,6 +131,9 @@ from .poller_hooks import (
     resolve_poller_hooks,
 )
 from .poller_tracker import (
+    FILING_EXHAUSTED,
+    FILING_REFUSAL_REASONS,
+    FILING_SIGNALS,
     LIFECYCLE_EVENTS,
     NOTICE_REASONS,
     TRACKER_EXTRA_KEYS,
@@ -319,14 +322,18 @@ def _prune_delivery_receipts(poller: PollerConfig, home: Path | None = None) -> 
         log.warning("Poller %r receipt pruning skipped or incomplete: %s", poller.name, exc)
 
 
+def _delivery_receipt_path(persist_dir: Path, delivery_key: str) -> Path:
+    return persist_dir / _DELIVERY_RECEIPTS_DIR / hashlib.sha256(delivery_key.encode()).hexdigest()
+
+
 def _write_delivery_receipt(persist_dir: Path, delivery_key: object) -> None:
     """Durably acknowledge one poller item only after framework handoff."""
     if not isinstance(delivery_key, str) or not delivery_key or len(delivery_key) > 512:
         return
-    directory = persist_dir / _DELIVERY_RECEIPTS_DIR
+    path = _delivery_receipt_path(persist_dir, delivery_key)
+    directory = path.parent
     directory.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(delivery_key.encode()).hexdigest()
-    fd = os.open(directory / digest, os.O_CREAT | os.O_WRONLY, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
     try:
         os.fsync(fd)
     finally:
@@ -3638,6 +3645,36 @@ async def run_poller(
                         "signal", "poller", "prompt", "event_type", "delivery_barrier",
                     )
                 }
+            if signal_name in FILING_SIGNALS:
+                adapter = safe_adapter(payload.get("adapter"))
+                ref = safe_ref(payload.get("ref"))
+                reason = payload.get("reason")
+                key = parsed.get("delivery_key")
+                if (
+                    poller.trust_source != "tracker" or adapter is None or ref is None
+                    or safe_delivery_key(key) is None
+                    or not isinstance(reason, str) or reason not in FILING_REFUSAL_REASONS
+                ):
+                    continue
+                if await asyncio.to_thread(_delivery_receipt_path(persist_dir, key).is_file):
+                    continue
+                from .tools.operator_alert import send_operator_notice
+
+                status = (
+                    "Filing retries exhausted" if signal_name == FILING_EXHAUSTED else "Filing deferred"
+                )
+                try:
+                    await asyncio.to_thread(
+                        get_logger().log_durable_sync, signal_name,
+                        poller=poller.name, adapter=adapter, ref=ref, reason=reason,
+                    )
+                    await send_operator_notice(f"{status}: {adapter} {ref} ({reason})")
+                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, key)
+                    signals_emitted += 1
+                except Exception as exc:
+                    # No receipt on delivery failure: the tracker will re-emit it.
+                    log.warning("tracker filing alert failed (%s)", type(exc).__name__)
+                continue
             tracker_title: str | None = None
             tracker_fields: dict[str, str | None] | None = None
             if signal_name in TRACKER_SIGNALS:
