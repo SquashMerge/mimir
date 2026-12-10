@@ -711,13 +711,15 @@ def _github_api_attestation(
 
 def _github_author_is_trusted(
     repo: Any, author: Any, token: str, *, timeout: float | None = None,
+    read: Callable[..., tuple[int, Any] | None] | None = None,
 ) -> bool | None:
     """Resolve collaborator/org or operator-allowlisted bot trust, never from poller claims.
 
     ``None`` means the server attestation was unavailable and is retryable. It
     must not be persisted as an untrusted verdict. ``timeout`` bounds each of the
     two attestation requests this makes; see ``_github_content_author`` for why
-    callers on a budget must pass it.
+    callers on a budget must pass it. ``read`` lets Worklink use its own shared
+    request budget and preserve rate-limit headers while applying this policy.
     """
     _github_author_trust_cause.set(None)
     if not isinstance(repo, str) or not isinstance(author, str):
@@ -762,9 +764,10 @@ def _github_author_is_trusted(
     # including non-collaborators.  The collaborator-existence endpoint keeps
     # those cases distinct: 204 means collaborator, 404 means not one.
     kwargs = {} if timeout is None else {"timeout": timeout}
+    request = read or _github_api_attestation
     # Existing mocks may return None without setting a diagnostic reason.
     _github_attestation_failure.set(None)
-    collaborator = _github_api_attestation(
+    collaborator = request(
         f"repos/{escaped_repo}/collaborators/{escaped_author}", token, **kwargs,
     )
     if collaborator is None:
@@ -777,7 +780,7 @@ def _github_author_is_trusted(
         return None
 
     _github_attestation_failure.set(None)
-    membership = _github_api_attestation(
+    membership = request(
         f"orgs/{urllib.parse.quote(parts[0], safe='')}/memberships/{escaped_author}",
         token, **kwargs,
     )

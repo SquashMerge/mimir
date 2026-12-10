@@ -11,6 +11,7 @@ import tempfile
 import time
 import unicodedata
 from collections import deque
+from typing import Callable
 
 from mimir.redaction import redact_text
 
@@ -47,9 +48,9 @@ def classify_cancelled_run(run: dict, runs: list[dict]) -> str:
     return "OVERTAKEN_BY_SUCCESS" if overtaken else "UNKNOWN"
 
 
-def _clean_chunks(output):
+def _clean_chunks(output, *, offset: int = 0):
     """Strip controls with constant memory, including across chunk boundaries."""
-    output.seek(0)
+    output.seek(offset)
     state = "text"
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     while True:
@@ -218,9 +219,9 @@ def _pytest_excerpt(clean, failures, summary, size: int, limit: int, blocks=(), 
     return _read_spans(clean, selected, size)
 
 
-def _select_excerpt(output, limit: int, token: str) -> bytes:
+def _select_excerpt(output, limit: int, token: str, *, offset: int = 0) -> bytes:
     with tempfile.TemporaryFile() as clean:
-        for chunk in _clean_chunks(output):
+        for chunk in _clean_chunks(output, offset=offset):
             clean.write(chunk)
         size = clean.tell()
         clean.seek(0)
@@ -341,6 +342,7 @@ def _select_excerpt(output, limit: int, token: str) -> bytes:
 def capture_job_log(
     repo: str, job_id: int, *, token: str, timeout: float,
     limit: int = LOG_EXCERPT_BYTES,
+    inspect_response: Callable[[bytes, bytes], int] | None = None,
 ) -> tuple[bytes, str]:
     """Capture through gh's authenticated redirects without exposing raw stderr."""
     if timeout <= 0:
@@ -360,10 +362,16 @@ def capture_job_log(
         env["GH_TOKEN"] = token
     try:
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
+            headers = ["--include", "--hostname", "github.com"] if inspect_response else []
             result = subprocess.run(
-                ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job_id}/logs"],
+                ["gh", "api", *headers, "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job_id}/logs"],
                 stdout=output, stderr=diagnostic, timeout=timeout, env=env,
             )
+            offset = 0
+            if inspect_response:
+                output.seek(0)
+                diagnostic.seek(0)
+                offset = inspect_response(output.read(_CHUNK_BYTES), diagnostic.read(_CHUNK_BYTES))
             if result.returncode:
                 diagnostic.seek(0)
                 stderr = diagnostic.read(_CHUNK_BYTES)
@@ -381,7 +389,7 @@ def capture_job_log(
                     f"HTTP {status[1].decode()}" if status
                     else "HTTP status unavailable (gh failed)"
                 )
-            excerpt = _select_excerpt(output, limit, token)
+            excerpt = _select_excerpt(output, limit, token, offset=offset)
         return (excerpt, "") if excerpt else (b"", "HTTP status unavailable (empty log response)")
     except subprocess.TimeoutExpired:
         return b"", "HTTP status unavailable (log fetch timed out)"
