@@ -8,6 +8,7 @@ must not drift from it.
 
 from __future__ import annotations
 
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -29,6 +30,33 @@ from tests.isolation_fixtures import (  # noqa: F401  (autouse fixtures)
     real_coding_cli,
     stub_opencode,
 )
+
+
+_DEDICATED = {
+    "test_worklink_remediation_profile.py": ("remediation_real_profile", "profile"),
+    "test_worklink_remediation_runtime.py": ("remediation_real_243", "managed"),
+}
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "remediation_real_profile: requires the dedicated Linux profile")
+    config.addinivalue_line("markers", "remediation_real_243: requires the dedicated pinned runtime")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    selection = os.environ.get("MIMIR_REMEDIATION_EVIDENCE")
+    excluded = []
+    selected = []
+    for item in items:
+        marker, target = _DEDICATED.get(item.path.name, ("", ""))
+        if marker and selection != target and item.get_closest_marker(marker):
+            excluded.append(item)
+        else:
+            selected.append(item)
+    items[:] = selected
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
 
 
 @pytest.fixture

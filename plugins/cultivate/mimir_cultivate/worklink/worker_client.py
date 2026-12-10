@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
@@ -13,7 +14,7 @@ from pathlib import Path, PurePosixPath
 import socket
 import struct
 import subprocess
-from typing import Any, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence, cast
 import uuid
 
 from mimir.output_capture import OutputSink, open_output_pair
@@ -22,6 +23,9 @@ from mimir_cultivate import install_identity
 from . import identities
 from .compute import LaunchHandle
 from .backends.base import SessionOutcome, SessionRequest, SessionTransportLostError
+
+if TYPE_CHECKING:
+    from .remediation_broker import Permit
 
 DEFAULT_EXECUTOR_SOCKET = Path("/run/mimir-worklink/socket/worklink-execd.sock")
 ENABLED_CHECKOUT_ROOT = Path("/var/lib/mimir-worklink/checkouts")
@@ -65,6 +69,43 @@ class CheckoutCapability(Protocol):
 
 class StaleWorkerExecutorError(RuntimeError):
     """The root-owned executor image does not implement this controller contract."""
+
+
+@dataclass(frozen=True)
+class RemediationWorkerClient:
+    """The enrolled broker transport is distinct from the legacy WorkerClient socket."""
+
+    request: Callable[[str, dict[str, object]], object]
+
+    def read(self, path: str) -> bytes:
+        return cast(bytes, self.request("read", {"path": path}))
+
+    def list(self, path: str = ".") -> tuple[str, ...]:
+        return cast(tuple[str, ...], self.request("list", {"path": path}))
+
+    def patch(self, path: str, expected: bytes | None, content: bytes) -> None:
+        self.request("patch", {"path": path, "expected": expected, "content": content})
+
+    def set_executable(self, path: str, enabled: bool) -> None:
+        self.request("set_executable", {"path": path, "enabled": enabled})
+
+    def git_status(self) -> subprocess.CompletedProcess[bytes]:
+        return cast(subprocess.CompletedProcess[bytes], self.request("git_status", {}))
+
+    def git_diff(self) -> subprocess.CompletedProcess[bytes]:
+        return cast(subprocess.CompletedProcess[bytes], self.request("git_diff", {}))
+
+    def git_stage(self, paths: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
+        return cast(subprocess.CompletedProcess[bytes], self.request("git_stage", {"paths": paths}))
+
+    def git_commit(self, message: str) -> subprocess.CompletedProcess[bytes]:
+        return cast(subprocess.CompletedProcess[bytes], self.request("git_commit", {"message": message}))
+
+    def run_suite(self, name: str) -> subprocess.CompletedProcess[bytes]:
+        return cast(subprocess.CompletedProcess[bytes], self.request("test", {"name": name}))
+
+    def complete(self) -> Permit:
+        return cast("Permit", self.request("builder_complete", {}))
 
 
 def factory_checkout_for_path(path: Path) -> tuple[Path, int, int] | None:

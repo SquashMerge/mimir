@@ -2075,6 +2075,8 @@ def handle_connection(connection: socket.socket) -> None:
         request = json.loads(payload)
         if not isinstance(request, dict) or request.get("version") != 1:
             raise RuntimeError("unsupported worker request")
+        if request.get("lane") == "pr_remediation" or request.get("op") == "remediation":
+            raise RuntimeError("PR remediation requires an enrolled remediation broker")
         raw_identifier = request.get("id")
         identifier = raw_identifier if isinstance(raw_identifier, str) else None
         if request.get("op") in {"session_create", "session_observe", "session_cancel", "session_release", "session_tree_activity",
@@ -2127,6 +2129,34 @@ def handle_connection(connection: socket.socket) -> None:
                 except OSError:
                     pass
         connection.close()
+
+
+def dispatch_remediation(broker, operation: str, arguments: dict[str, object]) -> object:
+    """Dispatch an authenticated attempt request in the dedicated Worklink broker."""
+    from .remediation_broker import RemediationRefused
+
+    operations = {
+        "read": (broker.read, {"path": str}),
+        "list": (broker.list, {"path": str}),
+        "patch": (broker.patch, {"path": str, "expected": (bytes, type(None)), "content": bytes}),
+        "set_executable": (broker.set_executable, {"path": str, "enabled": bool}),
+        "git_status": (broker.git_status, {}),
+        "git_diff": (broker.git_diff, {}),
+        "git_stage": (broker.git_stage, {"paths": tuple}),
+        "git_commit": (broker.git_commit, {"message": str}),
+        "test": (broker.run_suite, {"name": str}),
+        "builder_complete": (broker.complete, {}),
+    }
+    if operation not in operations:
+        raise RemediationRefused("unsupported remediation operation")
+    handler, fields = operations[operation]
+    if set(arguments) != set(fields) or any(
+        not isinstance(arguments[key], types) for key, types in fields.items()
+    ):
+        raise RemediationRefused("invalid typed remediation operation")
+    if operation == "git_stage" and any(type(path) is not str for path in arguments["paths"]):
+        raise RemediationRefused("invalid remediation stage paths")
+    return handler(**arguments)
 
 
 def serve(socket_path: Path = DEFAULT_EXECUTOR_SOCKET) -> None:

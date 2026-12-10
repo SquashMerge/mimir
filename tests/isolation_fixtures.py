@@ -19,6 +19,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -167,6 +168,27 @@ _HOST_CODING_CLIS = frozenset({
 
 
 @contextmanager
+def _provisioned_fixture_directory(variable: str, base: Path, prefix: str):
+    """An opted-in probe uses its own pinned child, never the shared temp root."""
+    parent = Path(os.environ[variable])
+    if parent.parent != base or parent.resolve(strict=True) != parent:
+        raise ValueError(f"{variable} must name a physical child of {base}")
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        observed = os.fstat(fd)
+        if observed.st_uid != os.geteuid() or observed.st_mode & 0o022:
+            raise PermissionError(f"{variable} is not a privately controlled directory")
+        name = prefix + uuid4().hex
+        os.mkdir(name, 0o755, dir_fd=fd)
+        try:
+            yield parent / name
+        finally:
+            shutil.rmtree(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def _coding_cli_path(original: str):
     """Mirror affected PATH entries in a session-owned, uid-traversable tree.
 
@@ -175,36 +197,47 @@ def _coding_cli_path(original: str):
     Keep only public symlinks here, never test data, and leave target permissions
     unchanged. Explicit chmod also covers a restrictive invoking umask.
     """
+    variable = "WORKLINK_TEST_PATH_MIRROR_ROOT"
+    if variable in os.environ:
+        with _provisioned_fixture_directory(variable, Path("/tmp"), "mimir-cli-path-") as hidden:
+            yield _mirror_coding_cli_path(original, hidden, confined=True)
+        return
+
     # TMPDIR itself may be private to the invoking uid too.
     parent = "/tmp" if os.name == "posix" else None
     with tempfile.TemporaryDirectory(prefix="mimir-cli-path-", dir=parent) as temporary:
         hidden = Path(temporary)
         hidden.chmod(0o755)
-        sanitized = []
-        for index, directory in enumerate(original.split(os.pathsep)):
-            source = Path(directory or os.curdir)
-            try:
-                contains_cli = any(
-                    (source / name).is_file() and os.access(source / name, os.X_OK)
-                    for name in _HOST_CODING_CLIS
-                )
-                entries = tuple(source.iterdir()) if contains_cli else ()
-            except OSError:
-                # Inherited PATH may name another uid's private directory.
-                # Preserve entries we cannot inspect rather than failing setup.
-                sanitized.append(directory)
-                continue
-            if not contains_cli:
-                sanitized.append(directory)
-                continue
-            mirror = hidden / str(index)
-            mirror.mkdir()
+        yield _mirror_coding_cli_path(original, hidden, confined=False)
+
+
+def _mirror_coding_cli_path(original: str, hidden: Path, *, confined: bool) -> str:
+    sanitized = []
+    for index, directory in enumerate(original.split(os.pathsep)):
+        source = Path(directory or os.curdir)
+        try:
+            contains_cli = any(
+                (source / name).is_file() and os.access(source / name, os.X_OK)
+                for name in _HOST_CODING_CLIS
+            )
+            entries = tuple(source.iterdir()) if contains_cli else ()
+        except OSError:
+            # Inherited PATH may name another uid's private directory.
+            # Preserve entries we cannot inspect rather than failing setup.
+            sanitized.append(directory)
+            continue
+        if not contains_cli:
+            sanitized.append(directory)
+            continue
+        mirror = hidden / str(index)
+        mirror.mkdir(mode=0o755 if confined else 0o777)
+        if not confined:
             mirror.chmod(0o755)
-            for entry in entries:
-                if entry.name not in _HOST_CODING_CLIS:
-                    (mirror / entry.name).symlink_to(entry.absolute())
-            sanitized.append(str(mirror))
-        yield os.pathsep.join(sanitized)
+        for entry in entries:
+            if entry.name not in _HOST_CODING_CLIS:
+                (mirror / entry.name).symlink_to(entry.absolute())
+        sanitized.append(str(mirror))
+    return os.pathsep.join(sanitized)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -366,26 +399,34 @@ def maintenance_pinned_executables(pytestconfig):
     # base makes every pin fail its own non-symlink identity check — green on
     # Linux CI, 72 failures locally. Canonicalize before planting.
     pin_base = Path("/var/tmp").resolve()
-    directory = tempfile.TemporaryDirectory(
-        prefix="mimir-maintenance-executables-", dir=pin_base,
+    variable = "WORKLINK_TEST_MAINTENANCE_PIN_ROOT"
+    confined = variable in os.environ
+    directory = (
+        _provisioned_fixture_directory(variable, pin_base, "mimir-maintenance-executables-")
+        if confined else tempfile.TemporaryDirectory(prefix="mimir-maintenance-executables-", dir=pin_base)
     )
+    executable_dir = Path(directory.__enter__()).resolve()
+
+    def remove_directory():
+        directory.__exit__(None, None, None)
+
     try:
-        executable_dir = Path(directory.name).resolve()
         real_git = Path(shutil.which("git") or "git").resolve(strict=True)
         replacements: dict[str, Path] = {}
         for command in access_control._MAINTENANCE_PINNED_EXECUTABLES:
             executable = executable_dir / command.rsplit("/", 1)[-1]
-            if command == "git":
-                executable.write_text(
-                    f"#!/bin/sh\nexec {shlex.quote(str(real_git))} \"$@\"\n",
-                    encoding="utf-8",
-                )
+            script = (f"#!/bin/sh\nexec {shlex.quote(str(real_git))} \"$@\"\n"
+                      if command == "git" else "#!/bin/sh\nexit 0\n")
+            if confined:
+                fd = os.open(executable, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(script)
             else:
-                executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            executable.chmod(0o755)
+                executable.write_text(script, encoding="utf-8")
+                executable.chmod(0o755)
             replacements[command] = executable
     except BaseException:
-        directory.cleanup()
+        remove_directory()
         raise
 
     original = access_control._MAINTENANCE_PINNED_EXECUTABLES.copy()
@@ -394,7 +435,7 @@ def maintenance_pinned_executables(pytestconfig):
         access_control._MAINTENANCE_PINNED_EXECUTABLES.clear()
         access_control._MAINTENANCE_PINNED_EXECUTABLES.update(original)
         del pytestconfig.stash[_MAINTENANCE_PINS_KEY]
-        directory.cleanup()
+        remove_directory()
 
     pytestconfig.add_cleanup(cleanup)
     access_control._MAINTENANCE_PINNED_EXECUTABLES.update(replacements)
