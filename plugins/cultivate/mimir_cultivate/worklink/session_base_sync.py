@@ -10,6 +10,7 @@ import subprocess
 from typing import TYPE_CHECKING
 
 from .daemon_client import DaemonClientError
+from .factory_ownership import require_git_owner
 from .factory_state import _read_stop_evidence
 
 if TYPE_CHECKING:
@@ -23,13 +24,15 @@ def require_retained_checkout_access(record: ControllerRecord) -> None:
     path_class = "checkout"
     try:
         directory = os.open(record.checkout_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        for component in (None, ".factory-sandboxes", run_id, ".factory", run_id):
+        for depth, component in enumerate((None, ".factory-sandboxes", run_id, ".factory", run_id)):
             if component is not None:
                 child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 os.close(directory)
                 directory = child
             if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=directory, effective_ids=True):
                 raise PermissionError
+            if depth == 2:
+                require_git_owner(directory, os.geteuid())
             path_class = "sandbox" if component in (None, ".factory-sandboxes") else "run_state"
         fd = os.open("run.json", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         try:

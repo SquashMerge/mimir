@@ -324,7 +324,8 @@ def test_factory_source_record_denies_noncanonical_run_id(tmp_path, run_id):
 ])
 def test_factory_source_recovery_requires_same_leaf_source(tmp_path, monkeypatch, description):
     from dataclasses import replace
-    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink import identities, orchestrator
+    from mimir_cultivate.worklink.worker_client import WorkerClient
     root = tmp_path / "worker-checkouts"
     monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(root))
     record = replace(_mapped_record(tmp_path),
@@ -333,7 +334,21 @@ def test_factory_source_recovery_requires_same_leaf_source(tmp_path, monkeypatch
         record = _mapped_record(tmp_path)
         description = f"External: github_issues:squashmerge/trellis#989 {SOURCE}"
     Path(record.sandbox).mkdir(parents=True)
-    monkeypatch.setattr(orchestrator, "_verify_factory_checkout", lambda *a, **kw: "a" * 40)
+    ownership_checks = []
+
+    def check_owner(self, sandbox, *, repair):
+        assert (self.path_checkout, self.issue_id, self.attempt) == (root / "repo/7-1/checkout", 7, 1)
+        ownership_checks.append(sandbox)
+
+    def check_git(sandbox, *args, **kwargs):
+        assert ownership_checks == [sandbox], "ownership must be checked before recovery Git"
+        return "a" * 40
+
+    # This test isolates tracker binding; the executor's ownership contract
+    # and admitted-source mapping are exercised by the ownership tests.
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
+    monkeypatch.setattr(WorkerClient, "ensure_factory_sandbox_owner", check_owner)
+    monkeypatch.setattr(orchestrator, "_verify_factory_checkout", check_git)
     runner = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path)
     invocation = dict(runner=runner,
         issue=orchestrator.IssueContext(7, "Epic", description or "build", {"worklink:epic"}),
@@ -348,6 +363,7 @@ def test_factory_source_recovery_requires_same_leaf_source(tmp_path, monkeypatch
     else:
         with pytest.raises(orchestrator.WorklinkError, match="issue identity|private ownership-transfer"):
             orchestrator._verify_factory_recovery_target(**invocation)
+        assert ownership_checks == []
 
 
 def test_factory_source_recovery_refuses_unbound_pre_fix_tracker_run(tmp_path, monkeypatch):
@@ -471,8 +487,10 @@ async def test_factory_source_daemon_intake_and_resume_address_mapped_run(tmp_pa
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     # The fake daemon never executes factory, which would create the retained
-    # state under the source-mapped run ID before an operator can resume it.
-    manifest = checkout / ".factory-sandboxes/989/.factory/989/run.json"
+    # clone and state under the source-mapped run ID before an operator can resume it.
+    sandbox = checkout / ".factory-sandboxes/989"
+    (sandbox / ".git").mkdir(parents=True)
+    manifest = sandbox / ".factory/989/run.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text("{}")
     manifest.chmod(0o600)
