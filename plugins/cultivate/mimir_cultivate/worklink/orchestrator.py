@@ -116,6 +116,7 @@ from .backends.feature_factory import (
 )
 from .backends.registry import factory_run_timeout_s
 from .backends.opencode import transcript_path, write_transcript
+from .factory_ownership import FactorySandboxOwnershipError
 from .factory_state import (
     FactoryRecordError,
     FactoryRunRecord,
@@ -4133,11 +4134,12 @@ class WorklinkRunner:
             from .identities import get_identities
 
             compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
-        if execution.substrate == "opencode_daemon" and callable(getattr(compute, "_launch_contained", None)):
+        if execution.substrate == "opencode_daemon":
             runner = _factory_git_runner(runner)
-            from .compute import OpenCodeDaemonComputeBackend
+            if callable(getattr(compute, "_launch_contained", None)):
+                from .compute import OpenCodeDaemonComputeBackend
 
-            compute = OpenCodeDaemonComputeBackend()
+                compute = OpenCodeDaemonComputeBackend()
         if autonomous:
             allowed, reason = config.autonomous_compute_allowed(
                 compute.name, compute.capabilities()
@@ -4661,7 +4663,8 @@ class WorklinkRunner:
             host_unverified = factory_launch_uncertain or bool(current is not None and not current.children_reaped
                 and (current.host == "claude_code" or current.handle is not None
                      and current.handle.substrate == "opencode_daemon"))
-            preserved_ref, preservation_error = (None, None) if host_unverified else _preserve_failed_factory_run(
+            can_preserve = not (host_unverified or isinstance(exc, FactorySandboxOwnershipError))
+            preserved_ref, preservation_error = (None, None) if not can_preserve else _preserve_failed_factory_run(
                 home=self.home, trusted_repo=self.repo, record=current)
             reason = original_reason
             if published:
@@ -4678,7 +4681,7 @@ class WorklinkRunner:
                 reason += f"; completed work preserved at {preserved_ref}"
             elif preservation_error is not None:
                 reason += f"; completed work preservation failed: {preservation_error}"
-            if not published and current is not None and not host_unverified:
+            if not published and current is not None and can_preserve:
                 # #2114: the unpublished epic attempt is kept locally as reference
                 # for the next attempt, never pushed. A pushed feature branch
                 # (above) holds only merged slices, not the sandbox's other or
@@ -6459,7 +6462,13 @@ def _verify_factory_recovery_binding(
     base: str,
     command_runner: Runner,
 ) -> Path:
-    sandbox = _verify_factory_recovery_target(
+    if claim_record.issue_id != issue.issue_id:
+        raise WorklinkError("factory recovery claim issue does not match")
+    if claim_record.agent_id != claims.agent_id or claims.agent_id != runner.agent_id:
+        raise WorklinkError("factory recovery claim owner does not match")
+    if not getattr(claims, "_lock_still_held_by")(claim_record):
+        raise WorklinkError("factory recovery claim is not retained")
+    return _verify_factory_recovery_target(
         runner=runner,
         issue=issue,
         retained=retained,
@@ -6467,14 +6476,8 @@ def _verify_factory_recovery_binding(
         repo_slug=repo_slug,
         base=base,
         command_runner=command_runner,
+        repair_ownership=False,
     )
-    if claim_record.issue_id != issue.issue_id:
-        raise WorklinkError("factory recovery claim issue does not match")
-    if claim_record.agent_id != claims.agent_id or claims.agent_id != runner.agent_id:
-        raise WorklinkError("factory recovery claim owner does not match")
-    if not getattr(claims, "_lock_still_held_by")(claim_record):
-        raise WorklinkError("factory recovery claim is not retained")
-    return sandbox
 
 
 def _verify_factory_recovery_target(
@@ -6486,6 +6489,7 @@ def _verify_factory_recovery_target(
     repo_slug: str,
     base: str,
     command_runner: Runner,
+    repair_ownership: bool = True,
 ) -> Path:
     from ..tracker.urls import issue_urls_equal
 
@@ -6518,7 +6522,7 @@ def _verify_factory_recovery_target(
                                          or retained.run_id == epic_run_id(retained.issue_id))):
         raise WorklinkError("retained factory session is missing")
     sandbox = Path(retained.sandbox)
-    from .worker_client import worklink_checkout_root, factory_checkout_for_path
+    from .worker_client import WorkerClient, worklink_checkout_root, factory_checkout_for_path
 
     binding = factory_checkout_for_path(sandbox)
     if (sandbox.is_relative_to(worklink_checkout_root()) or retained.opencode_session_id is not None
@@ -6532,7 +6536,14 @@ def _verify_factory_recovery_target(
         or sandbox != binding[0] / ".factory-sandboxes" / retained.run_id
     ):
         raise WorklinkError("factory recovery sandbox is outside the recorded worker checkout")
-    if not sandbox.is_absolute() or not sandbox.is_dir() or sandbox.is_symlink():
+    if binding is not None:
+        # The caller holds the issue resource lock. Repair only after verified
+        # retirement; a possibly live driver gets a read-only Git owner check.
+        checkout, issue_id, attempt = binding
+        WorkerClient.for_factory_checkout(checkout, issue_id=issue_id, attempt=attempt).ensure_factory_sandbox_owner(
+            sandbox, repair=repair_ownership and factory_process_is_verified_dead(retained),
+        )
+    elif not sandbox.is_absolute() or not sandbox.is_dir() or sandbox.is_symlink():
         raise WorklinkError("retained factory sandbox is unavailable")
     _verify_factory_checkout(
         sandbox,
@@ -6551,9 +6562,7 @@ def _factory_git_runner(controller_runner: Runner) -> Runner:
 
     def run(
         args: Sequence[str] | str,
-        cwd: Path | None = None,
-        *,
-        text: bool = True,
+        *positional: Any,
         **kwargs: Any,
     ) -> subprocess.CompletedProcess:
         if len(args) >= 3 and list(args[:2]) == ["git", "-C"]:
@@ -6563,16 +6572,17 @@ def _factory_git_runner(controller_runner: Runner) -> Runner:
                 boundary = root.parent.stat(follow_symlinks=False)
                 if boundary.st_uid != get_identities().mimir_uid or not stat.S_ISDIR(boundary.st_mode):
                     raise WorklinkError("factory checkout boundary is not controller-owned")
-                # Initial clone setup still belongs to the controller. After
-                # exposure, even read-only Git commands use the worker executor.
-                if stat.S_IMODE(boundary.st_mode) != 0o2700:
+                # Only the private outer clone belongs to the controller.
+                # Never fall back to controller Git for a nested run sandbox.
+                if Path(args[2]) != root or stat.S_IMODE(boundary.st_mode) != 0o2700:
                     result = run_factory_control(root, args, env=_control_environment())
+                    text = kwargs.get("text", True)
                     return subprocess.CompletedProcess(
                         args, result.returncode,
                         result.stdout.decode() if text else result.stdout,
                         result.stderr.decode() if text else result.stderr,
                     )
-        return controller_runner(args, cwd=cwd, text=text, **kwargs)
+        return controller_runner(args, *positional, **kwargs)
 
     return run
 

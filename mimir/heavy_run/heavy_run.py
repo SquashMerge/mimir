@@ -1,11 +1,13 @@
 """Portable directory lease implementation; public entry point is heavy_run.sh.
 
-v2 (2026-11-21): two slots and two tiers.
+The main pool (v2, 2026-11-21) has two slots.
 
 * ``MIMIR_HEAVY_TIER=medium`` holds ONE slot. Two medium jobs can run at once.
   Use it for verification, builds and tests whose timing is not being measured.
-* ``MIMIR_HEAVY_TIER=large`` (the default) holds BOTH slots, so it runs alone.
+* ``MIMIR_HEAVY_TIER=large`` (the default) holds BOTH main slots.
   Use it for measurements and anything that needs a quiet machine.
+* ``MIMIR_HEAVY_TIER=small`` has its own ``<file>.small.lease*`` slots and
+  ``<file>.small.queue/``. Older helpers only look at the main-pool names.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -44,14 +46,17 @@ fails mid-release leaves the lease held until stale-breaking clears it.
 """
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
+import errno
 import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,6 +67,7 @@ import uuid
 _pending_signal: int | None = None
 
 TIERS = ("medium", "large")
+SMALL_CAP_EXIT = 125
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -524,6 +530,195 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
         time.sleep(min(interval, 0.1))
 
 
+def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat) -> None:
+    stale = max(stale, 3 * interval)
+    base += ".small"
+    leases = [Lease(Path(f"{base}.lease{number if number > 1 else ''}").absolute(), stale)
+              for number in range(1, slots + 1)]
+    for lease in leases:
+        _sweep_retired(lease.path)
+    queue = Queue(base, stale)
+    ticket, tfd = queue.enqueue()
+    hb.held[ticket] = tfd
+    _hold(tfd, "small", "ticket", interval)
+    _report("queued")
+    next_beat = time.monotonic() + interval
+    while True:
+        _check_signal()
+        if time.monotonic() >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+        if queue.at_head(ticket):
+            for number, lease in enumerate(leases, 1):
+                fd = lease.try_take()
+                if fd is None:
+                    continue
+                hb.held[lease.path] = fd
+                _hold(fd, "small", f"slot{number}", interval)
+                try:
+                    _release(ticket, hb.held.pop(ticket))
+                finally:
+                    os.close(tfd)
+                return
+        time.sleep(min(interval, 0.1))
+
+
+def _uses_xdist(args: list[str]) -> bool:
+    xdist_options = {
+        "-d", "-f", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir",
+        "--rsyncignore", "--maxprocesses", "--max-worker-restart", "--maxschedchunk",
+        "--loadscopes-reorder", "--no-loadscopes-reorder", "--testrunuid", "--looponfail",
+    }
+    return any(arg.startswith(("-n", "-pxdist")) or arg.split("=", 1)[0] in xdist_options
+               or (arg == "-p" and value.split(".", 1)[0] == "xdist")
+               for arg, value in zip(args, args[1:] + [""]))
+
+
+def _small_environment(command: list[str]) -> dict[str, str]:
+    addopts = os.environ.get("PYTEST_ADDOPTS", "")
+    inherited_xdist = _uses_xdist(shlex.split(addopts))
+    for index, token in enumerate(command):
+        if Path(token).name in ("pytest", "py.test"):
+            if inherited_xdist or _uses_xdist(command[index + 1:]):
+                raise ValueError("small lane refuses pytest -n/xdist arguments; rerun as medium")
+            break
+    if inherited_xdist:
+        # A non-pytest payload (e.g. lint) can still run. Its subprocesses
+        # must not inherit the parallel defaults.
+        addopts = ""
+    return {
+        **os.environ, "MIMIR_HEAVY_LOCK_HELD": "1",
+        "CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4", "UV_CONCURRENT_BUILDS": "4",
+        # The repository's pytest config defaults to -n auto. Clear config
+        # addopts and disable xdist for pytest subprocesses as well.
+        "PYTEST_ADDOPTS": f"{addopts} -o addopts= -p no:xdist",
+    }
+
+
+def _small_cgroup() -> Path | None:
+    """Create a four-CPU cgroup under an available delegated parent."""
+    if sys.platform != "linux":
+        return None
+    try:
+        membership = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    root = Path("/sys/fs/cgroup")
+    delegated = os.environ.get("MIMIR_HEAVY_SMALL_CGROUP")
+    for entry in membership:
+        _, controllers, group = entry.split(":", 2)
+        relative = Path(group.lstrip("/"))
+        if ".." in relative.parts and (controllers or not delegated):
+            continue  # Membership is outside this mount's cgroup namespace.
+        if not controllers:  # cgroup v2
+            parents = (Path(delegated) if delegated else root / relative,)
+            limits = {"cpu.max": "400000 100000"}
+        elif "cpu" in controllers.split(","):  # cgroup v1
+            parents = tuple(root / mount / relative for mount in ("cpu", "cpu,cpuacct", "cpuacct,cpu"))
+            limits = {"cpu.cfs_period_us": "100000", "cpu.cfs_quota_us": "400000"}
+        else:
+            continue
+        for parent in parents:
+            path = parent / f"mimir-small-{uuid.uuid4().hex}"
+            try:
+                path.mkdir()
+            except OSError:
+                continue
+            try:
+                for name, value in limits.items():
+                    _write_cgroup(path / name, value)
+            except OSError:
+                _remove_cgroup(path)
+            else:
+                return path
+    return None
+
+
+def _write_cgroup(path: Path, value: str) -> None:
+    # A missing controller knob must trigger fallback, not create a regular file.
+    with open(os.open(path, os.O_WRONLY), "w") as control:
+        control.write(value)
+
+
+def _small_child(cgroup: Path | None) -> None:
+    # Popen invokes this in the single-threaded helper's child, before exec
+    # and before the command can spawn descendants outside the quota.
+    os.nice(10)
+    if cgroup is not None:
+        try:
+            _write_cgroup(cgroup / "cgroup.procs", str(os.getpid()))
+        except OSError:
+            pass  # The host does not permit migration into the group.
+
+
+def _remove_cgroup(path: Path) -> None:
+    # SIGKILL and exit accounting can still be in flight for descendants.
+    for _ in range(10):
+        try:
+            path.rmdir()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                break
+        time.sleep(0.01)
+    print(f"heavy_run: could not remove small-lane cgroup {str(path)!r}", file=sys.stderr)
+
+
+def _signal_small_group(pgid: int, signum: int) -> bool:
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        # macOS can return EPERM for a group containing only zombies.
+        return False
+    return True
+
+
+def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> None:
+    if not _signal_small_group(pgid, signal.SIGTERM):
+        return
+    deadline = time.monotonic() + grace
+    next_beat = time.monotonic() + interval
+    # Keep the group leader unreaped until SIGKILL, even if it exits on TERM.
+    # Grandchildren may still be running, and the group ID must not be reused.
+    while (remaining := deadline - time.monotonic()) > 0 and _pending_signal is None:
+        time.sleep(min(remaining, interval, 0.1))
+        if time.monotonic() >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+
+
+def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
+                    cap_killed: bool) -> None:
+    path = base + ".metrics"
+    line = (json.dumps({"time": time.time(), "tier": tier, "wait_s": wait_s,
+                        "run_s": run_s, "cap_killed": cap_killed}) + "\n").encode()
+    try:
+        # Participants may use different uids and restrictive umasks. One
+        # append write per record keeps concurrent writers from interleaving.
+        previous = os.umask(0)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                         | os.O_NONBLOCK, 0o666)
+        finally:
+            os.umask(previous)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "metrics must be a regular file")
+            if os.write(fd, line) != len(line):
+                raise OSError(errno.EIO, "short metrics write")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"heavy_run: metrics append failed for {path!r} (errno={exc.errno})",
+              file=sys.stderr)
+
+
 def _report(event: str) -> None:
     # Opt-in private controller pipe; never interpreted from worker stdout.
     if os.environ.get("MIMIR_HEAVY_REPORT_FD"):
@@ -569,55 +764,100 @@ def _relay_run(command: list[str]) -> int:
 
 
 def run(command: list[str]) -> int:
-    if os.environ.get("WORKLINK_LEASE_SOCKET"):
-        return _relay_run(command)
-    base = os.environ["MIMIR_HEAVY_LOCK_FILE"]
     tier = os.environ.get("MIMIR_HEAVY_TIER", "large") or "large"
-    if tier not in TIERS:
-        raise ValueError("MIMIR_HEAVY_TIER must be medium or large")
+    small = tier == "small"
+    if os.environ.get("WORKLINK_LEASE_SOCKET"):
+        if small:
+            raise ValueError("Worklink lease relay does not support the small lane")
+        return _relay_run(command)
+    base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
+            else os.environ["MIMIR_HEAVY_LOCK_FILE"])
+    if small:
+        cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
+        grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
+        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "1"))
+        if slots < 1:
+            raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
+        env = _small_environment(command)
+    elif tier in TIERS:
+        env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
+    else:
+        raise ValueError("MIMIR_HEAVY_TIER must be small, medium or large")
     stale = _seconds("MIMIR_HEAVY_STALE_SECONDS", "600")
     interval = _seconds("MIMIR_HEAVY_HEARTBEAT_SECONDS", "1")
     if interval >= stale:
         raise ValueError("heartbeat interval must be less than stale threshold")
     # Probe actual mkdir permission even when an existing lease means waiting.
-    with tempfile.TemporaryDirectory(prefix=".heavy-probe-",
-                                     dir=Path(base + ".lease").absolute().parent):
-        pass
+    if base or not small:
+        with tempfile.TemporaryDirectory(prefix=".heavy-probe-",
+                                         dir=Path(base + ".lease").absolute().parent):
+            pass
 
     hb = Heartbeat()
     child: subprocess.Popen | None = None
     handled = {signal.SIGINT, signal.SIGTERM}
     for sig in handled:
         signal.signal(sig, _interrupt)
+    queued = time.monotonic()
+    acquired = started = None
+    cap_killed = False
+    cgroup = None
     try:
-        _acquire(base, tier, stale, interval, hb)
-        _report("acquired")
+        if base or not small:
+            if small:
+                _acquire_small(base, slots, stale, interval, hb)
+            else:
+                _acquire(base, tier, stale, interval, hb)
+            acquired = time.monotonic()
+            _report("acquired")
         _check_signal()
-        child = subprocess.Popen(command, start_new_session=True,
-                                 env={**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"})
+        if small:
+            cgroup = _small_cgroup()
+            started = time.monotonic()
+            child = subprocess.Popen(command, start_new_session=True, env=env,
+                                     preexec_fn=partial(_small_child, cgroup))
+            deadline = started + cap
+        else:
+            started = time.monotonic()
+            child = subprocess.Popen(command, start_new_session=True, env=env)
         next_heartbeat = time.monotonic() + interval
         while True:
             _check_signal()
+            wait = min(interval, 0.1)
+            if small:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    cap_killed = True
+                    _small_grace(child.pid, grace, interval, hb)
+                    return SMALL_CAP_EXIT
+                wait = min(wait, remaining)
             try:
-                status = child.wait(timeout=min(interval, 0.1))
+                status = child.wait(timeout=wait)
                 return status if status >= 0 else 128 - status
             except subprocess.TimeoutExpired:
-                if time.monotonic() >= next_heartbeat and child.poll() is None:
+                # For small jobs leave the leader unreaped on the cap path.
+                if time.monotonic() >= next_heartbeat and (small or child.poll() is None):
                     hb.beat()
                     next_heartbeat = time.monotonic() + interval
     except Interrupted as exc:
         return 128 + exc.signum
     finally:
+        finished = time.monotonic()
         # Repeated termination must not interrupt kill/wait/release ordering.
         for sig in handled:
             signal.signal(sig, signal.SIG_IGN)
         if child is not None:
             # Also clean up descendants left behind by an exited group leader.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if small:
+                _signal_small_group(child.pid, signal.SIGKILL)
+            else:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             child.wait()
+        if cgroup is not None:
+            _remove_cgroup(cgroup)
         # Release in reverse acquisition order: slot 2, then slot 1.
         for path in sorted(hb.held, key=lambda p: p.name, reverse=True):
             fd = hb.held[path]
@@ -625,11 +865,19 @@ def run(command: list[str]) -> int:
                 _release(path, fd)
             finally:
                 os.close(fd)
+        if base:
+            wait_s = (acquired if acquired is not None else finished) - queued
+            run_s = finished - started if child is not None else None
+            _append_metrics(base, tier, wait_s, run_s, cap_killed)
+        if cap_killed:
+            print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
+                  "a killed cargo/nextest run may leave the target dir inconsistent: "
+                  "`cargo clean -p <pkg>` if you see link errors", file=sys.stderr)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(run(sys.argv[1:]))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"heavy_run: cannot use configured lease: {exc}", file=sys.stderr)
         sys.exit(1)
