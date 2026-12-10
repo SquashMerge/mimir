@@ -22,6 +22,8 @@ import pytest
 from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "heavy_run.sh"
+SMALL_SCRIPT = SCRIPT.with_name("heavy-small.sh")
+REPORT_SCRIPT = SCRIPT.with_name("heavy-run-report.py")
 TIMEOUT_HELPER = Path(__file__).with_name("heavy_timeout.py")
 
 
@@ -60,9 +62,10 @@ def _lease(tmp_path: Path) -> Path:
     return tmp_path / "heavy.lock.lease"
 
 
-def _run(tmp_path: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([shutil.which("sh"), str(SCRIPT), *args], env=_env(tmp_path, **extra),
-                          capture_output=True, text=True, timeout=90)
+def _run(tmp_path: Path, *args: str, script: Path = SCRIPT,
+         **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([shutil.which("sh"), str(script), *args],
+                          env=_env(tmp_path, **extra), capture_output=True, text=True, timeout=90)
 
 
 def _wait(predicate, seconds: float = 15) -> None:
@@ -76,8 +79,8 @@ def _wait(predicate, seconds: float = 15) -> None:
 def start(tmp_path: Path):
     children = []
 
-    def launch(*args: str, **extra: str):
-        child = subprocess.Popen(["sh", str(SCRIPT), *args], env=_env(tmp_path, **extra),
+    def launch(*args: str, script: Path = SCRIPT, **extra: str):
+        child = subprocess.Popen(["sh", str(script), *args], env=_env(tmp_path, **extra),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         children.append(child)
         return child
@@ -1398,7 +1401,7 @@ def test_helper_source_parses_at_the_python39_floor() -> None:
     ast.parse(SCRIPT.with_suffix(".py").read_text(), feature_version=(3, 9))
 
 
-@pytest.mark.parametrize("tier", ["medium", "large"])
+@pytest.mark.parametrize("tier", ["medium", "large", "small"])
 def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
     # Regression: Path.stat(follow_symlinks=...) is 3.10+. Under the system 3.9 the
     # helper ran its command, then raised in _release and left the lease held.
@@ -1413,4 +1416,327 @@ def test_acquire_run_release_under_python39(tmp_path: Path, tier: str) -> None:
     assert not _slot(tmp_path, "lease").exists() and not _slot(tmp_path, "lease2").exists()
     queue = _slot(tmp_path, "queue")
     assert not queue.exists() or not any(queue.iterdir())
+    small_queue = _slot(tmp_path, "small.queue")
+    assert not small_queue.exists() or not any(small_queue.iterdir())
+    assert not _slot(tmp_path, "small.lease").exists()
     assert not list(tmp_path.glob("*.retired-*"))
+
+
+def _tickets(queue: Path) -> list[Path]:
+    return sorted(path for path in queue.glob("*") if path.name.isdigit())
+
+
+def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
+    first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
+    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT)
+    _wait(first_in.exists)
+    assert _slot(tmp_path, "small.lease").is_dir()
+    assert not _slot(tmp_path, "queue").exists()
+    assert not _slot(tmp_path, "lease2").exists()
+    # A v1 helper takes this exact directory and knows nothing about the small lane.
+    module = _helper()
+    legacy = module.Lease(_lease(tmp_path), 600)
+    fd = legacy.try_take()
+    assert fd is not None, "a small job took the v1/main slot"
+    try:
+        module._release(legacy.path, fd)
+    finally:
+        os.close(fd)
+
+    large_in, large_go = tmp_path / "large-in", tmp_path / "large-go"
+    large = start(sys.executable, "-c", _marking_payload(large_in, large_go))
+    _wait(large_in.exists)
+    assert _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
+    medium_in = tmp_path / "medium-in"
+    medium = start("touch", str(medium_in), MIMIR_HEAVY_TIER="medium")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 1)
+
+    next_in = tmp_path / "next-in"
+    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
+    first_go.touch()
+    _wait(next_in.exists)
+    assert large.poll() is None and not medium_in.exists()
+    large_go.touch()
+    for child in (small, next_small, large, medium):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert medium_in.exists()
+
+
+def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
+    queue = _slot(tmp_path, "small.queue")
+    children = []
+    entered = [tmp_path / f"in-{i}" for i in range(3)]
+    release = [tmp_path / f"release-{i}" for i in range(3)]
+    children.append(start(sys.executable, "-c", _marking_payload(entered[0], release[0]),
+                          script=SMALL_SCRIPT))
+    _wait(entered[0].exists)
+    for i in (1, 2):
+        children.append(start(sys.executable, "-c", _marking_payload(entered[i], release[i]),
+                              script=SMALL_SCRIPT))
+        _wait(lambda: len(_tickets(queue)) == i)
+    ticket_beat = _tickets(queue)[0] / "heartbeat"
+    _wait(lambda: ticket_beat.exists() and int(ticket_beat.read_text()) >= 3)
+    assert not any(path.exists() for path in entered[1:])
+    assert not any(_slot(tmp_path, name).exists() for name in ("lease", "lease2", "queue"))
+    for i in (0, 1):
+        release[i].touch()
+        _wait(entered[i + 1].exists)
+        assert not any(path.exists() for path in entered[i + 2:])
+    release[2].touch()
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert not _tickets(queue)
+
+
+def test_small_slot_count_is_configurable(tmp_path: Path, start) -> None:
+    release = tmp_path / "release"
+    children = [start(sys.executable, "-c", _marking_payload(tmp_path / f"in-{i}", release),
+                      script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="2") for i in range(3)]
+    _wait(lambda: sum(path.exists() for path in tmp_path.glob("in-*")) == 2)
+    _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
+    assert _slot(tmp_path, "small.lease2").is_dir()
+    release.touch()
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert len(list(tmp_path.glob("in-*"))) == 3
+
+
+def test_small_cap_terms_then_kills_group_but_leaves_identical_command_alive(
+        tmp_path: Path, start) -> None:
+    grandchild = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: print('grandchild got TERM', flush=True))\n"
+        "print('grandchild ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    payload = (
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "if 'UNRELATED' in os.environ:\n"
+        "    print('unrelated ready', flush=True)\n"
+        "else:\n"
+        "    Path(sys.argv[1]).write_text(str(os.getpgrp()))\n"
+        f"    subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        "time.sleep(60)\n"
+    )
+    # A separate group with the exact same argv detects pattern matching.
+    group_id = tmp_path / "unique-command"
+    command = [sys.executable, "-c", payload, str(group_id)]
+    unrelated = subprocess.Popen(command, env={**os.environ, "UNRELATED": "1"},
+                                 start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        assert unrelated.stdout.readline().strip() == "unrelated ready"
+        holder = start(*command, script=SMALL_SCRIPT,
+                       MIMIR_HEAVY_SMALL_MAX_S="1.5", MIMIR_HEAVY_SMALL_GRACE_S="0.3")
+        # The grandchild keeps stdout open even after the leader exits on TERM.
+        # EOF within this guard proves the TERM-resistant grandchild was killed.
+        try:
+            assert holder.wait(timeout=12) == 125
+            assert unrelated.poll() is None, "cap signalled an unrelated process with identical argv"
+            out, err = holder.communicate(timeout=12)
+        except (AssertionError, subprocess.TimeoutExpired):
+            if group_id.exists():
+                try:
+                    os.killpg(int(group_id.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+        assert out.splitlines() == ["grandchild ready", "grandchild got TERM"]
+        assert err.strip() == (
+            "small-lane cap exceeded after 1.5 s; rerun as medium; "
+            "a killed cargo/nextest run may leave the target dir inconsistent: "
+            "`cargo clean -p <pkg>` if you see link errors"
+        )
+        assert not _slot(tmp_path, "small.lease").exists()
+        record = json.loads(_slot(tmp_path, "metrics").read_text())
+        assert record["cap_killed"] is True
+        assert record["run_s"] >= 1.8  # The full grace is measured after the cap.
+    finally:
+        unrelated.kill()
+        unrelated.communicate(timeout=10)
+
+
+def test_unleased_small_still_enforces_cap(tmp_path: Path) -> None:
+    result = _run(tmp_path, "sleep", "2", script=SMALL_SCRIPT, MIMIR_HEAVY_LOCK_FILE="",
+                  MIMIR_HEAVY_TIMEOUT_TOOL="/absent", MIMIR_HEAVY_SMALL_MAX_S="0.1",
+                  MIMIR_HEAVY_SMALL_GRACE_S="0.1")
+    assert result.returncode == 125, result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.parametrize("args,addopts", [
+    (["-n", "2"], ""), (["-nauto"], ""), (["--numprocesses=2"], ""),
+    (["--dist", "load"], ""), (["--tx=popen"], ""), ([], "-n auto"),
+    (["-p", "xdist.plugin"], ""), (["-pxdist"], ""),
+])
+def test_small_refuses_xdist_before_running(
+        tmp_path: Path, args: list[str], addopts: str) -> None:
+    pytest_script = tmp_path / "pytest"
+    pytest_script.write_text("print('unexpectedly ran')\n")
+    result = _run(tmp_path, sys.executable, str(pytest_script), *args, script=SMALL_SCRIPT,
+                  PYTEST_ADDOPTS=addopts)
+    assert result.returncode != 0 and "small lane refuses pytest -n/xdist" in result.stderr
+    assert result.stdout == ""
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> None:
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\naddopts = -n auto\n")
+    selection = tmp_path / "test_serial.py"
+    selection.write_text(
+        "import os\n"
+        "def test_small_limits(pytestconfig):\n"
+        "    assert pytestconfig.pluginmanager.is_blocked('xdist')\n"
+        "    for name in ('CARGO_BUILD_JOBS', 'NEXTEST_TEST_THREADS', 'UV_CONCURRENT_BUILDS'):\n"
+        "        assert os.environ[name] == '4'\n"
+        "    assert os.getpriority(os.PRIO_PROCESS, 0) == min(19, "
+        + str(os.getpriority(os.PRIO_PROCESS, 0) + 10) + ")\n"
+    )
+    result = _run(tmp_path, sys.executable, "-m", "pytest", "-c", str(config), "-q", str(selection),
+                  script=SMALL_SCRIPT, CARGO_BUILD_JOBS="32", NEXTEST_TEST_THREADS="32",
+                  UV_CONCURRENT_BUILDS="32", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    assert result.returncode == 0 and "1 passed" in result.stdout, result
+
+
+def test_small_non_pytest_job_can_run_with_ambient_xdist_defaults(tmp_path: Path) -> None:
+    result = _run(tmp_path, sys.executable, "-c", "import os; print(os.environ['PYTEST_ADDOPTS'])",
+                  script=SMALL_SCRIPT, PYTEST_ADDOPTS="-n auto")
+    assert result.returncode == 0 and result.stdout.strip() == "-o addopts= -p no:xdist"
+
+
+@pytest.mark.parametrize("name,value", [
+    ("MIMIR_HEAVY_SMALL_SLOTS", "0"), ("MIMIR_HEAVY_SMALL_MAX_S", "nan"),
+    ("MIMIR_HEAVY_SMALL_MAX_S", "0"), ("MIMIR_HEAVY_SMALL_GRACE_S", "inf"),
+])
+def test_invalid_small_settings_fail_closed(tmp_path: Path, name: str, value: str) -> None:
+    result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')", script=SMALL_SCRIPT,
+                  **{name: value})
+    assert result.returncode != 0 and name in result.stderr
+    assert result.stdout == "" and not _slot(tmp_path, "small.queue").exists()
+
+
+def test_small_does_not_use_unsupported_worklink_relay(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    monkeypatch.setenv("WORKLINK_LEASE_SOCKET", str(tmp_path / "never-contact"))
+    monkeypatch.setenv("MIMIR_HEAVY_TIER", "small")
+    monkeypatch.setattr(module, "_relay_run", lambda command: pytest.fail("relayed a small job"))
+    with pytest.raises(ValueError, match="relay does not support the small lane"):
+        module.run(["true"])
+
+
+def test_nested_small_wrapper_skips_relay_and_reacquisition(tmp_path: Path) -> None:
+    result = _run(tmp_path, "sh", "-c", "echo nested", script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_LOCK_HELD="1", WORKLINK_LEASE_SOCKET=str(tmp_path / "absent"),
+                  MIMIR_HEAVY_TIMEOUT_TOOL="/absent")
+    assert result.returncode == 0 and result.stdout.strip() == "nested", result
+    assert not _slot(tmp_path, "small.queue").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_configures_quota_and_enrolls_child(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    read_text = Path.read_text
+    mkdir = Path.mkdir
+
+    def publish_controls(path, *args, **kwargs):
+        mkdir(path, *args, **kwargs)
+        if path.parent == tmp_path:
+            (path / "cpu.max").touch()
+            (path / "cgroup.procs").touch()
+
+    monkeypatch.setattr(Path, "mkdir", publish_controls)
+    monkeypatch.setattr(Path, "read_text", lambda path: (
+        "0::/test\n" if path == Path("/proc/self/cgroup") else read_text(path)
+    ))
+    monkeypatch.setenv("MIMIR_HEAVY_SMALL_CGROUP", str(tmp_path))
+    group = module._small_cgroup()
+    assert group.parent == tmp_path and (group / "cpu.max").read_text() == "400000 100000"
+    monkeypatch.setattr(module.os, "nice", lambda value: None)
+    module._small_child(group)
+    assert (group / "cgroup.procs").read_text() == str(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_missing_quota_controller_falls_back(tmp_path: Path, monkeypatch) -> None:
+    module = _helper()
+    parent = tmp_path / "delegated"
+    parent.mkdir()
+    monkeypatch.setattr(Path, "read_text", lambda path: "0::/test\n")
+    monkeypatch.setenv("MIMIR_HEAVY_SMALL_CGROUP", str(parent))
+    assert module._small_cgroup() is None
+    assert not list(parent.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup controls")
+def test_small_does_not_use_cgroup_membership_outside_mount(monkeypatch) -> None:
+    module = _helper()
+    monkeypatch.delenv("MIMIR_HEAVY_SMALL_CGROUP", raising=False)
+    monkeypatch.setattr(Path, "read_text", lambda path: "0::/../../outside-mount\n")
+    monkeypatch.setattr(Path, "mkdir", lambda path: pytest.fail("tried to use cgroup outside mount"))
+    assert module._small_cgroup() is None
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_small_group_permission_error_is_only_ignored_on_macos(monkeypatch, platform: str) -> None:
+    module = _helper()
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+
+    def refused(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(module.os, "killpg", refused)
+    if platform == "darwin":
+        assert not module._signal_small_group(42, signal.SIGKILL)
+    else:
+        with pytest.raises(PermissionError):
+            module._signal_small_group(42, signal.SIGKILL)
+
+
+def test_metrics_appended_by_all_tiers_and_reported(tmp_path: Path, start) -> None:
+    children = [start("true", MIMIR_HEAVY_TIER=tier) for tier in ("small", "medium", "large")]
+    for child in children:
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    metrics = _slot(tmp_path, "metrics")
+    records = [json.loads(line) for line in metrics.read_text().splitlines()]
+    assert stat.S_IMODE(metrics.stat().st_mode) == 0o666
+    assert sorted(record["tier"] for record in records) == ["large", "medium", "small"]
+    for record in records:
+        assert record["wait_s"] >= 0 and record["run_s"] > 0 and record["cap_killed"] is False
+    with metrics.open("a") as output:
+        output.write(json.dumps({"tier": "small", "time": time.time(), "wait_s": 42,
+                                 "run_s": 901, "cap_killed": True}) + "\n")
+    report = subprocess.run([sys.executable, str(REPORT_SCRIPT), "--days", "7",
+                             str(tmp_path / "heavy.lock")], text=True, capture_output=True, timeout=10)
+    assert report.returncode == 0, report.stderr
+    assert "small: 2 jobs, p95 wait 42.00s, p95 run 901.00s" in report.stdout
+    assert "medium: 1 jobs, p95 wait" in report.stdout
+    assert "large: 1 jobs, p95 wait" in report.stdout
+    assert "small cap-hit rate: 1/2 (50.0%)" in report.stdout
+
+
+def test_metrics_never_follow_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "untouched"
+    target.write_text("keep\n")
+    metrics = _slot(tmp_path, "metrics")
+    metrics.symlink_to(target)
+    result = _run(tmp_path, "true")
+    assert result.returncode == 0 and "metrics append failed" in result.stderr
+    assert target.read_text() == "keep\n"
+
+
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_metrics_never_write_to_a_fifo(tmp_path: Path, with_reader: bool) -> None:
+    metrics = _slot(tmp_path, "metrics")
+    os.mkfifo(metrics)
+    reader = os.open(metrics, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+    try:
+        result = subprocess.run([sys.executable, str(SCRIPT.with_suffix(".py")), "true"],
+                                env=_env(tmp_path), text=True, capture_output=True, timeout=10)
+        assert result.returncode == 0 and "metrics append failed" in result.stderr
+        if reader is not None:
+            assert os.read(reader, 1) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
