@@ -630,7 +630,9 @@ def test_requested_only_preserves_own_pr_feedback(monkeypatch, tmp_path, capsys)
                        comment=True)
     assert [e["event_type"] for e in events] == ["issue_comment"]
     assert events[0]["author"] == BOT
-    assert "push the fixes to the PR branch" in events[0]["prompt"]
+    prompt = events[0]["prompt"]
+    assert "Goal: resolve actionable feedback" in prompt
+    assert "the authorized repair is published with `repo_commit` and `repo_push`" in prompt
 
 
 def test_requested_only_preserves_own_pr_ci_remediation(monkeypatch, tmp_path, capsys):
