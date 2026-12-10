@@ -286,6 +286,31 @@ def test_draft_becoming_ready_reviews_same_head(monkeypatch, tmp_path, capsys):
     assert event["event_type"] == "pr_opened"
 
 
+@pytest.mark.parametrize("ci_finishes", [True, False], ids=["ci-completes", "ready-timeout"])
+def test_draft_time_does_not_count_toward_ci_wait(monkeypatch, tmp_path, capsys, ci_finishes):
+    pr = dict(_pr(), draft=True)
+
+    def tick(now, check_state="in_progress"):
+        return _drive(monkeypatch, tmp_path, capsys, mode="all", pr=pr,
+                      now=now, check_state=check_state)[0]
+
+    assert tick(FIRST_POLL) == []
+    assert tick("2026-10-27T19:00:00Z") == []
+    assert tick("2026-10-27T19:45:00Z") == []
+
+    pr["draft"] = False
+    assert tick("2026-10-27T20:00:00Z") == []
+    if ci_finishes:
+        event, = tick("2026-10-27T20:15:00Z", "completed")
+        assert "CI has completed on this head" in event["prompt"]
+    else:
+        assert tick("2026-10-27T20:59:59Z") == []
+        event, = tick("2026-10-27T21:00:00Z")
+        assert "CI is incomplete on this head after waiting one hour" in event["prompt"]
+    assert event["event_type"] == "pr_opened"
+    assert event["head_sha"] == pr["head"]["sha"]
+
+
 @pytest.mark.parametrize("review_head", ["new", "previous-head"])
 def test_existing_review_only_baselines_its_own_head(monkeypatch, tmp_path, capsys, review_head):
     review = {"state": "COMMENTED", "commit_id": review_head, "user": {"login": BOT},
