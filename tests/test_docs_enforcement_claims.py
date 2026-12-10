@@ -1,4 +1,6 @@
-"""No shipped surface may claim a provider is incompatible with enforcement.
+"""Keep shipped enforcement claims and repository test guidance accurate.
+
+No shipped surface may claim a provider is incompatible with enforcement.
 
 Every provider supports ``MIMIR_ACCESS_CONTROL_ENFORCED``. The ``claude-code:``
 startup refusal was removed when #910 plumbed the per-turn ``AuthContext`` across
@@ -19,6 +21,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
 
@@ -92,3 +96,48 @@ def test_the_scan_actually_covers_the_surfaces_that_regressed():
         "README.md",                     # authorization paragraph
     ):
         assert required in covered, f"scan no longer covers {required}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "heading"),
+    [
+        ("AGENTS.md", "## Factory runs: targeted acceptance tests only"),
+        ("CLAUDE.md", "## Factory runs: targeted acceptance tests only"),
+        ("CONTRIBUTING.md", "### Heavy-run rule"),
+    ],
+)
+def test_factory_test_guidance_requires_direct_focused_pytest(filename: str, heading: str):
+    text = (_ROOT / filename).read_text(encoding="utf-8")
+    _, found, rest = text.partition(f"\n{heading}\n")
+    assert found, f"{filename} is missing {heading}"
+    section = re.split(r"^#{1,6} ", rest, maxsplit=1, flags=re.MULTILINE)[0]
+    prose = " ".join(section.split())
+
+    assert (
+        "Factory test plans and slice commands must use direct focused pytest commands, "
+        "without `scripts/heavy_run.sh` or `-n`." in prose
+    ), f"{filename}: require direct pytest in factory plans and slice commands"
+    assert (
+        "This exception to the heavy-run rule applies to factory acceptance "
+        "commands as written in plans and slices." in prose
+    ), f"{filename}: keep the explicit factory exception to the heavy-run rule"
+    assert (
+        "Run the approved commands exactly as written. When the host's pytest guard "
+        "admits a command through the heavy-run lease, that is host admission of the "
+        "same command, consistent with this rule." in prose
+    ), f"{filename}: distinguish host lease admission from rewriting the command"
+    assert (
+        "```bash\n"
+        "uv run env PYTEST_ADDOPTS='' pytest -o addopts='' -q tests/test_docs_enforcement_claims.py\n"
+        "```" in section
+    ), f"{filename}: show a direct focused pytest command with xdist options cleared"
+
+
+@pytest.mark.parametrize("filename", ["AGENTS.md", "CONTRIBUTING.md"])
+def test_heavy_run_rule_includes_worklink_builders(filename: str) -> None:
+    prose = " ".join((_ROOT / filename).read_text(encoding="utf-8").split())
+    assert (
+        "All contributors, including Worklink builders, must run the whole suite, any "
+        "`-n`/xdist run, loops, timing-sensitive runs, and other heavy commands (Docker, "
+        "builds) through `scripts/heavy_run.sh`." in prose
+    ), f"{filename}: apply the general heavy-run rule to all contributors"
