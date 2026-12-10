@@ -256,7 +256,9 @@ def test_factory_ownership_rpc_refuses_invalid_contract(monkeypatch, defect):
         worker_exec._handle_factory_sandbox_ownership(None, request, [0] if defect == "unexpected-fd" else [])
 
 
-@pytest.mark.parametrize("operation", ["session_rearm", "session_release_quiescent", "session_resume"])
+@pytest.mark.parametrize(
+    "operation", ["session_rearm", "session_release", "session_release_quiescent", "session_resume"],
+)
 @pytest.mark.parametrize("stale_side", ["executor", "controller"])
 def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
     operation: str, stale_side: str, monkeypatch: pytest.MonkeyPatch,
@@ -269,6 +271,8 @@ def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
         "path": "/unused/checkout", "generation": "test-generation",
         "opencode_session_id": "ses_retained",
     }
+    if operation == "session_release":
+        request["confirm_quiescent"] = True
     boundary_calls = []
 
     def checkout_boundary():
@@ -289,16 +293,25 @@ def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
             client.close()
             executor.close()
 
+    def assert_refusal(message: str) -> None:
+        response = exchange()
+        if operation in {"session_release", "session_release_quiescent"}:
+            assert response == {"session_failure": {
+                "operation": operation, "error_type": "RuntimeError", "message": message,
+            }}
+        else:
+            assert response == {"id": None, "error": message}
+
     # The same exact-shape request reaches checkout admission with matching
     # identities, so a malformed request cannot make this refusal test pass.
-    assert exchange()["error"] == "test checkout boundary reached"
+    assert_refusal("test checkout boundary reached")
     assert boundary_calls == [operation]
     boundary_calls.clear()
     if stale_side == "executor":
         monkeypatch.setattr(worker_exec, "EXECUTOR_PROTOCOL_IDENTITY", old_identity)
     else:
         request["executor_identity"] = old_identity
-    assert exchange() == {"id": None, "error": worker_client.STALE_EXECUTOR_DIAGNOSTIC}
+    assert_refusal(worker_client.STALE_EXECUTOR_DIAGNOSTIC)
     assert boundary_calls == []
 
 
