@@ -56,7 +56,8 @@ def test_issue_updates_dedupe_without_turns_and_pr_still_emits(monkeypatch, tmp_
     monkeypatch.delenv("MIMIR_OPERATOR_ALERT_CHANNEL", raising=False)
     poller._save_cursor({"last_checked": since, "github_outsider_issues": {repo: ["358"]}})
 
-    for expected in (1, 0, 1):
+    monkeypatch.setattr(poller, "_head_ci_state", lambda *args: "completed")
+    for index, expected in enumerate((1, 0, 1)):
         poller.main()
         records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         notices = [row for row in records if row.get("signal") == "github_issue_notice"]
@@ -71,7 +72,7 @@ def test_issue_updates_dedupe_without_turns_and_pr_still_emits(monkeypatch, tmp_
             }
             assert "github_issue_notice" not in EXTENSION.rules
             assert "github_issue_notice" not in EXTENSION.renderers
-        assert any(row.get("event_type") == "pr_opened" for row in records)
+        assert any(row.get("event_type") == "pr_opened" for row in records) == (index == 0)
         if expected == 0:
             issue["updated_at"] = "2026-10-27T01:00:00Z"
     assert "github_outsider_issues" not in json.loads(poller.CURSOR_FILE.read_text())

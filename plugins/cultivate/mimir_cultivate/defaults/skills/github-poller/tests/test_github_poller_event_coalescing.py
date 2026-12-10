@@ -5,6 +5,8 @@ import pytest
 
 from github_poller_test_support import poller
 
+pytestmark = pytest.mark.usefixtures("completed_review_ci")
+
 
 SINCE = "2026-06-28T15:45:00Z"
 CREATED = "2026-06-28T15:55:30Z"
@@ -383,123 +385,7 @@ def test_current_head_review_suppresses_review_comment_pass(
     assert captured_emits == []
 
 
-def test_synchronize_coalesces_review_request_and_preserves_retry_state(
-    monkeypatch: pytest.MonkeyPatch,
-    captured_emits: list[dict],
-) -> None:
-    def first_poll_api(endpoint: str, token: str):
-        if endpoint.startswith("repos/o/r/pulls?state=open"):
-            return [_pr(42, "new-sha", requested_reviewers=["mimir-carreira"])]
-        if "compare/old-sha...new-sha" in endpoint:
-            return None
-        if endpoint == "repos/o/r/pulls/42/reviews":
-            return []
-        raise AssertionError(endpoint)
-
-    monkeypatch.setattr(poller, "_gh_api", first_poll_api)
-    review_needed: set[str] = set()
-
-    count, new_heads, new_rr = poller._check_pr_pushes(
-        "o/r",
-        token="t",
-        me="mimir-carreira",
-        pr_heads={"42": "old-sha"},
-        pr_review_requests={},
-        review_needed_pr_numbers=review_needed,
-    )
-
-    assert count == 1
-    assert [event["event_type"] for event in captured_emits] == ["pr_synchronize"]
-    assert new_heads == {"42": "new-sha"}
-    assert new_rr == {"42": 1}
-
-    captured_emits.clear()
-
-    def second_poll_api(endpoint: str, token: str):
-        if endpoint.startswith("repos/o/r/pulls?state=open"):
-            return [_pr(42, "new-sha", requested_reviewers=["mimir-carreira"])]
-        if endpoint == "repos/o/r/pulls/42/reviews":
-            return []
-        if endpoint == "repos/o/r/issues/42/timeline?per_page=100":
-            return [{
-                "event": "review_requested", "created_at": CREATED,
-                "requested_reviewer": {"login": "mimir-carreira"},
-            }]
-        raise AssertionError(endpoint)
-
-    monkeypatch.setattr(poller, "_gh_api", second_poll_api)
-    count, _, new_rr = poller._check_pr_pushes(
-        "o/r",
-        token="t",
-        me="mimir-carreira",
-        pr_heads=new_heads,
-        pr_review_requests=new_rr,
-        review_needed_pr_numbers=set(),
-    )
-
-    assert count == 1
-    assert [event["event_type"] for event in captured_emits] == [
-        "pr_review_requested"
-    ]
-    assert captured_emits[0]["attempt"] == 2
-    assert captured_emits[0]["review_request_at"] == CREATED
-    assert captured_emits[0]["recovery_key"] == poller._review_recovery_key(
-        captured_emits[0], "mimir-carreira",
-    )
-    assert new_rr == {"42": 2}
-
-
-@pytest.mark.parametrize(
-    ("prior_attempts", "expected_attempts"),
-    [
-        (0, 1),
-        (1, 2),
-        (
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS - 1,
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS,
-        ),
-        (
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS,
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS,
-        ),
-        (
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1,
-            poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1,
-        ),
-    ],
-)
-def test_synchronize_consumes_one_review_request_attempt_without_duplicate(
-    monkeypatch: pytest.MonkeyPatch,
-    captured_emits: list[dict],
-    prior_attempts: int,
-    expected_attempts: int,
-) -> None:
-    def fake_api(endpoint: str, token: str):
-        if endpoint.startswith("repos/o/r/pulls?state=open"):
-            return [_pr(42, "new-sha", requested_reviewers=["mimir-carreira"])]
-        if "compare/old-sha...new-sha" in endpoint:
-            return None
-        if endpoint == "repos/o/r/pulls/42/reviews":
-            return []
-        raise AssertionError(endpoint)
-
-    monkeypatch.setattr(poller, "_gh_api", fake_api)
-
-    count, _, new_rr = poller._check_pr_pushes(
-        "o/r",
-        token="t",
-        me="mimir-carreira",
-        pr_heads={"42": "old-sha"},
-        pr_review_requests={"42": prior_attempts} if prior_attempts else {},
-        review_needed_pr_numbers=set(),
-    )
-
-    assert count == 1
-    assert [event["event_type"] for event in captured_emits] == ["pr_synchronize"]
-    assert new_rr == {"42": expected_attempts}
-
-
-def test_main_threads_one_per_repo_coalescing_set_and_persists_retry(
+def test_main_threads_one_per_repo_coalescing_set_and_persists_review(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
@@ -514,7 +400,6 @@ def test_main_threads_one_per_repo_coalescing_set_and_persists_retry(
         lambda: {
             "last_checked": SINCE,
             "pr_heads": {"o/r": {"42": "old-sha"}},
-            "pr_review_requests": {"o/r": {}},
         },
     )
     monkeypatch.setattr(poller, "_save_cursor", lambda cursor: saved.append(cursor))
@@ -566,4 +451,4 @@ def test_main_threads_one_per_repo_coalescing_set_and_persists_retry(
     poller.main()
 
     assert [event["event_type"] for event in emitted] == ["pr_synchronize"]
-    assert saved[0]["pr_review_requests"] == {"o/r": {"42": 1}}
+    assert "emitted_at" in saved[0]["pr_review_heads"]["o/r"]["42:new-sha"]
