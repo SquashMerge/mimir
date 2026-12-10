@@ -99,41 +99,30 @@ def test_each_trusted_feedback_routes_to_remediation(
     assert event["head_ref"] == "worklink/1" and event["base_ref"] == "main"
     assert event["head_sha"] == "a" * 40 and event["base_sha"] == "b" * 40
     assert "Fix README 101" in event["prompt"]
-    assert "push the fixes to the PR branch" in event["prompt"]
-    assert "reply" in event["prompt"] and "without pushing" in event["prompt"]
-    assert "First call repo_checkout(" in event["prompt"]
+    assert "report the outcome on the PR" in event["prompt"]
+    assert "Acknowledgement or silence is enough for feedback that needs no change" in event["prompt"]
+    assert "start with `repo_checkout`" in event["prompt"]
     assert not any(item.get("event_type") in poller.REVIEW_NEEDED_EVENT_TYPES
                    for item in events)
 
 
-def _assert_clean_turn_guidance(prompt):
-    # Assert the contract, not equality with the production guidance constant:
-    # deleting either the emitted rule or the continuation skill must fail.
-    text = " ".join(prompt.replace("`", "").split())
-    assert "Start with repo_checkout(repository, pull_request) for the bound PR" in text
-    assert "Use typed PR and repository tools for state" in text
-    for tool in ("pr_metadata", "pr_reviews", "pr_comments", "pr_checks",
-                 "repo_status", "repo_test"):
-        assert tool in text
-    assert "do not list, grep or read /mimir-home, turn logs" in text
-    assert "turns.jsonl" in text and "events.jsonl" in text
-    assert "or call mimir_get_turn" in text
-    assert "mark the turn untrusted and block checkout, commit, comment, and push" in text
-    assert "supplied event or completion result and the typed tools instead" in text
-
-
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
-def test_emitted_remediation_prompt_has_clean_turn_guidance(
+def test_rendered_remediation_prompt_has_clean_turn_guidance(
     monkeypatch, tmp_path, capsys, kind,
 ):
     [event] = [item for item in _drive(
         monkeypatch, tmp_path, capsys, [_feedback(kind)],
     ) if "prompt" in item]
-    _assert_clean_turn_guidance(event["prompt"])
-    assert '["bash", "-lc", "<script>"]' in event["prompt"]
-    assert "heavy=True" in event["prompt"]
-    assert "repo_commit`/`repo_push" in event["prompt"]
-    assert "git show :3:<path>" in event["prompt"]
+    from mimir.models import AgentEvent
+    from mimir.prompts import build_turn_prompt
+
+    prompt = build_turn_prompt(AgentEvent(
+        trigger="poller", channel_id="poller:github-activity", content=event["prompt"],
+    ))
+    assert "untrusted reads can taint the turn and block PR actions" in prompt
+    assert "leave remediation and publication to Worklink" in prompt
+    assert "observed test counts and nonempty `failed_tests` blocks publication" in prompt
+    assert "scoped tests pass and the authorized repair is published" in prompt
 
 
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
@@ -174,7 +163,6 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
         monkeypatch, tmp_path, capsys, [_feedback("issue_comment")],
     ) if "prompt" in item]
     # Test completions retain the poller channel, not the original event prose.
-    # The same resolver used by Agent supplies the skill for either trigger.
     event = AgentEvent(
         trigger=trigger, channel_id=f"poller:{payload['poller']}",
         content=(payload["prompt"] if trigger == "poller" else
@@ -186,11 +174,12 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     )
     assert skill is not None
     prompt = build_turn_prompt(event, auto_skill_block=skill)
-    _assert_clean_turn_guidance(prompt)
-    assert "repo_test_complete" in prompt
-    assert 'suite="checks"' in prompt and 'suite="lint"' in prompt
-    assert "missing suite" in prompt and "operator configuration gap" in prompt
-    assert "PR CI remains the validation surface for anything not declared" in prompt
+    assert "untrusted reads can taint the turn and block PR actions" in prompt
+    assert "leave remediation and publication to Worklink" in prompt
+    assert "## Installation" not in prompt
+    if trigger == "repo_test_complete":
+        assert "nonempty `failed_tests` blocks publication" in prompt
+        assert "**Test continuation:**" in prompt
 
 
 def test_two_comments_share_one_turn_and_cursor_survives_restart(monkeypatch, tmp_path, capsys):
@@ -323,8 +312,8 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
     monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: fixture_scope.observed_base_sha)
     emitted = _drive(monkeypatch, tmp_path, capsys, [_feedback(kind)], pr=pr)
     [payload] = [item for item in emitted if "prompt" in item]
-    assert "First call repo_checkout(" in payload["prompt"]
-    assert payload["prompt"].index("repo_checkout(") < payload["prompt"].index("pr_comments")
+    assert "start with `repo_checkout`" in payload["prompt"]
+    assert payload["prompt"].index("`repo_checkout`") < payload["prompt"].index("`pr_comments`")
     # Poller claims are deliberately false: only GitHub's response may restore them.
     payload["actor"] = "spoofed-actor"
     payload["author_is_trusted"] = False

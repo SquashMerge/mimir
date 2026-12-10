@@ -128,6 +128,7 @@ from .prompts import (
     TurnTimeoutDisplayMiddleware,
     build_system_prompt,
     build_turn_prompt,
+    uses_github_activity_brief,
 )
 from . import prompt_sources
 from .rate_limits import RateLimitStore
@@ -5769,7 +5770,7 @@ class Agent:
                         self._config.home, self._config.plugin_manager.policy,
                     ),
                 ),
-            ),
+            ) if not uses_github_activity_brief(event) else asyncio.sleep(0, result=None),
             saga_query_task
             if saga_query_task is not None
             else asyncio.sleep(0, result=(saga_block, saga_labels)),
@@ -5802,21 +5803,6 @@ class Agent:
         self_state_block = use(self_state_source)
         use_plugins("self_state")
         saga_block, saga_labels = saga_result
-        # Auto-surface the relevant SKILL.md when this turn is on a
-        # ``poller:<name>`` channel — the agent gets the skill's
-        # content inline without needing a ``find-skills`` lookup.
-        # Closes the failure mode where the agent reaches for
-        # ``send_message`` instead of the skill-specific workflow
-        # because it never loaded the matching skill (muninn-mimir
-        # 2026-05-23: a Bluesky reply landed in Discord). Non-poller
-        # turns return None and the prompt is unaffected.
-        # Disk I/O (walk skills dirs + read pollers.json + SKILL.md)
-        # wrapped in to_thread to match the existing pattern in this
-        # function — every other file-touching call here uses
-        # asyncio.to_thread. Consistency note from PR #315 review.
-        # Cost is sub-ms at current skill counts (<20 bundled + a few
-        # operator-installed) but keeps the event loop honest if skill
-        # counts grow or a SKILL.md gets large.
         # chainlink #783: slash-command chat skills resolve only through the
         # injected registry + the server-owned serialized invocation stored in
         # ``event.extra``. Presence of the extra key replaces any poller auto-

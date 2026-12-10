@@ -131,6 +131,29 @@ def _block(content: str) -> PromptBlock:
     )
 
 
+@pytest.mark.parametrize(("trigger", "channel", "uses_brief"), [
+    ("poller", "poller:github-activity", True),
+    ("repo_test_complete", "poller:github-activity", True),
+    ("poller", "poller:some-other-skill", False),
+])
+async def test_github_brief_skips_auto_skill_lookup(tmp_path, monkeypatch, trigger, channel, uses_brief):
+    calls = []
+
+    def find_skill(channel_id, *_args, **_kwargs):
+        calls.append(channel_id)
+        return ("sample", "Full sample skill")
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr("mimir.skill_resolver.find_skill_for_channel", find_skill)
+    agent = _make_agent(tmp_path)
+    event = AgentEvent(trigger=trigger, channel_id=channel, content="Sample event")
+    prompt, _ = await agent._build_turn_prompt(_make_ctx(event), event, saga_block=None)
+
+    assert calls == ([] if uses_brief else [channel])
+    assert ("## GitHub activity brief" in prompt) is uses_brief
+    assert ("Full sample skill" in prompt) is not uses_brief
+
+
 @pytest.mark.parametrize(("timeout", "show_usage"), [(77, True), (77, False), (0, True)])
 async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_path, monkeypatch, timeout, show_usage):
     from unittest.mock import AsyncMock, Mock
