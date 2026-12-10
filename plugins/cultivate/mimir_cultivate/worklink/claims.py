@@ -1340,11 +1340,18 @@ class ChainlinkClaims:
         review_ready: bool,
         attempt: int | None = None,
         reason: str | None = None,
+        incident_fenced: bool = False,
     ) -> None:
         """Move Worklink labels after evidence validation."""
         stopped = status in {"failed", "stopped"} and operator_stop_requested(self.home_path, issue_id, attempt)
+        exhausted = attempt is not None and attempt >= self.max_attempts
+        if incident_fenced and not stopped and not exhausted and self.home_path is not None:
+            from .dispatch_failures import dispatch_failure_state_dir, failure_state_transaction
+
+            with failure_state_transaction(dispatch_failure_state_dir(self.home_path)) as state:
+                state["issues"][str(issue_id)]["label_fenced"] = True
         self._run("issue", "unlabel", str(issue_id), "worklink:in-progress", check=False)
-        self._run("issue", "unlabel", str(issue_id), "worklink:ready", check=False)
+        self._run("issue", "unlabel", str(issue_id), "worklink:ready", check=incident_fenced)
         self._run("issue", "unlabel", str(issue_id), "worklink:review", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:blocked", check=False)
         self._run("issue", "unlabel", str(issue_id), "worklink:failed", check=False)
@@ -1362,7 +1369,7 @@ class ChainlinkClaims:
         if review_ready:
             self._run("issue", "label", str(issue_id), "worklink:review")
             return
-        if status == "blocked" or (attempt is not None and attempt >= self.max_attempts):
+        if incident_fenced or status == "blocked" or exhausted:
             self._run("issue", "label", str(issue_id), "worklink:blocked")
         else:
             self._run("issue", "label", str(issue_id), "worklink:ready")

@@ -132,6 +132,8 @@ async def test_extension_cap_stops_a_real_queued_builder(tmp_path, monkeypatch, 
         assert result.timed_out
         assert 0 < result.lease_extension_s <= 0.2
         assert result.lease_wait_s <= result.run_duration_s
+        assert result.builder_timeout.timeout_cause == "daemon_ceiling"
+        assert result.builder_timeout.lease_wait_uncredited_s > 0
     finally:
         await builder.cleanup(handle)
         occupying.terminate()
@@ -150,6 +152,7 @@ async def test_running_builder_without_queue_still_times_out(tmp_path, monkeypat
         result = await asyncio.wait_for(builder.wait(handle, 1), 3)
         assert result.timed_out
         assert result.lease_wait_s < result.run_duration_s * 0.5
+        assert not result.builder_timeout.lease_driven
     finally:
         await builder.cleanup(handle)
 
@@ -159,6 +162,106 @@ def test_credit_cap_is_minimum_of_configured_timeout_and_four_hours(lease_enviro
         relay = LeaseRelay({**lease_environment, "MIMIR_HEAVY_LOCK_TIMEOUT": timeout})
         relay.total = 20000
         assert relay.credit_s == expected
+
+
+@pytest.mark.asyncio
+async def test_credited_deadline_after_a_completed_wait(lease_environment, monkeypatch):
+    # Own the relay clock and take one snapshot at the deadline. Any ensuing
+    # cancellation time must not become additional lease credit.
+    from mimir_cultivate.worklink import lease_wait
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(lease_wait, "time", clock)
+    relay = LeaseRelay(lease_environment)
+    relay.total = 3.0
+    clock.monotonic = lambda: 8.0
+    with pytest.raises(lease_wait.BuilderDeadlineExceeded) as raised:
+        await relay.wait(asyncio.get_running_loop().create_future(), 5.0)
+    timeout = raised.value.timeout
+    assert timeout == lease_wait.BuilderTimeout("credited_extension", 8.0, 3.0, 0.0)
+    assert not timeout.lease_driven
+
+
+@pytest.mark.asyncio
+async def test_daemon_timeout_survives_unsettled_terminal_observation(tmp_path, lease_environment, monkeypatch):
+    from mimir_cultivate.worklink import lease_wait
+
+    pending = asyncio.Event()
+
+    class Builder(BuilderLeaseCompute):
+        cancel = AsyncMock()
+
+    async def never_observes(*_):
+        await pending.wait()
+
+    async def observe_expires(task, timeout_s):
+        assert timeout_s == 10
+        raise TimeoutError
+
+    build = Builder()
+    build._wait = never_observes
+    handle = LaunchHandle("opencode_daemon", "ses_owned", opencode_session_id="ses_owned")
+    relay = LeaseRelay(lease_environment)
+    relay.started -= 2
+    build._lease_relays = {handle.identifier: (relay, 1)}
+    monkeypatch.setattr(lease_wait.asyncio, "wait_for", observe_expires)
+    result = await build.wait(handle, 1)
+    assert result.handle == handle
+    assert result.timed_out and result.builder_timeout.timeout_cause == "base_budget"
+    build.cancel.assert_awaited_once_with(handle)
+
+
+@pytest.mark.asyncio
+async def test_daemon_reported_ceiling_remains_distinct_from_controller_budget(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink.backends.base import SessionError, SessionOutcome, SessionRequest
+    from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
+
+    monkeypatch.setattr("mimir_cultivate.worklink.compute._heavy_lock_environment", lambda: {})
+    handle = LaunchHandle("opencode_daemon", "ses_owned", opencode_session_id="ses_owned")
+    client = SimpleNamespace(
+        session_create=AsyncMock(return_value=handle), session_release=AsyncMock(),
+        session_observe=AsyncMock(return_value=SessionOutcome(
+            "ses_owned", "incomplete", "verified", SessionError("timeout", "daemon deadline exceeded"),
+        )),
+    )
+    backend = OpenCodeDaemonComputeBackend(client=client)
+    builder = replace(spec(tmp_path), session_request=SessionRequest(
+        "leaf", {"providerID": "unit", "id": "unit"}, "build",
+    ))
+    await backend.launch(builder)
+    try:
+        result = await backend.wait(handle, builder.timeout_s)
+        assert result.timed_out
+        assert result.builder_timeout.timeout_cause == "daemon_ceiling"
+        assert result.builder_timeout.elapsed_s > 0
+        assert not result.builder_timeout.lease_driven
+    finally:
+        await backend.cleanup(handle)
+
+
+@pytest.mark.asyncio
+async def test_daemon_ceiling_snapshots_queue_before_cleanup(lease_environment, monkeypatch):
+    from mimir_cultivate.worklink import lease_wait
+    from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(lease_wait, "time", clock)
+    relay = LeaseRelay(lease_environment)
+    relay.queued_since = 1.0
+    clock.monotonic = lambda: 12.0
+
+    async def cancel(_):
+        clock.monotonic = lambda: 35.0
+        relay._stop_wait()
+
+    handle = LaunchHandle("opencode_daemon", "ses_owned", opencode_session_id="ses_owned")
+    backend = OpenCodeDaemonComputeBackend(client=SimpleNamespace(session_cancel=cancel))
+    backend._lease_relays = {handle.identifier: (relay, 100)}
+    backend._deadlines[handle.identifier] = asyncio.get_running_loop().time() - 1
+
+    result = await backend.wait(handle, 100)
+    assert result.builder_timeout == lease_wait.BuilderTimeout("daemon_ceiling", 12, 10, 1)
+    assert relay.wait_s == 34
 
 
 @pytest.mark.asyncio

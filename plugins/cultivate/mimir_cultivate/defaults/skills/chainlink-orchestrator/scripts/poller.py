@@ -51,6 +51,7 @@ from mimir_cultivate.worklink.autonomy import factory_max_concurrent
 from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults
 from mimir_cultivate.worklink.claims import ChainlinkClaims, WORKLINK_EPIC_LABEL, scope_active_worklink_lock_ids
 from mimir_cultivate.worklink.continuation import consume_worklink_budget_continuations
+from mimir_cultivate.worklink.control import operator_stop_requested, reconcile_leaf_incident_labels
 from mimir_cultivate.worklink.dispatch_failures import (
     POLLER_NAME,
     MERGE_RETRY_PASSES,
@@ -605,16 +606,20 @@ def _deliver_failure_alerts(
     """Offer prompt alerts; receipts are observed on a later poller tick."""
     def still_pending(state, alert):
         entry = state["issues"].get(str(alert["issue_id"]))
-        return (
-            isinstance(entry, dict)
-            and entry.get("active") is True
-            and entry.get("signature") == alert["error_signature"]
-            and entry.get("occurrence_id") == alert["failure_occurrence_id"]
-            and alert["error_signature"] not in (entry.get("notified_signatures") or [])
+        if (not isinstance(entry, dict) or entry.get("active") is not True
+                or entry.get("signature") != alert["error_signature"]
+                or entry.get("occurrence_id") != alert["failure_occurrence_id"]):
+            return False
+        interval = alert.get("reminder_interval")
+        if interval is None:
+            return alert["error_signature"] not in (entry.get("notified_signatures") or [])
+        return entry.get("pending_reminder") == interval and not operator_stop_requested(
+            state_dir.parent.parent.parent, int(alert["issue_id"]), entry.get("attempt"),
         )
 
-    emitted = False
+    emitted_initial_alert = False
     for alert in alerts:
+        interval = alert.get("reminder_interval")
         delivery_key = str(alert.get("delivery_key") or (
             f"worklink-run-failure:{alert['issue_id']}:"
             f"{alert['error_signature']}:{alert['failure_occurrence_id']}"
@@ -631,16 +636,17 @@ def _deliver_failure_alerts(
                     return False
                 alert["delivery_key"] = delivery_key
                 _emit(alert)
-                emitted = True
+                emitted_initial_alert |= interval is None
         if delivered:
             mark_failure_notified(
                 state_dir,
                 int(alert["issue_id"]),
                 str(alert["error_signature"]),
                 alert["failure_occurrence_id"],
+                **({"reminder_interval": interval} if interval is not None else {}),
             )
 
-    return not emitted
+    return not emitted_initial_alert
 
 
 def main() -> int:
@@ -688,7 +694,13 @@ def main() -> int:
         _emit({"signal": "worklink_lock_reconciliation_degraded", "reason": str(exc)})
     # Detached workers and this reader must resolve the ledger from the same trusted home.
     try:
-        backed_off_ids, alerts = pending_failure_alerts(state_dir)
+        reminder_ids = reconcile_leaf_incident_labels(
+            home, claims.runner, claims.chainlink_bin, should_stop=tick_budget.hard_exhausted,
+            event_logger=claims.event_logger,
+        )
+        backed_off_ids, alerts = pending_failure_alerts(
+            state_dir, **({"reminder_issue_ids": reminder_ids} if reminder_ids else {}),
+        )
         alerts_acknowledged = _deliver_failure_alerts(state_dir, alerts, tick_budget)
         _deliver_factory_transitions(state_dir, tick_budget)
     except OSError as exc:

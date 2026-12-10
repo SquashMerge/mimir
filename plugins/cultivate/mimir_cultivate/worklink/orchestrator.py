@@ -45,6 +45,7 @@ from .backends.opencode import OpenCodeBackend
 from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
     ComputeLaunchError,
+    ComputeBackend,
     ComputeResult,
     LaunchHandle,
     LocalSubprocessComputeBackend,
@@ -104,6 +105,7 @@ from .preserved import (
     attempt_numbers, load_dispatch_spec, preserve_attempt, preserve_retained_attempt,
     preserved_line, prior_attempts_section, prune_preserved, record_dispatch_spec, spec_text,
 )
+from .lease_wait import BuilderDeadlineExceeded, BuilderTimeout
 from .backends.feature_factory import (
     FACTORY_PUBLISHING_IDENTITY_ENV,
     FactoryStatus,
@@ -1525,7 +1527,13 @@ class WorklinkRunner:
         spec = None
         retain_session = False
         session_handle = None
+        builder_timeout = None
         try:
+            from .dispatch_failures import dispatch_failure_state_dir, prior_builder_lease_hold
+
+            prior_hold = prior_builder_lease_hold(
+                dispatch_failure_state_dir(self.home), issue.issue_id, record.attempt,
+            ) if autonomous else {}
             lease = _create_backend_checkout(
                 self.repo,
                 issue_id=issue.issue_id,
@@ -1536,6 +1544,7 @@ class WorklinkRunner:
                 event_logger=_log_event,
                 runner=_list_runner(runner),
                 worker_eligible=worker_uid_drop,
+                resume_from_attempt=prior_hold["attempt"] if prior_hold.get("preserved_ref") else None,
             )
             if worker_uid_drop:
                 # Leaf builds run as the worklink uid through the root executor,
@@ -1640,7 +1649,7 @@ class WorklinkRunner:
                     configured_model=spec.backend_config.get("configured_model"),
                 )
             async def invoke_backend() -> ComputeResult:
-                nonlocal spec, retain_session, session_handle
+                nonlocal spec, retain_session, session_handle, builder_timeout
                 handle = None
                 try:
                     try:
@@ -1690,6 +1699,7 @@ class WorklinkRunner:
                         claims=claims,
                         record=record,
                     )
+                    builder_timeout = observed.builder_timeout
                     _persist_leaf_retirement(self.home, issue.issue_id, handle, observed)
                     return observed
                 except ComputeLaunchError as exc:
@@ -1790,15 +1800,24 @@ class WorklinkRunner:
             transition_applied = False
             transition_error = None
             from .compute import ComputeCleanupError
+            from .dispatch_failures import terminal_error
+
             if isinstance(exc, ComputeCleanupError):
                 retain_session = True
                 session_handle = exc.handle
+                builder_timeout = exc.builder_timeout or builder_timeout
+            if isinstance(exc, BuilderDeadlineExceeded):
+                builder_timeout = exc.timeout
+            failure_error = f"{builder_timeout}; {terminal_error(exc)}" if builder_timeout and not isinstance(
+                exc, BuilderDeadlineExceeded
+            ) else exc
             exception_evidence = None
-            if execution.retained_state == "opencode_session":
+            if execution.retained_state == "opencode_session" or builder_timeout is not None:
                 exception_evidence = _write_session_failure(
                     self.home, issue.issue_id, record.attempt, selected_name,
-                    lease.branch if lease else "", str(lease.path) if lease else "", session_handle, exc)
-            preserve_reason = str(exc)
+                    lease.branch if lease else "", str(lease.path) if lease else "", session_handle,
+                    failure_error, builder_timeout=builder_timeout)
+            preserve_reason = str(failure_error)
             terminal_release.retain_for_recovery = True
             try:
                 deferred_comment = None
@@ -1824,7 +1843,8 @@ class WorklinkRunner:
                         home=self.home,
                         issue_id=issue.issue_id,
                         attempt=record.attempt,
-                        error=exc,
+                        error=failure_error,
+                        builder_timeout=builder_timeout,
                         exit_status=1,
                         autonomous=autonomous,
                         preserved_ref=lease.branch if lease else None,
@@ -1848,7 +1868,8 @@ class WorklinkRunner:
                     status=failure_status,
                     review_ready=False,
                     attempt=None if base_fetch_deferred else record.budget_attempt or record.attempt,
-                    reason=None if base_fetch_deferred else str(exc),
+                    reason=None if base_fetch_deferred else preserve_reason,
+                    incident_fenced=bool(incident and incident.get("active")),
                 )
                 transition_applied = True
                 terminal_release.label_transition_applied = True
@@ -1869,7 +1890,7 @@ class WorklinkRunner:
                 status=failure_status,
                 review_ready=False,
                 pr_url=None,
-                reason=str(exc),
+                reason=preserve_reason,
                 transition_applied=transition_applied,
                 error=transition_error,
             )
@@ -1877,7 +1898,7 @@ class WorklinkRunner:
                 issue.issue_id,
                 record.attempt,
                 failure_status,
-                reason=str(exc),
+                reason=preserve_reason,
                 checkout=lease.path if lease else None,
                 branch=lease.branch if lease else None,
                 evidence_path=exception_evidence,
@@ -2035,7 +2056,79 @@ class WorklinkRunner:
                 )
         except Exception as exc:  # noqa: BLE001 - never blocks the transition
             _log_event("worklink_preservation_failed", issue_id=lease.issue_id,
-                       attempt=lease.attempt, error=str(exc))
+                attempt=lease.attempt, error=str(exc))
+
+    async def _release_builder_lease_timeout(
+        self, issue: IssueContext, claims: ChainlinkClaims, claim: ClaimRecord,
+        lease: CheckoutLease, publication: ControllerGitPublication | None, runner: Runner,
+        config: WorklinkConfig, backend: str, started: datetime, result: ComputeResult,
+        timeout: BuilderTimeout, terminal_release: _TerminalClaimRelease,
+    ) -> WorklinkRunResult | None:
+        from .claims import LEASE_WAIT_PREFIX
+        from .dispatch_failures import dispatch_failure_state_dir, error_signature, prior_builder_lease_hold
+        from .preserved import load_preservation_state, preserved_ref
+
+        issue_id, attempt = issue.issue_id, claim.attempt
+        state_dir = dispatch_failure_state_dir(self.home)
+        # Durations are evidence, not identity: the same deadline on auto-resume
+        # must escalate even if the lease was held for a different duration.
+        signature = error_signature(f"builder lease wait timeout:{timeout.timeout_cause}")
+        if prior_builder_lease_hold(state_dir, issue_id, attempt).get("signature") == signature:
+            return None
+        hold = ShutdownAbortRecord(
+            issue_id=issue_id, attempt=attempt, agent_id=claim.agent_id,
+            claimed_at=claim.claimed_at, aborted_at=datetime.now(UTC),
+        )
+        marker = LEASE_WAIT_PREFIX + hold.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)
+        history = claims._issue_comments(issue_id, strict=True)
+        # Also honor the existing finite allowance across different signatures.
+        if claims.attempts_used([*history, marker]) >= claims.attempts_used(history):
+            return None
+
+        evidence = WorklinkEvidence(
+            issue=issue_id, attempt=attempt, backend=backend, branch=lease.branch, checkout=str(lease.path),
+            started_at=started.astimezone(UTC).isoformat(), finished_at=datetime.now(UTC).isoformat(),
+            files_changed=[], diff_stat="", commands=[], tests=None, pr_url=None,
+            status="lease_wait", diff_observed=False, failure_reason=str(timeout),
+            builder_lease_wait_s=result.lease_wait_s, builder_lease_extension_s=result.lease_extension_s,
+            builder_elapsed_s=timeout.elapsed_s,
+            opencode_session_id=result.handle.opencode_session_id if result.handle is not None else None,
+            **asdict(timeout),
+        )
+        evidence_path = _write_evidence(self.home, evidence, review_ready=False)
+        await asyncio.to_thread(
+            self._preserve_unpublished_attempt, claims, lease, publication, str(timeout), runner,
+            config.defaults.preserved_attempts_keep,
+        )
+        snapshot_status = load_preservation_state(self.home, issue_id, attempt).get("status")
+        if snapshot_status not in {"preserved", "empty"}:
+            # A retry may not discard work that could not be snapshotted.
+            return None
+        ref = preserved_ref(issue_id, attempt) if snapshot_status == "preserved" else None
+        terminal_release.retain_for_recovery = True
+        claims._run("issue", "comment", str(issue_id), marker
+                    + f"\nWORKLINK_EVIDENCE issue={issue_id} attempt={attempt}"
+                    + f" status=lease_wait evidence={evidence_path}")
+        _record_run_failure(
+            home=self.home, issue_id=issue_id, attempt=attempt, error=str(timeout),
+            exit_status=result.exit_code or 124, autonomous=False, preserved_ref=ref,
+            failure_kind="lease_wait_timeout", builder_timeout=timeout, lease_signature=signature,
+        )
+        claims.transition_issue(issue_id, status="lease_wait", review_ready=False)
+        terminal_release.label_transition_applied = True
+        terminal_release.retain_for_recovery = False
+        if not terminal_release():
+            return WorklinkRunResult(
+                issue_id, attempt, "failed", reason="lease wait claim release unconfirmed",
+                evidence_path=evidence_path, checkout=lease.path, branch=lease.branch,
+            )
+        _log_event("worklink_lease_wait_timeout", issue_id=issue_id, attempt=attempt,
+                   lease_wait_s=result.lease_wait_s, extension_s=result.lease_extension_s,
+                   **asdict(timeout), attempt_consumed=False)
+        return WorklinkRunResult(
+            issue_id, attempt, "lease_wait", evidence_path=evidence_path,
+            checkout=lease.path, branch=lease.branch, preserved_ref=ref,
+        )
 
     async def _finalize(
         self,
@@ -2078,7 +2171,9 @@ class WorklinkRunner:
         )
         selected_name = backend.name
         current_session_handle = compute_result.handle
-        if compute_result.exit_code != 0 and operator_stop_requested(self.home, issue.issue_id, attempt):
+        if (compute_result.exit_code != 0 or compute_result.timed_out) and operator_stop_requested(
+            self.home, issue.issue_id, attempt,
+        ):
             reason = "stopped by operator"
             evidence = WorklinkEvidence(
                 issue=issue.issue_id, attempt=attempt, backend=selected_name,
@@ -2126,68 +2221,11 @@ class WorklinkRunner:
                 extension_s=compute_result.lease_extension_s,
                 elapsed_s=compute_result.run_duration_s,
             )
-        if (compute_result.timed_out and compute_result.run_duration_s > 0
-                and compute_result.lease_wait_s >= compute_result.run_duration_s * 0.5):
-            from .claims import LEASE_WAIT_PREFIX
-            from .dispatch_failures import record_lease_wait_backoff, dispatch_failure_state_dir
-            hold = ShutdownAbortRecord(
-                issue_id=issue.issue_id, attempt=attempt, agent_id=claim_record.agent_id,
-                claimed_at=claim_record.claimed_at, aborted_at=datetime.now(UTC),
-            )
-            marker = LEASE_WAIT_PREFIX + hold.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)
-            history = claims._issue_comments(issue.issue_id, strict=True)
-            # History accounting owns the finite allowance. Persist credit before
-            # releasing; saturated releases take the ordinary incident path.
-            if claims.attempts_used([*history, marker]) < claims.attempts_used(history):
-                evidence = WorklinkEvidence(
-                    issue=issue.issue_id, attempt=attempt, backend=selected_name,
-                    branch=lease.branch, checkout=str(lease.path),
-                    started_at=started.astimezone(UTC).isoformat(),
-                    finished_at=datetime.now(UTC).isoformat(), files_changed=[],
-                    diff_stat="", commands=[], tests=None, pr_url=None,
-                    status="lease_wait", diff_observed=False,
-                    failure_reason="builder deadline dominated by heavy lease queueing",
-                    builder_lease_wait_s=compute_result.lease_wait_s,
-                    builder_lease_extension_s=compute_result.lease_extension_s,
-                    builder_elapsed_s=compute_result.run_duration_s,
-                )
-                evidence_path = _write_evidence(self.home, evidence, review_ready=False)
-                record_lease_wait_backoff(dispatch_failure_state_dir(self.home), issue.issue_id, attempt)
-                claims._run("issue", "comment", str(issue.issue_id), marker
-                            + f"\nWORKLINK_EVIDENCE issue={issue.issue_id} attempt={attempt}"
-                            + f" status=lease_wait evidence={evidence_path}")
-                claims.transition_issue(issue.issue_id, status="lease_wait", review_ready=False)
-                terminal_release.label_transition_applied = True
-                terminal_release.retain_for_recovery = False
-                if not terminal_release():
-                    return WorklinkRunResult(
-                        issue.issue_id, attempt, "failed",
-                        reason="lease wait claim release unconfirmed",
-                        evidence_path=evidence_path, checkout=lease.path, branch=lease.branch,
-                    )
-                _log_event("worklink_lease_wait_timeout", issue_id=issue.issue_id, attempt=attempt,
-                           lease_wait_s=compute_result.lease_wait_s,
-                           extension_s=compute_result.lease_extension_s,
-                           elapsed_s=compute_result.run_duration_s, attempt_consumed=False)
-                return WorklinkRunResult(issue.issue_id, attempt, "lease_wait",
-                                         evidence_path=evidence_path, checkout=lease.path,
-                                         branch=lease.branch)
-        if compute_result.timed_out:
-            # The deadline owns the outcome, even if the worker exited zero or
-            # printed another status before its terminal result was collected.
-            raw = replace(
-                raw,
-                exit_code=raw.exit_code or 124,
-                backend_status="timeout",
-                error=f"Worklink worker timed out (timeout_s={spec.timeout_s:g})",
-                blocked_reason=None,
-                output_overflow=False,
-            )
         from .completion import LEAF_BACKENDS
         # One bounded same-attempt continuation, on the existing checkout. A
         # second early exit can publish only a draft, never consume CI green as
         # proof that the builder finished.
-        if (ci_resume is None and selected_name in LEAF_BACKENDS
+        if (ci_resume is None and not compute_result.timed_out and selected_name in LEAF_BACKENDS
                 and raw.backend_status == "success" and raw.exit_code == 0
                 and not raw.builder_complete):
             continuation_order = replace(order, prompt=(
@@ -2211,6 +2249,7 @@ class WorklinkRunner:
                                 "pass_env": spec.backend_config.get("pass_env", ())},
             )
             handle = None
+            continuation_result = None
             _log_event("worklink_builder_continuation", issue_id=issue.issue_id, attempt=attempt,
                        reason=raw.incomplete_reason)
             try:
@@ -2236,21 +2275,27 @@ class WorklinkRunner:
                     repo_url=spec.repo_url, test_command=test_cmd, started_at=started,
                     test_env=spec.backend_config.get("test_env", {}),
                 )
-                compute_result = await compute.wait(handle, continuation_spec.timeout_s)
-                _persist_leaf_retirement(self.home, issue.issue_id, handle, compute_result)
+                continuation_result = await compute.wait(handle, continuation_spec.timeout_s)
+                _persist_leaf_retirement(self.home, issue.issue_id, handle, continuation_result)
             finally:
                 if handle is not None:
-                    if handle.substrate == "opencode_daemon":
-                        await compute.cancel(handle)
-                    await compute.cleanup(handle)
+                    await _cleanup_leaf_compute(compute, handle, continuation_result)
                     if on_session_state is not None:
                         on_session_state(handle, False)
+            compute_result = continuation_result
             raw = await backend.interpret(continuation_order, compute_result)
             spec = continuation_spec
-            if compute_result.timed_out:
-                raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
-                              error=f"Worklink worker timed out (timeout_s={spec.timeout_s:g})",
-                              blocked_reason=None, output_overflow=False)
+        builder_timeout = _builder_timeout(compute_result, started)
+        if builder_timeout is not None:
+            raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
+                          error=str(builder_timeout), blocked_reason=None, output_overflow=False)
+            if builder_timeout.lease_driven:
+                release = await self._release_builder_lease_timeout(
+                    issue, claims, claim_record, lease, publication, runner, config,
+                    selected_name, started, compute_result, builder_timeout, terminal_release,
+                )
+                if release is not None:
+                    return release
         executor_tests: TestResult | None = None
         if executor_report_dir is not None:
             executor_tests = read_pytest_result(test_cmd or "", executor_report_dir)
@@ -2350,7 +2395,8 @@ class WorklinkRunner:
                 observed.evidence, opencode_session_id=raw.opencode_session_id,
                 builder_lease_wait_s=compute_result.lease_wait_s,
                 builder_lease_extension_s=compute_result.lease_extension_s,
-                builder_elapsed_s=compute_result.run_duration_s))
+                builder_elapsed_s=compute_result.run_duration_s,
+                **(asdict(builder_timeout) if builder_timeout is not None else {})))
             if reclaim_error is not None:
                 return _publication_failed_validation(
                     observed, step="checkout reclaim", error=reclaim_error,
@@ -2684,6 +2730,8 @@ class WorklinkRunner:
                         **repair_spec.backend_config, "test_env": spec.backend_config.get("test_env", {}),
                     })
                     handle = None
+                    repair_result = None
+                    repair_started = datetime.now(UTC)
                     try:
                         try:
                             handle = await compute.launch(repair_spec)
@@ -2710,9 +2758,7 @@ class WorklinkRunner:
                         _persist_leaf_retirement(self.home, issue.issue_id, handle, repair_result)
                     finally:
                         if handle is not None:
-                            if handle.substrate == "opencode_daemon":
-                                await compute.cancel(handle)
-                            await compute.cleanup(handle)
+                            await _cleanup_leaf_compute(compute, handle, repair_result)
                             if on_session_state is not None:
                                 on_session_state(handle, False)
                     raw = await backend.interpret(repair_order, repair_result)
@@ -2721,6 +2767,13 @@ class WorklinkRunner:
                     if operator_stop_requested(self.home, issue.issue_id, attempt):
                         ci_reason = "stopped by operator"
                         break
+                    compute_result = repair_result
+                    builder_timeout = _builder_timeout(repair_result, repair_started)
+                    if builder_timeout is not None:
+                        # Keep the existing draft's publication fence. A repair
+                        # timeout must never schedule a second PR for this leaf.
+                        raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
+                                      error=str(builder_timeout), blocked_reason=None, output_overflow=False)
                     executor_failed = raw.exit_code != 0
                     backend_reported_failure = raw.backend_status not in {"success", "blocked"}
                     spec = repair_spec
@@ -2927,6 +2980,7 @@ class WorklinkRunner:
                     autonomous=autonomous or quota_failure,
                     preserved_ref=lease.branch,
                     work_path=str(lease.path),
+                    builder_timeout=builder_timeout,
                 )
                 if incident is not None and incident.get("failure_kind") == "quota_exhausted":
                     # The marker forgives this exact claim; the ledger bounds the
@@ -2967,6 +3021,7 @@ class WorklinkRunner:
                     review_ready=validation.review_ready,
                     attempt=None if quota_hold else claim_record.budget_attempt or attempt,
                     reason=transition_reason,
+                    incident_fenced=bool(transition_status in {"failed", "quota_hold"} and incident_owner.incident),
                 )
             except Exception as exc:
                 transition_error = str(exc)
@@ -3431,7 +3486,10 @@ class WorklinkRunner:
                                          reason="session quiescence unverified; recovery retained")
             return None
 
-        def fence_failure(reason: BaseException | str, *, exit_status: int | None = 1) -> None:
+        def fence_failure(
+            reason: BaseException | str, *, exit_status: int | None = 1,
+            builder_timeout: BuilderTimeout | None = None,
+        ) -> None:
             try:
                 incident_owner.record(
                     producer="reattach",
@@ -3443,6 +3501,7 @@ class WorklinkRunner:
                     autonomous=autonomous,
                     preserved_ref=state.branch or None,
                     work_path=state.checkout or None,
+                    builder_timeout=builder_timeout,
                 )
             except OSError as write_exc:
                 incident_owner.bind(write_exc)
@@ -3480,7 +3539,8 @@ class WorklinkRunner:
                                          reason="terminal evidence unavailable; session recovery retained")
             fence_failure(reason)
             claims.transition_issue(issue_id, status="failed", review_ready=False,
-                                    attempt=state.attempt, reason=reason)
+                                    attempt=state.attempt, reason=reason,
+                                    incident_fenced=bool(incident_owner.incident))
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = False
             terminal_release()
@@ -3528,6 +3588,7 @@ class WorklinkRunner:
                 review_ready=False,
                 attempt=state.attempt,
                 reason=reason,
+                incident_fenced=bool(incident_owner.incident),
             )
             terminal_release.label_transition_applied = True
             terminal_release.retain_for_recovery = state.opencode_session_id is not None and not cleanup_verified
@@ -3560,7 +3621,8 @@ class WorklinkRunner:
                 evidence = _write_session_failure(self.home, issue_id, state.attempt, state.backend,
                                                   state.branch, state.checkout, session_handle, RuntimeError(reason))
                 claims.transition_issue(issue_id, status="failed", review_ready=False,
-                                        attempt=state.attempt, reason=reason)
+                                         attempt=state.attempt, reason=reason,
+                                         incident_fenced=bool(incident_owner.incident))
                 terminal_release.label_transition_applied = True
                 terminal_release.retain_for_recovery = False
                 terminal_release()
@@ -3796,6 +3858,7 @@ class WorklinkRunner:
                         repo_url=state.repo_url, test_command=test_cmd, started_at=started,
                         test_env=state.test_env)
                 retain_session = retained
+            compute_result = None
             try:
                 compute_result = await _heartbeat_while(
                     compute.wait(handle, config.defaults.timeout_s),
@@ -3803,9 +3866,7 @@ class WorklinkRunner:
                     record=claim_record,
                 )
             finally:
-                if retain_session:
-                    await compute.cancel(handle)
-                await compute.cleanup(handle)
+                await _cleanup_leaf_compute(compute, handle, compute_result)
                 retain_session = False
             if _reattach_worker_lost(compute_result):
                 # Broker/substrate can no longer produce the result (e.g. it also
@@ -3824,6 +3885,7 @@ class WorklinkRunner:
                     review_ready=False,
                     attempt=state.attempt,
                     reason="reattach: worker lost after controller restart",
+                    incident_fenced=bool(incident_owner.incident),
                 )
                 terminal_release.label_transition_applied = True
                 terminal_release.retain_for_recovery = False
@@ -3864,16 +3926,23 @@ class WorklinkRunner:
             if _exception_incident_handled(exc) or incident_owner.owns_terminal_failure:
                 incident_owner.bind(exc)
                 raise
-            fence_failure(f"reattach failed: {exc}")
+            from .dispatch_failures import terminal_error
+
+            timeout = exc.timeout if isinstance(exc, BuilderDeadlineExceeded) else getattr(exc, "builder_timeout", None)
+            reason = terminal_error(exc) if timeout is not None else str(exc) or terminal_error(exc)
+            if timeout is not None and not isinstance(exc, BuilderDeadlineExceeded):
+                reason = f"{timeout}; {reason}"
+            fence_failure(f"reattach failed: {reason}", builder_timeout=timeout)
             evidence = _write_session_failure(self.home, issue_id, state.attempt, state.backend,
-                                              state.branch, state.checkout, handle, exc)
+                                              state.branch, state.checkout, handle, reason, builder_timeout=timeout)
             try:
                 claims.transition_issue(
                     issue_id,
                     status="failed",
                     review_ready=False,
                     attempt=state.attempt,
-                    reason=f"reattach failed: {exc}",
+                    reason=f"reattach failed: {reason}",
+                    incident_fenced=bool(incident_owner.incident),
                 )
             except Exception:
                 pass
@@ -3888,7 +3957,7 @@ class WorklinkRunner:
                 issue_id,
                 state.attempt,
                 "failed",
-                reason=f"reattach failed: {exc}",
+                reason=f"reattach failed: {reason}",
                 evidence_path=evidence,
                 incident_recorded=autonomous,
             )
@@ -7322,21 +7391,31 @@ def _record_run_failure(
     work_started: bool | None = None,
     failure_kind: str = "operator_required",
     quota_reset_at: datetime | None = None,
+    builder_timeout: BuilderTimeout | None = None,
+    lease_signature: str | None = None,
 ) -> dict[str, Any] | None:
-    from .dispatch_failures import dispatch_failure_state_dir, record_failure, terminal_error
+    from .dispatch_failures import dispatch_failure_state_dir, record_failure, record_lease_wait_backoff, terminal_error
 
     if operator_stop_requested(home, issue_id, attempt):
         return None
     safe_error = terminal_error(error)
+    if lease_signature is not None and attempt is not None:
+        record_lease_wait_backoff(
+            dispatch_failure_state_dir(home), issue_id, attempt,
+            error=safe_error, signature=lease_signature, preserved_ref=preserved_ref,
+        )
     _log_event(
         "worklink_run_failed",
         issue_id=issue_id,
         attempt=attempt,
-        attempt_consumed=attempt is not None and work_started is not False and failure_kind != "quota_exhausted",
+        attempt_consumed=(attempt is not None and work_started is not False
+                          and failure_kind not in {"quota_exhausted", "lease_wait_timeout"}),
+        failure_kind=failure_kind,
         exit_status=exit_status,
         terminal_error=safe_error,
         preserved_ref=preserved_ref,
         preservation_error=preservation_error,
+        **(asdict(builder_timeout) if builder_timeout is not None else {}),
     )
     if autonomous:
         return record_failure(
@@ -7624,9 +7703,11 @@ def _state_session_handle(state: WorklinkRunState) -> LaunchHandle | None:
 
 def _write_session_failure(
     home: Path, issue_id: int, attempt: int, backend: str, branch: str, checkout: str,
-    handle: LaunchHandle | None, error: BaseException, *, status: str = "failed",
+    handle: LaunchHandle | None, error: BaseException | str, *, status: str = "failed",
+    builder_timeout: BuilderTimeout | None = None,
 ) -> Path | None:
     from mimir_cultivate.opencode import redact_daemon_output
+    from .dispatch_failures import terminal_error
 
     now = datetime.now(UTC).isoformat()
     try:
@@ -7634,8 +7715,11 @@ def _write_session_failure(
             issue=issue_id, attempt=attempt, backend=backend, branch=branch, checkout=checkout,
             started_at=now, finished_at=now, files_changed=[], diff_stat="", commands=[],
             tests=None, pr_url=None, status=status, diff_observed=False,
-            failure_reason=redact_daemon_output(str(error))[:2048],
-            opencode_session_id=handle.opencode_session_id if handle else None))
+            failure_reason=redact_daemon_output(
+                terminal_error(error) if isinstance(error, TimeoutError) else str(error)
+            )[:2048],
+            opencode_session_id=handle.opencode_session_id if handle else None,
+            **(asdict(builder_timeout) if builder_timeout is not None else {})))
     except OSError:
         _log_event("worklink_evidence_write_failed", issue_id=issue_id, attempt=attempt)
         return None
@@ -7709,6 +7793,36 @@ def _persist_leaf_retirement(
                 and state.shim_pid == handle.shim_pid
                 and state.process_start_ticks == handle.process_start_ticks):
             save_run_state(home, replace(state, children_reaped=True))
+
+
+def _builder_timeout(result: ComputeResult, started: datetime) -> BuilderTimeout | None:
+    if not result.timed_out:
+        return None
+    if result.builder_timeout is not None:
+        return result.builder_timeout
+    # A reattached waiter or an older compute adapter may have no relay
+    # snapshot. Only attribute credit actually observed by the controller.
+    credit = result.lease_extension_s
+    elapsed = result.run_duration_s or max(0, (datetime.now(UTC) - started).total_seconds())
+    return BuilderTimeout(
+        "daemon_ceiling" if result.daemon_deadline_fired else "credited_extension" if credit > 0 else "base_budget",
+        elapsed, credit, max(0, result.lease_wait_s - credit),
+    )
+
+
+async def _cleanup_leaf_compute(
+    compute: ComputeBackend, handle: LaunchHandle, result: ComputeResult | None,
+) -> None:
+    from .compute import ComputeCleanupError
+
+    try:
+        if handle.substrate == "opencode_daemon":
+            await compute.cancel(handle)
+        await compute.cleanup(handle)
+    except ComputeCleanupError as exc:
+        if result is not None:
+            exc.builder_timeout = result.builder_timeout
+        raise
 
 
 def _create_observation_worktree(
@@ -8291,6 +8405,7 @@ def _create_backend_checkout(
     base_fetch: bool = True,
     event_logger: Callable[..., None] | None = None,
     worker_eligible: bool = False,
+    resume_from_attempt: int | None = None,
 ) -> CheckoutLease:
     from .execution_policy import execution_for_backend
     execution = execution_for_backend(backend)
@@ -8308,6 +8423,7 @@ def _create_backend_checkout(
         runner=runner,
         worker_eligible=worker_eligible,
         factory_worker=worker_eligible and execution.checkout_protocol == "factory_worker",
+        **({"resume_from_attempt": resume_from_attempt} if resume_from_attempt is not None else {}),
     )
 
 

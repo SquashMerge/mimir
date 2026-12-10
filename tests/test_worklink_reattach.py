@@ -1217,8 +1217,9 @@ def test_reattach_worker_lost_is_durable_before_release_and_blocks_fresh_core(
     assert result.status == "failed"
     assert result.reason == "reattach: worker lost"
     assert compute.waited  # it tried to harvest
-    # Transitioned back to ready for redispatch (attempt 1 < max), no PR opened.
-    assert ["chainlink", "issue", "label", str(issue_id), "worklink:ready"] in calls
+    # The active incident fences redispatch even before attempt exhaustion.
+    assert ["chainlink", "issue", "label", str(issue_id), "worklink:blocked"] in calls
+    assert ["chainlink", "issue", "label", str(issue_id), "worklink:ready"] not in calls
     assert not any(isinstance(a, list) and a[:3] == ["gh", "pr", "create"] for a in calls)
     assert load_run_state(tmp_path, issue_id) is None
 

@@ -728,7 +728,7 @@ def _recover_session(args: argparse.Namespace) -> int:
 
 def _clear_incident(args: argparse.Namespace) -> int:
     from .worklink.autonomy import chainlink_bin
-    from .worklink.control import _claim_mutex, _runner
+    from .worklink.control import _claim_mutex, _runner, restore_cleared_leaf_label
     from .worklink.dispatch_failures import clear_operator_incident, dispatch_failure_state_dir
     from mimir.event_logger import init_logger
 
@@ -743,6 +743,7 @@ def _clear_incident(args: argparse.Namespace) -> int:
             entry = clear_operator_incident(
                 dispatch_failure_state_dir(home), args.issue_id, reason=args.reason,
                 signature=args.signature, occurrence_id=args.occurrence,
+                restore_label=lambda entry: restore_cleared_leaf_label(run, binary, args.issue_id, entry),
             )
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(f"clear-incident refused: {exc}", file=sys.stderr)

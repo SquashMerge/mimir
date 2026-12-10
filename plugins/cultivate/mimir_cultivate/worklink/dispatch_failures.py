@@ -11,7 +11,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Collection, Literal, Mapping
 
 from mimir._atomic import atomic_write_json
 from mimir.redaction import redact_text
@@ -22,6 +22,7 @@ INITIAL_BACKOFF_MINUTES = 15
 BASE_FETCH_TRANSIENT_BACKOFF_MINUTES = 5
 MAX_BACKOFF_MINUTES = 240
 MAX_NOTIFIED_SIGNATURES = 32
+INCIDENT_REMINDER_INTERVAL = timedelta(hours=4)
 MERGE_RETRY_PASSES = 3
 # A fresh attempt can repair a failing gate; spec and operational incidents
 # require changed external state and therefore remain operator-gated.
@@ -79,7 +80,9 @@ def _find_latest_evidence_file_for_issue(home: Path, issue_id: int) -> tuple[Pat
 
 def terminal_error(value: BaseException | str) -> str:
     """Return one bounded, scrubbed terminal line suitable for durable output."""
-    if isinstance(value, BaseException):
+    if isinstance(value, TimeoutError) and not str(value).strip():
+        text = "TimeoutError: Worklink operation exceeded its deadline"
+    elif isinstance(value, BaseException):
         text = f"{type(value).__name__}: {value}"
     else:
         text = value
@@ -94,7 +97,7 @@ def error_signature(error: str) -> str:
 def load_failure_state(state_dir: Path) -> dict[str, Any]:
     try:
         payload = json.loads((state_dir / STATE_FILE).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return {"version": 1, "issues": {}}
     if not isinstance(payload, dict) or not isinstance(payload.get("issues"), dict):
         return {"version": 1, "issues": {}}
@@ -199,7 +202,10 @@ def clear_claim_contention_deferrals(state_dir: Path, issue_id: int) -> None:
         state.get("claim_contention_backoffs", {}).pop(str(issue_id), None)
 
 
-def record_lease_wait_backoff(state_dir: Path, issue_id: int, attempt: int) -> None:
+def record_lease_wait_backoff(
+    state_dir: Path, issue_id: int, attempt: int, *,
+    error: str | None = None, signature: str | None = None, preserved_ref: str | None = None,
+) -> None:
     """Scheduled release, not an active incident or an intervention notice."""
     with failure_state_transaction(state_dir) as state:
         # Separate from incidents: a resumed test failure may still be active
@@ -208,7 +214,17 @@ def record_lease_wait_backoff(state_dir: Path, issue_id: int, attempt: int) -> N
             "issue_id": issue_id, "attempt": attempt, "active": False,
             "failure_kind": "lease_wait_timeout", "attempt_consumed": False,
             "retry_after": (datetime.now(UTC) + timedelta(minutes=INITIAL_BACKOFF_MINUTES)).isoformat(),
+            "terminal_error": error, "signature": signature, "preserved_ref": preserved_ref,
         }
+
+
+def prior_builder_lease_hold(state_dir: Path, issue_id: int, attempt: int) -> dict[str, Any]:
+    """The immediate auto-resume predecessor, if this attempt followed a builder hold."""
+    state = _read_failure_state_strict(state_dir) or {}
+    hold = state.get("lease_wait_backoffs", {}).get(str(issue_id), {})
+    if hold.get("signature") and hold.get("attempt") == attempt - 1:
+        return hold
+    return {}
 
 
 def current_failure_identity(state_dir: Path, issue_id: int) -> tuple[str, str] | None:
@@ -318,9 +334,15 @@ def is_dispatch_failure_intervention(event: Any) -> bool:
         or not occurrence
     ):
         return False
-    return item.get("delivery_key") == (
-        f"worklink-run-failure:{issue_id}:{signature}:{occurrence}"
-    )
+    interval = item.get("reminder_interval")
+    if interval is not None and (type(interval) is not int or interval < 1):
+        return False
+    return item.get("delivery_key") == failure_alert_key(issue_id, signature, occurrence, interval)
+
+
+def failure_alert_key(issue_id: int, signature: str, occurrence: str, interval: int | None = None) -> str:
+    key = f"worklink-run-failure:{issue_id}:{signature}:{occurrence}"
+    return key if interval is None else f"{key}:reminder:{interval}"
 
 
 def save_failure_state(state_dir: Path, state: dict[str, Any]) -> None:
@@ -906,16 +928,21 @@ def record_failure(
             "notified_signatures": list(prior.get("notified_signatures") or [])[
                 -MAX_NOTIFIED_SIGNATURES:
             ] if same_occurrence else [],
+            **({name: prior[name] for name in ("pending_reminder", "notified_interval", "last_notified_at", "label_fenced")
+                if name in prior} if same_occurrence else {}),
         }
         state["issues"][key] = entry
     return entry
 
 
 def pending_failure_alerts(
-    state_dir: Path, *, now: datetime | None = None
+    state_dir: Path, *, now: datetime | None = None, reminder_issue_ids: Collection[int] = (),
 ) -> tuple[set[int], list[dict[str, object]]]:
     """Return active issue exclusions and undelivered intervention prompts."""
     now = now or datetime.now(UTC)
+    from .control import operator_stop_requested
+
+    home = state_dir.parent.parent.parent
     backed_off: set[int] = set()
     alerts: list[dict[str, object]] = []
     with failure_state_transaction(state_dir) as state:
@@ -934,7 +961,8 @@ def pending_failure_alerts(
                 issue_id = int(entry["issue_id"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if _incident_blocks_dispatch(entry, now):
+            fenced = _incident_blocks_dispatch(entry, now)
+            if fenced:
                 backed_off.add(issue_id)
             if entry.get("failure_kind") in {"quota_exhausted", "base_fetch_transient"}:
                 continue  # A scheduled hold is not an operator incident.
@@ -944,11 +972,32 @@ def pending_failure_alerts(
             occurrence_id = str(entry.get("occurrence_id") or uuid.uuid4().hex)
             if not entry.get("occurrence_id"):
                 entry["occurrence_id"] = occurrence_id
+            if (signature and signature in notified and fenced and issue_id in reminder_issue_ids
+                    and not operator_stop_requested(home, issue_id, entry.get("attempt"))):
+                last_notified = parse_time(entry.get("last_notified_at")) or parse_time(entry.get("failed_at"))
+                interval = entry.get("pending_reminder")
+                if interval is None and last_notified is not None and now - last_notified >= INCIDENT_REMINDER_INTERVAL:
+                    interval = entry.get("notified_interval", 0) + 1
+                    # Keep a single pending key until receipt acknowledgement,
+                    # including a retry across interval boundaries.
+                    entry["pending_reminder"] = interval
+                if type(interval) is int and interval >= 1:
+                    delivery_key = failure_alert_key(issue_id, signature, occurrence_id, interval)
+                    alerts.append({
+                        "prompt": (
+                            f"Worklink incident reminder: issue {issue_id} is still fenced. "
+                            "Call operator_alert with the issue, current blocker and preserved-work pointers. "
+                            "This is a reminder only; do not start or repeat recovery.\n"
+                            f"Reason: {entry.get('terminal_error')}\n"
+                            f"Log: {entry.get('log_path') or '(none)'}\n"
+                            f"Work: {entry.get('work_path') or entry.get('preserved_ref') or '(none)'}"
+                        ),
+                        "source_id": delivery_key, "delivery_key": delivery_key,
+                        "issue_id": issue_id, "error_signature": signature,
+                        "failure_occurrence_id": occurrence_id, "reminder_interval": interval,
+                    })
             if signature and signature not in notified:
-                delivery_key = (
-                    f"worklink-run-failure:{issue_id}:{signature}:{occurrence_id}"
-                )
-                home = state_dir.parent.parent.parent
+                delivery_key = failure_alert_key(issue_id, signature, occurrence_id)
                 leaf_record = home / "state" / "worklink" / "runs" / f"{issue_id}.json"
                 factory_record = (
                     home / "state" / "worklink" / "factory-runs"
@@ -1013,6 +1062,9 @@ def mark_failure_notified(
     issue_id: int,
     signature: str,
     occurrence_id: str | None,
+    *,
+    reminder_interval: int | None = None,
+    now: datetime | None = None,
 ) -> None:
     """Record delivery only if the emitted failure occurrence remains current."""
     with failure_state_transaction(state_dir) as state:
@@ -1024,10 +1076,18 @@ def mark_failure_notified(
             or entry.get("occurrence_id") != occurrence_id
         ):
             return
+        if reminder_interval is not None:
+            if entry.get("pending_reminder") != reminder_interval:
+                return
+            entry.pop("pending_reminder")
+            entry["notified_interval"] = reminder_interval
         notified = entry.get("notified_signatures")
         notified = list(notified) if isinstance(notified, list) else []
+        if reminder_interval is None and signature in notified:
+            return
         if signature not in notified:
             notified.append(signature)
+        entry["last_notified_at"] = (now or datetime.now(UTC)).isoformat()
         entry["notified_signatures"] = notified[-MAX_NOTIFIED_SIGNATURES:]
 
 
@@ -1048,6 +1108,7 @@ def clear_operator_incident(
     reason: str,
     signature: str | None = None,
     occurrence_id: str | None = None,
+    restore_label: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Clear the current incident under one lock, optionally pinning its identity.
 
@@ -1079,6 +1140,8 @@ def clear_operator_incident(
             raise ValueError("incident signature mismatch; inspect worklink status again")
         if occurrence_id is not None and entry["occurrence_id"] != occurrence_id:
             raise ValueError("incident occurrence mismatch; inspect worklink status again")
+        if restore_label is not None:
+            restore_label(entry)
         entry.update(
             active=False,
             cleared_at=datetime.now(UTC).isoformat(),
