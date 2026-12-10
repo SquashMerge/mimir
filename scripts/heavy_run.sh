@@ -6,12 +6,14 @@
 # interoperate, and kernel locks don't cross a VM bind mount.
 #
 # MIMIR_HEAVY_TIER=medium holds one slot, so two medium commands can share the
-# machine. large (the default) holds both and runs alone. Waiters start in
+# machine. large (the default) holds both main slots. Waiters start in
 # (best-effort) arrival order, so later medium commands cannot starve a large
 # one. Use large for anything whose timing is measured. A
 # holder without a recorded tier (an older helper) counts as large, but an older
 # helper still WAITING sees only slot 1 and can start beside a medium: set medium
 # only once every participant on the lease runs this version. See heavy_run.py.
+# small (also scripts/heavy-small.sh) has separate slots and a separate FIFO,
+# with a wall-clock cap and lower CPU priority. It can run alongside either tier.
 #
 # The Python helper records host, pid, start time and timeout for humans. Only
 # its heartbeat counter determines staleness: waiters measure unchanged counters
@@ -33,14 +35,19 @@
 # each lease generation is created mode 0777 and its files 0644 regardless of
 # umask so a waiter can read the heartbeat and place its breaker claim.
 #
-# Unset/empty LOCK_FILE means no lease. Nonempty LOCK_HELD means an ancestor owns
-# it: run directly to avoid deadlock. Otherwise unusable paths or missing tools
-# fail closed. The timeout covers both queueing and execution.
+# Unset/empty LOCK_FILE means no lease; small still applies its run limits.
+# Nonempty LOCK_HELD means an ancestor owns it: run directly to avoid deadlock.
+# Otherwise unusable paths or missing tools fail closed. The overall timeout
+# covers both queueing and execution.
 #
 # Environment:
 #   MIMIR_HEAVY_LOCK_FILE       shared path (parent must exist and be writable)
 #   MIMIR_HEAVY_LOCK_TIMEOUT    overall timeout seconds (default 7200)
-#   MIMIR_HEAVY_TIER            medium or large (default large)
+#   MIMIR_HEAVY_TIER            small, medium or large (default large)
+#   MIMIR_HEAVY_SMALL_SLOTS     separate slot count (default 1)
+#   MIMIR_HEAVY_SMALL_MAX_S     small command wall-clock cap (default 900)
+#   MIMIR_HEAVY_SMALL_GRACE_S   TERM-to-KILL grace (default 20)
+#   MIMIR_HEAVY_SMALL_CGROUP    optional delegated Linux cgroup v2 parent
 #   MIMIR_HEAVY_STALE_SECONDS   unchanged-counter threshold (default 600)
 #   MIMIR_HEAVY_HEARTBEAT_SECONDS  heartbeat interval (default 1, < stale)
 #   MIMIR_HEAVY_TIMEOUT_TOOL    override gtimeout (macOS) / timeout (Linux)
@@ -56,7 +63,14 @@ if [ "$#" -eq 0 ]; then
     exit 64
 fi
 
-if [ -z "${MIMIR_HEAVY_LOCK_FILE:-}" ] || [ -n "${MIMIR_HEAVY_LOCK_HELD:-}" ]; then
+if [ -n "${MIMIR_HEAVY_LOCK_HELD:-}" ]; then
+    exec "$@"
+fi
+
+if [ -z "${MIMIR_HEAVY_LOCK_FILE:-}" ]; then
+    if [ "${MIMIR_HEAVY_TIER:-}" = small ]; then
+        exec "${MIMIR_HEAVY_PYTHON:-python3}" "$(dirname "$0")/heavy_run.py" "$@"
+    fi
     exec "$@"
 fi
 
