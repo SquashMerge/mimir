@@ -14,6 +14,7 @@ value the validator rejects.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -485,12 +486,19 @@ def test_external_ci_attention_carries_verdict_without_granting_scope(
     (True, None), (False, None), (None, "collaborator_timeout"),
 ])
 def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
-    monkeypatch, captured, author, verdict, cause,
+    monkeypatch, tmp_path, captured, author, verdict, cause,
 ):
     """The configured publisher is a separate author, not a new admission rule."""
     pr = _full_pr(24, author=author)
     pr["mergeable"] = False
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    evidence = tmp_path / "state/worklink/evidence/24-1.json"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(json.dumps({
+        "pr_url": f"https://github.com/{REPO}/pull/24", "branch": pr["head"]["ref"],
+        "head_sha": pr["head"]["sha"],
+    }))
     trust = Mock(return_value=(verdict, cause))
     monkeypatch.setattr(poller, "_pr_author_trust", trust)
     monkeypatch.setattr(poller, "_pr_merge_queue_status", lambda *args: False)
