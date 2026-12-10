@@ -4216,9 +4216,6 @@ def _check_own_mergeability(
         # response may authorize work if the PR merges between those requests.
         if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
             continue
-        # The merge queue already rebuilds/tests against the current base and
-        # rejects branch pushes. Do not authorize even a checkout/test turn.
-        # Review requests and operator asks use separate, unaffected paths.
         head = pr.get("head") or {}
         base = pr.get("base") or {}
         head_sha = head.get("sha") or ""
@@ -4228,6 +4225,17 @@ def _check_own_mergeability(
             if key in prior:
                 new[key] = prior[key]
             continue
+        eligible = ownership.allows(pr)
+        if eligible:
+            # The queue already tests against the current base and rejects
+            # pushes. Defer before comparing or setting up remediation.
+            queued = _pr_merge_queue_status(repo, number, head_sha, token)
+            if queued is not False:
+                reason = "in merge queue" if queued is True else "merge queue status unavailable"
+                _eprint(f"Skipping non-review remediation for PR #{number}: {reason}")
+                if key in prior:
+                    new[key] = prior[key]
+                continue
         author = (pr.get("user") or {}).get("login")
         # PR base.sha is a recorded snapshot, not the current branch tip. Bind
         # both the comparison and remediation authority to an explicit ref read.
@@ -4269,16 +4277,9 @@ def _check_own_mergeability(
             if conflicted_head:
                 new[key] = entry
             continue
-        if not ownership.allows(pr):
+        if not eligible:
             ownership.skipped("pr_mergeability_conflicting" if reason == "conflicting"
                               else "pr_mergeability_rebase")
-            continue
-        queued = _pr_merge_queue_status(repo, number, head_sha, token)
-        if queued is not False:
-            reason = "in merge queue" if queued is True else "merge queue status unavailable"
-            _eprint(f"Skipping non-review remediation for PR #{number}: {reason}")
-            if key in prior:
-                new[key] = prior[key]
             continue
 
         reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token)
