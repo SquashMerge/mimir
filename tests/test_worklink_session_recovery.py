@@ -1113,22 +1113,30 @@ async def test_resume_reclaimed_permissions(reclaimed_repo, monkeypatch, sync_ba
 
 
 @pytest.mark.parametrize("sync_base", [False, True])
-async def test_resume_access_failure_is_state_free(reclaimed_repo, monkeypatch, sync_base):
+@pytest.mark.parametrize("failure", ["access", "retired_journal"])
+async def test_resume_refusal_is_state_free(reclaimed_repo, monkeypatch, sync_base, failure):
     repo = reclaimed_repo
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller, _, _ = await wire_recovery(repo, monkeypatch, daemon, client)
         restore_reclaimed(repo)
         # A controller-protected manifest in an otherwise transferred tree
         # cannot be silently opened up or bypassed by either resume mode.
-        info = repo.manifest.stat()
-        repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
-        repo.manifest.chmod(0o600)
+        if failure == "access":
+            info = repo.manifest.stat()
+            repo.owners[info.st_dev, info.st_ino] = (repo.ids.mimir_uid, repo.ids.worklink_gid + 100)
+            repo.manifest.chmod(0o600)
+            reason = "retained_checkout_access_invalid: run_state"
+        else:
+            journal = repo.manifest.parent / "artifacts/post-merge-repairs.md"
+            journal.parent.mkdir(exist_ok=True)
+            journal.write_text("legacy repair journal")
+            reason = r"finish or discard this run on 0\.14\.3 first"
         before, record = controller.path.read_bytes(), controller.record
         head = git(repo.sandbox, "rev-parse", "HEAD").stdout
         calls = Mock(side_effect=AssertionError("sync started before access check"))
         monkeypatch.setattr(feature_factory, "_run_bounded", calls)
         repo.role[0] = "worker"
-        with pytest.raises(DaemonClientError, match="retained_checkout_access_invalid: run_state"):
+        with pytest.raises(DaemonClientError, match=reason):
             await controller.recover_epic(issue=7, attempt=6, action="session_resume", sync_base=sync_base)
         assert controller.path.read_bytes() == before
         assert controller.record == record
@@ -1335,7 +1343,7 @@ async def test_dispatch_before_access_mutation_killed(reclaimed_repo, monkeypatc
         "require_retained_checkout_access(self.record)",
         'self._persist(operator_resume="dispatching")\n        require_retained_checkout_access(self.record)'))
     with pytest.raises(AssertionError):
-        await test_resume_access_failure_is_state_free(reclaimed_repo, monkeypatch, sync_base)
+        await test_resume_refusal_is_state_free(reclaimed_repo, monkeypatch, sync_base, "access")
 
 
 @pytest.mark.parametrize("guard,defect", [

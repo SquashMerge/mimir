@@ -10,7 +10,7 @@ import subprocess
 from typing import TYPE_CHECKING
 
 from .daemon_client import DaemonClientError
-from .factory_state import _read_stop_evidence
+from .factory_state import FactoryRecordError, _read_stop_evidence, require_no_factory_repair_journal
 
 if TYPE_CHECKING:
     from .daemon_sessions import ControllerRecord
@@ -43,6 +43,12 @@ def require_retained_checkout_access(record: ControllerRecord) -> None:
     finally:
         if directory is not None:
             os.close(directory)
+    try:
+        require_no_factory_repair_journal(
+            Path(record.checkout_path) / ".factory-sandboxes" / run_id, run_id,
+        )
+    except FactoryRecordError as exc:
+        raise DaemonClientError(str(exc)) from exc
 
 
 def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[str, str]:

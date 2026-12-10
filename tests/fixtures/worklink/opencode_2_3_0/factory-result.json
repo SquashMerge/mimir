@@ -1,8 +1,8 @@
 {
   "binary_version": "2.3.0",
-  "scratch": "/workspace/.worklink/mimir/2151-6/.factory/opencode-230-37wyenk3",
+  "scratch": "/fixture/opencode-probe",
   "responses": {},
-  "server_pid": 64542,
+  "server_pid": 3011587,
   "plugins": [
     {
       "id": "opencode.tool.input.repair",
@@ -920,7 +920,7 @@
       "id": "feature-factory",
       "source": {
         "type": "local",
-        "path": "/workspace/.worklink/mimir/2151-6/.factory/2151-capture/node_modules/opencode2-feature-factory"
+        "path": "/fixture/node_modules/opencode2-feature-factory"
       },
       "features": {
         "server": true,
@@ -934,7 +934,7 @@
       "id": "replacement-probe",
       "source": {
         "type": "local",
-        "path": "/workspace/.worklink/mimir/2151-6/.factory/opencode-230-37wyenk3/replacement"
+        "path": "/fixture/opencode-probe/replacement"
       },
       "features": {
         "server": true
@@ -1491,7 +1491,7 @@
         },
         {
           "action": "edit",
-          "resource": "/workspace/.worklink/mimir/2151-6/.factory/opencode-230-37wyenk3/home/.opencode/plan/*",
+          "resource": "/fixture/opencode-probe/home/.opencode/plan/*",
           "effect": "allow"
         },
         {
@@ -1533,11 +1533,6 @@
           "action": "subagent",
           "resource": "*",
           "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "story-reader",
-          "effect": "allow"
         },
         {
           "action": "subagent",
@@ -1633,11 +1628,6 @@
           "action": "subagent",
           "resource": "*",
           "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "story-reader",
-          "effect": "allow"
         },
         {
           "action": "subagent",
@@ -1977,51 +1967,6 @@
       ]
     },
     {
-      "id": "story-reader",
-      "permissions": [
-        {
-          "action": "*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "webfetch",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "external_directory",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "browser",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "skill",
-          "resource": "browser",
-          "effect": "deny"
-        }
-      ]
-    },
-    {
       "id": "story-writer",
       "permissions": [
         {
@@ -2236,12 +2181,12 @@
   ],
   "package": {
     "name": "opencode2-feature-factory",
-    "version": "0.14.3",
+    "version": "0.15.0",
     "engines": {
       "node": ">=22"
     },
     "dependencies": {
-      "feature-factory": "0.14.3"
+      "feature-factory": "0.15.0"
     },
     "peerDependencies": {
       "solid-js": "^1.9.0",

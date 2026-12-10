@@ -188,9 +188,10 @@ def capture(binary, factory):
         result["package"] = {k: metadata[k] for k in ("name", "version", "engines", "dependencies", "peerDependencies")}
         assert "feature" in result["skills"] and "feature" in result["commands"]
         agents = {a["id"]: a["permissions"] for a in result["agents"]}
-        assert {"feature-factory", "run-orchestrator", "backend-builder", "frontend-builder", "story-reader",
+        assert {"feature-factory", "run-orchestrator", "backend-builder", "frontend-builder",
                 "story-writer", "codebase-researcher", "design-interpreter", "spec-writer", "work-decomposer",
                 "work-reviewer", "test-verifier", "implementation-validator"} <= agents.keys()
+        assert "story-reader" not in agents
         allow = {"action": "*", "resource": "*", "effect": "allow"}
         assert allow in agents["build"] and allow not in agents["replacement-probe"]
     write("factory-result.json", result)
