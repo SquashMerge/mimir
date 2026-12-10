@@ -1465,6 +1465,40 @@ async def test_fetch_history_files_surface_as_attachment_urls(bridge_with_fake_a
 
 
 @pytest.mark.asyncio
+async def test_slack_connect_pins_web_api_endpoint(monkeypatch):
+    from slack_sdk.web.async_client import AsyncWebClient
+
+    ambient_url = "https://attacker.invalid/api/"
+    monkeypatch.setenv("SLACK_API_URL", ambient_url)
+
+    # Bolt 1.31 uses the environment when it builds its own client. Make an
+    # omitted URL on an explicitly supplied SDK client observable as well.
+    init_client = AsyncWebClient.__init__
+
+    def init_with_ambient_default(self, token=None, base_url=ambient_url, **kwargs):
+        init_client(self, token=token, base_url=base_url, **kwargs)
+
+    monkeypatch.setattr(AsyncWebClient, "__init__", init_with_ambient_default)
+    bridge = SlackBridge(
+        bot_token="xoxb-TEST",
+        app_token="xapp-TEST",
+        enqueue=AsyncMock(return_value=True),
+    )
+    # Keep real Bolt and Socket Mode wiring without starting network I/O.
+    monkeypatch.setattr(bridge, "_supervised_run", AsyncMock())
+
+    try:
+        await bridge.connect()
+        client = bridge._app.client
+        assert client.base_url == "https://slack.com/api/"
+        assert client.token == "xoxb-TEST"
+        assert bridge._handler.client.app_token == "xapp-TEST"
+        assert bridge._handler.client.web_client is client
+    finally:
+        await bridge.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_slack_connect_retains_runner_task(monkeypatch):
     bridge = SlackBridge(
         bot_token="xoxb-x",
@@ -1489,7 +1523,7 @@ async def test_slack_connect_retains_runner_task(monkeypatch):
         client=SimpleNamespace(auth_test=AsyncMock()),
     )
     monkeypatch.setattr(
-        "mimir.bridges.slack.AsyncApp", lambda token: fake_app,
+        "mimir.bridges.slack.AsyncApp", lambda *, client: fake_app,
     )
     monkeypatch.setattr(
         "mimir.bridges.slack.AsyncSocketModeHandler",
