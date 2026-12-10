@@ -1234,11 +1234,11 @@ by the core proposals helper that verifies social-outbox merge approval.
 | `MIMIR_GITHUB_TRUSTED_BOT_LOGINS` | csv exact logins | `""` (none) | Operator action: explicitly trust PR authors that are GitHub bots/apps, e.g. `dependabot[bot]`, on both forge reads and github-poller event payloads. The github-poller forwards this setting via `pass_env`. Case-insensitive exact match only; other bots remain untrusted. Set only for bot identities whose repository output you intend to attest. |
 | `MIMIR_GITHUB_AGENT_LOGINS` | csv exact logins | `""` (none) | GitHub accounts of other agents (e.g. another Mimir bot) that may comment on PRs this agent reads. Their comments never vouch for earlier untrusted comments in a PR thread, just as this agent's own (`MIMIR_GITHUB_SELF_LOGIN`) and `[bot]` accounts never do. Case-insensitive exact match. |
 | `MIMIR_GITHUB_REPOS` | str | unset | Non-secret repository selector available to pollers that explicitly forward it; the bundled GitHub poller uses `GITHUB_REPOS`. |
+| `MIMIR_GITHUB_PRELOAD_REVIEW_SKILL` | legacy bool | unset | Retired by the bundled GitHub poller. Core still treats this value as non-secret if an older poller manifest forwards it. |
+| `MIMIR_GITHUB_REVIEW_SKILL_PATH` | legacy path | unset | Retired by the bundled GitHub poller. Core still treats this value as non-secret if an older poller manifest forwards it. |
 
 GitHub activity turns use short event briefs. The Cultivate review skill is
-available on demand at `<home>/skills/cultivate-review/SKILL.md`; the bundled
-poller no longer uses `MIMIR_GITHUB_PRELOAD_REVIEW_SKILL` or
-`MIMIR_GITHUB_REVIEW_SKILL_PATH`.
+available on demand at `<home>/skills/cultivate-review/SKILL.md`.
 
 ## Bridges (credentials)
 
