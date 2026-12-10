@@ -1103,16 +1103,29 @@ def _open_evidence_directory(sandbox: Path, parts: tuple[str, ...]) -> Iterator[
         os.close(directory)
 
 
+def require_no_factory_repair_journal_at(run_directory: int) -> None:
+    """Check the journal entry relative to an already-open factory run directory."""
+    try:
+        artifacts = os.open("artifacts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=run_directory)
+        try:
+            os.stat("post-merge-repairs.md", dir_fd=artifacts, follow_symlinks=False)
+        finally:
+            os.close(artifacts)
+    except FileNotFoundError:
+        return
+    raise FactoryRepairJournalRetired()
+
+
 def require_no_factory_repair_journal(sandbox: Path, run_id: str) -> None:
     """Refuse recovery on even an unreadable journal entry; its contents are immaterial."""
     try:
-        with _open_evidence_directory(sandbox, (".factory", run_id, "artifacts")) as directory:
-            os.stat("post-merge-repairs.md", dir_fd=directory, follow_symlinks=False)
+        with _open_evidence_directory(sandbox, (".factory", run_id)) as directory:
+            require_no_factory_repair_journal_at(directory)
     except FileNotFoundError:
         return
     except OSError as exc:
         raise FactoryRecordError("factory recovery could not inspect the retained repair journal") from exc
-    raise FactoryRepairJournalRetired()
 
 
 def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
