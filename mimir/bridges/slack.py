@@ -36,6 +36,7 @@ try:
         AsyncSocketModeHandler,
     )
     from slack_sdk.errors import SlackApiError  # type: ignore[import-not-found]
+    from slack_sdk.web.async_client import AsyncWebClient  # type: ignore[import-not-found]
 except ImportError as _exc:  # pragma: no cover - optional dep
     raise ImportError(
         "mimir.bridges.slack requires `slack-bolt` — install with "
@@ -78,6 +79,8 @@ async def _safe_log_event(event_kind: str, **fields: Any) -> None:
 # helper but at the larger limit so the agent's longer replies don't
 # fragment unnecessarily.
 SLACK_MESSAGE_CHAR_LIMIT = 3500
+
+_SLACK_WEB_API_BASE_URL = "https://slack.com/api/"
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +215,9 @@ class SlackBridge(Bridge):
     async def connect(self) -> None:
         if self._app is not None:
             return
-        self._app = AsyncApp(token=self.bot_token)
+        # Keep the bot token's destination independent of Bolt's SLACK_API_URL default.
+        client = AsyncWebClient(token=self.bot_token, base_url=_SLACK_WEB_API_BASE_URL)
+        self._app = AsyncApp(client=client)
         self._register_handlers(self._app)
         self._handler = AsyncSocketModeHandler(self._app, self.app_token)
         # Wrap ``handler.start_async`` in a supervisor that retries on
