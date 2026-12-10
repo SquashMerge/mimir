@@ -4106,12 +4106,13 @@ def test_github_activity_integrity_classification_is_total() -> None:
         Path(__file__).parents[1]
         / "plugins/cultivate/mimir_cultivate/defaults/skills/github-poller/scripts/poller.py"
     ).read_text(encoding="utf-8")
-    emitted = frozenset(re.findall(r'\bevent_type\s*=\s*["\']([^"\']+)', poller_source))
+    # The deferred review path passes the eventual event type as its origin.
+    emitted = frozenset(re.findall(r'\b(?:event_type|origin)\s*=\s*["\']([^"\']+)', poller_source))
 
     # Attention deliberately uses the untrusted default, not actor attestation
     # or a trusted remediation trigger. It still queues a turn (tested below).
-    # The Cultivate skill no longer emits issue_opened turns. Core's optional
-    # skill retains that type in the shared integrity classification vocabulary.
+    # The selected poller routes issues to notices and still emits CI-only
+    # completion after a review deferred approval solely for CI.
     assert emitted == (_GITHUB_ACTIVITY_EVENT_TYPES - {"issue_opened"}) | {"pr_ci_attention"}
     assert "pr_ci_attention" not in _GITHUB_ACTIVITY_EVENT_TYPES
     assert not (_GITHUB_ACTOR_EVENT_TYPES.keys() & _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES.keys())

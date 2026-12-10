@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from github_poller_test_support import poller
+
+pytestmark = pytest.mark.usefixtures("completed_review_ci")
 from tests.withhold_probe import OUTSIDER_MARKER, assert_marker_absent
 
 REPO = "acme/widget"
@@ -340,14 +342,14 @@ def test_push_real_login_unavailable_holds_then_recovers(monkeypatch, capsys):
                         {"ahead_by": 1, "commits": [{"author": {"login": "trusted"},
                             "commit": {"message": "Recovered fix"}}]}
                         if "/compare/" in endpoint else [_pr()])
-    count, heads, _ = poller._check_pr_pushes(
+    count, heads, pending = poller._check_pr_pushes(
         REPO, "token", "", {"8": "old-head"}, trust_cache=cache,
     )
-    assert count == 0 and heads == {"8": "old-head"}
+    assert count == 0 and heads == {"8": "a" * 40}
     assert (REPO, "trusted") not in cache
     assert capsys.readouterr().out == ""
     available = True
-    count, heads, _ = poller._check_pr_pushes(REPO, "token", "", heads, trust_cache=cache)
+    count, heads, _ = poller._check_pr_pushes(REPO, "token", "", heads, pending, trust_cache=cache)
     assert count == 1 and heads == {"8": "a" * 40}
     assert "Recovered fix" in json.loads(capsys.readouterr().out)["prompt"]
     assert calls == ["trusted", "trusted"]
@@ -360,23 +362,22 @@ def test_already_reviewed_push_advances_without_repeated_compare_or_review(monke
         if "/compare/" in endpoint:
             comparisons.append(endpoint)
             return {"ahead_by": 1, "commits": []}
+        if endpoint.endswith("/reviews"):
+            reviews.append(endpoint)
+            return [{"state": "APPROVED", "commit_id": "a" * 40,
+                     "user": {"login": "mimir"}, "submitted_at": STAMP}]
         return [_pr()]
 
-    def reviewed(*args, **kwargs):
-        reviews.append(args)
-        return True
-
     monkeypatch.setattr(poller, "_gh_api", api)
-    monkeypatch.setattr(poller, "_has_current_head_review", reviewed)
-    count, heads, _ = poller._check_pr_pushes(REPO, "token", "mimir", {"8": "old-head"})
+    count, heads, history = poller._check_pr_pushes(REPO, "token", "mimir", {"8": "old-head"})
     assert count == 0 and heads == {"8": "a" * 40}
-    count, next_heads, _ = poller._check_pr_pushes(REPO, "token", "mimir", heads)
+    count, next_heads, _ = poller._check_pr_pushes(REPO, "token", "mimir", heads, history)
     assert count == 0 and next_heads == heads
-    assert len(comparisons) == len(reviews) == 1
+    assert comparisons == [] and len(reviews) == 1
     assert capsys.readouterr().out == ""
 
 
-def test_trusted_commit_push_prompt_is_unchanged(monkeypatch, trust):
+def test_trusted_commit_push_prompt_includes_commit_context(monkeypatch, trust):
     events = []
     commits = [{"author": {"login": "trusted"}, "committer": {"login": "trusted"},
                 "commit": {"message": f"Fix {i}\nDetails"}} for i in range(4)]
@@ -389,7 +390,8 @@ def test_trusted_commit_push_prompt_is_unchanged(monkeypatch, trust):
     assert events == [
         "PR #8 updated on acme/widget: Trusted PR (by @trusted)\n"
         "4 commit(s):\n  • Fix 0\n  • Fix 1\n  • Fix 2\n  • … (1 more)\n"
-        "Previous head: old-head, new head: aaaaaaaa\nhttps://github.com/acme/widget/pull/8"
+        "Previous head: old-head, new head: aaaaaaaa\nhttps://github.com/acme/widget/pull/8\n"
+        "CI has completed on this head."
     ]
 
 

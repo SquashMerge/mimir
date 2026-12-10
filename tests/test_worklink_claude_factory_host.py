@@ -51,8 +51,8 @@ def entrypoint(package):
 
 @pytest.mark.parametrize("manifest", ["package.json", "vendor/feature-factory/package.json"])
 @pytest.mark.parametrize("installed_version", [
-    "0.14.0", "^0.14.3",
-    pytest.param(f"0.14.{int(FACTORY_VERSION.split('.')[2]) - 1}", id="previous-patch"),
+    "0.14.0", "^0.15.0",
+    pytest.param("0.14.3", id="previous-release"),
 ])
 def test_claude_factory_metadata_admission_refuses_stale_packages(tmp_path, manifest, installed_version):
     """Admission must reject either stale manifest without needing an installed CLI."""
@@ -66,13 +66,13 @@ def test_claude_factory_metadata_admission_refuses_stale_packages(tmp_path, mani
     for directory, name in ((package, "claude-code-feature-factory"),
                             (cli.parents[1], "feature-factory")):
         (directory / "package.json").write_text(json.dumps({"name": name, "version": FACTORY_VERSION}))
-    assert FACTORY_VERSION == host.FACTORY_VERSION == "0.14.3"
+    assert FACTORY_VERSION == host.FACTORY_VERSION == "0.15.0"
     assert resolve_factory_entrypoint(cli, host="claude_code") == cli
     path = package / manifest
     data = json.loads(path.read_text())
     data["version"] = installed_version
     path.write_text(json.dumps(data))
-    with pytest.raises(FactoryContractError, match=r"requires .*@0\.14\.3"):
+    with pytest.raises(FactoryContractError, match=r"requires .*@0\.15\.0"):
         resolve_factory_entrypoint(cli, host="claude_code")
 
 
@@ -115,7 +115,7 @@ def test_claude_factory_spec_and_lockstep(real_package, tmp_path):
     assert backend.host == "claude_code"
     assert backend.capabilities().quota_pool == "claude_code"
     assert BackendRegistry().get("feature_factory").host == "opencode"
-    assert FACTORY_VERSION == host.FACTORY_VERSION == "0.14.3"
+    assert FACTORY_VERSION == host.FACTORY_VERSION == "0.15.0"
     assert resolve_factory_entrypoint(entrypoint(real_package), host="claude_code") == entrypoint(real_package)
     for settings in ({"host": "unknown"}, {"host": "claude_code", "model": 1}, {"host": "opencode", "model": "sonnet"}):
         with pytest.raises(ValueError):
@@ -130,7 +130,7 @@ def test_claude_factory_rejects_version_drift(real_package, tmp_path, manifest):
     data = json.loads(path.read_text())
     data["version"] = "0.14.0"
     path.write_text(json.dumps(data))
-    with pytest.raises(FactoryContractError, match="0.14.3"):
+    with pytest.raises(FactoryContractError, match=r"0\.15\.0"):
         resolve_factory_entrypoint(entrypoint(package), host="claude_code")
 
 

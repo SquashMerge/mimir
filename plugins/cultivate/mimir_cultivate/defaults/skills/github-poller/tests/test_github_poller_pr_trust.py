@@ -4,6 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from github_poller_test_support import poller
+
+pytestmark = pytest.mark.usefixtures("completed_review_ci")
 from mimir.pollers import _github_author_is_trusted
 
 

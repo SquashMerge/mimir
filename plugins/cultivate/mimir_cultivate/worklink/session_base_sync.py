@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 
 from .daemon_client import DaemonClientError
 from .factory_ownership import require_git_owner
-from .factory_state import _read_stop_evidence
+from .factory_state import (
+    FactoryRepairJournalRetired,
+    _read_stop_evidence,
+    require_no_factory_repair_journal_at,
+)
 
 if TYPE_CHECKING:
     from .daemon_sessions import ControllerRecord
@@ -41,6 +45,9 @@ def require_retained_checkout_access(record: ControllerRecord) -> None:
                 raise PermissionError
         finally:
             os.close(fd)
+        require_no_factory_repair_journal_at(directory)
+    except FactoryRepairJournalRetired as exc:
+        raise DaemonClientError(str(exc)) from exc
     except OSError:
         raise DaemonClientError(f"retained_checkout_access_invalid: {path_class}") from None
     finally:

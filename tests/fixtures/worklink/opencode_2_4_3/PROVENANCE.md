@@ -6,19 +6,19 @@ The npm registry's stable latest was **2.4.3**, published
 2026-11-29T19:34:46.275Z. No newer stable 2.4.x exists, so use the owner's
 requested latest rather than the minimum zombie-fix patch.
 
-The published `opencode2-feature-factory@0.14.3` requires Node >=22, peers
+The published `opencode2-feature-factory@0.15.0` requires Node >=22, peers
 `solid-js ^1.9.0` and `@opentui/solid >=0.5.17`, and exact
-`feature-factory: 0.14.3`. There is no conflicting CLI/SDK peer constraint.
-[Factory changelog](https://github.com/jasoncarreira/feature-factory/blob/main/CHANGELOG.md)
-0.14.1 restores the OpenCode host permission baseline; 0.14.2 and 0.14.3 change
-verification/workflow policy, not the host API. Keep the pair at **0.14.3**.
+`feature-factory: 0.15.0`. There is no conflicting CLI/SDK peer constraint.
+The [0.15.0 changelog](https://github.com/jasoncarreira/feature-factory/blob/prime-agent-feature-factory-v0.15.0/CHANGELOG.md#0150)
+describes the removal of `story-reader` and the repair journal. See
+[`../feature_factory_0_14_3/PROVENANCE.md`](../feature_factory_0_14_3/PROVENANCE.md)
+for the retained-run probe.
 
-A freshly downloaded pair registers its active server plugin, both drivers,
-eleven specialists, `/feature` command and skill on the new binary.
+A freshly downloaded 0.15.0 pair registers its active server plugin, both drivers,
+ten specialists, `/feature` command and skill on OpenCode 2.4.3.
 `factory-result.json` is the reduced **observed** registration result.
 No provider turn, factory workflow, live deployment or Docker was run.
-npm warned that separately resolved `@opentui/core@0.9.12` wants newer Node/Bun;
-this did not prevent native headless server registration. TUI was not tested.
+TUI was not tested.
 
 ### CI image-install repair
 
@@ -29,18 +29,20 @@ normally, then the unchanged factory pair with `--legacy-peer-deps`. This omits
 TUI peers rather than changing factory versions or overriding Babel dependencies.
 The server entrypoint imports Node built-ins and its own modules, not TUI peers.
 
-On 2026-12-02, both commands succeeded in a fresh global scratch prefix:
+On 2026-12-02 both commands succeeded with the then-pinned factory pair in a
+fresh global scratch prefix. The equivalent commands with the current pin are:
 
 ```sh
 npm install --global --prefix "$SCRATCH/runtime" @opencode/cli@2.4.3 @openai/codex@0.139.0 @devtheops/opencode-plugin-otel@2.1.0 --no-audit --no-fund
-npm install --global --prefix "$SCRATCH/runtime" --legacy-peer-deps feature-factory@0.14.3 opencode2-feature-factory@0.14.3 --no-audit --no-fund
+npm install --global --prefix "$SCRATCH/runtime" --legacy-peer-deps feature-factory@0.15.0 opencode2-feature-factory@0.15.0 --no-audit --no-fund
 uv run python tests/fixtures/worklink/opencode_2_3_0/probe.py --version 2.4.3 --output "$SCRATCH/ci-probe" --scratch-root "$SCRATCH" --binary "$SCRATCH/runtime/bin/opencode" --factory-package "$SCRATCH/runtime/lib/node_modules/opencode2-feature-factory"
 ```
 
-The repeated credential/API and factory-registration probe exited 0, with both
-server children awaited (exit 143), all expected agents/skill/command present,
-and the replacement-permission check passing. The original retained captures
-below are unchanged; the repair probe did not use a provider or Docker.
+The factory-registration probe was repeated with 0.15.0 and both server children
+were awaited (exit 143). All expected agents, skill and command were present,
+and the replacement-permission check passed. Only the factory capture was
+refreshed; the retained credential and API captures below are still from the
+original OpenCode upgrade.
 
 ## Reproduction and retained evidence
 
@@ -48,9 +50,9 @@ Use an isolated scratch prefix (below, `SCRATCH` is an absolute writable directo
 
 ```sh
 npm view @opencode/cli dist-tags time --json
-npm view opencode2-feature-factory@0.14.3 peerDependencies engines dependencies --json
+npm view opencode2-feature-factory@0.15.0 peerDependencies engines dependencies --json
 npm install --prefix "$SCRATCH/install" @opencode/cli@2.4.3 --no-audit --no-fund
-npm install --prefix "$SCRATCH/install" --legacy-peer-deps opencode2-feature-factory@0.14.3 feature-factory@0.14.3 --no-audit --no-fund
+npm install --prefix "$SCRATCH/install" --legacy-peer-deps opencode2-feature-factory@0.15.0 feature-factory@0.15.0 --no-audit --no-fund
 uv run python tests/fixtures/worklink/opencode_2_3_0/probe.py --version 2.4.3 --output "$SCRATCH/contract" --scratch-root "$SCRATCH" --binary "$SCRATCH/install/node_modules/@opencode/cli-linux-arm64/bin/opencode" --factory-package "$SCRATCH/install/node_modules/opencode2-feature-factory"
 uv run python tests/fixtures/worklink/opencode_2_4_3/summarize.py "$SCRATCH/contract" "$SCRATCH/install/node_modules/@opencode/cli-linux-arm64/bin/opencode"
 ```

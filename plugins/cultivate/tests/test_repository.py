@@ -12,7 +12,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -3954,6 +3956,78 @@ async def test_repo_test_legs_process_env_and_selectors(
         f"cultivate|{' '.join(selectors or ('tests', 'plugins/cultivate/tests'))}\n"
     )
     assert state.full_tested_head == (state.git_expected_head if not selectors else None)
+
+
+@pytest.mark.asyncio
+async def test_repo_test_parametrized_selector_runs_exact_pytest_case(tmp_path, monkeypatch):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, scope, state = _repo_scope_and_state(tmp_path)
+    root = state.checkout_lease.path
+    (root / "tests").mkdir()
+    (root / "tests/test_cases.py").write_text(
+        "import pytest\n"
+        "\n"
+        "class TestCases:\n"
+        "    @pytest.mark.parametrize('case', ['wanted-case', 'other-case'])\n"
+        "    def test_case(self, case):\n"
+        "        assert case == 'wanted-case'\n",
+    )
+    selector = "tests/test_cases.py::TestCases::test_case[wanted-case]"
+    (root / "tools").mkdir()
+    pytest_launcher = root / "tools/pytest"
+    pytest_launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m pytest "$@"\n')
+    pytest_launcher.chmod(0o755)
+    command = ("./tools/pytest", "-q", "--disable-plugin-autoload")
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "python", "command": shlex.join(command), "default": True,
+        "selector_suffixes": [".py"],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    calls = []
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        calls.append(argv)
+        process = await asyncio.to_thread(
+            subprocess.run, argv, cwd=capability.path, env=env, capture_output=True, timeout=30,
+        )
+        return CollectedExecutionResult(
+            process.returncode, process.stdout, process.stderr, False, False, 0, 0,
+        )
+
+    project_tests = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: project_tests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    result = await repository.repo_test.coroutine(scope.canonical_repo, scope.pr_number, (selector,))
+
+    assert result["ok"], result
+    assert result["pytest_summary"]["passed"] == 1
+    assert calls == [(*command, selector)]
+    assert result["command"] == result["legs"][0]["command"] == calls[0]
+
+
+@pytest.mark.parametrize("selector", [
+    "tests/test_[cases].py",
+    "tests/test_[cases].py::test_case[wanted-case]",
+    "tests/test_cases.py::test_case[with space]",
+    "tests/test_cases.py::test_case[single'quote]",
+    'tests/test_cases.py::test_case[double"quote]',
+    "tests/test_cases.py::test_case[dollar$sign]",
+])
+def test_repo_test_selector_refuses_bracketed_paths_and_invalid_node_characters(tmp_path, selector):
+    path = tmp_path / selector.partition("::")[0]
+    path.parent.mkdir()
+    path.touch()
+
+    with pytest.raises(repository.ProjectTestRefusal) as refusal:
+        repository._validated_selectors(tmp_path, (selector,))
+
+    assert refusal.value.code == "test_selector_invalid"
+    assert not refusal.value.execution_started
 
 
 @pytest.mark.asyncio

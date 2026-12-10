@@ -145,6 +145,8 @@ def test_bundled_script_write_sites_match_reviewed_inventory() -> None:
             ("_seed_state_gitignore", "gi.write_text(_STATE_GITIGNORE, encoding='utf-8')"),
         ],
         "github-poller/scripts/poller.py": [
+            # Empty advisory lock; serializes the head cursor transaction.
+            ("main", "(STATE_DIR / 'cursor.lock.tmp').open('a')"),
             ("_save_cursor", "tmp.open('w', encoding='utf-8')"),
             ("_save_cursor", "os.replace(tmp, CURSOR_FILE)"),
             ("_save_cursor", "os.open(STATE_DIR, os.O_RDONLY)"),
