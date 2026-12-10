@@ -143,6 +143,7 @@ class WorklinkDefaults:
     gate_rerun_max_failures: int = 10
     max_ci_repair_rounds: int = 3
     ci_wait_timeout_s: int = 3600
+    ci_requests_per_hour: int = field(default=1800, kw_only=True)
     ci_starved_reruns: int = 2
     max_new_untracked_files: int = 200
     backend_by_category: Mapping[str, str] = field(default_factory=dict)
@@ -193,6 +194,8 @@ class WorklinkDefaults:
             raise ValueError("worklink max_ci_repair_rounds must be a nonnegative integer")
         if type(self.ci_wait_timeout_s) is not int or self.ci_wait_timeout_s <= 0:
             raise ValueError("worklink ci_wait_timeout_s must be a positive integer")
+        if type(self.ci_requests_per_hour) is not int or self.ci_requests_per_hour <= 0:
+            raise ValueError("worklink ci_requests_per_hour must be a positive integer")
         if type(self.ci_starved_reruns) is not int or self.ci_starved_reruns < 0:
             raise ValueError("worklink ci_starved_reruns must be a nonnegative integer")
         if type(self.max_new_untracked_files) is not int or self.max_new_untracked_files < 0:
@@ -371,6 +374,7 @@ class WorklinkConfig:
             ),
             max_ci_repair_rounds=defaults_data.get("max_ci_repair_rounds", default_values.max_ci_repair_rounds),
             ci_wait_timeout_s=defaults_data.get("ci_wait_timeout_s", default_values.ci_wait_timeout_s),
+            ci_requests_per_hour=defaults_data.get("ci_requests_per_hour", default_values.ci_requests_per_hour),
             ci_starved_reruns=defaults_data.get("ci_starved_reruns", default_values.ci_starved_reruns),
             max_new_untracked_files=defaults_data.get(
                 "max_new_untracked_files", default_values.max_new_untracked_files
@@ -557,7 +561,7 @@ class WorklinkConfig:
 
 
 _OVERLAY_DEFAULTS = frozenset({
-    "timeout_s", "reaper_ttl_s", "max_claim_attempts", "ci_wait_timeout_s", "max_concurrent",
+    "timeout_s", "reaper_ttl_s", "max_claim_attempts", "ci_wait_timeout_s", "ci_requests_per_hour", "max_concurrent",
 })
 
 

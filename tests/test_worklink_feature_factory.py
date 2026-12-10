@@ -936,7 +936,7 @@ def test_status_rejects_invalid_utf8_nul_and_oversize(payload: bytes) -> None:
 def test_resolve_entrypoint_is_absolute_package_bound_and_lockstep(tmp_path: Path) -> None:
     entrypoint = package_entrypoint(tmp_path)
     assert resolve_factory_entrypoint(entrypoint) == entrypoint.resolve()
-    assert FACTORY_VERSION == "0.14.3"
+    assert FACTORY_VERSION == "0.15.0"
     with pytest.raises(FactoryContractError, match="absolute"):
         resolve_factory_entrypoint(Path("feature-factory/bin/factory.js"))
 
@@ -946,7 +946,7 @@ def test_admit_rejects_nonexistent_entrypoint(tmp_path: Path) -> None:
         FeatureFactoryBackend(entrypoint=str(tmp_path / "factory.js")).admit()
 
 
-@pytest.mark.parametrize("dependency", [None, "^0.14.3", "0.14.1", "*", {"version": "0.14.3"}])
+@pytest.mark.parametrize("dependency", [None, "^0.15.0", "0.14.1", "0.14.3", "*", {"version": "0.15.0"}])
 def test_resolver_requires_exact_adapter_dependency(tmp_path, dependency):
     entrypoint = package_entrypoint(tmp_path)
     manifest = entrypoint.parents[2] / "opencode2-feature-factory/package.json"
@@ -977,8 +977,8 @@ def test_resolver_refuses_managed_v1_but_ignores_optional_claude(tmp_path):
     ],
 )
 @pytest.mark.parametrize("installed_version", [
-    "0.10.11", "0.14.1", "^0.14.3",
-    pytest.param(f"0.14.{int(FACTORY_VERSION.split('.')[2]) - 1}", id="previous-patch"),
+    "0.10.11", "0.14.1", "^0.15.0",
+    pytest.param("0.14.3", id="previous-release"),
 ])
 def test_admit_rejects_either_package_version_mismatch(
     tmp_path: Path,
@@ -1005,7 +1005,7 @@ def test_admit_rejects_either_package_version_mismatch(
     assert calls == []
 
 
-def test_capability_probe_matrix_uses_exact_seventeen_nonmutating_commands(
+def test_capability_probe_matrix_excludes_the_retired_command(
     tmp_path: Path,
 ) -> None:
     entrypoint = package_entrypoint(tmp_path)
@@ -1014,7 +1014,7 @@ def test_capability_probe_matrix_uses_exact_seventeen_nonmutating_commands(
     def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         calls.append(tuple(args))
         command = args[2]
-        if command == "__mimir_unknown_command_probe__":
+        if command in {"__mimir_unknown_command_probe__", "reverify-repair"}:
             diagnostic = f"unknown command {command}"
         else:
             diagnostic = f"usage: factory {command}\nmissing required argument for {command}"
@@ -1022,7 +1022,8 @@ def test_capability_probe_matrix_uses_exact_seventeen_nonmutating_commands(
 
     backend = FeatureFactoryBackend(entrypoint=str(entrypoint), runner=runner)
     assert backend.admit() == entrypoint.resolve()
-    assert len(FACTORY_COMMANDS) == 17
+    assert len(FACTORY_COMMANDS) == 16
+    assert all("reverify-repair" not in call[2:] for call in calls)
     assert [call[2:] for call in calls[1:]] == [argv for _, argv in FACTORY_COMMANDS]
     assert calls[0][2:] == ("__mimir_unknown_command_probe__",)
 
@@ -1066,7 +1067,7 @@ def test_capability_probe_isolated_execution_contract(tmp_path: Path) -> None:
 
     probe_factory_capabilities(entrypoint, runner=runner)
     forbidden = {"--version", "--help", "help", "cancel", "factory", "feature-factory"}
-    assert len(observed) == 18
+    assert len(observed) == 17
     for call in observed:
         assert call["args"][:2] == ("node", str(entrypoint))
         assert not forbidden.intersection(call["args"][2:])

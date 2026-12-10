@@ -26,6 +26,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,7 +68,9 @@ from mimir.plugins.registry import PolicyRegistry
 from mimir.turn_logger import TurnLogger
 
 
-def _make_agent(tmp_path: Path) -> Agent:
+def _make_agent(
+    tmp_path: Path, *, turn_timeout_display_clock: Callable[[], float] | None = None,
+) -> Agent:
     """Construct an Agent rooted at ``tmp_path``. Skips
     ``_build_agent_if_needed`` — these tests drive
     ``_build_turn_prompt`` directly without invoking the model.
@@ -80,6 +83,7 @@ def _make_agent(tmp_path: Path) -> Agent:
         turn_logger=TurnLogger(cfg.turns_log),
         message_buffer=MessageBuffer(history_path=cfg.home / "messages.jsonl"),
         index_generator=IndexGenerator(cfg.home),
+        turn_timeout_display_clock=turn_timeout_display_clock,
     )
 
 
@@ -134,26 +138,25 @@ async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_pa
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from mimir import prompts
-    from mimir._context import get_current_turn
-
     requests = []
+    model_call_index = 0
 
     class RecordingModel(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):
             return self
 
-        def _generate(self, messages, *args, **kwargs):
+        async def _agenerate(self, messages, *args, **kwargs):
+            nonlocal model_call_index
             requests.append(next(message.content for message in reversed(messages)
                                  if isinstance(message, HumanMessage)))
-            return super()._generate(messages, *args, **kwargs)
+            result = await super()._agenerate(messages, *args, **kwargs)
+            model_call_index += 1
+            return result
 
     def sample_clock():
-        return get_current_turn().turn_timeout_display.started_at + 19 * len(requests)
+        # Use an exact epoch and advance only when the fake model answers.
+        return 100.0 + 19 * model_call_index
 
-    monkeypatch.setattr(prompts, "asyncio", SimpleNamespace(
-        get_running_loop=lambda: SimpleNamespace(time=sample_clock),
-    ))
     model = RecordingModel(messages=iter([
         AIMessage(content="", tool_calls=[{
             "name": "write_todos", "args": {"todos": []}, "id": "todos", "type": "tool_call",
@@ -166,7 +169,7 @@ async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_pa
     monkeypatch.setattr("mimir.tools.all_mimir_tools", lambda **kwargs: [])
     monkeypatch.setattr("mimir.agent.log_event", AsyncMock())
     monkeypatch.setattr("mimir.agent.log_event_sync", Mock())
-    agent = _make_agent(tmp_path)
+    agent = _make_agent(tmp_path, turn_timeout_display_clock=sample_clock)
     agent._config = replace(agent._config, turn_timeout_seconds=timeout, resend_nudge_channels=())
     monkeypatch.setattr(
         agent, "_assemble_usage_block",
@@ -176,14 +179,17 @@ async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_pa
 
     assert record.error is None
     assert len(requests) == 2
-    for prompt, elapsed in zip(requests, (0, 19), strict=True):
+    for call_index, (prompt, elapsed) in enumerate(zip(requests, (0, 19), strict=True), start=1):
+        _, header, body = prompt.partition("## Resource usage\n\n")
+        usage = header + body.split("\n\n## ", 1)[0]
+        failure = f"Model call {call_index} Resource usage:\n{usage or '<missing>'}"
         clock = (
             f"{elapsed} s elapsed / {timeout} s limit for the model stream."
             if timeout else f"disabled ({elapsed} s elapsed in the model stream)."
         )
-        assert f"## Resource usage\n\nTurn timeout: {clock}" in prompt
-        assert prompt.count("Turn timeout:") == 1
-        assert ("Usage figures" in prompt) == show_usage
+        assert usage.startswith(f"## Resource usage\n\nTurn timeout: {clock}"), failure
+        assert prompt.count("Turn timeout:") == 1, failure
+        assert ("Usage figures" in usage) == show_usage, failure
 
 
 def test_plugin_prompt_registry_section_inventory_is_closed() -> None:
@@ -670,8 +676,9 @@ async def test_anthropic_request_cache_marker_budget_with_tool_followup(monkeypa
     message = _turn_human_message(prompt, stable, model)
     message.id = "cache-probe"
     ctx = _make_ctx(AgentEvent(trigger="user_message", channel_id="web:cache"))
+    clock = asyncio.get_running_loop().time
     ctx.turn_timeout_display = TurnTimeoutDisplay(
-        3600, asyncio.get_running_loop().time(), message.id, len(stable), len(stable),
+        3600, clock(), message.id, len(stable), len(stable), clock=clock,
     )
     token = set_current_turn(ctx)
     try:

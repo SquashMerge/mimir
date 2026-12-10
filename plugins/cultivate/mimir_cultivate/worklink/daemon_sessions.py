@@ -18,6 +18,7 @@ import uuid
 
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
+from .factory_ownership import FactorySandboxOwnershipError
 from .lease_wait import SOCKET_ENV
 from .order_timing import render_session_deadline
 
@@ -776,15 +777,21 @@ class SessionController:
         try:
             if self.record.job_service_failure is not None:
                 raise JobServiceIdle(self.record.job_service_failure)
-            return await self._bounded(self._observe(stdout_limit=stdout_limit))
+            outcome = await self._bounded(self._observe(stdout_limit=stdout_limit))
         except TimeoutError:
             await self.cancel()
-            return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
-                                   SessionError("timeout", "Worklink session deadline exceeded"))
+            outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
+                                     SessionError("timeout", "Worklink session deadline exceeded"))
         except JobServiceIdle as exc:
             await self.cancel()
-            return SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
-                                  SessionError("job_service_idle", str(exc)))
+            outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
+                                     SessionError("job_service_idle", str(exc)))
+        if self.record.kind == "leaf":
+            from .builder_reports import observe_reports
+
+            outcome = replace(outcome, builder_reports=observe_reports(
+                self.path.with_suffix(".home"), self._redacted))
+        return outcome
 
     async def _pending_question(self) -> SessionError | None:
         """Read-only backstop for old sessions or a daemon permission regression.
@@ -1364,6 +1371,9 @@ def main() -> int:
         response = asyncio.run(_executor_operation(json.loads(raw)))
         sys.stdout.write(json.dumps(response, allow_nan=False))
         return 0
+    except FactorySandboxOwnershipError as exc:
+        sys.stdout.write(json.dumps({"failure": {"class": type(exc).__name__, "reason": exc.reason}}))
+        return 1
     except DaemonClientError as exc:
         if exc.reason in {"transport failure", "missing log watermark"}:
             sys.stdout.write('{"transport_lost":true}')

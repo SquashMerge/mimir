@@ -1566,9 +1566,12 @@ class Agent:
         turn_event_bus: Any = None,
         chat_skill_registry: ChatSkillRegistry | None = None,
         trace_controller: Any = None,
+        *,
+        turn_timeout_display_clock: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._trace_controller = trace_controller
+        self._turn_timeout_display_clock = turn_timeout_display_clock
         self._turn_logger = turn_logger
         self._buffer = message_buffer
         self._identity_resolver = getattr(message_buffer, "resolver", None)
@@ -3765,8 +3768,14 @@ class Agent:
         deferred_records: list[tuple[AgentEvent, str]] = []
         try:
             async with _timeout_ctx:
-                loop = asyncio.get_running_loop()
-                stream_started = _timeout_ctx.when() - timeout if timeout > 0 else loop.time()
+                # An injected display clock supplies both samples. The actual
+                # timeout still uses asyncio's deadline and event-loop clock.
+                display_clock = self._turn_timeout_display_clock
+                if display_clock is None:
+                    display_clock = asyncio.get_running_loop().time
+                    stream_started = _timeout_ctx.when() - timeout if timeout > 0 else display_clock()
+                else:
+                    stream_started = display_clock()
                 stable_prefix = stable_prefix_out[0] if stable_prefix_out else ""
                 turn_message = _turn_human_message(turn_prompt, stable_prefix, self._agent_model)
                 # Assign the message ID before LangGraph so the request-only
@@ -3779,6 +3788,7 @@ class Agent:
                     message_id=message_id,
                     usage_offset=resource_usage_offset_out[0] if resource_usage_offset_out else 0,
                     stable_prefix_chars=len(stable_prefix),
+                    clock=display_clock,
                 )
                 # ``stream_mode="values"`` yields the full state snapshot
                 # after each graph step; ``state.get("messages", [])`` is

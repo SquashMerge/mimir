@@ -38,6 +38,13 @@ host shares a heavy-run lease (`MIMIR_HEAVY_LOCK_FILE` is set; Worklink passes i
 to builders and gates), it waits for other agents' heavy runs instead of competing
 with them for CPU; when it is unset, it runs the command directly.
 
+For operator heavy runs, use `sh scripts/heavy-small.sh` for lint, focused
+serial pytest, focused `cargo nextest` with explicit selectors on a warm
+target, and mutation-rig runs. The small lane has its own FIFO and a 15-minute
+default run cap. Use the medium or large lane for full suites, browser lanes,
+release builds, cold cargo builds, and measurements. See
+[Heavy-run lanes](docs/configuration.md#heavy-run-lanes).
+
 A test that passes alone and fails in the full suite is **not flaky** — it is
 asserting ambient state it does not own. See *Don't assert on ambient state you
 don't own* in CONTRIBUTING.md, which distinguishes that from the legitimate case of

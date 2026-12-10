@@ -31,9 +31,10 @@ from mimir._atomic import atomic_write_json
 from mimir.github_identity import same_github_pr_url, same_github_repo
 from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate.forge import GitHubForgeClient, GitHubIdentityVerificationError
+from .ci_budget import CIPollBudget
 from .ci_gate import (
-    CI_YIELD_OUTCOMES, CIResult, StarvedReruns, _CIMergeHandoff, _CIStateChanged,
-    _TransientForgeReadError, ready_pr, rerun_infrastructure, wait_for_ci,
+    CI_YIELD_OUTCOMES, CIReadSession, CIResult, StarvedReruns, _CIMergeHandoff, _CIStateChanged,
+    _RateLimited, _TransientForgeReadError, _sleep_until_retry, ready_pr, rerun_infrastructure, wait_for_ci,
 )
 from .backends import (
     CheckoutShape,
@@ -113,6 +114,7 @@ from .backends.feature_factory import (
 )
 from .backends.registry import factory_run_timeout_s
 from .backends.opencode import transcript_path, write_transcript
+from .factory_ownership import FactorySandboxOwnershipError
 from .factory_state import (
     FactoryRecordError,
     FactoryRunRecord,
@@ -123,6 +125,7 @@ from .factory_state import (
     factory_process_is_verified_dead,
     factory_record_run_ids,
     load_factory_records_for_issue,
+    require_no_factory_repair_journal,
     save_factory_record,
 )
 from .detached_dispatch import FactoryRecoveryIdentity
@@ -1301,7 +1304,7 @@ class WorklinkRunner:
         execution = execution_for_backend(backend)
         if execution.substrate == "opencode_daemon":
             from .compute import OpenCodeDaemonComputeBackend
-            compute = OpenCodeDaemonComputeBackend()
+            compute = OpenCodeDaemonComputeBackend(report_home=self.home)
         elif execution.home_projection_profile != "none":
             from .identities import get_identities
             compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
@@ -2506,6 +2509,17 @@ class WorklinkRunner:
                 ci_reason = "pushed CI head or repository could not be resolved"
             else:
                 ci_reason = ""
+                ci_runner = CIReadSession(runner, CIPollBudget(self.home, config.defaults.ci_requests_per_hour))
+
+                def ci_event(event: str, **fields) -> None:
+                    _log_event(event, issue_id=issue.issue_id, attempt=attempt, head_sha=sha, **fields)
+
+                def ci_stopped() -> bool:
+                    return operator_stop_requested(self.home, issue.issue_id, attempt)
+
+                def record_ci_limit(exc: _RateLimited) -> None:
+                    ci_event("worklink_ci_rate_limited", reset_at=exc.reset_at, retry_at=exc.retry_time)
+
                 rerun_heads: set[str] = set()
                 starved_reruns: dict[str, StarvedReruns] = {}
                 if ci_resume is not None:
@@ -2543,23 +2557,27 @@ class WorklinkRunner:
                     save_run_state(self.home, ci_state)
                     terminal_release.retain_for_recovery = True
                     ci_result = await wait_for_ci(
-                        runner, repo_slug, pr_url, sha,
+                        ci_runner, repo_slug, pr_url, sha,
                         timeout_s=max(0.0, (datetime.fromisoformat(ci_deadline_at) - datetime.now(UTC)).total_seconds()),
-                        stopped=lambda: operator_stop_requested(self.home, issue.issue_id, attempt),
+                        stopped=ci_stopped,
                         previous_sha=previous_sha,
                         ci_starved_reruns=0 if legacy_resume else config.defaults.ci_starved_reruns,
                         starved_reruns=retries,
                         save_starved_reruns=lambda: save_starved_reruns(
                             checkpoint_path(self.home, issue.issue_id), retries),
-                        event_logger=lambda event, **fields: _log_event(
-                            event, issue_id=issue.issue_id, attempt=attempt, head_sha=sha, **fields),
+                        event_logger=ci_event,
                     )
                     # A rerun on this head must not restart the propagation window.
                     previous_sha = None
                     if ci_result.outcome == "infrastructure":
                         if sha not in rerun_heads:
+                            try:
+                                rerun = await rerun_infrastructure(ci_runner, repo_slug, pr_url, sha, ci_result.rerun_ids)
+                            except _RateLimited as exc:
+                                record_ci_limit(exc)
+                                continue
                             rerun_heads.add(sha)
-                            if await rerun_infrastructure(runner, repo_slug, pr_url, sha, ci_result.rerun_ids):
+                            if rerun:
                                 continue
                         ci_reason = (
                             "CI infrastructure failure after at most one rerun: " + ci_result.reason
@@ -2571,10 +2589,13 @@ class WorklinkRunner:
                             ci_reason = "stopped by operator"
                             break
                         try:
-                            await asyncio.to_thread(_update_ci_pr_body, runner, pr_url, ci_result.checks, ci_rounds, sha)
-                            await ready_pr(runner, pr_url, sha)
+                            await asyncio.to_thread(_update_ci_pr_body, ci_runner, pr_url, ci_result.checks, ci_rounds, sha)
+                            await ready_pr(ci_runner, pr_url, sha)
                         except _CIStateChanged:
                             continue  # Re-derive CI; publication did not happen.
+                        except _RateLimited as exc:
+                            record_ci_limit(exc)
+                            continue
                         except _TransientForgeReadError as exc:
                             ci_result = CIResult("timeout", str(exc))
                             ci_reason = str(exc) + "; next reaper tick retries live CI"
@@ -2601,16 +2622,20 @@ class WorklinkRunner:
                     # Hosted CI owns no local slot. Re-enter the ordinary cap,
                     # in issue-id order with other pending repairs, before even
                     # constructing a builder repair or running checkout gates.
+                    next_slot_poll = 0.0
                     while not claims.try_acquire_ci_slot(claim_record, cap=config.defaults.max_concurrent):
                         if operator_stop_requested(self.home, issue.issue_id, attempt):
                             break
-                        from .ci_gate import _snapshot
-                        try:
-                            current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
-                        except (_CIStateChanged, _TransientForgeReadError, _CIMergeHandoff):
-                            break
-                        if current_ci.outcome not in {"red", "conflicting"}:
-                            break
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_slot_poll:
+                            from .ci_gate import _snapshot
+                            try:
+                                current_ci = await asyncio.to_thread(_snapshot, ci_runner, repo_slug, pr_url, sha)
+                            except (_CIStateChanged, _TransientForgeReadError, _CIMergeHandoff):
+                                break
+                            if current_ci.outcome not in {"red", "conflicting"}:
+                                break
+                            next_slot_poll = now + ci_runner.budget.interval(10)
                         await asyncio.sleep(1)
                     if operator_stop_requested(self.home, issue.issue_id, attempt):
                         ci_reason = "stopped by operator"
@@ -2620,7 +2645,10 @@ class WorklinkRunner:
                     # route by the live outcome.
                     from .ci_gate import _snapshot
                     try:
-                        current_ci = await asyncio.to_thread(_snapshot, runner, repo_slug, pr_url, sha)
+                        current_ci = await asyncio.to_thread(_snapshot, ci_runner, repo_slug, pr_url, sha)
+                    except _RateLimited as exc:
+                        record_ci_limit(exc)
+                        continue
                     except (_CIStateChanged, _TransientForgeReadError):
                         continue
                     except _CIMergeHandoff as exc:
@@ -2652,8 +2680,12 @@ class WorklinkRunner:
                         try:
                             integration_base = await asyncio.to_thread(
                                 _prepare_ci_base_integration, lease.path, lease.base_ref,
-                                repo_slug, pr_url, sha, runner=runner, publication=publication,
+                                repo_slug, pr_url, sha, runner=ci_runner, publication=publication,
                             )
+                        except _RateLimited as exc:
+                            ci_rounds -= 1  # No base merge started.
+                            record_ci_limit(exc)
+                            continue
                         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                             ci_reason = "base integration failed: " + redact_text(str(exc))[:500]
                             break
@@ -2757,7 +2789,18 @@ class WorklinkRunner:
                             break
                         # A moved remote branch must never be overwritten by a repair.
                         from .ci_gate import _head
-                        if await asyncio.to_thread(_head, runner, pr_url) != sha:
+                        while not ci_stopped():
+                            try:
+                                live_head = await asyncio.to_thread(_head, ci_runner, pr_url)
+                                break
+                            except _RateLimited as exc:
+                                record_ci_limit(exc)
+                                # Keep the unpublished repair and its claim intact.
+                                await _sleep_until_retry(exc, deadline=float("inf"), stopped=ci_stopped)
+                        else:
+                            ci_reason = "stopped by operator"
+                            break
+                        if live_head != sha:
                             ci_reason = "PR head moved by another actor"
                             break
                         if integration_base is not None:
@@ -3127,6 +3170,7 @@ class WorklinkRunner:
                 return WorklinkRunResult(issue_id, claim.attempt, "publication_released", pr_url=evidence.pr_url)
             runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
             config = WorklinkConfig.load(self.home / "worklink.yaml")
+            ci_runner = CIReadSession(runner, CIPollBudget(self.home, config.defaults.ci_requests_per_hour))
             claims = ChainlinkClaims(
                 chainlink_bin=self.chainlink_bin, agent_id=claim.agent_id,
                 runner=_list_runner(runner), home_path=self.home, event_logger=_log_event,
@@ -3173,12 +3217,12 @@ class WorklinkRunner:
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
             # Restart recovery requires an OPEN PR, unlike parked/merged recovery.
             merged_sha = (None if _restart_state is not None or terminal is not None else
-                await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo))
+                await asyncio.to_thread(merged_checkpoint_commit, ci_runner, evidence, self.repo))
             live_terminal = None
             if merged_sha is None and terminal is None:
                 parked = _restart_state is None
                 live = await asyncio.to_thread(
-                    _snapshot, runner, repo_slug, evidence.pr_url, evidence.head_sha,
+                    _snapshot, ci_runner, repo_slug, evidence.pr_url, evidence.head_sha,
                     recover_cancelled=parked and evidence.status == "ci_runner_starved",
                 )
                 if _restart_state is not None and live.outcome == "moved":
@@ -3216,14 +3260,14 @@ class WorklinkRunner:
                             if (retries.counts.get(item.name, 0) >= config.defaults.ci_starved_reruns
                                     or item.job_id in retries.rerun_jobs):
                                 continue
-                            if await rerun_starved_check(runner, repo_slug, evidence.pr_url, evidence.head_sha,
+                            if await rerun_starved_check(ci_runner, repo_slug, evidence.pr_url, evidence.head_sha,
                                                         item, retries, lambda: save_starved_reruns(path, retries)):
                                 rerun_started = True
                         if rerun_started:
                             return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
                                 reason=live.reason + "; rerun requested; next reaper tick rechecks live CI")
                     live_pr = await asyncio.to_thread(
-                        _pr_state_data, runner, evidence.pr_url,
+                        _pr_state_data, ci_runner, evidence.pr_url,
                         attest_ready=live.outcome != "review_changes_requested",
                     )
                     if live_pr["headRefOid"] != evidence.head_sha:
@@ -3231,14 +3275,14 @@ class WorklinkRunner:
                     return self._finish_ci_hold(evidence, live_terminal, terminal_release)
                 if merged_sha is not None:
                     # Re-verify after reservation; cached CI is never merge authority.
-                    if await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo) != merged_sha:
+                    if await asyncio.to_thread(merged_checkpoint_commit, ci_runner, evidence, self.repo) != merged_sha:
                         raise _CIStateChanged("merged CI PR changed during finalization")
                     completed = replace(
                         evidence, status="completed", failure_reason=None, blocked_reason=None,
                         finished_at=datetime.now(UTC).isoformat(),
                         observed_pr_head_sha=evidence.head_sha,
                         commands=[*evidence.commands, CommandResult(
-                            cmd=f"gh pr view {evidence.pr_url} --json headRefOid,state,mergeCommit",
+                            cmd=f"gh api graphql (PR {evidence.pr_url}: headRefOid, state, mergeCommit)",
                             exit_code=0,
                             summary=f"MERGED authorized head={evidence.head_sha} merge_commit={merged_sha}",
                         )],
@@ -3276,7 +3320,7 @@ class WorklinkRunner:
                 execution = execution_for_backend(backend)
                 if execution.substrate == "opencode_daemon":
                     from .compute import OpenCodeDaemonComputeBackend
-                    compute = OpenCodeDaemonComputeBackend()
+                    compute = OpenCodeDaemonComputeBackend(report_home=self.home)
                 elif execution.home_projection_profile != "none":
                     compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
                 issue = ChainlinkIssueReader(chainlink_bin=self.chainlink_bin, runner=runner).read(issue_id)
@@ -3469,6 +3513,9 @@ class WorklinkRunner:
                         return resumed
                     reason += ": " + (resumed.reason or "CI continuation refused")
                 except (_TransientForgeReadError, _CIStateChanged) as exc:
+                    if isinstance(exc, _RateLimited):
+                        _log_event("worklink_ci_rate_limited", issue_id=issue_id, attempt=state.attempt,
+                                   reset_at=exc.reset_at, retry_at=exc.retry_time)
                     return WorklinkRunResult(issue_id, state.attempt, "ci_waiting",
                         reason=f"{exc}; next reaper tick retries live CI")
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -3686,7 +3733,7 @@ class WorklinkRunner:
             from .worker_client import WorkerClient
             compute = OpenCodeDaemonComputeBackend(client=WorkerClient.for_path_checkout(
                 Path(state.checkout), issue_id=state.issue_id, attempt=state.attempt,
-                run_uid=get_identities().worklink_uid))
+                run_uid=get_identities().worklink_uid, report_home=self.home))
             if state.phase == "admission_uncertain":
                 try:
                     recovered = await compute.recover_admission(state.launch_generation)
@@ -4019,11 +4066,12 @@ class WorklinkRunner:
             from .identities import get_identities
 
             compute = LocalSubprocessComputeBackend.for_path_checkout(get_identities().worklink_uid)
-        if execution.substrate == "opencode_daemon" and callable(getattr(compute, "_launch_contained", None)):
+        if execution.substrate == "opencode_daemon":
             runner = _factory_git_runner(runner)
-            from .compute import OpenCodeDaemonComputeBackend
+            if callable(getattr(compute, "_launch_contained", None)):
+                from .compute import OpenCodeDaemonComputeBackend
 
-            compute = OpenCodeDaemonComputeBackend()
+                compute = OpenCodeDaemonComputeBackend()
         if autonomous:
             allowed, reason = config.autonomous_compute_allowed(
                 compute.name, compute.capabilities()
@@ -4204,6 +4252,7 @@ class WorklinkRunner:
                     base=base,
                     command_runner=runner,
                 )
+                require_no_factory_repair_journal(sandbox, candidate.run_id)
                 try:
                     live = selected.status(
                         candidate.run_id, sandbox=sandbox, launcher=candidate.launcher,
@@ -4547,7 +4596,8 @@ class WorklinkRunner:
             host_unverified = factory_launch_uncertain or bool(current is not None and not current.children_reaped
                 and (current.host == "claude_code" or current.handle is not None
                      and current.handle.substrate == "opencode_daemon"))
-            preserved_ref, preservation_error = (None, None) if host_unverified else _preserve_failed_factory_run(
+            can_preserve = not (host_unverified or isinstance(exc, FactorySandboxOwnershipError))
+            preserved_ref, preservation_error = (None, None) if not can_preserve else _preserve_failed_factory_run(
                 home=self.home, trusted_repo=self.repo, record=current)
             reason = original_reason
             if published:
@@ -4564,7 +4614,7 @@ class WorklinkRunner:
                 reason += f"; completed work preserved at {preserved_ref}"
             elif preservation_error is not None:
                 reason += f"; completed work preservation failed: {preservation_error}"
-            if not published and current is not None and not host_unverified:
+            if not published and current is not None and can_preserve:
                 # #2114: the unpublished epic attempt is kept locally as reference
                 # for the next attempt, never pushed. A pushed feature branch
                 # (above) holds only merged slices, not the sandbox's other or
@@ -4838,6 +4888,7 @@ class WorklinkRunner:
             base=base,
             command_runner=runner,
         )
+        require_no_factory_repair_journal(sandbox, retained.run_id)
         pre = backend.status(retained.run_id, sandbox=sandbox, launcher=retained.launcher)
         _require_factory_status(pre, retained)
         if retained.controller_phase == "terminal" and not pre.is_terminal:
@@ -4952,6 +5003,7 @@ class WorklinkRunner:
                 self._archive_factory_park(next(iter(prior.values())), retained)
         if daemon_host and not fresh_running:
             await _cancel_and_cleanup_factory_handle(compute, handle)
+        require_no_factory_repair_journal(sandbox, retained.run_id)
         if pre.lock_session is not None:
             await _await_factory_control(backend.lock, retained.run_id, "release", session=retained.session,
                                    sandbox=sandbox, launcher=retained.launcher)
@@ -6345,7 +6397,13 @@ def _verify_factory_recovery_binding(
     base: str,
     command_runner: Runner,
 ) -> Path:
-    sandbox = _verify_factory_recovery_target(
+    if claim_record.issue_id != issue.issue_id:
+        raise WorklinkError("factory recovery claim issue does not match")
+    if claim_record.agent_id != claims.agent_id or claims.agent_id != runner.agent_id:
+        raise WorklinkError("factory recovery claim owner does not match")
+    if not getattr(claims, "_lock_still_held_by")(claim_record):
+        raise WorklinkError("factory recovery claim is not retained")
+    return _verify_factory_recovery_target(
         runner=runner,
         issue=issue,
         retained=retained,
@@ -6353,14 +6411,8 @@ def _verify_factory_recovery_binding(
         repo_slug=repo_slug,
         base=base,
         command_runner=command_runner,
+        repair_ownership=False,
     )
-    if claim_record.issue_id != issue.issue_id:
-        raise WorklinkError("factory recovery claim issue does not match")
-    if claim_record.agent_id != claims.agent_id or claims.agent_id != runner.agent_id:
-        raise WorklinkError("factory recovery claim owner does not match")
-    if not getattr(claims, "_lock_still_held_by")(claim_record):
-        raise WorklinkError("factory recovery claim is not retained")
-    return sandbox
 
 
 def _verify_factory_recovery_target(
@@ -6372,6 +6424,7 @@ def _verify_factory_recovery_target(
     repo_slug: str,
     base: str,
     command_runner: Runner,
+    repair_ownership: bool = True,
 ) -> Path:
     from ..tracker.urls import issue_urls_equal
 
@@ -6404,7 +6457,7 @@ def _verify_factory_recovery_target(
                                          or retained.run_id == epic_run_id(retained.issue_id))):
         raise WorklinkError("retained factory session is missing")
     sandbox = Path(retained.sandbox)
-    from .worker_client import worklink_checkout_root, factory_checkout_for_path
+    from .worker_client import WorkerClient, worklink_checkout_root, factory_checkout_for_path
 
     binding = factory_checkout_for_path(sandbox)
     if (sandbox.is_relative_to(worklink_checkout_root()) or retained.opencode_session_id is not None
@@ -6418,7 +6471,14 @@ def _verify_factory_recovery_target(
         or sandbox != binding[0] / ".factory-sandboxes" / retained.run_id
     ):
         raise WorklinkError("factory recovery sandbox is outside the recorded worker checkout")
-    if not sandbox.is_absolute() or not sandbox.is_dir() or sandbox.is_symlink():
+    if binding is not None:
+        # The caller holds the issue resource lock. Repair only after verified
+        # retirement; a possibly live driver gets a read-only Git owner check.
+        checkout, issue_id, attempt = binding
+        WorkerClient.for_factory_checkout(checkout, issue_id=issue_id, attempt=attempt).ensure_factory_sandbox_owner(
+            sandbox, repair=repair_ownership and factory_process_is_verified_dead(retained),
+        )
+    elif not sandbox.is_absolute() or not sandbox.is_dir() or sandbox.is_symlink():
         raise WorklinkError("retained factory sandbox is unavailable")
     _verify_factory_checkout(
         sandbox,
@@ -6437,9 +6497,7 @@ def _factory_git_runner(controller_runner: Runner) -> Runner:
 
     def run(
         args: Sequence[str] | str,
-        cwd: Path | None = None,
-        *,
-        text: bool = True,
+        *positional: Any,
         **kwargs: Any,
     ) -> subprocess.CompletedProcess:
         if len(args) >= 3 and list(args[:2]) == ["git", "-C"]:
@@ -6449,16 +6507,17 @@ def _factory_git_runner(controller_runner: Runner) -> Runner:
                 boundary = root.parent.stat(follow_symlinks=False)
                 if boundary.st_uid != get_identities().mimir_uid or not stat.S_ISDIR(boundary.st_mode):
                     raise WorklinkError("factory checkout boundary is not controller-owned")
-                # Initial clone setup still belongs to the controller. After
-                # exposure, even read-only Git commands use the worker executor.
-                if stat.S_IMODE(boundary.st_mode) != 0o2700:
+                # Only the private outer clone belongs to the controller.
+                # Never fall back to controller Git for a nested run sandbox.
+                if Path(args[2]) != root or stat.S_IMODE(boundary.st_mode) != 0o2700:
                     result = run_factory_control(root, args, env=_control_environment())
+                    text = kwargs.get("text", True)
                     return subprocess.CompletedProcess(
                         args, result.returncode,
                         result.stdout.decode() if text else result.stdout,
                         result.stderr.decode() if text else result.stderr,
                     )
-        return controller_runner(args, cwd=cwd, text=text, **kwargs)
+        return controller_runner(args, *positional, **kwargs)
 
     return run
 
@@ -8700,10 +8759,9 @@ def _update_ci_pr_body(
 ) -> None:
     if re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
         raise WorklinkError("invalid CI evidence head")
-    result = runner(["gh", "pr", "view", pr_url, "--json", "body"])
-    if result.returncode != 0:
-        raise WorklinkError("cannot read draft PR evidence")
-    payload = json.loads(result.stdout)
+    from .ci_gate import _pr_json, _raise_rate_limit
+
+    payload = _pr_json(runner, pr_url, "body")
     if not isinstance(payload, dict) or not isinstance(payload.get("body"), str):
         raise WorklinkError("cannot read draft PR evidence")
     body = payload["body"].split("\n- CI repair rounds: ", 1)[0]
@@ -8718,6 +8776,7 @@ def _update_ci_pr_body(
     lines = [f"- CI repair rounds: {rounds}", f"- CI: {green}/{len(checks)} checks green on {sha}"]
     result = runner(["gh", "pr", "edit", pr_url, "--body", body.rstrip() + "\n" + "\n".join(lines) + "\n"])
     if result.returncode != 0:
+        _raise_rate_limit(runner, None, {}, (result.stderr or result.stdout or "")[:4000])
         raise WorklinkError("cannot update draft PR CI evidence")
 
 

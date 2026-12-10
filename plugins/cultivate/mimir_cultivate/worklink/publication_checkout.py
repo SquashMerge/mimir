@@ -17,14 +17,14 @@ from .identities import get_identities
 from .worker_client import worklink_checkout_root
 
 
-def reclaim_directory(fd: int) -> list[str]:
+def reclaim_directory(fd: int, *, factory: bool = False) -> list[str]:
     """Best effort across entries; never follow symlinks or mutate hardlink peers."""
     identities = get_identities()
     fresh = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     failed: list[str] = []
     try:
         _normalize_directory_fd(
-            fresh, identities.mimir_uid, identities.worklink_gid,
+            fresh, identities.worklink_uid if factory else identities.mimir_uid, identities.worklink_gid,
             reclaim_special=True, failed_paths=failed,
         )
         # Keep the root's owner: factory control still authenticates that owner.
@@ -34,8 +34,8 @@ def reclaim_directory(fd: int) -> list[str]:
     return failed
 
 
-def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> None:
-    """Pin a leaf or factory sandbox below a controller-owned attempt boundary."""
+def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> bool:
+    """Pin the checkout below its controller boundary and report factory layout."""
     from .worker_exec import _identity_integer, _positive_integer
 
     issue = _positive_integer(request, "issue")
@@ -89,6 +89,7 @@ def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> None:
             raise RuntimeError("publication reclaim checkout owner is invalid")
     finally:
         os.close(current)
+    return len(parts) >= 3
 
 
 def reclaim_for_publication(fd: int) -> list[str]:

@@ -35,7 +35,7 @@ def _image_factory_version() -> str:
 
 def test_current_factory_documentation_matches_runtime_version() -> None:
     factory_version = _image_factory_version()
-    assert FACTORY_VERSION == factory_version == "0.14.3"
+    assert FACTORY_VERSION == factory_version == "0.15.0"
     for tool in DEFAULT_TOOL_PINS:
         if tool.name in {"feature-factory", "opencode2-feature-factory"}:
             assert tool.pin == factory_version

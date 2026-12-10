@@ -238,9 +238,10 @@ async def main():
             raise AssertionError('image factory plugin did not register')
         agents = {a['id'] for a in (await client._request('GET', '/api/agent'))['data']}
         assert {'feature-factory', 'run-orchestrator', 'backend-builder', 'frontend-builder',
-                'story-reader', 'story-writer', 'codebase-researcher', 'design-interpreter',
+                'story-writer', 'codebase-researcher', 'design-interpreter',
                 'spec-writer', 'work-decomposer', 'work-reviewer', 'test-verifier',
                 'implementation-validator'} <= agents
+        assert 'story-reader' not in agents
         assert 'feature' in {s['id'] for s in (await client._request('GET', '/api/skill'))['data']}
         assert 'feature' in {c['name'] for c in (await client._request('GET', '/api/command'))['data']}
     print(f'real-image OpenCode {OPENCODE_VERSION} factory registration passed (no provider login)')

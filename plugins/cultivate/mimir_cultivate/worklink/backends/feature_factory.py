@@ -19,7 +19,7 @@ from ..compute import ComputeResult, WorkSpec
 from .base import Caps, CheckoutShape, RawResult, SessionRequest, WorkOrder
 
 
-FACTORY_VERSION = "0.14.3"
+FACTORY_VERSION = "0.15.0"
 DEFAULT_FACTORY_ENTRYPOINT = "/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js"
 FACTORY_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("init", ("init",)),
@@ -37,7 +37,6 @@ FACTORY_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("observe", ("observe",)),
     ("validator", ("validator",)),
     ("pr", ("pr",)),
-    ("reverify-repair", ("reverify-repair",)),
     ("effective-push", ("effective-push",)),
 )
 _UNKNOWN_PROBE = "__mimir_unknown_command_probe__"

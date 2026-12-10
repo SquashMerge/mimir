@@ -1,15 +1,25 @@
 """Portable directory lease implementation; public entry point is heavy_run.sh.
 
-v2 (2026-11-21): two slots and two tiers.
+The main pool (v2, 2026-11-21) has two slots.
 
 * ``MIMIR_HEAVY_TIER=medium`` holds ONE slot. Two medium jobs can run at once.
   Use it for verification, builds and tests whose timing is not being measured.
-* ``MIMIR_HEAVY_TIER=large`` (the default) holds BOTH slots, so it runs alone.
+* ``MIMIR_HEAVY_TIER=large`` (the default) holds BOTH main slots.
   Use it for measurements and anything that needs a quiet machine.
+* ``MIMIR_HEAVY_TIER=small`` has its own ``<file>.small.lease*`` slots and
+  ``<file>.small.queue/``. Older helpers only look at the main-pool names.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
-``<file>.lease2`` (slot 2). Every lease directory uses the v1 protocol: atomic
-mkdir, a heartbeat counter for staleness, and per-generation breaker claims.
+``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
+for identity, a heartbeat counter for staleness, and per-generation breaker
+claims. Device/inode numbers and filesystem timestamps are not portable.
+
+``MIMIR_HEAVY_STALE_SECONDS`` (default 600) sets the unchanged-counter window.
+The window is at least three heartbeat intervals, including the owner's interval
+when advertised. Set it above expected heartbeat visibility delays and suspends.
+Older or unreadable owner records get the same counter grace period. Older
+observers still use their original stale policy; update all participants to get
+the new protection on every host.
 
 Compatibility: a v1 helper knows only slot 1 and writes no ``tier`` in its owner
 file. A slot-1 holder whose tier is missing or unreadable counts as large, and a
@@ -36,13 +46,17 @@ fails mid-release leaves the lease held until stale-breaking clears it.
 """
 from __future__ import annotations
 
+from functools import lru_cache, partial
+import errno
 import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +67,8 @@ import uuid
 _pending_signal: int | None = None
 
 TIERS = ("medium", "large")
+SMALL_CAP_EXIT = 125
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class Interrupted(Exception):
@@ -79,16 +95,40 @@ def _seconds(name: str, default: str) -> float:
     return value
 
 
-def _identity(fd: int) -> tuple[int, int]:
-    stat = os.fstat(fd)
-    return stat.st_dev, stat.st_ino
-
-
-def _is_current(path: Path, fd: int) -> bool:
+def _read_owner(fd: int) -> dict:
     try:
-        # os.stat, not Path.stat: Path.stat takes follow_symlinks only from 3.10.
-        stat = os.stat(path, follow_symlinks=False)
-        return (stat.st_dev, stat.st_ino) == _identity(fd)
+        record = json.loads(_read(fd, "owner") or "null")
+    except (ValueError, RecursionError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _identity(fd: int, owner: dict) -> str:
+    generation_id = owner.get("token")
+    if isinstance(generation_id, str) and generation_id:
+        return "owner:" + generation_id
+    # An old or initializing owner may have the same record and counter as
+    # the previous generation. Give it a unique identity and its own window.
+    # A symlink publishes the fallback token atomically at a fixed name;
+    # its content is read with readlink and the link is never followed.
+    try:
+        generation_id = os.readlink("generation", dir_fd=fd)
+    except FileNotFoundError:
+        generation_id = uuid.uuid4().hex
+        try:
+            os.symlink(generation_id, "generation", dir_fd=fd)
+        except FileExistsError:
+            generation_id = os.readlink("generation", dir_fd=fd)
+    return "legacy:" + generation_id
+
+
+def _is_current(path: Path, identity: str) -> bool:
+    try:
+        fd = os.open(path, _DIRECTORY_FLAGS)
+        try:
+            return _identity(fd, _read_owner(fd)) == identity
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return False
 
@@ -105,16 +145,22 @@ def _write(fd: int, name: str, value: str) -> None:
 
 def _read(fd: int, name: str) -> str | None:
     try:
-        with open(os.open(name, os.O_RDONLY, dir_fd=fd)) as source:
+        with open(os.open(name, os.O_RDONLY, dir_fd=fd),
+                  encoding="utf-8", errors="surrogateescape") as source:
             return source.read()
     except FileNotFoundError:
         return None
 
 
-def _counter(fd: int) -> str | None:
-    # A creator may not yet have written its initial counter. Give it the
-    # same full monotonic grace period as a frozen heartbeat.
-    return _read(fd, "heartbeat")
+def _observation(fd: int, owner: dict) -> tuple[str, str | None]:
+    return _identity(fd, owner), _read(fd, "heartbeat")
+
+
+def _counter(heartbeat: str | None) -> int | None:
+    try:
+        return int(heartbeat) if heartbeat is not None else None
+    except ValueError:
+        return None
 
 
 def _cleanup_warning(path: Path, exc: OSError) -> None:
@@ -155,22 +201,26 @@ def _retire(path: Path) -> None:
     _remove_retired(retired)
 
 
-def _break_stale(path: Path, fd: int, observed: str | None) -> bool:
-    # Claim in the observed generation. Rename alone permits a delayed second
-    # waiter to steal a NEW holder after the first rename and re-acquisition.
+def _unclaim(fd: int) -> None:
+    try:
+        os.rmdir("breaking", dir_fd=fd)
+    except FileNotFoundError:
+        pass  # Retired-generation cleanup is already in progress.
+
+
+def _break_stale(path: Path, fd: int, observed: tuple[str, str | None]) -> bool:
+    # Claim in the observed generation using the same name as older helpers.
     try:
         os.mkdir("breaking", dir_fd=fd)
     except (FileExistsError, FileNotFoundError):
         return False
-    if not _is_current(path, fd) or _counter(fd) != observed:
-        try:
-            os.rmdir("breaking", dir_fd=fd)
-        except FileNotFoundError:
-            pass  # A retired-generation cleanup removed our claim already.
+    if not _is_current(path, observed[0]) or _read(fd, "heartbeat") != observed[1]:
+        _unclaim(fd)
         return False
     try:
         _retire(path)
     except FileNotFoundError:
+        _unclaim(fd)
         return False
     print(f"heavy_run: retired stale lease {path}", file=sys.stderr, flush=True)
     return True
@@ -178,9 +228,13 @@ def _break_stale(path: Path, fd: int, observed: str | None) -> bool:
 
 def _release(path: Path, fd: int) -> None:
     _sweep_retired(path)
+    try:
+        identity = _identity(fd, _read_owner(fd))
+    except FileNotFoundError:
+        return  # Retired, with its owner and fallback token already removed.
     # Release and stale breaking arbitrate on the SAME generation. Otherwise a
     # resuming holder can release/reacquire between a breaker's check and rename.
-    while _is_current(path, fd):
+    while _is_current(path, identity):
         try:
             os.mkdir("breaking", dir_fd=fd)
         except FileExistsError:
@@ -188,8 +242,10 @@ def _release(path: Path, fd: int) -> None:
             continue
         except FileNotFoundError:
             return
-        if _is_current(path, fd):
+        if _is_current(path, identity):
             _retire(path)
+        else:
+            _unclaim(fd)
         return
 
 
@@ -210,14 +266,24 @@ def _publish_generation(path: Path) -> None:
         os.umask(previous)
 
 
+def _stale_window(stale: float, owner: dict) -> float:
+    try:
+        interval = float(owner.get("heartbeat_interval", 0))
+    except (ValueError, TypeError, OverflowError):
+        return stale
+    window = 3 * interval
+    return max(stale, window) if math.isfinite(window) else stale
+
+
 class Lease:
     """One lease directory: non-blocking take, stale tracking, holder inspection."""
 
     def __init__(self, path: Path, stale: float):
         self.path = path
         self.stale = stale
-        self._previous: tuple[tuple[int, int], str | None] | None = None
+        self._previous: tuple[str, int | None] | None = None
         self._unchanged_since = time.monotonic()
+        self._window = stale
 
     def try_take(self) -> int | None:
         """Return an fd for a freshly created generation, or None if held."""
@@ -226,46 +292,76 @@ class Lease:
         except FileExistsError:
             pass
         else:
-            return os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            return os.open(self.path, _DIRECTORY_FLAGS)
+        self.probe_stale()
+        return None
+
+    def probe_stale(self) -> None:
+        """Observe a generation without trying to take it."""
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
         except FileNotFoundError:
-            return None  # Released between mkdir and open: retry next round.
+            self._previous = None
+            return
         try:
-            observation = (_identity(fd), _counter(fd))
+            owner = _read_owner(fd)
+            observation = _observation(fd, owner)
+            identity, heartbeat = observation
+            counter = _counter(heartbeat)
             now = time.monotonic()
-            if observation != self._previous:
-                self._previous, self._unchanged_since = observation, now
-            elif now - self._unchanged_since >= self.stale:
-                if _break_stale(self.path, fd, observation[1]):
-                    self._previous = None
+            previous = self._previous
+            if previous is None or identity != previous[0]:
+                # Missing owner/heartbeat can mean mkdir won but has not yet
+                # published its files. Start a full observation window anyway.
+                self._window = _stale_window(self.stale, owner)
+            elif counter is None or (previous[1] is not None and counter <= previous[1]):
+                # A lagging view can also read backwards. Only progress
+                # beyond the highest observed counter restarts the window.
+                if now - self._unchanged_since >= self._window:
+                    if _break_stale(self.path, fd, observation):
+                        self._previous = None
+                return
+            self._previous = identity, counter
+            self._unchanged_since = now
+        except FileNotFoundError:
+            self._previous = None  # The generation was retired during observation.
         finally:
             os.close(fd)
-        return None
 
     def holder_tier(self) -> str | None:
         """None if free; the holder's tier if held. Unknown counts as large."""
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
         except FileNotFoundError:
             return None
         try:
-            owner = _read(fd, "owner")
+            tier = _read_owner(fd).get("tier")
         finally:
             os.close(fd)
-        try:
-            tier = json.loads(owner).get("tier") if owner else None
-        except (ValueError, AttributeError):
-            tier = None
         return tier if tier in TIERS else "large"
 
 
-def _hold(fd: int, tier: str, role: str) -> None:
+@lru_cache(maxsize=1)
+def _boot_id() -> str | None:
+    try:
+        if sys.platform == "darwin":
+            return subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1,
+            ).strip() or None
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except (OSError, subprocess.SubprocessError):
+        # Diagnostics only. The owner token is unique even without a boot ID.
+        return None
+
+
+def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
     _write(fd, "owner", json.dumps({
+        "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
-        "tier": tier, "role": role,
+        "tier": tier, "role": role, "heartbeat_interval": interval,
     }) + "\n")
     _write(fd, "heartbeat", "0\n")
 
@@ -302,7 +398,7 @@ class Queue:
     def __init__(self, base: str, stale: float):
         self.dir = Path(base + ".queue").absolute()
         self.stale = stale
-        self.leases: dict[str, Lease] = {}
+        self._ahead: Lease | None = None
 
     def _ensure_dir(self) -> None:
         try:
@@ -336,22 +432,25 @@ class Queue:
             except FileNotFoundError:
                 self._ensure_dir()
                 continue
-            return path, os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            return path, os.open(path, _DIRECTORY_FLAGS)
 
     def at_head(self, mine: Path) -> bool:
         """True when no live ticket is ahead of ours. Breaks stale ones."""
-        for name in self._waiting():
-            if name >= mine.name:
-                return True
-            lease = self.leases.setdefault(name, Lease(self.dir / name, self.stale))
-            _probe_stale(lease)
-            if lease.path.exists():
-                return False
-            self.leases.pop(name, None)
-        return True
+        waiting = self._waiting()
+        if not waiting or waiting[0] >= mine.name:
+            self._ahead = None
+            return True
+        path = self.dir / waiting[0]
+        if self._ahead is None or self._ahead.path != path:
+            self._ahead = Lease(path, self.stale)
+        self._ahead.probe_stale()
+        # A separate existence lookup may disagree with the listing. Wait
+        # for the oldest name to leave the queue before trying to take slots.
+        return False
 
 
 def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat) -> None:
+    stale = max(stale, 3 * interval)
     slot1 = Lease(Path(base + ".lease").absolute(), stale)
     slot2 = Lease(Path(base + ".lease2").absolute(), stale)
     for lease in (slot1, slot2):
@@ -362,7 +461,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
-    _hold(tfd, tier, "ticket")
+    _hold(tfd, tier, "ticket", interval)
     _report("queued")
     next_beat = time.monotonic() + interval
 
@@ -371,7 +470,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
         if fd is None:
             return False
         hb.held[lease.path] = fd
-        _hold(fd, tier, role)
+        _hold(fd, tier, role, interval)
         return True
 
     def done() -> None:
@@ -409,7 +508,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             # cycle with it, so stand aside until it runs. A dead waiter's
             # intent expires through the stale probe.
             give_back()
-            _probe_stale(legacy_intent)
+            legacy_intent.probe_stale()
         elif tier == "large":
             if slot1.path not in hb.held:
                 take(slot1, "slot1")
@@ -427,30 +526,197 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             if slot1.holder_tier() == "medium" and take(slot2, "slot2"):
                 done()
                 return
-            _probe_stale(slot2)
+            slot2.probe_stale()
         time.sleep(min(interval, 0.1))
 
 
-def _probe_stale(lease: Lease) -> None:
-    """Track a lease we are not trying to take, so a dead holder is broken.
+def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat) -> None:
+    stale = max(stale, 3 * interval)
+    base += ".small"
+    leases = [Lease(Path(f"{base}.lease{number if number > 1 else ''}").absolute(), stale)
+              for number in range(1, slots + 1)]
+    for lease in leases:
+        _sweep_retired(lease.path)
+    queue = Queue(base, stale)
+    ticket, tfd = queue.enqueue()
+    hb.held[ticket] = tfd
+    _hold(tfd, "small", "ticket", interval)
+    _report("queued")
+    next_beat = time.monotonic() + interval
+    while True:
+        _check_signal()
+        if time.monotonic() >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+        if queue.at_head(ticket):
+            for number, lease in enumerate(leases, 1):
+                fd = lease.try_take()
+                if fd is None:
+                    continue
+                hb.held[lease.path] = fd
+                _hold(fd, "small", f"slot{number}", interval)
+                try:
+                    _release(ticket, hb.held.pop(ticket))
+                finally:
+                    os.close(tfd)
+                return
+        time.sleep(min(interval, 0.1))
 
-    Only reached when slot 1 is held by a large or unknown job, so slot 2 must
-    not be taken; but a SIGKILLed medium on slot 2 must still go stale.
-    """
+
+def _uses_xdist(args: list[str]) -> bool:
+    xdist_options = {
+        "-d", "-f", "--numprocesses", "--dist", "--tx", "--px", "--rsyncdir",
+        "--rsyncignore", "--maxprocesses", "--max-worker-restart", "--maxschedchunk",
+        "--loadscopes-reorder", "--no-loadscopes-reorder", "--testrunuid", "--looponfail",
+    }
+    return any(arg.startswith(("-n", "-pxdist")) or arg.split("=", 1)[0] in xdist_options
+               or (arg == "-p" and value.split(".", 1)[0] == "xdist")
+               for arg, value in zip(args, args[1:] + [""]))
+
+
+def _small_environment(command: list[str]) -> dict[str, str]:
+    addopts = os.environ.get("PYTEST_ADDOPTS", "")
+    inherited_xdist = _uses_xdist(shlex.split(addopts))
+    for index, token in enumerate(command):
+        if Path(token).name in ("pytest", "py.test"):
+            if inherited_xdist or _uses_xdist(command[index + 1:]):
+                raise ValueError("small lane refuses pytest -n/xdist arguments; rerun as medium")
+            break
+    if inherited_xdist:
+        # A non-pytest payload (e.g. lint) can still run. Its subprocesses
+        # must not inherit the parallel defaults.
+        addopts = ""
+    return {
+        **os.environ, "MIMIR_HEAVY_LOCK_HELD": "1",
+        "CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4", "UV_CONCURRENT_BUILDS": "4",
+        # The repository's pytest config defaults to -n auto. Clear config
+        # addopts and disable xdist for pytest subprocesses as well.
+        "PYTEST_ADDOPTS": f"{addopts} -o addopts= -p no:xdist",
+    }
+
+
+def _small_cgroup() -> Path | None:
+    """Create a four-CPU cgroup under an available delegated parent."""
+    if sys.platform != "linux":
+        return None
     try:
-        fd = os.open(lease.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
+        membership = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    root = Path("/sys/fs/cgroup")
+    delegated = os.environ.get("MIMIR_HEAVY_SMALL_CGROUP")
+    for entry in membership:
+        _, controllers, group = entry.split(":", 2)
+        relative = Path(group.lstrip("/"))
+        if ".." in relative.parts and (controllers or not delegated):
+            continue  # Membership is outside this mount's cgroup namespace.
+        if not controllers:  # cgroup v2
+            parents = (Path(delegated) if delegated else root / relative,)
+            limits = {"cpu.max": "400000 100000"}
+        elif "cpu" in controllers.split(","):  # cgroup v1
+            parents = tuple(root / mount / relative for mount in ("cpu", "cpu,cpuacct", "cpuacct,cpu"))
+            limits = {"cpu.cfs_period_us": "100000", "cpu.cfs_quota_us": "400000"}
+        else:
+            continue
+        for parent in parents:
+            path = parent / f"mimir-small-{uuid.uuid4().hex}"
+            try:
+                path.mkdir()
+            except OSError:
+                continue
+            try:
+                for name, value in limits.items():
+                    _write_cgroup(path / name, value)
+            except OSError:
+                _remove_cgroup(path)
+            else:
+                return path
+    return None
+
+
+def _write_cgroup(path: Path, value: str) -> None:
+    # A missing controller knob must trigger fallback, not create a regular file.
+    with open(os.open(path, os.O_WRONLY), "w") as control:
+        control.write(value)
+
+
+def _small_child(cgroup: Path | None) -> None:
+    # Popen invokes this in the single-threaded helper's child, before exec
+    # and before the command can spawn descendants outside the quota.
+    os.nice(10)
+    if cgroup is not None:
+        try:
+            _write_cgroup(cgroup / "cgroup.procs", str(os.getpid()))
+        except OSError:
+            pass  # The host does not permit migration into the group.
+
+
+def _remove_cgroup(path: Path) -> None:
+    # SIGKILL and exit accounting can still be in flight for descendants.
+    for _ in range(10):
+        try:
+            path.rmdir()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                break
+        time.sleep(0.01)
+    print(f"heavy_run: could not remove small-lane cgroup {str(path)!r}", file=sys.stderr)
+
+
+def _signal_small_group(pgid: int, signum: int) -> bool:
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        # macOS can return EPERM for a group containing only zombies.
+        return False
+    return True
+
+
+def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> None:
+    if not _signal_small_group(pgid, signal.SIGTERM):
         return
+    deadline = time.monotonic() + grace
+    next_beat = time.monotonic() + interval
+    # Keep the group leader unreaped until SIGKILL, even if it exits on TERM.
+    # Grandchildren may still be running, and the group ID must not be reused.
+    while (remaining := deadline - time.monotonic()) > 0 and _pending_signal is None:
+        time.sleep(min(remaining, interval, 0.1))
+        if time.monotonic() >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+
+
+def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
+                    cap_killed: bool) -> None:
+    path = base + ".metrics"
+    line = (json.dumps({"time": time.time(), "tier": tier, "wait_s": wait_s,
+                        "run_s": run_s, "cap_killed": cap_killed}) + "\n").encode()
     try:
-        observation = (_identity(fd), _counter(fd))
-        now = time.monotonic()
-        if observation != lease._previous:
-            lease._previous, lease._unchanged_since = observation, now
-        elif now - lease._unchanged_since >= lease.stale:
-            if _break_stale(lease.path, fd, observation[1]):
-                lease._previous = None
-    finally:
-        os.close(fd)
+        # Participants may use different uids and restrictive umasks. One
+        # append write per record keeps concurrent writers from interleaving.
+        previous = os.umask(0)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                         | os.O_NONBLOCK, 0o666)
+        finally:
+            os.umask(previous)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "metrics must be a regular file")
+            if os.write(fd, line) != len(line):
+                raise OSError(errno.EIO, "short metrics write")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"heavy_run: metrics append failed for {path!r} (errno={exc.errno})",
+              file=sys.stderr)
 
 
 def _report(event: str) -> None:
@@ -498,55 +764,100 @@ def _relay_run(command: list[str]) -> int:
 
 
 def run(command: list[str]) -> int:
-    if os.environ.get("WORKLINK_LEASE_SOCKET"):
-        return _relay_run(command)
-    base = os.environ["MIMIR_HEAVY_LOCK_FILE"]
     tier = os.environ.get("MIMIR_HEAVY_TIER", "large") or "large"
-    if tier not in TIERS:
-        raise ValueError("MIMIR_HEAVY_TIER must be medium or large")
+    small = tier == "small"
+    if os.environ.get("WORKLINK_LEASE_SOCKET"):
+        if small:
+            raise ValueError("Worklink lease relay does not support the small lane")
+        return _relay_run(command)
+    base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
+            else os.environ["MIMIR_HEAVY_LOCK_FILE"])
+    if small:
+        cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
+        grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
+        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "1"))
+        if slots < 1:
+            raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
+        env = _small_environment(command)
+    elif tier in TIERS:
+        env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
+    else:
+        raise ValueError("MIMIR_HEAVY_TIER must be small, medium or large")
     stale = _seconds("MIMIR_HEAVY_STALE_SECONDS", "600")
     interval = _seconds("MIMIR_HEAVY_HEARTBEAT_SECONDS", "1")
     if interval >= stale:
         raise ValueError("heartbeat interval must be less than stale threshold")
     # Probe actual mkdir permission even when an existing lease means waiting.
-    with tempfile.TemporaryDirectory(prefix=".heavy-probe-",
-                                     dir=Path(base + ".lease").absolute().parent):
-        pass
+    if base or not small:
+        with tempfile.TemporaryDirectory(prefix=".heavy-probe-",
+                                         dir=Path(base + ".lease").absolute().parent):
+            pass
 
     hb = Heartbeat()
     child: subprocess.Popen | None = None
     handled = {signal.SIGINT, signal.SIGTERM}
     for sig in handled:
         signal.signal(sig, _interrupt)
+    queued = time.monotonic()
+    acquired = started = None
+    cap_killed = False
+    cgroup = None
     try:
-        _acquire(base, tier, stale, interval, hb)
-        _report("acquired")
+        if base or not small:
+            if small:
+                _acquire_small(base, slots, stale, interval, hb)
+            else:
+                _acquire(base, tier, stale, interval, hb)
+            acquired = time.monotonic()
+            _report("acquired")
         _check_signal()
-        child = subprocess.Popen(command, start_new_session=True,
-                                 env={**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"})
+        if small:
+            cgroup = _small_cgroup()
+            started = time.monotonic()
+            child = subprocess.Popen(command, start_new_session=True, env=env,
+                                     preexec_fn=partial(_small_child, cgroup))
+            deadline = started + cap
+        else:
+            started = time.monotonic()
+            child = subprocess.Popen(command, start_new_session=True, env=env)
         next_heartbeat = time.monotonic() + interval
         while True:
             _check_signal()
+            wait = min(interval, 0.1)
+            if small:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    cap_killed = True
+                    _small_grace(child.pid, grace, interval, hb)
+                    return SMALL_CAP_EXIT
+                wait = min(wait, remaining)
             try:
-                status = child.wait(timeout=min(interval, 0.1))
+                status = child.wait(timeout=wait)
                 return status if status >= 0 else 128 - status
             except subprocess.TimeoutExpired:
-                if time.monotonic() >= next_heartbeat and child.poll() is None:
+                # For small jobs leave the leader unreaped on the cap path.
+                if time.monotonic() >= next_heartbeat and (small or child.poll() is None):
                     hb.beat()
                     next_heartbeat = time.monotonic() + interval
     except Interrupted as exc:
         return 128 + exc.signum
     finally:
+        finished = time.monotonic()
         # Repeated termination must not interrupt kill/wait/release ordering.
         for sig in handled:
             signal.signal(sig, signal.SIG_IGN)
         if child is not None:
             # Also clean up descendants left behind by an exited group leader.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if small:
+                _signal_small_group(child.pid, signal.SIGKILL)
+            else:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             child.wait()
+        if cgroup is not None:
+            _remove_cgroup(cgroup)
         # Release in reverse acquisition order: slot 2, then slot 1.
         for path in sorted(hb.held, key=lambda p: p.name, reverse=True):
             fd = hb.held[path]
@@ -554,11 +865,19 @@ def run(command: list[str]) -> int:
                 _release(path, fd)
             finally:
                 os.close(fd)
+        if base:
+            wait_s = (acquired if acquired is not None else finished) - queued
+            run_s = finished - started if child is not None else None
+            _append_metrics(base, tier, wait_s, run_s, cap_killed)
+        if cap_killed:
+            print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
+                  "a killed cargo/nextest run may leave the target dir inconsistent: "
+                  "`cargo clean -p <pkg>` if you see link errors", file=sys.stderr)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(run(sys.argv[1:]))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"heavy_run: cannot use configured lease: {exc}", file=sys.stderr)
         sys.exit(1)

@@ -11,12 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
+from mimir_cultivate.worklink import ci_budget, ci_gate, ci_recovery, control, orchestrator
 from mimir_cultivate.worklink.claims import ClaimRecord
 from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
 from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
-from test_worklink_ci_gate import A, B, PR, Forge, StarvationForge, changes_requested, check
+from test_worklink_ci_gate import (
+    A, B, PR, Forge, StarvationForge, changes_requested, check, fast_budget, is_pr_query, rate_clock, rate_response,
+)
 from test_ci_live_guards import mutate
 from mimir_cultivate.worklink.safe_git import ControllerGitPublication
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
@@ -107,7 +109,7 @@ def terminal_rig(recovery_rig, monkeypatch):
         if args[:1] == ["git"] and "merge-base" in args:
             return subprocess.CompletedProcess(args, 1, "", "")
         result = forge(args, **kwargs)
-        if args[:3] == ["gh", "pr", "view"] and "mergeCommit" in args[-1]:
+        if is_pr_query(args) and "mergeCommit" in args[-1]:
             result.stdout = json.dumps({**json.loads(result.stdout), **terminal})
         return result
 
@@ -142,7 +144,7 @@ async def test_resume_merged_finalizes_authorized_head(terminal_rig, status):
     assert ci_recovery.retained_checkouts(home) == set()
     assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events)
     assert not any(name == "worklink_ci_resume_refused" for name, _ in events)
-    assert sum(args[:3] == ["gh", "pr", "view"] for args in calls) == 2
+    assert sum(map(is_pr_query, calls)) == 2
     assert forge.ready_calls == forge.reruns == 0
     assert not any(args[:1] == ["git"] for args in calls)  # Equality is network-free.
 
@@ -162,7 +164,7 @@ async def test_ci_waiting_reconcile_read_failure_retains_checkpoint(terminal_rig
     failures = [response]
 
     def flaky(args, **kwargs):
-        if failures and args[:3] == ["gh", "pr", "view"]:
+        if failures and is_pr_query(args):
             return failures.pop()
         return run(args, **kwargs)
 
@@ -175,6 +177,47 @@ async def test_ci_waiting_reconcile_read_failure_retains_checkpoint(terminal_rig
     result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
     assert result.status == "completed"
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_reaper_defers_rate_limited_checkpoint_then_reconciles_merge(terminal_rig, monkeypatch, rate_clock):
+    (home, claim, state, evidence, forge, _), _, calls, events = terminal_rig
+    forge.labels = {"worklink:ci-waiting"}
+    ci_recovery.save_checkpoint(home, state, claim, replace(evidence, status="ci_waiting"))
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    run = orchestrator._runner_for_home(home, "chainlink")
+    monkeypatch.setattr(ci_recovery, "time", SimpleNamespace(time=lambda: rate_clock[0]))
+    attempted = False
+
+    def rate_limited_once(args, **kwargs):
+        nonlocal attempted
+        if not attempted and is_pr_query(args):
+            attempted = True
+            return rate_response(args, 403, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1004\r\n")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: rate_limited_once)
+    first = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert first.status == "ci_waiting" and "rate-limited" in first.reason
+    assert path.read_bytes() == checkpoint and forge.labels == {"worklink:ci-waiting"}
+    assert ci_budget.ci_rate_limit_until(home) == 1004.5
+    assert any(event == "worklink_ci_rate_limited" and fields["reset_at"] ==
+               datetime.fromtimestamp(1004, UTC).isoformat() for event, fields in events)
+
+    second = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert second.status == "ci_waiting" and "rate-limited" in second.reason
+    assert (await ci_recovery.reconcile_checkpoint(home, claim.issue_id + 1)).status == "refused"
+    assert not any(map(is_pr_query, calls))
+    [row] = control.worklink_status(home, issue_ids=[claim.issue_id], runner=run,
+                                    now=datetime.fromtimestamp(rate_clock[0], UTC))
+    assert row.classification == "ci-rate-limited"
+    assert path.read_bytes() == checkpoint
+
+    rate_clock[0] = 1004.5
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "completed" and not path.exists()
+    assert sum(map(is_pr_query, calls)) == 2
 
 
 @pytest.mark.asyncio
@@ -235,7 +278,7 @@ async def test_resume_merged_checks_publication_ancestry(terminal_rig, monkeypat
         assert completed["head_sha"] == authorized
         assert completed["status"] == "completed"
         assert len(git_calls) == 4  # Fetch + ancestry repeated after reservation.
-        assert sum(args[:3] == ["gh", "pr", "view"] for args in calls) == 2
+        assert sum(map(is_pr_query, calls)) == 2
     else:
         assert path.read_bytes() == checkpoint
         assert load_run_state(home, claim.issue_id) is not None
@@ -326,7 +369,7 @@ def test_reconcile_ci_checkpoint_cli_same_checks(terminal_rig, capsys, outcome):
                 "closed": "closed unmerged", "pending": "ci_runner_starved"}[outcome]
     assert expected in output
     assert ci_recovery.checkpoint_path(home, claim.issue_id).exists() is (outcome != "merged")
-    assert any(args[:3] == ["gh", "pr", "view"] for args in calls)
+    assert any(map(is_pr_query, calls))
     assert any(name == "worklink_ci_resume_finalized_merged" for name, _ in events) is (outcome == "merged")
 
 
@@ -381,7 +424,7 @@ async def test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatc
 @pytest.mark.asyncio
 async def test_resume_merged_live_recheck_mutant(terminal_rig, monkeypatch):
     mutate(monkeypatch, orchestrator.WorklinkRunner, "resume_starved_ci",
-           "await asyncio.to_thread(merged_checkpoint_commit, runner, evidence, self.repo) != merged_sha", "False")
+           "await asyncio.to_thread(merged_checkpoint_commit, ci_runner, evidence, self.repo) != merged_sha", "False")
     with pytest.raises(AssertionError):
         await test_resume_merged_rechecks_after_reservation(terminal_rig, monkeypatch, "head")
 
@@ -501,6 +544,7 @@ async def test_resume_exact_authority_mutants(recovery_rig, monkeypatch, field, 
 
 
 async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_first=False):
+    fast_budget(monkeypatch)
     """Real private commits + reaper + real repair commit, no live forge or builder."""
     home = tmp_path.resolve()
     checkout = home / "checkout"
@@ -935,7 +979,7 @@ async def test_parked_ci_yields_only_to_changes_requested_at_head(recovery_rig, 
     forge.labels = {"worklink:ci-waiting" if status == "ci_waiting" else "worklink:ci-runner-starved"}
     ci_recovery.save_checkpoint(home, state, claim, replace(evidence, status=status))
     monkeypatch.setenv("MIMIR_HOME", str(home))
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     assert remediation_ownership_refusal("acme/widget", 1)
 
     result = await worker.resume_starved_ci(claim.issue_id)
@@ -959,7 +1003,7 @@ async def test_parked_ci_yields_only_to_changes_requested_at_head(recovery_rig, 
 async def test_review_handoff_rechecks_head_after_reservation(recovery_rig, monkeypatch):
     home, claim, _, _, forge, worker = recovery_rig
     forge.reviews = [changes_requested()]
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
 
     def move_after_claim(args, **kwargs):
         result = forge(args, **kwargs)
@@ -1007,7 +1051,7 @@ async def test_ci_handoff_keeps_fence_until_blocked_label_applies(recovery_rig, 
 
     home, claim, _, _, forge, worker = recovery_rig
     forge.reviews = [changes_requested()]
-    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a: True)
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
     monkeypatch.setenv("MIMIR_HOME", str(home))
 
     def lose_label_write(args, **kwargs):

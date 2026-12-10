@@ -89,6 +89,7 @@ class EpicBoundary:
 async def admit(tmp_path, daemon, client):
     sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-2125"
     sandbox.mkdir(parents=True)
+    (sandbox / ".git").mkdir()
     # The synthetic daemon does not execute factory, which normally creates
     # this state before an operator can resume the retained run.
     manifest = sandbox / ".factory/chainlink-2125/run.json"
@@ -153,7 +154,8 @@ def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
 
 @pytest.mark.parametrize("action", ["release-session", "resume-session"])
 @pytest.mark.parametrize("condition", ["success", "shell", "pending-resume", "question", "form", "wrong-attempt",
-                                       "wrong-issue", "leaf", "active-claim", "unconfirmed", "missing-run-state"])
+                                       "wrong-issue", "leaf", "active-claim", "unconfirmed", "missing-run-state",
+                                       "linked-git-dir"])
 async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, capsys, action, condition):
     import argparse
     from contextlib import nullcontext
@@ -178,6 +180,9 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ca
             boundary.controller._persist(kind="leaf", factory_run_id=None)
         elif condition == "missing-run-state":
             (Path(record.sandbox) / ".factory/chainlink-2125/run.json").unlink()
+        elif condition == "linked-git-dir":
+            git_dir = Path(record.sandbox) / ".git"
+            git_dir.symlink_to(git_dir.rename(tmp_path / "outside-git"), target_is_directory=True)
         before = boundary.controller.path.read_bytes()
         calls = []
         def run(argv):
@@ -191,10 +196,15 @@ async def test_operator_session_commands_real_executor(tmp_path, monkeypatch, ca
             attempt=2 if condition == "wrong-attempt" else 1, confirm_quiescent=condition != "unconfirmed",
             worklink_action=action)
         result = await asyncio.to_thread(commands.dispatch, args, argparse.ArgumentParser())
-        success = condition == "success" or condition == "missing-run-state" and action == "release-session"
+        success = condition == "success" or (
+            condition in {"missing-run-state", "linked-git-dir"} and action == "release-session"
+        )
         assert result == (0 if success else 1)
         if condition == "missing-run-state" and action == "resume-session":
             assert "retained_checkout_access_invalid: run_state" in capsys.readouterr().err
+            assert boundary.controller.path.read_bytes() == before
+        if condition == "linked-git-dir" and action == "resume-session":
+            assert "factory_sandbox_ownership_invalid: sandbox .git must be a real directory" in capsys.readouterr().err
             assert boundary.controller.path.read_bytes() == before
         prompts = [body for method, route, _, body in daemon.requests if method == "POST" and route.endswith("/prompt")]
         assert len(prompts) == (1 if success and action == "resume-session" else 0)
@@ -1872,8 +1882,22 @@ async def test_factory_idle_uses_session_tree_activity(
             assert result.status == "completed" and reasons == []
 
 
-def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_daemon", [False, True])
+def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monkeypatch, native_daemon):
     from tests.test_worklink_orchestrator import _run_factory_preflight_case
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.backends.registry import BackendRegistry
+
+    if native_daemon:
+        monkeypatch.setattr(BackendRegistry, "select_compute", lambda *a, **kw: OpenCodeDaemonComputeBackend())
+    git_runners = []
+    real_git_runner = orchestrator._factory_git_runner
+
+    def use_worker(runner):
+        git_runners.append(runner)
+        return real_git_runner(runner)
+
+    monkeypatch.setattr(orchestrator, "_factory_git_runner", use_worker)
 
     async def launch(compute, spec):
         checkout = tmp_path / "factory-checkout"
@@ -1889,6 +1913,27 @@ def test_epic_launch_at_operator_checkout_without_controller_init(tmp_path, monk
     result, launched, _, _ = _run_factory_preflight_case(tmp_path, monkeypatch,
         credentials={"GITHUB_TOKEN": "fixture-token"}, compute_launch=launch)
     assert result.reason == "driver owns init" and len(launched) == 1
+    assert len(git_runners) == 1
+
+
+def test_factory_ownership_refusal_does_not_fall_back_to_preservation(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
+    from tests.test_worklink_orchestrator import _run_factory_preflight_case
+
+    async def refuse(**kwargs):
+        raise FactorySandboxOwnershipError("sandbox identity changed")
+
+    def preserve(*args, **kwargs):
+        pytest.fail("ownership refusal must prevent preservation from touching this sandbox")
+
+    monkeypatch.setattr(orchestrator, "_preserve_failed_factory_run", preserve)
+    monkeypatch.setattr(WorklinkRunner, "_preserve_factory_attempt", preserve)
+    result, _, _, _ = _run_factory_preflight_case(
+        tmp_path, monkeypatch, credentials={"GITHUB_TOKEN": "fixture-token"}, outcome="failed", terminal=refuse,
+    )
+    assert result.status == "failed", result.reason
+    assert "factory_sandbox_ownership_invalid: sandbox identity changed" in result.reason
 
 
 @pytest.mark.parametrize("missing", ["absent-directory", "uninitialized-status"])

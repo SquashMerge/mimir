@@ -19,6 +19,30 @@ from mimir.scaffold_docker import render_start_sh, scaffold
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER = ROOT / "plugins/cultivate/mimir_cultivate/docker"
 
+# Hang guard with room for cold Python imports under xdist load.
+STARTUP_HANG_GUARD_SECONDS = 120
+
+
+def _run_startup_step(step, command, *, env, cwd=None):
+    started = time.monotonic()
+    try:
+        return subprocess.run(
+            command, cwd=cwd, env=env, text=True, capture_output=True,
+            timeout=STARTUP_HANG_GUARD_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - started
+        # TimeoutExpired stores partial output as bytes even with text=True.
+        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+        pytest.fail(
+            f"{step} timed out after {elapsed:.2f}s "
+            f"(hang guard: {STARTUP_HANG_GUARD_SECONDS}s)\n"
+            f"stdout so far:\n{stdout or '(empty)'}\n"
+            f"stderr so far:\n{stderr or '(empty)'}",
+            pytrace=False,
+        )
+
 
 @pytest.fixture
 def startup(tmp_path):
@@ -160,14 +184,13 @@ def test_every_startup_writer_starts_agent_without_daemon_login(startup, monkeyp
     if state == "missing-login" and not writer.endswith("generic"):
         # Prove this is an enabled daemon with a genuinely refusing native
         # login gate, rather than an unselected/no-op path.
-        gate = subprocess.run([str(bin_dir / "gate")], env=env, text=True,
-                              capture_output=True, timeout=10)
+        gate = _run_startup_step("native login gate", [str(bin_dir / "gate")], env=env)
         assert gate.returncode == 1 and "not ready for workloads" in gate.stderr
     text = (text.replace("/usr/local/libexec/worklink-daemon-gate", str(bin_dir / "gate"))
             .replace("/opt/cultivate-docker/selected", str(root / "selected"))
             .replace("/usr/local/bin/start.sh", str(bin_dir / "workload"))
             .replace("mimir run", str(bin_dir / "workload")))
-    result = subprocess.run(["sh", "-c", text], cwd=root, env=env, text=True, capture_output=True, timeout=10)
+    result = _run_startup_step("agent startup", ["sh", "-c", text], cwd=root, env=env)
     assert result.returncode == 0, result.stderr
     assert (root / "workload-ran").exists()
     assert (bin_dir / "opencode").exists() is (state not in {"not-installed", "missing-binary"})

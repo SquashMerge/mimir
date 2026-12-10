@@ -11,7 +11,6 @@ skills``) come in later phases when the registry is dynamic.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import json
 from dataclasses import dataclass
@@ -37,9 +36,10 @@ class TurnTimeoutDisplay:
     message_id: str
     usage_offset: int
     stable_prefix_chars: int
+    clock: Callable[[], float]
 
-    def render(self, now: float) -> str:
-        elapsed = int(max(0, now - self.started_at))
+    def render(self) -> str:
+        elapsed = int(max(0, self.clock() - self.started_at))
         if self.limit_s <= 0:
             return f"Turn timeout: disabled ({elapsed} s elapsed in the model stream)."
         return (
@@ -69,7 +69,7 @@ class TurnTimeoutDisplayMiddleware(AgentMiddleware):
         display = turn.turn_timeout_display if turn is not None else None
         if display is None:
             return await handler(request)
-        line = display.render(asyncio.get_running_loop().time())
+        line = display.render()
         for index, message in enumerate(request.messages):
             if message.id != display.message_id:
                 continue

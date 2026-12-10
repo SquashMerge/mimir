@@ -148,11 +148,12 @@ def test_pr_preserves_summary_and_gate_without_internal_references(
     (tmp_path / ".worklink-pr-body.md").write_text(summary)
     section = orchestrator._read_pr_body_section(tmp_path)
     assert section == expected
+    pr_url = "https://github.com/example/repo/pull/4"
     calls: list[list[str]] = []
 
     def runner(args: list[str]):
         calls.append(args)
-        return subprocess.CompletedProcess(args, 0, "https://github.com/example/repo/pull/4\n", "")
+        return subprocess.CompletedProcess(args, 0, pr_url + "\n", "")
 
     evidence = WorklinkEvidence(
         issue=10, attempt=2, backend="opencode", branch="issue/10-a2",
@@ -181,14 +182,18 @@ def test_pr_preserves_summary_and_gate_without_internal_references(
     # CI-body refresh must preserve the same commands and builder prose too.
     edit_calls: list[list[str]] = []
 
-    def ci_runner(args: list[str]):
-        if args[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(args, 0, json.dumps({"body": body}), "")
+    def ci_runner(args: list[str], *, timeout: float | None = None):
+        if args[:2] == ["gh", "api"]:
+            assert "graphql" in args and "--include" in args
+            assert timeout is not None
+            response = "HTTP/2.0 200 OK\r\n\r\n" + json.dumps({"body": body})
+            return subprocess.CompletedProcess(args, 0, response, "")
+        assert args[:4] == ["gh", "pr", "edit", pr_url]
         edit_calls.append(args)
         return subprocess.CompletedProcess(args, 0, "", "")
 
     orchestrator._update_ci_pr_body(
-        ci_runner, "https://github.com/example/repo/pull/4", (("tests", "success"),), 1, "a" * 40,
+        ci_runner, pr_url, (("tests", "success"),), 1, "a" * 40,
     )
     updated_body = edit_calls[0][edit_calls[0].index("--body") + 1]
     assert updated_body.startswith(body.rstrip() + "\n")
