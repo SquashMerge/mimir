@@ -65,7 +65,8 @@ Vendored entrypoint SHA-256: 0.14.1
 
 ## #2230: claude-code-feature-factory 0.14.3 recheck (2026-11-26)
 
-The current Claude route pins the plugin and its vendored core to 0.14.3.
+At the time of this check the Claude route pinned the plugin and its vendored
+core to 0.14.3.
 The six-package `npm pack` comparison and tarball checksums are recorded in
 `../opencode_2_3_0/PROVENANCE.md`. In both 0.14.2 and 0.14.3, every vendored core
 file is byte-identical to the corresponding published `feature-factory` file.

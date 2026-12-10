@@ -9245,6 +9245,7 @@ def test_every_epic_claim_uses_factory_concurrency_cap(
         ("stale", "incident occurrence is stale"),
         ("ambiguous", "target is ambiguous"),
         ("replaced", "target was replaced"),
+        ("journal", "finish or discard this run on 0.14.3 first"),
     ],
 )
 def test_expected_factory_recovery_rechecks_identity_inside_claim_without_launch(
@@ -9346,6 +9347,16 @@ def test_expected_factory_recovery_rechecks_identity_inside_claim_without_launch
     monkeypatch.setattr(failures, "current_failure_record", current_incident)
     monkeypatch.setattr(orchestrator.ChainlinkClaims, "claim_issue", claim_issue)
     monkeypatch.setattr(orchestrator.LocalSubprocessComputeBackend, "launch", launch)
+    if mutation == "journal":
+        journal = sandbox / ".factory" / retained.run_id / "artifacts/post-merge-repairs.md"
+        journal.parent.mkdir(parents=True)
+        journal.write_text("legacy repair journal")
+        monkeypatch.setattr(orchestrator, "_verify_factory_recovery_target", lambda **kwargs: sandbox)
+
+        def unexpected_status(*args, **kwargs):
+            raise AssertionError("journal recovery tried to invoke a factory control")
+
+        monkeypatch.setattr(FeatureFactoryBackend, "status", unexpected_status)
 
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, agent_id="agent").run_epic(
@@ -13563,6 +13574,9 @@ print(json.dumps([str(path) for path in pruned]))
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
+        ("retired_journal", []),
+        ("dangling_journal", []),
+        ("linked_artifacts", []),
         ("fresh_foreign", ["status"]),
         ("changed_owner", ["status"]),
         ("changed_history", ["status"]),
@@ -13599,6 +13613,20 @@ def test_factory_recovery_rejection_command_matrix(
 
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
+    artifacts = sandbox / ".factory/700/artifacts"
+    if case in {"retired_journal", "dangling_journal", "linked_artifacts"}:
+        artifacts.parent.mkdir(parents=True)
+        journal = artifacts / "post-merge-repairs.md"
+        if case == "linked_artifacts":
+            other = tmp_path / "other"
+            other.mkdir()
+            artifacts.symlink_to(other, target_is_directory=True)
+        else:
+            artifacts.mkdir()
+            if case == "retired_journal":
+                journal.write_text("legacy repair journal")
+            else:
+                journal.symlink_to("missing-journal")
     history = {"reason": "opaque"}
 
     def status(
@@ -13737,7 +13765,15 @@ def test_factory_recovery_rejection_command_matrix(
                 work_item_json=orchestrator.render_work_item(IssueContext(700, "epic", "build", {"worklink:epic"})),
         )
 
-    with pytest.raises(WorklinkError, match="legacy factory host"):
+    if case == "linked_artifacts":
+        error, message = orchestrator.FactoryRecordError, "could not inspect the retained repair journal"
+    elif case in {"retired_journal", "dangling_journal"}:
+        from mimir_cultivate.worklink.factory_state import FactoryRepairJournalRetired
+
+        error, message = FactoryRepairJournalRetired, r"finish or discard this run on 0\.14\.3 first"
+    else:
+        error, message = WorklinkError, "legacy factory host"
+    with pytest.raises(error, match=message):
         asyncio.run(recover())
     assert events == expected
     assert load_factory_record(tmp_path, "700") == retained

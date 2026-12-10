@@ -175,7 +175,7 @@ def test_default_tool_pin_inventory_matches_shipped_installs() -> None:
     factory_arg = re.search(r"(?m)^ARG FACTORY_VERSION=([^\s]+)$", dockerfile)
     assert factory_arg is not None
     assert FACTORY_VERSION == pins["feature-factory"].pin == factory_arg.group(1)
-    assert FACTORY_VERSION == "0.14.3"
+    assert FACTORY_VERSION == "0.15.0"
     cultivate = install_sources["plugins/cultivate/mimir_cultivate/docker/base.sh"]
     assert cultivate.splitlines()[1] == f"# factory-version: {FACTORY_VERSION}"
     assert "feature-factory@${FACTORY_VERSION}" in cultivate
@@ -223,7 +223,7 @@ def test_factory_daemon_scaffold_and_fixture_pins_match_installs(tmp_path: Path)
     from tests.opencode_fixtures import seed_factory_install
 
     pins = {pin.name: pin.pin for pin in default_tool_pins()}
-    assert pins["feature-factory"] == pins["opencode2-feature-factory"] == FACTORY_VERSION == "0.14.3"
+    assert pins["feature-factory"] == pins["opencode2-feature-factory"] == FACTORY_VERSION == "0.15.0"
     expected = {"package": f"opencode2-feature-factory@{FACTORY_VERSION}"}
     daemon = daemon_configuration({}, resolve_daemon_credentials({})).config
     assert daemon["plugins"][0] == expected
@@ -244,7 +244,7 @@ def test_claude_setup_and_install_metadata_pins_match_inventory() -> None:
     from mimir_cultivate.worklink.claude_factory_host import FACTORY_VERSION as CLAUDE_FACTORY_VERSION
 
     pins = {pin.name: pin.pin for pin in default_tool_pins()}
-    assert pins["claude-code-feature-factory"] == CLAUDE_FACTORY_VERSION == FACTORY_VERSION == "0.14.3"
+    assert pins["claude-code-feature-factory"] == CLAUDE_FACTORY_VERSION == FACTORY_VERSION == "0.15.0"
     assert _worklink_toolchain() == {"host": "claude_code", "packages": {
         "@anthropic-ai/claude-code": pins["claude-code"],
         "claude-code-feature-factory": FACTORY_VERSION,

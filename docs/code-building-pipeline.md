@@ -133,7 +133,7 @@ running agent can instead activate a newly installed poller through its
 
 Factory epics use the same repository declaration and isolated-checkout allocator,
 but have separate admission and concurrency. The image installs
-`feature-factory@0.14.3` and `opencode2-feature-factory@0.14.3` under
+`feature-factory@0.15.0` and `opencode2-feature-factory@0.15.0` under
 `/opt/mimir-opencode`; `MIMIR_FACTORY_ENTRYPOINT` names the absolute
 `feature-factory/bin/factory.js`. The poller dispatches `worklink:epic` issues by
 default. Only explicit `MIMIR_FACTORY_EPICS_ENABLED=0/false/no/off`
@@ -142,10 +142,15 @@ actionable epics raise an operator notice naming their IDs, deduped after delive
 for the same set; leaves continue normally. `MIMIR_FACTORY_MAX_CONCURRENT` defaults
 to `1`, independently of the leaf default `2`.
 
-In 0.14.3, slice builders run targeted slice tests; by default the full repository
+In 0.15.0, slice builders run targeted slice tests; by default the full repository
 verification runs once per attempt in the factory's `observe` step, shared
 rather than duplicated when both name the same shell-free executable command.
 This does not replace Worklink's independent final repository gate below.
+
+Park retained epics before switching factory versions. A 0.14.3 run parked at
+the story, brief, or slice stage can resume normally on 0.15.0. A retained run
+with `artifacts/post-merge-repairs.md` must be finished or discarded on 0.14.3
+first; Worklink refuses to recover it on 0.15.0.
 
 The daemon receives command `feature` with exactly `--autonomous --max-retries 5
 chainlink-<id>`. `MIMIR_FACTORY_MAX_RETRIES` defaults to `5`, accepts exactly ASCII

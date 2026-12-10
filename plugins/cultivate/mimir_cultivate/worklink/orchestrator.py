@@ -125,6 +125,7 @@ from .factory_state import (
     factory_process_is_verified_dead,
     factory_record_run_ids,
     load_factory_records_for_issue,
+    require_no_factory_repair_journal,
     save_factory_record,
 )
 from .detached_dispatch import FactoryRecoveryIdentity
@@ -4251,6 +4252,7 @@ class WorklinkRunner:
                     base=base,
                     command_runner=runner,
                 )
+                require_no_factory_repair_journal(sandbox, candidate.run_id)
                 try:
                     live = selected.status(
                         candidate.run_id, sandbox=sandbox, launcher=candidate.launcher,
@@ -4886,6 +4888,7 @@ class WorklinkRunner:
             base=base,
             command_runner=runner,
         )
+        require_no_factory_repair_journal(sandbox, retained.run_id)
         pre = backend.status(retained.run_id, sandbox=sandbox, launcher=retained.launcher)
         _require_factory_status(pre, retained)
         if retained.controller_phase == "terminal" and not pre.is_terminal:
@@ -5000,6 +5003,7 @@ class WorklinkRunner:
                 self._archive_factory_park(next(iter(prior.values())), retained)
         if daemon_host and not fresh_running:
             await _cancel_and_cleanup_factory_handle(compute, handle)
+        require_no_factory_repair_journal(sandbox, retained.run_id)
         if pre.lock_session is not None:
             await _await_factory_control(backend.lock, retained.run_id, "release", session=retained.session,
                                    sandbox=sandbox, launcher=retained.launcher)
