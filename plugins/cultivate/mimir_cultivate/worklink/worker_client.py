@@ -453,7 +453,10 @@ class WorkerClient:
 
     async def _session_handle_rpc(self, operation: str, handle: LaunchHandle, *,
                                    stdout_limit: int | None = None,
-                                   reattach_timeout_s: float | None = None) -> dict[str, Any]:
+                                   reattach_timeout_s: float | None = None,
+                                   confirm_quiescent: bool = False) -> dict[str, Any]:
+        from .session_diagnostics import DIAGNOSTIC_OPERATIONS, SessionOperationError
+
         if (handle.substrate != "opencode_daemon" or handle.identifier != handle.opencode_session_id
                 or not handle.launch_generation):
             raise ValueError("invalid daemon session handle")
@@ -466,7 +469,19 @@ class WorkerClient:
             payload["stdout_limit"] = stdout_limit
         if reattach_timeout_s is not None:
             payload["reattach_timeout_s"] = reattach_timeout_s
-        return await self._session_rpc(operation, payload)
+        if confirm_quiescent:
+            payload["confirm_quiescent"] = True
+        try:
+            response = await self._session_rpc(operation, payload)
+            if operation in DIAGNOSTIC_OPERATIONS and "session_failure" in response:
+                raise SessionOperationError.from_evidence(response["session_failure"])
+            return response
+        except SessionOperationError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            if operation in DIAGNOSTIC_OPERATIONS:
+                raise SessionOperationError.from_exception(operation, exc) from None
+            raise
 
     async def session_observe(self, handle: LaunchHandle, *, stdout_limit: int | None = None) -> SessionOutcome:
         from .backends.base import SessionError, SessionOutcome
@@ -494,10 +509,13 @@ class WorkerClient:
         response = await self._session_handle_rpc("session_cancel", handle)
         if response.get("cancellation_state") != "verified":
             from ..opencode import redact_daemon_output
+            from .session_diagnostics import SessionOperationError
 
             detail = response.get("cleanup_error")
-            raise RuntimeError("session cancellation unverified; retain checkout" +
-                               (": " + redact_daemon_output(detail)[:8192] if isinstance(detail, str) else ""))
+            raise SessionOperationError(
+                "session_cancel", "CancellationUnverified",
+                redact_daemon_output(detail)[:1024] if isinstance(detail, str) else "session cancellation unverified",
+            )
 
     async def session_tree_activity(self, handle: LaunchHandle) -> dict[str, Any]:
         from .daemon_sessions import _identifier, _number
@@ -513,10 +531,16 @@ class WorkerClient:
             raise RuntimeError("invalid session tree activity")
         return response
 
-    async def session_release(self, handle: LaunchHandle) -> None:
-        response = await self._session_handle_rpc("session_release", handle)
-        if response != {"released": True}:
-            raise RuntimeError("session release unverified; retain checkout")
+    async def session_release(self, handle: LaunchHandle, *, confirm_quiescent: bool = False) -> dict | None:
+        from .session_diagnostics import SessionOperationError
+
+        response = await self._session_handle_rpc("session_release", handle, confirm_quiescent=confirm_quiescent)
+        if response == {"released": True}:
+            return None
+        if set(response) == {"released", "operator_attestation"} and response["released"] is True:
+            return SessionOperationError.from_evidence(response["operator_attestation"]).evidence()
+        raise SessionOperationError("session_release", "InvalidExecutorResponse",
+                                    "session release unverified; retain checkout")
 
     async def session_rearm(self, handle: LaunchHandle, *, reattach_timeout_s: float | None = None) -> str:
         """With a timeout, consume any operator rearm during attempt dispatch."""
@@ -576,8 +600,11 @@ class WorkerClient:
         return generation, base_sync
 
     async def session_release_quiescent(self, handle: LaunchHandle) -> None:
+        from .session_diagnostics import SessionOperationError
+
         if await self._session_handle_rpc("session_release_quiescent", handle) != {"released": True}:
-            raise RuntimeError("retained_release_unverified")
+            raise SessionOperationError("session_release_quiescent", "InvalidExecutorResponse",
+                                        "retained release unverified")
 
     async def session_resume(self, handle: LaunchHandle, *, sync_base: bool = False) -> dict[str, str] | None:
         if not sync_base:

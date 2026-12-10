@@ -574,22 +574,32 @@ async def test_worklink_job_host_closing_recovery_fence_and_mutation_killed(tmp_
 
 
 @pytest.mark.parametrize("before,after", [
-    ("if not job_clean:", "if False:"),
-    ("return False", "return True"),
+    ("if job_error is not None:", "if False:"),
+    ("return self._failed_cancellation(job_error)", "return True"),
 ])
-def test_worklink_job_unverified_cancellation_mutations_killed(monkeypatch, before, after):
-    persist = Mock()
-    controller = SimpleNamespace(
-        record=SimpleNamespace(job_service_failure="job service idle"), _persist=persist)
+async def test_worklink_job_unverified_cancellation_mutations_killed(tmp_path, monkeypatch, before, after):
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
     def check():
-        assert SessionController._finish_cancellation(controller, False) is False
-        assert persist.call_args.kwargs["cancellation_state"] == "unverified"
-        assert "job service idle" in persist.call_args.kwargs["cleanup_error"]
-    check()
-    monkeypatch.setattr(SessionController, "_finish_cancellation", mutant(
-        SessionController._finish_cancellation, before, after))
-    with pytest.raises(AssertionError):
+        assert controller._finish_cancellation(SessionOperationError(
+            "jobs.verify_closed", "RuntimeError", "session job cleanup unverified",
+        )) is False
+        assert controller.record.cancellation_state == "unverified"
+        assert "job service idle" in controller.record.cleanup_error
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, tmp_path / "controller.json",
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build", ("git *",)),
+            issue_id=2310, attempt=1, generation="unit", checkout=tmp_path,
+            environment={}, timeout_s=60,
+        )
+        controller._persist(stop_requested=True, cancellation_state="requested", job_service_failure="job service idle")
         check()
+        monkeypatch.setattr(SessionController, "_finish_cancellation", mutant(
+            SessionController._finish_cancellation, before, after))
+        with pytest.raises(AssertionError):
+            check()
 
 
 @pytest.mark.parametrize("replacement", [
@@ -1204,10 +1214,11 @@ async def test_worklink_job_dead_service_requires_cleanup_witness_and_mutation(t
         with pytest.raises(RuntimeError, match="cleanup unverified"):
             await jobs.session_jobs(controller, "ses_unit")
     await check()
-    before = ('raise RuntimeError("session job cleanup unverified") from None' if witness == "missing"
-              else 'if ended != {"closed": True}:')
-    after = "return False" if witness == "missing" else "if False:"
-    monkeypatch.setattr(jobs, "session_jobs", mutant(jobs.session_jobs, before, after))
+    before = ('raise RuntimeError("session job cleanup unverified: jobs channel has no closed marker") from None'
+              if witness == "missing" else
+              'if not isinstance(ended, dict) or set(ended) != {"closed"} or ended["closed"] is not True:')
+    after = "return" if witness == "missing" else "if False:"
+    monkeypatch.setattr(jobs, "_require_closed_marker", mutant(jobs._require_closed_marker, before, after))
     with pytest.raises(pytest.fail.Exception):
         await check()
 
@@ -1348,7 +1359,7 @@ async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path, monkeypa
             recovered = SessionController.recover(client, controller.path, generation="unit", checkout=tmp_path)
             with pytest.raises(RuntimeError, match="retained_running_jobs"):
                 await recovered.quiescence()
-            assert await recovered.cancel(timeout_s=2)
+            assert await recovered.cancel(timeout_s=2), recovered.record.cleanup_error
             assert not _alive([reference["pid"], reference["ticks"]])
             assert (await recovered.observe()).execution_state == "succeeded"
             await recovered.release()

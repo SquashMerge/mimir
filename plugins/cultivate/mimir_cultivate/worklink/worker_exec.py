@@ -2020,6 +2020,8 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
     common = {"version", "op", "executor_identity", "issue", "attempt", "device", "inode", "path", "generation"}
     create = request["op"] == "session_create"
     expected = common | ({"request", "timeout_s", "pass_env", "git_settings"} if create else {"opencode_session_id"})
+    if request["op"] == "session_release" and request.get("confirm_quiescent") is True:
+        expected |= {"confirm_quiescent"}
     if request["op"] == "session_rearm" and request.get("require_daemon_exit") is True:
         expected |= {"require_daemon_exit"}
     sync_base = request["op"] in {"session_resume", "session_rearm"} and request.get("sync_base") is True
@@ -2125,6 +2127,7 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
 def handle_connection(connection: socket.socket) -> None:
     fds: list[int] = []
     identifier: str | None = None
+    operation = None
     try:
         payload, ancillary, flags, _address = connection.recvmsg(
             MAX_REQUEST_BYTES + 1,
@@ -2138,6 +2141,7 @@ def handle_connection(connection: socket.socket) -> None:
             raise RuntimeError("unsupported worker request")
         raw_identifier = request.get("id")
         identifier = raw_identifier if isinstance(raw_identifier, str) else None
+        operation = request.get("op")
         if request.get("op") in {"session_create", "session_observe", "session_cancel", "session_release", "session_tree_activity",
                                  "session_rearm", "session_release_quiescent", "session_resume"}:
             _handle_session(connection, request, fds)
@@ -2176,10 +2180,16 @@ def handle_connection(connection: socket.socket) -> None:
         else:
             raise RuntimeError("unsupported worker operation")
     except Exception as exc:
+        from .session_diagnostics import DIAGNOSTIC_OPERATIONS, SessionOperationError
+
         try:
             # In particular, adoption events can fill an undrained controller
             # socket. Reporting that failure must not strand an executor thread.
-            _send(connection, {"id": identifier, "error": str(exc)}, nonblocking=True)
+            if isinstance(operation, str) and operation in DIAGNOSTIC_OPERATIONS:
+                failure = SessionOperationError.from_exception(operation, exc)
+                _send(connection, {"session_failure": failure.evidence()}, nonblocking=True)
+            else:
+                _send(connection, {"id": identifier, "error": str(exc)}, nonblocking=True)
         except OSError:
             pass
     finally:
