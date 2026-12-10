@@ -6937,8 +6937,27 @@ def test_factory_transition_main_delivers_without_ready_work(
         state, kind="factory_start", issue_id=42, run_id="run-42", attempt=1,
     )
     consumer = worklink_receipt_consumer
+    labels = {"worklink:ready"}
+
+    def run(args, **kwargs):
+        assert kwargs["cwd"] == str(home)
+        if args[1:] == ["issue", "show", "42", "--json"]:
+            stdout = json.dumps({"status": "open", "labels": sorted(labels)})
+        elif args[1:] == ["issue", "label", "42", "worklink:blocked"]:
+            labels.add("worklink:blocked")
+            stdout = ""
+        elif args[1:] == ["issue", "unlabel", "42", "worklink:ready"]:
+            labels.remove("worklink:ready")
+            stdout = ""
+        elif args[1:] == ["locks", "list", "--json"]:
+            stdout = '{"locks": []}'
+        else:
+            raise AssertionError(args)
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("WORKLINK_REPO", str(home))
+    monkeypatch.setattr(consumer, "subprocess", SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError))
     monkeypatch.setattr(consumer.WorklinkConfig, "load", lambda path: None)
     monkeypatch.setattr(consumer, "BackendRegistry", lambda config: None)
     monkeypatch.setattr(consumer, "_active_lock_issue_ids", lambda home: set())
@@ -6956,6 +6975,7 @@ def test_factory_transition_main_delivers_without_ready_work(
         assert output[-1]["reason"] == "failure incident prompt emitted; skipping dispatch"
     else:
         assert output[-1]["ready_count"] == 0
+    assert labels == ({"worklink:blocked"} if incident else {"worklink:ready"})
     dispatch.assert_not_called()
 
 
