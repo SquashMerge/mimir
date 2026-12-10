@@ -610,8 +610,11 @@ Homes without an overlay keep their existing behavior.
 Only these keys are allowed:
 
 - `defaults.timeout_s`, `defaults.reaper_ttl_s`, `defaults.max_claim_attempts`,
-  `defaults.ci_wait_timeout_s`, and `defaults.max_concurrent`: positive integers
+  `defaults.ci_wait_timeout_s`, `defaults.ci_requests_per_hour`, and
+  `defaults.max_concurrent`: positive integers
   overriding the generated values.
+  The CI request budget defaults to 1,800 per hour, shared by Worklink waits and
+  recovery probes in this home.
 - `backends.<name>.bash_allowlist_extra`: a list appended to that backend's
   configured (or derived) allowlist. Supported allowlist backends are `opencode`
   and `claude_code`; entries use each backend's existing permission grammar.

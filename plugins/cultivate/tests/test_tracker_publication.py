@@ -177,9 +177,13 @@ def test_ci_body_edit_preserves_tagging_line(tmp_path: Path) -> None:
     _, body = _open(tmp_path, description=_described(LINEAR))
     edits: list[list[str]] = []
 
-    def runner(args: list[str]):
-        if args[:3] == ["gh", "pr", "view"]:
-            return subprocess.CompletedProcess(args, 0, json.dumps({"body": body}), "")
+    def runner(args: list[str], *, timeout: float | None = None):
+        if args[:2] == ["gh", "api"]:
+            assert "graphql" in args and "--include" in args
+            assert timeout is not None
+            response = "HTTP/2.0 200 OK\r\n\r\n" + json.dumps({"body": body})
+            return subprocess.CompletedProcess(args, 0, response, "")
+        assert args[:4] == ["gh", "pr", "edit", PR_URL]
         edits.append(args)
         return subprocess.CompletedProcess(args, 0, "", "")
 

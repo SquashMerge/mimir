@@ -343,10 +343,12 @@ def worklink_status(
     now: datetime | None = None,
 ) -> list[WorklinkStatus]:
     """Read leaf and factory state alongside current Chainlink labels, without locks."""
+    from .ci_budget import ci_rate_limit_until
     from .dispatch_failures import _incident_blocks_dispatch, dispatch_failure_state_dir, load_failure_state
 
-    failures = load_failure_state(dispatch_failure_state_dir(home))["issues"]
     now = now or datetime.now(UTC)
+    failures = load_failure_state(dispatch_failure_state_dir(home))["issues"]
+    ci_rate_limited = ci_rate_limit_until(home) > now.timestamp()
     states = {state.issue_id: state for state in list_run_states(home)}
     try:
         listing = list_factory_records(home)
@@ -476,6 +478,12 @@ def worklink_status(
         else:
             classification = CLEAN_CLASSIFICATION
             elapsed = None
+        if ci_rate_limited and (
+            (state is not None and state.phase in {"ci_wait", "ci_slot_wait"})
+            or (state is None and factory is None
+                and bool((labels or set()) & {"worklink:ci-waiting", "worklink:ci-runner-starved"}))
+        ):
+            classification = "ci-rate-limited"
         if issue_id in intents:
             if state is None and (factory is None or factory_issue_status == "open"):
                 classification = "publication-pending"
