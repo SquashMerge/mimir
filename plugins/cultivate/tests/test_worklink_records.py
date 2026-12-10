@@ -168,8 +168,23 @@ def test_session_handle_roundtrip_and_historical_defaults(tmp_path: Path) -> Non
         FactoryRunRecord.from_json(payload)
 
 
+@pytest.mark.parametrize("omitted", [False, True])
+def test_legacy_session_handle_loads_without_daemon_generation(tmp_path: Path, omitted: bool) -> None:
+    record = replace(
+        _factory_record(tmp_path),
+        handle=LaunchHandle("opencode_daemon", "ses_owned", opencode_session_id="ses_owned"),
+        session="ses_owned",
+        opencode_session_id="ses_owned",
+    )
+    payload = record.to_json()
+    assert payload["handle"]["launch_generation"] is None
+    if omitted:
+        del payload["handle"]["launch_generation"]
+    assert FactoryRunRecord.from_json(payload) == record
+
+
 @pytest.mark.parametrize("field,value", [
-    ("identifier", "ses_foreign"), ("launch_generation", None),
+    ("identifier", "ses_foreign"), ("launch_generation", ""), ("launch_generation", True),
     ("shim_pid", 123), ("process_start_ticks", True),
 ])
 def test_session_handle_rejects_invalid_binding(tmp_path: Path, field, value) -> None:

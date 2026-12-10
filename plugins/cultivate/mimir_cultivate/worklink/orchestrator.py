@@ -4897,6 +4897,7 @@ class WorklinkRunner:
 
         handle = retained.handle
         daemon_host = retained.opencode_session_id is not None and handle is not None and handle.substrate == "opencode_daemon" and retained.opencode_session_id == handle.opencode_session_id
+        daemon_restarted = retained.reaped_by_daemon_generation is not None
         legacy_quiescent = (not daemon_host and retained.children_reaped and factory_process_is_verified_dead(retained))
         if retained.host == "claude_code" and not legacy_quiescent:
             raise WorklinkError("Claude factory recovery requires verified descendant retirement")
@@ -4912,7 +4913,7 @@ class WorklinkRunner:
         if pre.lock == "absent" and pre.lock_session is not None:
             raise WorklinkError("factory recovery absent lock has an owner")
         if pre.is_terminal:
-            if daemon_host:
+            if daemon_host and not daemon_restarted:
                 await _cancel_and_cleanup_factory_handle(compute, handle)
             retained = replace(retained.observed(pre, datetime.now(UTC).isoformat()), children_reaped=True)
             save_factory_record(self.home, retained)
@@ -4922,7 +4923,7 @@ class WorklinkRunner:
         fresh_running = False
         recovery = None
         if daemon_host and (pre.status == "running" or pre.is_parked):
-            recovery = await compute.rearm_session(handle)
+            recovery = "fresh" if daemon_restarted else await compute.rearm_session(handle)
             fresh_running = pre.status == "running" and recovery == "fresh"
         if recovery == "continued" and pre.is_parked:
             return await self._supervise_factory_070(issue=issue, claim_record=claim_record, claims=claims,
@@ -5001,7 +5002,7 @@ class WorklinkRunner:
                 retained = replace(retained, controller_phase="parked")
                 save_factory_record(self.home, retained)
                 self._archive_factory_park(next(iter(prior.values())), retained)
-        if daemon_host and not fresh_running:
+        if daemon_host and not daemon_restarted and not fresh_running:
             await _cancel_and_cleanup_factory_handle(compute, handle)
         require_no_factory_repair_journal(sandbox, retained.run_id)
         if pre.lock_session is not None:
@@ -5020,7 +5021,8 @@ class WorklinkRunner:
         pending = replace(retained.observed(released, prior_park_time), handle=None,
             session=spec.backend_config.get("lock_session"), lock_session=spec.backend_config.get("lock_session"),
             launch_generation=spec.backend_config.get("launch_generation"),
-            opencode_session_id=None, children_reaped=False, controller_phase="running", transcript=None,
+            opencode_session_id=None, children_reaped=False, reaped_by_daemon_generation=None,
+            controller_phase="running", transcript=None,
             session_checkout=str(operator_checkout),
             source_unresolved=json.loads(work_item_json).get("source_unresolved") is True)
         save_factory_record(self.home, pending)

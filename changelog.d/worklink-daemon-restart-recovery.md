@@ -1,0 +1,1 @@
+- Fix Worklink epic session recovery after an OpenCode daemon restart.
