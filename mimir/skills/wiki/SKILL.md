@@ -33,10 +33,8 @@ an existing wiki page needs a structural update, or a cross-link audit surfaces 
 or dangling links that need resolution.
 
 **Requires**: Source material in `state/raw/` (or a URL to fetch and save first).
-Existing page paths found via file search (e.g., Glob or the MCP file_search
-equivalent) *before* writing — the
-notability gate in `memory/core/60-filing-rules.md` applies (don't create unless
-the page earns its keep).
+Find existing page paths via file search before writing. Extend an existing
+page unless a separate page makes the material easier to find and maintain.
 
 **Guarantees**:
 - Every new synthesis page has YAML frontmatter, a clear thesis, at least one
@@ -190,10 +188,7 @@ many sources. The mapping is many-to-many.
 
 ### Query: search wiki first
 
-This section is the wiki-shaped expression of the search-first lookup
-rule in `memory/core/60-filing-rules.md` §"Search-first lookup"
-(default order: `file_search` → `Read` of known path → external
-web fetch / web search). Before doing new research or going to raw
+Check what the wiki already knows before doing new research or going to raw
 sources:
 
 1. **Paraphrased query** — `mcp__mimir__file_search(query="...", scope="state")`

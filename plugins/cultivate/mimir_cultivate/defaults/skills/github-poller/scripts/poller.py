@@ -827,10 +827,7 @@ def _truncate(text: str, n: int = BODY_PREVIEW_CHARS) -> str:
 
 
 #: Event types where a PR review action is expected from the agent.
-#: For these, the framework appends a short submission rule to the
-#: emitted prompt so the reasoning-before-Skill-loads issue (Mimir's
-#: post-#234 investigation) doesn't leave the review unsubmitted —
-#: rule arrives in context before the model's reasoning commits.
+#: These carry a review brief and a missed-submission marker.
 REVIEW_NEEDED_EVENT_TYPES = frozenset({
     "pr_opened",                # brand-new PR
     "pr_synchronize",           # push to an existing PR (re-review)
@@ -839,48 +836,22 @@ REVIEW_NEEDED_EVENT_TYPES = frozenset({
     "pr_checks_completed",      # legacy CI follow-up already in recovery state
 })
 
-_REVIEW_SUBMISSION_RULE = (
-    "\n\n──── REVIEW SUBMISSION RULE ────\n"
-    "This event needs a review. First call `repo_checkout(repository, pull_request)` "
-    "for the bound PR; only then read with `pr_metadata`, `pr_diff`, `pr_checks` "
-    "and `pr_comments`. CI checks on the exact reviewed head are full-suite "
-    "evidence when review_tests is targeted or none; use diff-related selectors "
-    "or a named suite for local repo_test under targeted, and no repo_test under none. "
-    "Approve only after every current-head check is green. After drafting, submit via `pr_submit_review` "
-    "and call `repo_cleanup` when done. Review prose alone — "
-    "left in turn output and never sent — is a non-review. The "
-    "trusted-service shell executes one argv with no shell: use one "
-    "command per shell call and never use cd, &&, semicolons, pipes, "
-    "redirects, heredocs, or command substitution. If checkout refuses with "
-    "`unpublished_own_commits`, use `repo_cleanup` to discard the local draft only "
-    "if it is safe to discard, then re-scope through the normal review path for the "
-    "published head before retrying checkout. Otherwise stop "
-    "and report the blocked checkout. Do not bypass a checkout "
-    "refusal with web or direct HTTP reads of PR data; use only the typed PR tools "
-    "after checkout succeeds. "
-    "/cultivate-review skill spells out the full flow; this rule is restated "
-    "here so it's present in your context before the Skill call "
-    "fires."
+_REVIEW_BRIEF = (
+    "Goal: review the bound PR at its current head. A submitted verdict lets the author act.\n"
+    "Tools: start with `repo_checkout`, then `pr_metadata`, `pr_diff`, `pr_checks` "
+    "and `pr_comments`. Current-head CI is full-suite evidence in targeted/none mode; "
+    "in targeted mode use diff-related selectors or a named `repo_test` suite, "
+    "and in none mode skip local tests.\n"
+    "Done when: the findings and verdict are on GitHub via `pr_submit_review` "
+    "and the checkout is released with `repo_cleanup`, or a scope refusal is reported. "
+    "Do not bypass checkout refusal with web or direct HTTP reads. For "
+    "`unpublished_own_commits`, discard with `repo_cleanup` only if safe, then "
+    "obtain a new review scope for the published head; otherwise report the blockage."
 )
 
-_PR_STATE_GUIDANCE = (
-    "Start with `repo_checkout(repository, pull_request)` for the bound PR. "
-    "Use typed PR and repository tools for state: `pr_metadata`, `pr_reviews`, "
-    "`pr_comments`, `pr_checks`, `repo_status`, and `repo_test`. "
-    "Use `repo_exec` with argv `[\"bash\", \"-lc\", \"<script>\"]` for shell reads, "
-    "searches, inspecting merge stages (`git show :3:<path>`), and bulk edits. "
-    "Pass `heavy=True` for builds and tests; ordinary reads need no heavy lease. "
-    "Use `repo_commit`/`repo_push` to publish, never shell staging, commits, pushes "
-    "or forge calls. "
-    "For this remediation and its `repo_test_complete` continuations, keep the "
-    "turn clean: do not list, grep or read `/mimir-home`, turn logs "
-    "(`turns.jsonl`, `events.jsonl`), or call `get_turn`. "
-    "These reads can mark the turn untrusted and block checkout, commit, comment, "
-    "and push. Use the supplied event or completion result and the typed tools instead. "
-    "Exception: read_file/grep on exact stdout_path/stderr_path returned by repo_test "
-    "under /state/repo-test-logs/ is supported for this active PR lease without taint. "
-    "Do not read sibling-lease logs, search that directory, or read builder transcripts "
-    "under state/worklink/transcripts/."
+_PR_TOOLS = (
+    "For scoped PR work, start with `repo_checkout`; use `pr_metadata`, `pr_reviews`, "
+    "`pr_comments` and `pr_checks` to confirm the live state before acting."
 )
 
 _PR_DISCUSSION_GUIDANCE = (
@@ -925,51 +896,24 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 }
 
 
-#: Mimir's canonical env-boolean alphabet, mirroring ``_ENV_BOOL_TRUTHY`` /
-#: ``_ENV_BOOL_FALSY`` in ``mimir/config.py``. It is duplicated rather than
-#: imported because this poller must run under an interpreter that cannot import
-#: ``mimir`` at all (see tests/test_optional_skill_poller_entrypoints.py). A
-#: duplicated parser is exactly the kind of second copy that drifts, so
-#: tests/test_github_poller_prompt.py compares both sets against
-#: ``mimir.config`` whenever it IS importable and fails if they diverge.
-_ENV_TRUTHY = frozenset({"1", "true", "yes", "on", "y"})
-_ENV_FALSY = frozenset({"0", "false", "no", "off", "n"})
-
-
-def _env_flag(name: str, default: bool = False) -> bool:
-    """Read one env var with Mimir's canonical boolean semantics.
-
-    Unset, empty, and unrecognised values all return *default*, matching
-    ``config._env_bool`` so a typo cannot silently flip the flag.
-    """
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    normalized = raw.strip().lower()
-    if normalized in _ENV_TRUTHY:
-        return True
-    if normalized in _ENV_FALSY:
-        return False
-    return default
-
-
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Scoped tests must pass before pushing. Commit before the turn ends; if the "
-    "turn might end before tests finish, commit locally first. Never leave a repair "
-    "uncommitted across a turn boundary: uncommitted lease work is archived and "
-    "reset at the next turn's checkout. After focused tests pass, commit, push "
-    "to the PR branch, and re-request review only when the scope grants pr.rerequest; "
-    "otherwise report the need via pr_comment or operator escalation. Do not queue "
-    "a default-suite repo_test before pushing for remediation. Do not produce "
-    "mutation evidence; reviewers run mutation checks. PR CI is the full-suite "
-    "gate: all required checks, both core and MIMIR_PLUGINS=cultivate legs, must "
-    "pass at the published head. A completed failing run with counts observed and "
-    "failed_tests non-empty blocks publication. An incomplete full-suite run "
-    "(test_timeout or infrastructure refusal) is NOT a publication blocker after "
-    "scoped tests pass; report that it did not complete (not failed) and rely on "
-    "PR CI. This overrides agent-local green-full-suite pre-push guidance, not "
-    "authorization, branch protection, required checks, or required review on main. "
-    "This remediation policy does not apply to pr_mergeability_conflicting."
+    "Done when: the scoped tests pass and the authorized repair is published with "
+    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
+    "Commit before yielding to asynchronous tests "
+    "because the next checkout archives and resets uncommitted work. A completed "
+    "run with observed test counts and nonempty `failed_tests` blocks publication. "
+    "Report incomplete full-suite evidence (such as timeouts or infrastructure "
+    "refusals) and rely on hosted PR CI for the full-suite gate at the published head "
+    "once scoped tests pass. Re-request review with `pr_rerequest_review` if granted, "
+    "or report the need."
+)
+
+_PR_BODY_BRIEF = (
+    "For a requested PR-body correction, use `pr_edit_body` only with `pr.edit` "
+    "authority. After publishing review fixes and confirming hosted CI is green "
+    "at that head, apply the requested edit, then use `pr_mark_ready` and "
+    "`pr_rerequest_review` if authorized. Other metadata changes are outside this "
+    "grant; report them with `unsupported_operation`."
 )
 
 
@@ -985,39 +929,6 @@ def _verification_guidance() -> str:
     )
 
 
-def _load_review_skill_body(mimir_home: str, skill_path_override: str = "") -> str:
-    """Load and return the review skill's SKILL.md body for inlining.
-
-    Returns ``""`` (empty) on any failure — the submission rule alone
-    is sufficient when the full skill can't be loaded; we'd rather
-    surface a small in-prompt note than crash the poll.
-
-    ``mimir_home`` is the agent home root; ``skill_path_override`` is
-    an absolute path that wins if non-empty (operator escape hatch
-    for non-standard layouts).
-    """
-    override = skill_path_override.strip()
-    if override:
-        candidates = [override]
-    elif mimir_home:
-        home = Path(mimir_home)
-        candidates = [str(home / "skills" / "cultivate-review" / "SKILL.md")]
-    else:
-        return ""
-    for candidate in candidates:
-        try:
-            body = Path(candidate).read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if body:
-            return "\n\n──── /cultivate-review SKILL.md (pre-loaded) ────\n" + body
-    _eprint(
-        "github-poller: review-skill preload disabled — none readable: "
-        + ", ".join(candidates)
-    )
-    return ""
-
-
 def _eprint(*args: object, **kwargs: object) -> None:
     """Stderr printer (captured by framework into poller_stderr)."""
     print(*args, file=sys.stderr, **kwargs)
@@ -1029,9 +940,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     rendering. Return false when Worklink ownership defers delivery.
 
     For ``event_type`` values in ``REVIEW_NEEDED_EVENT_TYPES`` the
-    function appends a submission rule (always) and, when
-    ``MIMIR_GITHUB_PRELOAD_REVIEW_SKILL`` is set to ``1``/``true``,
-    inlines the full review SKILL.md body. The emitted event also
+    function adds a review brief. The emitted event also
     carries an ``expected_tool_call`` marker dict so the framework's
     post-turn check (``agent.py::_turn_matched_expected_tool_call``)
     can detect "wrote a review, didn't submit" and emit
@@ -1051,8 +960,8 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
                     reason=refusal, event_type=event_type,
                 )
                 return False
-    if remediation:
-        prompt = "This is a PR remediation turn. " + _PR_STATE_GUIDANCE + "\n\n" + prompt
+    if remediation and extras.get("repo") and extras.get("number"):
+        prompt = _PR_TOOLS + "\n\n" + prompt
         from mimir_cultivate.repository import repository_test_suite_guidance
 
         suite_guidance = repository_test_suite_guidance(str(extras["repo"]))
@@ -1061,38 +970,21 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     if isinstance(event_type, str) and event_type.startswith("pr_"):
         extras.setdefault("subject_type", "pull_request")
     if remediation:
-        prompt += (
-            "\n\nFor PR body corrections, use only "
-            "pr_edit_body(repository, pull_request, body) and only when the bound "
-            "scope grants pr.edit. Own-PR review repairs retain pr.edit across trusted "
-            "comments and CI continuations; CI-only repairs and ordinary reviews do not. "
-            "After publishing review fixes and hosted CI is green at the bound head, "
-            "apply requested body edits, use pr_mark_ready(repository, pull_request), "
-            "then pr_rerequest_review. Other PR metadata mutations (title, base, state, labels, "
-            "assignees) remain unsupported: use unsupported_operation, "
-            "not shell, gh, or direct API fallbacks. The existing pr_rerequest_review "
-            "path remains supported only with pr.rerequest authority."
-        )
+        if event_type in {
+            "pr_changes_requested_stale", "pr_ci_failure", "pr_review", "pr_review_comment",
+            "issue_comment",
+        }:
+            prompt += "\n\n" + _PR_BODY_BRIEF
     elif extras.get("subject_type") == "pull_request":
         if event_type != "pr_ci_attention" and event_type not in REVIEW_NEEDED_EVENT_TYPES:
-            prompt = (
-                "Use `repo_checkout(repository, pull_request)` before using typed PR tools. "
-                "Reply in the discussion if useful.\n\n" + prompt
-            )
+            prompt = _PR_TOOLS + "\n\n" + prompt
         prompt = _PR_DISCUSSION_GUIDANCE + "\n\n" + prompt
     if (isinstance(event_type, str) and event_type in REVIEW_NEEDED_EVENT_TYPES
             and extras.get("followup_action") != "operator_comment"):
         related_comment = extras.pop("related_comment", "")
         if isinstance(related_comment, str) and related_comment:
             prompt = f"{prompt}\n\nRelated PR comment:\n{related_comment}"
-        prompt = prompt + _REVIEW_SUBMISSION_RULE
-        if _env_flag("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL"):
-            body = _load_review_skill_body(
-                os.environ.get("MIMIR_HOME", ""),
-                os.environ.get("MIMIR_GITHUB_REVIEW_SKILL_PATH", ""),
-            )
-            if body:
-                prompt = prompt + body
+        prompt = _REVIEW_BRIEF + "\n\n" + prompt
         # Generic framework hook (Mimir PR #234/#235 follow-up): the
         # poller declares which tool calls satisfy "review submitted"
         # and which signal to emit when none of them fired. agent.py
@@ -1724,14 +1616,10 @@ def _emit_own_feedback(
         title = f": {pr.get('title', '')}" if scope_fields["pr_author_is_trusted"] is True else ""
         prompt = (
             f"Trusted feedback on open PR #{number} on {repo}{title}\n"
-            "Decide whether each comment needs a change. Make the requested changes, "
-            f"{_verification_guidance()}, push the fixes to the PR branch, and reply "
-            "on the PR. If no change is needed (for example, plain approval), "
-            "answer briefly or end the turn without pushing. First call "
-            f"repo_checkout(repository={repo!r}, pull_request={number}) to activate "
-            "the scoped checkout grant; PR reads such as pr_comments are refused "
-            "before checkout. Then read the bound PR's review, inline, and "
-            "conversation comments before acting.\n"
+            "Goal: resolve actionable feedback. Read reviews, inline and conversation "
+            "comments before deciding whether a change is needed. If it is, make the fix, "
+            f"{_verification_guidance()}, and report the outcome on the PR. "
+            "Acknowledgement or silence is enough for feedback that needs no change.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             "Trusted feedback (quoted):\n"
             + "\n".join(
@@ -2821,6 +2709,12 @@ def _emit_pr_review_needed(
         )
     if reviewed:
         return False
+    if extras.get("event_type") in {"issue_comment", "pr_review_comment"}:
+        prompt = (
+            "Goal: handle the new PR feedback. Use `pr_comments` and the current "
+            "diff to decide whether it changes the review. Finish with a scoped "
+            "reply or an updated submitted review if warranted.\n\n" + prompt
+        )
     if extras.get("event_type") in _REVIEW_TURN_EVENT_TYPES:
         key = _review_recovery_key(extras, reviewer)
         if _review_refusal_settled(key):
@@ -3446,11 +3340,10 @@ def _check_own_changes_requested(
             f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
             f"{title}\n"
             f"{reviewers} requested changes and no commits have landed "
-            f"since (head {head_sha[:8]}). Address the review feedback, "
-            f"{_verification_guidance()}, push the fixes, and re-request "
-            f"review. Read the latest review, inline, and PR comments on this PR. "
-            f"Honour an explicit reviewer instruction to publish (such as 'push' or "
-            f"'CI is the gate') on this turn, subject to the following test policy. "
+            f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
+            f"Read the latest review, inline, and PR comments on this PR; make the fix, "
+            f"{_verification_guidance()}, and follow explicit reviewer publication instructions "
+            "such as 'CI is the gate' within the bound scope.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )
         prompt += _remediation_logs(repo, pr, token)
@@ -4087,20 +3980,16 @@ def _deliver_pr_ci(
     if repair:
         prompt = (
             f"CI failed on open PR #{number} on {repo} at immutable head "
-            f"{head_sha}: {names}. Re-check the live PR, exact head, and current "
-            "checks before changing anything. If it is still open at this head and "
-            "still red, inspect the linked check logs and classify the failure with "
+            f"{head_sha}: {names}.\nGoal: repair the failure within the authorized scope. "
+            "Confirm the live PR is still open and red at this exact head, then inspect "
+            "`pr_job_log` and classify with "
             "repo_diff(mode='base', failing_test=<test path>, "
-            "imported_modules=<repo-relative imported module paths>). Remediate when "
-            "the failing test or an imported module is in the PR's changed paths, "
-            f"{_verification_guidance()}, and push with a lease. When both "
-            "the failing test and its imported modules are outside the PR's changed "
-            "paths, report the unrelated failure with pr_comment or operator escalation "
-            "and leave the PR unchanged. Report insufficient evidence rather than "
-            "drafting a speculative fix. Prior-turn drafts are automatically archived "
-            "privately before checkout reset; preserved_prior_work names the artifact. "
-            "If safe archival cannot complete, report dirty_lease_from_prior_turn and "
-            f"leave the draft intact.\n{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
+            "imported_modules=<module paths>, inputs=<test input paths>). Fix only "
+            "when the classifier links the failure to the PR or attests an exact "
+            "repair scope; otherwise report unrelated or insufficient evidence with "
+            "`pr_comment` or operator escalation and leave the PR unchanged. "
+            f"For a repair, {_verification_guidance()}.\n"
+            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"
         )
         prompt += _remediation_logs(repo, pr, token, failures)
@@ -4668,8 +4557,8 @@ def _check_pr_reviews(
                 continue
             if repair:
                 prompt += (
-                    "\nAddress the requested changes, "
-                    f"{_verification_guidance()}, and publish when the bound scope permits.\n"
+                    "\nGoal: address the blocking review. Read the current comments, "
+                    f"make the fix and {_verification_guidance()}.\n"
                     f"{_REMEDIATION_PUBLICATION_GUIDANCE}"
                 )
                 prompt += _remediation_logs(repo, pr, token)

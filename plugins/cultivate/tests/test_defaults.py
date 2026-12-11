@@ -26,7 +26,7 @@ NAMES = {
     "worklink-tool-pins", "github", "review", "tracker-poller",
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
-GITHUB_POLLER_RELEASE = "2392-turn-lookup-merged-2407"
+GITHUB_POLLER_RELEASE = "2391-github-activity-briefs-and-2392-turn-lookup"
 CI_WATCH_RELEASE = "2331-lease-shell"
 TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
 ORCHESTRATOR_RELEASE = "2383-configured-lock-claimant"
@@ -301,9 +301,14 @@ def test_selected_home_catalog_commands_and_documented_paths(
     assert (ROOT / "mimir/skills/chainlink/SKILL.md").is_file()
 
 
-def test_selected_home_github_poller_emits_resolvable_review_guidance(
+def test_selected_home_github_poller_skills_load_on_demand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from mimir.access_control import _trigger_service_read_target_is_allowed
+    from mimir.models import AgentEvent
+    from mimir.pollers import discover_pollers
+    from mimir.prompts import build_turn_prompt
+
     [candidate] = enabled_plugins(enable="cultivate")
     monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
     home = tmp_path / "home"
@@ -312,8 +317,14 @@ def test_selected_home_github_poller_emits_resolvable_review_guidance(
         if not skill.default:
             install_skill(home, skill)
     monkeypatch.setenv("MIMIR_HOME", str(home))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-    monkeypatch.delenv("MIMIR_GITHUB_REVIEW_SKILL_PATH", raising=False)
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    policy = Config.from_env().plugin_manager.policy
+    registered = next(
+        config for config in discover_pollers(home / "skills", policy=policy)
+        if config.name == "github-activity"
+    )
+    service = registered.resolved_authority()
+    assert "read_file" in service.capabilities
     script = SKILLS / "github-poller/scripts/poller.py"
     spec = importlib.util.spec_from_file_location("cultivate_github_poller_defaults", script)
     assert spec is not None and spec.loader is not None
@@ -322,18 +333,17 @@ def test_selected_home_github_poller_emits_resolvable_review_guidance(
 
     poller._emit("Review this pull request", event_type="pr_opened")
     emitted = json.loads(capsys.readouterr().out)
-    assert "/cultivate-review skill spells out the full flow" in emitted["prompt"]
-    guidance = emitted["prompt"].split("──── /cultivate-review SKILL.md (pre-loaded) ────", 1)[0]
-    assert guidance.index("repo_checkout") < guidance.index("pr_metadata")
-    assert guidance.index("pr_metadata") < guidance.index("pr_submit_review")
-    assert "/cultivate-review SKILL.md (pre-loaded)" in emitted["prompt"]
-    assert "submit via" in emitted["prompt"]
-    assert "CI checks on the exact reviewed head are full-suite" in emitted["prompt"]
-    assert "diff-related selectors" in emitted["prompt"]
-    assert "/review skill spells out" not in emitted["prompt"]
-    frontmatter = (SKILLS / "github-poller/SKILL.md").read_text(encoding="utf-8")
-    assert "<home>/skills/cultivate-review/SKILL.md" in frontmatter
-    assert ".mimir_builtin_skills/review/" not in frontmatter
+    prompt = build_turn_prompt(AgentEvent(
+        trigger="poller", channel_id="poller:github-activity", content=emitted["prompt"],
+    ))
+    for name in ("github-poller", "review"):
+        path = f"/skills/cultivate-{name}/SKILL.md"
+        assert f"`{path}`" in prompt
+        assert _trigger_service_read_target_is_allowed(
+            service, "read_file", {"file_path": path},
+        )
+        assert (home / path.lstrip("/")).read_bytes() == (SKILLS / name / "SKILL.md").read_bytes()
+        assert (home / path.lstrip("/")).read_text() not in prompt
 
 
 def test_service_review_skill_checks_out_before_every_pr_read():
