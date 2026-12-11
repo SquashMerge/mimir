@@ -63,7 +63,7 @@ substitute freely, so a count would bound nothing.
 
 ## 2. Why one turn kind escapes it
 
-`classify_protected_result` carries a carve-out for `shell_exec` and `bash_async`
+`classify_protected_result` carries a carve-out for the sync and async shell operations
 gated on `repo_review_state is not None`, emitting a complete `SourceLabel` with
 `integrity="untrusted"` and `integrity_effect="informational"`. Its comment states
 the reasoning:
@@ -332,7 +332,7 @@ arbitrary code on the unbounded path, which is the case §3 exists for.
 
 The selected implementation serves existing trusted, non-service operator
 `user_message` turns invoking `shell_exec`. It does not grant operator authority
-to `bash_async` or extend authority to another principal, channel, tool, or
+to async shell execution or extend authority to another principal, channel, tool, or
 operation. Admission requires both existing operator authority and the genuine
 `scheduler_read_only` binding described in §4.
 

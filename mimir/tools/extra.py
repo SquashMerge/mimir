@@ -6,7 +6,7 @@ committools, spawn) follow the same patterns.
 
 Patterns covered:
   1. Filter-args + dependency injection (file_search)
-  2. JSONL read with structured-shape return (get_turn / mimir_get_turn)
+  2. JSONL read with structured-shape return (get_turn)
   3. Subprocess execution within the operator-trust boundary (shell_exec)
 
 Each tool's *function-level* dependencies (Indexer, turns_log_path) are
@@ -15,6 +15,7 @@ set_memory_client pattern; ``server.py:build_app`` wires them at startup.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import select
@@ -25,9 +26,12 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import InjectedToolArg, ToolException, tool
+
+from ..models import AuthContext
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -212,7 +216,7 @@ async def rebuild_index(scope: str = "all") -> str:
 
 
 # ────────────────────────────────────────────────────────────────────
-# Pattern 2: mimir_get_turn — JSONL read, structured return
+# Pattern 2: get_turn — JSONL read, structured return
 # ────────────────────────────────────────────────────────────────────
 
 _TURN_STATE: dict[str, Optional[Path]] = {"turns_log_path": None}
@@ -223,11 +227,16 @@ def set_turns_log_path(path: Path | None) -> None:
     _TURN_STATE["turns_log_path"] = path
 
 
-def _read_turn_record(turn_id: str) -> str:
-    """Implementation shared between ``mimir_get_turn`` and its
-    ``get_turn`` alias. Reads turns.jsonl, returns the matching record
-    JSON-formatted with large derived fields stripped, or an error
-    string."""
+@tool
+def get_turn(turn_id: str) -> str:
+    """Retrieve one previous agent turn's recorded tool calls, results and output.
+
+    Returns the JSON record with large derived fields (input, saga_atom_ids
+    and usage) omitted, or an error if the record is unavailable.
+
+    Args:
+        turn_id: The 12-char hex ID of the turn to retrieve.
+    """
     from dataclasses import replace
     from .._context import get_current_turn
     from ..access_control import get_trusted_service_from_auth_context
@@ -294,39 +303,7 @@ def _read_turn_record(turn_id: str) -> str:
     return f"get_turn: no turn found with id {target!r}"
 
 
-@tool
-def mimir_get_turn(turn_id: str) -> str:
-    """Retrieve the full record for one previous agent turn by its ID.
-
-    The agent's per-turn telemetry (tool calls, tool results, output)
-    lives in ``turns.jsonl``. Use this to dig into what happened on a
-    specific past turn — for debugging, reflection, or auditing.
-
-    Args:
-        turn_id: The 12-char hex turn_id to retrieve.
-
-    Returns:
-        JSON-formatted turn record, with the ``input`` field stripped
-        (it's a derived prompt-render — preserve context budget). Or
-        an error if not found.
-    """
-    return _read_turn_record(turn_id)
-
-
-@tool
-def get_turn(turn_id: str) -> str:
-    """Alias of ``mimir_get_turn`` for back-compat with skill prompts.
-
-    Pre-181-N the tool was named ``get_turn`` on main; the deepagents
-    cutover renamed it to ``mimir_get_turn`` without leaving a shim.
-    Skill markdowns + system prompts that reference the old name would
-    silently fail with "tool not found." Both names work now; prefer
-    ``mimir_get_turn`` going forward (it's namespaced to mimir).
-    """
-    return _read_turn_record(turn_id)
-
-
-# Do not set ``handle_tool_error`` on these aliases.  Synthesis-read policy
+# Do not set ``handle_tool_error`` on get_turn. Synthesis-read policy
 # refusals are ``ToolPolicyRefusal`` instances, and BudgetGateMiddleware must
 # observe those exceptions to record a refusal without tainting the turn.
 
@@ -336,8 +313,8 @@ def get_turn(turn_id: str) -> str:
 # ────────────────────────────────────────────────────────────────────
 #
 # Trust model (chainlink #226): mimir runs inside an operator-trusted
-# container. Both ``shell_exec`` (sync) and ``bash_async`` (long-running)
-# can execute arbitrary commands; the agent is trusted with shell access
+# container. Both modes of ``shell_exec`` can execute arbitrary commands;
+# the agent is trusted with shell access
 # the same way the operator who launched the container is. There is no
 # in-process allowlist gate — operator-side controls (container
 # isolation, capability drops, filesystem mounts) define the boundary.
@@ -345,7 +322,7 @@ def get_turn(turn_id: str) -> str:
 # A previous ``set_shell_allowlist`` affordance existed but was never
 # wired in production and gave a misleading appearance of defence; it
 # was removed in chainlink #226. If you need to restrict shell access,
-# do it at the container layer, or gate ``bash_async`` and ``shell_exec``
+# do it at the container layer, or gate both modes of ``shell_exec``
 # together — half-gating only the sync path is security theatre.
 
 SHELL_CWD_SESSION_MAX = 256
@@ -583,12 +560,19 @@ def _cd_target(command: str, cwd: Path | None) -> Path | None:
 
 
 @tool
-def shell_exec(
+async def shell_exec(
     command: str,
     cwd: str | None = None,
+    mode: Literal["sync", "async"] = "sync",
+    session_id: str | None = None,
     mimir_direct_argv: Annotated[list[str] | None, InjectedToolArg] = None,
+    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> str:
-    """Execute a shell command and return stdout + stderr + exit code.
+    """Execute a local shell command. Sync mode returns stdout, stderr and exit
+    code and times out after 60 seconds. Async mode starts a background job
+    and returns its job_id immediately; shell_job_complete reports its exit
+    code and output tail on this channel. Inspect progress with bash_jobs_list
+    or bash_job_output. Bound jobs that might never finish with `timeout`.
 
     User/admin calls run through ``bash -lc`` (a real login shell), so shell
     syntax works: ``cd``-chains, pipes, redirects, ``&&`` / ``||``, globs,
@@ -597,20 +581,41 @@ def shell_exec(
     is executed with ``shell=False``. Recursive content reads are refused when
     their preflight exceeds 256 entries or 8 MiB, including inside declared
     read roots; use the typed ``grep`` tool for broad tree searches. Use ``cwd``
-    rather than a leading ``cd DIR &&``. The synchronous timeout is 60 seconds;
-    use ``bash_async`` for jobs that may take longer, when it is available.
+    rather than a leading ``cd DIR &&``. For longer jobs, use
+    ``shell_exec(mode="async")`` when authorized. Configured project tests
+    use sync mode.
 
     Args:
         command: The full shell command line (run via ``bash -lc`` for user/admin calls).
         cwd: Working directory for the command. Trusted-service calls require an
             authorized absolute directory and execute with its resolved path.
-        mimir_direct_argv: Server-injected exact argv for trusted-service calls.
-            This is never a model authority surface: middleware replaces it after
-            authorizing the original command.
-
-    Returns:
-        Formatted block: stdout, stderr, exit code.
+        mode: "sync" (default) or "async" for a background job.
+        session_id: Optional async-only confirmation of the current saga
+            session. It cannot select a different completion channel.
     """
+    if mode == "async":
+        from .shell_async import _spawn_shell_job
+
+        return await _spawn_shell_job(
+            command, cwd=cwd, session_id=session_id,
+            mimir_direct_argv=mimir_direct_argv, runtime=runtime,
+        )
+    return await asyncio.to_thread(
+        _shell_exec_sync, command, cwd, mimir_direct_argv=mimir_direct_argv, mode=mode,
+    )
+
+
+def _shell_exec_sync(
+    command: str,
+    cwd: str | None = None,
+    mimir_direct_argv: list[str] | None = None,
+    *,
+    mode: Literal["sync", "async"] = "sync",
+    session_id: str | None = None,
+    runtime: ToolRuntime[AuthContext] | None = None,
+) -> str:
+    if mode != "sync":
+        raise ToolException("shell_exec refused: async mode requires asynchronous dispatch")
     if not command or not command.strip():
         raise ToolException("shell_exec failed: command is required")
     from ._shell_env import (
@@ -663,7 +668,7 @@ def shell_exec(
         raise ToolException(
             f"{prefix}{_SHELL_STATE['timeout_s']}s; {cleanup} and "
             "partial side effects may have occurred. Check state before retrying, "
-            "or use bash_async for long jobs."
+            'or use shell_exec with mode="async" for long jobs.'
         )
     except (FileNotFoundError, NotADirectoryError) as exc:
         # Use launch-time evidence, not a racy filesystem probe. Do not expose
@@ -713,4 +718,5 @@ def shell_exec(
     return result
 
 
+shell_exec.func = _shell_exec_sync
 shell_exec.handle_tool_error = True

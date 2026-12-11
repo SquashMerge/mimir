@@ -1182,7 +1182,8 @@ class PRCheckoutLease:
     review_only: bool = False
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
-    # An explicit restore can select a previously superseded candidate.
+    # Disposition only: keep this exact candidate eligible for attested recovery
+    # after an explicit restore or a base-advanced merge refusal.
     explicit_restore_head: str | None = None
 
     def recovery_checkout_state(self, scope: RepoPRActionScope) -> tuple[str, str] | None:
@@ -4884,6 +4885,9 @@ class GitRefusal(RuntimeError):
         self.execution_started = execution_started
 
 
+BASE_ADVANCED_SINCE_EVENT = "base_advanced_since_event"
+
+
 def _redact_git_output(text: str) -> str:
     """Redact token-shaped secrets and URL userinfo from Git diagnostics."""
     return _URL_USERINFO_RE.sub(r"\1[REDACTED]@", redact_text(text))
@@ -6053,7 +6057,7 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
-    def _fetch_bound_base(self) -> str:
+    def _fetch_bound_base(self, *, for_merge: bool = False) -> str:
         """Fetch immutable authority, refusing a branch that moved since the event."""
         bound = self._scope.observed_base_sha.lower()
         self._command((
@@ -6077,13 +6081,58 @@ class RepoGitTools:
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
         if current != bound:
+            if for_merge:
+                ancestry = self._raw(("merge-base", "--is-ancestor", bound, current))
+                if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
+                    raise GitRefusal("unverified_base", "could not verify the base advance")
+                if ancestry.returncode == 1:
+                    raise GitRefusal(
+                        "base_history_rewritten",
+                        f"declared base history was rewritten: bound base {bound}; current base {current}",
+                    )
+                self._record_base_advanced_merge_refusal(bound)
             raise GitRefusal(
-                "base_advanced_since_event",
+                BASE_ADVANCED_SINCE_EVENT,
                 f"declared base changed since event: bound base {bound}; current base {current}; "
                 "retry on the next ordinary reminder/heartbeat or fresh event bound to the current base",
             )
         # Never return FETCH_HEAD or a mutable remote-tracking ref.
         return bound
+
+    def _record_base_advanced_merge_refusal(self, bound: str) -> None:
+        from mimir._context import get_current_turn
+
+        turn = get_current_turn()
+        if turn is None or turn.trigger != "poller" or turn.channel_id != "poller:github-activity":
+            return
+        scope = self._scope
+        lease = self._state.checkout_lease
+        if lease.head_sha == self._expected_head != scope.observed_head_sha and (
+            lease.explicit_restore_head != self._expected_head
+        ):
+            # Keep even a mechanical merge eligible for the normal recovery
+            # path. The new turn still has to attest the checkout and lineage.
+            retained = replace(lease, explicit_restore_head=self._expected_head)
+            try:
+                _write_recovery_record(lease.path / _METADATA, _resume_merge_metadata(retained))
+            except OSError as exc:
+                raise GitRefusal(
+                    "candidate_retention_failed", "could not retain the unpublished merge candidate",
+                ) from exc
+            object.__setattr__(lease, "explicit_restore_head", retained.explicit_restore_head)
+        # The framework includes these server-side records in the terminal
+        # outcome even if the turn posted a comment and was charged.
+        turn.hard_boundary_denials.append({
+            "tool": "repo_merge",
+            "boundary": "repo_merge_base_binding",
+            "reason": BASE_ADVANCED_SINCE_EVENT,
+            "repo": scope.canonical_repo,
+            "number": str(scope.pr_number),
+            "head_sha": scope.observed_head_sha,
+            "base_ref": scope.base_ref,
+            "base_sha": bound,
+            "author": scope.pull_request_author or scope.principal,
+        })
 
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
@@ -6292,7 +6341,7 @@ class RepoGitTools:
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
             _refresh_lease_index(self)
-            bound_base = self._fetch_bound_base()
+            bound_base = self._fetch_bound_base(for_merge=True)
             previous = self._expected_head
             conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
             object.__setattr__(self._state, "conflict_merge", None)
@@ -11237,8 +11286,9 @@ def repo_merge(
     leg of the default suite must pass at the merge commit before pushing.
     After push, comment on each resolution
     and re-request review. Never rebase a conflicting scope.
-    If the base moved since the event, base_advanced_since_event names both
-    SHAs; wait for a fresh scope rather than merging an unbound revision.
+    If the base advanced since the event, base_advanced_since_event names both
+    SHAs. Leave the checkout for the next fresh scope; do not merge an unbound
+    revision or restart from the published head.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 

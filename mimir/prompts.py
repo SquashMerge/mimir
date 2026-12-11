@@ -513,7 +513,10 @@ def build_turn_prompt(
 
     capabilities = tuple(sorted(set(trigger_capabilities or ())))
     if trigger_authority_present or trigger_authority_profile or capabilities:
-        capability_list = ", ".join(f"``{name}``" for name in capabilities) or "none"
+        capability_list = ", ".join(
+            '``shell_exec(mode="async")``' if name == "bash_async" else f"``{name}``"
+            for name in capabilities
+        ) or "none"
         tier = f"; tier ``{trigger_capability_tier}``" if trigger_capability_tier else ""
         profile = f"``{trigger_authority_profile}``" if trigger_authority_profile else "none"
         lines = [

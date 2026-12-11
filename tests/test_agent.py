@@ -3203,7 +3203,7 @@ async def test_saga_session_end_after_pr_work_only_binds_synthesis_tools_and_wri
         "repo_checkout", "pr_checks", "pull_request_read", "pull_request_review_write",
         "worklink_run", "shell_exec", "send_message", "operator_alert",
     )
-    safe_names = {"memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session"}
+    safe_names = {"memory_get", "get_turn", "write_file", "saga_feedback", "saga_end_session"}
     executed = []
     boundaries = []
 
@@ -3273,7 +3273,7 @@ async def test_saga_session_end_after_pr_work_only_binds_synthesis_tools_and_wri
     agent._agent = None
     agent._agent_model = model
     inventory = [task_tool(name) for name in task_names]
-    inventory += [task_tool(name) for name in ("memory_get", "mimir_get_turn", "saga_feedback")]
+    inventory += [task_tool(name) for name in ("memory_get", "get_turn", "saga_feedback")]
     inventory.append(StructuredTool.from_function(end_session, name="saga_end_session",
                                                  description="Record session boundary."))
     monkeypatch.setattr("mimir.tools.all_mimir_tools", lambda **kwargs: inventory)

@@ -92,7 +92,7 @@ class TestOutputPreview:
     def test_long_count_is_original_not_collapsed_length(self) -> None:
         """The char-count suffix reports the original output length, not the
         whitespace-collapsed preview length — so an agent reading the
-        preview knows the true size of what mimir_get_turn would return."""
+        preview knows the true size of what get_turn would return."""
         # 300 "x" + 300 spaces = 600 original chars; collapse drops the
         # run of spaces, but the suffix must still say 600.
         text = ("x" * 300) + (" " * 300)
@@ -458,7 +458,7 @@ class TestRenderSagaSessionEnd:
             guidance = prompt.split("Before calling `saga_end_session`", 1)[1].split(
                 "Synthesize and call:", 1,
             )[0]
-            assert "`memory_get` or `mimir_get_turn`" in guidance
+            assert "`memory_get` or `get_turn`" in guidance
             assert "already present in this session context" in guidance
             assert "[verify before quoting]" in guidance
             assert not any(path in guidance for path in (
@@ -489,7 +489,7 @@ class TestRenderSagaSessionEnd:
             "- `closed_since`", 1,
         )[0]
         guidance = " ".join(artifact_guidance.split())
-        assert "use only the provided turn summaries or `mimir_get_turn`" in guidance
+        assert "use only the provided turn summaries or `get_turn`" in guidance
         assert "turn ids already present in this session context" in guidance
         assert "`[verify before quoting]`" in guidance
         assert "Never use forge or repository tools to confirm status" in guidance

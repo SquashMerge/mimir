@@ -212,7 +212,7 @@ def _names(value: str) -> frozenset[str]:
 _FLOWS = {
     "neither": _names("""approve_declassification request_operator_approval write_todos
         task hands_request_scope"""),
-    "source": _names("""memory_query memory_get proposal_diff file_search mimir_get_turn
+    "source": _names("""memory_query memory_get proposal_diff file_search
         get_turn bash_jobs_list bash_job_output fetch_channel_history list_channels
         list_schedules commitment_list read_file aread ls als glob aglob grep agrep
         hands_read Read Glob Grep chainlink_issue_show"""),
@@ -234,7 +234,7 @@ _FLOWS = {
 _TIERS = {
     "scope-contained": _names("""write_file edit_file replace_file rebuild_index shell_exec
         bash_async bash_jobs_list bash_job_output read_file proposal_diff aread ls als
-        glob aglob grep agrep file_search get_turn mimir_get_turn memory_get
+        glob aglob grep agrep file_search get_turn memory_get
         send_message operator_alert task list_schedules chainlink_issue_show"""),
     "scoped-with-provenance": _names("""memory_store memory_propose
         commitment_propose_closure open_proposal submit_proposal abandon_proposal saga_feedback saga_mark_contributions
@@ -249,7 +249,7 @@ _PROFILES = {
         submit_proposal abandon_proposal"""),
     "github": _names("""chainlink_issue_show write_file edit_file replace_file
         shell_exec bash_async bash_jobs_list bash_job_output read_file aread ls als glob
-        aglob grep agrep file_search get_turn mimir_get_turn send_message operator_alert
+        aglob grep agrep file_search get_turn send_message operator_alert
         task memory_store saga_mark_contributions saga_end_session
         saga_record_skill_learning fetch_url"""),
     "custom": frozenset.union(*_TIERS.values()) - _names(
@@ -257,11 +257,11 @@ _PROFILES = {
     ),
     "heartbeat": _names("""chainlink_issue_show write_file edit_file replace_file
         shell_exec bash_async bash_jobs_list bash_job_output read_file aread ls als glob aglob grep agrep
-        file_search get_turn mimir_get_turn memory_store saga_feedback
+        file_search get_turn memory_store saga_feedback
         saga_mark_contributions send_message operator_alert fetch_url
         task list_schedules"""),
     "session-boundary": _names(
-        "memory_get mimir_get_turn saga_feedback saga_end_session write_file"
+        "memory_get get_turn saga_feedback saga_end_session write_file"
     ),
 }
 _BOUNDS = {name: _names("fetch_url") for name in ("research", "github", "session-boundary")}
@@ -302,7 +302,7 @@ _CHANNEL_OPERATIONS = _names("send_message react fetch_channel_history")
 _WRITE_OPERATIONS = _names("write_file edit_file replace_file")
 _WRITE_RESOURCE_OPERATIONS = _WRITE_OPERATIONS
 _READ_RESOURCE_OPERATIONS = _names(
-    "read_file aread ls als glob aglob grep agrep file_search get_turn mimir_get_turn"
+    "read_file aread ls als glob aglob grep agrep file_search get_turn"
 )
 _RESULT_DOMAINS = {
     "channel_history": _names("fetch_channel_history"),
@@ -310,7 +310,7 @@ _RESULT_DOMAINS = {
     "schedule_metadata": _names("list_schedules"),
     "shell_jobs": _names("bash_jobs_list bash_job_output"),
     "filesystem": _names("read_file proposal_diff aread ls als glob aglob grep agrep download_files adownload_files Read Glob Grep file_search"),
-    "turn_history": _names("get_turn mimir_get_turn"),
+    "turn_history": _names("get_turn"),
     "saga": _names("memory_query memory_get saga_forget"),
     "commitments": _names("commitment_list"),
     "chainlink": _names("chainlink_issue_show"),
@@ -323,7 +323,7 @@ _READABLE_DOMAINS = {
     "schedule_metadata": _names("list_schedules"),
     "shell_jobs": _names("bash_jobs_list bash_job_output"),
     "filesystem": _names("read_file proposal_diff aread ls als glob aglob grep agrep file_search"),
-    "turn_history": _names("get_turn mimir_get_turn"),
+    "turn_history": _names("get_turn"),
     "saga": _names("memory_query memory_get"),
     "client_provider": _names("hands_read hands_python"),
     "chainlink": _names("chainlink_issue_show"),
@@ -359,7 +359,7 @@ _CATALOG_ADMIN_BUILTIN = _names(
     "Bash bash bash_exec execute aexecute shell Write Edit Read Glob Grep download_files"
 )
 _REMEDIATION_EFFECT = _names("write_file edit_file replace_file")
-_TYPED_ERROR_SIGNAL = _names("""bash_job_output fetch_url get_turn mimir_get_turn
+_TYPED_ERROR_SIGNAL = _names("""bash_job_output fetch_url get_turn
     shell_exec web_search""")
 
 
@@ -381,6 +381,8 @@ _WRITES_CODE_OR_STATE = (
 
 # The order is the historical model-bound tool order. A module/collection is
 # resolved only when its surface is selected.
+# bash_async remains an authorization operation for shell_exec's async mode;
+# it is not a callable tool.
 _RUNTIME_SURFACES = {
     "default": (
         ("mimir.tools.chainlink", "chainlink_issue_show"),
@@ -390,8 +392,8 @@ _RUNTIME_SURFACES = {
         ("mimir.tools.memory_propose", "memory_propose"),
         ("mimir.tools.proposals", "open_proposal proposal_diff submit_proposal abandon_proposal"),
         ("mimir.tools.saga_ops", "saga_feedback saga_mark_contributions saga_end_session saga_forget saga_record_skill_learning"),
-        ("mimir.tools.extra", "file_search rebuild_index mimir_get_turn get_turn shell_exec"),
-        ("mimir.tools.shell_async", "bash_async bash_jobs_list bash_job_output"),
+        ("mimir.tools.extra", "file_search rebuild_index get_turn shell_exec"),
+        ("mimir.tools.shell_async", "bash_jobs_list bash_job_output"),
         ("mimir.tools.operator_alert", "operator_alert"),
         ("mimir.tools.registry", "send_message react fetch_channel_history list_channels defer_injected_message list_schedules add_schedule set_schedule_cron set_schedule_priority remove_schedule set_poller_overrides reload_pollers commitment_complete commitment_snooze commitment_dismiss commitment_list commitment_propose_closure request_mimir_update"),
         ("mimir.tools.client_provider:HANDS_TOOLS", "hands_read hands_edit hands_shell hands_python hands_request_scope"),
@@ -576,7 +578,7 @@ def register_core_principals(registry: PolicyRegistry) -> None:
              bash_job_output task saga_forget write_file edit_file
              replace_file open_proposal submit_proposal abandon_proposal
             read_file aread ls als glob aglob grep agrep file_search get_turn
-            mimir_get_turn list_schedules""".split()),
+            list_schedules""".split()),
         readable_domains=("configured_inputs", "filesystem", "turn_history", "shell_jobs", "schedule_metadata"),
         sink_destinations=("configured_channel", "message", "notification", "filesystem", "shell_process", "proposal", "saga"),
         sink_policies=(

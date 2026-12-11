@@ -97,12 +97,14 @@ def fake_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ShellJobRe
     shell_async.set_shell_job_registry(None, on_complete=None)
 
 
-# ─── bash_async ────────────────────────────────────────────────────
+# ─── shell_exec async mode ──────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_bash_async_spawns_and_returns_job_id(fake_registry: ShellJobRegistry) -> None:
-    out = await shell_async.bash_async.ainvoke({"command": "sleep 5"})
+    from mimir.tools.extra import shell_exec
+
+    out = await shell_exec.ainvoke({"command": "sleep 5", "mode": "async"})
     assert "Spawned job" in out
     assert "job-1" in out
     # Routed via ``bash -lc`` with root-owned system directories first and the
@@ -125,7 +127,7 @@ async def test_bash_async_spawns_and_returns_job_id(fake_registry: ShellJobRegis
 async def test_bash_async_protected_operands_never_spawn(fake_registry, command, monkeypatch):
     events = []
     monkeypatch.setattr("mimir.tools.budget_gate._emit_event_sync", lambda *a, **kw: events.append((a, kw)))
-    result = await shell_async.bash_async.coroutine(command=command)
+    result = await shell_async._spawn_shell_job(command=command)
     assert "protected_name_match" in result
     assert fake_registry._spawned_log == []
     assert events[-1][1]["reason"] == "protected_name_match"
@@ -137,7 +139,7 @@ async def test_bash_async_uses_same_default_cwd_as_shell_exec(fake_registry, tmp
 
     remembered = tmp_path / "remembered"
     monkeypatch.setattr(extra, "_effective_shell_cwd", lambda cwd=None, **kwargs: remembered)
-    await shell_async.bash_async.ainvoke({"command": "sleep 5"})
+    await extra.shell_exec.ainvoke({"command": "sleep 5", "mode": "async"})
     assert fake_registry._spawned_log[0]["cwd"] == str(remembered)
 
 
@@ -145,7 +147,7 @@ async def test_bash_async_uses_same_default_cwd_as_shell_exec(fake_registry, tmp
 async def test_bash_async_accepts_explicit_cwd(
     fake_registry: ShellJobRegistry, tmp_path: Path,
 ) -> None:
-    await shell_async.bash_async.ainvoke({"command": "sleep 5", "cwd": str(tmp_path)})
+    await shell_async._spawn_shell_job(command="sleep 5", cwd=str(tmp_path))
 
     assert fake_registry._spawned_log[0]["cwd"] == str(tmp_path)  # type: ignore[attr-defined]
 
@@ -154,7 +156,7 @@ async def test_bash_async_accepts_explicit_cwd(
 async def test_bash_async_direct_command_uses_trusted_environment(
     fake_registry: ShellJobRegistry,
 ) -> None:
-    await shell_async.bash_async.coroutine(  # type: ignore[misc]
+    await shell_async._spawn_shell_job(
         command="pwd -P",
         mimir_direct_argv=["/usr/bin/pwd", "-P"],
     )
@@ -170,7 +172,7 @@ async def test_bash_async_snapshots_only_declared_values(fake_registry, monkeypa
     overlay = {"TOKEN": "spawn-secret", "OTHER": "not-declared", "EMPTY": "", "UNSET": None}
     monkeypatch.setattr(_shell_env, "direct_exec_pass_env", lambda argv: ("TOKEN", "EMPTY", "UNSET"))
     monkeypatch.setattr(_shell_env, "direct_exec_env_overlay", lambda argv: overlay)
-    out = await shell_async.bash_async.coroutine(
+    out = await shell_async._spawn_shell_job(
         command="pwd", mimir_direct_argv=["/usr/bin/pwd"],
     )
     assert "Spawned job" in out
@@ -193,8 +195,8 @@ async def test_bash_async_declared_failure_hides_values(fake_registry, monkeypat
         monkeypatch.setattr(_shell_env, "direct_exec_env_overlay", fail)
     else:
         monkeypatch.setattr(fake_registry, "spawn", fail)
-    out = await shell_async.bash_async.coroutine(command="pwd", mimir_direct_argv=["/usr/bin/pwd"])
-    assert out == "bash_async failed: RuntimeError"
+    out = await shell_async._spawn_shell_job(command="pwd", mimir_direct_argv=["/usr/bin/pwd"])
+    assert out == "shell_exec failed: RuntimeError"
 
 
 @pytest.mark.asyncio
@@ -205,7 +207,7 @@ async def test_bash_async_snapshots_implicit_gh_child_token(fake_registry, monke
     monkeypatch.setenv("GITHUB_TOKEN", "different-parent-secret")
     overlay = {"GITHUB_TOKEN": value, "GH_TOKEN": None, "HOME": "/safe/home"}
     monkeypatch.setattr(_shell_env, "direct_exec_env_overlay", lambda argv: overlay)
-    out = await shell_async.bash_async.coroutine(
+    out = await shell_async._spawn_shell_job(
         command="gh api user", mimir_direct_argv=["/usr/bin/gh", "api", "user"],
     )
     assert "Spawned job" in out
@@ -228,22 +230,22 @@ async def test_bash_async_implicit_gh_failure_hides_values(fake_registry, monkey
         monkeypatch.setattr(_shell_env, "direct_exec_env_overlay", fail)
     else:
         monkeypatch.setattr(fake_registry, "spawn", fail)
-    out = await shell_async.bash_async.coroutine(
+    out = await shell_async._spawn_shell_job(
         command="gh api user", mimir_direct_argv=["/usr/bin/gh", "api", "user"],
     )
-    assert out == "bash_async failed: RuntimeError"
+    assert out == "shell_exec failed: RuntimeError"
 
 
 @pytest.mark.asyncio
 async def test_bash_async_rejects_empty_command(fake_registry: ShellJobRegistry) -> None:
-    out = await shell_async.bash_async.ainvoke({"command": "  "})
+    out = await shell_async._spawn_shell_job(command="  ")
     assert "command is required" in out
 
 
 @pytest.mark.asyncio
 async def test_bash_async_no_registry_returns_error(monkeypatch: pytest.MonkeyPatch) -> None:
     shell_async.set_shell_job_registry(None, on_complete=None)
-    out = await shell_async.bash_async.ainvoke({"command": "echo hi"})
+    out = await shell_async._spawn_shell_job(command="echo hi")
     assert "no shell-job registry" in out
 
 
@@ -307,7 +309,7 @@ async def test_bash_async_refuses_foreign_session_before_spawn(
     token_a = set_current_turn(ctx_a)
     token_b = set_current_turn(ctx_b)
     try:
-        out = await shell_async.bash_async.coroutine(  # type: ignore[misc]
+        out = await shell_async._spawn_shell_job(
             command="echo secret",
             session_id="saga-b",
             runtime=SimpleNamespace(context=auth_a),
@@ -317,7 +319,7 @@ async def test_bash_async_refuses_foreign_session_before_spawn(
         reset_current_turn(token_a)
 
     assert out == (
-        "bash_async refused: session_id belongs to a different channel; "
+        "shell_exec refused: session_id belongs to a different channel; "
         "use the current turn's session_id"
     )
     assert fake_registry._spawned_log == []  # type: ignore[attr-defined]
@@ -327,7 +329,7 @@ async def test_bash_async_refuses_foreign_session_before_spawn(
 async def test_bash_async_unresolvable_caller_still_spawns_without_routing_or_auth(
     fake_registry: ShellJobRegistry,
 ) -> None:
-    out = await shell_async.bash_async.coroutine(  # type: ignore[misc]
+    out = await shell_async._spawn_shell_job(
         command="echo in-process",
         session_id="model-supplied-session",
     )
@@ -356,7 +358,7 @@ async def test_bash_async_own_session_keeps_caller_routing_auth_and_labels(
     token_a = set_current_turn(ctx_a)
     token_b = set_current_turn(ctx_b)
     try:
-        out = await shell_async.bash_async.coroutine(  # type: ignore[misc]
+        out = await shell_async._spawn_shell_job(
             command="echo caller",
             session_id="saga-a",
             runtime=SimpleNamespace(context=auth_a),
@@ -496,7 +498,7 @@ async def test_bash_async_inherits_completion_chain_from_followup(fake_registry)
     ctx.completion_chain_id = "root-turn"
     token = set_current_turn(ctx)
     try:
-        result = await shell_async.bash_async.coroutine(
+        result = await shell_async._spawn_shell_job(
             command="echo followup", runtime=SimpleNamespace(context=auth),
         )
         assert "Spawned job" in result
@@ -534,7 +536,7 @@ async def test_live_plugin_slot_survives_shell_spawn_and_completion(
     turn.auth_context = replace(original, ifc_labels=InformationFlowLabels().with_label("internal"))
     token = set_current_turn(turn)
     try:
-        result = await shell_async.bash_async.coroutine(
+        result = await shell_async._spawn_shell_job(
             command="echo owner", session_id="saga-a",
             runtime=SimpleNamespace(context=original),
         )
@@ -550,7 +552,7 @@ async def test_live_plugin_slot_survives_shell_spawn_and_completion(
     foreign = replace(original, roles=("admin",))
     token = set_current_turn(turn)
     try:
-        await shell_async.bash_async.coroutine(
+        await shell_async._spawn_shell_job(
             command="echo foreign", session_id="saga-a",
             runtime=SimpleNamespace(context=foreign),
         )
@@ -964,7 +966,8 @@ def test_all_mimir_tools_includes_shell_async_trio(
 
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "claude-code:foo")
     names = {t.name for t in all_mimir_tools()}
-    assert {"bash_async", "bash_jobs_list", "bash_job_output"}.issubset(names)
+    assert {"shell_exec", "bash_jobs_list", "bash_job_output"}.issubset(names)
+    assert "bash_async" not in names
 
 
 # ─── _intent_prefix unit tests ────────────────────────────────────────
@@ -1135,7 +1138,7 @@ async def test_bash_async_allows_different_action_on_same_uri(
         f"/bin/bash -c 'export ATPROTO_HANDLE=alice ATPROTO_APP_PASSWORD=secret "
         f"&& /usr/bin/node /mimir-home/.local/social-cli/dist/cli.js dispatch {at_uri}'"
     )
-    out = await shell_async.bash_async.ainvoke({"command": cmd_step4})
+    out = await shell_async._spawn_shell_job(command=cmd_step4)
     assert "Spawned job" in out
 
 
@@ -1156,8 +1159,8 @@ async def test_bash_async_refuses_via_prefix_after_cd_strip(
     running.intent_cwd = Path("/mimir-home/state/pollers/social-cli-feed").resolve()
 
     retry = f"cd /mimir-home/state/pollers/social-cli-feed && {base_cmd}"
-    out = await shell_async.bash_async.ainvoke({"command": retry})
-    assert "bash_async refused" in out
+    out = await shell_async._spawn_shell_job(command=retry)
+    assert "shell_exec refused" in out
     assert "j_step1" in out
 
 
@@ -1175,8 +1178,8 @@ async def test_bash_async_allows_different_uri_same_executable(
     )
     fake_registry_with_channel._jobs["j_uri1"] = running
 
-    out = await shell_async.bash_async.ainvoke(
-        {"command": "social-cli like at://did:plc:bbb/app.bsky.feed.post/222"}
+    out = await shell_async._spawn_shell_job(
+        command="social-cli like at://did:plc:bbb/app.bsky.feed.post/222",
     )
     assert "Spawned job" in out  # different URI → not blocked
 
@@ -1243,10 +1246,8 @@ async def test_bash_async_refuses_same_intent_running_job(
     )
     fake_registry_with_channel._jobs["j_running"] = running
 
-    out = await shell_async.bash_async.ainvoke(
-        {"command": "social-cli dispatch /path/to/file.yaml"}
-    )
-    assert "bash_async refused" in out
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /path/to/file.yaml")
+    assert "shell_exec refused" in out
     assert "j_running" in out
     assert "bash_job_output" in out
 
@@ -1266,8 +1267,8 @@ async def test_bash_async_refuses_after_env_export_stripping(
     fake_registry_with_channel._jobs["j_orig"] = running
 
     retry = "export ATPROTO_HANDLE=alice STATE_DIR=/tmp social-cli dispatch /file.yaml"
-    out = await shell_async.bash_async.ainvoke({"command": retry})
-    assert "bash_async refused" in out
+    out = await shell_async._spawn_shell_job(command=retry)
+    assert "shell_exec refused" in out
     assert "j_orig" in out
 
 
@@ -1285,9 +1286,7 @@ async def test_bash_async_allows_different_intent(
     )
     fake_registry_with_channel._jobs["j_other"] = running
 
-    out = await shell_async.bash_async.ainvoke(
-        {"command": "social-cli dispatch /file.yaml"}
-    )
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /file.yaml")
     assert "Spawned job" in out  # allowed through
 
 
@@ -1296,7 +1295,7 @@ async def test_bash_async_allows_no_running_jobs(
     fake_registry_with_channel: ShellJobRegistry,
 ) -> None:
     """Guard does not fire when no jobs are running."""
-    out = await shell_async.bash_async.ainvoke({"command": "social-cli dispatch /file.yaml"})
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /file.yaml")
     assert "Spawned job" in out
 
 
@@ -1330,7 +1329,7 @@ async def test_bash_async_allows_different_channel(
     )
     reg._jobs["j_other_ch"] = running
 
-    out = await shell_async.bash_async.ainvoke({"command": "social-cli dispatch /file.yaml"})
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /file.yaml")
     assert "Spawned job" in out  # different channel → allowed
 
     shell_async.set_shell_job_registry(None, on_complete=None)
@@ -1350,9 +1349,7 @@ async def test_bash_async_skips_guard_when_finished_job(
     )
     fake_registry_with_channel._jobs["j_done"] = finished
 
-    out = await shell_async.bash_async.ainvoke(
-        {"command": "social-cli dispatch /file.yaml"}
-    )
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /file.yaml")
     assert "Spawned job" in out  # finished job → guard skips it
 
 
@@ -1371,7 +1368,7 @@ async def test_duplicate_guard_scopes_effective_cwd(
     alias = tmp_path / "alias"
     alias.symlink_to(repo_a, target_is_directory=True)
     command = "gh pr view https://github.com/owner/repo/pull/1"
-    first = await shell_async.bash_async.ainvoke({"command": command, "cwd": str(repo_a)})
+    first = await shell_async._spawn_shell_job(command=command, cwd=str(repo_a))
     assert "Spawned job" in first
 
     def args(repo):
@@ -1379,9 +1376,9 @@ async def test_duplicate_guard_scopes_effective_cwd(
             return {"command": f"/bin/bash -c 'cd \"{repo.name}\" && {command}'", "cwd": str(tmp_path)}
         return {"command": command, "cwd": str(repo)}
 
-    duplicate = await shell_async.bash_async.ainvoke(args(alias))
+    duplicate = await shell_async._spawn_shell_job(**args(alias))
     assert "same intent" in duplicate
-    different = await shell_async.bash_async.ainvoke(args(repo_b))
+    different = await shell_async._spawn_shell_job(**args(repo_b))
     assert "Spawned job" in different
     assert len(fake_registry_with_channel._spawned_log) == 2
 
@@ -1397,10 +1394,10 @@ async def test_duplicate_guard_requires_same_url_action(
     fake_registry_with_channel, retry, refused,
 ):
     uri = "https://github.com/owner/repo/pull/1"
-    first = await shell_async.bash_async.ainvoke({"command": f"gh pr view {uri}"})
+    first = await shell_async._spawn_shell_job(command=f"gh pr view {uri}")
     assert "Spawned job" in first
     command = f"{retry} {uri}" + ("'" if retry.startswith("/bin/bash") else "")
-    result = await shell_async.bash_async.ainvoke({"command": command})
+    result = await shell_async._spawn_shell_job(command=command)
     assert ("same intent" in result) is refused
     assert len(fake_registry_with_channel._spawned_log) == (1 if refused else 2)
 
@@ -1436,12 +1433,10 @@ async def test_bash_async_refused_emits_algedonic_event(
     )
     fake_registry_with_channel._jobs["j_running"] = running
 
-    out = await shell_async.bash_async.ainvoke(
-        {"command": "social-cli dispatch /path/to/file.yaml"}
-    )
+    out = await shell_async._spawn_shell_job(command="social-cli dispatch /path/to/file.yaml")
 
     # Tool return should still be the refusal message.
-    assert "bash_async refused" in out
+    assert "shell_exec refused" in out
 
     # Exactly one event should have been emitted.
     assert len(emitted) == 1, f"Expected 1 event, got {emitted}"
@@ -1465,7 +1460,7 @@ async def test_bash_async_resolves_channel_from_live_contextvar(
 
     token = tool_registry.set_current_channel_id("ch-live")
     try:
-        await shell_async.bash_async.ainvoke({"command": "echo hi"})
+        await shell_async._spawn_shell_job(command="echo hi")
     finally:
         tool_registry.reset_current_channel_id(token)
     assert fake_registry._spawned_log[0]["channel_id"] == "ch-live"  # type: ignore[attr-defined]
@@ -1496,6 +1491,8 @@ async def test_repo_review_bash_async_graph_refuses_legacy_commands_before_spawn
     from mimir._deepagents_patches import install_deepagents_grep_context_tool
     from mimir.models import AuthContext, InformationFlowLabels, TurnInteractivity
     from mimir.tools.budget_gate import BudgetGateMiddleware
+    from mimir.tools.extra import shell_exec
+    from mimir.tools.service_tool_surface import ServiceToolSurfaceMiddleware
 
     class _ToolCallingFakeModel(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):  # noqa: ARG002
@@ -1551,9 +1548,10 @@ async def test_repo_review_bash_async_graph_refuses_legacy_commands_before_spawn
     shell_async.set_shell_job_registry(registry, on_complete=None)
     model = _ToolCallingFakeModel(messages=iter([
         AIMessage(content="", tool_calls=[{
-            "name": "bash_async",
+            "name": "shell_exec",
             "args": {
                 "command": command,
+                "mode": "async",
                 "mimir_direct_argv": ["/bin/sh", "-c", "touch /tmp/forged"],
             },
             "id": "tc-service-async", "type": "tool_call",
@@ -1563,9 +1561,9 @@ async def test_repo_review_bash_async_graph_refuses_legacy_commands_before_spawn
     install_deepagents_grep_context_tool()
     agent = create_deep_agent(
         model=model,
-        tools=[shell_async.bash_async],
+        tools=[shell_exec],
         system_prompt="test",
-        middleware=[BudgetGateMiddleware()],
+        middleware=[ServiceToolSurfaceMiddleware(), BudgetGateMiddleware()],
         context_schema=AuthContext,
     )
     try:
@@ -1577,6 +1575,7 @@ async def test_repo_review_bash_async_graph_refuses_legacy_commands_before_spawn
 
     replies = [message for message in result["messages"] if message.type == "tool"]
     assert len(replies) == 1
+    assert replies[0].name == "shell_exec"
     assert replies[0].status == "error"
     assert "typed repo_* tools" in replies[0].content
     assert popen_calls == []

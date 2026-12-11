@@ -96,7 +96,7 @@ def requested_read_target_from_arguments(
         return args.get("path")
     if tool_name == "file_search":
         return args.get("path_prefix") if "path_prefix" in args else args.get("scope")
-    if tool_name in {"get_turn", "mimir_get_turn"}:
+    if tool_name == "get_turn":
         return args.get("turn_id")
     return None
 
@@ -934,7 +934,7 @@ def read_target_from_arguments(tool_name: str, arguments: dict[str, Any] | None)
         if not home:
             return None
         return resolve_non_admin_read_target(str(Path(home) / "state" / Path(*parts)))
-    if tool_name in {"get_turn", "mimir_get_turn"}:
+    if tool_name == "get_turn":
         if not isinstance(args.get("turn_id"), str) or not args["turn_id"].strip():
             return None
         from .tools.extra import _TURN_STATE
