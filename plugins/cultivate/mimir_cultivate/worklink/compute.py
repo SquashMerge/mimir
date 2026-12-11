@@ -31,7 +31,7 @@ from ..contained_execution import (
 )
 from .backends.base import LaunchHandle, SessionRequest, SessionOutcome, SessionError, SessionTransportLostError
 from .execution_policy import ExecutionPolicy, home_projection_documents
-from .lease_wait import BuilderLeaseCompute
+from .lease_wait import BuilderLeaseCompute, BuilderTimeout
 
 if TYPE_CHECKING:
     from .worker_client import CheckoutCapability, WorkerClient
@@ -133,6 +133,8 @@ class ComputeResult:
     lease_wait_s: float = 0.0
     run_duration_s: float = 0.0
     lease_extension_s: float = 0.0
+    builder_timeout: BuilderTimeout | None = None
+    daemon_deadline_fired: bool = False
 
 
 class ComputeLaunchError(RuntimeError):
@@ -156,6 +158,8 @@ class ComputeBackend(Protocol):
 
 
 class ComputeCleanupError(RuntimeError):
+    builder_timeout: BuilderTimeout | None = None
+
     def __init__(self, handle: LaunchHandle, detail: str = "") -> None:
         from mimir_cultivate.opencode import redact_daemon_output
 
@@ -330,15 +334,19 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
                         return ComputeResult(1, outcome.stdout, "", output_overflow=True,
                                              handle=handle, session_outcome=outcome)
                     if outcome.execution_state in {"succeeded", "failed", "interrupted", "incomplete"}:
+                        timed_out = (outcome.execution_state == "incomplete" and outcome.error is not None
+                                     and outcome.error.type == "timeout")
                         return ComputeResult(
                             0 if outcome.execution_state == "succeeded" else 1, outcome.stdout, "",
                             handle=handle, session_outcome=outcome, session_error=outcome.error,
-                            timed_out=(outcome.execution_state == "incomplete" and outcome.error is not None
-                                       and outcome.error.type == "timeout"),
+                            timed_out=timed_out,
+                            builder_timeout=self._builder_deadline(handle, daemon_ceiling=True) if timed_out else None,
+                            daemon_deadline_fired=timed_out,
                         )
                     await asyncio.sleep(interval)
                     interval = min(interval * 2, _OBSERVE_INTERVAL_CAP_S)
         except TimeoutError:
+            builder_timeout = self._builder_deadline(handle)
             cancellation = "verified"
             try:
                 await self.cancel(handle)
@@ -347,7 +355,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
             error = SessionError("timeout", "Worklink session deadline exceeded")
             outcome = SessionOutcome(handle.identifier, "incomplete", cancellation, error)
             return ComputeResult(1, "", "", timed_out=True, handle=handle,
-                                 session_outcome=outcome, session_error=error)
+                                 session_outcome=outcome, session_error=error, builder_timeout=builder_timeout)
         except (OSError, RuntimeError, ValueError):
             cancellation = "verified"
             try:
@@ -1049,12 +1057,14 @@ class LocalSubprocessComputeBackend(BuilderLeaseCompute):
         stdout_path, stderr_path = self._output_files.get(handle.identifier, (None, None))
         if isinstance(job, asyncio.Task):
             timed_out = False
+            builder_timeout = None
             try:
                 collected = await asyncio.wait_for(
                     asyncio.shield(job), timeout=timeout_s
                 )
             except TimeoutError:
                 timed_out = True
+                builder_timeout = self._builder_deadline(handle)
                 client = self._worker_clients[handle.identifier]
                 await _cancel_worker(client, handle.identifier)
                 try:
@@ -1088,10 +1098,12 @@ class LocalSubprocessComputeBackend(BuilderLeaseCompute):
                 stdout_path=stdout_path,
                 stderr_path=stderr_path,
                 children_reaped=collected.children_reaped,
+                builder_timeout=builder_timeout,
             )
 
         proc = job
         timed_out = False
+        builder_timeout = None
         capture = self._direct_captures[handle.identifier]
         collect_task = capture.collect_task
         if collect_task is None:
@@ -1110,6 +1122,7 @@ class LocalSubprocessComputeBackend(BuilderLeaseCompute):
             await asyncio.wait_for(asyncio.shield(collect_task), timeout=timeout_s)
         except TimeoutError:
             timed_out = True
+            builder_timeout = self._builder_deadline(handle)
             await self.cancel(handle)
             await collect_after_termination()
         if capture.kill_task is not None:
@@ -1147,6 +1160,7 @@ class LocalSubprocessComputeBackend(BuilderLeaseCompute):
             command=command,
             stdout_path=stdout_path,
             stderr_path=stderr_path,
+            builder_timeout=builder_timeout,
         )
 
     async def logs(self, handle: LaunchHandle) -> str:

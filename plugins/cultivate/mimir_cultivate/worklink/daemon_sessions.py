@@ -781,7 +781,7 @@ class SessionController:
         except TimeoutError:
             await self.cancel()
             outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,
-                                     SessionError("timeout", "Worklink session deadline exceeded"))
+                                     SessionError("timeout", "Worklink daemon session deadline exceeded"))
         except JobServiceIdle as exc:
             await self.cancel()
             outcome = SessionOutcome(self.record.opencode_session_id, "incomplete", self.record.cancellation_state,

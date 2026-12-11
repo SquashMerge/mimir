@@ -841,7 +841,7 @@ async def test_worklink_job_queued_credit_mutation_killed(
     service, tmp_path, lease_env, monkeypatch, builder_clock,
 ):
     monkeypatch.setattr(LeaseRelay, "wait", mutant(
-        LeaseRelay.wait, " + self.credit_s", "",
+        LeaseRelay.wait, " + min(self._wait_at(now), self.cap)", "",
     ))
     with pytest.raises(AssertionError, match="queued time exhausted the builder deadline"):
         await test_worklink_job_queued_wait_is_bounded_then_credit_in_evidence(

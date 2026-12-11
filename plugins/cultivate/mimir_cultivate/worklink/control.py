@@ -233,6 +233,86 @@ def _worklink_issue_labels(
     return labels_by_issue, errors
 
 
+def _open_idle_leaf_labels(run: Runner, binary: str, issue_id: int) -> set[str] | None:
+    details: dict[int, dict[str, Any]] = {}
+    labels, errors = _worklink_issue_labels(run, binary, {issue_id}, details=details)
+    if errors:
+        raise RuntimeError(errors[issue_id])
+    current = labels[issue_id]
+    if details[issue_id].get("status") != "open" or current & {
+        "worklink:epic", "worklink:in-progress", "worklink:review",
+        "worklink:ci-waiting", "worklink:ci-runner-starved",
+    }:
+        return None
+    return current
+
+
+def _set_incident_label(run: Runner, binary: str, issue_id: int, labels: set[str], *, fenced: bool) -> None:
+    wanted, other = ("worklink:blocked", "worklink:ready") if fenced else ("worklink:ready", "worklink:blocked")
+    for command, label in (("label", wanted), ("unlabel", other)):
+        if (label in labels) == (command == "label"):
+            continue
+        result = run([binary, "issue", command, str(issue_id), label])
+        if result.returncode != 0:
+            raise RuntimeError(f"could not {command} issue {issue_id} {label}: {result.stderr.strip()}")
+
+
+def restore_cleared_leaf_label(run: Runner, binary: str, issue_id: int, entry: dict[str, Any]) -> None:
+    """Restore eligibility for a quiescent leaf while its incident is still fenced."""
+    if entry.get("run_id"):
+        return
+    labels = _open_idle_leaf_labels(run, binary, issue_id)
+    if labels is not None:
+        _set_incident_label(run, binary, issue_id, labels, fenced=False)
+
+
+def reconcile_leaf_incident_labels(
+    home: Path, run: Runner, binary: str, *, should_stop: Callable[[], bool],
+    event_logger: EventLogger,
+) -> set[int]:
+    """Repair legacy/interrupted label changes and rearm elapsed incident backoffs."""
+    from .dispatch_failures import (
+        _incident_blocks_dispatch, dispatch_failure_state_dir, failure_state_transaction, load_failure_state,
+    )
+
+    directory = dispatch_failure_state_dir(home)
+    reminder_ids = set()
+    for key, record in load_failure_state(directory)["issues"].items():
+        if should_stop():
+            break
+        if (not isinstance(record, dict) or record.get("active") is not True
+                or record.get("run_id") or type(record.get("issue_id")) is not int
+                or record["issue_id"] < 1 or str(record["issue_id"]) != key):
+            continue
+        issue_id = record["issue_id"]
+        try:
+            with factory_issue_resource_lock(home, issue_id) as acquired:
+                if not acquired:
+                    continue
+                with _claim_mutex(home), failure_state_transaction(directory) as state:
+                    entry = state["issues"].get(key)
+                    if entry != record:
+                        continue
+                    blocked = _incident_blocks_dispatch(entry, datetime.now(UTC))
+                    if not blocked and entry.get("label_fenced") is not True:
+                        continue
+                    if operator_stop_requested(home, issue_id, entry.get("attempt")):
+                        continue
+                    labels = _open_idle_leaf_labels(run, binary, issue_id)
+                    if labels is None:
+                        continue
+                    if blocked:
+                        reminder_ids.add(issue_id)
+                    if entry.get("label_fenced") is True or blocked and (
+                        "worklink:ready" in labels or "worklink:blocked" not in labels
+                    ):
+                        _set_incident_label(run, binary, issue_id, labels, fenced=blocked)
+                        entry["label_fenced"] = blocked
+        except (OSError, RuntimeError) as exc:
+            event_logger("worklink_incident_label_reconciliation_failed", issue_id=issue_id, error=str(exc))
+    return reminder_ids
+
+
 def _factory_elapsed(record: FactoryRunRecord, detail: dict[str, Any], *,
                      now: datetime | None) -> float | None:
     from .claims import claim_records_from_comments
@@ -264,8 +344,11 @@ def worklink_status(
 ) -> list[WorklinkStatus]:
     """Read leaf and factory state alongside current Chainlink labels, without locks."""
     from .ci_budget import ci_rate_limit_until
+    from .dispatch_failures import _incident_blocks_dispatch, dispatch_failure_state_dir, load_failure_state
 
-    ci_rate_limited = ci_rate_limit_until(home) > (now or datetime.now(UTC)).timestamp()
+    now = now or datetime.now(UTC)
+    failures = load_failure_state(dispatch_failure_state_dir(home))["issues"]
+    ci_rate_limited = ci_rate_limit_until(home) > now.timestamp()
     states = {state.issue_id: state for state in list_run_states(home)}
     try:
         listing = list_factory_records(home)
@@ -411,6 +494,11 @@ def worklink_status(
                 f"rm -- {shlex.quote(str(intents[issue_id].absolute()))}"
             )
             disagreement = f"{disagreement}; {detail}" if disagreement else detail
+        incident = failures.get(str(issue_id))
+        if (factory is None and issue_id not in factory_errors and "worklink:epic" not in (labels or ())
+                and isinstance(incident, dict) and incident.get("active") is True
+                and not incident.get("run_id") and _incident_blocks_dispatch(incident, now)):
+            classification = "incident"
         rows.append(
             WorklinkStatus(
                 issue_id=issue_id,
@@ -651,6 +739,19 @@ def stop_worklink(
         if state is None:
             factories = load_factory_records_for_issue(home, issue_id)
             if not factories:
+                from .dispatch_failures import _incident_blocks_dispatch, current_failure_record, dispatch_failure_state_dir
+
+                try:
+                    incident = current_failure_record(dispatch_failure_state_dir(home), issue_id)
+                    if (incident and type(incident.get("attempt")) is int and not incident.get("run_id")
+                            and _incident_blocks_dispatch(incident, datetime.now(UTC))):
+                        labels = _open_idle_leaf_labels(run, chainlink_bin, issue_id)
+                        if labels is not None:
+                            _set_incident_label(run, chainlink_bin, issue_id, labels, fenced=True)
+                            _mark_operator_stop(home, issue_id, incident["attempt"])
+                            return WorklinkStopResult(issue_id, True, reason="incident stopped")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return WorklinkStopResult(issue_id, False, state_cleared=state_cleared, reason=str(exc))
                 return WorklinkStopResult(
                     issue_id, False, state_cleared=state_cleared, reason="no live run"
                 )

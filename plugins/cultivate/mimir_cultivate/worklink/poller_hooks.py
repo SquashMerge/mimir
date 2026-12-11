@@ -10,6 +10,7 @@ import logging
 import os
 import stat
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, Collection
 
@@ -20,8 +21,10 @@ from .dispatch_failures import (
     FACTORY_TRANSITION_KINDS,
     LEAF_TRANSITION_KINDS,
     STATE_FILE,
+    _incident_blocks_dispatch,
     _validate_merge_reconciliations,
     dispatch_failure_state_dir,
+    failure_alert_key,
 )
 
 log = logging.getLogger(__name__)
@@ -85,7 +88,12 @@ def report_live_delivery_receipts(
                             or not (occurrence is None or isinstance(occurrence, str))):
                         return
                     if entry["active"] and signature not in notified:
-                        key = f"worklink-run-failure:{issue}:{signature}:{occurrence}"
+                        key = failure_alert_key(issue, signature, occurrence)
+                        live.add(hashlib.sha256(key.encode()).hexdigest())
+                    if entry["active"] and (interval := entry.get("pending_reminder")) is not None:
+                        if type(interval) is not int or interval < 1:
+                            return
+                        key = failure_alert_key(issue, signature, occurrence, interval)
                         live.add(hashlib.sha256(key.encode()).hexdigest())
                 transitions = state.get("factory_transitions", {})
                 if not isinstance(transitions, dict):
@@ -223,6 +231,12 @@ def recovery_relevance_check(persist_dir: Path):
             return False
         if not isinstance(entry, dict) or not isinstance(entry.get("active"), bool):
             return None
+        if item.get("reminder_interval") is not None:
+            from .control import operator_stop_requested
+
+            if (operator_stop_requested(persist_dir.parent.parent.parent, issue_id, entry.get("attempt"))
+                    or not _incident_blocks_dispatch(entry, datetime.now(UTC))):
+                return False
         return bool(
             entry["active"]
             and entry.get("signature") == signature
