@@ -3362,12 +3362,18 @@ def test_heartbeat_live_scope_executes_git_remediation(tmp_path, monkeypatch, op
         return _bounded_subprocess_runner(argv, env=env, timeout=timeout, output_limit=output_limit)
 
     tools = RepoGitTools(state, runner=runner)
+    if operation == "revert":
+        # A repair includes the current base before applying the revert.
+        # Otherwise repo_push pauses after merging and never reaches the race.
+        assert tools.execute(GitMerge()).ok
     assert tools.execute({
         "merge": GitMerge(), "rebase": GitRebase(),
         "revert": GitRevert(previous.observed_head_sha),
     }[operation]).ok
     (lease.path / "tracked.txt").write_text("heartbeat remediation\n", encoding="utf-8")
     assert tools.execute(GitCommit(("tracked.txt",), "heartbeat remediation")).ok
+    base = state.action_scope.observed_base_sha
+    assert _git(lease.path, "merge-base", "HEAD", base) == base
     if stale:
         if stale is True:
             concurrent = advance_remote()
