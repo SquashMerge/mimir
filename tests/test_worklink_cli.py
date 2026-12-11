@@ -519,9 +519,10 @@ def incident_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def run(args):
         calls.append(list(args))
-        return subprocess.CompletedProcess(args, 0, '{"locks": []}', "")
+        result = '{"status": "open", "labels": ["worklink:ready"]}' if args[1:3] == ["issue", "show"] else '{"locks": []}'
+        return subprocess.CompletedProcess(args, 0, result, "")
 
-    monkeypatch.setattr(control, "_runner", lambda home: run)
+    monkeypatch.setattr(control, "_runner", lambda home, *args: run)
     monkeypatch.setattr("mimir.event_logger.init_logger", lambda *a, **kw: None)
     monkeypatch.setattr(commands, "log_durable_event_sync", lambda event, **kw: events.append((event, kw)))
 
@@ -555,7 +556,7 @@ def test_clear_incident_releases_hold_preserves_record_and_audits(
         "issue_id": 441, "signature": prior["signature"],
         "occurrence_id": prior["occurrence_id"], "reason": reason[:1000],
     })]
-    assert [args[1:3] for args in calls] == [["locks", "list"], ["issue", "comment"]]
+    assert [args[1:3] for args in calls] == [["locks", "list"], ["issue", "show"], ["issue", "comment"]]
     assert calls[-1][3] == "441"
     for value in (prior["signature"], prior["occurrence_id"], reason[:1000], "operator"):
         assert value in calls[-1][-1]
@@ -692,22 +693,68 @@ def test_clear_incident_newer_same_signature_occurrence_is_not_cleared(
 
 
 def test_clear_incident_status_shows_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incident_cli,
+    tmp_path: Path, incident_cli,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import mimir_cultivate.commands as commands
-    from mimir_cultivate.worklink.control import WorklinkStatus
-
     _, entry, _, _ = incident_cli
-    monkeypatch.setattr(commands, "worklink_status", lambda *a, **kw: [
-        WorklinkStatus(441, "clean", False, None, None),
-    ])
     with pytest.raises(SystemExit) as exc:
         main(["worklink", "status", "441", "--home", str(tmp_path)])
     assert exc.value.code == 0
     output = capsys.readouterr().out
+    assert "441    incident" in output
     for field in ("failure_kind", "signature", "occurrence_id", "failed_at"):
         assert f"{field}={entry[field]}" in output
+
+
+@pytest.mark.parametrize("scope", ["open-leaf", "epic", "closed-leaf", "expired-backoff"])
+def test_incident_label_reconciliation_and_clear(tmp_path, monkeypatch, incident_cli, scope):
+    from mimir_cultivate.worklink import control
+    from mimir_cultivate.worklink import dispatch_failures as failures
+
+    invoke, _, _, _ = incident_cli
+    labels = {"worklink:ready"}
+    if scope == "epic":
+        labels.add("worklink:epic")
+    if scope == "expired-backoff":
+        labels = {"worklink:blocked"}
+        with failures.failure_state_transaction(failures.dispatch_failure_state_dir(tmp_path)) as state:
+            state["issues"]["441"].update(
+                failure_kind="tests_failed", label_fenced=True,
+                retry_after=(datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+            )
+
+    def run(args):
+        match args[1:3]:
+            case ["issue", "show"]:
+                stdout = json.dumps({
+                    "labels": sorted(labels),
+                    "status": "closed" if scope == "closed-leaf" else "open",
+                })
+            case ["issue", "label"]:
+                labels.add(args[-1])
+                stdout = ""
+            case ["issue", "unlabel"]:
+                labels.discard(args[-1])
+                stdout = ""
+            case _:
+                stdout = '{"locks": []}'
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
+    monkeypatch.setattr(control, "_runner", lambda *_: run)
+    reminders = control.reconcile_leaf_incident_labels(
+        tmp_path, run, "chainlink", should_stop=lambda: False, event_logger=lambda *_a, **_kw: None,
+    )
+    if scope == "open-leaf":
+        assert reminders == {441}
+        assert labels == {"worklink:blocked"}
+        rows = control.worklink_status(tmp_path, issue_ids=[441], runner=run)
+        assert rows[0].classification == "incident"
+    else:
+        assert reminders == set()
+        assert "worklink:ready" in labels and "worklink:blocked" not in labels
+    assert invoke("--reason", "Repaired") == 0
+    assert "worklink:ready" in labels and "worklink:blocked" not in labels
+    assert control.worklink_status(tmp_path, issue_ids=[441], runner=run)[0].classification == "clean"
 
 
 def test_clear_incident_serializes_a_new_failure_after_its_read(
@@ -790,7 +837,8 @@ def test_clear_incident_allows_another_issues_claim(
 
     invoke, _, _, events = incident_cli
     monkeypatch.setattr(control, "_runner", lambda home: lambda args: subprocess.CompletedProcess(
-        args, 0, '{"locks": [{"id": 442}]}', "",
+        args, 0, '{"locks": [{"id": 442}]}' if args[1:3] == ["locks", "list"]
+        else '{"status": "open", "labels": ["worklink:ready"]}', "",
     ))
     assert invoke("--reason", "Repaired") == 0
     assert len(events) == 1
@@ -805,7 +853,8 @@ def test_clear_incident_reports_comment_failure_after_clear(
 
     invoke, _, _, events = incident_cli
     monkeypatch.setattr(control, "_runner", lambda home: lambda args: subprocess.CompletedProcess(
-        args, 1 if args[1:3] == ["issue", "comment"] else 0, '{"locks": []}', "",
+        args, 1 if args[1:3] == ["issue", "comment"] else 0,
+        '{"status": "open", "labels": ["worklink:ready"]}' if args[1:3] == ["issue", "show"] else '{"locks": []}', "",
     ))
     assert invoke("--reason", "Repaired") == 1
     assert "incident cleared, but audit delivery failed" in capsys.readouterr().err
@@ -1903,7 +1952,7 @@ def test_reconcile_releases_orphan_slot_routes_label_and_leaves_live_lock(
     concurrency = check_concurrency(tmp_path, claims=claims)
     assert (concurrency.active, concurrency.cap, concurrency.allowed) == (1, 2, True)
     rows = worklink_status(tmp_path, issue_ids=[11], runner=runner)
-    assert rows[0].classification == "clean"
+    assert rows[0].classification == "incident"
     assert rows[0].disagreement is None
 
 

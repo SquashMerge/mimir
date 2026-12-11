@@ -78,7 +78,11 @@ def test_leaf_ending_inventory_is_closed():
     from mimir_cultivate.worklink.dispatch_failures import LEAF_TRANSITION_KINDS
 
     source = inspect.getsource(WorklinkRunner._finalize)
-    tree = ast.parse(textwrap.dedent(source))
+    tree = ast.parse(
+        textwrap.dedent(source)
+        + "\n"
+        + textwrap.dedent(inspect.getsource(WorklinkRunner._release_builder_lease_timeout))
+    )
     returned = {
         arg.value for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)

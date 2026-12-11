@@ -20,7 +20,7 @@ import stat as stat_module
 import subprocess
 import sys
 import tempfile
-from typing import Awaitable, Callable, Iterator, Protocol, Sequence
+from typing import Awaitable, Callable, Iterator, Literal, Protocol, Sequence
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -132,6 +132,10 @@ class WorklinkEvidence:
     builder_lease_wait_s: float = 0.0
     builder_lease_extension_s: float = 0.0
     builder_elapsed_s: float = 0.0
+    timeout_cause: Literal["base_budget", "credited_extension", "daemon_ceiling"] | None = None
+    elapsed_s: float | None = None
+    lease_wait_credited_s: float | None = None
+    lease_wait_uncredited_s: float | None = None
     # Commit pushed for this completed attempt. Recovery uses it to detect PR
     # branch updates made after Worklink finished.
     head_sha: str | None = None
