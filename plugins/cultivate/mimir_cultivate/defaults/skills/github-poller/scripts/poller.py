@@ -151,11 +151,12 @@ from mimir.pollers import (
 )
 from mimir.prompt_safety import sanitize_prompt_field
 from mimir.github_identity import own_conflict_pr_author, same_github_pr_url
+from mimir.poller_recovery import _read_outcomes_since
 from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
 from mimir_cultivate.forge import ForgeError, GitHubForgeClient
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
-from mimir_cultivate.repository import RepositoryInventory
+from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
@@ -477,6 +478,8 @@ _SELF_CLEARING_REFUSAL_REASON_FRAGMENTS = (
 _REFUSAL_SELF_CLEARING = "self_clearing"
 _REFUSAL_OPERATOR_GATED = "operator_gated"
 MERGEABILITY_RETRY_INTERVAL = timedelta(hours=1)
+BASE_ADVANCED_REFUSAL_LIMIT = 3
+BASE_ADVANCED_REFUSAL_WINDOW = timedelta(hours=1)
 CI_DELIVERY_RETRY_INTERVAL = timedelta(minutes=5)
 CI_FAILURE_CONCLUSIONS = frozenset({
     "failure", "timed_out", "startup_failure", "action_required",
@@ -4153,6 +4156,48 @@ def _base_update_required(repo: str, ref: str, tip: str, token: str) -> bool | N
         return None
 
 
+_BaseAdvanceRefusals = dict[tuple[str, int, str, str, str], list[tuple[str, dict]]]
+
+
+def _base_advance_refusals(home: Path, now: datetime) -> _BaseAdvanceRefusals:
+    """Read consecutive typed merge refusals from completed poller turns."""
+    outcomes = _read_outcomes_since(
+        home / "logs" / "events.jsonl", f"poller:{POLLER_NAME}",
+        (now - BASE_ADVANCED_REFUSAL_WINDOW).isoformat(),
+    )
+    streaks: _BaseAdvanceRefusals = {}
+    for outcome in outcomes:
+        turn_id = outcome.get("turn_id")
+        items = outcome.get("items")
+        if not isinstance(turn_id, str) or not isinstance(items, list) or len(items) != 1:
+            continue
+        item = items[0]
+        if not isinstance(item, dict) or type(item.get("number")) is not int:
+            continue
+        repo, head, base_ref, author = (item.get(k) for k in ("repo", "head_sha", "base_ref", "author"))
+        if not all(isinstance(value, str) and value for value in (repo, head, base_ref, author)):
+            continue
+        identity = (repo.casefold(), item["number"], head, base_ref, author)
+        binding = {
+            "tool": "repo_merge", "boundary": "repo_merge_base_binding",
+            "reason": BASE_ADVANCED_SINCE_EVENT, "repo": repo.casefold(),
+            "number": str(item["number"]), "head_sha": head, "base_ref": base_ref,
+            "base_sha": item.get("base_sha"), "author": author,
+        }
+        refusals = outcome.get("hard_refusals")
+        if (
+            isinstance(refusals, list) and refusals
+            and all(refusal == binding for refusal in refusals)
+            and (outcome.get("type") == "turn_completed"
+                 or outcome.get("attempt_disposition") == "exempt_hard_refusal")
+        ):
+            # Repeated calls within the same turn are one refusal.
+            streaks.setdefault(identity, []).append((turn_id, item))
+        else:
+            streaks.pop(identity, None)
+    return streaks
+
+
 def _check_own_mergeability(
     repo: str,
     token: str,
@@ -4166,15 +4211,17 @@ def _check_own_mergeability(
     rotate_offset: int = 0,
     trust_cache: dict | None = None,
     base_update: str = "required",
+    base_advance_refusals: _BaseAdvanceRefusals | None = None,
     ownership: _RemediationOwnership | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Reconcile non-review merge failures on the agent's own open PRs.
+    """Reconcile non-review merge failures on open PRs eligible for remediation.
 
     Only a computed boolean ``mergeable`` is actionable. Behind-base attempts
     are bounded per (PR, head, base). Once a head conflicts, it stays on the
     reviewer-facing conflict path with a head-bound budget even if the base
-    moves or GitHub later reports a clean merge. ``attempt_budget`` limits the
-    whole poll cycle.
+    moves or GitHub later reports a clean merge. ``attempt_budget`` limits
+    ordinary attempts; only a confirmed stale-base refusal can re-arm a turn
+    before the usual cooldown.
     """
     if not me:
         return 0, {}
@@ -4196,7 +4243,11 @@ def _check_own_mergeability(
     new: dict[str, object] = {}
     protection: dict[tuple[str, str], bool | None] = {}
     reconciled = 0
+    refusal_streaks = base_advance_refusals or {}
+    refused_prs = {number for slug, number, *_ in refusal_streaks if slug == repo.casefold()}
     prs = _rotate(list(prs), rotate_offset)
+    if refused_prs:
+        prs.sort(key=lambda pr: pr.get("number") not in refused_prs)
     for listed_pr in prs:
         number = listed_pr.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
@@ -4265,21 +4316,32 @@ def _check_own_mergeability(
                 new[key] = prior[key]
             continue
         entry = prior.get(key)
+        refusals = refusal_streaks.get((repo.casefold(), number, head_sha, base_ref, author), [])
+        refused_turn, refused_item = refusals[-1] if refusals else (None, {})
+        handled_turn = entry.get("base_advanced_handled") if isinstance(entry, dict) else None
         conflicted_head = (
             isinstance(entry, dict)
             and entry.get("head_sha") == head_sha
             and entry.get("reason") == "conflicting"
         )
-        reason = "conflicting" if not mergeable or conflicted_head else "behind_base"
+        reason = (
+            "conflicting" if not mergeable or conflicted_head
+            or refused_item.get("event_type") == "pr_mergeability_conflicting"
+            else "behind_base"
+        )
         if mergeable and behind_by <= 0:
             # Keep the conflict latch until the head changes, including through
             # a temporarily current/clean base snapshot.
-            if conflicted_head:
+            if conflicted_head or (refusals and entry is not None):
                 new[key] = entry
             continue
         if not eligible:
             ownership.skipped("pr_mergeability_conflicting" if reason == "conflicting"
                               else "pr_mergeability_rebase")
+            # Eligibility can return before the refusal ages out. Keep its
+            # cursor so that restoring ownership cannot dispatch it twice.
+            if refusals and entry is not None:
+                new[key] = entry
             continue
 
         reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token)
@@ -4299,7 +4361,14 @@ def _check_own_mergeability(
         if blocking:
             # Moving the head could make an unaddressed blocking review appear
             # stale. The changes-requested reconciler owns this PR until cleared.
-            if conflicted_head:
+            if conflicted_head or (refusals and entry is not None):
+                new[key] = entry
+            continue
+        retry_advanced_base = bool(refusals)
+        if retry_advanced_base and (
+            base_sha == refused_item.get("base_sha") or refused_turn == handled_turn
+        ):
+            if entry is not None:
                 new[key] = entry
             continue
         attempts = 0
@@ -4316,13 +4385,13 @@ def _check_own_mergeability(
             raw_last = entry.get("last_attempt_at")
             if isinstance(raw_last, str):
                 last_attempt = _parse_utc_datetime(raw_last)
-        if last_attempt is not None and observed_at - last_attempt < retry_interval:
+        if not retry_advanced_base and last_attempt is not None and observed_at - last_attempt < retry_interval:
             new[key] = entry
             continue
-        if attempts > REVIEW_REQUEST_MAX_ATTEMPTS:
+        if not retry_advanced_base and attempts > REVIEW_REQUEST_MAX_ATTEMPTS:
             new[key] = entry
             continue
-        if not budget or budget[0] <= 0:
+        if not retry_advanced_base and (not budget or budget[0] <= 0):
             if reason == "conflicting" and not conflicted_head:
                 # Observing a conflict must survive a spent cycle budget too;
                 # no resolution attempt has been authorized or charged yet.
@@ -4350,7 +4419,7 @@ def _check_own_mergeability(
                 if entry is not None:
                     new[key] = entry
                 continue
-        if attempts == REVIEW_REQUEST_MAX_ATTEMPTS:
+        if not retry_advanced_base and attempts == REVIEW_REQUEST_MAX_ATTEMPTS:
             _emit_signal(
                 "pr_mergeability_rebase_gave_up",
                 repo=repo,
@@ -4372,7 +4441,36 @@ def _check_own_mergeability(
             count += 1
             continue
 
-        attempt = attempts + 1
+        scope_fields = _pr_scope_fields(
+            pr, repo, token=token, me=me, trust_cache=trust_cache, tick_budget=tick_budget,
+        ) if author != me else {}
+        if retry_advanced_base:
+            current_verdict = True if author == me else scope_fields.get("pr_author_is_trusted")
+            prior_verdict = refused_item.get("pr_author_is_trusted", True if author == me else None)
+            if prior_verdict is None or prior_verdict is not current_verdict:
+                if entry is not None:
+                    new[key] = entry
+                continue
+            if len(refusals) >= BASE_ADVANCED_REFUSAL_LIMIT:
+                new[key] = {
+                    "head_sha": head_sha, "base_sha": base_sha, "reason": reason,
+                    "last_attempt_at": observed_iso, "attempts": attempts,
+                    "base_advanced_handled": refused_turn, "base_advanced_backed_off": True,
+                }
+                if not (isinstance(entry, dict) and entry.get("head_sha") == head_sha
+                        and entry.get("base_advanced_backed_off") is True):
+                    # Back off without creating another remediation turn.
+                    _emit_signal(
+                        "pr_mergeability_base_advanced_gave_up", repo=repo, number=number,
+                        url=pr.get("html_url", ""), head_sha=head_sha, base_sha=base_sha,
+                        attempts=len(refusals),
+                        detail="Base advanced during three consecutive merge turns within an hour. "
+                               "Automatic base-advance retries are backing off.",
+                    )
+                    count += 1
+                continue
+
+        attempt = max(attempts, 1) if retry_advanced_base else attempts + 1
         title = pr.get("title", "") if ownership.owns(pr) else ""
         url = pr.get("html_url", "")
         common = dict(
@@ -4447,23 +4545,24 @@ def _check_own_mergeability(
                 f"and not in a merge queue. Base: {base_sha}.\n{url}"
             )
             event_type = "pr_mergeability_conflicting"
+        if retry_advanced_base:
+            prompt += (
+                "\nThe previous turn's bound base advanced. Resume the normal scoped "
+                "checkout, including any retained unpublished merge candidate. Merge "
+                "this turn's bound base into that candidate without restarting from "
+                "the published head."
+            )
         dispatched = _emit(
             prompt,
             remediation=True,
             event_type=event_type,
             behind_by=behind_by,
             **({"reviewers": reviewers} if reason == "conflicting" else {}),
-            **(
-                {**_pr_scope_fields(
-                    pr, repo, token=token, me=me,
-                    trust_cache=trust_cache, tick_budget=tick_budget,
-                ), **common}
-                if author != me else common
-            ),
+            **{**scope_fields, **common},
         )
         if dispatched is False:
-            if key in prior:
-                new[key] = prior[key]
+            if entry is not None:
+                new[key] = entry
             continue
         new[key] = {
             "head_sha": head_sha,
@@ -4471,8 +4570,10 @@ def _check_own_mergeability(
             "reason": reason,
             "last_attempt_at": observed_iso,
             "attempts": attempt,
+            **({"base_advanced_handled": refused_turn} if retry_advanced_base else {}),
         }
-        budget[0] -= 1
+        if budget and budget[0] > 0:
+            budget[0] -= 1
         count += 1
     return count, new
 
@@ -4686,6 +4787,7 @@ def _poll() -> None:
     # Keep delivered heads even if the PR closes or temporarily moves away.
     review_heads_all: dict[str, dict[str, dict]] = cursor.get("pr_review_heads", {}) or {}
     observed_at = _parse_utc_datetime(new_cursor_ts)
+    base_advance_refusals = _base_advance_refusals(Path(home), observed_at) if home and me and observed_at else {}
     # Changes-requested reconciliation cursor (chainlink #449):
     # ``{repo: {pr_key: {head_sha, last_reminded_at, attempts}}}`` — bounded
     # unresolved own-PR remediation attempts, rate-limited by elapsed time.
@@ -4820,11 +4922,13 @@ def _poll() -> None:
         repo_config = inventory.repository(repo)
         mergeability_count, new_repo_mergeability = _check_own_mergeability(
             repo, token, me, repo_mergeability,
+            now=observed_at,
             attempt_budget=mergeability_attempt_budget,
             tick_budget=budget,
             rotate_offset=repo_offset,
             trust_cache=trust_cache,
             base_update=repo_config.base_update if repo_config is not None else "required",
+            base_advance_refusals=base_advance_refusals,
             ownership=ownership,
         )
         total += mergeability_count
