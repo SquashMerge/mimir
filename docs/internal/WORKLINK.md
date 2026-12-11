@@ -1713,7 +1713,6 @@ defaults:
   # Retained-but-INERT since #830 (integrated-epic runner removed). These parse
   # for back-compat but no code consumes them; safe to omit:
   epic_branch_prefix: "epic/"       # (inert) was the integrated-epic branch prefix
-  reviewer_backend: opencode        # (inert) was the epic per-slice reviewer backend
   tiered_review:
     # Glob patterns matched against any scope path with fnmatch; `**` is supported.
     # If set, this list REPLACES the framework defaults below; it is not merged.
@@ -1812,7 +1811,7 @@ OpenCode process. An allowed command and its arguments still have the host
 user's filesystem and network authority, so untrusted code work remains
 notify-only until Worklink has an isolated compute substrate.
 
-`tiered_review` and the inert `epic_branch_prefix`/`reviewer_backend`,
+The inert `tiered_review`, `epic_branch_prefix`,
 `max_review_retries`, and `max_claim_attempts` settings
 live under `defaults`. Since #830 removed the integrated-epic runner these are
 retained only for config back-compat (no code consumes them; the

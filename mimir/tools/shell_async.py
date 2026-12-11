@@ -1,4 +1,4 @@
-"""Async-shell tools: ``bash_async`` / ``bash_jobs_list`` / ``bash_job_output``.
+"""Background job implementation and inspectors for ``shell_exec``.
 
 Port of ``mimir/shelltools.py`` from main, adapted from the
 SDK MCP-tool surface to native LangChain ``@tool`` callables. The
@@ -19,10 +19,10 @@ import logging
 import re
 import shlex
 from pathlib import Path
-from typing import Annotated, Any, Callable, Optional
+from typing import Any, Callable, Optional
 
 from langchain.tools import ToolRuntime
-from langchain_core.tools import InjectedToolArg, ToolException, tool
+from langchain_core.tools import ToolException, tool
 
 from ..models import AuthContext
 from ..shell_jobs import (
@@ -227,45 +227,18 @@ def set_shell_job_registry(
     _ON_COMPLETE = on_complete if registry is not None else None
 
 
-@tool(
-    "bash_async",
-    description=(
-        "Spawn a command in the background. User/admin calls run through "
-        "``bash -lc`` with full shell syntax. Under a trusted-service profile, "
-        "the command must be one argv with no shell syntax and is executed "
-        "with ``shell=False``. Use ``cwd`` instead of a leading ``cd DIR &&``. "
-        "Returns immediately "
-        "with a ``job_id``. When the command exits, a "
-        "``shell_job_complete`` event fires on this channel with the "
-        "exit code and tail output — folded into this turn if still running, "
-        "otherwise delivered as a follow-up; no need to poll. "
-        "Use this for commands that block on an event "
-        "you're waiting for (a webhook, a CI pipeline, a long build). "
-        "Don't use for sub-second commands — call shell_exec instead. "
-        "Don't use for things that might never finish — wrap in "
-        "``timeout 1h ...``."
-    ),
-)
-async def bash_async(
+async def _spawn_shell_job(
     command: str,
     session_id: Optional[str] = None,
     cwd: Optional[str] = None,
-    mimir_direct_argv: Annotated[Optional[list[str]], InjectedToolArg] = None,
-    runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
+    mimir_direct_argv: Optional[list[str]] = None,
+    runtime: ToolRuntime[AuthContext] | None = None,
 ) -> str:
-    """Args:
-        command: The command to spawn. User/admin calls run via ``bash -lc``;
-            trusted-service calls execute one server-authorized argv directly.
-        session_id: Optional saga session id used only to confirm the caller's
-            active turn. It cannot select a different completion channel.
-        cwd: Working directory for the command. Trusted-service calls require an
-            authorized absolute directory and execute with its resolved path.
-        mimir_direct_argv: Server-injected exact argv for trusted-service calls.
-    """
+    """Spawn using the caller's channel and the gate's authorized execution arguments."""
     if _REGISTRY is None:
-        return "bash_async failed: no shell-job registry configured"
+        return "shell_exec failed: no shell-job registry configured"
     if not command or not command.strip():
-        return "bash_async failed: command is required"
+        return "shell_exec failed: command is required"
 
     # Resolve the caller's channel independently of the model-provided session
     # id. The session id may identify the caller's turn, but must never select
@@ -301,14 +274,14 @@ async def bash_async(
         )
     if resolution == "channel_mismatch":
         return (
-            "bash_async refused: session_id belongs to a different channel; "
+            "shell_exec refused: session_id belongs to a different channel; "
             "use the current turn's session_id"
         )
 
     auth_context = runtime_auth or getattr(ctx, "auth_context", None)
     if isinstance(auth_context, AuthContext) and auth_context.channel_id != channel_id:
         return (
-            "bash_async refused: authorization context does not belong to the "
+            "shell_exec refused: authorization context does not belong to the "
             "caller's channel"
         )
     if not isinstance(auth_context, AuthContext):
@@ -374,7 +347,7 @@ async def bash_async(
                     intent_prefix=new_intent,
                 )
                 return (
-                    f"bash_async refused: a job with the same intent is already "
+                    f"shell_exec refused: a job with the same intent is already "
                     f"running (job_id={running_job.job_id!r}, pid={running_job.pid}, "
                     f"match={match_kind!r}). "
                     f"Check its status with "
@@ -398,7 +371,7 @@ async def bash_async(
             direct_argv = mimir_direct_argv
         if direct_argv is None:
             refuse_protected_shell_operands(
-                command, Path(cwd).expanduser() if cwd else None, "bash_async",
+                command, Path(cwd).expanduser() if cwd else None, "shell_exec",
             )
         argv = (
             direct_argv
@@ -447,8 +420,8 @@ async def bash_async(
         if isinstance(exc, ToolPolicyRefusal):
             return str(exc)
         if redact_names:
-            return f"bash_async failed: {type(exc).__name__}"
-        return f"bash_async failed: {exc}"
+            return f"shell_exec failed: {type(exc).__name__}"
+        return f"shell_exec failed: {exc}"
 
     return (
         f"Spawned job {job.job_id} (pid {job.pid}). When it exits, a "
@@ -520,7 +493,7 @@ async def bash_job_output(
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> str:
     """Args:
-        job_id: The ``job_id`` returned by ``bash_async``.
+        job_id: The ``job_id`` returned by ``shell_exec`` in async mode.
         tail_lines: How many lines from the end to include
             (default ``SHELL_JOB_OUTPUT_DEFAULT_TAIL_LINES``).
         stream: ``stdout`` / ``stderr`` / ``both`` (default ``both``).
@@ -622,7 +595,6 @@ def _publish_shell_job_provenance(
 
 
 __all__ = (
-    "bash_async",
     "bash_jobs_list",
     "bash_job_output",
     "set_shell_job_registry",

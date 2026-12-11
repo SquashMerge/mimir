@@ -64,7 +64,17 @@ def test_current_factory_admission_claims_match_runtime_version() -> None:
 
     factory_version = _image_factory_version()
     assert f"Package-bound feature-factory {factory_version} launcher" in configuration
-    assert configuration.count(f"no {factory_version} runtime consumes it.") == 4
+    unused_defaults = {
+        row.split("`")[1]
+        for row in configuration.splitlines()
+        if row.startswith("| `defaults.") and f"no {factory_version} runtime consumes it." in row
+    }
+    assert unused_defaults == {
+        "defaults.epic_branch_prefix",
+        "defaults.max_review_retries",
+        "defaults.max_claim_attempts",
+    }
+    assert "`defaults.reviewer_backend`" not in configuration
     assert (
         "`defaults.trusted_test_retries` is **retired**, not an operator setting in\n"
         f"{factory_version}."

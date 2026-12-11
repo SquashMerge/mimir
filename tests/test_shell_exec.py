@@ -2,12 +2,12 @@
 shell-wrapper fix).
 
 Pins the trust posture of ``shell_exec``: the agent's shell tools
-(``shell_exec`` + ``bash_async``) are intentionally unrestricted within
+(both modes of ``shell_exec``) are intentionally unrestricted within
 the trusted container. There is no allowlist gate. ``set_shell_allowlist``
 was a deepagents-migration PoC affordance that was never wired and has
 been removed; these tests defend against re-introducing a half-wired gate.
 
-shell_exec runs via ``bash -lc`` (a real shell, matching ``bash_async``),
+Both modes of shell_exec run interactive commands via ``bash -lc`` (a real shell),
 so shell syntax — cd-chains, pipes, redirects, env expansion — works; the
 prohibited-action guard middleware (not an in-process parse) screens
 commands. These tests pin that capability so a future refactor doesn't
@@ -35,16 +35,13 @@ from mimir.tools.extra import shell_exec
 @pytest.fixture(autouse=True)
 def reset_shell_state(monkeypatch, tmp_path):
     old_cwds = dict(extra._SHELL_STATE["cwd_by_session"])
-    old_timeout = extra._SHELL_STATE["timeout_s"]
     extra._SHELL_STATE["cwd_by_session"].clear()
-    extra._SHELL_STATE["timeout_s"] = 60.0
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     try:
         yield
     finally:
         extra._SHELL_STATE["cwd_by_session"].clear()
         extra._SHELL_STATE["cwd_by_session"].update(old_cwds)
-        extra._SHELL_STATE["timeout_s"] = old_timeout
 
 
 @contextmanager
@@ -65,9 +62,35 @@ def _shell_session(session_id: str):
         reset_current_turn(token)
 
 
-def test_shell_exec_description_names_sync_timeout_and_async_tool():
-    assert "synchronous timeout is 60 seconds" in shell_exec.description
-    assert "``bash_async`` for jobs that may take longer" in shell_exec.description
+def test_shell_exec_description_names_sync_timeout_and_async_mode():
+    assert "code and times out after 60 seconds" in shell_exec.description
+    assert '``shell_exec(mode="async")`` when authorized' in shell_exec.description
+    assert "``bash_async``" not in shell_exec.description
+
+
+@pytest.mark.parametrize("project_test", [False, True], ids=["shell", "project-test"])
+def test_shell_exec_enforces_advertised_sync_timeout(monkeypatch, tmp_path, project_test):
+    observed = []
+
+    def run(_argv, *, timeout, **_kwargs):
+        observed.append(timeout)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    def unexpected_run(*_args, **_kwargs):
+        pytest.fail("shell_exec selected the wrong sync runner")
+
+    monkeypatch.setattr(extra, "_run_shell_command", unexpected_run if project_test else run)
+    monkeypatch.setattr(extra, "_run_bounded_project_test", run if project_test else unexpected_run)
+    args = {"command": "echo timeout check", "cwd": str(tmp_path)}
+    if project_test:
+        monkeypatch.setattr(
+            "mimir.access_control.configured_project_test_cwd", lambda _argv: tmp_path,
+        )
+        args["mimir_direct_argv"] = [sys.executable, "--version"]
+
+    assert "exit=0" in shell_exec.invoke(args)
+    assert len(observed) == 1
+    assert f"times out after {observed[0]:g} seconds" in shell_exec.description
 
 
 def test_shell_exec_runs_arbitrary_command_in_default_state():
@@ -145,7 +168,7 @@ def test_set_shell_allowlist_no_longer_exists_on_public_surface():
 
     assert not hasattr(tools, "set_shell_allowlist"), (
         "set_shell_allowlist was removed in chainlink #226; if you need a "
-        "shell gate, gate both shell_exec AND bash_async — not just one."
+        "shell gate, gate both modes of shell_exec."
     )
 
 
@@ -161,6 +184,15 @@ def test_shell_exec_still_blocks_empty_command():
     """Argument-shape guard survives — only the allowlist gate was removed."""
     result = shell_exec.invoke({"command": ""})
     assert "command is required" in result
+
+
+def test_synchronous_dispatch_never_runs_a_background_request_in_sync_mode(monkeypatch):
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("background request entered the synchronous executor")
+
+    monkeypatch.setattr(extra, "_run_shell_command", unexpected_run)
+    result = shell_exec.invoke({"command": "printf was-run", "mode": "async"})
+    assert "async mode requires asynchronous dispatch" in result
 
 
 def test_shell_exec_tolerates_non_utf8_stdout():
@@ -366,7 +398,7 @@ def test_shell_exec_timeout_reaps_spawned_child(
         assert result == (
             "shell_exec timed out after 1.0s; its process group was killed and "
             "partial side effects may have occurred. Check state before retrying, "
-            "or use bash_async for long jobs."
+            'or use shell_exec with mode="async" for long jobs.'
         )
     finally:
         os.close(ready_read)

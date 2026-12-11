@@ -353,7 +353,7 @@ able to write another trigger's authority/config. Repo-working pollers are the
 explicit exception for configured external repository roots, as described below.
 
 **Repository-review execution profile.** A poller using the built-in `github`
-authority profile is explicitly repo-working. Its `shell_exec` and `bash_async`
+authority profile is explicitly repo-working. Its sync and async shell
 sinks use `shell_profile=repo_review`, while research and custom pollers retain
 `scheduler_read_only`. With the #1050 cutover, `repo_review` retains hardened local
 Git inspection (such as status/log/diff), but refuses shell Git writes, including
@@ -386,7 +386,7 @@ most 256 characters each and 4,096 bytes combined. Traversal, absolute paths,
 option-shaped values, response files, shell metacharacters, and a caller-added
 `--` are refused; required runner options/separators belong in the fixed operator
 prefix. Execution is synchronous `shell_exec` with `shell=False`, not
-`bash_async`. See [configured project tests](../authorization.md#configured-project-tests)
+async shell mode. See [configured project tests](../authorization.md#configured-project-tests)
 for the complete contract.
 
 **No profile admits `--jq`.** `gh` evaluates the filter in-process, and jq's

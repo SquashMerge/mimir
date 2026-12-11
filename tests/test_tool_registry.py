@@ -27,7 +27,6 @@ from mimir.access_control import (
 from mimir.models import AgentEvent, AuthContext, InformationFlowLabels, SourceLabel
 from mimir.tools import budget_gate
 from mimir.tools.extra import shell_exec
-from mimir.tools.shell_async import bash_async
 
 
 _OLD_ADMIN_TOOLS = {
@@ -591,23 +590,24 @@ def test_build_app_checks_enabled_coding_surface_at_startup() -> None:
     assemble.assert_called_once_with()
 
 
-@pytest.mark.parametrize("shell_tool", [shell_exec, bash_async])
-def test_direct_argv_is_hidden_from_model_tool_schema(shell_tool) -> None:
-    properties = shell_tool.tool_call_schema.model_json_schema()["properties"]
+def test_direct_argv_is_hidden_from_model_tool_schema() -> None:
+    properties = shell_exec.tool_call_schema.model_json_schema()["properties"]
 
     assert "mimir_direct_argv" not in properties
+    assert "runtime" not in properties
     assert "cwd" in properties
+    assert properties["mode"]["enum"] == ["sync", "async"]
 
 
-@pytest.mark.parametrize("shell_tool", [shell_exec, bash_async])
-def test_shell_tool_description_states_both_execution_contracts(shell_tool) -> None:
-    description = shell_tool.description
+def test_shell_tool_description_states_both_execution_contracts() -> None:
+    description = shell_exec.description
 
     assert "User/admin" in description
     assert "bash -lc" in description
     assert "trusted-service" in description
     assert "one argv" in description
     assert "no shell syntax" in description
+    assert "60 seconds" in description
 
 
 def test_admin_catalog_never_shrinks_and_preserves_mcp_suffixes() -> None:
@@ -983,7 +983,7 @@ def test_explicit_service_principals_are_separate_and_frozen() -> None:
         ("upgrade", "read_file", "spawn_open_code", True),
         ("saga_session_end", "saga_end_session", "spawn_open_code", True),
         ("saga_session_end", "saga_feedback", "spawn_open_code", True),
-        ("saga_session_end", "mimir_get_turn", "spawn_open_code", True),
+        ("saga_session_end", "get_turn", "spawn_open_code", True),
         ("saga_session_end", "memory_get", "spawn_open_code", True),
     ],
 )
@@ -1592,7 +1592,7 @@ def test_scheduler_principal_has_required_capabilities_for_heartbeat() -> None:
     scheduler = get_service_principal("scheduled_tick")
     assert scheduler is not None
 
-    read_ops = {"read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "file_search", "get_turn", "mimir_get_turn"}
+    read_ops = {"read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "file_search", "get_turn"}
     write_ops = {"write_file", "edit_file"}
     shell_ops = {"shell_exec", "bash_async", "bash_jobs_list", "bash_job_output"}
     spawn_ops = {"task"}
@@ -1620,7 +1620,7 @@ def test_synthesis_principal_has_required_capabilities_for_session_end() -> None
     synthesis = get_service_principal("saga_session_end")
     assert synthesis is not None
     assert set(synthesis.capabilities) == {
-        "memory_get", "mimir_get_turn", "saga_feedback", "saga_end_session", "write_file",
+        "memory_get", "get_turn", "saga_feedback", "saga_end_session", "write_file",
     }
     assert synthesis.can_write_sink("filesystem")
     assert not synthesis.can_write_sink("shell_process")
@@ -1631,7 +1631,7 @@ def test_synthesis_principal_has_required_capabilities_for_session_end() -> None
 
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforced"])
 @pytest.mark.parametrize("operation", [
-    "get_turn", "read_file", "aread", "ls", "als", "glob", "aglob", "grep",
+    "mimir_get_turn", "read_file", "aread", "ls", "als", "glob", "aglob", "grep",
     "agrep", "file_search", "edit_file", "memory_store", "memory_query",
     "saga_mark_contributions", "saga_record_skill_learning", "rebuild_index",
     "shell_exec", "bash_async", "bash_jobs_list", "bash_job_output",
@@ -1989,7 +1989,7 @@ async def test_injected_runtime_delivered_despite_ifc_labels_regression():
 
     # The server-authorized direct argv injected by BudgetGateMiddleware must
     # survive parsing (else trusted-service shell falls back to `bash -lc`).
-    parsed_shell = bash_async._parse_input(
+    parsed_shell = shell_exec._parse_input(
         {"command": "orig", "mimir_direct_argv": ["git", "status"], "runtime": runtime},
         "tc-971",
     )

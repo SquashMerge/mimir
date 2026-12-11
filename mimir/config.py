@@ -1390,6 +1390,7 @@ class Config:
     otlp_endpoint: str | None = None
     otel_service_name: str = "mimir"
     tracing_capture_content: bool = False
+    background_write_todos: bool = False
 
     def __post_init__(self) -> None:
         if not self.plugin_manager.policy.frozen:
@@ -1454,6 +1455,7 @@ class Config:
             model=_env("MIMIR_MODEL", "claude-opus-4-7"),
             model_spec=model_spec,
             tracing_enabled=_env_bool("MIMIR_TRACING_ENABLED", False),
+            background_write_todos=_env_bool("MIMIR_BACKGROUND_WRITE_TODOS", False),
             otlp_endpoint=_env("MIMIR_OTLP_ENDPOINT") or None,
             otel_service_name=_env("MIMIR_OTEL_SERVICE_NAME", "mimir"),
             tracing_capture_content=_env_bool("MIMIR_TRACING_CAPTURE_CONTENT", False),

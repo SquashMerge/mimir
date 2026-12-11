@@ -667,7 +667,7 @@ def _review_state(repo: str, number: int, branch: str, root: str) -> RepoReviewS
 
 READ_RESOURCE_TOOLS = (
     "read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep",
-    "file_search", "get_turn", "mimir_get_turn",
+    "file_search", "get_turn",
 )
 
 
@@ -1875,11 +1875,11 @@ async def test_synthesis_only_reads_its_own_successfully_evicted_result(
     second = TurnContext("turn-2", "chan-a", "saga_session_end", "chan-a", 0, auth_context=auth)
     first.turn_scratch_path = access_control.ensure_turn_scratch(home, first.turn_id)
     second.turn_scratch_path = access_control.ensure_turn_scratch(home, second.turn_id)
-    content = "large result from mimir_get_turn\n" * 30
-    message = ToolMessage(content=content, tool_call_id="call/one", name="mimir_get_turn")
+    content = "large result from get_turn\n" * 30
+    message = ToolMessage(content=content, tool_call_id="call/one", name="get_turn")
     token = set_current_turn(first)
     try:
-        small = ToolMessage(content="ok", tool_call_id="small-id", name="mimir_get_turn")
+        small = ToolMessage(content="ok", tool_call_id="small-id", name="get_turn")
         if asynchronous:
             unchanged, small_evicted = await middleware._aprocess_large_message(small, backend)
         else:
@@ -2308,7 +2308,7 @@ def test_synthesis_builtin_has_exact_session_boundary_capabilities(tmp_path: Pat
         "session-boundary", tmp_path,
     )
 
-    expected = {"memory_get", "mimir_get_turn", "saga_feedback", "saga_end_session", "write_file"}
+    expected = {"memory_get", "get_turn", "saga_feedback", "saga_end_session", "write_file"}
     assert set(principal.capabilities) == expected
     assert access_control.TRIGGER_AUTHORITY_PROFILES["session-boundary"] == expected
     assert principal.sink_policy_for("shell_exec") is None
@@ -6565,7 +6565,7 @@ def test_home_untrusted_ingest_write_refusal_explains_fresh_turn(
     )
     assert "typed PR and repository tools for state" in decision.refusal_detail
     assert "avoid listing, grepping or reading /mimir-home, turn logs" in decision.refusal_detail
-    assert "mimir_get_turn" in decision.refusal_detail
+    assert "get_turn" in decision.refusal_detail
 
     # The model-visible renderer uses the shared refusal text, so authorization
     # detail alone is insufficient evidence that the hint actually reaches it.
@@ -6579,7 +6579,7 @@ def test_home_untrusted_ingest_write_refusal_explains_fresh_turn(
         "pull_request) for the bound PR" in refusal
     )
     assert "avoid listing, grepping or reading /mimir-home, turn logs" in refusal
-    assert "mimir_get_turn" in refusal
+    assert "get_turn" in refusal
 
 
 @pytest.mark.parametrize("tool_name", ["repo_checkout", "repo_commit", "repo_push", "pr_comment"])
@@ -6632,7 +6632,7 @@ def test_non_home_or_non_remediation_refusal_has_no_pr_hint(
     for text in (decision.refusal_detail, refusal):
         assert "For PR remediation" not in text
         assert "repo_checkout(repository" not in text
-        assert "mimir_get_turn" not in text
+        assert "get_turn" not in text
 
 
 _POST_INGEST_SHELL_TOOLS = frozenset({
@@ -15653,9 +15653,12 @@ def test_project_test_binding_uses_operator_cwd_and_refuses_async(
         "shell_exec",
         auth,
     )
+    background_call = _tool_request(
+        auth, tool_name="shell_exec", args={"command": command, "mode": "async"},
+    )
     async_request = budget_gate._request_for_authorized_execution(
-        _tool_request(auth, tool_name="bash_async", args={"command": command}),
-        "bash_async",
+        background_call,
+        budget_gate._tool_name_from_request(background_call),
         auth,
     )
 
@@ -20747,7 +20750,7 @@ def test_non_acp_execution_decisions_are_unchanged(monkeypatch: pytest.MonkeyPat
     hands = {"hands_read", "hands_edit", "hands_shell", "hands_python", "hands_request_scope"}
     flows = {
         access_control.ToolFlowDirection.NEITHER: {"approve_declassification", "request_operator_approval", "write_todos", "task"},
-        access_control.ToolFlowDirection.SOURCE: {"memory_query", "memory_get", "file_search", "mimir_get_turn", "get_turn", "bash_jobs_list", "bash_job_output", "fetch_channel_history", "list_channels", "list_schedules", "commitment_list", "read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "Read", "Glob", "Grep", "pr_metadata", "pr_files", "pr_diff", "pr_checks", "pr_reviews", "pr_comments", "pr_review_requests", "repo_status", "repo_diff", "repo_unmerged"},
+        access_control.ToolFlowDirection.SOURCE: {"memory_query", "memory_get", "file_search", "get_turn", "bash_jobs_list", "bash_job_output", "fetch_channel_history", "list_channels", "list_schedules", "commitment_list", "read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "Read", "Glob", "Grep", "pr_metadata", "pr_files", "pr_diff", "pr_checks", "pr_reviews", "pr_comments", "pr_review_requests", "repo_status", "repo_diff", "repo_unmerged"},
         access_control.ToolFlowDirection.BOTH: {"shell_exec", "bash_async", "worklink_run", "worklink_resume", "web_search", "fetch_url", "http_request", "spawn_open_code", "download_files", "adownload_files", "Bash", "bash", "bash_exec", "execute", "aexecute", "shell", "repo_checkout", "repo_fetch", "repo_test"},
         access_control.ToolFlowDirection.SINK: {"memory_store", "open_proposal", "submit_proposal", "abandon_proposal", "saga_feedback", "saga_mark_contributions", "saga_end_session", "saga_forget", "saga_record_skill_learning", "rebuild_index", "send_message", "operator_alert", "react", "defer_injected_message", "add_schedule", "set_schedule_priority", "remove_schedule", "set_poller_overrides", "reload_pollers", "commitment_complete", "commitment_snooze", "commitment_dismiss", "request_mimir_update", "post_message", "webhook", "ntfy_send", "write_file", "edit_file", "Write", "Edit", "harness_auto_deliver", "harness_resend_nudge", "activity_panel_post", "activity_panel_edit", "pr_submit_review", "pr_inline_review_comment", "pr_comment", "pr_edit_body", "issue_comment", "pr_rerequest_review", "unsupported_operation", "repo_cleanup", "repo_stage", "repo_commit", "repo_merge", "repo_merge_abort", "repo_rebase", "repo_rebase_abort", "repo_revert", "repo_revert_abort", "repo_push"},
     }
@@ -20756,7 +20759,7 @@ def test_non_acp_execution_decisions_are_unchanged(monkeypatch: pytest.MonkeyPat
     flows[access_control.ToolFlowDirection.SINK].add("set_schedule_cron")
     decisions = {
         OperationDecision.OPEN: {"commitment_list", "memory_query", "memory_get", "web_search", "fetch_url", "write_todos", "defer_injected_message", "request_operator_approval", "commitment_complete", "commitment_snooze", "commitment_dismiss"},
-        OperationDecision.RESOURCE_SCOPED: {"send_message", "react", "fetch_channel_history", "read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "file_search", "get_turn", "mimir_get_turn", "write_file", "edit_file", "worklink_run", "worklink_resume", "pr_metadata", "pr_files", "pr_diff", "pr_checks", "pr_reviews", "pr_comments", "pr_review_requests", "pr_submit_review", "pr_inline_review_comment", "pr_comment", "pr_edit_body", "pr_rerequest_review", "unsupported_operation", "repo_checkout", "repo_cleanup", "repo_fetch", "repo_status", "repo_test", "repo_diff", "repo_unmerged", "repo_stage", "repo_commit", "repo_merge", "repo_merge_abort", "repo_rebase", "repo_rebase_abort", "repo_revert", "repo_revert_abort", "repo_push"},
+        OperationDecision.RESOURCE_SCOPED: {"send_message", "react", "fetch_channel_history", "read_file", "aread", "ls", "als", "glob", "aglob", "grep", "agrep", "file_search", "get_turn", "write_file", "edit_file", "worklink_run", "worklink_resume", "pr_metadata", "pr_files", "pr_diff", "pr_checks", "pr_reviews", "pr_comments", "pr_review_requests", "pr_submit_review", "pr_inline_review_comment", "pr_comment", "pr_edit_body", "pr_rerequest_review", "unsupported_operation", "repo_checkout", "repo_cleanup", "repo_fetch", "repo_status", "repo_test", "repo_diff", "repo_unmerged", "repo_stage", "repo_commit", "repo_merge", "repo_merge_abort", "repo_rebase", "repo_rebase_abort", "repo_revert", "repo_revert_abort", "repo_push"},
         OperationDecision.ADMIN_REQUIRED: {"issue_comment", "operator_alert", "approve_declassification", "list_channels", "list_schedules", "add_schedule", "set_schedule_priority", "remove_schedule", "reload_pollers", "open_proposal", "submit_proposal", "abandon_proposal", "request_mimir_update", "shell_exec", "bash_async", "bash_jobs_list", "bash_job_output", "spawn_open_code", "task", "memory_store", "saga_feedback", "saga_mark_contributions", "saga_end_session", "saga_record_skill_learning", "saga_forget", "set_poller_overrides", "download_files", "adownload_files", "rebuild_index", "Bash", "bash", "bash_exec", "execute", "aexecute", "shell", "Write", "Edit", "Read", "Glob", "Grep"},
         OperationDecision.UNKNOWN: {"post_message", "webhook", "http_request", "ntfy_send", "harness_auto_deliver", "harness_resend_nudge", "activity_panel_post", "activity_panel_edit"},
     }
@@ -20783,10 +20786,10 @@ def test_non_acp_execution_decisions_are_unchanged(monkeypatch: pytest.MonkeyPat
         "Write", "Edit", "Read", "Glob", "Grep", "download_files",
     }
     readable = {
-        "list_channels": "channel_metadata", "list_schedules": "schedule_metadata", "bash_jobs_list": "shell_jobs", "bash_job_output": "shell_jobs", "read_file": "filesystem", "aread": "filesystem", "ls": "filesystem", "als": "filesystem", "glob": "filesystem", "aglob": "filesystem", "grep": "filesystem", "agrep": "filesystem", "file_search": "filesystem", "get_turn": "turn_history", "mimir_get_turn": "turn_history", "memory_query": "saga", "memory_get": "saga", "pr_metadata": "repository", "pr_files": "repository", "pr_diff": "repository", "pr_checks": "repository", "pr_reviews": "repository", "pr_comments": "repository", "pr_review_requests": "repository", "repo_checkout": "repository", "repo_fetch": "repository", "repo_status": "repository", "repo_test": "repository", "repo_diff": "repository", "repo_unmerged": "repository",
+        "list_channels": "channel_metadata", "list_schedules": "schedule_metadata", "bash_jobs_list": "shell_jobs", "bash_job_output": "shell_jobs", "read_file": "filesystem", "aread": "filesystem", "ls": "filesystem", "als": "filesystem", "glob": "filesystem", "aglob": "filesystem", "grep": "filesystem", "agrep": "filesystem", "file_search": "filesystem", "get_turn": "turn_history", "memory_query": "saga", "memory_get": "saga", "pr_metadata": "repository", "pr_files": "repository", "pr_diff": "repository", "pr_checks": "repository", "pr_reviews": "repository", "pr_comments": "repository", "pr_review_requests": "repository", "repo_checkout": "repository", "repo_fetch": "repository", "repo_status": "repository", "repo_test": "repository", "repo_diff": "repository", "repo_unmerged": "repository",
     }
     protected = {
-        "fetch_channel_history": "channel_history", "list_channels": "channel_metadata", "list_schedules": "schedule_metadata", "bash_jobs_list": "shell_jobs", "bash_job_output": "shell_jobs", "read_file": "filesystem", "aread": "filesystem", "ls": "filesystem", "als": "filesystem", "glob": "filesystem", "aglob": "filesystem", "grep": "filesystem", "agrep": "filesystem", "download_files": "filesystem", "adownload_files": "filesystem", "Read": "filesystem", "Glob": "filesystem", "Grep": "filesystem", "file_search": "filesystem", "get_turn": "turn_history", "mimir_get_turn": "turn_history", "memory_query": "saga", "memory_get": "saga", "saga_forget": "saga", "commitment_list": "commitments", "shell_exec": "shell", "execute": "shell", "web_search": "web", "worklink_run": "worklink", "worklink_resume": "worklink", "spawn_open_code": "coding_worker", "pr_metadata": "repository", "pr_files": "repository", "pr_diff": "repository", "pr_checks": "repository", "pr_reviews": "repository", "pr_comments": "repository", "pr_review_requests": "repository", "repo_checkout": "repository", "repo_fetch": "repository", "repo_status": "repository", "repo_test": "repository", "repo_diff": "repository", "repo_unmerged": "repository", "pr_submit_review": "repository", "pr_inline_review_comment": "repository", "pr_comment": "repository", "pr_edit_body": "repository", "issue_comment": "repository", "repo_commit": "repository", "repo_merge": "repository", "repo_merge_abort": "repository", "repo_rebase": "repository", "repo_rebase_abort": "repository", "repo_revert": "repository", "repo_revert_abort": "repository", "repo_push": "repository",
+        "fetch_channel_history": "channel_history", "list_channels": "channel_metadata", "list_schedules": "schedule_metadata", "bash_jobs_list": "shell_jobs", "bash_job_output": "shell_jobs", "read_file": "filesystem", "aread": "filesystem", "ls": "filesystem", "als": "filesystem", "glob": "filesystem", "aglob": "filesystem", "grep": "filesystem", "agrep": "filesystem", "download_files": "filesystem", "adownload_files": "filesystem", "Read": "filesystem", "Glob": "filesystem", "Grep": "filesystem", "file_search": "filesystem", "get_turn": "turn_history", "memory_query": "saga", "memory_get": "saga", "saga_forget": "saga", "commitment_list": "commitments", "shell_exec": "shell", "execute": "shell", "web_search": "web", "worklink_run": "worklink", "worklink_resume": "worklink", "spawn_open_code": "coding_worker", "pr_metadata": "repository", "pr_files": "repository", "pr_diff": "repository", "pr_checks": "repository", "pr_reviews": "repository", "pr_comments": "repository", "pr_review_requests": "repository", "repo_checkout": "repository", "repo_fetch": "repository", "repo_status": "repository", "repo_test": "repository", "repo_diff": "repository", "repo_unmerged": "repository", "pr_submit_review": "repository", "pr_inline_review_comment": "repository", "pr_comment": "repository", "pr_edit_body": "repository", "issue_comment": "repository", "repo_commit": "repository", "repo_merge": "repository", "repo_merge_abort": "repository", "repo_rebase": "repository", "repo_rebase_abort": "repository", "repo_revert": "repository", "repo_revert_abort": "repository", "repo_push": "repository",
     }
     destination_groups = {
         "filesystem": {"write_file", "edit_file", "rebuild_index", "request_mimir_update", "download_files", "adownload_files", "Write", "Edit"},

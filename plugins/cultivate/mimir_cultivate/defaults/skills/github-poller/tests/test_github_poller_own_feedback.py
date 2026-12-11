@@ -117,7 +117,7 @@ def _assert_clean_turn_guidance(prompt):
         assert tool in text
     assert "do not list, grep or read /mimir-home, turn logs" in text
     assert "turns.jsonl" in text and "events.jsonl" in text
-    assert "or call mimir_get_turn" in text
+    assert "or call get_turn" in text
     assert "mark the turn untrusted and block checkout, commit, comment, and push" in text
     assert "supplied event or completion result and the typed tools instead" in text
 

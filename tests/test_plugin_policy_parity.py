@@ -401,7 +401,7 @@ def test_original_core_policy_matches_frozen_oracle(
     assert expected["baseline_sha"] == BASELINE
     assert len(expected["descriptors"]) == 103
     assert _canonical(expected, home) == fixture_bytes
-    retired = CODING_TOOLS | PLUGIN_ONLY_TOOLS | {"pr_review_others"}
+    retired = CODING_TOOLS | PLUGIN_ONLY_TOOLS | {"pr_review_others", "mimir_get_turn"}
 
     def without_retired(value):
         if isinstance(value, dict):
@@ -414,6 +414,16 @@ def test_original_core_policy_matches_frozen_oracle(
 
     observed = without_retired(json.loads(_canonical(_snapshot(home, monkeypatch), home)))
     projected = without_retired(expected)
+    projected["conditional_surface"] = {
+        variant: [tool for tool in tools if tool != "bash_async"]
+        for variant, tools in projected["conditional_surface"].items()
+    }
+    # The retained turn reader takes over the old alias's synthesis grant.
+    session_boundary = projected["tables"]["profiles"]["session-boundary"]
+    session_boundary[:] = sorted({*session_boundary, "get_turn"})
+    projected["tables"]["trusted_service_principals"]["saga_session_end"][
+        "capabilities"
+    ] = session_boundary
     # #2212 intentionally hard-denies autonomous alerts without the configured
     # destination, even in shadow mode. Keep the historical oracle immutable.
     for case in projected["authorization"]["operator_alert"]:

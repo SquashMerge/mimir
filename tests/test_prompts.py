@@ -1058,11 +1058,13 @@ def test_turn_prompt_renders_shell_contract_and_declared_commands_only_for_shell
     shell_prompt = build_turn_prompt(
         event,
         trigger_authority_profile="feed",
-        trigger_capabilities=("read_file", "shell_exec"),
+        trigger_capabilities=("read_file", "shell_exec", "bash_async"),
         trigger_shell_commands=("social-cli", "stat"),
     )
 
     assert "Shell call contract (shape only, not a grant)" in shell_prompt
+    assert '``shell_exec(mode="async")``' in shell_prompt
+    assert "``bash_async``" not in shell_prompt
     for refused_shape in (
         "no pipes",
         "redirects",

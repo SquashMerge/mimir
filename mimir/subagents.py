@@ -9,6 +9,8 @@ from typing import Any, Literal
 from deepagents.middleware.filesystem import FilesystemPermission
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
+
+from .tools.todo_list import TurnTodoListMiddleware
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mimir.structured_output_retry import StructuredOutputRetryMiddleware
@@ -191,7 +193,9 @@ def readonly_filesystem_permissions() -> list[FilesystemPermission]:
     return [FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")]
 
 
-def build_mimir_subagents(*, home: Path | None = None, policy: Any = None) -> list[dict]:
+def build_mimir_subagents(
+    *, home: Path | None = None, policy: Any = None, background_write_todos: bool = False,
+) -> list[dict]:
     """Build explicit Mimir subagent specs for ``create_deep_agent``.
 
     Both child agents explicitly carry the authorization/budget gate because
@@ -207,7 +211,7 @@ def build_mimir_subagents(*, home: Path | None = None, policy: Any = None) -> li
         {
             **GENERAL_PURPOSE_SUBAGENT,
             "middleware": [
-                TodoListMiddleware(),
+                TurnTodoListMiddleware(enable_background=background_write_todos),
                 IterationGateMiddleware(),
                 ServiceToolSurfaceMiddleware(policy),
                 BudgetGateMiddleware(policy),

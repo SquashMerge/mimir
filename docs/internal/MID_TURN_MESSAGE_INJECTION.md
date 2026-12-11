@@ -240,7 +240,7 @@ return await self._normal_enqueue(event)
   observability / session / audit surfaces do **not** pick it up automatically:
   - `extract_turn_events()` ignores `HumanMessage`s — the injected text never
     reaches `events` / `output`.
-  - `TurnRecord.input` is the original `turn_prompt`; `mimir_get_turn` (the
+  - `TurnRecord.input` is the original `turn_prompt`; `get_turn` (the
     synthesis-visible turn reader, `tools/extra.py:226`) **strips `input`**; and
     `_turn_summary_lines()` (`templates.py:379`) renders only output / tool /
     atom metadata.
@@ -251,7 +251,7 @@ return await self._normal_enqueue(event)
   So the implementation MUST explicitly thread `injected_inputs` through:
   (a) `run_turn` populating it (from the drained queue / what the middleware
   folded); (b) `turn_logger` serialization; (c) a **synthesis-visible** summary —
-  `_turn_summary_lines()` and/or the `mimir_get_turn` projection — so session-end
+  `_turn_summary_lines()` and/or the `get_turn` projection — so session-end
   synthesis + commitments actually see the injected input; (d) the turn-viewer
   markers; (e) the inject path calling `_append_inbound_to_buffer(event)` so
   chat-history / Recent-activity record the message. Without (a)–(e) the model
@@ -355,7 +355,7 @@ return await self._normal_enqueue(event)
    populates `injected_inputs` (rendered with `render_injected_message`, bounded
    by `truncate_input`); `turn_logger` serializes it for free (`asdict`); the
    synthesis-visible summary (`_turn_summary_lines` adds an "injected mid-turn
-   (N)" line; `mimir_get_turn` keeps the field — it's *not* in the strip list);
+   (N)" line; `get_turn` keeps the field — it's *not* in the strip list);
    the turn viewer surfaces it; and folded messages are recorded in the
    chat-history buffer.
    - To capture what was folded, `_Inflight` gained a `folded` list that `_drain`
@@ -421,7 +421,7 @@ return await self._normal_enqueue(event)
   `HumanMessage`, one `turn_id`, `injected_inputs` populated, cost rolled up.
 - **Durable surfaces** (guards finding #3) — after an injected turn: the injected
   text appears in the synthesis-visible summary (`_turn_summary_lines` /
-  `mimir_get_turn`), and a `chat_history.jsonl` entry exists for the injected
+  `get_turn`), and a `chat_history.jsonl` entry exists for the injected
   message. (A pre-fix version of these would pass the model-sees-it integration
   test but fail these — the exact gap mimir's review caught.)
 - **Regression** — feature off (default) → behavior byte-identical to today

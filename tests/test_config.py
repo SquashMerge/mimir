@@ -456,6 +456,17 @@ class TestConfigFromEnv:
         assert cfg.chat_skills_enabled is False
         assert cfg.chat_skill_allowlist == ()
 
+    def test_background_write_todos_defaults_off_and_can_be_enabled(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._base(monkeypatch)
+        monkeypatch.delenv("MIMIR_BACKGROUND_WRITE_TODOS", raising=False)
+        from mimir.config import Config
+
+        assert Config.from_env().background_write_todos is False
+        monkeypatch.setenv("MIMIR_BACKGROUND_WRITE_TODOS", "true")
+        assert Config.from_env().background_write_todos is True
+
     def test_chat_skill_allowlist_from_env_is_normalized(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._base(monkeypatch)
         monkeypatch.setenv("MIMIR_CHAT_SKILLS_ENABLED", "true")

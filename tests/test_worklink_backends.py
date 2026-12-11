@@ -209,7 +209,6 @@ defaults:
     assert defaults.epic_branch_prefix == "epic/"
     assert defaults.max_review_retries == 3
     assert defaults.max_claim_attempts == 3
-    assert defaults.reviewer_backend == "opencode"
     assert defaults.tiered_review.multi_vote_reviewer_count == 3
     assert "**/migrations/**" in defaults.tiered_review.high_risk_scope_patterns
     assert "**/*secret*" in defaults.tiered_review.high_risk_scope_patterns
@@ -217,7 +216,6 @@ defaults:
     assert "generated-code" in defaults.tiered_review.high_risk_labels
     assert "*.lock" in defaults.tiered_review.high_risk_scope_patterns
     assert all("mimir/" not in pattern for pattern in defaults.tiered_review.high_risk_scope_patterns)
-    assert WorklinkDefaults(backend="opencode").reviewer_backend == "opencode"
     assert WORKLINK_MERGED_LABEL == "worklink:merged"
 
 
@@ -289,7 +287,6 @@ defaults:
   epic_branch_prefix: stacked/
   max_review_retries: 5
   max_claim_attempts: 10
-  reviewer_backend: feature_factory
   tiered_review:
     high_risk_scope_patterns:
       - "**/security/**"
@@ -307,7 +304,6 @@ defaults:
     assert defaults.epic_branch_prefix == "stacked/"
     assert defaults.max_review_retries == 5
     assert defaults.max_claim_attempts == 10
-    assert defaults.reviewer_backend == "feature_factory"
     assert defaults.tiered_review == TieredReviewConfig(
         high_risk_scope_patterns=("**/security/**", "**/migrations/prod/**"),
         high_risk_labels=("risk:high", "production-data"),

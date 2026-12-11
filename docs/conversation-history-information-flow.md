@@ -70,7 +70,7 @@ final cleanup has closed that context; this is not process isolation for already
 open descriptors.
 
 For other persistent content (including turn logs and Worklink run logs),
-`shell_exec` and `bash_async` classify output as untrusted **active_ingest**
+Sync and async shell execution classify output as untrusted **active_ingest**
 when raw command text names `turns.jsonl`, `events.jsonl`, `chat_history.jsonl`,
 `triage-dropped.jsonl`, `conversation_history`, `logs/` or `messages/` as a path
 component (including leading `/logs` and `/messages`), or `worklink-ready-queue`.

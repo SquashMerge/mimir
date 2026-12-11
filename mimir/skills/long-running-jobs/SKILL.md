@@ -9,7 +9,7 @@ description: Run shell commands in the background with output capture and comple
 
 **Tool availability:** Run these shell recipes only when a shell execution tool
 (such as `shell_exec`) is present in the current turn's tool list; use its actual
-name and schema. The same check applies to `bash_async`, output inspection,
+name and schema. The same check applies to `shell_exec` in async mode, output inspection,
 `send_message`, and any saga writes. Service turns, including callback turns,
 can lack tools. If a required tool is absent, state the limitation; do not invent
 alternate tools or claim execution. These recipes do not bypass existing admin
@@ -64,7 +64,7 @@ grep "EXIT_CODE=" /path/to/output.log
 ```
 
 Budget rule: poll sparingly. One or two progress checks are enough inside
-the same turn; after that, rely on the completion callback / `bash_async`
+the same turn; after that, rely on the completion callback / async shell
 wake-up unless the immediate result is required for a mandatory side
 effect. Do not spend the last tool calls repeatedly tailing a healthy job
 when you still need to submit a PR review, comment on a PR/Chainlink, push,

@@ -159,7 +159,7 @@ def test_synthesis_capabilities_are_exactly_session_boundary_tools() -> None:
     service = get_service_principal("saga_session_end")
     assert service is not None
     assert set(service.capabilities) == {
-        "memory_get", "mimir_get_turn", "saga_feedback", "saga_end_session",
+        "memory_get", "get_turn", "saga_feedback", "saga_end_session",
         "write_file",
     }
 
