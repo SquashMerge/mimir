@@ -20,8 +20,10 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -130,31 +132,57 @@ def test_dotenv_keys_do_not_survive_into_the_next_test():
     )
 
 
-def test_update_approval_teardown_does_not_leak_home_to_shell_tests(tmp_path: Path):
-    """Run the approval cases first on one worker, then their leak consumers.
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown():
+    """Check the shell home after fixtures unwind in the nested approval run."""
+    from mimir.tools.extra import _effective_shell_cwd
 
-    xdist can otherwise put the producer and consumers on different workers,
-    hiding the build-agent-before-setenv teardown regression.
-    """
+    yield
+    home = os.environ.get("MIMIR_HOME")
+    assert home is None, f"approval teardown left MIMIR_HOME={home!r}"
+    assert _effective_shell_cwd() is None, "shell cwd survived the approval test"
+
+
+def test_update_approval_teardown_does_not_leak_home_to_shell_tests(tmp_path: Path):
+    """Observe the shell environment inside the worker that ran the approval cases."""
     from tests.nested_pytest import pytest_command
 
+    # Leave room for cold pytest imports on loaded hosts and report captured
+    # output before the outer test's 300s ceiling.
+    child_hang_guard_seconds = 240
     root = Path(__file__).resolve().parents[1]
-    result = subprocess.run(
-        pytest_command(
-            tmp_path, "-q", "-n", "0", "-p", "no:randomly",
-            "tests/test_agent.py::test_update_reply_after_requesting_turn_ends_never_invokes_model",
-            "tests/test_github_review_guard.py",
-            "tests/test_budget_gate_and_alias.py",
-            "tests/test_operator_alert.py",
-            "tests/test_outbound_privacy.py",
-        ),
-        cwd=root, capture_output=True, text=True, check=False, timeout=120,
+    # Register this module as a plugin only in the child. Its teardown hook
+    # observes each approval case before any later test could change the home.
+    command = pytest_command(
+        tmp_path, "-v", "-n", "0", "-p", "no:randomly",
+        "-p", "tests.test_env_isolation",
+        "tests/test_agent.py::test_update_reply_after_requesting_turn_ends_never_invokes_model",
+    )
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            command, cwd=root, capture_output=True, text=True, check=False,
+            timeout=child_hang_guard_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+        pytest.fail(
+            f"approval teardown child timed out after {time.monotonic() - started:.2f}s "
+            f"(hang guard: {child_hang_guard_seconds}s)\n"
+            f"stdout so far:\n{stdout or '(empty)'}\nstderr so far:\n{stderr or '(empty)'}",
+            pytrace=False,
+        )
+    details = (
+        f"child pytest exited {result.returncode} after {time.monotonic() - started:.2f}s\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
     assert result.returncode == 0, (
-        "approval teardown leaked MIMIR_HOME or an affected regression failed:\n"
-        + result.stdout + result.stderr
+        f"approval teardown leaked MIMIR_HOME or an affected regression failed:\n{details}"
     )
-    assert "passed" in result.stdout, "child pytest did not report executed tests"
+    assert re.search(r"\b[1-9]\d* passed\b", result.stdout), (
+        f"child pytest did not report executed tests:\n{details}"
+    )
 
 
 # ── 2. no enforcement-keyed skips ────────────────────────────────────

@@ -17,6 +17,7 @@ import tomllib
 from pathlib import Path
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
@@ -24,6 +25,7 @@ import pytest
 import yaml
 
 from mimir_cultivate import setup as installer
+from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
 
 
 SHA = "a" * 40
@@ -2893,18 +2895,32 @@ def test_subscription_fresh_setup_requires_login_before_start(setup_environment,
     with pytest.raises(installer.SetupError, match=re.escape(command)):
         invoke()
     _fixture_codex_login(deploy)
-    diagnostic_probe = ('import faulthandler\nfaulthandler.dump_traceback_later(8)\n'
-                        + installer._CODEX_LOGIN_PROBE)
-    with subprocess.Popen([sys.executable, '-c', diagnostic_probe],
-                          env={**os.environ, 'CODEX_HOME': str(deploy / 'codex')},
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as probe:
+    diagnostic_probe = (
+        'import faulthandler\n'
+        f'faulthandler.dump_traceback_later({SUBPROCESS_HANG_GUARD_SECONDS / 2})\n'
+        + installer._CODEX_LOGIN_PROBE
+    )
+    started = time.monotonic()
+    with subprocess.Popen(
+        [sys.executable, '-c', diagnostic_probe],
+        env={**os.environ, 'CODEX_HOME': str(deploy / 'codex')},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as probe:
         try:
-            output, errors = probe.communicate(timeout=10)
+            stdout, stderr = probe.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
         except subprocess.TimeoutExpired:
             probe.kill()
-            output, errors = probe.communicate()
-            pytest.fail('login probe timed out: ' + errors)
-    assert probe.returncode == 0 and output.strip() == 'ok', errors
+            stdout, stderr = probe.communicate()
+            pytest.fail(
+                f'login probe timed out after {time.monotonic() - started:.2f}s '
+                f'(hang guard: {SUBPROCESS_HANG_GUARD_SECONDS}s)\n'
+                f"stdout so far:\n{stdout or '(empty)'}\nstderr so far:\n{stderr or '(empty)'}",
+                pytrace=False,
+            )
+    assert probe.returncode == 0 and stdout.strip() == 'ok', (
+        f'login probe exited {probe.returncode} after {time.monotonic() - started:.2f}s\n'
+        f'stdout:\n{stdout}\nstderr:\n{stderr}'
+    )
     invoke()
     assert state['running'] and state['verified']
     assert 'OPENAI_API_KEY=' not in (deploy / 'compose.env').read_text()

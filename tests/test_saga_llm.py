@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -360,20 +361,43 @@ async def test_broken_transport_is_not_reused(claude, stage):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_cleanup", [False, True])
 async def test_discard_restores_capacity_even_when_close_hangs(claude, cancel_cleanup):
-    assert await call() == "reply"
+    started = time.monotonic()
+    reply = await call(timeout=HANG_GUARD_SECONDS)
+    assert reply == "reply", f"pool warmup returned {reply!r} after {time.monotonic() - started:.2f}s"
     runner = await claude.pool.acquire()
     claude.stage = "disconnect"
-    task = asyncio.create_task(claude.pool.discard(runner, timeout=0.02))
-    await asyncio.wait_for(claude.entered.wait(), HANG_GUARD_SECONDS)
-    if cancel_cleanup:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    else:
-        # Must honour discard's 0.02s timeout, not a 20s/30s fallback.
-        await asyncio.wait_for(task, 2.0)
-    assert claude.pool.size == 0
-    assert claude.pool._idle == []
-    claude.stage = None
-    assert await call() == "reply"
-    await claude.pool.aclose()
+    # Only the timeout case should have a deadline competing with disconnect.
+    timeout = float("inf") if cancel_cleanup else 0.02
+    task = asyncio.create_task(claude.pool.discard(runner, timeout=timeout))
+
+    def details():
+        return (
+            f"after {time.monotonic() - started:.2f}s: disconnect entered={claude.entered.is_set()}, "
+            f"discard={task!r}, pool size={claude.pool.size}, idle={claude.pool._idle!r}"
+        )
+
+    try:
+        await asyncio.wait_for(claude.entered.wait(), HANG_GUARD_SECONDS)
+        if cancel_cleanup:
+            assert task.cancel(), f"discard already finished {details()}"
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
+                outcome, = await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled(), (
+                f"discard returned {outcome!r} instead of propagating cancellation {details()}"
+            )
+        else:
+            # Must honour discard's 0.02s timeout, not a 20s/30s fallback.
+            await asyncio.wait_for(task, 2.0)
+        assert claude.pool.size == 0, details()
+        assert claude.pool._idle == [], details()
+        claude.stage = None
+        reply = await call(timeout=HANG_GUARD_SECONDS)
+        assert reply == "reply", f"replacement returned {reply!r} {details()}"
+    except TimeoutError as exc:
+        pytest.fail(f"timed out {details()}: {exc}", pytrace=False)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        claude.stage = None
+        await claude.pool.aclose()
