@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from github_poller_test_support import poller
 NOW = datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)
 HEAD = "a" * 40
 BASE = "b" * 40
+NEXT_BASE = "c" * 40
 
 
 def _pr(*, mergeable: bool | None, number: int = 42) -> dict:
@@ -36,9 +38,10 @@ def _pr(*, mergeable: bool | None, number: int = 42) -> dict:
 def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
                listed_author="mimir-bot", detail_author="mimir-bot",
                base_tip=BASE, recorded_base=BASE, base_ref="main", protection="classic",
-               classic_visibility="visible"):
-    listed = _pr(mergeable=None)
-    detail = _pr(mergeable=mergeable)
+               classic_visibility="visible", snapshot=None):
+    detail = _pr(mergeable=mergeable) if snapshot is None else {**snapshot, "mergeable": mergeable}
+    number = detail["number"]
+    listed = _pr(mergeable=None, number=number)
     listed["user"]["login"] = listed_author
     detail["user"]["login"] = detail_author
     detail["base"] = {"sha": recorded_base, "ref": base_ref}
@@ -46,9 +49,9 @@ def _patch_api(monkeypatch, *, mergeable, behind, reviews=None,
     def fake_api(endpoint: str, token: str):
         if "/git/ref/heads/" in endpoint:
             return {"ref": f"refs/heads/{base_ref}", "object": {"type": "commit", "sha": base_tip}}
-        if endpoint.endswith("/pulls/42/reviews"):
+        if endpoint.endswith(f"/pulls/{number}/reviews"):
             return reviews or []
-        if endpoint.endswith("/pulls/42"):
+        if endpoint.endswith(f"/pulls/{number}"):
             return detail
         if "/compare/" in endpoint:
             return {"behind_by": behind}
@@ -269,6 +272,324 @@ def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypa
     assert "do not merge" in event["prompt"]
 
 
+def _completed_turn(item, now, *, refusals=None):
+    binding = {
+        "tool": "repo_merge", "boundary": "repo_merge_base_binding",
+        "reason": "base_advanced_since_event", "repo": item["repo"],
+        "number": str(item["number"]), "head_sha": item["head_sha"],
+        "base_ref": item["base_ref"], "base_sha": item["base_sha"], "author": item["author"],
+    }
+    return {
+        "type": "turn_completed", "channel_id": "poller:github-activity",
+        "turn_id": str(now.timestamp()), "timestamp": now.isoformat(), "items": [item],
+        "attempt_disposition": "charge", "remediation_effects": ["pr_comment"],
+        "hard_refusals": [binding] if refusals is None else refusals(binding),
+    }
+
+
+@pytest.fixture
+def mergeability_ticks(tmp_path, monkeypatch, events):
+    home = tmp_path / "home"
+    log = home / "logs" / "events.jsonl"
+    log.parent.mkdir(parents=True)
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("GITHUB_REPOS", "o/r")
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "mimir-bot")
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(poller, "CURSOR_FILE", tmp_path / "state" / "cursor.json")
+    monkeypatch.setattr(poller, "_resolve_token", lambda: "token")
+    for name, result in (
+        ("_check_issues", 0), ("_collect_issue_comment_context", ([], {})),
+        ("_check_prs", 0), ("_check_pr_review_comments", 0), ("_check_pr_reviews", 0),
+        ("_check_pr_pushes", (0, {}, {})), ("_check_issue_comments", 0),
+        ("_check_own_changes_requested", (0, {})), ("_check_pr_ci_failures", (0, {})),
+    ):
+        monkeypatch.setattr(poller, name, lambda *a, _result=result, **kw: _result)
+
+    def tick(now, *, base_tip=BASE, mergeable=False, **api_options):
+        monkeypatch.setattr(poller, "_utc_now_iso", lambda: now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        monkeypatch.setattr(poller, "_PROCESS_START", poller.time.monotonic())
+        _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip=base_tip, **api_options)
+        events.clear()
+        poller.main()
+        return list(events)
+
+    def complete(record):
+        with log.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    return tick, complete
+
+
+@pytest.mark.parametrize("mergeable", [False, True])
+def test_base_advance_reemits_one_fresh_bound_turn_on_next_tick(mergeability_ticks, mergeable):
+    tick, complete = mergeability_ticks
+    [original] = tick(NOW, mergeable=mergeable)
+    complete(_completed_turn(original, NOW + timedelta(minutes=1)))
+
+    # Still the same head, and GitHub's recorded PR base remains BASE.
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, mergeable=mergeable)
+    assert retry["base_sha"] == NEXT_BASE
+    for key in ("repo", "number", "event_type", "head_sha", "base_ref", "head_repo", "author"):
+        assert retry[key] == original[key]
+    assert "retained unpublished merge candidate" in retry["prompt"]
+    # Neither the same tip nor a subsequent movement without a new refusal
+    # consumes the same outcome again.
+    assert tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, mergeable=mergeable) == []
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, mergeable=mergeable) == []
+
+
+def test_three_base_advance_refusals_back_off_with_one_operator_note(mergeability_ticks):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW)
+    for minutes, base_tip in [(1, NEXT_BASE), (16, "d" * 40)]:
+        complete(_completed_turn(event, NOW + timedelta(minutes=minutes)))
+        [event] = tick(NOW + timedelta(minutes=minutes + 14), base_tip=base_tip)
+        assert event["base_sha"] == base_tip
+        assert event["event_type"] == "pr_mergeability_conflicting"
+
+    complete(_completed_turn(event, NOW + timedelta(minutes=31)))
+    [note] = tick(NOW + timedelta(minutes=45), base_tip="e" * 40)
+    assert note["signal"] == "pr_mergeability_base_advanced_gave_up"
+    assert note["attempts"] == 3
+    assert "prompt" not in note
+    assert tick(NOW + timedelta(minutes=60), base_tip="f" * 40) == []
+    [ordinary] = tick(NOW + timedelta(minutes=105), base_tip="f" * 40)
+    assert ordinary["event_type"] == "pr_mergeability_conflicting"
+    assert ordinary["base_sha"] == "f" * 40
+
+
+def test_non_refused_turn_breaks_base_advance_streak(mergeability_ticks):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW)
+    for minutes, base_tip in [(1, NEXT_BASE), (16, "d" * 40)]:
+        complete(_completed_turn(event, NOW + timedelta(minutes=minutes)))
+        [event] = tick(NOW + timedelta(minutes=minutes + 14), base_tip=base_tip)
+    complete(_completed_turn(event, NOW + timedelta(minutes=31), refusals=lambda _: []))
+    complete(_completed_turn(event, NOW + timedelta(minutes=32)))
+    [retry] = tick(NOW + timedelta(minutes=45), base_tip="e" * 40)
+    assert retry["event_type"] == "pr_mergeability_conflicting"
+    assert retry["base_sha"] == "e" * 40
+
+
+@pytest.mark.parametrize("refusals", [
+    lambda typed: [{**typed, "reason": "base_history_rewritten"}],
+    lambda typed: [{**typed, "tool": "repo_rebase"}],
+    lambda typed: [{"reason": "base_advanced_since_event [copied into error text]"}],
+    lambda typed: [typed, {"reason": "another_boundary_denial"}],
+    lambda typed: [{**typed, "repo": "other/repo"}],
+    lambda typed: [{**typed, "number": "43"}],
+    lambda typed: [{**typed, "author": "another-bot"}],
+    lambda typed: [{**typed, "head_sha": "9" * 40}],
+    lambda typed: [{**typed, "base_ref": "other-branch"}],
+    lambda typed: [{**typed, "base_sha": NEXT_BASE}],
+], ids=[
+    "rewrite", "rebase", "text-only", "mixed", "other-repo", "other-pr", "other-owner",
+    "other-head", "other-base-ref", "other-bound-base",
+])
+def test_other_refusals_do_not_trigger_base_advance_retry(mergeability_ticks, refusals):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1), refusals=refusals))
+    assert tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE) == []
+
+
+def test_base_advance_waits_for_a_different_verified_tip(mergeability_ticks):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1)))
+    assert tick(NOW + timedelta(minutes=15)) == []
+    [retry] = tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE)
+    assert retry["base_sha"] == NEXT_BASE
+
+
+@pytest.mark.parametrize("exempt", [True, False])
+def test_failed_turn_only_retries_when_framework_classifies_it_as_a_refusal(
+    mergeability_ticks, exempt,
+):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW)
+    complete({
+        **_completed_turn(event, NOW + timedelta(minutes=1)),
+        "type": "turn_failed",
+        "attempt_disposition": "exempt_hard_refusal" if exempt else "charge",
+    })
+    assert len(tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE)) == int(exempt)
+
+
+def _record_worklink_publication(home, pr):
+    evidence = home / "state/worklink/evidence" / f"{pr['number']}-1.json"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_text(json.dumps({
+        "pr_url": pr["html_url"], "branch": pr["head"]["ref"], "head_sha": pr["head"]["sha"],
+    }))
+    return evidence
+
+
+@pytest.mark.parametrize(("prior_verdict", "live_verdict", "eligible"), [
+    (True, True, True), (True, False, True), (True, None, True), (None, None, True),
+    (True, True, False),
+])
+def test_base_advance_rechecks_the_same_worklink_author_trust(
+    mergeability_ticks, monkeypatch, tmp_path, prior_verdict, live_verdict, eligible,
+):
+    tick, complete = mergeability_ticks
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+    author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
+    evidence = _record_worklink_publication(tmp_path / "home", _pr(mergeable=False))
+    [event] = tick(NOW, **author)
+    assert event["pr_author_is_trusted"] is True
+    complete(_completed_turn(
+        {**event, "pr_author_is_trusted": prior_verdict}, NOW + timedelta(minutes=1),
+    ))
+    if not eligible:
+        evidence.unlink()
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *a, **kw: (live_verdict, None))
+    retried = [
+        item for item in tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
+        if "prompt" in item
+    ]
+    if eligible and live_verdict is True:
+        [retry] = retried
+        assert retry["author"] == event["author"]
+        assert retry["pr_author_is_trusted"] is True
+    else:
+        assert retried == []
+
+
+def test_consumed_base_advance_refusal_survives_ownership_gap(
+    mergeability_ticks, monkeypatch, tmp_path,
+):
+    tick, complete = mergeability_ticks
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
+    author = dict(listed_author="worklink-bot", detail_author="worklink-bot")
+    pr = _pr(mergeable=False)
+    evidence = _record_worklink_publication(tmp_path / "home", pr)
+    [event] = tick(NOW, **author)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1)))
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, **author)
+    assert retry["base_sha"] == NEXT_BASE
+
+    evidence.unlink()
+    [notice] = tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, **author)
+    assert notice["signal"] == "pr_remediation_skipped_not_owned"
+    _record_worklink_publication(tmp_path / "home", pr)
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, **author) == []
+
+
+@pytest.mark.parametrize("case", [
+    "advanced", "worklink_author", "rewritten", "unverified", "other_poller", "other_trigger",
+])
+def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
+    tmp_path, monkeypatch, mergeability_ticks, repository_policy, case,
+):
+    from mimir._context import reset_current_turn, set_current_turn
+    from mimir.models import TurnContext
+    from mimir_cultivate import repository
+    from tests.lease_attestation_helper import assert_lease_attested
+    from tests.test_repo_tools import _git, _lineage_turn, _repo_scope_and_state
+
+    tick, complete = mergeability_ticks
+    worklink_author = "worklink-bot" if case == "worklink_author" else None
+    mergeable = worklink_author is None
+    event_type = "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
+    origin, source, scope, state = _repo_scope_and_state(
+        tmp_path, event_type=event_type, advance_base=True, pull_request_author=worklink_author,
+    )
+    monkeypatch.setenv("GITHUB_REPOS", scope.canonical_repo)
+    pr = _pr(mergeable=mergeable, number=scope.pr_number)
+    pr["html_url"] = f"https://github.com/{scope.canonical_repo}/pull/{scope.pr_number}"
+    pr["head"] = {
+        "sha": scope.observed_head_sha, "ref": scope.head_ref,
+        "repo": {"full_name": scope.canonical_repo},
+    }
+    author = worklink_author or scope.principal
+    if worklink_author:
+        monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", worklink_author)
+        _record_worklink_publication(tmp_path / "home", pr)
+    snapshot = dict(mergeable=mergeable, snapshot=pr, listed_author=author, detail_author=author)
+    [event] = tick(NOW, base_tip=scope.observed_base_sha, **snapshot)
+    auth = _lineage_turn(scope, state)
+    tools = repository.RepoGitTools(state, auth_context=auth)
+    assert tools.execute(repository.GitMerge()).ok
+    held = state.checkout_lease
+    unpublished = held.head_sha
+    assert _git(held.path, "rev-parse", "HEAD^2") == scope.observed_base_sha
+
+    # The first attempt left a locally committed merge. When it tries to merge
+    # again after main moves, the bound-base refusal must not drop that work.
+    if case == "rewritten":
+        _git(source, "checkout", "-q", "--detach", "main^")
+    (source / "sibling.txt").write_text("another base change\n")
+    _git(source, "add", "sibling.txt")
+    _git(source, "commit", "-qm", "move base")
+    _git(source, "push", "-q", *(["--force"] if case == "rewritten" else []), "origin", "HEAD:main")
+    live_base = _git(origin, "rev-parse", "refs/heads/main")
+
+    if case == "unverified":
+        run = tools._runner
+
+        def runner(argv, **kwargs):
+            if argv[-4:] == ("merge-base", "--is-ancestor", scope.observed_base_sha, live_base):
+                return repository.GitProcessResult(128)
+            return run(argv, **kwargs)
+
+        tools._runner = runner
+    channel = "poller:other" if case == "other_poller" else "poller:github-activity"
+    trigger = "user_message" if case == "other_trigger" else "poller"
+    turn = TurnContext("refused-turn", channel, trigger, channel, 0)
+    token = set_current_turn(turn)
+    try:
+        with pytest.raises(repository.GitRefusal) as refusal:
+            tools.execute(repository.GitMerge())
+    finally:
+        reset_current_turn(token)
+    assert _git(held.path, "rev-parse", "HEAD") == unpublished
+    record = _completed_turn(
+        event, NOW + timedelta(minutes=1), refusals=lambda _: turn.hard_boundary_denials,
+    )
+    complete(record)
+    expected_code = {
+        "rewritten": "base_history_rewritten", "unverified": "unverified_base",
+    }.get(case, "base_advanced_since_event")
+    assert refusal.value.code == expected_code
+    if case not in {"advanced", "worklink_author"}:
+        assert not turn.hard_boundary_denials
+        assert held.explicit_restore_head is None
+        return
+    repository.cleanup_deferred_pr_checkouts(auth)
+    assert held.path.exists()
+    assert repository.list_pr_lease_recovery(held.lease_root) == []
+
+    [fresh_event] = tick(NOW + timedelta(minutes=15), base_tip=live_base, **snapshot)
+    assert fresh_event["author"] == event["author"] == author
+    assert fresh_event.get("pr_author_is_trusted") == event.get("pr_author_is_trusted")
+    fresh_scope = replace(scope, observed_base_sha=fresh_event["base_sha"])
+    fresh_state = repository.RepoReviewState(fresh_scope)
+    fresh_auth = _lineage_turn(fresh_scope, fresh_state)
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda scope: scope.observed_head_sha)
+    lease, candidates = repository.acquire_pr_checkout_lease(
+        fresh_scope, owner=fresh_scope.principal, lease_root=held.lease_root,
+        review_state=fresh_state,
+        attest_resume=lambda lease: assert_lease_attested(fresh_auth, fresh_scope, lease),
+    )
+    assert candidates == (unpublished,)
+    assert _git(lease.path, "rev-parse", "HEAD") == unpublished
+    assert repository.RepoGitTools(fresh_state, auth_context=fresh_auth).execute(repository.GitMerge()).ok
+    assert _git(lease.path, "rev-parse", "HEAD^1") == unpublished
+    assert _git(lease.path, "rev-parse", "HEAD^2") == live_base
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+
+@pytest.fixture
+def repository_policy():
+    from mimir.plugins.core import policy_scope
+    from mimir.plugins.manager import load_plugins
+
+    with policy_scope(load_plugins(enable="cultivate").policy):
+        yield
+
+
 def test_current_pr_is_noop_and_consumes_no_cycle_budget(monkeypatch, events):
     _patch_api(monkeypatch, mergeable=True, behind=0)
     budget = [1]
@@ -400,11 +721,7 @@ def test_conflict_ineligible_live_author_has_no_resolution_authority(monkeypatch
 def test_conflict_verified_worklink_publication_is_eligible(monkeypatch, tmp_path, events):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "worklink-bot")
-    evidence = tmp_path / "state/worklink/evidence/42-1.json"
-    evidence.parent.mkdir(parents=True)
-    evidence.write_text(json.dumps({
-        "pr_url": "https://github.com/o/r/pull/42", "branch": "worklink/42", "head_sha": "c" * 40,
-    }))
+    _record_worklink_publication(tmp_path, _pr(mergeable=False))
     _patch_api(monkeypatch, mergeable=False, behind=2,
                listed_author="worklink-bot", detail_author="worklink-bot")
     count, _ = poller._check_own_mergeability("o/r", "tok", "mimir-bot", {}, now=NOW)
