@@ -2414,5 +2414,32 @@
       "tests/test_github_poller_worklink_ownership.py": "d77e1a3f3e0c568bdc43b8dcbaba5e0713a94c428fceaa5b5d71a5abd82b7462",
       "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
     }
+  },
+  "2414-live-base-remediation": {
+    "github-poller": {
+      "SKILL.md": "e1e52e561673fe5b452d4d57334251d83132dd5c77ed0ec11ea081abac24d7f6",
+      "pollers.json": "186856f7cb94e3d092f023e73f8657b476241b689852ccc062a0500aa4c50e07",
+      "scripts/hooks.py": "2cbfc1ddc10f0ff808bb6da032e55e9bc76526012efb4779e4d235da41399335",
+      "scripts/poller.py": "20bfe14f447c2f8a56bcacea17408c664b649d1ec7e5531c15ad68450680bc79",
+      "tests/conftest.py": "6077214caf8e3b3b2f5f365ea69d1269ad459c9161e0ff2ed92a4d65b546a068",
+      "tests/github_poller_test_support.py": "43bba3c7a2dc4f741aa090dd4c23bb01a2457413ff7a3e4bd6d552aa57756fab",
+      "tests/test_github_poller_auto_review.py": "33d894ca7d0d62286cb5fb0924c6b79202980020029436b624b85c1937111128",
+      "tests/test_github_poller_changes_requested.py": "b2152725997ffca4da8c57443c2dbd596518547cd3df9d36217f186a7a87e8b1",
+      "tests/test_github_poller_ci_failures.py": "f294923b0c269fc9462e0265ca8d6c2e8b425bae8d892f8ffe58a7fcfb87884f",
+      "tests/test_github_poller_ci_logs.py": "5356d34a060efd77f644d80120d7f96aaba674f20ffd363a8ff059feca11eaff",
+      "tests/test_github_poller_event_coalescing.py": "7084f7b365393939aa0439935341d2e9bcd40f7ee8cb359594910d80cdf89569",
+      "tests/test_github_poller_issue_notices.py": "9f8c68ea1085ea17b0759f32cb10c23e9bf9ce91c07853666f7d3f05b3a38819",
+      "tests/test_github_poller_mergeability.py": "b24750bc04f4d64014eaf20f800760896125cb4a3bbe7e40f5027559f174bfd1",
+      "tests/test_github_poller_own_feedback.py": "710ea1143303f0ec2a76886053cbc67c77dde16cc209d7c09c3eaebad2eae513",
+      "tests/test_github_poller_pr_pushes.py": "32800354728f69dd5fb18a0937b91ddec06430a92c30713210bd82f98569b547",
+      "tests/test_github_poller_pr_scope_snapshot.py": "748f7e9657cd979a2b2418bf6cf04622abd841eab99878a1d204dd8114880364",
+      "tests/test_github_poller_pr_trust.py": "6f355b079ff51fffc327989433964c0e25c4e8a8129b1882ceb16ddc5f67787f",
+      "tests/test_github_poller_remediation_scope.py": "c3b2cc6840b34eef47ee0734e05ad2e76196c079400bcf47e7671030e32aa3a8",
+      "tests/test_github_poller_turn_budget.py": "903610be1c1bc361329e7d0f239f582c412cc064da8fccaa7ca9ca17c9ca3758",
+      "tests/test_github_poller_windows.py": "6137357e7d82133fe9d026f29952b994e21fe5d9ba3b6c59ce2ea274e574e604",
+      "tests/test_github_poller_withhold.py": "2e3b3c218df313463d7241acf0a995d99085bd19b4bb27f433d613b978ee76ed",
+      "tests/test_github_poller_worklink_ownership.py": "d77e1a3f3e0c568bdc43b8dcbaba5e0713a94c428fceaa5b5d71a5abd82b7462",
+      "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
+    }
   }
 }

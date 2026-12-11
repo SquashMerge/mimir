@@ -1476,8 +1476,9 @@ def test_merge_commit_proof_is_not_recorded_for_other_merge_head(tmp_path: Path,
     monkeypatch.setattr(tools, "_command", other_merge_head)
     with pytest.raises(repository.GitRefusal) as refused:
         tools.execute(repository.GitMerge())
-    assert refused.value.code == "merge_conflict"
+    assert refused.value.code == "unverified_base"
     assert state.conflict_merge is None
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
 
 
 def test_project_test_failure_summary_requires_source_inventory(tmp_path: Path) -> None:

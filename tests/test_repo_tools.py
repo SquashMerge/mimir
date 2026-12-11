@@ -2762,12 +2762,14 @@ def _advance_main(source, name):
 
 
 @pytest.mark.parametrize("failure", [
-    "transport", "wrong-ref", "wrong-tip-object", "ancestry-timeout", "ancestry-output-limit",
+    "transport", "wrong-ref", "wrong-sha", "wrong-tip-object",
+    "ancestry-error", "ancestry-timeout", "ancestry-output-limit",
 ])
 @pytest.mark.parametrize("operation", [GitMerge(), GitPush()], ids=["merge", "publish"])
 def test_merge_rejects_unverified_live_base(tmp_path, failure, operation):
     origin, source, scope, state = _repo_scope_and_state(tmp_path)
     advanced = _advance_main(source, "late.txt")
+    base_fetches = []
     if failure == "wrong-tip-object":
         # A cached correct object is not evidence that this fetch supplied it.
         _git(state.checkout_lease.path, "fetch", "-q", str(origin), advanced)
@@ -2778,19 +2780,26 @@ def test_merge_rejects_unverified_live_base(tmp_path, failure, operation):
                 return GitProcessResult(128, stderr="could not contact origin")
             if failure == "wrong-ref":
                 return GitProcessResult(0, f"{advanced}\trefs/heads/topic\n")
+            if failure == "wrong-sha":
+                return GitProcessResult(0, "refs/heads/main\trefs/heads/main\n")
+        if "fetch" in argv:
+            base_fetches.append(argv[-1])
         if failure == "wrong-tip-object" and "fetch" in argv and argv[-1] == advanced:
             # Simulate a successful fetch that left a different SHA in FETCH_HEAD.
             return GitProcessResult(0)
         if failure.startswith("ancestry-") and argv[-4:] == (
             "merge-base", "--is-ancestor", scope.observed_base_sha, advanced,
         ):
-            return GitProcessResult(0, timed_out=failure == "ancestry-timeout",
+            return GitProcessResult(128 if failure == "ancestry-error" else 0,
+                                    timed_out=failure == "ancestry-timeout",
                                     output_limited=failure == "ancestry-output-limit")
         return _bounded_subprocess_runner(argv, **kwargs)
 
     with pytest.raises(GitRefusal, match="base|main") as refusal:
         RepoGitTools(state, runner=runner).execute(operation)
     assert refusal.value.code == "unverified_base"
+    if failure in {"transport", "wrong-ref", "wrong-sha"}:
+        assert base_fetches == [scope.observed_base_sha]
     assert state.verified_merge_base is None
     assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
     assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha

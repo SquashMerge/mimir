@@ -242,6 +242,7 @@ async def test_repository_execution_environment_handoff(repository_configuration
     )
     state = SimpleNamespace(
         action_scope=scope, git_expected_head="a" * 40, checkout_lease=None,
+        remerge_needs_test=False,
     )
     # Replace checkout authorization/storage, leaving command resolution and env assembly real.
     monkeypatch.setattr(repository, "RepoGitTools", lambda state: SimpleNamespace(
