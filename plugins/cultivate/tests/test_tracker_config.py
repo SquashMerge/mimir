@@ -38,6 +38,7 @@ def test_full_config_parses() -> None:
     config = parse_tracker_config(
         {
             "close_on_merge": True,
+            "comment_on_filing_deferral": True,
             "adapters": {
                 "github_issues": {"repos": ["acme/app", "acme/lib"]},
                 "linear": {"team_keys": ["ENG"], "transitions": {"merged": "Done"}},
@@ -48,6 +49,7 @@ def test_full_config_parses() -> None:
     )
 
     assert config.close_on_merge is True
+    assert config.comment_on_filing_deferral is True
     assert config.adapters["github_issues"].repos == ("acme/app", "acme/lib")
     assert config.adapters["linear"].team_keys == ("ENG",)
     assert config.adapters["jira"].account_id == "abc123"
@@ -60,6 +62,7 @@ def test_full_config_parses() -> None:
         ("nope", None),
         ({"surprise": 1}, None),
         ({"close_on_merge": "yes"}, None),
+        ({"comment_on_filing_deferral": "yes"}, None),
         ({"adapters": []}, None),
         ({"adapters": {"gitlab": {}}}, None),
         ({"adapters": {"github_issues": []}}, "acme/app"),

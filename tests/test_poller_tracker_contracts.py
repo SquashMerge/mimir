@@ -145,7 +145,12 @@ def test_withheld_title_is_sanitized_in_the_live_line():
 
 
 def test_tracker_constants_are_the_contract():
-    assert TRACKER_SIGNALS == {"tracker_issue_withheld", "tracker_transition_unavailable"}
+    assert TRACKER_SIGNALS == {
+        "tracker_issue_withheld",
+        "tracker_transition_unavailable",
+        "tracker_filing_refused",
+        "tracker_filing_exhausted",
+    }
     assert poller_tracker.TRACKER_EXTRA_KEYS == (
         "delivery_key", "adapter", "ref", "url", "kind", "attested_event_id",
     )

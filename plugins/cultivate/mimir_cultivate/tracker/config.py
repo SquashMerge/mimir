@@ -48,6 +48,7 @@ class TrackerAdapterConfig:
 class TrackerConfig:
     close_on_merge: bool = False
     adapters: Mapping[str, TrackerAdapterConfig] = field(default_factory=dict)
+    comment_on_filing_deferral: bool = False
 
 
 def _mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -163,14 +164,18 @@ def parse_tracker_config(data: Any, repository: str | None) -> TrackerConfig:
     """Parse and validate ``worklink.yaml`` ``tracker:``; unknown keys raise ValueError."""
 
     section = _mapping(data, "worklink tracker")
-    _reject_unknown(section, {"close_on_merge", "adapters"}, "worklink tracker")
+    _reject_unknown(section, {"close_on_merge", "adapters", "comment_on_filing_deferral"}, "worklink tracker")
     close_on_merge = section.get("close_on_merge", False)
     if not isinstance(close_on_merge, bool):
         raise ValueError("worklink tracker.close_on_merge must be a boolean")
+    comment_on_filing_deferral = section.get("comment_on_filing_deferral", False)
+    if not isinstance(comment_on_filing_deferral, bool):
+        raise ValueError("worklink tracker.comment_on_filing_deferral must be a boolean")
     raw_adapters = _mapping(section.get("adapters"), "worklink tracker.adapters")
     _reject_unknown(raw_adapters, set(ADAPTER_IDS), "worklink tracker.adapters")
     return TrackerConfig(
         close_on_merge=close_on_merge,
+        comment_on_filing_deferral=comment_on_filing_deferral,
         adapters={
             name: _parse_adapter(name, raw, repository)
             for name, raw in raw_adapters.items()

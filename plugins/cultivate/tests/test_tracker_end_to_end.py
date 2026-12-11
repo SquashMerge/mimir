@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib
 import importlib.util
 import json
 import re
@@ -16,13 +17,14 @@ import subprocess
 import sys
 from collections import deque
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from mimir import models, pollers
 from mimir.access_control import ToolRegistry, classify_protected_result, create_auth_context
@@ -35,7 +37,7 @@ from mimir.plugins.core import policy_scope
 from mimir.plugins.defaults import seed_plugin_defaults
 from mimir.plugins.manager import load_plugins
 from mimir.plugins.skills import install_skill, selected_skills
-from mimir.poller_tracker import safe_event_id
+from mimir.poller_tracker import FILING_EXHAUSTED, FILING_REFUSED, safe_event_id, tracker_turn_delivery_key
 from mimir.pollers import discover_pollers, run_poller
 from mimir_cultivate.tracker import drain as tracker_drain
 from mimir_cultivate.tracker import tools
@@ -185,14 +187,14 @@ class Rig:
             transport.assert_authorized()
             transport.finish()
 
-    async def deliver(self, lines: list[str]) -> list[models.AgentEvent]:
+    async def deliver(self, lines: list[str], *, trust_source: str = "tracker") -> list[models.AgentEvent]:
         """Run the host ingest over the poller's stdout lines."""
 
         echo = self.home / "echo.py"
         echo.write_text(
             "import sys\nfor line in " + repr(lines) + ":\n    print(line)\n", encoding="utf-8"
         )
-        poller = replace(self.poller, command=f"{sys.executable} {echo}")
+        poller = replace(self.poller, command=f"{sys.executable} {echo}", trust_source=trust_source)
         events: list[models.AgentEvent] = []
 
         async def enqueue(event: models.AgentEvent) -> bool:
@@ -261,6 +263,162 @@ def test_manifest_authority_is_tracker_tools_only(capsys_rig) -> None:
         "LINEAR_API_KEY", "JIRA_SITE", "JIRA_EMAIL", "JIRA_API_TOKEN",
         "MIMIR_HOME", "MIMIR_SOURCE_DIR", "CHAINLINK_BIN",
     )
+
+
+@pytest.mark.asyncio
+async def test_refused_filing_alerts_and_retry_starts_with_fresh_context(
+    capsys_rig, capsys, monkeypatch,
+) -> None:
+    from mimir.tools.budget_gate import _merge_result_labels_from_result
+    from tests.test_agent import _FakeSessionManager, _build_agent
+
+    rig = capsys_rig("github_issues")
+    read = exchanges("github_issues", "attest_trusted")
+    alerts = []
+
+    async def alert(text):
+        alerts.append(text)
+        return True
+
+    monkeypatch.setattr(importlib.import_module("mimir.tools.operator_alert"), "send_operator_notice", alert)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(rig.module, "_now", lambda: now)
+    rig.queue(listing("github_issues"), read)
+    rig.queue(read)
+    [first] = await rig.deliver(rig.poll(capsys))
+    auth = rig.auth(first)
+    wrong_item = first.extra["items"][0] | {"ref": "acme/widgets#43"}
+    wrong_issue = replace(first, extra=first.extra | {"items": [wrong_item]})
+    assert tracker_turn_delivery_key(wrong_issue, auth) is None
+
+    history = "UNTRUSTED MESSAGE FROM A PREVIOUS TRACKER TURN"
+    thread_ids = []
+    results = []
+
+    class FilingGraph:
+        async def astream(self, state, *, config, context, stream_mode):
+            [message] = state["messages"]
+            assert history not in message.content
+            thread_ids.append(config["configurable"]["thread_id"])
+            assert all(source.integrity == "trusted" for source in context.ifc_state.current().sources)
+            if not results:
+                # Simulate a source ingested during this turn, after prompt assembly.
+                source = models.SourceLabel(
+                    principal=None, resource_id=None, domain="tracker_status", bridge_instance=None,
+                    source_kind="protected_tool", sensitivity="internal", integrity="untrusted",
+                    integrity_effect="informational",
+                )
+                _merge_result_labels_from_result(
+                    context, models.InformationFlowLabels(sources=(source,)), {},
+                    tool_name="tracker_comment", failed=False,
+                )
+            result = await tools.tracker_file_work.coroutine(
+                external_ref=f"github_issues:{GITHUB_REF}", kind="leaf", title="Fix login crash",
+                description=_leaf_description(), runtime=SimpleNamespace(context=context),
+            )
+            results.append(result["status"])
+            yield {"messages": [message, AIMessage(content="Done")]}
+
+    sessions = _FakeSessionManager()
+    # The fixture's inventory points to a simulated checkout; agent startup
+    # does not need to validate a repository to run tracker triage.
+    monkeypatch.setattr("mimir.config._configure_declared_repositories", lambda *_: None)
+    agent = _build_agent(rig.home.parent, fake_agent=FilingGraph(), session_manager=sessions)
+    agent._config = replace(agent._config, plugin_manager=rig.selected, access_control_enforced=True)
+    await agent._buffer.append(agent._buffer.make_message(
+        channel_id=first.channel_id, kind="assistant_message", content=history,
+        source="poller", integrity="untrusted",
+    ))
+    # Force the normal prompt path to admit the old message if it runs.
+    select_recent = agent._select_recent_activity
+
+    def select_history(event, auth):
+        assert event.trigger != "poller", "tracker poller loaded prior turns"
+        return select_recent(event, auth)
+
+    monkeypatch.setattr(agent, "_select_recent_activity", select_history)
+    await agent.run_turn(first)
+    assert results == ["refused"] and not rig.chainlink.issues
+    [outcome] = read_evidence(rig.home)["filing_refusals"].values()
+    assert (outcome["status"], outcome["ref"], outcome["reason"]) == ("refused", GITHUB_REF, "tainted_turn")
+    assert outcome["taint_source"] == [{
+        "label": "internal", "integrity": "untrusted", "integrity_effect": "informational",
+        "source_event": "tracker_status", "source_tool": "tracker_comment",
+        "inherited_from_session": False,
+    }]
+
+    now = datetime.now(UTC) + timedelta(minutes=15)
+    rig.queue(listing("github_issues"), read)
+    rig.queue(read)
+    [retry] = await rig.deliver(rig.poll(capsys))
+    assert retry.extra["items"][0]["delivery_key"] != first.extra["items"][0]["delivery_key"]
+    [entry] = json.loads((rig.state / "cursor.json").read_text())["issues"].values()
+    assert entry["last_delivered_event_id"] is None
+    assert alerts == [f"Filing deferred: github_issues {GITHUB_REF} (tainted_turn)"]
+
+    await agent.run_turn(retry)
+    assert results == ["refused", "created"] and len(rig.chainlink.issues) == 1
+    assert thread_ids[0] != thread_ids[1]
+    assert sessions.touch_calls == []
+
+    rig.queue(listing("github_issues"), read)
+    assert rig.poll(capsys) == []
+    [entry] = json.loads((rig.state / "cursor.json").read_text())["issues"].values()
+    assert entry["last_delivered_event_id"] == retry.extra["items"][0]["attested_event_id"]
+    assert entry["triage"]["state"] == "filed"
+    rig.finish()
+
+
+@pytest.mark.asyncio
+async def test_tracker_escalation_alert_is_fixed_and_deduplicated(capsys_rig, monkeypatch) -> None:
+    rig = capsys_rig("github_issues")
+    alerts = []
+
+    async def send_alert(text):
+        alerts.append(text)
+        return True
+
+    monkeypatch.setattr(
+        importlib.import_module("mimir.tools.operator_alert"), "send_operator_notice", send_alert,
+    )
+    record = {
+        "signal": FILING_EXHAUSTED, "delivery_key": "trk-" + "5" * 24,
+        "adapter": "github_issues", "ref": GITHUB_REF, "reason": "tainted_turn",
+        "title": "private title", "body": "MODEL-AUTHORED TEXT",
+    }
+    line = json.dumps(record)
+    assert await rig.deliver([line, line]) == []
+    assert await rig.deliver([line]) == []
+    assert alerts == [f"Filing retries exhausted: github_issues {GITHUB_REF} (tainted_turn)"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("trust_source", "overrides"), [
+    ("external", {}),
+    ("tracker", {"reason": "model_authored_content"}),
+    ("tracker", {"adapter": "with\na newline"}),
+    ("tracker", {"ref": "bad reference"}),
+    ("tracker", {"delivery_key": "invalid"}),
+])
+async def test_tracker_filing_alert_rejects_unbound_signal(
+    capsys_rig, monkeypatch, trust_source, overrides,
+) -> None:
+    rig = capsys_rig("github_issues")
+    alerts = []
+
+    async def send_alert(text):
+        alerts.append(text)
+        return True
+
+    monkeypatch.setattr(
+        importlib.import_module("mimir.tools.operator_alert"), "send_operator_notice", send_alert,
+    )
+    record = {
+        "signal": FILING_REFUSED, "delivery_key": "trk-" + "6" * 24,
+        "adapter": "github_issues", "ref": GITHUB_REF, "reason": "tainted_turn",
+    }
+    assert await rig.deliver([json.dumps(record | overrides)], trust_source=trust_source) == []
+    assert alerts == []
 
 
 @pytest.mark.asyncio

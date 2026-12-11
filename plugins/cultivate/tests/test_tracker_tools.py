@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from mimir.models import InformationFlowLabels, SourceLabel
+from mimir._context import reset_current_turn, set_current_turn
+from mimir.models import InformationFlowLabels, InformationFlowState, SourceLabel, TurnContext
 from mimir.tools.refusals import ToolPolicyRefusal
 from mimir_cultivate.tracker import tools
 from mimir_cultivate.tracker.adapters.base import ActionResult
@@ -130,6 +132,33 @@ def test_live_ifc_state_overrides_clean_fallback(home, chainlink) -> None:
     runtime.context.ifc_state = SimpleNamespace(current=lambda fallback=None: _untrusted())
     assert _file(runtime)["reason"] == "tainted_turn"
     assert chainlink.calls == []
+
+
+@pytest.mark.parametrize("same_turn", [True, False])
+def test_refusal_diagnostic_is_bound_to_the_turn(home, chainlink, same_turn) -> None:
+    historical = replace(_untrusted().sources[0], domain="recent_activity", source_kind="recent_activity_user")
+    labels = InformationFlowLabels(sources=(historical,))
+    runtime = _runtime(LINEAR, labels=labels)
+    state = InformationFlowState(labels=labels)
+    runtime.context.ifc_state = state
+    key = "trk-" + "7" * 24
+    turn = TurnContext("tracker-turn", "tracker-session", "poller", "poller:tracker-poller", 0,
+                       tracker_delivery_key=key)
+    turn.auth_context = SimpleNamespace(ifc_state=state if same_turn else InformationFlowState())
+    token = set_current_turn(turn)
+    try:
+        assert _file(runtime)["reason"] == "tainted_turn"
+    finally:
+        reset_current_turn(token)
+    assert chainlink.calls == []
+    refusals = read_evidence(home)["filing_refusals"]
+    if same_turn:
+        assert refusals[key]["taint_source"] == [{
+            "label": "public", "integrity": "untrusted", "integrity_effect": "active_ingest",
+            "source_event": "recent_activity", "source_tool": None, "inherited_from_session": True,
+        }]
+    else:
+        assert refusals == {}
 
 
 def test_file_leaf_creates_armed_issue_with_record_and_requests_filed(home, chainlink) -> None:

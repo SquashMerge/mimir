@@ -113,6 +113,11 @@ from .models import (
     TurnContext,
     TurnRecord,
 )
+from .poller_tracker import (
+    tracker_poller_state_dir,
+    tracker_turn_delivery_key,
+    tracker_turn_receipt_key,
+)
 from .access_control import (
     ChannelResourceAdapter,
     _source_is_triggering_channel_compatible,
@@ -2620,6 +2625,7 @@ class Agent:
         cid_token = None
         interactive_token = None
         codex_stream_buffer_token = None
+        tracker_key = tracker_turn_delivery_key(event, initial_auth_context)
         try:
             codex_stream_buffer_token = set_codex_plus_stream_buffering(event.trigger)
             # Capture the asyncio loop once so shell-job waiter threads
@@ -2638,7 +2644,10 @@ class Agent:
             saga_session_id = saga_session_id if explicit_session_binding else None
             session_egress_state = initial_auth_context.egress_state
             chat_ifc_state = None
-            if not explicit_session_binding and event.trigger == "saga_session_end":
+            if tracker_key is not None:
+                # Each attested issue gets its own model thread and no SAGA session.
+                saga_session_id = None
+            elif not explicit_session_binding and event.trigger == "saga_session_end":
                 saga_session_id = (event.extra or {}).get("saga_session_id")
             elif not explicit_session_binding and self._sessions is not None:
                 channel_visibility = (
@@ -2761,6 +2770,7 @@ class Agent:
                 started_at=t_total_start,
                 agent_id=self._config.agent_id,
                 saga_session_id=saga_session_id,
+                tracker_delivery_key=tracker_key,
                 escalation_job_id=(
                     event.extra.get("job_id")
                     if event.trigger == "repo_test_complete"
@@ -3051,6 +3061,18 @@ class Agent:
                     )
             except Exception:  # noqa: BLE001 — never let emission break cleanup
                 pass
+            if (tracker_key is not None and not isinstance(_turn_exc, asyncio.CancelledError)
+                    and not getattr(ctx, "tracker_filing_record_failed", False)):
+                from .pollers import _write_delivery_receipt
+
+                try:
+                    await asyncio.to_thread(
+                        _write_delivery_receipt,
+                        tracker_poller_state_dir(self._config.home),
+                        tracker_turn_receipt_key(tracker_key),
+                    )
+                except OSError:
+                    log.exception("tracker turn receipt could not be recorded")
             if injection_registered:
                 # _run_turn_body normally deactivates once the model loop starts.
                 # This covers pre-body cancellations/exceptions that bypass that
@@ -3799,7 +3821,10 @@ class Agent:
                 # delivers via the send_message tool.)
                 invoke_config = {
                     "configurable": {
-                        "thread_id": saga_session_id or session_id,
+                        "thread_id": (
+                            f"tracker-turn:{turn_id}" if ctx.tracker_delivery_key is not None
+                            else saga_session_id or session_id
+                        ),
                         # Per-turn channel id so send_message / react /
                         # fetch_channel_history can default to it when
                         # the model doesn't supply ``channel_id``
@@ -5636,6 +5661,21 @@ class Agent:
             return scratch_section + synthesis_prompt, []
 
         auth_context = _require_auth_context(initial_auth_context or ctx.auth_context)
+        if getattr(ctx, "tracker_delivery_key", None) is not None:
+            # The attested item already includes the full issue and the filing
+            # instructions. Do not load transcript, summaries or skill recall.
+            authority = get_trusted_service_from_auth_context(auth_context)
+            return build_turn_prompt(
+                event,
+                trigger_authority_profile=authority.authority_profile if authority else None,
+                trigger_capability_tier=(
+                    authority.capability_tier.value if authority and authority.capability_tier else None
+                ),
+                trigger_capabilities=authority.capabilities if authority else None,
+                trigger_authority_present=authority is not None,
+                stable_prefix_out=stable_prefix_out,
+                resource_usage_offset_out=resource_usage_offset_out,
+            ), []
         pending_plugins: dict[str, list[tuple[str, PromptBlock]]] = {}
         for provider in sorted(selected_policy_registry().prompt_providers.values(), key=lambda item: item.name):
             try:

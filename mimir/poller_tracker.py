@@ -13,10 +13,18 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from pathlib import Path
 
 from .prompt_safety import sanitize_prompt_field
 
-TRACKER_SIGNALS = frozenset({"tracker_issue_withheld", "tracker_transition_unavailable"})
+FILING_REFUSED = "tracker_filing_refused"
+FILING_EXHAUSTED = "tracker_filing_exhausted"
+FILING_SIGNALS = frozenset({FILING_REFUSED, FILING_EXHAUSTED})
+FILING_REFUSAL_REASONS = frozenset({
+    "tainted_turn", "invalid_kind", "invalid_title", "invalid_description",
+    "description_too_long", "reserved_record_line", "template_incomplete",
+})
+TRACKER_SIGNALS = frozenset({"tracker_issue_withheld", "tracker_transition_unavailable"}) | FILING_SIGNALS
 TRACKER_EXTRA_KEYS = ("delivery_key", "adapter", "ref", "url", "kind", "attested_event_id")
 TRACKER_KINDS = frozenset({"triage", "update"})
 WITHHELD_REASONS = frozenset({
@@ -61,6 +69,24 @@ def safe_event_id(value: object) -> str | None:
 
 def safe_delivery_key(value: object) -> str | None:
     return _match(_DELIVERY_KEY_RE, value)
+
+
+def tracker_turn_receipt_key(delivery_key: str) -> str:
+    return f"tracker-turn:{delivery_key}"
+
+
+def tracker_poller_state_dir(home: Path) -> Path:
+    return home / "state" / "pollers" / "tracker-poller"
+
+
+def tracker_turn_delivery_key(event, auth_context) -> str | None:
+    """Bind completion to the exact item for which ingress granted tracker scope."""
+    if event.trigger != "poller" or event.source != "poller" or not auth_context.tracker_issue_targets:
+        return None
+    item, = event.extra["items"]  # Tracker scope is issued only for a single validated item.
+    if (item.get("adapter"), item.get("ref"), item.get("url")) in auth_context.tracker_issue_targets:
+        return safe_delivery_key(item.get("delivery_key"))
+    return None
 
 
 def safe_actor(value: object) -> str | None:
