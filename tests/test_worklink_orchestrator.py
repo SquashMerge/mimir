@@ -3637,7 +3637,7 @@ def test_builder_lease_timeout_classification_and_release_closure(
         monkeypatch.setattr(preservation, "load_preservation_state", lambda *_: {"status": "preserved"})
         monkeypatch.setattr(WorklinkRunner, "_preserve_unpublished_attempt", lambda *_: None)
     terminal = orch._TerminalClaimRelease(claims, tmp_path, 441, attempt)
-    backend = FakeBackend()
+    backend = FakeBackend(write_change=not snapshot_fails)
     order = WorkOrder(441, checkout, "build", None, 1, transcript_root=tmp_path / "transcripts")
     spec = backend.work_spec(order, attempt=attempt, repo_url="", base_ref="main",
                              branch="issue/441", test_command="echo ok")
