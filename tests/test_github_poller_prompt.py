@@ -192,33 +192,30 @@ def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_pa
     assert "Done when: the scoped tests pass" in prompt
 
 
-def test_conflict_skill_still_requires_both_full_legs_at_exact_merge_commit():
+def test_conflict_skill_still_requires_the_default_suite_at_the_resolution_commit():
     guidance = (_POLLER.parent.parent / "SKILL.md").read_text()
     conflict = guidance.split("An eligible conflict emits", 1)[1].split(
         "- **Completed check failures", 1,
     )[0]
     text = " ".join(conflict.replace("`", "").split())
     assert (
-        "Run repo_test without selectors using the configured default suite's full "
-        "core and MIMIR_PLUGINS=cultivate legs after committing. Both must pass at "
-        "exactly that commit before repo_push"
+        "After committing a conflict resolution, run repo_test without selectors using "
+        "the configured default suite. Every configured leg must pass on that resolution"
     ) in text
 
 
-def test_skill_base_update_section_names_merge_default_and_rebase_exception():
+def test_skill_base_update_section_orders_merge_first_and_retests_at_publication():
     skill = (_POLLER.parent.parent / "SKILL.md").read_text()
     section = skill.split("## Updating a PR with its base\n", 1)[1].split("\n## ", 1)[0]
-    assert "Default to `repo_merge`" in section
-    assert "`repo_rebase`" in section
-    assert "only on history-rewrite turns" in section
     section = " ".join(section.split())
     assert (
-        "If it merges cleanly, the merge commit already exists; next call `repo_push`."
+        "Immediately after `repo_checkout` on a repair turn, call `repo_merge` to "
+        "incorporate the current verified base before addressing reviews or CI."
         in section
     )
     assert (
-        "On conflicts: `repo_unmerged`, resolve, `repo_stage`, then `repo_commit` "
-        "listing every staged path (the merge stages auto-merged files too), "
-        "then `repo_push`."
+        "On `base_remerged` or `merge_conflict`, publication is still pending: resolve and "
+        "commit any conflicts in the same repair, then run focused tests on the new HEAD "
+        "for the paths this turn changed and any conflict-resolved paths."
         in section
     )

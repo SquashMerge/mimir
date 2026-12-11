@@ -3560,6 +3560,7 @@ def _foreign_candidate_head(
 
 def interrupted_pr_checkout(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner = _default_runner,
+    verified_merge_target: str | None = None,
 ) -> InterruptedGitOperation | None:
     """Prove an interrupted operation belongs to this exact PR, not any detached HEAD."""
     git_dir = lease.path / ".git"
@@ -3613,6 +3614,7 @@ def interrupted_pr_checkout(
         admitted = lease.interrupted_operation
         allowed_targets = {
             scope.observed_base_sha.lower(), lease.base_sha.lower(), lease.scope_base_sha.lower(),
+            verified_merge_target,
         }
         if admitted is not None and admitted.kind == "merge":
             allowed_targets.add(admitted.target)
@@ -4886,6 +4888,13 @@ class GitRefusal(RuntimeError):
 
 
 BASE_ADVANCED_SINCE_EVENT = "base_advanced_since_event"
+BASE_MERGE_LIMIT_EVENT = "repo_merge_base_limit"
+_MAX_BASE_MERGE_ADVANCES = 3
+_REMERGE_TEST_GUIDANCE = (
+    "Run focused repo_test checks for the paths changed by this turn, including any "
+    "conflict-resolved paths, at the new HEAD before retrying repo_push. "
+    "PR CI supplies full-suite evidence for a clean re-merge."
+)
 
 
 def _redact_git_output(text: str) -> str:
@@ -4988,6 +4997,7 @@ class _ConflictMerge:
     base: str
     pr_paths: frozenset[str]
     conflicted_paths: frozenset[str]
+    full_test_required: bool = True
 
 
 @dataclass(frozen=True)
@@ -6057,13 +6067,13 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
-    def _fetch_bound_base(self, *, for_merge: bool = False) -> str:
-        """Fetch immutable authority, refusing a branch that moved since the event."""
-        bound = self._scope.observed_base_sha.lower()
+    def _fetch_base_commit(
+        self, bound: str, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> None:
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, bound,
-        ), network=True)
+        ), network=True, env=env, sensitive_values=sensitive_values)
         fetched = self._command((
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
@@ -6073,6 +6083,11 @@ class RepoGitTools:
                 f"expected bound base {bound}; fetched {fetched}; "
                 "operator action required: repair Git transport/repository integrity",
             )
+
+    def _fetch_bound_base(self) -> str:
+        """Fetch immutable authority for an exact-bound rebase."""
+        bound = self._scope.observed_base_sha.lower()
+        self._fetch_base_commit(bound)
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
@@ -6081,16 +6096,6 @@ class RepoGitTools:
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
         if current != bound:
-            if for_merge:
-                ancestry = self._raw(("merge-base", "--is-ancestor", bound, current))
-                if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
-                    raise GitRefusal("unverified_base", "could not verify the base advance")
-                if ancestry.returncode == 1:
-                    raise GitRefusal(
-                        "base_history_rewritten",
-                        f"declared base history was rewritten: bound base {bound}; current base {current}",
-                    )
-                self._record_base_advanced_merge_refusal(bound)
             raise GitRefusal(
                 BASE_ADVANCED_SINCE_EVENT,
                 f"declared base changed since event: bound base {bound}; current base {current}; "
@@ -6099,12 +6104,46 @@ class RepoGitTools:
         # Never return FETCH_HEAD or a mutable remote-tracking ref.
         return bound
 
-    def _record_base_advanced_merge_refusal(self, bound: str) -> None:
+    def _base_is_ancestor(self, older: str, newer: str) -> bool:
+        ancestry = self._raw(("merge-base", "--is-ancestor", older, newer))
+        if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
+            raise GitRefusal("unverified_base", f"could not verify base ancestry: {older} -> {newer}")
+        return ancestry.returncode == 0
+
+    def _fetch_merge_base(
+        self, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> str:
+        """Resolve the exact canonical ref and verify immutable objects before merging."""
+        bound = self._scope.observed_base_sha.lower()
+        previous = self._state.verified_merge_base or bound
+        origin = self._scope.canonical_origin
+        ref = f"refs/heads/{self._scope.base_ref}"
+        try:
+            self._fetch_base_commit(bound, env=env, sensitive_values=sensitive_values)
+            tip = self._command(
+                ("ls-remote", "--refs", origin, ref), network=True, env=env, sensitive_values=sensitive_values,
+            ).stdout
+            current, _, advertised_ref = tip.rstrip("\n").partition("\t")
+            if not _SHA_RE.fullmatch(current) or advertised_ref != ref:
+                raise GitRefusal("unverified_base", f"canonical origin did not advertise an exact tip for {ref}")
+            current = current.lower()
+            if current != bound:
+                self._fetch_base_commit(current, env=env, sensitive_values=sensitive_values)
+            if current != previous and not self._base_is_ancestor(previous, current):
+                raise GitRefusal(
+                    "base_history_rewritten",
+                    f"declared base history was rewritten: bound base {previous}; current base {current}",
+                )
+        except GitRefusal as exc:
+            if exc.code in {"unverified_base", "base_history_rewritten"}:
+                raise
+            raise GitRefusal("unverified_base", f"could not verify {ref} from canonical origin: {exc}") from exc
+        object.__setattr__(self._state, "verified_merge_base", current)
+        return current
+
+    def _record_base_merge_limit(self, current: str) -> None:
         from mimir._context import get_current_turn
 
-        turn = get_current_turn()
-        if turn is None or turn.trigger != "poller" or turn.channel_id != "poller:github-activity":
-            return
         scope = self._scope
         lease = self._state.checkout_lease
         if lease.head_sha == self._expected_head != scope.observed_head_sha and (
@@ -6120,9 +6159,17 @@ class RepoGitTools:
                     "candidate_retention_failed", "could not retain the unpublished merge candidate",
                 ) from exc
             object.__setattr__(lease, "explicit_restore_head", retained.explicit_restore_head)
+        log.warning(
+            "Base re-merge limit reached for %s#%s at %s; %s",
+            scope.canonical_repo, scope.pr_number, current, self._stranded_work_message(),
+        )
+        turn = get_current_turn()
+        if (turn is None or turn.trigger not in {"poller", "repo_test_complete"}
+                or turn.channel_id != "poller:github-activity"):
+            return
         # The framework includes these server-side records in the terminal
         # outcome even if the turn posted a comment and was charged.
-        turn.hard_boundary_denials.append({
+        refusal = {
             "tool": "repo_merge",
             "boundary": "repo_merge_base_binding",
             "reason": BASE_ADVANCED_SINCE_EVENT,
@@ -6130,9 +6177,110 @@ class RepoGitTools:
             "number": str(scope.pr_number),
             "head_sha": scope.observed_head_sha,
             "base_ref": scope.base_ref,
-            "base_sha": bound,
+            "base_sha": scope.observed_base_sha.lower(),
             "author": scope.pull_request_author or scope.principal,
-        })
+        }
+        if refusal in turn.hard_boundary_denials:
+            return
+        turn.hard_boundary_denials.append(refusal)
+        if turn.trigger == "repo_test_complete":
+            # Completion turns have no poller item in their terminal outcome.
+            # The cap has already made this repair ineligible to publish.
+            from mimir.event_logger import log_event_sync
+
+            ifc = getattr(self._auth_context, "ifc_state", None)
+            item = {
+                "repo": refusal["repo"], "number": scope.pr_number, "head_sha": refusal["head_sha"],
+                "base_ref": refusal["base_ref"], "base_sha": refusal["base_sha"], "author": refusal["author"],
+            }
+            trust = getattr(ifc, "pr_checkout_author_trust", {}).get(scope.scope_id)
+            if type(trust) is bool:
+                item["pr_author_is_trusted"] = trust
+            log_event_sync(
+                BASE_MERGE_LIMIT_EVENT, turn_id=turn.turn_id, channel_id=turn.channel_id,
+                items=[item], hard_refusals=[refusal], current_base=current,
+            )
+
+    def _merge_verified_base(self, base: str, *, for_publish: bool = False) -> GitProcessResult:
+        if self._has_in_progress_merge_or_rebase():
+            raise GitRefusal("merge_in_progress", "finish the in-progress operation before merging the base")
+        previous = self._expected_head
+        contains_base = self._base_is_ancestor(base, previous)
+        advanced = base != self._scope.observed_base_sha.lower()
+        if advanced and not contains_base:
+            if self._state.base_merge_advances >= _MAX_BASE_MERGE_ADVANCES:
+                self._record_base_merge_limit(base)
+                raise GitRefusal(
+                    "base_merge_limit_reached",
+                    f"base moved to {base} after {_MAX_BASE_MERGE_ADVANCES} advance attempts; "
+                    f"{self._stranded_work_message()}; resume on the next eligible turn",
+                )
+            object.__setattr__(self._state, "base_merge_advances", self._state.base_merge_advances + 1)
+        _refresh_lease_index(self)
+        conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
+        prior_proof = self._state.conflict_merge
+        untested_conflict = (
+            isinstance(prior_proof, _ConflictMerge) and prior_proof.full_test_required
+            and self._state.full_tested_head != previous
+        )
+        pr_paths = frozenset()
+        if conflict_resolution:
+            merge_base = self._command((
+                "merge-base", self._scope.observed_head_sha, base,
+            )).stdout.strip()
+            pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
+        receipt = self._interruption_receipt("merge", base)
+        if not contains_base and (advanced or for_publish):
+            object.__setattr__(self._state, "remerge_needs_test", True)
+        try:
+            result = self._command(("merge", "--no-ff", "--no-edit", "--", base), identity=True)
+        except GitRefusal as exc:
+            if receipt is not None and self._has_in_progress_merge_or_rebase():
+                object.__setattr__(self._state, "interrupted_operation", receipt)
+            unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
+            if unmerged:
+                if self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != base:
+                    raise GitRefusal("unverified_base", "conflict target differs from the verified base") from exc
+                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                    previous, base, pr_paths, frozenset(unmerged),
+                ))
+            if self._state.interrupted_operation is not None or unmerged:
+                self._persist_interruption()
+            if not unmerged:
+                raise
+            paths = ", ".join(repr(path) for path in sorted(unmerged))
+            raise GitRefusal(
+                "merge_conflict",
+                f"merge conflict in unmerged path(s): {paths}; inspect with repo_unmerged, "
+                "resolve and commit in this turn, or use repo_merge_abort if resolution "
+                "is unsafe. "
+                + ("Run the configured full suite for the conflict resolution. " if conflict_resolution else "")
+                + f"{_REMERGE_TEST_GUIDANCE} Git output: {exc}",
+            ) from exc
+
+        if not contains_base:
+            self._refresh_expected_head()
+        self._record_local_head(previous, verified_base=base)
+        # A recovered or rebased candidate may contain base but not the scoped
+        # published head. Incorporate it to keep the new merge publishable.
+        previous = self._expected_head
+        missing_published_head = not self._base_is_ancestor(self._scope.observed_head_sha, previous)
+        if missing_published_head:
+            publication_merge = self._command(
+                ("merge", "--no-edit", "--", self._scope.observed_head_sha), identity=True,
+            )
+            self._refresh_expected_head()
+            self._record_local_head(previous)
+            result = GitProcessResult(
+                0, result.stdout + publication_merge.stdout, result.stderr + publication_merge.stderr,
+            )
+        if conflict_resolution and (not contains_base or missing_published_head or prior_proof is None):
+            object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                self._scope.observed_head_sha, base, pr_paths, frozenset(),
+                full_test_required=untested_conflict or not (advanced or for_publish),
+            ))
+            self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+        return result
 
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
@@ -6296,6 +6444,17 @@ class RepoGitTools:
                 not self._retained and self._scope.event_type == "pr_mergeability_conflicting"
             )
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
+            receipt = self._state.interrupted_operation if self._state is not None else None
+            # Only an admitted base merge (same-turn or recovered) can advance
+            # the lineage exemption, after its resolution commits successfully.
+            verified_base = (
+                recovery.target if recovery is not None and recovery.kind == "merge"
+                else receipt.target if receipt is not None and receipt.kind == "merge" else None
+            )
+            if verified_base is not None and (
+                self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != verified_base
+            ):
+                raise GitRefusal("unverified_base", "merge target differs from the verified base")
             allowed_paths = set(paths) | self._merge_commit_paths()
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
@@ -6313,7 +6472,10 @@ class RepoGitTools:
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
                 "--no-renames",
             )).stdout.split("\x00")))
-            if (not staged_after and not conflict_resolution) or not staged_after.issubset(allowed_paths):
+            if (
+                (not staged_after and not conflict_resolution and verified_base is None)
+                or not staged_after.issubset(allowed_paths)
+            ):
                 raise GitRefusal(
                     "dirty_out_of_scope",
                     "staged paths do not match the explicit commit scope: "
@@ -6321,13 +6483,6 @@ class RepoGitTools:
                     "include them in `paths`, or unstage them",
                 )
             previous = self._expected_head
-            receipt = self._state.interrupted_operation if self._state is not None else None
-            # Only an admitted base merge (same-turn or recovered) can advance
-            # the lineage exemption, after its resolution commits successfully.
-            verified_base = (
-                recovery.target if recovery is not None and recovery.kind == "merge"
-                else receipt.target if receipt is not None and receipt.kind == "merge" else None
-            )
             result = self._command(("commit", "-m", message), identity=True)
             self._refresh_expected_head()
             self._record_local_head(previous, verified_base=verified_base)
@@ -6340,75 +6495,7 @@ class RepoGitTools:
                     self._persist_interruption()
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
-            _refresh_lease_index(self)
-            bound_base = self._fetch_bound_base(for_merge=True)
-            previous = self._expected_head
-            conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
-            object.__setattr__(self._state, "conflict_merge", None)
-            pr_paths = frozenset()
-            if conflict_resolution:
-                merge_base = self._command((
-                    "merge-base", self._scope.observed_head_sha, bound_base,
-                )).stdout.strip()
-                pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
-            receipt = self._interruption_receipt("merge", bound_base)
-            try:
-                result = self._command(
-                    ("merge", "--no-edit", "--", bound_base),
-                    identity=True,
-                )
-                # A recovered candidate may already contain base but not the
-                # published PR head. Merge that immutable head too: recovery
-                # must offer a fast-forward path without granting rewrite authority.
-                self._refresh_expected_head()
-                # Bound-base verification is independent of rewrite authority:
-                # merge-only events must refresh stale resumed lease metadata too.
-                self._record_local_head(previous, verified_base=bound_base)
-                previous = self._expected_head
-                # This second merge is not onto the scoped base; it cannot
-                # receive interrupted-base recovery authority.
-                receipt = None
-                publication_merge = self._command(
-                    ("merge", "--no-edit", "--", self._scope.observed_head_sha),
-                    identity=True,
-                )
-                result = GitProcessResult(
-                    0, result.stdout + publication_merge.stdout,
-                    result.stderr + publication_merge.stderr,
-                )
-            except GitRefusal as exc:
-                if receipt is not None and self._has_in_progress_merge_or_rebase():
-                    object.__setattr__(self._state, "interrupted_operation", receipt)
-                unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
-                if unmerged and self._command((
-                    "rev-parse", "--verify", "MERGE_HEAD",
-                )).stdout.strip() == bound_base:
-                    object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                        previous, bound_base, pr_paths, frozenset(unmerged),
-                    ))
-                if self._state.interrupted_operation is not None or self._state.conflict_merge is not None:
-                    # Persist the exact receipt and conflict paths before the
-                    # conflict result can be observed by the next tool call.
-                    self._persist_interruption()
-                if not unmerged:
-                    raise
-                paths = ", ".join(repr(path) for path in sorted(unmerged))
-                raise GitRefusal(
-                    "merge_conflict",
-                    f"merge conflict in unmerged path(s): {paths}; inspect the unmerged "
-                    f"index with repo_unmerged, or abort the merge with repo_merge_abort; "
-                    f"Git output: {exc}",
-                ) from exc
-            self._refresh_expected_head()
-            self._record_local_head(previous)
-            if conflict_resolution:
-                # No per-path entries are needed for a clean merge, but retain
-                # the typed path boundary and the exact-head full-suite gate.
-                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                    self._scope.observed_head_sha, bound_base,
-                    pr_paths, frozenset(),
-                ))
-                self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+            result = self._merge_verified_base(self._fetch_merge_base())
         elif isinstance(operation, GitMergeAbort):
             self._require("repo_merge_abort", RepoPRAction.WRITE)
             _refresh_lease_index(self)
@@ -6505,14 +6592,14 @@ class RepoGitTools:
                         "conflict push refused until the resulting commit names the preserved "
                         "base/head properties and verification for each",
                     )
-                if self._state.full_tested_head != self._expected_head:
+                proof = self._state.conflict_merge
+                if not isinstance(proof, _ConflictMerge):
+                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
+                if proof.full_test_required and self._state.full_tested_head != self._expected_head:
                     raise GitRefusal(
                         "full_test_required",
                         "conflict push requires every configured full suite leg at clean HEAD",
                     )
-                proof = self._state.conflict_merge
-                if not isinstance(proof, _ConflictMerge):
-                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
                 outside = self._changed_paths(proof.base, self._expected_head) - proof.pr_paths
                 if outside:
                     raise GitRefusal(
@@ -6551,6 +6638,22 @@ class RepoGitTools:
                     raise GitRefusal(
                         "stale_scope", self._stranded_work_message(),
                     )
+                current_base = self._fetch_merge_base(env=auth_env, sensitive_values=sensitive_values)
+                if not self._base_is_ancestor(current_base, self._expected_head):
+                    self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+                    merged = self._merge_verified_base(current_base, for_publish=True)
+                    return GitOperationResult(
+                        False, "base_remerged", merged.stdout,
+                        f"Merged verified base {current_base} at local HEAD {self._expected_head}; "
+                        f"the PR head was not pushed. {_REMERGE_TEST_GUIDANCE}",
+                    )
+                if (
+                    self._state.remerge_needs_test
+                    and self._expected_head not in {
+                        self._state.remerge_tested_head, self._state.full_tested_head,
+                    }
+                ):
+                    return GitOperationResult(False, "base_remerge_tests_required", stderr=_REMERGE_TEST_GUIDANCE)
                 push_args = ["push", "--porcelain"]
                 if rewritten_history or self._scope.event_type == "pr_mergeability_conflicting":
                     push_args.append(
@@ -6615,6 +6718,7 @@ class RepoGitTools:
                 # stay fixed; do not cache these objects as immutable head snapshots.
                 object.__setattr__(lease, "head_sha", self._expected_head)
                 object.__setattr__(self._scope, "observed_head_sha", self._expected_head)
+                object.__setattr__(self._state, "remerge_needs_test", False)
                 _record_verified_push(
                     self._scope, previous_head, self._expected_head,
                     fast_forward=not rewritten_history,
@@ -6982,6 +7086,7 @@ class ProjectTestResult:
     failed_leg: str | None = None
     legs: tuple[dict[str, object], ...] = ()
     full_suite_evidence: bool = False
+    remerge_test_evidence: bool = False
     setup: tuple[dict[str, object], ...] = ()
     failed_setup: str | None = None
     signal: str | None = None
@@ -8257,7 +8362,7 @@ class RepoProjectTests:
         conflict_resolution = not retained and scope.event_type == "pr_mergeability_conflicting"
         tested_head = self._state.git_expected_head if not retained else None
         clean_snapshot = (
-            not conflict_resolution
+            (retained or not (conflict_resolution or self._state.remerge_needs_test))
             or (
                 git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
                 and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
@@ -8407,6 +8512,8 @@ class RepoProjectTests:
                     execution_started=True, fixed_message=True,
                 )
             self._state.record_full_test(prepared.scope.scope_id, head)
+        if record_evidence and result.remerge_test_evidence:
+            self._state.record_remerge_test(prepared.scope.scope_id, prepared.tested_head)
         return result
 
     async def close_prepared(
@@ -8823,26 +8930,30 @@ class RepoProjectTests:
             )
         )
         try:
-            conflict_snapshot_matches = (
+            snapshot_matches = (
                 clean_snapshot
                 and self._state.git_expected_head == tested_head
                 and git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
                 and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
-            ) if conflict_resolution else True
+            ) if not retained and (conflict_resolution or self._state.remerge_needs_test) else True
         except (GitRefusal, OSError, RuntimeError, ValueError):
             if record_evidence:
                 raise
             # The frozen run still has a result after cleanup/reclamation, but
             # cannot authorize publication of a missing or rebound live tree.
-            conflict_snapshot_matches = False
+            snapshot_matches = False
         full_suite_evidence = (
             not retained and not selectors and is_default
-            and all_legs_passed and conflict_snapshot_matches
+            and all_legs_passed and snapshot_matches
         )
         return ProjectTestResult(
             True, "tests_passed", 0, stdout, stderr,
             **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
+            remerge_test_evidence=(
+                not retained and self._state.remerge_needs_test
+                and (bool(selectors) or not is_default) and all_legs_passed and snapshot_matches
+            ),
         )
 
 # Model-facing repository tools
@@ -9949,9 +10060,12 @@ async def _queue_repo_test_locked(
             result.update(stale=True, evidence=False, message="stale: head moved")
         else:
             result["evidence"] = True
-            if result["ok"] and result["full_suite_evidence"]:
+            if result["ok"] and (result["full_suite_evidence"] or result["remerge_test_evidence"]):
                 try:
-                    state.record_full_test(scope.scope_id, head)
+                    if result["full_suite_evidence"]:
+                        state.record_full_test(scope.scope_id, head)
+                    if result["remerge_test_evidence"]:
+                        state.record_remerge_test(scope.scope_id, head)
                 except ValueError:
                     # Test completion is still useful after a checkout grant
                     # expires, but cannot renew that grant or satisfy its gate.
@@ -11276,19 +11390,19 @@ def repo_merge(
 ) -> dict[str, Any]:
     """The default way to update a PR branch with its base in every PR-remediation scope.
 
-    Merge the immutable observed base into the bound checkout. If it merges
-    cleanly, the merge commit already exists; next call repo_push.
+    Call immediately after repo_checkout, before working on reviews or CI.
+    Merges the current tip from canonical origin after verifying descent from
+    the scoped base. If clean, the merge commit already exists.
     On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing
     only paths you resolved or edited (Git's merge-staged paths are included
-    by the server), then repo_push.
-    A pr_mergeability_conflicting scope additionally requires per-path
-    repo_commit conflict_evidence. Run repo_test with no selectors; every configured
-    leg of the default suite must pass at the merge commit before pushing.
-    After push, comment on each resolution
-    and re-request review. Never rebase a conflicting scope.
-    If the base advanced since the event, base_advanced_since_event names both
-    SHAs. Leave the checkout for the next fresh scope; do not merge an unbound
-    revision or restart from the published head.
+    by the server). Run focused tests for changed and conflict-resolved paths
+    before repo_push.
+    In pr_mergeability_conflicting, provide per-path repo_commit conflict_evidence
+    for conflicts. Run repo_test with no selectors after resolving them; every
+    configured leg of the default suite must pass at the merge commit.
+    After push, comment on each resolution and re-request review. Never rebase
+    a conflicting scope.
+    base_merge_limit_reached means local work is retained for a later turn.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 
@@ -11319,8 +11433,7 @@ def repo_rebase(
     _HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):
     `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
-    Merge-only maintenance verifies the event's exact base independently of
-    history-rewrite authority; a moved base requires a fresh event.
+    Exact-bound maintenance rebases still require a fresh event if the base moves.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
@@ -11359,7 +11472,13 @@ def repo_push(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Push HEAD to the one destination ref in the immutable PR scope."""
+    """Publish HEAD to the scope's one PR branch after checking the verified live base.
+
+    On base_remerged, nothing was pushed: run focused tests for this turn's changed
+    paths and any conflict-resolved paths, then retry repo_push in the same repair.
+    On merge_conflict, resolve and commit it in the active checkout before testing
+    and retrying. A clean re-merge does not require a local full suite.
+    """
     return _execute(runtime, repository, pull_request, GitPush())
 
 
