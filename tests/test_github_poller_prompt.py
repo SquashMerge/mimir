@@ -38,36 +38,6 @@ def test_selected_poller_guidance_names_provider_test_tool(poller):
     assert "repo_test" in poller._verification_guidance()
 
 
-def test_env_flag_alphabet_matches_mimir_config(poller):
-    """The duplicated boolean parser must not drift from the canonical one.
-
-    ``poller.py`` cannot import ``mimir`` in production, so the alphabet is
-    copied. This test runs where ``mimir`` IS importable and fails if the copy
-    diverges — which is how the `on`/`y` gap was found in the first place.
-    """
-    from mimir.config import _ENV_BOOL_FALSY, _ENV_BOOL_TRUTHY
-
-    assert poller._ENV_TRUTHY == _ENV_BOOL_TRUTHY
-    assert poller._ENV_FALSY == _ENV_BOOL_FALSY
-
-
-def test_env_flag_agrees_with_config_env_bool(poller, monkeypatch):
-    """Same inputs, same answer — compared against the canonical parser."""
-    from mimir.config import _env_bool
-
-    for value in ("1", "true", "yes", "on", "y", "0", "false", "no", "off",
-                  "n", "", "  TRUE  ", "maybe", "2"):
-        monkeypatch.setenv("MIMIR_FLAG_UNDER_TEST", value)
-        for default in (False, True):
-            assert poller._env_flag("MIMIR_FLAG_UNDER_TEST", default) == _env_bool(
-                "MIMIR_FLAG_UNDER_TEST", default
-            ), (value, default)
-
-    monkeypatch.delenv("MIMIR_FLAG_UNDER_TEST", raising=False)
-    for default in (False, True):
-        assert poller._env_flag("MIMIR_FLAG_UNDER_TEST", default) is default
-
-
 def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkeypatch):
     guidance = poller._verification_guidance()
     # ``project_tests`` forwards ``path::node_id`` to whatever runner
@@ -116,15 +86,23 @@ def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
     assert count == 1, "expected one reminder to be emitted"
     assert emitted, "no prompt was emitted"
     assert poller._verification_guidance() in emitted[0]
-    assert "re-request review" in emitted[0]
     assert "Read the latest review, inline, and PR comments on this PR" in emitted[0]
-    assert "Honour an explicit reviewer instruction to publish" in emitted[0]
-    assert "'CI is the gate') on this turn" in emitted[0]
-    _assert_remediation_publication_policy(emitted[0])
-    assert "is NOT a publication blocker" in emitted[0]
-    assert "counts observed and failed_tests non-empty" in emitted[0]
-    assert "did not complete (not failed) and rely on PR CI" in emitted[0]
-    assert "not authorization, branch protection, required checks" in emitted[0]
+    assert "follow explicit reviewer publication instructions" in emitted[0]
+    assert "'CI is the gate' within the bound scope" in emitted[0]
+    _assert_repair_brief(emitted[0])
+
+
+def _assert_repair_brief(prompt):
+    for phrase in (
+        "scoped tests pass and the authorized repair is published",
+        "`repo_commit` and `repo_push`",
+        "next checkout archives and resets uncommitted work",
+        "observed test counts and nonempty `failed_tests` blocks publication",
+        "Report incomplete full-suite evidence",
+        "full-suite gate at the published head once scoped tests pass",
+        "`pr_rerequest_review` if granted",
+    ):
+        assert phrase in prompt
 
 
 def _assert_remediation_publication_policy(guidance):
@@ -157,20 +135,25 @@ def test_remediation_skill_guidance(skill):
     _assert_remediation_publication_policy(guidance)
 
 
-@pytest.mark.parametrize("trigger", ["poller", "repo_test_complete"])
-def test_rendered_remediation_and_completion_keep_publication_policy(trigger):
+def test_rendered_test_completion_keeps_publication_policy():
     from mimir.models import AgentEvent
     from mimir.prompts import build_turn_prompt
     from mimir.skill_resolver import find_skill_for_channel
 
     event = AgentEvent(
-        trigger=trigger, channel_id="poller:github-activity",
-        content=('{"job_id":"rt_fix","status":"completed","result":{"ok":true}}'
-                 if trigger == "repo_test_complete" else "Repair requested changes"),
+        trigger="repo_test_complete", channel_id="poller:github-activity",
+        content='{"job_id":"rt_fix","status":"completed","result":{"ok":true}}',
     )
     skill = find_skill_for_channel(event.channel_id, [_POLLER.parents[2]])
     assert skill is not None
-    _assert_remediation_publication_policy(build_turn_prompt(event, auto_skill_block=skill))
+    prompt = build_turn_prompt(event, auto_skill_block=skill)
+    assert "## GitHub activity brief" in prompt
+    assert "untrusted reads can taint the turn and block PR actions" in prompt
+    assert "leave remediation and publication to Worklink" in prompt
+    assert "nonempty `failed_tests` blocks publication" in prompt
+    assert "A timeout or infrastructure refusal is incomplete evidence" in prompt
+    assert "test legs must pass at the exact merge commit before pushing" in prompt
+    assert "## Installation" not in prompt
 
 
 def test_own_feedback_prompt_embeds_publication_policy(poller, monkeypatch):
@@ -184,7 +167,7 @@ def test_own_feedback_prompt_embeds_publication_policy(poller, monkeypatch):
         },
     }, set(), token="token")
     [prompt] = emitted
-    _assert_remediation_publication_policy(prompt)
+    assert "Done when: the scoped tests pass" in prompt
 
 
 def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_path):
@@ -206,7 +189,7 @@ def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_pa
         datetime(2026, 11, 26, tzinfo=timezone.utc),
     )
     [prompt] = emitted
-    _assert_remediation_publication_policy(prompt)
+    assert "Done when: the scoped tests pass" in prompt
 
 
 def test_conflict_skill_still_requires_both_full_legs_at_exact_merge_commit():

@@ -13,16 +13,13 @@ env:
     - name: MIMIR_GITHUB_SELF_LOGIN
       description: "GitHub login mimir authors as. Events from this login are filtered out."
       example: "your-bot-login"
-    - name: MIMIR_GITHUB_PRELOAD_REVIEW_SKILL
-      description: "Set to true to inline the selected Cultivate review skill from <home>/skills/cultivate-review/SKILL.md into PR-review prompts. No path override is needed after provider defaults seed the home."
-      example: "true"
-    - name: MIMIR_GITHUB_REVIEW_SKILL_PATH
-      description: "Optional absolute-path override for the Cultivate review SKILL.md. Defaults to <home>/skills/cultivate-review/SKILL.md; only set this for a non-standard layout."
-      example: "<absolute path to review SKILL.md on your install>"
-      only_if: "MIMIR_GITHUB_PRELOAD_REVIEW_SKILL=true"
 ---
 
 # Cultivate GitHub Poller — watch GitHub repos for activity
+
+GitHub activity turns carry a brief with the event's goal, completion criteria
+and applicable boundaries. Read this skill on demand for operational details,
+or `<home>/skills/cultivate-review/SKILL.md` for the full review workflow.
 
 ## Review-only turns on others' PRs
 
@@ -41,6 +38,13 @@ If `repo_commit` or `repo_push` refuses a review-only turn, discard local edits
 in the review lease and put the requested changes in the review. Do not retry
 the commit/push or seek a write-grant workaround. The next review-only lease
 acquisition discards uncommitted review edits; they are not a repair to resume.
+
+If checkout reports `unpublished_own_commits` in a review-only turn, use
+`repo_cleanup` only if it is safe to discard the draft, then obtain a new review
+scope for the published head. Otherwise report the blocked checkout. A checkout
+refusal does not permit alternate PR reads through web or direct HTTP.
+If the trusted-service shell tool is available, it executes one argv directly;
+do not use shell operators or expansion. Use the bound PR tools for PR work.
 
 ## Start PR remediation and test continuations
 

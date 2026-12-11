@@ -1889,15 +1889,16 @@ def test_read_env_specs_no_skill_md_returns_empty(tmp_path):
 
 
 def test_read_env_specs_github_poller_real_file():
-    from pathlib import Path as P
-    poller_dir = P(__file__).parent.parent / "optional-skills" / "github-poller"
-    if not poller_dir.is_dir():
-        pytest.skip("optional-skills/github-poller not on disk")
+    poller_dir = (
+        Path(__file__).resolve().parents[1]
+        / "plugins/cultivate/mimir_cultivate/defaults/skills/github-poller"
+    )
     req, opt = read_env_specs(poller_dir)
     assert any(s.name == "GITHUB_REPOS" for s in req)
-    assert any(s.name == "MIMIR_GITHUB_REVIEW_SKILL_PATH" for s in opt)
-    path_spec = next(s for s in opt if s.name == "MIMIR_GITHUB_REVIEW_SKILL_PATH")
-    assert path_spec.only_if == "MIMIR_GITHUB_PRELOAD_REVIEW_SKILL=true"
+    assert any(s.name == "MIMIR_GITHUB_SELF_LOGIN" for s in opt)
+    assert {"MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "MIMIR_GITHUB_REVIEW_SKILL_PATH"}.isdisjoint(
+        spec.name for spec in req + opt
+    )
 
 
 # ─── prompt_and_write_env ────────────────────────────────────────────

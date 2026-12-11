@@ -30,8 +30,8 @@ def test_ci_remediation_dispatch_classifies_before_editing(monkeypatch, tmp_path
     )
     prompt, = prompts
     assert "repo_diff(mode='base', failing_test=" in prompt
-    assert "Remediate when the failing test or an imported module is in the PR's changed paths" in prompt
-    assert "report the unrelated failure with pr_comment or operator escalation" in prompt
+    assert "when the classifier links the failure to the PR or attests an exact repair scope" in prompt
+    assert "report unrelated or insufficient evidence with `pr_comment` or operator escalation" in prompt
     assert "leave the PR unchanged" in prompt
 
 

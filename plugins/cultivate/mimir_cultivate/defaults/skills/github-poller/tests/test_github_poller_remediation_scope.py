@@ -359,7 +359,7 @@ def test_configuration_cannot_widen_scope_but_auto_review_still_applies(tick, mo
     else:
         [prompt] = reviews
         _assert_review_only(prompt)
-        assert "REVIEW SUBMISSION RULE" in prompt
+        assert "the findings and verdict are on GitHub via `pr_submit_review`" in prompt
 
 
 @pytest.mark.parametrize("mismatch", [None, "branch", "pr_url", "head_sha", "publisher"])
