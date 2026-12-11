@@ -1,6 +1,6 @@
 ---
 name: pollers
-description: Build and manage pollers — subprocess scripts that check external services on a cron schedule, emit JSONL events on change, and stay silent otherwise (silence-as-filter). Use when authoring a poller (`pollers.json` plus a script in any language), debugging why one isn't firing, or extending an existing one. Tool-dependent steps require tools in the current turn's tool list; poller service turns may lack tools. The framework discovers `<home>/skills/<name>/pollers.json` at startup and via `reload_pollers`; each event starts a fresh turn on a `poller:<name>` channel. Companion to `world-scanning`, which catalogs what to poll. Distinct from `async-tasks` (one-shot wake-up via bash_async) and in-process scheduler callables (saga-consolidate, oauth-usage-poll), which mutate internal state without subprocess isolation.
+description: Build and manage pollers — subprocess scripts that check external services on a cron schedule, emit JSONL events on change, and stay silent otherwise (silence-as-filter). Use when authoring a poller (`pollers.json` plus a script in any language), debugging why one isn't firing, or extending an existing one. Tool-dependent steps require tools in the current turn's tool list; poller service turns may lack tools. The framework discovers `<home>/skills/<name>/pollers.json` at startup and via `reload_pollers`; each event starts a fresh turn on a `poller:<name>` channel. Companion to `world-scanning`, which catalogs what to poll. Distinct from `async-tasks` (one-shot wake-up via shell_exec in async mode) and in-process scheduler callables (saga-consolidate, oauth-usage-poll), which mutate internal state without subprocess isolation.
 success_criteria:
   # The pollers skill is for *building* or *fixing* pollers — both
   # produce a write under skills/<poller>/pollers.json (the manifest)
@@ -32,7 +32,7 @@ success_criteria:
 required tools are present in the current turn's tool list. Poller service turns
 can have a restricted tool list or no tools at all; a manifest capability is not
 proof that a tool is available. Check before shell execution (`shell_exec`),
-`bash_async`, `reload_pollers`, `send_message`, or saga writes such as
+`shell_exec`, `reload_pollers`, `send_message`, or saga writes such as
 `memory_store` and `saga_feedback`. If a required tool is absent, state the
 limitation rather than inventing alternate tools or claiming the action happened.
 Existing admin instructions and the authority/scoping rules below still apply.
@@ -75,7 +75,7 @@ Pollers are lightweight scripts that check external services on a schedule and r
 why an existing poller isn't firing, or extending an existing one (new emit type,
 schedule change, new pass-through env var). Distinct from `world-scanning` (which
 catalogs *what* to poll) and from `async-tasks` (one-shot subprocess via
-`bash_async`, not recurring).
+`shell_exec` in async mode, not recurring).
 
 **Requires**: A clear answer to "what state am I checking?"; the cron expression for
 the check cadence; the ability to write the script in any language (the framework

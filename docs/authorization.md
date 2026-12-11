@@ -204,7 +204,8 @@ The matrix currently contains:
 The file operation groups above mean the exact synchronous/asynchronous names
 present in the matrix (`read_file`/`aread`, `ls`/`als`, `glob`/`aglob`, and
 `grep`/`agrep`); `file_search` is included for scheduler and poller. "Turn
-reads" means `get_turn` and `mimir_get_turn`. The exact tuple remains the source
+reads" means `get_turn`. Shell capability IDs `shell_exec` and `bash_async`
+authorize sync and async mode, respectively, of the `shell_exec` tool. The exact tuple remains the source
 of truth when changing the matrix.
 
 The scheduler entry currently declares `Scheduler._fire_job`; the live producer
@@ -780,7 +781,7 @@ this setting, and ordinary `python -c`, `node -e`, `ruby -e`, `sh -c`, and
 equivalent service requests remain outside every profile.
 
 The shell compatibility path runs configured tests only through synchronous
-`shell_exec`, directly with `shell=False`. `bash_async` refuses them as
+`shell_exec` in sync mode, directly with `shell=False`. Async mode refuses them as
 `project_test_async_refused`, keeping
 the existing 60-second wall-clock bound. Expiry returns the named
 `project_test_timeout` refusal; returned stdout and stderr are capped at 4,000

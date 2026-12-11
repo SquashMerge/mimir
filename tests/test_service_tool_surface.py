@@ -104,7 +104,7 @@ def tools(*names: str) -> list[StructuredTool]:
 
 INVENTORY = (
     "web_search", "fetch_url", "memory_query", "memory_get", "write_todos",
-    "read_file", "memory_store", "shell_exec", "bash_async", "bash_jobs_list",
+    "read_file", "memory_store", "shell_exec", "bash_jobs_list",
     "bash_job_output", "write_file", "edit_file", "send_message", "saga_feedback",
     "saga_mark_contributions", "saga_end_session", "saga_record_skill_learning",
     "saga_forget", "rebuild_index", "spawn_open_code", "worklink_run",
@@ -112,9 +112,43 @@ INVENTORY = (
 )
 OPEN = list(INVENTORY[:5])
 CODE_EXECUTION = OPEN + [
-    "read_file", "memory_store", "shell_exec", "bash_async", "bash_jobs_list",
+    "read_file", "memory_store", "shell_exec", "bash_jobs_list",
     "bash_job_output", "write_file", "edit_file", "send_message",
 ]
+
+
+@pytest.mark.parametrize(("granted", "denied_mode"), [("shell_exec", "async"), ("bash_async", "sync")])
+@pytest.mark.asyncio
+async def test_shell_modes_keep_separate_service_grants(granted, denied_mode, maintenance_git_home):
+    from mimir.tools.extra import shell_exec
+
+    service = replace(
+        builtin_trigger_service_principal("heartbeat", maintenance_git_home),
+        capabilities=(granted, "bash_jobs_list", "bash_job_output"),
+        filesystem_read_roots=(str(maintenance_git_home.resolve()),),
+    )
+    context = auth(service, enforcement_enabled=True, ifc_labels=InformationFlowLabels())
+    request = ModelRequest(model=RecordingModel(), messages=[], tools=[shell_exec],
+                           runtime=Runtime(context=context))
+    filtered = ServiceToolSurfaceMiddleware()._filter_request(request)
+    assert filtered.tools == [shell_exec]
+    granted_mode = "async" if granted == "bash_async" else "sync"
+    assert f"Shell modes granted to this service: {granted_mode}." in filtered.system_message.text
+
+    async def handler(call):
+        return ToolMessage(content="permitted", tool_call_id=call.tool_call["id"])
+
+    for mode, expected in ((denied_mode, "error"), (granted_mode, "success")):
+        call = ToolCallRequest(
+            tool_call={"name": "shell_exec", "id": "mode-check", "args": {
+                "command": "git status --short", "cwd": str(maintenance_git_home), "mode": mode,
+            }},
+            tool=shell_exec, state=None, runtime=Runtime(context=context),
+        )
+        result = await BudgetGateMiddleware().awrap_tool_call(call, handler)
+        assert result.status == expected, result.content
+        if expected == "error":
+            assert result.name == "shell_exec"
 
 
 def test_selected_cultivate_restores_only_registered_code_execution_tools():
@@ -319,7 +353,7 @@ async def test_real_graph_surface_and_unknown_tool_listing(kind, asynchronous):
             assert f"Available tools: {', '.join(expected)}." in prompt
             unavailable = (
                 "bash_exec, execute, replace_file." if kind == "code_execution" else
-                "shell_exec, bash_exec, bash_async, bash_jobs_list, bash_job_output, "
+                "shell_exec, bash_exec, bash_jobs_list, bash_job_output, "
                 "execute, write_file, edit_file, replace_file, send_message."
             )
             assert f"Unavailable common shell/background/file-write/reply tools: {unavailable}" in prompt
@@ -440,11 +474,11 @@ def test_core_synthesis_policy_excludes_task_tool_families():
 
     names = synthesis_tool_names(core_policy_registry())
     assert names == {
-        "memory_get", "mimir_get_turn", "write_file", "saga_feedback", "saga_end_session",
+        "memory_get", "get_turn", "write_file", "saga_feedback", "saga_end_session",
     }
     assert not names.intersection({
         "repo_checkout", "pr_checks", "pull_request_read", "worklink_run",
-        "shell_exec", "bash_async", "send_message", "operator_alert", "task",
+        "shell_exec", "send_message", "operator_alert", "task",
     })
     assert not any(name.startswith(("repo_", "pr_", "worklink_")) for name in names)
 
@@ -458,7 +492,7 @@ def test_synthesis_surface_matches_session_boundary_gate(tmp_path, monkeypatch, 
     candidates = (
         "memory_query", "file_search", "read_file", "commitment_list",
         "write_todos", "memory_get", "saga_feedback", "saga_end_session",
-        "write_file", "mimir_get_turn", "explicit_open",
+        "write_file", "get_turn", "explicit_open",
     )
     request = ModelRequest(
         model=RecordingModel(), messages=[], tools=tools(*candidates),
@@ -467,7 +501,7 @@ def test_synthesis_surface_matches_session_boundary_gate(tmp_path, monkeypatch, 
     filtered = ServiceToolSurfaceMiddleware()._filter_request(request)
     expected = [
         "memory_get", "saga_feedback", "saga_end_session",
-        "write_file", "mimir_get_turn",
+        "write_file", "get_turn",
     ]
     assert [t.name for t in filtered.tools] == expected
     availability = filtered.system_message.text.split("Available tools: ", 1)[1]
