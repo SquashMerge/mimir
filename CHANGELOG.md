@@ -8,6 +8,40 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc29] — 2026-12-11
+
+- Fix Worklink session recovery and orphan-lock reconciliation to recognize the deployment's configured Chainlink identity, including `cultivate-worklink` on setup deployments.
+
+- Allow `mimir worklink grant-attempt` to grant one audited claim attempt to an exhausted epic with no live driver (#2385).
+
+- Give explicitly reattached OpenCode epics a fresh deadline when Worklink dispatches them.
+
+- Show agents the active turn timeout, the synchronous shell limit, poller prompt cuts and retrieval guidance, and Worklink builder deadlines and budgets.
+
+- Raise the default per-turn tool-call budget to 400 and show the model its usage at 75% and 90% (#2388).
+
+- Wait for CI before automatically reviewing each PR head once, while allowing trusted human re-requests.
+
+- Let unattended Worklink OpenCode builders report task and environment problems to the operator without stopping the run.
+
+- Consolidate turn lookup under `get_turn` and local shell execution under `shell_exec` (sync or async). Remove the unused Worklink `reviewer_backend` setting and omit todo planning on poller and heartbeat turns by default.
+
+- Fix GitHub poller remediation checkouts so they can archive retained unpublished work and restart from the published PR head.
+
+- Add a separate small heavy-run lane with a bounded runtime, CPU limits, and per-tier timing reports.
+
+- Keep factory epic sandboxes owned by Worklink and repair legacy mixed ownership before resuming a parked run.
+
+- Worklink CI waits back off on GitHub rate limits and share a configurable hourly request budget across detached controllers and the recovery reaper.
+
+- Worklink records which builder deadline expired and how much heavy-lease wait it credited. Lease-driven failures can retry from preserved work; dispatch-fencing leaf incidents are visible in labels and status and remind operators every four hours.
+
+- Pin Worklink's factory, OpenCode adapter, and Claude plugin to 0.15.0. Worklink warns and drops legacy `story-reader` profiles, and refuses recovery of runs with a retired repair journal until they are finished or discarded on 0.14.3.
+
+- Retry eligible PR base merges on the next GitHub poll when the bound base advances, preserving unpublished merge work and backing off after three consecutive refusals.
+
+- Fix Worklink epic session recovery after an OpenCode daemon restart.
+
 ## [1.0.0rc28] — 2026-12-09
 
 - Let Cultivate abandon held PR checkout candidates and restart from the published head while keeping superseded work available for operator recovery.
