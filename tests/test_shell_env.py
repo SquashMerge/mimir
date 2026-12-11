@@ -80,7 +80,7 @@ async def test_otlp_credentials_never_reach_shell_children(
 
             shell_async.set_shell_job_registry(registry, on_complete=on_complete)
             try:
-                result = await shell_async.bash_async.coroutine(command="env")
+                result = await shell_exec.ainvoke({"command": "env", "mode": "async"})
                 assert "Spawned job" in result
                 assert await asyncio.to_thread(completed.wait, 10)
                 assert jobs[0].exit_code == 0
@@ -222,11 +222,11 @@ else:
     from mimir.plugins.core import core_policy_registry
     selected = core_policy_registry()
 gate = BudgetGateMiddleware(selected)
-def request(name, tool):
-    return ToolCallRequest(tool_call={"name": name, "args": {"command": "printf direct-ok"},
+def request(mode):
+    return ToolCallRequest(tool_call={"name": "shell_exec", "args": {"command": "printf direct-ok", "mode": mode},
                                  "id": "generic-shell", "type": "tool_call"},
-                           tool=tool, state=None, runtime=Runtime(context=middleware_auth_context()))
-sync = gate.wrap_tool_call(request("shell_exec", shell_exec), lambda call: call.tool.invoke(call.tool_call["args"]))
+                           tool=shell_exec, state=None, runtime=Runtime(context=middleware_auth_context()))
+sync = gate.wrap_tool_call(request("sync"), lambda call: call.tool.invoke(call.tool_call["args"]))
 assert "direct-ok" in str(sync) and "exit=0" in str(sync), sync
 async def run():
     registry = ShellJobRegistry(jobs_dir=Path(sys.argv[1]))
@@ -236,7 +236,7 @@ async def run():
     try:
         async def execute(call):
             return await call.tool.ainvoke(call.tool_call["args"])
-        output = await gate.awrap_tool_call(request("bash_async", shell_async.bash_async), execute)
+        output = await gate.awrap_tool_call(request("async"), execute)
         assert "Spawned job" in str(output), output
         assert await asyncio.to_thread(done.wait, 15)
         assert completed[0].exit_code == 0
@@ -280,7 +280,7 @@ async def test_interactive_sync_and_async_children_receive_same_scrubbed_env(
 
     shell_async.set_shell_job_registry(registry, on_complete=on_complete)
     try:
-        result = await shell_async.bash_async.coroutine(command="env", cwd=str(tmp_path))
+        result = await shell_exec.ainvoke({"command": "env", "cwd": str(tmp_path), "mode": "async"})
         assert "Spawned job" in result
         assert await asyncio.to_thread(done.wait, 10)
         [job] = completed
@@ -493,7 +493,7 @@ async def test_implicit_gh_token_is_masked_in_child_output(
 
             monkeypatch.setattr(shell_async, "_REGISTRY", registry)
             monkeypatch.setattr(shell_async, "_ON_COMPLETE", on_complete)
-            result = await shell_async.bash_async.coroutine(command="gh api user")
+            result = await shell_exec.ainvoke({"command": "gh api user", "mode": "async"})
             assert "Spawned job" in result
             assert await asyncio.to_thread(completed.wait, 10)
             job = captured[0]

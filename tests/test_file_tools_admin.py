@@ -88,7 +88,6 @@ FILE_READ_TOOLS = [
     "file_search",
     "rebuild_index",
     "get_turn",
-    "mimir_get_turn",
 ]
 
 

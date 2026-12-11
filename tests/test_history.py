@@ -1026,10 +1026,11 @@ def test_set_global_buffer_accepts_none_and_clears_state(tmp_path: Path):
     assert get_global_buffer() is None
 
 
-def test_turns_log_path_can_be_cleared(tmp_path: Path):
-    from mimir.tools.extra import _TURN_STATE, _read_turn_record, set_turns_log_path
+def test_turns_log_path_can_be_cleared(tmp_path: Path, monkeypatch):
     from langchain_core.tools import ToolException
+    from mimir.tools.extra import _TURN_STATE, get_turn, set_turns_log_path
 
+    monkeypatch.setitem(_TURN_STATE, "turns_log_path", None)
     path = tmp_path / "turns.jsonl"
     set_turns_log_path(path)
     assert _TURN_STATE["turns_log_path"] is path
@@ -1038,7 +1039,7 @@ def test_turns_log_path_can_be_cleared(tmp_path: Path):
 
     assert _TURN_STATE["turns_log_path"] is None
     with pytest.raises(ToolException, match="get_turn failed: turns log path not configured"):
-        _read_turn_record("turn-1")
+        get_turn.invoke({"turn_id": "turn-1"})
 
 
 def test_web_home_can_be_cleared(tmp_path: Path):

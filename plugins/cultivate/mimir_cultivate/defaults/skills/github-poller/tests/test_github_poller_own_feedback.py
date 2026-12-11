@@ -174,6 +174,9 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     )
     assert skill is not None
     prompt = build_turn_prompt(event, auto_skill_block=skill)
+    brief = prompt.split("## GitHub activity brief", 1)[1].split("\n## ", 1)[0]
+    assert "or calling `get_turn`" in brief
+    assert "`mimir_get_turn`" not in brief
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
     assert "## Installation" not in prompt

@@ -6690,7 +6690,7 @@ _PR_HOME_INGEST_RECOVERY_HINT = (
     "\nFor PR remediation in a fresh turn, start with repo_checkout(repository, "
     "pull_request) for the bound PR and use typed PR and repository tools for "
     "state; avoid listing, grepping or reading /mimir-home, turn logs, or "
-    "calling mimir_get_turn."
+    "calling get_turn."
 )
 
 

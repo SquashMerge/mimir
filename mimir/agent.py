@@ -1717,7 +1717,7 @@ class Agent:
         # asyncio docs.
         self._bg_tasks: set[asyncio.Task] = set()
 
-        # Async-shell job registry — backs the bash_async /
+        # Async-shell job registry — backs shell_exec's async mode and the
         # bash_jobs_list / bash_job_output tools. One registry per
         # Agent (process-scoped); waiter threads spawned by
         # ``spawn()`` live for the duration of the subprocess they
@@ -2171,7 +2171,7 @@ class Agent:
                 # built-ins — production heartbeats hit 142 tool_calls
                 # vs a budget of 120 with zero denials firing.
                 from .tools.budget_gate import BudgetGateMiddleware
-                from langchain.agents.middleware import TodoListMiddleware
+                from .tools.todo_list import TurnTodoListMiddleware
                 # chainlink #266 (slice 3): on non-poller turns the model
                 # loads a skill by read_file-ing its SKILL.md; this middleware
                 # appends that skill's recorded learnings to the result. Ordered
@@ -2204,7 +2204,7 @@ class Agent:
                     home=self._config.home, policy=self._config.plugin_manager.policy,
                 )
                 self._agent_middleware = (
-                    TodoListMiddleware(),
+                    TurnTodoListMiddleware(enable_background=self._config.background_write_todos),
                     IterationGateMiddleware(),
                     ServiceToolSurfaceMiddleware(self._config.plugin_manager.policy),
                     BudgetGateMiddleware(self._config.plugin_manager.policy),
@@ -2235,6 +2235,7 @@ class Agent:
                 ),
                 subagents=build_mimir_subagents(
                     home=self._config.home, policy=self._config.plugin_manager.policy,
+                    background_write_todos=self._config.background_write_todos,
                 ),
                 context_schema=AuthContext,
             )

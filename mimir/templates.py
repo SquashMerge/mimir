@@ -35,7 +35,7 @@ tools are not available in this turn.
 If you do need the full content of a specific turn (its tool sequence,
 reasoning, or full output) for memory capture, call:
 
-  mimir_get_turn(turn_id="<id>")
+  get_turn(turn_id="<id>")
 
 It returns the turn's `output` and `events` (no `input` — the prompt
 that fed that turn isn't useful for synthesis and re-embedding it is
@@ -73,7 +73,7 @@ confabulating durable rules from one-off events. A new candidate file is
 the safe path.
 
 Use `write_file` to create new files; it cannot overwrite existing files.
-Call `mimir_get_turn` only for turns
+Call `get_turn` only for turns
 whose summary suggests they're worth a closer look. Skip this step
 entirely if nothing notable came up — no need to manufacture content.
 
@@ -102,12 +102,12 @@ laundering guardrails:
 
 - Do not coin or cite formal rule / pattern / heuristic names as if
   they are durable doctrine unless the name appears in a durable source
-  you can verify with `memory_get` or `mimir_get_turn` using an atom or turn
+  you can verify with `memory_get` or `get_turn` using an atom or turn
   id already present in this session context. Otherwise describe the behavior
   plainly, or tag a claim needing a file read `[verify before quoting]`.
 - For artifact-status claims in `summary`, `unfinished`, or `closed_since`
   — PRs, CI, Chainlink IDs, branches, files, jobs, proposals — use only the
-  provided turn summaries or `mimir_get_turn` for turn ids already present in
+  provided turn summaries or `get_turn` for turn ids already present in
   this session context. These record session evidence, not known-live state.
   If that evidence does not establish the claim, mark it `[verify before quoting]`.
   Never use forge or repository tools to confirm status, or read a file or
@@ -190,7 +190,7 @@ tools are not available in this turn.
 If you do need the full content of a specific turn (its tool sequence,
 reasoning, or full output) for memory capture, call:
 
-  mimir_get_turn(turn_id="<id>")
+  get_turn(turn_id="<id>")
 
 It returns the turn's `output` and `events` (no `input` — the prompt
 that fed that turn isn't useful for synthesis and re-embedding it is
@@ -228,7 +228,7 @@ confabulating durable rules from one-off events. A new candidate file is
 the safe path.
 
 Use `write_file` to create new files; it cannot overwrite existing files.
-Call `mimir_get_turn` only for turns
+Call `get_turn` only for turns
 whose summary suggests they're worth a closer look. Skip this step
 entirely if nothing notable came up — no need to manufacture content.
 
@@ -239,12 +239,12 @@ laundering guardrails:
 
 - Do not coin or cite formal rule / pattern / heuristic names as if
   they are durable doctrine unless the name appears in a durable source
-  you can verify with `memory_get` or `mimir_get_turn` using an atom or turn
+  you can verify with `memory_get` or `get_turn` using an atom or turn
   id already present in this session context. Otherwise describe the behavior
   plainly, or tag a claim needing a file read `[verify before quoting]`.
 - For artifact-status claims in `summary`, `unfinished`, or `closed_since`
   — PRs, CI, Chainlink IDs, branches, files, jobs, proposals — use only the
-  provided turn summaries or `mimir_get_turn` for turn ids already present in
+  provided turn summaries or `get_turn` for turn ids already present in
   this session context. These record session evidence, not known-live state.
   If that evidence does not establish the claim, mark it `[verify before quoting]`.
   Never use forge or repository tools to confirm status, or read a file or
@@ -307,7 +307,7 @@ def load_template(name: str, default: str, prompts_dir: Path | None) -> str:
 
 # Output preview cap — characters, not tokens. Synthesis only needs a
 # hint at what the turn was about; details get fetched via
-# ``mimir_get_turn`` if step 1 (memory capture) wants to look closer.
+# ``get_turn`` if step 1 (memory capture) wants to look closer.
 _OUTPUT_PREVIEW_CHARS = 200
 
 
@@ -332,7 +332,7 @@ def _turn_summary_lines(turns_window: list[dict]) -> str:
 
     Each line names: turn_id, trigger, cost (if known), tool-call count,
     output preview, and the atoms this turn cited. The agent uses this
-    to decide whether to fetch the full turn via ``mimir_get_turn``.
+    to decide whether to fetch the full turn via ``get_turn``.
     """
     if not turns_window:
         return "(no turns recorded for this session)"
