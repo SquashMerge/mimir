@@ -3292,6 +3292,67 @@ def test_middleware_sync_wrap_passes_through_under_budget():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("message_id", [None, "explicit-result-id"], ids=["default-id", "explicit-id"])
+async def test_tool_gate_preserves_only_explicit_result_ids(asynchronous, message_id):
+    request = _make_request("write_todos", "todo-call", _untainted_ifc_auth())
+    artifact = {"items_written": 1}
+    handler_result = ToolMessage(
+        content="saved", name="write_todos", tool_call_id="todo-call", artifact=artifact,
+        **({"id": message_id} if message_id is not None else {}),
+    )
+
+    def handler(_request):
+        return handler_result
+
+    async def async_handler(tool_request):
+        return handler(tool_request)
+
+    gate = BudgetGateMiddleware()
+    result = (
+        await gate.awrap_tool_call(request, async_handler)
+        if asynchronous else gate.wrap_tool_call(request, handler)
+    )
+
+    assert result is handler_result
+    assert result.id == message_id
+    assert result.tool_call_id == "todo-call"
+    assert result.status == "success"
+    assert result.content == "saved"
+    assert result.artifact == artifact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_gate_denial_has_no_auto_message_id(asynchronous):
+    turn = _make_ctx(budget=1)
+    turn.tool_call_count = 1
+
+    def handler(_request):
+        pytest.fail("budget denial dispatched the tool")
+
+    async def async_handler(request):
+        handler(request)
+
+    gate = BudgetGateMiddleware()
+    token = set_current_turn(turn)
+    try:
+        request = _make_request("write_todos", "over-budget")
+        result = (
+            await gate.awrap_tool_call(request, async_handler)
+            if asynchronous else gate.wrap_tool_call(request, handler)
+        )
+    finally:
+        reset_current_turn(token)
+
+    assert isinstance(result, ToolMessage)
+    assert result.id is None
+    assert result.tool_call_id == "over-budget"
+    assert result.status == "error"
+    assert "Tool-call budget exhausted" in result.content
+
+
+@pytest.mark.asyncio
 async def test_sync_and_async_tool_gate_paths_remain_in_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
