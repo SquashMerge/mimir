@@ -225,6 +225,103 @@ async def test_reclaimed_lease_wake_revalidates_live_scope_and_retries(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_present", [False, True])
+async def test_operator_restored_lease_wake_resumes_same_checkout(tmp_path, monkeypatch, already_present):
+    from mimir import access_control, event_logger
+    from mimir.models import NormalizedPullRequestSnapshot
+    from mimir.plugins.core import policy_scope
+    from mimir_cultivate import forge, repository
+    from tests.test_pr_checkout_lease import _git, _reclaimed_repair
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr(event_logger, "_logger", event_logger.EventLogger(
+        tmp_path / "events.jsonl", session_id="restore-wake",
+    ))
+    repo, prior, root, retained, head = _reclaimed_repair(
+        tmp_path, base_merge=True, reclaim=not already_present,
+    )
+    if already_present:
+        checkout = retained
+        bundle = repository._snapshot_refused_repair(checkout, runner=repository._default_runner)
+    else:
+        bundle = retained
+        checkout = repository.create_pr_checkout_lease(prior, owner=prior.principal, lease_root=root)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", prior.principal)
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda _: prior.canonical_repo)
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _: (
+        access_control.RepoBindingResolution(
+            (str(repo.resolve()), prior.canonical_origin), (str(repo.resolve()),), 1,
+        )
+    ))
+    monkeypatch.setattr(forge, "pr_trust_verdict", lambda *_: True)
+    snapshot = NormalizedPullRequestSnapshot(
+        repo=prior.canonical_repo, number=prior.pr_number, state="open", author=prior.principal,
+        head_repo=prior.head_repo, head_remote="origin", head_ref=prior.head_ref,
+        head_sha=prior.observed_head_sha, base_ref="main", base_sha=prior.observed_base_sha,
+    )
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: SimpleNamespace(
+        get_pull_request_snapshot=lambda *_: snapshot,
+    ))
+
+    # Drain the original reclaim wake first; restore must create a new one.
+    repository.acknowledge_pr_checkout_lease_wake(bundle, root)
+    assert repository.pending_pr_checkout_lease_wakes(root) == []
+    restored = repository.restore_pr_lease_recovery(bundle.stem, root)
+    assert restored["status"] == "restored" and restored["candidate_commits"] == (head,)
+    assert restored["wake_pending"] is True
+    assert repository._read_recovery_record(bundle, root)["wake_pending"] is True
+
+    # The recovery turn receives a fresh scope from Git and the live PR, under
+    # a base newer than the one that was previously merged into the repair.
+    (repo / "base.txt").write_text("second live base advance\n")
+    _git(repo, "commit", "-qam", "advance live base again")
+    _git(repo, "push", "origin", "main")
+    live_base = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr("mimir_cultivate.policy._live_base_sha", lambda *_: live_base)
+    events = []
+
+    async def enqueue(event):
+        events.append(event)
+        return len(events) > 1
+
+    policy = load_plugins(enable="cultivate").policy
+    sched = Scheduler(tmp_path / "scheduler.yaml", enqueue, home=tmp_path, policy=policy)
+    jobs.add_pr_checkout_lease_reaper_job(sched, root)
+    fire = sched._scheduler.get_job("pr-checkout-lease-reaper").func
+    with monkeypatch.context() as live_turn:
+        live_turn.setattr(jobs, "active_pr_checkout_lease_paths", lambda: {checkout.path})
+        await fire()
+    assert events == []
+    assert repository.pending_pr_checkout_lease_wakes(root)
+    await fire()
+    assert len(events) == 1
+    assert repository.pending_pr_checkout_lease_wakes(root)
+    await fire()
+    assert len(events) == 2
+    event = events[-1]
+    auth = access_control.create_auth_context(event, enforce=True, policy=policy)
+    scope = auth.repo_review_state.action_scope
+    assert scope.scope_id != prior.scope_id
+    assert scope.observed_head_sha == prior.observed_head_sha
+    assert scope.observed_base_sha == live_base
+    assert auth.scoped_pr_grants.get(scope.owner, scope, "repo.checkout") is not None
+    runtime = SimpleNamespace(context=auth, pre_turn_checkout=True)
+    with policy_scope(policy):
+        result = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+        assert result["status"] == "resumed"
+        assert result["path"] == str(checkout.path) and result["candidate_commits"] == (head,)
+        lease = auth.repo_review_state.checkout_lease
+        with repository.hold_pr_checkout_lease(lease):
+            assert repository.repo_status.func(scope.canonical_repo, scope.pr_number, runtime=runtime)["ok"]
+    assert _git(checkout.path, "rev-parse", "HEAD") == head
+    assert repository.pending_pr_checkout_lease_wakes(root) == []
+    await fire()
+    assert len(events) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("identity", ["own", "other_author", "unset_login", "blank_login"])
 async def test_reclaimed_lease_wake_checks_self_identity_before_scope_issuance(
     tmp_path, monkeypatch, identity,

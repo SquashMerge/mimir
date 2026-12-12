@@ -1131,6 +1131,7 @@ def test_recovery_stale_head_refuses_then_next_ordinary_event_succeeds(
     notice, = state.checkout_recovery_notices
     assert notice["detail"] == "scoped_head_stale"
     assert "next ordinary PR event" in notice["recovery"]
+    assert f"mimir cultivate pr-lease recovery restore {bundle.stem}" in notice["recovery"]
     scope = replace(prior, observed_head_sha=published)
     monkeypatch.setattr("mimir_cultivate.repository._observe_current_pr_head",
                         lambda _scope: published)
@@ -1737,10 +1738,146 @@ def test_recovery_bundle_ordinary_scope_restore_shapes(
         assert _git(lease.path, "rev-parse", "HEAD") == head
         assert lease.action_scope == scope
         assert pr_checkout_lease_attestation(auth, scope, lease).ok
-        records = list((root / ".recovery").glob("*.json"))
-        assert records and all(json.loads(p.read_text())["consumed"] for p in records)
         if shape == "changed_base":
-            assert not artifact.path.exists()
+            assert lease.path == artifact.path
+            assert list((root / ".recovery").glob("*.json")) == []
+        else:
+            assert json.loads(artifact.with_suffix(".json").read_text())["consumed"]
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("boundary", [
+    None, "draft", "moved_head", "stale_scope", "forge_moved", "foreign_principal", "another_branch",
+    "prior_scope_identity", "missing_prior_scope", "retargeted_base", "no_attestation", "lineage", "author",
+    "missing_publication", "unverified_base", "rewritten_base", "unreachable_scoped_base",
+    "active", "active_same_scope",
+])
+def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
+    from mimir.access_control import pr_checkout_lease_attestation
+    from mimir.event_logger import EventLogger
+    from mimir_cultivate import repository
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr("mimir.event_logger._logger", EventLogger(tmp_path / "events.jsonl", session_id="lease"))
+    repo, prior, root, retained, head = _reclaimed_repair(
+        tmp_path, reclaim=False, partial_repair=True, base_merge=boundary != "unverified_base",
+    )
+    scope = replace(prior, event_type="issue_comment")
+    if boundary == "active_same_scope":
+        scope = prior
+    elif boundary in {"moved_head", "stale_scope", "forge_moved"}:
+        # The new publication is contained in the candidate. An ancestry check
+        # against the new head alone would wrongly admit the remaining repair.
+        published = _git(retained.path, "rev-parse", f"{head}^")
+        _git(retained.path, "push", "origin", f"{published}:{prior.destination_ref}")
+        if boundary == "moved_head":
+            scope = replace(scope, observed_head_sha=published)
+    elif boundary == "foreign_principal":
+        scope = replace(scope, principal="different-bot")
+    elif boundary == "another_branch":
+        scope = replace(scope, destination_ref="refs/heads/other")
+        _git(repo, "push", "origin", f"{prior.observed_head_sha}:{scope.destination_ref}")
+    elif boundary == "prior_scope_identity":
+        recorded_scope = replace(prior, head_repo="another/repo")
+        retained = replace(retained, action_scope=recorded_scope, scope_id=recorded_scope.scope_id)
+    elif boundary == "missing_prior_scope":
+        retained = replace(retained, action_scope=None)
+    elif boundary == "retargeted_base":
+        scope = replace(scope, base_ref="release")
+        _git(repo, "push", "origin", "main:release")
+    elif boundary == "lineage":
+        retained.lineage[head] = False
+    elif boundary == "missing_publication":
+        _git(retained.path, "update-ref", "-d", repository.PUBLISHED_HEAD_REF)
+    elif boundary in {None, "draft", "unverified_base", "rewritten_base", "unreachable_scoped_base"}:
+        # Advance beyond the producing turn's verified base on the same PR.
+        _git(repo, "checkout", "-B", "next-main",
+             prior.observed_base_sha if boundary == "rewritten_base" else "main")
+        (repo / "main.txt").write_text("new main work\n")
+        _git(repo, "add", "main.txt")
+        _git(repo, "commit", "-qm", "advance main")
+        if boundary == "unreachable_scoped_base":
+            _git(retained.path, "fetch", str(repo), "next-main")
+        else:
+            _git(repo, "push", "--force", "origin", "HEAD:main")
+        if boundary != "rewritten_base":
+            scope = replace(scope, observed_base_sha=_git(repo, "rev-parse", "HEAD"))
+        if boundary == "unverified_base":
+            retained = replace(retained, verified_base_sha=None)
+        if boundary == "draft":
+            (retained.path / "draft.txt").write_text("uncommitted draft\n")
+
+    metadata = retained.path / repository._METADATA
+    repository._write_recovery_record(metadata, repository._metadata(retained))
+    before = metadata.read_bytes()
+    forge_head = published if boundary == "forge_moved" else scope.observed_head_sha
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: forge_head)
+    monkeypatch.setattr("mimir_cultivate.scheduler.active_pr_checkout_lease_paths",
+                        lambda: {retained.path} if boundary in {"active", "active_same_scope"} else set())
+    state = RepoReviewState(scope)
+    auth = _recovery_auth(scope, state)
+    auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = boundary != "author"
+    attestations = []
+
+    def attest(candidate):
+        attestations.append(candidate.scope_id)
+        verdict = pr_checkout_lease_attestation(auth, scope, candidate)
+        if not verdict.ok:
+            raise repository.LeaseAttestationRefusal(verdict.reason, existing=True)
+
+    def acquire():
+        return repository.acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=root, review_state=state,
+            attest_resume=None if boundary == "no_attestation" else attest,
+        )
+
+    if boundary in {None, "draft"}:
+        lease, candidates = acquire()
+        assert lease.path == retained.path and candidates == (head,)
+        assert lease.head_sha == state.git_expected_head == head
+        assert attestations == [scope.scope_id]
+        assert lease.scope_id == scope.scope_id != prior.scope_id
+        assert lease.scope_base_sha == scope.observed_base_sha
+        assert lease.base_sha == lease.verified_base_sha == retained.base_sha
+        repository.assert_live_pr_checkout_lease(lease)
+        assert pr_checkout_lease_attestation(auth, scope, lease).ok
+        if boundary == "draft":
+            [notice] = state.checkout_recovery_notices
+            assert notice["reason"] == "prior_turn_draft_archived"
+            with tarfile.open(Path(notice["artifact"]) / "untracked.tar") as archive:
+                assert archive.extractfile("draft.txt").read() == b"uncommitted draft\n"
+            assert not (lease.path / "draft.txt").exists()
+        return
+
+    # Capture the failure without pytest.raises so deleting a guard fails a
+    # normal assertion in this test, including when it is run by a mutant.
+    try:
+        acquire()
+    except (RuntimeError, repository.LeaseAttestationRefusal):
+        pass
+    else:
+        pytest.fail("unsafe retained PR repair was admitted")
+    assert state.checkout_lease is None
+    assert metadata.is_file() and metadata.read_bytes() == before
+    assert _git(retained.path, "rev-parse", "HEAD") == head
+    [notice] = state.checkout_recovery_notices
+    bundle = root / ".recovery" / f"{notice['bundle_id']}.bundle"
+    assert f"mimir cultivate pr-lease recovery restore {bundle.stem}" in notice["message"]
+    if boundary in {"active", "active_same_scope"}:
+        assert not bundle.exists()
+        return
+    assert repository._read_recovery_record(bundle, root)["head"] == head
+    if boundary == "foreign_principal":
+        # Prove the refusal's exact bundle is independently restorable under
+        # the matching authority, even after the original checkout is gone.
+        retained.path.rename(tmp_path / "offline-checkout")
+        clean = create_pr_checkout_lease(prior, owner=prior.principal, lease_root=root)
+        monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: object())
+        monkeypatch.setattr("mimir_cultivate.forge.pr_trust_verdict", lambda *_: True)
+        restored = repository.restore_pr_lease_recovery(bundle.stem, root)
+        assert restored["status"] == "restored"
+        assert restored["candidate_commits"] == (head,)
+        assert _git(clean.path, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
@@ -1942,7 +2079,9 @@ def test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
     import argparse
     from mimir.access_control import pr_checkout_lease_attestation
     from mimir_cultivate.setup import add_argparse, dispatch
-    from mimir_cultivate.repository import _metadata
+    from mimir_cultivate.repository import (
+        _metadata, acknowledge_pr_checkout_lease_wake, pending_pr_checkout_lease_wakes,
+    )
 
     _repo, scope, root, bundle, head = _reclaimed_repair(tmp_path)
     # The CLI operates on the PR's current clean lease, not a new ad hoc clone.
@@ -1975,6 +2114,7 @@ def test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
         "branch": scope.head_ref, "head": head, "published_head": scope.observed_head_sha,
         "status": "available",
     }
+    acknowledge_pr_checkout_lease_wake(bundle, root)
     assert command("restore", bundle.stem) == (0 if refusal is None else 1)
     output = capsys.readouterr()
     if refusal is not None:
@@ -1982,9 +2122,17 @@ def test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
         assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
         assert json.loads((lease.path / ".git/mimir-pr-checkout-lease.json").read_text()) == _metadata(lease)
         assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
+        assert not pending_pr_checkout_lease_wakes(root)
         return
     assert json.loads(output.out)["status"] == "restored"
     assert _git(lease.path, "rev-parse", "HEAD") == head
+    wakes = pending_pr_checkout_lease_wakes(root)
+    assert len(wakes) == 1
+    (pending, record), = wakes
+    assert pending == bundle and record["restored_into"] == str(lease.path)
+    assert json.loads((lease.path / ".git/mimir-pr-checkout-lease.json").read_text())[
+        "explicit_restore_head"
+    ] == head
     next_state = RepoReviewState(scope)
     auth = _recovery_auth(scope, next_state)
     auth.ifc_state.pr_checkout_author_trust[scope.scope_id] = True
@@ -1999,6 +2147,28 @@ def test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
     assert resumed.head_sha == head and candidates == (head,)
     assert command("restore", bundle.stem) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "consumed"
+
+
+@pytest.mark.parametrize("target", ["missing", "outside", "symlink", "parent"])
+def test_restored_lease_wake_requires_existing_checkout_in_root(tmp_path, target):
+    from mimir_cultivate import repository
+
+    _, _, root, bundle, _ = _reclaimed_repair(tmp_path)
+    restored_path = {
+        "missing": root / "missing",
+        "outside": tmp_path,
+        "symlink": root / "alias",
+        "parent": root / "..",
+    }[target]
+    if target == "symlink":
+        checkout = root / "checkout"
+        checkout.mkdir()
+        restored_path.symlink_to(checkout, target_is_directory=True)
+    record = repository._read_recovery_record(bundle, root)
+    repository._write_recovery_record(bundle.with_suffix(".json"), {
+        **record, "consumed": True, "wake_pending": True, "restored_into": str(restored_path),
+    })
+    assert not repository.pending_pr_checkout_lease_wakes(root)
 
 
 @pytest.mark.parametrize("boundary", [
@@ -3135,7 +3305,14 @@ def test_acquire_refuses_own_unpublished_commits_not_foreign_scope(
     assert state.checkout_lease is None
     assert metadata_path.read_bytes() == before
     assert _git(earlier.path, "rev-parse", "HEAD") == head
-    assert list(root.iterdir()) == [earlier.path]
+    if record_head and blocker == "observation_unavailable":
+        from mimir_cultivate.repository import list_pr_lease_recovery
+
+        bundle, = list_pr_lease_recovery(root)
+        assert bundle["head"] == head and bundle["status"] == "available"
+        assert bundle["bundle_id"] == state.checkout_recovery_notices[-1]["bundle_id"]
+    else:
+        assert list(root.iterdir()) == [earlier.path]
 
 
 @pytest.mark.parametrize("mismatch", [

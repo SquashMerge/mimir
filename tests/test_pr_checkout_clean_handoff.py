@@ -1,4 +1,4 @@
-"""Clean cross-scope handoff must never grant authority over unpublished work."""
+"""Published-only disposal does not grant authority over unverified work."""
 from __future__ import annotations
 
 import inspect
@@ -224,18 +224,17 @@ def test_unsafe_retained_lease_keeps_refusal_and_notice(tmp_path, monkeypatch, v
     assert _git(old.path, "rev-parse", "HEAD") == head
     assert _git(old.path, "status", "--porcelain=v1", "--ignored") == status
     notice, = state.checkout_recovery_notices
-    assert notice == {
-        "reason": "retained_lease_requires_recovery",
-        "message": (
-            f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
-            f"local HEAD {head}, expires {old.expires_at.isoformat()}, "
-            f"checkout {old.path}. Operator action required: stop any owning turn/job; "
-            "preserve the checkout and inspect "
-            "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
-            "or rebuild on the live base."
-        ),
-    }
-    assert not (root / repository._RECOVERY_DIRECTORY).exists()
+    assert notice["reason"] == "retained_lease_requires_recovery"
+    bundle_id = f"{old.path.name}-{old.recovery_id}"
+    assert notice["bundle_id"] == bundle_id
+    for detail in (f"{scope.canonical_repo}#{scope.pr_number}", head, old.expires_at.isoformat(),
+                   str(old.path), f"mimir cultivate pr-lease recovery restore {bundle_id}"):
+        assert detail in notice["message"]
+    bundle = root / repository._RECOVERY_DIRECTORY / f"{bundle_id}.bundle"
+    if variant == "recorded_commit":
+        assert repository._read_recovery_record(bundle, root)["head"] == head
+    else:
+        assert not bundle.exists()
 
 
 @pytest.mark.parametrize("boundary", [

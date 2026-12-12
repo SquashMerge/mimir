@@ -2798,7 +2798,7 @@ def test_designated_checkout_resumes_only_the_framework_attested_lease(
     None, "active", "preservation_failure", "unattested",
     "same_base_attested", "same_base_unattested",
 ])
-def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
+def test_owner_comment_checkout_resumes_attested_merge_after_live_base_moves(
     tmp_path, monkeypatch, boundary,
 ):
     """Replay host precheckout, then the model's checkout (formerly grant_missing)."""
@@ -2835,7 +2835,7 @@ def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
          "-c", f"user.email={DEFAULT_USER_EMAIL}", "merge", "--no-edit", old_base)
     local_head = _git(lease.path, "rev-parse", "HEAD")
     lease = replace(lease, head_sha=local_head, lineage={
-        local_head: boundary not in {"unattested", "same_base_unattested"},
+        local_head: boundary not in {"unattested", "same_base_unattested", "preservation_failure"},
     })
     (lease.path / repository._METADATA).write_text(json.dumps(repository._metadata(lease)))
     # A fresh owner-comment scope binds main's new tip, not PR base.sha.
@@ -2890,7 +2890,7 @@ def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
         result = repository.checkout_scoped_pr(
             scope.canonical_repo, 7, SimpleNamespace(context=auth, pre_turn_checkout=True),
         )
-        if boundary in {"active", "preservation_failure", "same_base_unattested"}:
+        if boundary in {"active", "preservation_failure", "same_base_unattested", "unattested"}:
             assert result["status"] == "attestation_refused"
             decision = ToolRegistry().authorize_tool(
                 "repo_checkout", auth, enforce=True, policy=policy,
@@ -2902,21 +2902,31 @@ def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
                 repository.checkout_scoped_pr(
                     scope.canonical_repo, 7, SimpleNamespace(context=auth),
                 )
+            bundle_id = f"{lease.path.name}-{lease.recovery_id}"
             for detail in (decision.refusal_detail, str(result["details"]), str(refused.value)):
                 assert f"{scope.canonical_repo}#7" in detail
                 assert local_head in detail
                 assert lease.expires_at.isoformat() in detail
-                assert "pr-lease recovery list" in detail
+                assert f"mimir cultivate pr-lease recovery restore {bundle_id}" in detail
             assert json.loads((lease.path / repository._METADATA).read_text())[
                 "expires_at"
             ] == lease.expires_at.isoformat()
+            assert _git(lease.path, "rev-parse", "HEAD") == local_head
+            bundle = root / repository._RECOVERY_DIRECTORY / f"{bundle_id}.bundle"
+            if boundary in {"same_base_unattested", "unattested"}:
+                record = repository._read_recovery_record(bundle, root)
+                assert record["head"] == local_head and record["consumed"] is False
+                assert record["lease"]["lineage"][local_head] is False
+            else:
+                assert not bundle.exists()
             return
-        if result["status"] != "attestation_refused":
-            assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocol)
-            current = state.checkout_lease
-            auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (
-                (str(current.path), current.recovery_id), (),
-            )
+        assert result["status"] == "resumed"
+        assert result["candidate_commits"] == (local_head,)
+        assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocol)
+        current = state.checkout_lease
+        auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (
+            (str(current.path), current.recovery_id), (local_head,),
+        )
         diagnostics = []
         assert _valid_scoped_pr_grant(
             auth, scope.owner, RepoPRAction.CHECKOUT, protocol, scope, state,
@@ -2927,38 +2937,16 @@ def test_owner_comment_checkout_reclaims_unpushed_merge_after_live_base_moves(
         )
         assert resumed["status"] == "resumed"
         assert resumed["path"] == str(state.checkout_lease.path)
-        if boundary == "same_base_attested":
-            assert state.checkout_lease.path == lease.path
-            assert _git(lease.path, "rev-parse", "HEAD") == local_head
-            assert not (root / repository._RECOVERY_DIRECTORY).exists()
-            return
-        assert not lease.path.exists()
-        assert state.checkout_lease.path != lease.path
-        restored = boundary is None
-        # Attested work now survives reclaim + ordinary owner-comment checkout.
-        # Its old verified base remains the lineage boundary until repo_merge;
-        # an unattested bundle still leaves a fresh checkout at published HEAD.
-        assert state.checkout_lease.base_sha == (old_base if restored else live_base)
-        assert state.checkout_lease.verified_base_sha == (old_base if restored else live_base)
+        assert state.checkout_lease.path == lease.path
+        assert state.checkout_lease.base_sha == state.checkout_lease.verified_base_sha == old_base
+        assert state.checkout_lease.scope_base_sha == live_base
         assert state.checkout_lease.action_scope == scope
-        assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == (
-            local_head if restored else prior.observed_head_sha
-        )
+        assert state.checkout_lease.lineage == lease.lineage
+        assert _git(lease.path, "rev-parse", "HEAD") == local_head
+        assert not (root / repository._RECOVERY_DIRECTORY).exists()
         assert access_control.pr_checkout_lease_attestation(
             auth, scope, state.checkout_lease,
         ).ok
-        bundles = list((root / repository._RECOVERY_DIRECTORY).glob("*.bundle"))
-        assert len(bundles) == 1
-        assert local_head in _git(repo, "bundle", "list-heads", str(bundles[0]))
-        record = repository._read_recovery_record(bundles[0], root)
-        assert record["wake_pending"] is True
-        assert record["consumed"] is restored
-        if restored:
-            assert record["restored_into"] == str(state.checkout_lease.path)
-            assert state.checkout_lease.lineage == lease.lineage
-        assert record["lease"]["lineage"][local_head] is (boundary != "unattested")
-        assert bundles[0].with_suffix(".checkout.tar.gz").is_file()
-        assert state.checkout_recovery_notices
 
 
 def test_budget_gate_resume_token_requires_the_framework_lease(policy, tmp_path, monkeypatch):
