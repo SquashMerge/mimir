@@ -870,11 +870,14 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", [
-    "ledger-committed", "before-launch-pointer", "before-launch-mark", "after-launch-mark", "launch-reply-lost",
-    "before-worker-receipt", "before-worker-pointer", "between-journal-deletes", "after-handoff", "terminal-retirement",
+    "ledger-committed", "before-launch-pointer", "before-launch-mark", "after-launch-mark", "launch-mark-interrupted",
+    "pre-send-refusal", "launch-reply-lost",
+    "worker-receipt-unverified", "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean",
+    "worker-journal-delete-clean", "worker-clean-lock-replaced", "before-worker-pointer", "between-journal-deletes",
+    "after-handoff", "terminal-retirement",
 ])
 async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypatch, shared_issue_claims, boundary):
-    from mimir_cultivate.worklink import compute, daemon_gate, pr_ownership as ownership
+    from mimir_cultivate.worklink import compute, daemon_gate, identities, pr_ownership as ownership, worker_client
     from mimir_cultivate.worklink.checkout import CheckoutLease
     from mimir_cultivate.worklink.claims import claim_records_from_comments
     from mimir_cultivate.worklink.run_state import load_run_state
@@ -890,6 +893,7 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         "defaults:\n  max_concurrent: 1\n  allow_autonomous_local_subprocess: true\n",
     )
     ownership.register_issue_waiter(tmp_path, issue)
+    ownership.register_issue_waiter(tmp_path, issue + 1)
     sequence = ownership.read_pr_ledger(tmp_path)["issues"][key]["sequence"]
     monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *_: orchestrator.IssueContext(
         issue, "Fix", "fixture", set(tracker.lifecycle.setdefault(issue, {"worklink:ready"})),
@@ -919,24 +923,48 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
     monkeypatch.setattr(orchestrator.WorklinkRunner, "_preserve_unpublished_attempt", lambda *a: None)
     handle = LaunchHandle("opencode_daemon", "ses_test", opencode_session_id="ses_test", launch_generation="admission-91")
     launches = []
+    retirement = []
+    original_launch = compute.OpenCodeDaemonComputeBackend.launch
+    if boundary == "pre-send-refusal":
+        # The initial controller health check passed, but the backend's own
+        # health gate refuses before the worker can send session_create.
+        health = iter([{"ok": True}, {"ok": False}])
+        monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda _: next(health))
+        monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=123))
+        monkeypatch.setattr(compute, "_heavy_lock_environment", lambda: {})
 
-    async def launch(_, spec):
+        async def unexpected_rpc(*_):
+            pytest.fail("pre-send refusal must not call the worker")
+
+        monkeypatch.setattr(worker_client.WorkerClient, "_session_rpc", unexpected_rpc)
+
+    async def launch(self, spec):
         launches.append(spec)
+        if boundary == "pre-send-refusal":
+            return await original_launch(self, spec)
         if boundary == "launch-reply-lost":
-            raise OSError("worker request accepted, reply lost")
+            raise compute.ComputeLaunchError("OpenCode daemon admission unavailable") from OSError("reply lost")
         return handle
 
     async def wait(*_):
-        assert boundary == "after-handoff", "worker should not be awaited before durable handoff"
+        if boundary != "after-handoff":
+            pytest.fail("worker should not be awaited before durable handoff")
         raise ControllerStopped
 
-    async def no_compute_cleanup(*_):
-        pass
+    async def cancel(_, worker):
+        retirement.append(("cancel", worker))
+
+    async def cleanup(_, worker):
+        retirement.append(("cleanup", worker))
+        if boundary in {"worker-receipt-unverified", "before-worker-pointer", "between-journal-deletes"}:
+            raise compute.ComputeCleanupError(worker)
+        if boundary == "worker-clean-lock-replaced":
+            tracker.locks[key]["claimed_at"] = "replacement"
 
     monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "launch", launch)
     monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "wait", wait)
-    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cancel", no_compute_cleanup)
-    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", no_compute_cleanup)
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cancel", cancel)
+    monkeypatch.setattr(compute.OpenCodeDaemonComputeBackend, "cleanup", cleanup)
     protected = ownership.pr_control_directory(tmp_path)
     receipt = protected / f"claim-admission-{issue}.json"
     intent = protected / f"claim-intent-{issue}.json"
@@ -946,22 +974,34 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
 
     def write_journal(files, name, payload):
         marking_launch = name == receipt.name and payload["stage"] == "launching"
+        recording_worker = name == receipt.name and payload["stage"] == "worker"
         if marking_launch and boundary == "before-launch-mark":
-            raise OSError("launch marker was not written")
-        if name == receipt.name and payload["stage"] == "worker" and boundary == "before-worker-receipt":
+            raise ControllerStopped
+        if recording_worker and boundary in {"worker-receipt-clean", "worker-receipt-unverified", "worker-clean-lock-replaced"}:
             raise OSError("worker acknowledged, exact receipt not yet written")
         replace_json(files, name, payload)
         if marking_launch and boundary == "after-launch-mark":
-            raise OSError("launch marker committed before controller stopped")
+            assert payload["lock"]["claimed_at"] == tracker.locks[key]["claimed_at"] == "1"
+            raise OSError("launch marker committed but the write reported failure")
+        if marking_launch and boundary == "launch-mark-interrupted":
+            raise ControllerStopped
+        if recording_worker and boundary == "worker-receipt-postwrite-clean":
+            raise OSError("exact receipt committed but the write reported failure")
 
     def write_pointer(path, payload):
         if payload["phase"] == "claiming" and payload["checkout"] and boundary == "before-launch-pointer":
-            raise OSError("provisional checkout pointer not yet written")
+            raise ControllerStopped
         if payload["phase"] == "spawned" and boundary == "before-worker-pointer":
             raise OSError("protected worker recorded, ordinary pointer not yet written")
         atomic_write(path, payload)
+        if payload["phase"] == "spawned" and boundary == "worker-pointer-clean":
+            raise OSError("ordinary worker pointer committed but the write reported failure")
 
     def remove_journal(files, name):
+        worker_receipt = (
+            name == receipt.name and boundary == "worker-journal-delete-clean"
+            and files.read_json(name)["stage"] == "worker"
+        )
         if name == receipt.name and boundary in {"between-journal-deletes", "terminal-retirement"}:
             assert not intent.exists()
             if boundary == "terminal-retirement":
@@ -970,22 +1010,61 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
                 assert load_run_state(tmp_path, issue).opencode_session_id == handle.identifier
             raise OSError("stopped before deleting the handoff receipt")
         remove_json(files, name)
+        if worker_receipt:
+            raise OSError("handoff receipt unlinked but the directory sync failed")
 
     worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path, agent_id=claims.agent_id, runner=tracker)
+    interrupted = {
+        "ledger-committed", "before-launch-pointer", "before-launch-mark", "launch-mark-interrupted", "after-handoff",
+    }
+    cleanup_verified = {
+        "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean", "worker-journal-delete-clean",
+    }
+    terminal = boundary in cleanup_verified or boundary == "pre-send-refusal"
     with monkeypatch.context() as patch:
         patch.setattr(ownership.ProtectedPRFiles, "replace_json", write_journal)
         patch.setattr(ownership.ProtectedPRFiles, "remove_json", remove_journal)
         patch.setattr(autonomy, "atomic_write_json", write_pointer)
-        if boundary in {"ledger-committed", "after-handoff"}:
+        if boundary in interrupted:
             with pytest.raises(ControllerStopped):
                 await worker.run(issue, autonomous=True, backend_name="opencode")
         elif boundary == "terminal-retirement":
             assert (await worker.run(issue, autonomous=False, backend_name="opencode")).status == "blocked"
+        elif boundary == "after-launch-mark":
+            deferred = await worker.run(issue, autonomous=True, backend_name="opencode")
+            assert deferred.status == "refused" and deferred.reason == "protected_admission_deferred"
+        elif terminal:
+            result = await worker.run(issue, autonomous=True, backend_name="opencode")
+            assert result.status == "failed" and result.attempt == 1
         else:
             refused = await worker.run(issue, autonomous=True, backend_name="opencode")
             assert refused.status == "refused" and refused.reason == "protected_admission_recovery_required"
     [admitted] = claim_records_from_comments(tracker.comments[issue])
     assert admitted.agent_id == claims.agent_id and admitted.attempt == 1
+    if boundary == "after-launch-mark":
+        assert not launches and tracker.generation == 1
+        assert not tracker.locks and tracker.lifecycle[issue] == {"worklink:ready"}
+        assert claims.attempt_budget(tracker.comments[issue]).charged == 0
+        assert load_run_state(tmp_path, issue) is None
+        assert not receipt.exists() and not intent.exists()
+        ledger = ownership.read_pr_ledger(tmp_path)
+        assert ledger["issues"][key]["sequence"] == sequence
+        assert ownership.next_ready_owner(ledger) == ("issue", key)
+        assert not retirement
+        return
+    if terminal:
+        assert not tracker.locks and tracker.lifecycle[issue] == {"worklink:blocked"}
+        assert claims.attempt_budget(tracker.comments[issue]).charged == 1
+        assert load_run_state(tmp_path, issue) is None
+        assert not receipt.exists() and not intent.exists()
+        ledger = ownership.read_pr_ledger(tmp_path)
+        assert key not in ledger["issues"]
+        assert ownership.next_ready_owner(ledger) == ("issue", str(issue + 1))
+        assert retirement == ([("cancel", handle), ("cleanup", handle)] if boundary in cleanup_verified else [])
+        repeated = await worker.run(issue, autonomous=True, backend_name="opencode")
+        assert repeated.status == "refused"
+        assert len(launches) == tracker.generation == 1
+        return
     assert tracker.lifecycle[issue] == {"worklink:in-progress"}
     assert claims.attempt_budget(tracker.comments[issue]).charged == 1
     if boundary == "terminal-retirement":
@@ -995,10 +1074,12 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         assert load_run_state(tmp_path, issue) is None
         assert claims.attempt_budget(tracker.comments[issue]).charged == 1
         return
-    assert tracker.locks[key]["claimed_at"] == "1"
+    expected_lock = "replacement" if boundary == "worker-clean-lock-replaced" else "1"
+    assert tracker.locks[key]["claimed_at"] == expected_lock
     assert key not in ownership.read_pr_ledger(tmp_path)["issues"]
     expected_launches = int(boundary in {
-        "launch-reply-lost", "before-worker-receipt", "before-worker-pointer", "between-journal-deletes", "after-handoff",
+        "launch-reply-lost", "worker-receipt-unverified", "worker-clean-lock-replaced",
+        "before-worker-pointer", "between-journal-deletes", "after-handoff",
     })
     assert len(launches) == expected_launches
     unlaunched = boundary in {"ledger-committed", "before-launch-pointer", "before-launch-mark"}
@@ -1014,7 +1095,9 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         assert not load_run_state(tmp_path, issue)
         assert claims.attempt_budget(tracker.comments[issue]).charged == 0
         assert ownership.read_pr_ledger(tmp_path)["issues"][key]["sequence"] == sequence
-    elif boundary in {"after-launch-mark", "launch-reply-lost", "before-worker-receipt"}:
+    elif boundary in {
+        "launch-mark-interrupted", "launch-reply-lost", "worker-receipt-unverified", "worker-clean-lock-replaced",
+    }:
         assert json.loads(receipt.read_text())["stage"] == "launching"
         assert (await worker.run(issue, autonomous=True, backend_name="opencode")).reason == "protected_admission_recovery_required"
         assert (await worker.reattach(issue)).reason == "protected_admission_recovery_required"
@@ -1046,10 +1129,14 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         assert (await worker.reattach(issue)).status == "observed"
         assert not receipt.exists() and not intent.exists()
     if not unlaunched:
-        assert tracker.lifecycle[issue] == {"worklink:in-progress"} and tracker.locks[key]["claimed_at"] == "1"
+        assert tracker.lifecycle[issue] == {"worklink:in-progress"} and tracker.locks[key]["claimed_at"] == expected_lock
         assert claims.attempt_budget(tracker.comments[issue]).charged == 1
     assert len(launches) == expected_launches and tracker.generation == 1
     assert claim_records_from_comments(tracker.comments[issue]) == [admitted]
+    assert retirement == ([("cancel", handle), ("cleanup", handle)] if boundary in {
+        "worker-receipt-unverified", "worker-clean-lock-replaced", "before-worker-pointer",
+        "between-journal-deletes", "after-handoff",
+    } else [])
 
 
 def test_configured_attempt_budget_reaches_every_blocking_boundary(

@@ -325,20 +325,16 @@ def _require_active_admission(claims: ChainlinkClaims, record: ClaimRecord, rece
 
 
 def mark_ordinary_launch(
-    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, checkout: Path, branch: str, quiescent: bool = False,
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, checkout: Path, branch: str,
 ) -> None:
-    """Fence before invoking compute; undo that boundary only with verified quiescence."""
+    """Fence before invoking compute."""
     issue_id = record.issue_id
     name = _admission_receipt(issue_id)
     with protected_pr_lock(home) as files, _locked_tracker_claims(home):
         receipt = files.read_json(name)
         _require_active_admission(claims, record, receipt)
         retained = _admission_pointer(home, issue_id)
-        if quiescent and receipt["stage"] == "launching" and retained == receipt["launch_run"]:
-            receipt.update(stage="reserved", run=receipt.pop("launch_run"))
-            files.replace_json(name, receipt)
-            return
-        if quiescent or receipt["stage"] != "reserved" or retained != receipt["run"]:
+        if receipt["stage"] != "reserved" or retained != receipt["run"]:
             raise ClaimAdmissionUncommitted("worker launch does not match the protected claiming pointer")
         claiming = replace(WorklinkRunState.from_json(retained), attempt=record.attempt, checkout=str(checkout), branch=branch)
         # Both pointer shapes are still unlaunched until the send boundary.
@@ -346,6 +342,33 @@ def mark_ordinary_launch(
         files.replace_json(name, receipt)
         _save_admission_pointer(home, claiming)
         files.replace_json(name, {**receipt, "stage": "launching"})
+
+
+def record_ordinary_launch_quiescence(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, worker: WorklinkRunState | None = None,
+) -> None:
+    """Record live no-launch proof or verified retirement of the exact worker."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        retained = _admission_pointer(home, issue_id)
+        stage = receipt["stage"]
+        launch_run = receipt.get("launch_run")
+        if stage == "reserved" and worker is None:
+            expected = (receipt["run"], launch_run)
+        elif stage == "launching":
+            expected = (launch_run,)
+        elif stage == "worker" and worker is not None and worker.to_json() == receipt["worker"]:
+            expected = (launch_run, receipt["worker"])
+        else:
+            raise ClaimAdmissionUncommitted("quiescence does not match the protected launch")
+        if retained is None or retained not in expected:
+            raise ClaimAdmissionUncommitted("quiescence would overwrite a different run")
+        receipt.pop("launch_run", None)
+        receipt.pop("worker", None)
+        files.replace_json(name, {**receipt, "stage": "reserved", "run": retained})
 
 
 def _sync_admission_directory(directory: Path, *, missing_ok: bool = False) -> None:
@@ -400,7 +423,16 @@ def commit_ordinary_worker(
             raise ClaimAdmissionUncommitted("worker state does not match the protected launch")
         receipt = {**receipt, "stage": "worker", "worker": WorklinkRunState.from_json(worker.to_json()).to_json()}
         files.replace_json(name, receipt)
-        _publish_worker_handoff(home, files, issue_id, receipt)
+        try:
+            _publish_worker_handoff(home, files, issue_id, receipt)
+        except OSError:
+            # An unlink can succeed before its directory sync fails. Keep the
+            # exact receipt available to the caller retiring the acknowledged worker.
+            try:
+                files.read_json(name)
+            except FileNotFoundError:
+                files.replace_json(name, receipt)
+            raise
 
 
 def _retire_claiming_pointer(home: Path, claims: ChainlinkClaims, issue_id: int, receipt: dict) -> None:

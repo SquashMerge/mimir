@@ -63,7 +63,7 @@ from .control import operator_stop_requested
 from .autonomy import (
     ClaimAdmissionUncommitted, acquire_ordinary_ci_slot, chainlink_bin, claim_ordinary_issue,
     commit_ordinary_worker, current_agent_id, mark_ordinary_launch, reconcile_ordinary_admission,
-    retire_ordinary_admission, start_ordinary_ci_repair,
+    record_ordinary_launch_quiescence, retire_ordinary_admission, start_ordinary_ci_repair,
 )
 from .pr_ownership import (
     begin_leaf_publication, bind_leaf_publication, cancel_issue_waiter, claim_identity, claim_lock_identity,
@@ -1698,8 +1698,11 @@ class WorklinkRunner:
                     configured_model=spec.backend_config.get("configured_model"),
                 )
 
+            pending_worker: WorklinkRunState | None = None
+
             def handoff(worker: WorklinkRunState) -> None:
-                nonlocal launch_pending
+                nonlocal launch_pending, pending_worker
+                pending_worker = worker
                 commit_ordinary_worker(self.home, claims, record, worker)
                 terminal_release.release_before_launch = None
                 launch_pending = False
@@ -1715,47 +1718,46 @@ class WorklinkRunner:
 
             async def invoke_backend() -> ComputeResult:
                 nonlocal retain_session, session_handle, builder_timeout, launch_pending
-                handle = None
+                from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
+                from .compute import ComputeCleanupError
+
                 try:
-                    launch_pending = True
-                    mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch)
-                    try:
-                        handle = await compute.launch(spec)
-                    except BaseException as exc:
-                        from .compute import ComputeCleanupError
-                        if isinstance(exc, ComputeCleanupError):
-                            session_handle, retain_session = exc.handle, True
-                            persist_worker(exc.handle, first_launch=True)
-                        from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
-                        if isinstance(exc, (SessionAdmissionCancelled, SessionAdmissionError)):
-                            recovery = exc.handle
-                            if recovery is None and exc.uncertain and exc.launch_generation is not None:
-                                recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
-                            session_handle = recovery
-                            if exc.quiescent:
-                                mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch,
-                                                     quiescent=True)
-                                launch_pending = False
-                            elif recovery is not None:
-                                retain_session = True
-                                persist_worker(recovery, first_launch=True)
-                        raise
-                    retain_session = (execution.retained_state == "opencode_session"
-                                      and handle.opencode_session_id is not None)
-                    if retain_session:
-                        session_handle = handle
-                    # Atomically replace the provisional controller record with
-                    # the real cancellable worker handle immediately after spawn.
-                    try:
-                        persist_worker(handle, first_launch=True)
-                    except OSError as exc:
-                        _log_event(
-                            "worklink_run_state_persist_failed",
-                            issue_id=issue.issue_id,
-                            error=str(exc),
-                        )
-                        await compute.cancel(handle)
-                        raise
+                    handle = await compute.launch(spec)
+                except ComputeCleanupError as exc:
+                    session_handle, retain_session = exc.handle, True
+                    persist_worker(exc.handle, first_launch=True)
+                    raise
+                except (SessionAdmissionCancelled, SessionAdmissionError) as exc:
+                    recovery = exc.handle
+                    if recovery is None and exc.uncertain and exc.launch_generation is not None:
+                        recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
+                    session_handle = recovery
+                    if exc.quiescent:
+                        record_ordinary_launch_quiescence(self.home, claims, record)
+                        launch_pending = False
+                    elif recovery is not None:
+                        retain_session = True
+                        persist_worker(recovery, first_launch=True)
+                    raise
+                retain_session = (execution.retained_state == "opencode_session"
+                                  and handle.opencode_session_id is not None)
+                if retain_session:
+                    session_handle = handle
+                # Protect the exact acknowledgement before waiting for the worker.
+                try:
+                    persist_worker(handle, first_launch=True)
+                except Exception as exc:
+                    _log_event(
+                        "worklink_run_state_persist_failed",
+                        issue_id=issue.issue_id,
+                        error=str(exc),
+                    )
+                    await compute.cancel(handle)
+                    await compute.cleanup(handle)
+                    record_ordinary_launch_quiescence(self.home, claims, record, worker=pending_worker)
+                    retain_session = launch_pending = False
+                    raise
+                try:
                     observed = await _heartbeat_while(
                         compute.wait(handle, spec.timeout_s),
                         claims=claims,
@@ -1765,21 +1767,20 @@ class WorklinkRunner:
                     _persist_leaf_retirement(self.home, issue.issue_id, handle, observed)
                     return observed
                 finally:
-                    if handle is not None:
-                        if retain_session:
-                            try:
-                                await compute.cancel(handle)
-                            except RuntimeError:
-                                terminal_release.retain_for_recovery = True
-                                raise
+                    if retain_session:
                         try:
-                            await compute.cleanup(handle)
+                            await compute.cancel(handle)
                         except RuntimeError:
-                            retain_session = True
-                            session_handle = handle
                             terminal_release.retain_for_recovery = True
                             raise
-                        retain_session = False
+                    try:
+                        await compute.cleanup(handle)
+                    except RuntimeError:
+                        retain_session = True
+                        session_handle = handle
+                        terminal_release.retain_for_recovery = True
+                        raise
+                    retain_session = False
 
             def remember_session(handle: LaunchHandle | None, retained: bool) -> None:
                 nonlocal session_handle, retain_session
@@ -1787,6 +1788,20 @@ class WorklinkRunner:
                 if handle is not None:
                     persist_worker(handle)
 
+            launch_pending = True
+            try:
+                mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch)
+            except OSError as exc:
+                # The marker may be durable, but this caller has not invoked compute.
+                record_ordinary_launch_quiescence(self.home, claims, record)
+                if reconcile_ordinary_admission(self.home, claims, issue_id) != "settled":
+                    raise ClaimAdmissionUncommitted("unlaunched admission could not be restored") from exc
+                launch_pending = False
+                terminal_release.attempted = terminal_release.confirmed = True
+                preserve_reason = str(exc)
+                if autonomous:
+                    _trigger_ready_scan_after_release(self.home)
+                return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_deferred")
             compute_result = await invoke_backend()
             # Gates (including reruns) can outlast the claim TTL independently
             # of the backend. Keep the claim alive through publication as well.
