@@ -490,6 +490,70 @@ def test_active_worklink_lock_count_reads_locks_json() -> None:
     assert claims.issue_ids_with_label("worklink:ready") == []
 
 
+def test_pr_remediation_shared_arbiter_counts_real_issue_claims_and_alternates(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    monkeypatch.delenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", raising=False)
+    (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 2\n")
+
+    class Tracker(FakeChainlink):
+        def __call__(self, args):
+            result = super().__call__(args)
+            if args[1:3] == ["locks", "claim"]:
+                issue = int(args[3])
+                assert issue not in self.active_locks
+                self.active_locks.append(issue)
+            if args[1:3] == ["locks", "release"]:
+                self.active_locks.remove(int(args[3]))
+            return result
+
+    tracker = Tracker()
+    claims = ChainlinkClaims(agent_id="controller", runner=tracker, home_path=tmp_path)
+
+    def submit(number):
+        assert ownership.admit_or_attach(
+            tmp_path, "owner/repo", number, head_repo="owner/repo", head_ref=f"refs/heads/pr-{number}",
+            delivery_id=f"delivery-{number}", order={"head_sha": "a" * 40}, expires=int(time.time()) + 300,
+        ) == "queued"
+
+    def arm(number):
+        return ownership.try_arm_pr(tmp_path, "owner/repo", number, claims=claims, cap=2,
+                                    controller_identity={"pid": 111, "start_ticks": 222})
+
+    def claim(issue):
+        return autonomy.claim_ordinary_issue(
+            tmp_path, claims, issue, [], labels=["worklink:ready"],
+            issue_title=f"Issue {issue}", cap=2, before_claim=lambda: None,
+        )
+
+    # FIFO means ready order, not numeric issue/PR order.
+    for issue in (29, 18):
+        ownership.register_issue_waiter(tmp_path, issue)
+    for number in (9, 8, 7):
+        submit(number)
+    assert claim(29).reason == "worklink_admission_wait"
+    assert arm(8) is None
+    assert arm(9)["slot"]
+    assert arm(8) is None  # The ordinary class now gets a turn.
+    assert claim(18).reason == "worklink_admission_wait"
+    assert claim(29).claimed
+    assert tracker.active_locks == [29]
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 2
+    assert arm(8) is None  # The ordinary Chainlink claim counts against the PR cap.
+    assert claims.release_issue(29)
+    assert arm(8)["slot"]  # Two distinct PRs now occupy the two available slots.
+    assert not autonomy.check_concurrency(tmp_path, claims=claims).allowed
+    assert not claim(18).claimed
+    assert tracker.active_locks == []
+    ownership.update_pr_owner(tmp_path, "owner/repo", 9, owner_id="delivery-9", generation=1,
+                              phase="parked_ci", ci={"head": "a" * 40, "deadline": "later"})
+    assert arm(7) is None
+    assert claim(18).claimed
+    assert tracker.active_locks == [18]
+    assert claims.release_issue(18)
+    assert arm(7)["slot"]
+
+
 def test_configured_attempt_budget_reaches_every_blocking_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -4,6 +4,7 @@ import errno
 import json
 import subprocess
 import tarfile
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
@@ -97,6 +98,122 @@ def _repo_and_scope(tmp_path: Path) -> tuple[Path, RepoPRActionScope]:
         base_ref="main",
         observed_base_sha=base_sha,
     )
+
+
+@pytest.fixture
+def pr_remediation_admission(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "leases"
+    root.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    _, original = _repo_and_scope(tmp_path)
+    scope = replace(original, event_type="pr_mergeability_rebase")
+
+    def submit():
+        return ownership.admit_or_attach(
+            home, scope.canonical_repo, scope.pr_number, head_repo=scope.head_repo,
+            head_ref=scope.destination_ref, delivery_id="review",
+            order={"head_sha": scope.observed_head_sha}, expires=int(time.time()) + 120,
+        )
+
+    def arm():
+        return ownership.try_arm_pr(
+            home, scope.canonical_repo, scope.pr_number,
+            claims=SimpleNamespace(active_worklink_lock_count=lambda **_: 0), cap=2,
+            controller_identity={"pid": 10, "start_ticks": 20},
+        )
+
+    return scope, root, submit, arm
+
+
+def test_pr_remediation_legacy_lease_wins_then_only_the_existing_writer_drains(
+    pr_remediation_admission, monkeypatch,
+):
+    from mimir import access_control, repo_test_jobs
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    scope, root, submit, arm = pr_remediation_admission
+    state = RepoReviewState(scope)
+    lease, _ = acquire_pr_checkout_lease(scope, owner=scope.principal, review_state=state,
+                                         ttl=timedelta(minutes=20))
+    assert submit() == "queued"
+    with repository.hold_pr_checkout_lease(lease):
+        assert arm() is None  # Kernel exclusion also covers an in-progress handler.
+    assert arm() is None  # The active lease still owns cached authority between calls.
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        recover_pr_checkout_lease(lease.path, scope, owner=scope.principal)
+    assert active_pr_checkout_lease_for_path(lease.path / "file.txt").recovery_id == lease.recovery_id
+
+    auth = AuthContext(
+        principal=scope.principal, canonical_principal=scope.principal, roles=("owner",), event_ingress=None,
+        trigger="operator", channel_id=None, interactivity=TurnInteractivity.INTERACTIVE,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+    )
+    runtime = SimpleNamespace(context=auth)
+    monkeypatch.setattr(access_control, "pr_checkout_lease_attestation", lambda *_: SimpleNamespace(ok=True))
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda event, **_: events.append(event))
+    identity = (str(lease.path), lease.recovery_id)
+    auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (identity, ())
+    cached = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert cached["status"] == "resumed" and cached["path"] == str(lease.path)
+
+    # Simulate the host-issued continuation, not an editable recovery record.
+    auth.ifc_state.framework_pr_checkouts.clear()
+    binding = access_control.RepoTestGrantBinding(
+        scope, scope.allowed_operations, identity, scope.observed_head_sha,
+        scope.observed_head_sha, lease.last_turn_id, None,
+    )
+    jobs = repo_test_jobs.RepoTestJobRegistry(root.parent / "repo-test-jobs", lambda _: None)
+    jobs.jobs["rt_test"] = repo_test_jobs.RepoTestJob(
+        {"job_id": "rt_test", "repository": scope.canonical_repo, "pull_request": scope.pr_number},
+        grant_binding=binding,
+    )
+    monkeypatch.setattr(repo_test_jobs, "get_registry", lambda: jobs)
+    runtime.context = replace(auth, scoped_pr_grants=SimpleNamespace(
+        repo_test_continuation=binding,
+        _protocols={scope.owner: SimpleNamespace(live_lease=lambda *_: lease)},
+    ))
+    earlier_expiry = lease.expires_at
+    assert arm() is None
+    completed = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert completed["status"] == "resumed" and completed["path"] == str(lease.path)
+    assert lease.expires_at > earlier_expiry and jobs.jobs["rt_test"].grant_binding is None
+    assert "pr_checkout_lease_completion_handoff" in events
+    assert cleanup_pr_checkout_lease(lease, base_ref=scope.base_ref, review_state=state)
+    assert active_pr_checkout_lease_for_path(lease.path / "file.txt") is None
+    assert arm()["phase"] == "running"
+    assert not list(root.iterdir())
+
+
+def test_pr_remediation_queued_owner_wins_before_checkout_and_review_is_exempt(pr_remediation_admission):
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    scope, root, submit, arm = pr_remediation_admission
+    assert submit() == "queued"
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        create_pr_checkout_lease(scope, owner=scope.principal)
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
+    assert not list(root.iterdir())
+
+    review = replace(scope, event_type="pr_opened", allowed_operations=frozenset({
+        RepoPRAction.CHECKOUT.value, RepoPRAction.PR_REVIEW.value,
+    }))
+    review_lease, _ = acquire_pr_checkout_lease(review, owner=review.principal)
+    assert review_lease.review_only
+    assert _git(review_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert arm()["phase"] == "running"  # This lease cannot supply legacy write authority.
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
 
 
 def test_pr_checkout_lease_checks_out_exact_authorized_head_and_recovers(tmp_path: Path) -> None:

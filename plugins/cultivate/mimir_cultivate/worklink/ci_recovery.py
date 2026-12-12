@@ -51,17 +51,24 @@ def save_checkpoint(
     home: Path, state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
     *, publication: ControllerGitPublication | None = None,
     starved_reruns: StarvedReruns | None = None,
+    protect_bound_leaf: bool = False,
 ) -> None:
     from .orchestrator import _evidence_json
 
     path = checkpoint_path(home, claim.issue_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, {
+    payload = {
         "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
         "evidence": _evidence_json(evidence),
         "publication": publication.recovery_state() if publication is not None else None,
         "starved_reruns": _rerun_record(starved_reruns) if starved_reruns is not None else None,
-    })
+    }
+    if protect_bound_leaf:
+        from .pr_ownership import mark_leaf_ci
+
+        mark_leaf_ci(home, claim.issue_id, claim.attempt, evidence.pr_url, head=evidence.head_sha,
+                     deadline=state.ci_deadline_at, checkpoint=_checkpoint_identity(payload))
+    atomic_write_json(path, payload)
     if publication is not None:
         publication.preserve_metadata = True
 
@@ -70,10 +77,17 @@ def _rerun_record(reruns: StarvedReruns) -> dict:
     return {"counts": reruns.counts, "jobs": sorted(reruns.rerun_jobs)}
 
 
-def load_starved_reruns(path: Path) -> StarvedReruns | None:
+def _checkpoint_identity(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def load_starved_reruns(path: Path, *, authority_home: Path | None = None) -> StarvedReruns | None:
     from .ci_gate import StarvedReruns
 
-    record = json.loads(path.read_text(encoding="utf-8")).get("starved_reruns")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if authority_home is not None:
+        _parse_checkpoint(path, payload, authority_home=authority_home)
+    record = payload.get("starved_reruns")
     if record is None:
         return None  # Legacy checkpoints cannot prove an unspent allowance.
     counts, jobs = record["counts"], record["jobs"]
@@ -83,10 +97,21 @@ def load_starved_reruns(path: Path) -> StarvedReruns | None:
     return StarvedReruns(counts=counts, rerun_jobs=set(jobs))
 
 
-def save_starved_reruns(path: Path, reruns: StarvedReruns) -> None:
+def save_starved_reruns(
+    path: Path, reruns: StarvedReruns, *, authority_home: Path | None = None,
+) -> None:
     """Update only accounting, under the same issue lease as CI observation."""
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["starved_reruns"] = _rerun_record(reruns)
+    if authority_home is not None:
+        from .pr_ownership import update_leaf_ci_checkpoint
+
+        _, claim, evidence = _parse_checkpoint(path, payload, authority_home=authority_home)
+        previous = _checkpoint_identity(payload)
+        payload["starved_reruns"] = _rerun_record(reruns)
+        update_leaf_ci_checkpoint(authority_home, claim.issue_id, claim.attempt, evidence.pr_url,
+                                  previous=previous, checkpoint=_checkpoint_identity(payload))
+    else:
+        payload["starved_reruns"] = _rerun_record(reruns)
     atomic_write_json(path, payload)
 
 
@@ -105,8 +130,9 @@ def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:
 
 def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:
     """Restore only the capture bound to this validated attempt checkpoint."""
-    state, _, _ = load_checkpoint(checkpoint_path(home, issue_id))
-    data = json.loads(checkpoint_path(home, issue_id).read_text(encoding="utf-8"))
+    path = checkpoint_path(home, issue_id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    state, _, _ = _parse_checkpoint(path, data, authority_home=home)
     capture = data.get("publication")
     if not isinstance(capture, dict):
         raise SafeGitError(
@@ -153,10 +179,17 @@ def _restore_legacy_ci_hold(data: dict, evidence: WorklinkEvidence) -> WorklinkE
     return evidence
 
 
-def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
+def load_checkpoint(
+    path: Path, *, authority_home: Path | None = None,
+) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
+    return _parse_checkpoint(path, json.loads(path.read_text(encoding="utf-8")), authority_home=authority_home)
+
+
+def _parse_checkpoint(
+    path: Path, data: dict, *, authority_home: Path | None,
+) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
     from .ci_gate import _PR, _SHA
 
-    data = json.loads(path.read_text(encoding="utf-8"))
     if data["version"] != 1:
         raise ValueError("unsupported CI checkpoint")
     state = WorklinkRunState.from_json(data["state"])
@@ -182,6 +215,10 @@ def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, Worklink
     published = replace(evidence, status="completed", failure_reason=None, blocked_reason=None)
     if not validate_evidence(published).review_ready:
         raise ValueError("CI checkpoint lost its validated publication evidence")
+    if authority_home is not None:
+        from .pr_ownership import verify_leaf_ci
+
+        verify_leaf_ci(authority_home, claim.issue_id, claim.attempt, evidence.pr_url, _checkpoint_identity(data))
     return state, claim, evidence
 
 
@@ -358,7 +395,7 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
             return await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
                 issue_id, autonomous=True,
             )
-        state, claim, _ = load_checkpoint(path)
+        state, claim, _ = load_checkpoint(path, authority_home=home)
         result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
             state.issue_id,
         )

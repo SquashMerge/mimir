@@ -41,12 +41,14 @@ from .backends.registry import WorklinkConfig, WorklinkDefaults, WorklinkDefault
 from .claims import (
     ChainlinkClaims,
     ClaimRecord,
+    ClaimResult,
     ReapResult,
     ShutdownClaimFailure,
     WORKLINK_CLAIM_OWNER_ENV,
     WORKLINK_EPIC_LABEL,
     worklink_lock_claimant,
 )
+from .pr_ownership import arm_issue, charged_pr_slots, next_ready_owner, pr_ledger_transaction
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
 from .dispatch_failures import _find_latest_evidence_file_for_issue
@@ -229,18 +231,60 @@ def check_concurrency(
 ) -> ConcurrencyCheck:
     """Whether autonomous dispatch may start one more leaf right now.
 
-    ``allowed`` is ``active < cap`` where ``active`` is the active non-epic
-    Chainlink local-phase reservation count (hosted CI waiters are excluded).
-    Per-issue exclusivity and the final hard-cap reservation
-    are both enforced by ``chainlink locks claim`` inside
-    :meth:`ChainlinkClaims.claim_issue`; this preflight is advisory/fail-closed
-    so callers can skip work before entering the executor when the cap is
-    already full.
+    Count protected PR slots and non-epic local-phase reservations (hosted CI
+    waiters are free). The final issue claim takes the same admission lock.
     """
     cap = worklink_defaults(home).max_concurrent
     cl = claims or make_claims(home, agent_id=agent_id)
-    active = cl.active_worklink_lock_count(exclude_label=WORKLINK_EPIC_LABEL)
+    with pr_ledger_transaction(home) as state:
+        active = cl.active_worklink_lock_count(exclude_label=WORKLINK_EPIC_LABEL) + charged_pr_slots(state)
     return ConcurrencyCheck(allowed=active < cap, active=active, cap=cap)
+
+
+def claim_ordinary_issue(
+    home: Path, claims: ChainlinkClaims, issue_id: int, comments: Sequence[str], *,
+    labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], None],
+) -> ClaimResult:
+    """Arbitrate before the real claim; a successful issue is only counted there."""
+    with pr_ledger_transaction(home) as state:
+        limit = None
+        if cap is not None:
+            arm_issue(state, issue_id, expires=int(time.time()) + 300)
+            if next_ready_owner(state) != ("issue", str(issue_id)):
+                return ClaimResult(False, reason="worklink_admission_wait")
+            limit = cap - charged_pr_slots(state)
+            if limit <= 0:
+                return ClaimResult(False, reason="worklink_admission_wait")
+        result = claims.claim_issue(
+            issue_id, comments, labels=labels, issue_title=issue_title,
+            max_active_locks=limit, exclude_active_label=WORKLINK_EPIC_LABEL, before_claim=before_claim,
+        )
+        if result.claimed:
+            state["last_admitted_class"] = "issue"
+            state["issues"].pop(str(issue_id), None)
+        elif not ((result.reason or "").startswith("concurrency cap reached (")
+                  or result.reason == "claim_contention_deferred"):
+            state["issues"].pop(str(issue_id), None)
+        return result
+
+
+def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, cap: int) -> bool:
+    """Apply the shared arbiter only when hosted CI requests local repair."""
+    issue_id = record.issue_id
+    with pr_ledger_transaction(home) as state:
+        arm_issue(state, issue_id, expires=int(time.time()) + 300)
+        if next_ready_owner(state) != ("issue", str(issue_id)):
+            return False
+        limit = cap - charged_pr_slots(state)
+        if limit <= 0:
+            return False
+        if claims.try_acquire_ci_slot(record, cap=limit):
+            state["last_admitted_class"] = "issue"
+            state["issues"].pop(str(issue_id), None)
+            return True
+        if claims._earlier_ci_slot_waiter(issue_id):
+            state["issues"].pop(str(issue_id), None)
+        return False
 
 
 
