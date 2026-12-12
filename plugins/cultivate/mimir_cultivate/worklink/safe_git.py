@@ -444,10 +444,12 @@ class ControllerGitPublication:
             ) from exc
 
         expected_oid = target.expected_oid
-        for oid in (expected_oid, candidate_oid):
+        expected_commit = f"{expected_oid}^{{commit}}"
+        candidate_commit = f"{candidate_oid}^{{commit}}"
+        for oid, commit in ((expected_oid, expected_commit), (candidate_oid, candidate_commit)):
             if _OBJECT_ID.fullmatch(oid) and oid.strip("0"):
                 resolved = self.run(
-                    "--no-replace-objects", "rev-parse", "--verify", f"{oid}^{{commit}}",
+                    "--no-replace-objects", "rev-parse", "--verify", commit,
                     timeout=timeout,
                 )
                 if resolved.returncode == 0 and resolved.stdout.strip() == oid:
@@ -457,7 +459,7 @@ class ControllerGitPublication:
                 "the expected head and candidate must be exact, locally available commit OIDs",
             )
         ancestry = self.run(
-            "--no-replace-objects", "merge-base", "--is-ancestor", expected_oid, candidate_oid,
+            "--no-replace-objects", "merge-base", "--is-ancestor", expected_commit, candidate_commit,
             timeout=timeout,
         )
         if ancestry.returncode == 1 or expected_oid == candidate_oid:
@@ -470,7 +472,8 @@ class ControllerGitPublication:
             )
 
         auth = base64.b64encode(f"x-access-token:{credential.token}".encode()).decode("ascii")
-        refspec = f"{candidate_oid}:{ref}"
+        # A bare hex source can match a same-named local ref before Git resolves the OID.
+        refspec = f"{candidate_commit}:{ref}"
         try:
             pushed = self._run(
                 "--no-replace-objects",
@@ -492,7 +495,7 @@ class ControllerGitPublication:
             raise ExistingPRPushRefusal(
                 ExistingPRPushCode.PUSH_FAILED, "the PR push timed out; re-observe the head before retrying",
             ) from None
-        _check_existing_pr_push(pushed, refspec, ref, expected_oid)
+        _check_existing_pr_push(pushed, refspec, ref, expected_oid, url=url)
 
     def reclaim_checkout(self) -> list[str]:
         """Repair worker permissions, then refresh only the private index stats."""
@@ -578,7 +581,7 @@ class ControllerGitPublication:
 
 
 def _check_existing_pr_push(
-    result: subprocess.CompletedProcess[str], refspec: str, ref: str, expected_oid: str,
+    result: subprocess.CompletedProcess[str], refspec: str, ref: str, expected_oid: str, *, url: str,
 ) -> None:
     for line in result.stdout.splitlines():
         fields = line.split("\t", 2)
@@ -602,7 +605,16 @@ def _check_existing_pr_push(
             raise ExistingPRPushRefusal(
                 ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused the PR head update",
             )
-    if re.search(r"The requested URL returned error: (401|403)\b", result.stderr):
+    # GitHub can conceal a private repository by returning not found. Require
+    # Git's fatal diagnostic for this exact URL, not a remote banner.
+    destination = rf"'{re.escape(url)}/?'"
+    if re.search(
+        rf"^(?:fatal: (?:repository {destination} not found|Authentication failed for {destination})"
+        rf"|(?:fatal: unable to access {destination}: |error: RPC failed; [^\n]*)"
+        r"The requested URL returned error: (?:401|403))$",
+        result.stderr,
+        re.MULTILINE,
+    ):
         raise ExistingPRPushRefusal(
             ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused authentication or push access",
         )

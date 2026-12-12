@@ -688,7 +688,7 @@ def test_pr_remediation_pushes_only_the_verified_repo_ref_and_candidate(
     [(command, environment)] = pr.pushes
     url = f"https://github.com/{target.head_repo.slug}.git"
     assert command[-3:] == [
-        f"--force-with-lease={target.head_ref}:{expected}", url, f"{candidate}:{target.head_ref}",
+        f"--force-with-lease={target.head_ref}:{expected}", url, f"{candidate}^{{commit}}:{target.head_ref}",
     ]
     assert "core.hooksPath=/dev/null" in command
     assert "credential.helper=" in command
@@ -701,6 +701,23 @@ def test_pr_remediation_pushes_only_the_verified_repo_ref_and_candidate(
         "Authorization: Basic " + base64.b64encode(b"x-access-token:test-token").decode("ascii")
     )
     assert "GIT_CONFIG_KEY_1" not in environment
+
+
+def test_pr_remediation_pins_the_candidate_despite_a_colliding_local_ref(pr_transport: _PRTransport) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    decoy = pr.commit("tip of the colliding local branch")
+    pr.publication.run("update-ref", f"refs/heads/{candidate}", decoy, check=True)
+
+    try:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+    finally:
+        # Check the actual effect even if Git's acknowledgement was refused.
+        pr.assert_refs(base=pr.target.expected_oid, fork=candidate)
+        assert _git(pr.fork, "for-each-ref", "--format=%(refname) %(objectname)").stdout.splitlines() == [
+            f"refs/heads/other {pr.target.expected_oid}",
+            f"{pr.target.head_ref} {candidate}",
+        ]
 
 
 @pytest.mark.parametrize("fault", [
@@ -752,6 +769,68 @@ def test_pr_remediation_honors_remote_denial(pr_transport: _PRTransport) -> None
 
     assert refusal.value.code == ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED
     assert len(pr.pushes) == 1
+    pr.assert_refs(base=pr.target.expected_oid, fork=pr.target.expected_oid)
+
+
+@pytest.mark.parametrize(("diagnostic", "code"), [
+    pytest.param(
+        "remote: Repository not found.\nfatal: repository '{url}/' not found",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="hidden-private-repo",
+    ),
+    pytest.param(
+        "fatal: Authentication failed for '{url}'",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="auth-failed",
+    ),
+    pytest.param(
+        "fatal: unable to access '{url}/': The requested URL returned error: 403",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="http-forbidden",
+    ),
+    pytest.param(
+        "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+        ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, id="rpc-forbidden",
+    ),
+    pytest.param(
+        "remote: Repository not found.\nfatal: unable to access '{url}/': Recv failure: Connection reset by peer",
+        ExistingPRPushCode.PUSH_FAILED, id="connection-reset",
+    ),
+    pytest.param(
+        "fatal: unable to access '{url}/': The requested URL returned error: 404",
+        ExistingPRPushCode.PUSH_FAILED, id="generic-http-not-found",
+    ),
+    pytest.param(
+        "fatal: repository 'https://github.com/other/project.git/' not found",
+        ExistingPRPushCode.PUSH_FAILED, id="different-url",
+    ),
+])
+def test_pr_remediation_classifies_https_failure_without_fallback(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, diagnostic: str, code: ExistingPRPushCode,
+) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    url = f"https://github.com/{pr.target.head_repo.slug}.git"
+    run_local = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "push" in command or any(arg.startswith("https://") for arg in command):
+            pr.pushes.append((command, kwargs["env"]))
+            return subprocess.CompletedProcess(
+                command, 128, stdout="",
+                stderr=f"{diagnostic.format(url=url)}\nremote: private trace {pr.credential.token}\n",
+            )
+        return run_local(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    assert refusal.value.code == code
+    assert refusal.value.__cause__ is None
+    assert all(value not in str(refusal.value) for value in (url, "private trace", pr.credential.token))
+    [(command, environment)] = pr.pushes
+    assert command[-2] == url
+    assert "credential.helper=" in command
+    assert environment["GIT_CONFIG_COUNT"] == "1"
+    assert environment["GIT_CONFIG_KEY_0"] == f"http.{url}.extraheader"
     pr.assert_refs(base=pr.target.expected_oid, fork=pr.target.expected_oid)
 
 
