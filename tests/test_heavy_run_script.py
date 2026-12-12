@@ -279,6 +279,14 @@ def _helper():
     return module
 
 
+def _patch_lease_clock(module, monkeypatch, sleep, *, monotonic=time.monotonic) -> None:
+    # macOS boot-ID lookup uses subprocess waits. Only lease waits should use
+    # the fake clock, or those subprocess waits can advance the test scenario.
+    monkeypatch.setattr(
+        module, "time", SimpleNamespace(sleep=sleep, monotonic=monotonic, time=time.time),
+    )
+
+
 def _observe(module, fd):
     return module._observation(fd, module._read_owner(fd))
 
@@ -475,13 +483,12 @@ def test_abandoned_empty_lease_gets_full_monotonic_grace(tmp_path: Path, monkeyp
     lease.mkdir()  # creator died between mkdir and its first heartbeat
     now = [100.0]
     sleeps = []
-    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
 
     def advance(seconds):
         sleeps.append(seconds)
         now[0] += 100
 
-    monkeypatch.setattr(module.time, "sleep", advance)
+    _patch_lease_clock(module, monkeypatch, advance, monotonic=lambda: now[0])
     real_break, breaks = module._break_stale, []
 
     def observed_break(*args):
@@ -551,7 +558,7 @@ def test_normal_release_coordinates_with_inflight_stale_break(tmp_path: Path, mo
         real_sleep(seconds)
 
     monkeypatch.setattr(module, "_retire", pause_retire)
-    monkeypatch.setattr(module.time, "sleep", observe_wait)
+    _patch_lease_clock(module, monkeypatch, observe_wait)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             breaker = pool.submit(module._break_stale, lease, fd, _observe(module, fd))
@@ -993,7 +1000,7 @@ def _medium_acquire_blocked_until(module, tmp_path: Path, monkeypatch, blocker: 
             assert not _slot(tmp_path, "lease2").exists()
             shutil.rmtree(blocker)
 
-    monkeypatch.setattr(module.time, "sleep", fake_sleep)
+    _patch_lease_clock(module, monkeypatch, fake_sleep)
     held = module.Heartbeat()
     module._acquire(str(tmp_path / "heavy.lock"), "medium", 600, 1, held)
     taken = list(held.held)
@@ -1303,7 +1310,7 @@ def test_fifo_large_takes_no_slot_while_a_legacy_large_holds_the_intent(tmp_path
             shutil.rmtree(intent)
             shutil.rmtree(slot1)
 
-    monkeypatch.setattr(module.time, "sleep", fake_sleep)
+    _patch_lease_clock(module, monkeypatch, fake_sleep)
     held = module.Heartbeat()
     module._acquire(str(tmp_path / "heavy.lock"), "large", 600, 1, held)
     try:
@@ -1332,7 +1339,7 @@ def test_fifo_large_gives_back_a_reserved_slot_when_a_legacy_intent_appears(tmp_
             shutil.rmtree(intent)
             shutil.rmtree(slot1)
 
-    monkeypatch.setattr(module.time, "sleep", fake_sleep)
+    _patch_lease_clock(module, monkeypatch, fake_sleep)
     held = module.Heartbeat()
     module._acquire(str(tmp_path / "heavy.lock"), "large", 600, 1, held)
     try:
@@ -1365,7 +1372,7 @@ def test_a_large_waiter_gives_back_its_reservation_when_a_ticket_lands_ahead(tmp
             shutil.rmtree(inserted)
             shutil.rmtree(slot1)
 
-    monkeypatch.setattr(module.time, "sleep", fake_sleep)
+    _patch_lease_clock(module, monkeypatch, fake_sleep)
     held = module.Heartbeat()
     module._acquire(str(tmp_path / "heavy.lock"), "large", 600, 1, held)
     try:
