@@ -35,7 +35,7 @@ def _image_factory_version() -> str:
 
 def test_current_factory_documentation_matches_runtime_version() -> None:
     factory_version = _image_factory_version()
-    assert FACTORY_VERSION == factory_version == "0.15.0"
+    assert FACTORY_VERSION == factory_version == "0.15.1"
     for tool in DEFAULT_TOOL_PINS:
         if tool.name in {"feature-factory", "opencode2-feature-factory"}:
             assert tool.pin == factory_version
@@ -54,8 +54,9 @@ def test_claude_factory_docs_and_ci_verify_keys_match_pinned_release() -> None:
     worklink = " ".join((ROOT / "docs/internal/WORKLINK.md").read_text().split())
     assert "`verify_unavailable_exit` (integer 1–255, classified as unavailable rather than failed)" in worklink
     assert '`verify_scope` (`"slice"` by default, or `"integration"`' in worklink
-    assert "once after all slices are merged" in worklink
-    assert "separate change after deployment" in worklink
+    assert "runs once at Step 5 on the integration head, after all slices are merged" in worklink
+    assert "Merges, merge replays and base syncs do not run it." in worklink
+    assert "exit 75 for Mimir CI" in worklink
 
 
 def test_current_factory_admission_claims_match_runtime_version() -> None:
@@ -86,7 +87,7 @@ def test_current_factory_admission_claims_match_runtime_version() -> None:
 @pytest.mark.parametrize("relative_path", ["docs/internal/WORKLINK.md", "docs/code-building-pipeline.md"])
 def test_factory_docs_describe_targeted_tests_and_shared_verification(relative_path: str) -> None:
     text = " ".join((ROOT / relative_path).read_text().split())
-    assert "slice builders run targeted slice tests" in text
+    assert "slice builders run targeted slice tests" in text.lower()
     assert "verification runs once per attempt in the factory's `observe` step" in text
     assert "Worklink's independent final repository gate" in text
 

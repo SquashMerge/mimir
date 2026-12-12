@@ -1,0 +1,446 @@
+{
+  "green": {
+    "config": {
+      "resolve": "true",
+      "verify": "printf x >> \"/fixture/verify-count\"; exit 0",
+      "verify_scope": "integration",
+      "verify_unavailable_exit": 75,
+      "verify_timeout_ms": 500
+    },
+    "merge_commit": "3f5905f68f129fbc1e541122867fe0365ff4f99f",
+    "head": "e540ce74906585351fd489f507233ef09a6fa703",
+    "merge_verify_runs": 0,
+    "step5_verify_runs": 1,
+    "evidence": {
+      "run_id": "step5",
+      "subject": "test-verifier",
+      "attempt": 1,
+      "branch": null,
+      "worktree": "/fixture/repo/.factory-sandboxes/step5",
+      "commit": "e540ce74906585351fd489f507233ef09a6fa703",
+      "status": "completed",
+      "observed_by": "orchestrator",
+      "diff_observed": true,
+      "worktree_clean": true,
+      "review_ready": true,
+      "tests": {
+        "cmd": "git --version",
+        "exit": 0,
+        "observed": true,
+        "skipped_reason": null,
+        "log_path": "evidence/logs/test-verifier.attempt-1.e540ce749065.test.log",
+        "log_bytes": 19,
+        "log_sha256": "sha256:677d4fdffca093d9560ed3480cbd75f8069d041bbb34bdae1286f6b0bb476738",
+        "log_truncated": false,
+        "tail": "git version 2.47.3\n"
+      },
+      "repository_verify": {
+        "cmd": "printf x >> \"/fixture/verify-count\"; exit 0",
+        "exit": 0,
+        "observed": true,
+        "log_path": "evidence/logs/test-verifier.attempt-1.e540ce749065.verify.log",
+        "log_bytes": 0,
+        "log_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_truncated": false,
+        "tail": ""
+      }
+    },
+    "manifest": {
+      "run_id": "step5",
+      "branch": "feature/step5",
+      "worktree": "."
+    },
+    "observation": {
+      "exit": 0,
+      "stderr": "",
+      "output": {
+        "run_id": "step5",
+        "subject": "test-verifier",
+        "evidence_ref": "evidence/test-verifier.json",
+        "review_ready": true,
+        "files_changed": 2,
+        "tests": "exit 0",
+        "ancestry": "ancestor",
+        "mismatches": [],
+        "repository_verify": "exit 0"
+      }
+    },
+    "pr": {
+      "run_id": "step5",
+      "pr_url": "https://example.invalid/pull/1",
+      "idempotent": false
+    }
+  },
+  "red": {
+    "config": {
+      "resolve": "true",
+      "verify": "printf x >> \"/fixture/verify-count\"; exit 1",
+      "verify_scope": "integration",
+      "verify_unavailable_exit": 75,
+      "verify_timeout_ms": 500
+    },
+    "merge_commit": "8f6b973c59eec983e434ec8d114160d6a98f08ad",
+    "head": "094203cf829d2b87463bae544ab2e4b5bdf8328f",
+    "merge_verify_runs": 0,
+    "step5_verify_runs": 1,
+    "evidence": {
+      "run_id": "step5",
+      "subject": "test-verifier",
+      "attempt": 1,
+      "branch": null,
+      "worktree": "/fixture/repo/.factory-sandboxes/step5",
+      "commit": "094203cf829d2b87463bae544ab2e4b5bdf8328f",
+      "status": "completed",
+      "observed_by": "orchestrator",
+      "diff_observed": true,
+      "worktree_clean": true,
+      "review_ready": false,
+      "tests": {
+        "cmd": "git --version",
+        "exit": 0,
+        "observed": true,
+        "skipped_reason": null,
+        "log_path": "evidence/logs/test-verifier.attempt-1.094203cf829d.test.log",
+        "log_bytes": 19,
+        "log_sha256": "sha256:677d4fdffca093d9560ed3480cbd75f8069d041bbb34bdae1286f6b0bb476738",
+        "log_truncated": false,
+        "tail": "git version 2.47.3\n"
+      },
+      "repository_verify": {
+        "cmd": "printf x >> \"/fixture/verify-count\"; exit 1",
+        "exit": 1,
+        "observed": true,
+        "log_path": "evidence/logs/test-verifier.attempt-1.094203cf829d.verify.log",
+        "log_bytes": 0,
+        "log_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_truncated": false,
+        "tail": ""
+      }
+    },
+    "manifest": {
+      "run_id": "step5",
+      "branch": "feature/step5",
+      "worktree": "."
+    },
+    "observation": {
+      "exit": 0,
+      "stderr": "",
+      "output": {
+        "run_id": "step5",
+        "subject": "test-verifier",
+        "evidence_ref": "evidence/test-verifier.json",
+        "review_ready": false,
+        "files_changed": 2,
+        "tests": "exit 0",
+        "ancestry": "ancestor",
+        "mismatches": [],
+        "repository_verify": "exit 1"
+      }
+    },
+    "remediation": {
+      "exit": 0,
+      "stderr": "",
+      "output": {
+        "run_id": "step5",
+        "slice": "remediation-1",
+        "status": "running",
+        "remediation": {
+          "slice_id": "remediation-1",
+          "finding_ref": "evidence/test-verifier.json",
+          "finding_archive": "artifacts/remediation-1-finding.json",
+          "finding_sha256": "sha256:6f18c0b130f7f44b5f58b6561b48bb0b100370172b043d5becea01ba328f1464",
+          "paths": [
+            "README.md"
+          ],
+          "test_plan": [
+            "git --version"
+          ],
+          "reason": "Repository verify failed",
+          "session": "ses_fixture",
+          "at": "2026-12-12T00:04:29.680Z"
+        },
+        "next": "dispatch-slice:remediation-1"
+      }
+    }
+  },
+  "ci_unavailable": {
+    "config": {
+      "resolve": "true",
+      "verify": "printf x >> \"/fixture/verify-count\"; exit 75",
+      "verify_scope": "integration",
+      "verify_unavailable_exit": 75,
+      "verify_timeout_ms": 500
+    },
+    "merge_commit": "9f6445384c6f6c9fdc7bef4cca7e231afebfad10",
+    "head": "68a4bf9996c40a4a80fd338d8fd7d5870a3cd805",
+    "merge_verify_runs": 0,
+    "step5_verify_runs": 1,
+    "evidence": {
+      "run_id": "step5",
+      "subject": "test-verifier",
+      "attempt": 1,
+      "branch": null,
+      "worktree": "/fixture/repo/.factory-sandboxes/step5",
+      "commit": "68a4bf9996c40a4a80fd338d8fd7d5870a3cd805",
+      "status": "completed",
+      "observed_by": "orchestrator",
+      "diff_observed": true,
+      "worktree_clean": true,
+      "review_ready": false,
+      "tests": {
+        "cmd": "git --version",
+        "exit": 0,
+        "observed": true,
+        "skipped_reason": null,
+        "log_path": "evidence/logs/test-verifier.attempt-1.68a4bf9996c4.test.log",
+        "log_bytes": 19,
+        "log_sha256": "sha256:677d4fdffca093d9560ed3480cbd75f8069d041bbb34bdae1286f6b0bb476738",
+        "log_truncated": false,
+        "tail": "git version 2.47.3\n"
+      },
+      "repository_verify": {
+        "cmd": "printf x >> \"/fixture/verify-count\"; exit 75",
+        "exit": 75,
+        "observed": true,
+        "log_path": "evidence/logs/test-verifier.attempt-1.68a4bf9996c4.verify.log",
+        "log_bytes": 0,
+        "log_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_truncated": false,
+        "tail": ""
+      }
+    },
+    "manifest": {
+      "run_id": "step5",
+      "branch": "feature/step5",
+      "worktree": "."
+    },
+    "observation": {
+      "exit": 1,
+      "stderr": "factory config entry 'verify' was unavailable for test-verifier attempt 1 (exit 75, its verify_unavailable_exit); this is not a review finding, so do not review or retry it; observe it again once the verify can run, or park the run needs-human.\n",
+      "output": null
+    },
+    "remediation": {
+      "exit": 1,
+      "stderr": "--finding 'evidence/test-verifier.json' is not a test-verifier REJECT, a failed post-merge verify, or a validator NO-GO about the current integration head 68a4bf9996c40a4a80fd338d8fd7d5870a3cd805\n",
+      "output": null
+    }
+  },
+  "timeout": {
+    "config": {
+      "resolve": "true",
+      "verify": "printf x >> \"/fixture/verify-count\"; exec node -e 'setTimeout(() => {}, 5000)'",
+      "verify_scope": "integration",
+      "verify_unavailable_exit": 75,
+      "verify_timeout_ms": 500
+    },
+    "merge_commit": "e8a618e717ad1ceea08b160048ef30209f3ec043",
+    "head": "9a2a2574da3a86ae9084eef97782c0cc6a2c5bc8",
+    "merge_verify_runs": 0,
+    "step5_verify_runs": 1,
+    "evidence": {
+      "run_id": "step5",
+      "subject": "test-verifier",
+      "attempt": 1,
+      "branch": null,
+      "worktree": "/fixture/repo/.factory-sandboxes/step5",
+      "commit": "9a2a2574da3a86ae9084eef97782c0cc6a2c5bc8",
+      "status": "completed",
+      "observed_by": "orchestrator",
+      "diff_observed": true,
+      "worktree_clean": true,
+      "review_ready": false,
+      "tests": {
+        "cmd": "git --version",
+        "exit": 0,
+        "observed": true,
+        "skipped_reason": null,
+        "log_path": "evidence/logs/test-verifier.attempt-1.9a2a2574da3a.test.log",
+        "log_bytes": 19,
+        "log_sha256": "sha256:677d4fdffca093d9560ed3480cbd75f8069d041bbb34bdae1286f6b0bb476738",
+        "log_truncated": false,
+        "tail": "git version 2.47.3\n"
+      },
+      "repository_verify": {
+        "cmd": "printf x >> \"/fixture/verify-count\"; exec node -e 'setTimeout(() => {}, 5000)'",
+        "exit": null,
+        "observed": false,
+        "log_path": "evidence/logs/test-verifier.attempt-1.9a2a2574da3a.verify.log",
+        "log_bytes": 0,
+        "log_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_truncated": false,
+        "tail": "",
+        "signal": "SIGTERM",
+        "timed_out": true
+      }
+    },
+    "manifest": {
+      "run_id": "step5",
+      "branch": "feature/step5",
+      "worktree": "."
+    },
+    "observation": {
+      "exit": 1,
+      "stderr": "factory config entry 'verify' was unavailable for test-verifier attempt 1 (no exit status); this is not a review finding, so do not review or retry it; observe it again once the verify can run, or park the run needs-human.\n",
+      "output": null
+    },
+    "remediation": {
+      "exit": 1,
+      "stderr": "--finding 'evidence/test-verifier.json' is not a test-verifier REJECT, a failed post-merge verify, or a validator NO-GO about the current integration head 9a2a2574da3a86ae9084eef97782c0cc6a2c5bc8\n",
+      "output": null
+    }
+  },
+  "upgrade_pre_pr": {
+    "config": {
+      "resolve": "true",
+      "verify": "printf x >> \"/fixture/verify-count\"; exit 0",
+      "verify_scope": "integration",
+      "verify_unavailable_exit": 75,
+      "verify_timeout_ms": 500
+    },
+    "merge_commit": "392791fa15e8057afb019d1d99ee480a853ce108",
+    "head": "66e13b2457a9317b19107dc896b93a193ae8e0b1",
+    "merge_verify_runs": 1,
+    "step5_verify_runs": 1,
+    "evidence": {
+      "run_id": "step5",
+      "subject": "test-verifier",
+      "attempt": 1,
+      "branch": null,
+      "worktree": "/fixture/repo/.factory-sandboxes/step5",
+      "commit": "66e13b2457a9317b19107dc896b93a193ae8e0b1",
+      "status": "completed",
+      "observed_by": "orchestrator",
+      "diff_observed": true,
+      "worktree_clean": true,
+      "review_ready": true,
+      "tests": {
+        "cmd": "git --version",
+        "exit": 0,
+        "observed": true,
+        "skipped_reason": null,
+        "log_path": "evidence/logs/test-verifier.attempt-1.66e13b2457a9.test.2.log",
+        "log_bytes": 19,
+        "log_sha256": "sha256:677d4fdffca093d9560ed3480cbd75f8069d041bbb34bdae1286f6b0bb476738",
+        "log_truncated": false,
+        "tail": "git version 2.47.3\n"
+      },
+      "repository_verify": {
+        "cmd": "printf x >> \"/fixture/verify-count\"; exit 0",
+        "exit": 0,
+        "observed": true,
+        "log_path": "evidence/logs/test-verifier.attempt-1.66e13b2457a9.verify.log",
+        "log_bytes": 0,
+        "log_sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "log_truncated": false,
+        "tail": ""
+      }
+    },
+    "manifest": {
+      "run_id": "step5",
+      "branch": "feature/step5",
+      "worktree": "."
+    },
+    "observation": {
+      "exit": 0,
+      "stderr": "",
+      "output": {
+        "run_id": "step5",
+        "subject": "test-verifier",
+        "evidence_ref": "evidence/test-verifier.json",
+        "review_ready": true,
+        "files_changed": 2,
+        "tests": "exit 0",
+        "ancestry": "ancestor",
+        "mismatches": [],
+        "repository_verify": "exit 0"
+      }
+    },
+    "pr": {
+      "run_id": "step5",
+      "pr_url": "https://example.invalid/pull/1",
+      "idempotent": false
+    },
+    "parked": {
+      "run_id": "step5",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/step5",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "branch": "feature/step5",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": "/fixture/repo/.factory/.parked/step5",
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "absent",
+      "dead_lock": false,
+      "lock_session": null,
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:04:56.077Z",
+          "artifact": null,
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "approved",
+          "at": "2026-12-12T00:04:56.936Z",
+          "artifact": null,
+          "reviewed_head": null
+        },
+        "pre_pr": {
+          "status": "pending",
+          "at": null,
+          "artifact": null,
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [
+        {
+          "id": "docs",
+          "status": "merged",
+          "attempts": 1,
+          "extra_attempts": 0,
+          "retry_limit": 3
+        }
+      ],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Park for the upgrade"
+      },
+      "operator_decision": null,
+      "next_action": {
+        "kind": "gate",
+        "subject": "pre_pr"
+      },
+      "next": "gate:pre_pr"
+    },
+    "decision": {
+      "run_id": "step5",
+      "status": "needs-human",
+      "operator_decision": {
+        "at": "2026-12-12T00:05:06.777Z",
+        "digest": "sha256:3018218f075ca1865d3dd4d73fd5dcdf87a4d6c6a0e7698e313fe4970e3a5442",
+        "artifact": "artifacts/operator-decisions-3018218f075ca1865d3dd4d73fd5dcdf87a4d6c6a0e7698e313fe4970e3a5442.md"
+      }
+    },
+    "gate_refusal": {
+      "exit": 1,
+      "stderr": "this run is not publishable: evidence/test-verifier.json records no passing configured verify at the integration head, which verify_scope \"integration\" requires\n",
+      "output": null
+    }
+  }
+}

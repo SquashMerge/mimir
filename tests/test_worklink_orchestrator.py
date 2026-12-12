@@ -12100,7 +12100,7 @@ def _factory_verify_exhausted_evidence(sandbox: Path, run_id: str = "700") -> tu
     "changed_owner", "changed_lock", "changed_dead", "changed_result", "changed_status",
 ])
 def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory_clock: SimpleNamespace, guard: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factory_clock: SimpleNamespace, guard: str, step5_capture,
 ) -> None:
     from mimir_cultivate.worklink import orchestrator, dispatch_failures
     from mimir_cultivate.worklink.backends.base import SessionOutcome
@@ -12108,12 +12108,14 @@ def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
     run_id = "chainlink-700"
     sandbox = tmp_path / "checkout" / ".factory-sandboxes" / run_id
     sandbox.mkdir(parents=True)
-    _, sha = _factory_verify_exhausted_evidence(sandbox, run_id)
+    capture = step5_capture["ci_unavailable"]
+    sha = capture["head"]
     snapshot = sandbox.parent.parent / ".factory" / ".parked" / run_id
     handle = LaunchHandle("opencode_daemon", "ses_clean", opencode_session_id="ses_clean",
                           launch_generation="clean-generation")
     record = replace(_factory_lifecycle_record(sandbox, handle), run_id=run_id,
                      session_checkout=str(sandbox.parent.parent))
+    _stage_step5_evidence(sandbox, record, capture)
     claim = ClaimRecord(700, 1, "agent", datetime.now(UTC))
     stopped = asyncio.Event()
     ended = threading.Event()
@@ -12176,7 +12178,7 @@ def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
             assert guard.startswith("clean"), "unsafe stop must not invoke a factory writer"
             assert stopped.is_set() and events == ["cancel", "origin", "local"]
             assert (run_id, status) == ("chainlink-700", "needs-human")
-            assert sha in reason and "unavailable twice" in reason
+            assert sha in reason and "unavailable at Step 5" in reason
             events.append("terminal")
             parked = True
 
@@ -12211,7 +12213,8 @@ def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
     run = WorklinkRunner(home=tmp_path, repo=tmp_path)._supervise_factory_070(
         issue=IssueContext(700, "epic", "build", {"worklink:epic"}),
         claim_record=claim, claims=claims, backend=Backend(), compute=Compute(),
-        factory_record=record, test_cmd="pytest -q", runner=lambda args: cp(args),
+        factory_record=record, test_cmd="pytest -q",
+        runner=lambda args: _step5_git_read(args, capture) or cp(args),
         started_at=datetime.now(UTC), autonomous=True,
         recovery_session="ses_clean" if guard == "clean_recovery" else None,
     )
@@ -12239,7 +12242,7 @@ def test_factory_clean_verify_stop_parks_with_reason_and_retains_budget(
     comment, = [cmd[4] for cmd in commands if cmd[1:3] == ["issue", "comment"]
                 and cmd[4].startswith("WORKLINK_BLOCKED ")]
     for text in (result.reason, notice["reason"], incident["terminal_error"], comment):
-        for required in (run_id, "unavailable twice", sha, "exit 75", "origin/epic/700",
+        for required in (run_id, "unavailable at Step 5", sha, "exit 75", "origin/epic/700",
                          "refs/worklink/700/1", "restore the repository verify", "resume"):
             assert required in text
         assert "did not acquire the run lock" not in text
@@ -12974,6 +12977,207 @@ def factory_completion_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     sandbox.mkdir(parents=True)
     sandbox.parents[1].chmod(0o2770)
     return sandbox
+
+
+@pytest.fixture
+def step5_capture():
+    raw = Path(__file__).parent / "fixtures/worklink/feature_factory_0_15_1/step5.json"
+    return json.loads(raw.read_text())
+
+
+@pytest.mark.parametrize(("case", "exit_code", "status"), [
+    ("green", 0, None), ("red", 1, None),
+    ("ci_unavailable", 75, "exit 75"), ("timeout", None, "no exit status"),
+])
+def test_factory_0151_observes_verify_in_step5_only(step5_capture, case, exit_code, status):
+    result = step5_capture[case]
+    evidence = result["evidence"]
+    assert result["merge_verify_runs"] == 0 and result["step5_verify_runs"] == 1
+    assert evidence["commit"] == result["head"] != result["merge_commit"]
+    assert evidence["tests"]["exit"] == 0
+    assert evidence["repository_verify"]["cmd"] == result["config"]["verify"]
+    assert evidence["repository_verify"]["exit"] == exit_code
+    assert evidence["review_ready"] is (exit_code == 0)
+    if case == "green":
+        assert result["pr"]["pr_url"] == "https://example.invalid/pull/1"
+    elif case == "red":
+        assert result["observation"]["exit"] == result["remediation"]["exit"] == 0
+        assert result["remediation"]["output"]["remediation"]["slice_id"] == "remediation-1"
+    else:
+        assert f"was unavailable for test-verifier attempt 1 ({status}" in result["observation"]["stderr"]
+        assert result["remediation"]["exit"] != 0
+
+
+def _stage_step5_evidence(sandbox, record, capture):
+    """Rebind only the fixture's run identity and worktree to the test checkout."""
+    plane = sandbox / ".factory" / record.run_id
+    (plane / "evidence").mkdir(parents=True)
+    path = plane / "evidence/test-verifier.json"
+    evidence = {**capture["evidence"], "run_id": record.run_id, "worktree": str(sandbox)}
+    manifest = {**capture["manifest"], "run_id": record.run_id, "branch": record.branch}
+    for destination, value in ((path, evidence), (plane / "run.json", manifest)):
+        destination.write_text(json.dumps(value))
+        destination.chmod(0o600)  # Published factory files are private to the worker.
+    return path, evidence
+
+
+def _step5_git_read(args, capture):
+    head = capture["head"]
+    if args[-2:] == ["rev-parse", "HEAD"]:
+        return cp(args, stdout=f"{head}\n")
+    if args[-4:] == ["--name-only", head, "--", ".factory.json"]:
+        return cp(args, stdout=".factory.json\0")
+    if args[-2:] == ["show", f"{head}:.factory.json"]:
+        return cp(args, stdout=json.dumps(capture["config"]))
+    return None
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("green", None), ("red", "did not pass"), ("not_run", "did not pass"),
+    ("ci_unavailable", "unavailable \\(exit 75"), ("timeout", "unavailable \\(no exit status"),
+    ("missing", "cannot verify"), ("stale", "cannot verify"),
+    ("wrong_worktree", "cannot verify"), ("manifest_worktree", "cannot verify"),
+    ("wrong_command", "cannot verify"), ("foreign_branch", "cannot verify"),
+    ("unobserved", "did not pass"), ("bool_exit", "did not pass"),
+    ("not_ready", "not review_ready"), ("symlink", "cannot verify"),
+    ("manifest_run", "cannot verify"), ("manifest_branch", "cannot verify"),
+    ("evidence_run", "cannot verify"), ("evidence_subject", "cannot verify"),
+    ("evidence_status", "cannot verify"), ("wrong_observer", "cannot verify"),
+    ("dirty_evidence", "cannot verify"), ("no_diff", "cannot verify"),
+])
+def test_factory_completion_requires_step5_verify_bound_to_committed_config(
+    tmp_path, monkeypatch, factory_completion_sandbox, step5_capture, case, message,
+):
+    import sys
+
+    from mimir_cultivate.worklink import orchestrator, worker_client
+    from mimir_cultivate.worklink.factory_state import FactoryRecordError
+
+    sandbox = factory_completion_sandbox
+    record = _completion_record(sandbox)
+    capture = step5_capture.get(case, step5_capture["green"])
+    head = capture["head"]
+    assert head != capture["merge_commit"]
+    path, evidence = _stage_step5_evidence(sandbox, record, capture)
+    # Worklink must read the commit. The fixture's checkout would waive the
+    # requirement if the implementation read it in place of the Git blob.
+    (sandbox / ".factory.json").write_text(json.dumps({"verify_scope": "slice"}))
+    if case == "red":
+        evidence["review_ready"] = True  # A forged readiness bit cannot waive a red verify.
+    elif case == "not_run":
+        evidence["repository_verify"].update(exit=None, observed=False)
+        evidence["repository_verify"].pop("log_path")
+    elif case == "missing":
+        evidence.pop("repository_verify")
+    elif case == "stale":
+        evidence["commit"] = capture["merge_commit"]
+    elif case == "wrong_worktree":
+        alias = sandbox.parent / "relinked"
+        alias.symlink_to(sandbox, target_is_directory=True)
+        evidence["worktree"] = str(alias)
+    elif case in {"manifest_worktree", "manifest_run", "manifest_branch"}:
+        field = {"manifest_worktree": "worktree", "manifest_run": "run_id", "manifest_branch": "branch"}[case]
+        manifest_path = path.parent.parent / "run.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest_path.write_text(json.dumps({**manifest, field: "other"}))
+    elif case == "wrong_command":
+        evidence["repository_verify"]["cmd"] = "other"
+    elif case == "foreign_branch":
+        evidence["branch"] = "other"
+    elif case == "unobserved":
+        evidence["repository_verify"]["observed"] = False
+    elif case == "bool_exit":
+        evidence["repository_verify"]["exit"] = False
+    elif case == "not_ready":
+        evidence["review_ready"] = False
+    elif case in {"evidence_run", "evidence_subject", "evidence_status", "wrong_observer",
+                  "dirty_evidence", "no_diff"}:
+        field, value = {
+            "evidence_run": ("run_id", "other"), "evidence_subject": ("subject", "docs"),
+            "evidence_status": ("status", "blocked"), "wrong_observer": ("observed_by", "builder"),
+            "dirty_evidence": ("worktree_clean", False), "no_diff": ("diff_observed", False),
+        }[case]
+        evidence[field] = value
+    path.write_text(json.dumps(evidence))
+    if case == "symlink":
+        saved = path.with_name("other.json")
+        path.rename(saved)
+        path.symlink_to(saved)
+
+    base_runner = _completion_runner(sandbox, case="success")
+    calls = []
+
+    def runner(args):
+        if args[:2] == ["gh", "api"]:
+            calls.append("PR")
+            result = base_runner(args)
+            payload = json.loads(result.stdout)
+            payload["head"]["sha"] = head
+            return cp(args, stdout=json.dumps(payload))
+        if "ls-tree" in args or "show" in args:
+            assert "--no-replace-objects" in args
+        return _step5_git_read(args, capture) or base_runner(args)
+
+    def run_as_worker(checkout, argv, *, env, output_limit):
+        assert checkout == sandbox.parents[1]
+        assert argv[1:] == ["-I", "-m", "mimir_cultivate.worklink.factory_control_output",
+                            "test-verifier", record.run_id, record.branch]
+        assert env == {} and output_limit == 256 * 1024
+        calls.append("worker verify evidence")
+        return subprocess.run([sys.executable, *argv[1:]], cwd=checkout, capture_output=True, timeout=30)
+
+    async def observe(**kwargs):
+        calls.append("independent Worklink gate")
+        return _completion_validation(sandbox)
+
+    monkeypatch.setattr(worker_client, "run_factory_control", run_as_worker)
+    monkeypatch.setattr(orchestrator, "observe_evidence", observe)
+    verification = orchestrator._verify_factory_completion(
+        home=tmp_path, issue=IssueContext(700, "epic", "build", {"worklink:epic"}),
+        record=record, test_command="pytest -q", started_at=datetime.now(UTC), runner=runner,
+    )
+    if message:
+        with pytest.raises(FactoryRecordError, match=message):
+            asyncio.run(verification)
+        assert calls == ["worker verify evidence"]
+    else:
+        evidence_path, url = asyncio.run(verification)
+        assert url == record.status.pr_url
+        assert json.loads(evidence_path.read_text())["head_sha"] == head
+        assert calls == ["worker verify evidence", "independent Worklink gate", "PR"]
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("ci_unavailable", "exit 75"), ("timeout", "no exit status"), ("red", None), ("green", None),
+])
+def test_factory_step5_stop_reason_distinguishes_unavailable_from_remediation(tmp_path, step5_capture, case, reason):
+    from mimir_cultivate.worklink.factory_state import factory_driver_stop_reason
+
+    sandbox = tmp_path / "sandbox"
+    record = _completion_record(sandbox)
+    capture = step5_capture[case]
+    _stage_step5_evidence(sandbox, record, capture)
+    diagnosis = factory_driver_stop_reason(record, lambda args: _step5_git_read(args, capture))
+    if reason:
+        assert "unavailable at Step 5" in diagnosis
+        assert reason in diagnosis and capture["head"] in diagnosis
+    else:
+        assert diagnosis == "factory driver stopped cleanly; recorded factory stop reason unavailable"
+
+
+def test_factory_step5_stop_reason_retains_clean_stop_when_git_is_unavailable(tmp_path, step5_capture):
+    from mimir_cultivate.worklink.factory_state import factory_driver_stop_reason
+
+    sandbox = tmp_path / "sandbox"
+    record = _completion_record(sandbox)
+    _stage_step5_evidence(sandbox, record, step5_capture["ci_unavailable"])
+
+    def unavailable(argv):
+        raise subprocess.TimeoutExpired(argv, timeout=1)
+
+    assert factory_driver_stop_reason(record, unavailable) == (
+        "factory driver stopped cleanly; recorded factory stop reason unavailable"
+    )
 
 
 @pytest.mark.parametrize("truncated", [False, True])

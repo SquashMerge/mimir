@@ -15,15 +15,22 @@ notes below describe the original architecture, not the current package boundary
 
 ## OpenCode 2 daemon operation
 
-The image pins OpenCode **2.4.3** (latest stable checked 2026-12-02; published
-2026-11-29). Keep operator-maintained Dockerfiles that copy the pins from
-`plugins/cultivate/mimir_cultivate/docker/base.sh` in step with that script,
+The image pins OpenCode **2.5.1** (published 2026-12-09). Keep operator-maintained
+Dockerfiles in step with the pins in `plugins/cultivate/mimir_cultivate/docker/base.sh`,
 including the mimirbot Dockerfile mirror. Rebuild and recreate the container;
 an in-container npm update is not a persistent deployment upgrade. Preserve the
-daemon volume. The managed factory pair is **0.15.0**: published peer/engine
-constraints and a credential-free 2.4.3 registration probe are compatible.
-See `tests/fixtures/worklink/opencode_2_4_3/PROVENANCE.md` for the API/source and
-2.3.1–2.4.3 changelog review.
+daemon volume. The managed factory pair is **0.15.1**. The generated daemon config
+loads both the factory and OTel as exact npm package pins. Both also register
+with an explicit deny-all `plugin.use` policy and exact package-name exceptions
+in the headless compatibility probe. Git and URL plugins need exact sources
+under the stricter policy. See `tests/fixtures/worklink/opencode_2_5_1/PROVENANCE.md`
+for the registration, API and 2.4.4–2.5.1 release review.
+
+The generated config declares no MCP servers and disables project config
+discovery. There is no managed remote MCP connection for OpenCode to pool, so
+it sets no `pool` field. If an operator provisions a stateful remote MCP server
+for this daemon, set `pool: false` on that server to retain per-directory
+connections with the 2026-07-28 protocol.
 
 The headless image installs the factory pair separately with
 `--legacy-peer-deps`, excluding its optional TUI's unbounded peer graph.
@@ -58,7 +65,7 @@ describe daemon-session lifecycle. Each invocation creates one exclusive session
 sets a closed shell environment and submits one input. Reconnection observes the
 same durable history/inbox without replaying admission. State comes from the
 message history: the admitted input's `user` message starts the run and the
-`idle` message after it gives the outcome. OpenCode 2.4.3's queued-input log probe
+`idle` message after it gives the outcome. OpenCode 2.5.1's queued-input log probe
 serves only a sequence watermark, consistent with the historical 2.2.7 live-provider
 capture, so log events never decide state. A connected stream,
 an idle before the input, an HTTP acknowledgment or a model turn alone is not
@@ -273,27 +280,39 @@ The in-mimir integrated-epic runner — brief → `work-decomposer` → `decompo
 `integration-validator` → one final draft PR — **was removed in #830** after the
 epic #783 arc concluded (every failure was distribution tax in that layer).
 
-Epics are built by `feature-factory@0.15.0` through the lockstep
-`opencode2-feature-factory@0.15.0` adapter. OpenCode's `/feature` workflow owns
+Epics are built by `feature-factory@0.15.1` through the lockstep
+`opencode2-feature-factory@0.15.1` adapter. OpenCode's `/feature` workflow owns
 factory transitions. Worklink owns the outer Chainlink claim, isolated attempt
 checkout, OpenCode process, restart record, status observation, repository tests,
 and final PR identity verification.
 
-In 0.15.0, slice builders run targeted slice tests; by default the full repository
+Slice builders run targeted slice tests; by default the full repository
 verification runs once per attempt in the factory's `observe` step, shared
 rather than duplicated when both name the same shell-free executable command.
-Worklink's independent final repository gate still runs before publication acceptance.
 
 The factory accepts optional `.factory.json` keys `verify_unavailable_exit`
 (integer 1–255, classified as unavailable rather than failed) and `verify_scope`
-(`"slice"` by default, or `"integration"` to run post-merge verify once after all
-slices are merged). Adopting these keys here is a separate change after deployment;
-this pin bump does not change the repository's `.factory.json`.
+(`"slice"` by default, or `"integration"` for Step 5). Under integration scope,
+the configured verify runs once at Step 5 on the integration head, after all
+slices are merged. Merges, merge replays and base syncs do not run it. Step 5
+runs targeted acceptance tests and records the configured verify separately
+as `repository_verify`. A clean, completed failure can open a remediation slice.
+An unavailable result (exit 75 for Mimir CI, or an execution with no exit
+status) pauses the run without a local full-suite fallback. Gate 3, factory PR
+recording and Worklink completion require a passing verify bound to the head's
+committed `.factory.json` command and recorded integration worktree. Worklink's
+independent final repository gate still runs after that check passes.
 
-For the 0.15.0 upgrade, remove the retired `story-reader` profile from the
-deployment's `worklink.yaml`. Park retained 0.14.3 runs with a published snapshot
-before redeploying. They keep their gates, slices and next action; a successful
-`factory resume` replaces the staged workflow with the installed version. The
+For the rc30 deploy, update the operator Dockerfile mirror's `MIMIR_FACTORY_VERSION`
+and `@opencode/cli` pins and park retained runs with a published snapshot. A run
+parked on 0.15.0 keeps its gates, slices, lock and decision semantics on 0.15.1.
+`factory resume` replaces the staged workflow with the installed version. If an
+integration-scope run reached Gate 3 on 0.15.0 without Step 5 `repository_verify`,
+refresh the Step 5 observation and Gate 3 before publication. After redeploy,
+check `daemon_state=ready`, `daemon_version=2.5.1`, and the installed factory
+`package.json` at 0.15.1.
+
+Remove any retired `story-reader` profile from the deployment's `worklink.yaml`. The
 [upstream release notes](https://github.com/jasoncarreira/feature-factory/blob/prime-agent-feature-factory-v0.15.0/CHANGELOG.md#0150)
 identify `artifacts/post-merge-repairs.md` as the exception: the journal and
 `factory reverify-repair` were retired. Worklink refuses recovery of a run
@@ -357,7 +376,7 @@ executor together by rebuilding the executor image before enabling this layout.
   rather than one being preferred, and a missing `GITHUB_TOKEN` fails naming that
   variable - in both cases without disclosing values.
 - **Controls**: Every control is `node <absolute feature-factory/bin/factory.js>`.
-  Worklink admits the launcher only after package/adapter 0.15.0 verification and
+  Worklink admits the launcher only after package/adapter 0.15.1 verification and
   all 16 nonmutating structural command probes. Status is read with `status
   <run-id> --repo <sandbox> --json`; resume uses the retained session, while
   heartbeat uses the newly claimed session after recovery; lock actions use
@@ -898,7 +917,7 @@ require touching the orchestrator.
 | Adapter | Invocation sketch | Notes |
 |---|---|---|
 | `opencode` | `opencode run --dir <checkout> -- <prompt>` | Sole coding backend for leaf issues; provider and model are selected by opencode configuration/arguments. |
-| `feature_factory` | daemon command `feature`, text `--autonomous --max-retries 5 chainlink-<id>` | Epic adapter with session-supervised OpenCode and absolute 0.15.0 controls. |
+| `feature_factory` | daemon command `feature`, text `--autonomous --max-retries 5 chainlink-<id>` | Epic adapter with session-supervised OpenCode and absolute 0.15.1 controls. |
 
 Selection is config, not code (§7): per repo / label / issue-type, with
 a per-category default. The executor consults `Caps` rather than
@@ -1587,7 +1606,8 @@ Current slice-1 recovery is manual:
   bytes. Conflicts, hand edits, stale or off-base second parents, and no-op
   merges are refused. The command also refuses if the merge is not the
   integration worktree's HEAD, the integration worktree is not clean, or no slice
-  has merged yet; failed bootstrap or verify remains recorded and refuses.
+   has merged yet. Under slice scope a failed bootstrap or verify remains
+   recorded and refuses. Under integration scope verify is deferred to Step 5.
   For cases `sync-base` refuses, preserve the sandbox and relaunch a new run to
   move the base; never rebase a factory sandbox.
 - **Factory sandbox cleanup:** treat `.factory/<run-id>`, its plan, artifacts, and
@@ -1840,7 +1860,7 @@ even if another signal is absent.
 tool_pins:
   - name: opencode               # required: stable local tool name
     category: coding-cli         # required: coding-cli | renderer | tracker | helper
-    pin: "2.4.3"               # required: version, tag, or SHA currently expected
+    pin: "2.5.1"               # required: version, tag, or SHA currently expected
     smoke: "opencode --version"   # required: command used as bump evidence
     source: npm                  # optional lookup strategy for drift checks
     package: "@opencode/cli"     # optional upstream package/repo identifier

@@ -1,0 +1,523 @@
+{
+  "story": {
+    "manifest": {
+      "version": 1,
+      "run_id": "upgrade-story",
+      "issue_key": null,
+      "publishing_identity": "fixture-bot",
+      "branch": "feature/upgrade-story",
+      "worktree": ".",
+      "pr_base": "main",
+      "created_at": "2026-12-12T00:03:37.832Z",
+      "updated_at": "2026-12-12T00:03:39.526Z",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "max_parallel_slices": 3,
+      "max_retries": 3,
+      "retry_extensions": [],
+      "gates": {
+        "story": {
+          "status": "pending",
+          "at": null,
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "validator": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at story"
+      },
+      "pr_url": null,
+      "plan_digest": null,
+      "pr_draft": true
+    },
+    "status": {
+      "run_id": "upgrade-story",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-story",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-story",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-story",
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "absent",
+      "dead_lock": false,
+      "lock_session": null,
+      "gates": {
+        "story": {
+          "status": "pending",
+          "at": null,
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at story"
+      },
+      "operator_decision": null,
+      "next_action": {
+        "kind": "gate",
+        "subject": "story"
+      },
+      "next": "gate:story"
+    },
+    "decision": {
+      "run_id": "upgrade-story",
+      "status": "needs-human",
+      "operator_decision": {
+        "at": "2026-12-12T00:03:43.016Z",
+        "digest": "sha256:51cb657070698fdf16f3b71a139075bb1e4136323ee3c73c84e2b0ca7c8b6c74",
+        "artifact": "artifacts/operator-decisions-51cb657070698fdf16f3b71a139075bb1e4136323ee3c73c84e2b0ca7c8b6c74.md"
+      }
+    },
+    "snapshot": {
+      "run_id": "upgrade-story",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-story",
+      "residual": null
+    },
+    "resumed": {
+      "run_id": "upgrade-story",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-story",
+      "status": "running",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-story",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": null,
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "fresh",
+      "dead_lock": false,
+      "lock_session": "ses_fixture_new",
+      "gates": {
+        "story": {
+          "status": "pending",
+          "at": null,
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at story"
+      },
+      "operator_decision": {
+        "at": "2026-12-12T00:03:43.016Z",
+        "digest": "sha256:51cb657070698fdf16f3b71a139075bb1e4136323ee3c73c84e2b0ca7c8b6c74",
+        "artifact": "artifacts/operator-decisions-51cb657070698fdf16f3b71a139075bb1e4136323ee3c73c84e2b0ca7c8b6c74.md"
+      },
+      "next_action": {
+        "kind": "gate",
+        "subject": "story"
+      },
+      "next": "gate:story"
+    }
+  },
+  "brief": {
+    "manifest": {
+      "version": 1,
+      "run_id": "upgrade-brief",
+      "issue_key": null,
+      "publishing_identity": "fixture-bot",
+      "branch": "feature/upgrade-brief",
+      "worktree": ".",
+      "pr_base": "main",
+      "created_at": "2026-12-12T00:03:49.528Z",
+      "updated_at": "2026-12-12T00:03:52.950Z",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "max_parallel_slices": 3,
+      "max_retries": 3,
+      "retry_extensions": [],
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:51.826Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "pending",
+          "at": null,
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "validator": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at brief"
+      },
+      "pr_url": null,
+      "plan_digest": "sha256:9430e878022ab14881a314b7321f1e1206af42947181da3c8402c4166134c75a",
+      "pr_draft": true
+    },
+    "status": {
+      "run_id": "upgrade-brief",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-brief",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-brief",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-brief",
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "absent",
+      "dead_lock": false,
+      "lock_session": null,
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:51.826Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "pending",
+          "at": null,
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at brief"
+      },
+      "operator_decision": null,
+      "next_action": {
+        "kind": "gate",
+        "subject": "brief"
+      },
+      "next": "gate:brief"
+    },
+    "decision": {
+      "run_id": "upgrade-brief",
+      "status": "needs-human",
+      "operator_decision": {
+        "at": "2026-12-12T00:03:55.267Z",
+        "digest": "sha256:fb7da38fff659e6a82f2affd3a5e25231258c0b75f1799829eabe564701a5cb6",
+        "artifact": "artifacts/operator-decisions-fb7da38fff659e6a82f2affd3a5e25231258c0b75f1799829eabe564701a5cb6.md"
+      }
+    },
+    "snapshot": {
+      "run_id": "upgrade-brief",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-brief",
+      "residual": null
+    },
+    "resumed": {
+      "run_id": "upgrade-brief",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-brief",
+      "status": "running",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-brief",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": null,
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "fresh",
+      "dead_lock": false,
+      "lock_session": "ses_fixture_new",
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:51.826Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "pending",
+          "at": null,
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at brief"
+      },
+      "operator_decision": {
+        "at": "2026-12-12T00:03:55.267Z",
+        "digest": "sha256:fb7da38fff659e6a82f2affd3a5e25231258c0b75f1799829eabe564701a5cb6",
+        "artifact": "artifacts/operator-decisions-fb7da38fff659e6a82f2affd3a5e25231258c0b75f1799829eabe564701a5cb6.md"
+      },
+      "next_action": {
+        "kind": "gate",
+        "subject": "brief"
+      },
+      "next": "gate:brief"
+    }
+  },
+  "slice": {
+    "manifest": {
+      "version": 1,
+      "run_id": "upgrade-slice",
+      "issue_key": null,
+      "publishing_identity": "fixture-bot",
+      "branch": "feature/upgrade-slice",
+      "worktree": ".",
+      "pr_base": "main",
+      "created_at": "2026-12-12T00:03:57.591Z",
+      "updated_at": "2026-12-12T00:04:00.590Z",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "max_parallel_slices": 3,
+      "max_retries": 3,
+      "retry_extensions": [],
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.396Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.959Z",
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [
+        {
+          "id": "docs",
+          "stack": "other",
+          "depends_on": [],
+          "status": "pending",
+          "worktree": null,
+          "branch": null,
+          "attempts": 1,
+          "extra_attempts": 0,
+          "paths": [
+            "README.md"
+          ],
+          "path_amendments": [],
+          "test_plan": [],
+          "evidence_ref": null,
+          "review_ref": null,
+          "merge_commit": null
+        }
+      ],
+      "validator": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at slice"
+      },
+      "pr_url": null,
+      "plan_digest": "sha256:9430e878022ab14881a314b7321f1e1206af42947181da3c8402c4166134c75a",
+      "pr_draft": true
+    },
+    "status": {
+      "run_id": "upgrade-slice",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-slice",
+      "status": "needs-human",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-slice",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-slice",
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "absent",
+      "dead_lock": false,
+      "lock_session": null,
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.396Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.959Z",
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [
+        {
+          "id": "docs",
+          "status": "pending",
+          "attempts": 1,
+          "extra_attempts": 0,
+          "retry_limit": 3
+        }
+      ],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at slice"
+      },
+      "operator_decision": null,
+      "next_action": {
+        "kind": "dispatch-slice",
+        "subject": "docs"
+      },
+      "next": "dispatch-slice:docs"
+    },
+    "decision": {
+      "run_id": "upgrade-slice",
+      "status": "needs-human",
+      "operator_decision": {
+        "at": "2026-12-12T00:04:05.240Z",
+        "digest": "sha256:66381bffcf22dd0982311e6d6fd1c824e0571e2ddfd574611146cdbe07410667",
+        "artifact": "artifacts/operator-decisions-66381bffcf22dd0982311e6d6fd1c824e0571e2ddfd574611146cdbe07410667.md"
+      }
+    },
+    "snapshot": {
+      "run_id": "upgrade-slice",
+      "park_snapshot": "/fixture/repo/.factory/.parked/upgrade-slice",
+      "residual": null
+    },
+    "resumed": {
+      "run_id": "upgrade-slice",
+      "issue_key": null,
+      "valid": true,
+      "sandbox_path": "/fixture/repo/.factory-sandboxes/upgrade-slice",
+      "status": "running",
+      "mode": "autonomous",
+      "branch": "feature/upgrade-slice",
+      "pr_base": "main",
+      "max_retries": 3,
+      "publishing_identity": "fixture-bot",
+      "park_snapshot": null,
+      "restore": null,
+      "pr_draft": true,
+      "mcp_servers": [],
+      "lock": "fresh",
+      "dead_lock": false,
+      "lock_session": "ses_fixture_new",
+      "gates": {
+        "story": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.396Z",
+          "artifact": "artifacts/story.md",
+          "reviewed_head": null
+        },
+        "brief": {
+          "status": "approved",
+          "at": "2026-12-12T00:03:59.959Z",
+          "artifact": "plan/slices.json",
+          "reviewed_head": null
+        }
+      },
+      "steps": [],
+      "slices": [
+        {
+          "id": "docs",
+          "status": "pending",
+          "attempts": 1,
+          "extra_attempts": 0,
+          "retry_limit": 3
+        }
+      ],
+      "retry_extensions": [],
+      "remediations": {
+        "opened": 0,
+        "limit": 2,
+        "granted": 0
+      },
+      "handoffs": [],
+      "validator": null,
+      "pr_url": null,
+      "terminal_result": {
+        "status": "needs-human",
+        "reason": "Paused at slice"
+      },
+      "operator_decision": {
+        "at": "2026-12-12T00:04:05.240Z",
+        "digest": "sha256:66381bffcf22dd0982311e6d6fd1c824e0571e2ddfd574611146cdbe07410667",
+        "artifact": "artifacts/operator-decisions-66381bffcf22dd0982311e6d6fd1c824e0571e2ddfd574611146cdbe07410667.md"
+      },
+      "next_action": {
+        "kind": "dispatch-slice",
+        "subject": "docs"
+      },
+      "next": "dispatch-slice:docs"
+    }
+  }
+}

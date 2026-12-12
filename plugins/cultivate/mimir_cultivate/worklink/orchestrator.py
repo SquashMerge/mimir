@@ -127,6 +127,7 @@ from .factory_state import (
     factory_process_is_verified_dead,
     factory_record_run_ids,
     load_factory_records_for_issue,
+    require_factory_integration_verify,
     require_no_factory_repair_journal,
     save_factory_record,
 )
@@ -5323,7 +5324,7 @@ class WorklinkRunner:
                     and current.dead_lock is False
                 ):
                     raise WorklinkError("factory clean-stop state changed before park")
-                factory_reason = await asyncio.to_thread(factory_driver_stop_reason, factory_record)
+                factory_reason = await asyncio.to_thread(factory_driver_stop_reason, factory_record, runner)
                 reason = f"factory run {factory_record.run_id}: {factory_reason}"
                 preserved_ref, preservation_error = await asyncio.to_thread(
                     _preserve_failed_factory_run, home=self.home, trusted_repo=self.repo, record=factory_record,
@@ -6900,6 +6901,7 @@ async def _verify_factory_completion(
             runner,
             repository=record.repository,
         )
+        await asyncio.to_thread(require_factory_integration_verify, record, before_head, runner)
         validation = await observe_evidence(
             issue=issue.issue_id,
             attempt=record.attempt,

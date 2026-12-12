@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -111,6 +112,20 @@ def _status_projection(source: object) -> dict[str, object]:
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "test-verifier":
+        from .factory_intake import valid_run_id
+        from .factory_state import read_test_verifier
+
+        run_id, branch = sys.argv[2:]
+        if not valid_run_id(run_id):
+            return 2
+        sandbox = Path.cwd() / ".factory-sandboxes" / run_id
+        try:
+            evidence = read_test_verifier(sandbox, run_id, branch)
+            sys.stdout.write(json.dumps(evidence, allow_nan=False))
+        except (OSError, ValueError, RecursionError):
+            return 1
+        return 0
     if len(sys.argv) < 4 or sys.argv[1] not in {"status", "other"}:
         return 2
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:

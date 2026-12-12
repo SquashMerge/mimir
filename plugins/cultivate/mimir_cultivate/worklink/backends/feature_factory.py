@@ -19,7 +19,7 @@ from ..compute import ComputeResult, WorkSpec
 from .base import Caps, CheckoutShape, RawResult, SessionRequest, WorkOrder
 
 
-FACTORY_VERSION = "0.15.0"
+FACTORY_VERSION = "0.15.1"
 DEFAULT_FACTORY_ENTRYPOINT = "/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js"
 FACTORY_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("init", ("init",)),
@@ -223,7 +223,7 @@ class FactoryRunLockContended(FactoryContractError):
     """A control command gave up waiting on the held run-state lock.
 
     The factory runs every run-scoped command's whole handler under that lock,
-    so a live driver can legitimately hold it for minutes (merge/verify), while
+    so a live driver can legitimately hold it for minutes (for example, Step 5 verify), while
     ``status`` and ``heartbeat`` (``refreshSessionLock``) wait only its 1s
     default. That is a missed observation or refresh, not a fault.
     """

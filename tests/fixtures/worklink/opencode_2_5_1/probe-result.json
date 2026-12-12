@@ -1,0 +1,86 @@
+{
+  "binary_version": "2.5.1",
+  "scratch": "/fixture/opencode-probe-rx8kgta_",
+  "responses": {
+    "/api/info": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"version\":\"2.5.1\",\"pid\":47517,\"hostname\":\"a61626ca771e\",\"urls\":[\"http://127.0.0.1:58521\"],\"paths\":{\"tmp\":\"/tmp/opencode\"},\"capabilities\":{\"persistentPty\":true}}"
+    },
+    "/api/health": {
+      "status": 404,
+      "body": ""
+    },
+    "/api/session": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    "/api/event": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": "data: {\"id\":\"evt_2678817390014hZ8oqA27SOmSN\",\"type\":\"server.connected\",\"data\":{\"stream\":\"9bade5fa-cb9c-48df-b1c6-a492b737c816\"}}\n\n"
+    },
+    "/api/shell": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"location\":{\"directory\":\"/fixture/opencode-probe-rx8kgta_/checkout\"},\"data\":[]}"
+    },
+    "unauthenticated /api/session": {
+      "status": 401,
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    "unauthenticated /api/event": {
+      "status": 401,
+      "body": "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}"
+    },
+    "POST /api/session empty": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"ses_d9877e856ffe9NduT28BICzlys\",\"projectID\":\"14125244418f31154c46e06abee14b10bbb7f00c\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1797033303118,\"updated\":1797033303118},\"location\":{\"directory\":\"/fixture/opencode-probe-rx8kgta_/checkout\"}}}"
+    },
+    "POST /api/session location": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"ses_d9877e2c5ffec9sXwOj9Tb9355\",\"projectID\":\"14125244418f31154c46e06abee14b10bbb7f00c\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1797033305148,\"updated\":1797033305148},\"permissions\":[{\"action\":\"external_directory\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"shell\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"shell\",\"resource\":\"uv run pytest*\",\"effect\":\"allow\"}],\"location\":{\"directory\":\"/fixture/opencode-probe-rx8kgta_/checkout\"}}}"
+    },
+    "PUT environment": {
+      "status": 204,
+      "content_type": "",
+      "body": ""
+    },
+    "POST prompt queued": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":{\"id\":\"msg_267882687001ffZ6jlouXsUqdu\",\"sessionID\":\"ses_d9877e2c5ffec9sXwOj9Tb9355\",\"time\":{\"created\":1797033305740},\"type\":\"user\",\"payload\":{\"text\":\"synthetic queued input; never execute\"},\"delivery\":\"steer\"}}"
+    },
+    "GET inbox": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[{\"id\":\"msg_267882687001ffZ6jlouXsUqdu\",\"sessionID\":\"ses_d9877e2c5ffec9sXwOj9Tb9355\",\"time\":{\"created\":1797033305740},\"type\":\"user\",\"payload\":{\"text\":\"synthetic queued input; never execute\"},\"delivery\":\"steer\"}]}"
+    },
+    "GET message": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"data\":[],\"cursor\":{\"previous\":null,\"next\":null}}"
+    },
+    "POST interrupt": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"interrupted\":false}"
+    },
+    "GET log": {
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": "data: {\"type\":\"log.synced\",\"aggregateID\":\"ses_d9877e2c5ffec9sXwOj9Tb9355\",\"seq\":1}\n\n"
+    },
+    "DELETE inbox": {
+      "status": 204,
+      "content_type": "",
+      "body": ""
+    }
+  },
+  "server_pid": 47517,
+  "server_exit": 143,
+  "server_awaited": true
+}

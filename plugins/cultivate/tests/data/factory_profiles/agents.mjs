@@ -1,5 +1,5 @@
-// Inventory and model-resolution excerpts from opencode2-feature-factory@0.15.0:
-// https://unpkg.com/opencode2-feature-factory@0.15.0/plugin/agents.js
+// Inventory and model-resolution excerpts from opencode2-feature-factory@0.15.1:
+// https://unpkg.com/opencode2-feature-factory@0.15.1/plugin/agents.js
 //
 // MIT License
 // Copyright (c) 2026 opencode-feature-factory contributors
