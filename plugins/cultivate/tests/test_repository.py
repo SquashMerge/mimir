@@ -4969,13 +4969,15 @@ def test_repo_test_suite_ci_coverage_mutation_killed(tmp_path, monkeypatch):
         test_repo_test_suite_ci_coverage_guidance(tmp_path, monkeypatch, False)
 
 
-def test_repo_test_lane_timeout_scoped_hold():
+def test_repo_test_lane_timeout_scoped_guidance():
     guidance = repository._project_test_result_guidance({
         "code": "test_timeout", "timeout_phase": "unknown",
         "hint": "this lane could not complete within 5400s; it is not a failed check.",
         "ci_gated": True,
     }, scoped=True)
-    assert "Hold publication: scoped tests must pass before pushing." in guidance
+    assert "Diagnose what interrupted it and re-run it" in guidance
+    assert "scoped tests must pass before pushing" in guidance
+    assert not guidance.startswith("Hold publication")
     assert "local run is advisory" in guidance
     assert "does not authorize publication" in guidance
 
@@ -4986,11 +4988,11 @@ def test_repo_test_lane_advisory_requires_flag(ci_gated):
     assert bool(repository._advisory_test_guidance(result)) is (ci_gated is True)
 
 
-@pytest.mark.parametrize("mutation", ["scoped_hold", "advisory_default"])
+@pytest.mark.parametrize("mutation", ["scoped_retry", "advisory_default"])
 def test_repo_test_lane_guidance_mutations_killed(monkeypatch, mutation):
-    if mutation == "scoped_hold":
+    if mutation == "scoped_retry":
         name, before = "_project_test_result_guidance", "if scoped:"
-        check = test_repo_test_lane_timeout_scoped_hold
+        check = test_repo_test_lane_timeout_scoped_guidance
     else:
         name, before = "_advisory_test_guidance", 'if not result.get("ci_gated"):'
         check = lambda: test_repo_test_lane_advisory_requires_flag(None)
@@ -5116,6 +5118,9 @@ async def test_repo_test_oom_preserves_own_failure(
     assert leg["diagnostics"].startswith(oom.OOM_DIAGNOSTIC)
     assert own_error in leg["diagnostics"]
     assert "not a code failure" not in result["diagnostics"]
+    if expected_code != "test_oom":
+        assert "fix it, re-run the same focused tests" in result["remediation_guidance"]
+        assert not result["remediation_guidance"].startswith("Hold publication")
 
 
 @pytest.mark.asyncio
@@ -5471,11 +5476,11 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
         assert "compile phase" in result.hint and "before any test output" in result.hint
         assert f"sccache {'active' if cache == 'active' else 'inactive'}" in result.hint
         assert "Re-run" in result.hint and "not a test failure" in result.hint
-        guidance = repository._remediation_test_guidance(
-            result.code, scoped=True, compile_timeout=result.timeout_phase == "compile",
-        )
+        guidance = repository._project_test_result_guidance(repository._project_test_payload(result), scoped=True)
         assert "Re-run the same focused repo_test" in guidance
-        assert "warm the persistent cache" in guidance and "Hold publication" in guidance
+        assert "warm the persistent cache" in guidance
+        assert "scoped tests must pass before pushing" in guidance
+        assert not guidance.startswith("Hold publication")
 
 
 @pytest.mark.asyncio
@@ -5546,13 +5551,13 @@ async def test_repo_test_sccache_fallback_reaches_background_result(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_repo_test_compact_failure_preserves_sccache_fallback(monkeypatch):
+async def test_repo_test_compact_failure_repair_guidance_preserves_sccache_fallback(monkeypatch):
     from unittest.mock import AsyncMock
 
     cache = {"cache": "fallback", "cache_cause": "private cache unavailable"}
     test_result = repository.ProjectTestResult(
         False, "tests_failed", 1, stderr="raw output",
-        failure_summary={"failed": 1, "failing": []},
+        failure_summary={"failed": 1, "failing": ["tests/test_fix.py::test_repair"]},
         setup=({"name": "build", "stderr": "raw output", **cache},),
         legs=({"name": "test", "stderr": "raw output", **cache},),
     )
@@ -5563,16 +5568,22 @@ async def test_repo_test_compact_failure_preserves_sccache_fallback(monkeypatch)
         execute=AsyncMock(return_value=test_result),
     ))
 
-    result = await repository._repo_test_unlocked("owner/repo", 7)
+    result = await repository._repo_test_unlocked("owner/repo", 7, ("tests/test_fix.py::test_repair",))
     assert result["summary"]["failed"] == 1
+    assert result["summary"]["failing"] == ["tests/test_fix.py::test_repair"]
     assert "stderr" not in result
     assert result["setup"] == ({"name": "build", **cache},)
     assert result["legs"] == ({"name": "test", **cache},)
+    guidance = result["remediation_guidance"]
+    assert "fix it, re-run the same focused tests, and continue" in guidance
+    assert "Without a supported class, keep diagnosing and fixing" in guidance
+    assert not guidance.startswith("Hold publication")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("background", [False, True])
-async def test_repo_test_compile_timeout_repair_guidance(tmp_path, monkeypatch, background):
+@pytest.mark.parametrize("outcome", ["compile_timeout", "own_failure"])
+async def test_repo_test_focused_repair_guidance(tmp_path, monkeypatch, background, outcome):
     from mimir import repo_test_jobs
     from mimir_cultivate import forge
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -5594,6 +5605,10 @@ async def test_repo_test_compile_timeout_repair_guidance(tmp_path, monkeypatch, 
     monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
 
     async def runner(*args, **kwargs):
+        if outcome == "own_failure":
+            return CollectedExecutionResult(
+                1, b"FAIL fixture::core works\n", b"assertion failed\n", False, False, 0, 0,
+            )
         return CollectedExecutionResult(None, b"", b"   Compiling git2 v0.20.0\n", True, False, 0, 0)
 
     real = repository.RepoProjectTests
@@ -5608,17 +5623,23 @@ async def test_repo_test_compile_timeout_repair_guidance(tmp_path, monkeypatch, 
         monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE")
     result = await repository.repo_test.coroutine(
         scope.canonical_repo, scope.pr_number, ("tests/core.rs",),
-        runtime=runtime,
+        runtime=runtime, include_output=True,
     )
     if background:
         assert result["status"] == "queued"
         await registry.jobs[result["job_id"]].task
         [event] = events
         result = json.loads(event.content)["result"]
-    assert result["code"] == "test_timeout" and result["timeout_phase"] == "compile"
-    assert "sccache active" in result["hint"]
-    assert "Re-run the same focused repo_test" in result["remediation_guidance"]
-    assert "not a test failure" in result["remediation_guidance"]
+    guidance = result["remediation_guidance"]
+    if outcome == "own_failure":
+        assert result["code"] == "tests_failed"
+        assert "fix it, re-run the same focused tests, and continue" in guidance
+    else:
+        assert result["code"] == "test_timeout" and result["timeout_phase"] == "compile"
+        assert "sccache active" in result["hint"]
+        assert "Re-run the same focused repo_test" in guidance
+        assert "not a test failure" in guidance
+    assert not guidance.startswith("Hold publication")
     assert not result["full_suite_evidence"] and state.full_tested_head is None
 
 

@@ -897,15 +897,15 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Done when: the scoped tests pass and the authorized repair is published with "
-    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
-    "Commit before yielding to asynchronous tests "
-    "because the next checkout archives and resets uncommitted work. A completed "
-    "run with observed test counts and nonempty `failed_tests` blocks publication. "
-    "Report incomplete full-suite evidence (such as timeouts or infrastructure "
-    "refusals) and rely on hosted PR CI for the full-suite gate at the published head "
-    "once scoped tests pass. Re-request review with `pr_rerequest_review` if granted, "
-    "or report the need."
+    "Scoped tests must pass before pushing. Fix failures caused by your changes "
+    "and re-run focused tests; then publish with `repo_commit` and `repo_push`. "
+    "Hold only with evidence: unrelated pre-existing (same failure on the unmodified "
+    "base SHA), infrastructure (runner or environment failure), or requirement conflict "
+    "(decision needed). Otherwise keep fixing within tool and turn budgets. "
+    "At exhaustion report unfinished work: retained commit or draft, last result, next step. "
+    "Commit before yielding to async tests. After scoped tests pass, report incomplete "
+    "full-suite runs with no observed failures and rely on PR CI. "
+    "Use `pr_rerequest_review` if granted."
 )
 
 _PR_BODY_BRIEF = (
@@ -3981,13 +3981,12 @@ def _deliver_pr_ci(
         prompt = (
             f"CI failed on open PR #{number} on {repo} at immutable head "
             f"{head_sha}: {names}.\nGoal: repair the failure within the authorized scope. "
-            "Confirm the live PR is still open and red at this exact head, then inspect "
-            "`pr_job_log` and classify with "
+            "Confirm the PR is still open and red at this head. Read `pr_job_log` and classify with "
             "repo_diff(mode='base', failing_test=<test path>, "
-            "imported_modules=<module paths>, inputs=<test input paths>). Fix only "
-            "when the classifier links the failure to the PR or attests an exact "
-            "repair scope; otherwise report unrelated or insufficient evidence with "
-            "`pr_comment` or operator escalation and leave the PR unchanged. "
+            "imported_modules=<module paths>, inputs=<test input paths>). Fix only if "
+            "the classifier links the failure to the PR or attests exact repair paths. "
+            "Otherwise leave the PR unchanged and report unrelated or insufficient evidence "
+            "via `pr_comment` or operator escalation. "
             f"For a repair, {_verification_guidance()}.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"

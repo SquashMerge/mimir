@@ -154,7 +154,7 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
         assert "including at least one check" in prompt
         assert "Pending, absent or unavailable CI cannot establish that this commit passed" in prompt
     elif event_type in {"pr_changes_requested_stale", "pr_ci_failure"}:
-        assert "observed test counts and nonempty `failed_tests` blocks publication" in prompt
+        assert "Fix failures caused by your changes and re-run focused tests; then publish" in prompt
         assert "use `pr_edit_body` only with `pr.edit` authority" in prompt
     elif event_type == "pr_mergeability_conflicting":
         assert "every configured leg of the default suite must pass at the merge commit" in prompt

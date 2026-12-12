@@ -94,12 +94,15 @@ def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
 
 def _assert_repair_brief(prompt):
     for phrase in (
-        "scoped tests pass and the authorized repair is published",
+        "Scoped tests must pass before pushing",
+        "Fix failures caused by your changes and re-run focused tests; then publish",
         "`repo_commit` and `repo_push`",
-        "next checkout archives and resets uncommitted work",
-        "observed test counts and nonempty `failed_tests` blocks publication",
-        "Report incomplete full-suite evidence",
-        "full-suite gate at the published head once scoped tests pass",
+        "Hold only with evidence: unrelated pre-existing (same failure on the unmodified base SHA)",
+        "infrastructure (runner or environment failure), or requirement conflict (decision needed)",
+        "Otherwise keep fixing within tool and turn budgets",
+        "At exhaustion report unfinished work: retained commit or draft, last result, next step",
+        "Commit before yielding to async tests",
+        "After scoped tests pass, report incomplete full-suite runs with no observed failures",
         "`pr_rerequest_review` if granted",
     ):
         assert phrase in prompt
@@ -121,7 +124,6 @@ def _assert_remediation_publication_policy(guidance):
         "Do not produce mutation evidence; reviewers run mutation checks",
         "PR CI is the full-suite gate: all required checks, both core and MIMIR_PLUGINS=cultivate legs",
         "must pass at the published head",
-        "A completed failing run with counts observed and failed_tests non-empty blocks publication",
         "not authorization, branch protection, required checks, or required review",
     ):
         assert phrase in text
@@ -133,6 +135,12 @@ def _assert_remediation_publication_policy(guidance):
 def test_remediation_skill_guidance(skill):
     guidance = (_POLLER.parents[2] / skill / "SKILL.md").read_text()
     _assert_remediation_publication_policy(guidance)
+    if skill == "github-poller":
+        text = " ".join(guidance.replace("`", "").split())
+        assert "Compare the same test and failure at the exact, unmodified base SHA" in text
+        assert "Cite the runner or environment failure that prevents required validation" in text
+        assert "Cite the conflicting requirements and the specific decision needed" in text
+        assert "Without a supported class, continue diagnosing and fixing" in text
 
 
 def test_rendered_test_completion_keeps_publication_policy():
@@ -142,7 +150,7 @@ def test_rendered_test_completion_keeps_publication_policy():
 
     event = AgentEvent(
         trigger="repo_test_complete", channel_id="poller:github-activity",
-        content='{"job_id":"rt_fix","status":"completed","result":{"ok":true}}',
+        content='{"job_id":"rt_fix","status":"completed","result":{"ok":false,"code":"tests_failed"}}',
     )
     skill = find_skill_for_channel(event.channel_id, [_POLLER.parents[2]])
     assert skill is not None
@@ -150,8 +158,13 @@ def test_rendered_test_completion_keeps_publication_policy():
     assert "## GitHub activity brief" in prompt
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
-    assert "nonempty `failed_tests` blocks publication" in prompt
-    assert "A timeout or infrastructure refusal is incomplete evidence" in prompt
+    assert "fix the code or test, re-run the focused tests, and continue when they pass" in prompt
+    assert "unrelated pre-existing (same failure on the unmodified base SHA)" in prompt
+    assert "infrastructure (runner or environment evidence)" in prompt
+    assert "requirement conflict (decision needed)" in prompt
+    assert "Without a supported class, keep fixing within the tool and turn budgets" in prompt
+    assert "unfinished work: retained commit or draft, last test result, and next action" in prompt
+    assert "report incomplete full-suite runs with no observed test failure and use hosted PR CI" in prompt
     assert "test legs must pass at the exact merge commit before pushing" in prompt
     assert "## Installation" not in prompt
 
@@ -167,7 +180,7 @@ def test_own_feedback_prompt_embeds_publication_policy(poller, monkeypatch):
         },
     }, set(), token="token")
     [prompt] = emitted
-    assert "Done when: the scoped tests pass" in prompt
+    _assert_repair_brief(prompt)
 
 
 def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_path):
@@ -189,7 +202,7 @@ def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_pa
         datetime(2026, 11, 26, tzinfo=timezone.utc),
     )
     [prompt] = emitted
-    assert "Done when: the scoped tests pass" in prompt
+    _assert_repair_brief(prompt)
 
 
 def test_conflict_skill_still_requires_both_full_legs_at_exact_merge_commit():

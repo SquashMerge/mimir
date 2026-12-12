@@ -659,11 +659,16 @@ def build_turn_prompt(
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
-                "its publication policy. A completed run with observed test counts "
-                "and nonempty `failed_tests` blocks publication. A timeout or "
-                "infrastructure refusal is incomplete evidence; for ordinary "
-                "repairs with passing scoped tests, report the "
-                "gap and use hosted PR CI. For a conflict resolution, all configured "
+                "its publication policy. If your repair caused the failure, fix the "
+                "code or test, re-run the focused tests, and continue when they pass. "
+                "Hold only with a class and evidence: unrelated pre-existing (same "
+                "failure on the unmodified base SHA), infrastructure (runner or "
+                "environment evidence), or requirement conflict (decision needed). "
+                "Without a supported class, keep fixing within the tool and turn budgets. "
+                "If the budget runs out, report unfinished work: retained commit or draft, "
+                "last test result, and next action. For ordinary repairs with passing "
+                "scoped tests, report incomplete full-suite runs with no observed test "
+                "failure and use hosted PR CI. For a conflict resolution, all configured "
                 "test legs must pass at the exact merge commit before pushing."
             )
         _add_labeled("GitHub activity brief", brief, stable=True)
