@@ -187,13 +187,13 @@ def test_repo_merge_description_is_default_base_update_path():
     assert "every PR-remediation scope" in description
     description = " ".join(description.split())
     assert (
-        "If it merges cleanly, the merge commit already exists; next call repo_push."
+        "If clean, the merge commit already exists."
         in description
     )
     assert (
         "On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing "
         "only paths you resolved or edited (Git's merge-staged paths are included "
-        "by the server), then repo_push."
+        "by the server). Run focused tests for changed and conflict-resolved paths before repo_push."
         in description
     )
 
@@ -2671,7 +2671,7 @@ def test_resumed_merge_uses_bound_base_not_stale_lease_base(
     ("pr_changes_requested_stale", GitRebase()),
 ])
 @pytest.mark.parametrize("before_checkout", [False, True])
-def test_base_advanced_since_event_refuses_without_mutation(
+def test_base_advanced_since_event_only_refuses_exact_bound_rebase(
     tmp_path: Path, event, operation, before_checkout,
 ) -> None:
     from mimir import access_control
@@ -2698,8 +2698,18 @@ def test_base_advanced_since_event_refuses_without_mutation(
         calls.append(argv)
         return _bounded_subprocess_runner(argv, **kwargs)
 
+    tools = RepoGitTools(state, runner=runner)
+    if isinstance(operation, GitMerge):
+        assert tools.execute(operation).ok
+        assert next(argv for argv in calls if "merge" in argv)[-1] == advanced
+        assert _git(lease.path, "rev-parse", "HEAD^2") == advanced
+        assert (lease.path / "advanced.txt").read_text() == "sibling landed after event\n"
+        assert lease.base_sha == lease.verified_base_sha == advanced
+        assert scope.observed_base_sha != advanced
+        assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+        return
     with pytest.raises(GitRefusal) as refusal:
-        RepoGitTools(state, runner=runner).execute(operation)
+        tools.execute(operation)
     assert refusal.value.code == "base_advanced_since_event"
     assert scope.observed_base_sha in str(refusal.value)
     assert advanced in str(refusal.value)
@@ -2739,6 +2749,117 @@ def test_bound_base_fetch_mismatch_refuses_before_merge(tmp_path: Path) -> None:
     assert refusal.value.code == "unverified_base"
     assert scope.observed_base_sha in str(refusal.value)
     assert scope.observed_head_sha in str(refusal.value)
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+def _advance_main(source, name):
+    _git(source, "checkout", "-q", "main")
+    (Path(source) / name).write_text("base change\n")
+    _git(source, "add", name)
+    _git(source, "commit", "-qm", name)
+    _git(source, "push", "-q", "origin", "HEAD:main")
+    return _git(source, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("failure", [
+    "transport", "wrong-ref", "wrong-sha", "wrong-tip-object",
+    "ancestry-error", "ancestry-timeout", "ancestry-output-limit",
+])
+@pytest.mark.parametrize("operation", [GitMerge(), GitPush()], ids=["merge", "publish"])
+def test_merge_rejects_unverified_live_base(tmp_path, failure, operation):
+    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    advanced = _advance_main(source, "late.txt")
+    base_fetches = []
+    if failure == "wrong-tip-object":
+        # A cached correct object is not evidence that this fetch supplied it.
+        _git(state.checkout_lease.path, "fetch", "-q", str(origin), advanced)
+
+    def runner(argv, **kwargs):
+        if argv[-4:] == ("ls-remote", "--refs", str(origin), "refs/heads/main"):
+            if failure == "transport":
+                return GitProcessResult(128, stderr="could not contact origin")
+            if failure == "wrong-ref":
+                return GitProcessResult(0, f"{advanced}\trefs/heads/topic\n")
+            if failure == "wrong-sha":
+                return GitProcessResult(0, "refs/heads/main\trefs/heads/main\n")
+        if "fetch" in argv:
+            base_fetches.append(argv[-1])
+        if failure == "wrong-tip-object" and "fetch" in argv and argv[-1] == advanced:
+            # Simulate a successful fetch that left a different SHA in FETCH_HEAD.
+            return GitProcessResult(0)
+        if failure.startswith("ancestry-") and argv[-4:] == (
+            "merge-base", "--is-ancestor", scope.observed_base_sha, advanced,
+        ):
+            return GitProcessResult(128 if failure == "ancestry-error" else 0,
+                                    timed_out=failure == "ancestry-timeout",
+                                    output_limited=failure == "ancestry-output-limit")
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    with pytest.raises(GitRefusal, match="base|main") as refusal:
+        RepoGitTools(state, runner=runner).execute(operation)
+    assert refusal.value.code == "unverified_base"
+    if failure in {"transport", "wrong-ref", "wrong-sha"}:
+        assert base_fetches == [scope.observed_base_sha]
+    assert state.verified_merge_base is None
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+
+def test_publish_requires_merge_authority_to_update_base(tmp_path):
+    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    scope = replace(scope, allowed_operations=scope.allowed_operations - {"repo.commit"})
+    restricted = RepoReviewState(scope)
+    lease = create_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=state.checkout_lease.lease_root, review_state=restricted,
+    )
+    _advance_main(source, "late.txt")
+    with pytest.raises(GitRefusal) as refusal:
+        RepoGitTools(restricted).execute(GitPush())
+    assert refusal.value.code == "scope_action_denied"
+    assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert _git(origin, "rev-parse", scope.destination_ref) == scope.observed_head_sha
+
+
+def test_conflict_result_requires_the_verified_merge_target(tmp_path):
+    _, scope, state, _ = _two_sided_conflict_tools(tmp_path)
+
+    def runner(argv, **kwargs):
+        if argv[-3:] == ("rev-parse", "--verify", "MERGE_HEAD"):
+            return GitProcessResult(0, scope.observed_head_sha + "\n")
+        return _bounded_subprocess_runner(argv, **kwargs)
+
+    with pytest.raises(GitRefusal) as refusal:
+        RepoGitTools(state, runner=runner).execute(GitMerge())
+    assert refusal.value.code == "unverified_base"
+    assert state.conflict_merge is None
+
+
+@pytest.mark.parametrize("at_publish", [False, True])
+def test_merge_rejects_base_history_rewrite(tmp_path, at_publish):
+    origin, source, scope, state = _repo_scope_and_state(tmp_path)
+    original_head = scope.observed_head_sha
+    before = scope.observed_base_sha
+    if at_publish:
+        before = _advance_main(source, "first.txt")
+        assert RepoGitTools(state).execute(GitMerge()).ok
+        # A sibling of the merged tip still descends from the original event.
+        _git(source, "checkout", "-qB", "replacement", scope.observed_base_sha)
+    else:
+        _git(source, "checkout", "-q", "--orphan", "replacement")
+        _git(source, "rm", "-qrf", ".")
+    (source / "replacement.txt").write_text("rewritten base\n")
+    _git(source, "add", "replacement.txt")
+    _git(source, "commit", "-qm", "replace main")
+    rewritten = _git(source, "rev-parse", "HEAD")
+    _git(source, "push", "-qf", "origin", "HEAD:main")
+    head = state.git_expected_head
+
+    with pytest.raises(GitRefusal) as refusal:
+        RepoGitTools(state).execute(GitPush() if at_publish else GitMerge())
+    assert refusal.value.code == "base_history_rewritten"
+    assert before in str(refusal.value) and rewritten in str(refusal.value)
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == head
+    assert _git(origin, "rev-parse", scope.destination_ref) == original_head
 
 
 def _configure_conflict_suites(home, state):
@@ -2877,9 +2998,11 @@ def test_push_argv_has_only_bound_non_force_non_delete_branch_form(repo_tools) -
     push = next(argv for argv in calls if "push" in argv)
     assert push[-4:] == ("push", "--porcelain", scope.canonical_origin, f"HEAD:{scope.destination_ref}")
     assert not any(arg in push for arg in ("--force", "--force-with-lease", "--delete", "--tags", "--mirror", "--all"))
-    ls_remote_index = next(index for index, argv in enumerate(calls) if "ls-remote" in argv)
     push_index = calls.index(push)
-    assert push_index == ls_remote_index + 1
+    check_head = next(argv for argv in calls if "ls-remote" in argv and scope.destination_ref in argv)
+    check_base = next(argv for argv in calls if "ls-remote" in argv and "--refs" in argv)
+    assert check_base[-2:] == (scope.canonical_origin, f"refs/heads/{scope.base_ref}")
+    assert calls.index(check_head) < calls.index(check_base) < push_index
     verification_fetches = [
         argv for argv in calls
         if "fetch" in argv and scope.destination_ref in argv
@@ -3239,12 +3362,18 @@ def test_heartbeat_live_scope_executes_git_remediation(tmp_path, monkeypatch, op
         return _bounded_subprocess_runner(argv, env=env, timeout=timeout, output_limit=output_limit)
 
     tools = RepoGitTools(state, runner=runner)
+    if operation == "revert":
+        # A repair includes the current base before applying the revert.
+        # Otherwise repo_push pauses after merging and never reaches the race.
+        assert tools.execute(GitMerge()).ok
     assert tools.execute({
         "merge": GitMerge(), "rebase": GitRebase(),
         "revert": GitRevert(previous.observed_head_sha),
     }[operation]).ok
     (lease.path / "tracked.txt").write_text("heartbeat remediation\n", encoding="utf-8")
     assert tools.execute(GitCommit(("tracked.txt",), "heartbeat remediation")).ok
+    base = state.action_scope.observed_base_sha
+    assert _git(lease.path, "merge-base", "HEAD", base) == base
     if stale:
         if stale is True:
             concurrent = advance_remote()
@@ -3458,10 +3587,13 @@ def test_https_push_uses_invocation_scoped_auth_without_credential_leak(
         (argv, env) for argv, env in calls
         if "ls-remote" in argv or "push" in argv or "fetch" in argv
     ]
-    assert [
+    commands = [
         next(command for command in ("ls-remote", "push", "fetch") if command in argv)
         for argv, _env in network_calls
-    ] == (["ls-remote", "push"] if push_fails else ["ls-remote", "push", "fetch"])
+    ]
+    assert commands == ["ls-remote", "fetch", "ls-remote", "push"] + ([] if push_fails else ["fetch"])
+    assert network_calls[1][0][-1] == https_scope.observed_base_sha
+    assert network_calls[2][0][-1] == f"refs/heads/{https_scope.base_ref}"
     authorization = "Authorization: Basic " + base64.b64encode(
         f"x-access-token:{token}".encode(),
     ).decode()

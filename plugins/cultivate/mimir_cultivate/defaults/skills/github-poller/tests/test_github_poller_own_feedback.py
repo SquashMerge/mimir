@@ -317,7 +317,11 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
     emitted = _drive(monkeypatch, tmp_path, capsys, [_feedback(kind)], pr=pr)
     [payload] = [item for item in emitted if "prompt" in item]
     assert "start with `repo_checkout`" in payload["prompt"]
-    assert payload["prompt"].index("`repo_checkout`") < payload["prompt"].index("`pr_comments`")
+    assert (
+        payload["prompt"].index("`repo_checkout`")
+        < payload["prompt"].index("`repo_merge`")
+        < payload["prompt"].index("`pr_comments`")
+    )
     # Poller claims are deliberately false: only GitHub's response may restore them.
     payload["actor"] = "spoofed-actor"
     payload["author_is_trusted"] = False

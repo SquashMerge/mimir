@@ -157,7 +157,7 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
         assert "observed test counts and nonempty `failed_tests` blocks publication" in prompt
         assert "use `pr_edit_body` only with `pr.edit` authority" in prompt
     elif event_type == "pr_mergeability_conflicting":
-        assert "every configured leg of the default suite must pass at the merge commit" in prompt
+        assert "every configured leg of the default suite must pass at the conflict-resolution commit" in prompt
     if os.environ.get("MIMIR_MEASURE_GITHUB_PROMPTS") == "1":
         import tiktoken
 

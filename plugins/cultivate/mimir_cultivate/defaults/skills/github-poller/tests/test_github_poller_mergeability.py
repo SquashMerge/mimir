@@ -136,12 +136,11 @@ def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, event
     assert event["base_ref"] == base_ref
     assert event["base_sha"] == BASE
     assert event["head_sha"] == HEAD
-    assert "repo_merge to merge the lease's declared base commit into the PR branch" in event["prompt"]
-    assert "never rebase or history rewriting" in event["prompt"]
+    assert "never rebase or rewrite history" in event["prompt"]
     assert "rebase onto" not in event["prompt"]
     assert "repo_merge_abort" in event["prompt"]
     assert "report the conflict on the PR" in event["prompt"]
-    assert "run the repository tests" in event["prompt"]
+    assert "Run focused tests for the affected PR paths" in event["prompt"]
     assert "then repo_push" in event["prompt"]
     assert "retain its lease" in event["prompt"]
     assert f"starting head {HEAD}" in event["prompt"]
@@ -262,7 +261,7 @@ def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypa
     assert "repo_push" in event["prompt"]
     assert "repo_merge" in event["prompt"]
     assert "repo_commit" in event["prompt"]
-    assert "every configured leg of the default suite must pass at the merge commit" in event["prompt"]
+    assert "every configured leg of the default suite must pass at the conflict-resolution commit" in event["prompt"]
     assert "both full legs" not in event["prompt"]
     assert "MIMIR_PLUGINS" not in event["prompt"]
     assert "post a PR comment listing every" in event["prompt"]
@@ -480,14 +479,14 @@ def test_consumed_base_advance_refusal_survives_ownership_gap(
 @pytest.mark.parametrize("case", [
     "advanced", "worklink_author", "rewritten", "unverified", "other_poller", "other_trigger",
 ])
-def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
+def test_base_merge_limit_reuses_candidate_with_fresh_base(
     tmp_path, monkeypatch, mergeability_ticks, repository_policy, case,
 ):
     from mimir._context import reset_current_turn, set_current_turn
     from mimir.models import TurnContext
     from mimir_cultivate import repository
     from tests.lease_attestation_helper import assert_lease_attested
-    from tests.test_repo_tools import _git, _lineage_turn, _repo_scope_and_state
+    from tests.test_repo_tools import _advance_main, _git, _lineage_turn, _repo_scope_and_state
 
     tick, complete = mergeability_ticks
     worklink_author = "worklink-bot" if case == "worklink_author" else None
@@ -513,11 +512,15 @@ def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
     tools = repository.RepoGitTools(state, auth_context=auth)
     assert tools.execute(repository.GitMerge()).ok
     held = state.checkout_lease
-    unpublished = held.head_sha
     assert _git(held.path, "rev-parse", "HEAD^2") == scope.observed_base_sha
 
-    # The first attempt left a locally committed merge. When it tries to merge
-    # again after main moves, the bound-base refusal must not drop that work.
+    # Only an exhausted re-merge budget should re-arm the old fallback.
+    if case not in {"rewritten", "unverified"}:
+        for attempt in range(3):
+            tip = _advance_main(source, f"advance-{attempt}.txt")
+            assert tools.execute(repository.GitMerge()).ok
+            assert _git(held.path, "rev-parse", "HEAD^2") == tip
+    unpublished = held.head_sha
     if case == "rewritten":
         _git(source, "checkout", "-q", "--detach", "main^")
     (source / "sibling.txt").write_text("another base change\n")
@@ -551,11 +554,11 @@ def test_typed_merge_refusal_reuses_candidate_with_fresh_base(
     complete(record)
     expected_code = {
         "rewritten": "base_history_rewritten", "unverified": "unverified_base",
-    }.get(case, "base_advanced_since_event")
+    }.get(case, "base_merge_limit_reached")
     assert refusal.value.code == expected_code
     if case not in {"advanced", "worklink_author"}:
         assert not turn.hard_boundary_denials
-        assert held.explicit_restore_head is None
+        assert held.explicit_restore_head == (None if case in {"rewritten", "unverified"} else unpublished)
         return
     repository.cleanup_deferred_pr_checkouts(auth)
     assert held.path.exists()

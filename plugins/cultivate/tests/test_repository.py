@@ -1478,8 +1478,9 @@ def test_merge_commit_proof_is_not_recorded_for_other_merge_head(tmp_path: Path,
     monkeypatch.setattr(tools, "_command", other_merge_head)
     with pytest.raises(repository.GitRefusal) as refused:
         tools.execute(repository.GitMerge())
-    assert refused.value.code == "merge_conflict"
+    assert refused.value.code == "unverified_base"
     assert state.conflict_merge is None
+    assert _git(state.checkout_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
 
 
 def test_project_test_failure_summary_requires_source_inventory(tmp_path: Path) -> None:
@@ -7292,13 +7293,14 @@ async def test_repo_test_missing_live_conflict_tree_is_not_publication_evidence(
 @pytest.mark.parametrize("case", [
     "green", "single_leg", "head_moved", "selectors", "non_default", "dirty",
     "dirty_then_clean", "dirty_after", "git_head", "missing_leg", "failed_leg",
+    "remerge_green", "remerge_stale",
 ])
 @pytest.mark.usefixtures("repository_git_policy")
 async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, case):
     """Real job -> completion routing -> turn auth -> registry -> repo_push gate.
 
-    Use a conflict remediation scope because its push actually requires the
-    full-suite proof; an ordinary remediation push would pass vacuously.
+    Prove the full-suite gate for conflict resolution and the focused-test gate
+    after a clean re-merge, including a stale focused result.
     Neither state resolution, evidence recording nor the push gate is mocked.
     """
     from mimir import agent as agent_module, repo_test_jobs
@@ -7307,18 +7309,28 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from unittest.mock import AsyncMock
 
-    from tests.test_repo_tools import _two_sided_conflict_tools, _conflict_commit_evidence
+    from tests.test_repo_tools import (
+        _advance_main, _two_sided_conflict_tools, _conflict_commit_evidence,
+    )
 
-    _, scope, state, tools = _two_sided_conflict_tools(tmp_path)
-    with pytest.raises(repository.GitRefusal, match="merge conflict"):
-        tools.execute(repository.GitMerge())
+    remerged = case.startswith("remerge_")
+    if remerged:
+        _, source, scope, state = _repo_scope_and_state(tmp_path)
+        tip = _advance_main(source, "during-repair.txt")
+        assert repository.RepoGitTools(state).execute(repository.GitPush()).code == "base_remerged"
+        assert _git(state.checkout_lease.path, "rev-parse", "HEAD^2") == tip
+    else:
+        _, scope, state, tools = _two_sided_conflict_tools(tmp_path)
+        with pytest.raises(repository.GitRefusal, match="merge conflict"):
+            tools.execute(repository.GitMerge())
+        root = state.checkout_lease.path
+        (root / "tracked.txt").write_text("base property\nhead property\n")
+        tools.execute(repository.GitStage(("tracked.txt",)))
+        tools.execute(repository.GitCommit(
+            ("tracked.txt", "base-test", "head-test", "suite"), "resolve merge",
+            _conflict_commit_evidence(),
+        ))
     root = state.checkout_lease.path
-    (root / "tracked.txt").write_text("base property\nhead property\n")
-    tools.execute(repository.GitStage(("tracked.txt",)))
-    tools.execute(repository.GitCommit(
-        ("tracked.txt", "base-test", "head-test", "suite"), "resolve merge",
-        _conflict_commit_evidence(),
-    ))
     head = state.git_expected_head
     assert head != scope.observed_head_sha
     home = tmp_path / "home"
@@ -7330,6 +7342,9 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
         {"name": "python", "default": True, "legs": legs},
         {"name": "other", "command": "/usr/bin/true"},
     ])
+    # Keep the fake host lock outside the controller home even when pytest's
+    # base temp directory lives under the Worklink session's inherited HOME.
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
     clean = (root / "tracked.txt").read_text()
@@ -7394,20 +7409,31 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     # This is a gate test, not a passing-tests-with-stale-marker test.
-    with pytest.raises(repository.ToolException, match=r"\[full_test_required\]"):
-        repository.repo_push.func(scope.canonical_repo, scope.pr_number,
-                                  runtime=SimpleNamespace(context=auth))
+    if remerged:
+        assert repository.repo_push.func(
+            scope.canonical_repo, scope.pr_number, runtime=SimpleNamespace(context=auth),
+        )["code"] == "base_remerge_tests_required"
+    else:
+        with pytest.raises(repository.ToolException, match=r"\[full_test_required\]"):
+            repository.repo_push.func(scope.canonical_repo, scope.pr_number,
+                                      runtime=SimpleNamespace(context=auth))
     queued = await repository.repo_test.coroutine(
         scope.canonical_repo, scope.pr_number,
-        selectors=("tracked.txt",) if case == "selectors" else (),
+        selectors=("tracked.txt",) if remerged or case == "selectors" else (),
         suite="other" if case == "non_default" else "python",
         runtime=SimpleNamespace(context=auth),
     )
-    await started.wait()
-    if case == "head_moved":
+    job = registry.jobs[queued["job_id"]]
+    start_waiter = asyncio.create_task(started.wait())
+    await asyncio.wait((start_waiter, job.task), return_when=asyncio.FIRST_COMPLETED)
+    if not started.is_set():
+        start_waiter.cancel()
+        await asyncio.gather(start_waiter, return_exceptions=True)
+        assert started.is_set(), job.record["result"]
+    stale = case in {"head_moved", "remerge_stale"}
+    if stale:
         live["head"] = "b" * 40
     release.set()
-    job = registry.jobs[queued["job_id"]]
     await job.task
     owner._dispatcher.enqueue.assert_awaited_once()
     event = owner._dispatcher.enqueue.call_args.args[0]
@@ -7416,6 +7442,7 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
     assert result["ok"] is (case != "failed_leg")
     qualifies = case in {"green", "single_leg"}
     assert result["full_suite_evidence"] is (qualifies or case == "head_moved")
+    assert result["remerge_test_evidence"] is remerged
     if case == "git_head":
         # Restore the independent checkout identity after proving qualification
         # refused the changed real HEAD, so the push reaches the full-test gate.
@@ -7423,15 +7450,19 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
     assert len(result["legs"]) == (1 if case in {"single_leg", "missing_leg", "non_default"} else 2)
     # Each refusal must come from its own guard: a moved head is stale, while
     # selected or non-default runs are current evidence that is not full-suite.
-    assert result["evidence"] is (case != "head_moved")
-    assert result.get("stale", False) is (case == "head_moved")
+    assert result["evidence"] is (not stale)
+    assert result.get("stale", False) is stale
     followup = _create_turn_auth_context(
         event, None, policy_version=None, enforce=False, ifc_labels=event.ifc_labels,
     )
     assert followup.trigger == "repo_test_complete"
     runtime = SimpleNamespace(context=followup)
     assert repository._state(runtime, scope.canonical_repo, scope.pr_number) is state
-    if qualifies:
+    if remerged:
+        assert state.remerge_tested_head == (head if not stale else None)
+        pushed = repository.repo_push.func(scope.canonical_repo, scope.pr_number, runtime=runtime)
+        assert pushed["code"] == ("base_remerge_tests_required" if stale else "ok")
+    elif qualifies:
         # Removing record_full_test in _queue_repo_test must fail here.
         assert repository.repo_push.func(
             scope.canonical_repo, scope.pr_number, runtime=runtime,
