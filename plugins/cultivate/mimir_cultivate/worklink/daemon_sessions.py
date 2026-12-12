@@ -21,6 +21,7 @@ from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata
 from .factory_ownership import FactorySandboxOwnershipError
 from .lease_wait import SOCKET_ENV
 from .order_timing import render_session_deadline
+from .session_diagnostics import DIAGNOSTIC_OPERATIONS, SessionOperationError
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +155,7 @@ class ControllerRecord:
     job_log_signature: str = ""
     job_service_failure: str | None = None
     operator_reattach_pending: bool = False
+    release_attestation: dict | None = None
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -180,8 +182,13 @@ class ControllerRecord:
                 or self.cancellation_state not in {"none", "requested", "verified", "unverified"}):
             raise ValueError("invalid session controller state")
         if self.cleanup_error is not None and (not isinstance(self.cleanup_error, str)
-                                               or len(self.cleanup_error.encode()) > 8192):
+                                                or len(self.cleanup_error.encode()) > 8192):
             raise ValueError("invalid session cleanup diagnostic")
+        if self.release_attestation is not None:
+            diagnostic = SessionOperationError.from_evidence(self.release_attestation)
+            if (self.kind != "leaf" or self.cancellation_state != "verified"
+                    or not diagnostic.operation.startswith("opencode.")):
+                raise ValueError("invalid operator release attestation")
         if (not isinstance(self.cleanup_processes, list) or len(self.cleanup_processes) > 4096
                 or any(not isinstance(w, list) or len(w) != 2
                        or any(type(v) is not int or v <= 0 for v in w) or w[0] <= 1
@@ -253,7 +260,25 @@ class SessionController:
         self._lock = asyncio.Lock()
         self.sensitive_values: tuple[str, ...] = ()
         self._cancelling = False
+        self._cleanup_operation = "session_cancel"
+        self.cancellation_error: SessionOperationError | None = None
         self._shells: list[dict] = []
+
+    async def _cleanup_call(self, operation: str, call):
+        self._cleanup_operation = operation
+        try:
+            return await call
+        except DaemonClientError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            if self._cancelling and self._cleanup_operation == operation:
+                raise self._cleanup_diagnostic(exc) from None
+            raise
+
+    def _cleanup_diagnostic(self, exc: Exception, *, message: str | None = None) -> SessionOperationError:
+        return SessionOperationError.from_exception(
+            self._cleanup_operation, exc, message=self._redacted(message or str(exc), 1024),
+        )
 
     async def _bounded(self, operation):
         if self._cancelling:
@@ -302,6 +327,7 @@ class SessionController:
     def _persist(self, **changes: object) -> None:
         from .daemon_service import atomic_json
 
+        self._cleanup_operation = "controller_checkpoint"
         record = replace(self.record, **changes)
         record.validate()
         raw = json.dumps(asdict(record), allow_nan=False).encode()
@@ -590,7 +616,9 @@ class SessionController:
 
         for session in tree:
             location(session.get("location"))
-            for message in await self._messages(session["id"], metadata_only=True):
+            for message in await self._cleanup_call(
+                "opencode.messages", self._messages(session["id"], metadata_only=True),
+            ):
                 if message["type"] == "location-switched":
                     location(message.get("location"))
                     if message.get("previous") is not None:
@@ -598,7 +626,7 @@ class SessionController:
                         location(previous.get("location") if isinstance(previous, dict) else None)
         shells = []
         for directory in sorted(locations):
-            for shell in await self.client.running_shells(directory):
+            for shell in await self._cleanup_call("opencode.running_shells", self.client.running_shells(directory)):
                 if shell.get("metadata", {}).get("sessionID") in owners:
                     shells.append((shell, directory))
         return shells
@@ -607,7 +635,8 @@ class SessionController:
         """Stop producers before shells; a DELETE acknowledgment is not proof of exit."""
         from .daemon_processes import terminate_descendants
 
-        tree = await self.client.session_tree(self.record.opencode_session_id)
+        sid = self.record.opencode_session_id
+        tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(sid))
         # Interrupt can itself stop a shell. Capture lineage before either
         # interrupt or DELETE, then persist before any destructive operation.
         await self._snapshot_shell_processes(await self._tree_shells(tree))
@@ -617,18 +646,18 @@ class SessionController:
         self._record_remaining_shells(shells)
         for shell, directory in shells:
             try:
-                await self.client.delete_shell(shell["id"], directory)
+                await self._cleanup_call("opencode.delete_shell", self.client.delete_shell(shell["id"], directory))
             except DaemonClientError:
                 # Still try the other shells, then report the fresh witness below.
                 pass
-        fresh_tree = await self.client.session_tree(self.record.opencode_session_id)
+        fresh_tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(sid))
         # Killing a shell can itself queue a synthetic resume. Settle those
         # deliveries AFTER deletion too, before taking the final shell witness.
         await self._snapshot_shell_processes(await self._tree_shells(fresh_tree))
         await self._interrupt_tree(fresh_tree)
         survivors = await terminate_descendants(self.record.cleanup_processes)
         self._persist(cleanup_processes=survivors)
-        final_tree = await self.client.session_tree(self.record.opencode_session_id)
+        final_tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(sid))
         remaining = await self._tree_shells(final_tree)
         self._record_remaining_shells(remaining)
         return not survivors and not remaining and {s["id"] for s in tree} == {s["id"] for s in fresh_tree} == {s["id"] for s in final_tree}
@@ -646,12 +675,14 @@ class SessionController:
         for session in tree:
             if session["id"] != self.record.opencode_session_id:
                 # Child input and shell completion resumes must not restart writers.
-                inbox = await self.client.inbox(session["id"])
+                inbox = await self._cleanup_call("opencode.inbox", self.client.inbox(session["id"]))
                 for item in inbox["data"]:
                     _message(item, session_id=session["id"])
-                    await self.client.delete_inbox(session["id"], item["id"])
+                    await self._cleanup_call(
+                        "opencode.delete_inbox", self.client.delete_inbox(session["id"], item["id"]),
+                    )
             # A queued delivery can win the DELETE race; interrupt after draining.
-            await self.client.interrupt(session["id"])
+            await self._cleanup_call("opencode.interrupt", self.client.interrupt(session["id"]))
 
     def _record_remaining_shells(self, shells: list[tuple[dict, str]]) -> None:
         detail = ", ".join([*(f"{shell['id']} ({shell['metadata']['sessionID']})" for shell, _ in shells),
@@ -686,10 +717,14 @@ class SessionController:
         return "started"
 
     async def _refresh(self) -> tuple[list[dict], list[dict]]:
-        await self._read_log()
-        inbox = await self._inbox()
-        messages = await self._messages(metadata_only=self._cancelling)
-        self._shells = await self._owned_shells()
+        # Once a leaf's input is admitted, the log watermark is not used in
+        # cancellation's proof. An unavailable follow stream must not prevent
+        # interrupting it. Keep the watermark check for the fresh-session case.
+        if not (self._cancelling and self.record.kind == "leaf" and self.record.input_id):
+            await self._cleanup_call("opencode.log", self._read_log())
+        inbox = await self._cleanup_call("opencode.inbox", self._inbox())
+        messages = await self._cleanup_call("opencode.messages", self._messages(metadata_only=self._cancelling))
+        self._shells = await self._cleanup_call("opencode.running_shells", self._owned_shells())
         stable = True
         if not self._shells and messages and messages[-1].get("type") == "idle":
             # The history was read before the shell listing. A shell can finish and
@@ -703,8 +738,8 @@ class SessionController:
             # read sees it. Read inbox before history, so a resume admitted in
             # between still shows up after the idle.
             witnessed = messages[-1]["id"]
-            inbox = await self._inbox()
-            messages = await self._messages(metadata_only=self._cancelling)
+            inbox = await self._cleanup_call("opencode.inbox", self._inbox())
+            messages = await self._cleanup_call("opencode.messages", self._messages(metadata_only=self._cancelling))
             stable = bool(messages) and messages[-1].get("id") == witnessed
         users = {m["id"] for m in [*messages, *inbox] if m.get("type") == "user"
                  and m["id"] not in self.record.baseline_message_ids}
@@ -714,20 +749,19 @@ class SessionController:
             raise DaemonClientError("unowned input in fresh session")
         if users and not self.record.input_id:
             self._persist(input_id=next(iter(users)), admission_state="admitted")
-        from .jobs import session_jobs
-        try:
-            jobs_active = await session_jobs(self.path, self.record.opencode_session_id,
-                                            require_live=not self.record.stop_requested)
-        except (OSError, RuntimeError) as exc:
-            if not self._cancelling:
+        jobs_active = False
+        if not self._cancelling:
+            from .jobs import session_jobs
+            try:
+                jobs_active = await session_jobs(self.path, self.record.opencode_session_id,
+                                                 require_live=not self.record.stop_requested)
+            except (OSError, RuntimeError) as exc:
                 await self._job_service_watchdog(messages, exc)
-            # A dead service is not quiescence. During cancellation, derive the
-            # daemon state separately; cancel still requires a job-clean witness.
-            jobs_active = not self._cancelling
-        else:
-            if self.record.job_down_since_ms and not self._cancelling:
-                self._persist(job_down_since_ms=0, job_progress_at_ms=0,
-                              job_progress_signature="", job_edit_signature="", job_log_signature="")
+                jobs_active = True
+            else:
+                if self.record.job_down_since_ms:
+                    self._persist(job_down_since_ms=0, job_progress_at_ms=0,
+                                  job_progress_signature="", job_edit_signature="", job_log_signature="")
         state = self._execution_state(messages, inbox, self._shells, stable=stable and not jobs_active)
         if state != self.record.execution_state:
             self._persist(execution_state=state)
@@ -863,30 +897,50 @@ class SessionController:
             return SessionOutcome(self.record.opencode_session_id, state, self.record.cancellation_state,
                                   error, "\n".join(chunks), overflow)
 
-    def _finish_cancellation(self, job_clean: bool) -> bool:
-        if not job_clean:
-            reason = "session job cleanup unverified; retain controller and checkout"
-            if self.record.job_service_failure:
-                reason = self.record.job_service_failure + "; " + reason
-            self._persist(cancellation_state="unverified", cleanup_error=reason)
-            return False
-        self._persist(cancellation_state="verified")
+    def _failed_cancellation(self, error: SessionOperationError) -> bool:
+        self.cancellation_error = error
+        context = self.record.cleanup_error or self.record.job_service_failure
+        detail = f"session cleanup incomplete: {error}"
+        if context:
+            detail += f"; {context}"
+        self._persist(cancellation_state="unverified", cleanup_error=self._redacted(detail, 8192))
+        return False
+
+    def _finish_cancellation(self, job_error: SessionOperationError | None) -> bool:
+        if job_error is not None:
+            return self._failed_cancellation(job_error)
+        self._persist(cancellation_state="verified", cleanup_error=None)
         return True
 
     async def cancel(self, timeout_s: float = 25) -> bool:
+        from .jobs import require_jobs_closed, session_jobs
+
         async with self._lock:
             if self._retired:
                 return True
             self._cancelling = True
+            self.cancellation_error = None
+            last_transport_error = None
             try:
-                self._persist(stop_requested=True, cancellation_state="requested")
+                self._persist(stop_requested=True, cancellation_state="requested", release_attestation=None)
+                sid = self.record.opencode_session_id
+                # Bound job shutdown separately. If it does not answer, the
+                # daemon still gets its own budget. Check the local witness
+                # before taking the daemon snapshot: job exit can trigger a
+                # shell completion and queue another turn.
+                self._cleanup_operation = "jobs.close"
+                try:
+                    async with asyncio.timeout(min(5, timeout_s)):
+                        await session_jobs(self.path, sid, close=True)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                self._cleanup_operation = "jobs.verify_closed"
+                job_error = None
+                try:
+                    require_jobs_closed(self.path, sid, require_reference=False)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    job_error = self._cleanup_diagnostic(exc)
                 async with asyncio.timeout(min(timeout_s, 25)):
-                    from .jobs import session_jobs
-                    job_clean = True
-                    try:
-                        await session_jobs(self.path, self.record.opencode_session_id, close=True)
-                    except (OSError, RuntimeError):
-                        job_clean = False
                     while True:
                         try:
                             tree_clean = (await self._cancel_epic_shells() if self.record.kind == "epic" else True)
@@ -898,46 +952,71 @@ class SessionController:
                             pending = [m for m in inbox
                                        if m["id"] == self.record.input_id or m["type"] == "synthetic"]
                             for item in pending:
-                                await self.client.delete_inbox(self.record.opencode_session_id, item["id"])
+                                await self._cleanup_call(
+                                    "opencode.delete_inbox", self.client.delete_inbox(sid, item["id"]),
+                                )
                             # Epic shells discovered by this later refresh need
                             # the next tree pass's pre-deletion process snapshot.
                             if self.record.kind != "epic":
                                 for shell in self._shells:
-                                    await self.client.delete_shell(shell["id"], self.record.checkout_path)
+                                    await self._cleanup_call(
+                                        "opencode.delete_shell",
+                                        self.client.delete_shell(shell["id"], self.record.checkout_path),
+                                    )
                             if tree_clean and not self._shells and not pending and self.record.input_id and self.record.execution_state in {"succeeded", "failed", "interrupted"}:
-                                return self._finish_cancellation(job_clean)
+                                return self._finish_cancellation(job_error)
                             if (tree_clean and not self._shells and self.record.admission_state == "created" and not inbox and not users
                                     and self.record.last_seq == self.record.baseline_seq
                                     and self.record.execution_state in {"pending", "incomplete"}):
-                                return self._finish_cancellation(job_clean)
+                                return self._finish_cancellation(job_error)
                             if self.record.kind != "epic":
-                                await self.client.interrupt(self.record.opencode_session_id)
+                                await self._cleanup_call("opencode.interrupt", self.client.interrupt(sid))
                         except DaemonClientError as exc:
                             if exc.reason not in {"transport failure", "missing log watermark"}:
                                 raise
+                            last_transport_error = self._cleanup_diagnostic(exc)
+                        else:
+                            last_transport_error = None
+                        self._cleanup_operation = "session_quiescence"
                         await asyncio.sleep(0.05)
-            except (TimeoutError, DaemonClientError) as exc:
-                # A retained shell/PID witness is context, not the cause of this
-                # failure. Preserve both so permission/identity failures cannot
-                # look indistinguishable from reaching the cancellation deadline.
-                reason = exc.reason if isinstance(exc, DaemonClientError) else "TimeoutError"
-                detail = self.record.cleanup_error
-                self._persist(cancellation_state="unverified", cleanup_error=self._redacted(
-                    f"session cleanup incomplete: {reason}" + (f"; {detail}" if detail else ""), 8192))
-                return False
+            except TimeoutError as exc:
+                if last_transport_error is not None and self._cleanup_operation in {
+                    last_transport_error.operation, "session_quiescence",
+                }:
+                    self._cleanup_operation = last_transport_error.operation
+                    message = f"cancellation deadline exceeded; last failure: {last_transport_error}"
+                else:
+                    message = "cancellation deadline exceeded"
+                return self._failed_cancellation(self._cleanup_diagnostic(exc, message=message))
+            except (DaemonClientError, SessionOperationError) as exc:
+                return self._failed_cancellation(self._cleanup_diagnostic(exc))
             finally:
                 self._cancelling = False
 
-    async def release(self) -> None:
+    async def release(self, *, confirm_quiescent: bool = False) -> None:
         """Free the admission slot without discarding verified retirement proof."""
+        from .jobs import reference_path, require_jobs_closed
+
         if self._retired:
+            reference_path(self.path, self.record.opencode_session_id).unlink(missing_ok=True)
             return
+        if confirm_quiescent and self.record.kind != "leaf":
+            raise SessionOperationError("session_release", "InvalidSessionKind",
+                                        "operator attestation requires a retained leaf")
         if not await self.cancel():
-            raise RuntimeError(self.record.cleanup_error or "session cleanup unverified; retaining controller and checkout")
-        from .jobs import reference_path
-        # Quiescence is now durable in the controller's verified cancellation.
-        # Do not leave a reference to a marker beneath the home we will remove.
-        reference_path(self.path, self.record.opencode_session_id).unlink(missing_ok=True)
+            error = self.cancellation_error or SessionOperationError(
+                "session_cancel", "CancellationUnverified", "session cleanup unverified",
+            )
+            if not confirm_quiescent or not error.operation.startswith("opencode."):
+                raise error
+            self._cleanup_operation = "jobs.verify_closed"
+            try:
+                require_jobs_closed(self.path, self.record.opencode_session_id)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise self._cleanup_diagnostic(exc, message=f"{exc}; daemon failure: {error}") from None
+            self._persist(cancellation_state="verified", release_attestation=error.evidence())
+        # Keep the jobs witness until retirement is durable: a retry before
+        # rename must be able to prove both local conditions again.
         retired_path = self.path.with_name(f"{self.path.stem}.{self.record.opencode_session_id}.retired.json")
         self.path.replace(retired_path)
         self._record_path = retired_path
@@ -947,6 +1026,7 @@ class SessionController:
             os.fsync(directory)
         finally:
             os.close(directory)
+        reference_path(self.path, self.record.opencode_session_id).unlink(missing_ok=True)
 
     def require_attempt(self, issue: int, attempt: int) -> None:
         if (self.record.issue_id, self.record.attempt) != (issue, attempt):
@@ -961,20 +1041,20 @@ class SessionController:
         Ignore the old controller deadline: recovery has its own bounded RPC.
         """
         async def witness(*, shells: bool = True):
-            tree = await self.client.session_tree(self.record.opencode_session_id)
+            tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(self.record.opencode_session_id))
             tails = {}
             for session in tree:
                 sid = session["id"]
-                if await self.client.pending_forms(sid):
+                if await self._cleanup_call("opencode.pending_forms", self.client.pending_forms(sid)):
                     raise DaemonClientError("retained_pending_form")
-                inbox = await self.client.inbox(sid)
+                inbox = await self._cleanup_call("opencode.inbox", self.client.inbox(sid))
                 for item in inbox["data"]:
                     _message(item, session_id=sid)
                 if inbox["data"]:
                     reason = ("retained_pending_resume" if any(
                         m["type"] == "synthetic" for m in inbox["data"]) else "retained_pending_input")
                     raise DaemonClientError(reason)
-                messages = await self._messages(sid, metadata_only=True)
+                messages = await self._cleanup_call("opencode.messages", self._messages(sid, metadata_only=True))
                 # An empty never-started descendant is idle; the driver must
                 # have a durable ended turn, not merely an absent heartbeat.
                 if not messages and sid != self.record.opencode_session_id:
@@ -988,6 +1068,7 @@ class SessionController:
             if self.record.cleanup_processes:
                 raise DaemonClientError("retained_process_cleanup_unverified")
             from .jobs import session_jobs
+            self._cleanup_operation = "jobs.active"
             if await session_jobs(self.path, self.record.opencode_session_id):
                 raise DaemonClientError("retained_running_jobs")
             return tails
@@ -1285,11 +1366,16 @@ async def _executor_operation(request: dict) -> dict:
                 return {"opencode_session_id": controller.record.opencode_session_id}
             launch = read_json(paths.daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
             require_daemon_exit = request.get("require_daemon_exit") is True
-            ended = await _ended_with_previous_daemon(
-                client, path, session_id=request["opencode_session_id"],
-                request_generation=request["generation"], current_generation=launch.get("launch_generation"),
-                operator_attested_restart=require_daemon_exit,
-            )
+            try:
+                ended = await _ended_with_previous_daemon(
+                    client, path, session_id=request["opencode_session_id"],
+                    request_generation=request["generation"], current_generation=launch.get("launch_generation"),
+                    operator_attested_restart=require_daemon_exit,
+                )
+            except DaemonClientError as exc:
+                if request["op"] in DIAGNOSTIC_OPERATIONS:
+                    raise SessionOperationError.from_exception("opencode.session_exists", exc) from None
+                raise
             proof = {}
             if require_daemon_exit:
                 if not ended:
@@ -1333,12 +1419,17 @@ async def _executor_operation(request: dict) -> dict:
                 if request.get("sync_base") is True and request["op"] == "session_rearm":
                     if (controller.record.factory_run_id or f"chainlink-{request['issue']}") != request["factory_run_id"]:
                         raise DaemonClientError("base_sync_binding_invalid")
-                recovery = await controller.recover_epic(
-                    issue=request["issue"], attempt=request["attempt"], action=request["op"],
-                    sync_base=request.get("sync_base") is True,
-                    operator_rearm=request["op"] == "session_rearm" and "reattach_timeout_s" not in request,
-                    reattach_timeout_s=request.get("reattach_timeout_s"),
-                )
+                try:
+                    recovery = await controller.recover_epic(
+                        issue=request["issue"], attempt=request["attempt"], action=request["op"],
+                        sync_base=request.get("sync_base") is True,
+                        operator_rearm=request["op"] == "session_rearm" and "reattach_timeout_s" not in request,
+                        reattach_timeout_s=request.get("reattach_timeout_s"),
+                    )
+                except DaemonClientError as exc:
+                    if request["op"] == "session_release_quiescent":
+                        raise controller._cleanup_diagnostic(exc) from None
+                    raise
                 return {**recovery, **proof}
             if request["op"] == "session_tree_activity":
                 if controller is None:
@@ -1363,15 +1454,26 @@ async def _executor_operation(request: dict) -> dict:
                 if controller is None:
                     return {"cancellation_state": "verified"}
                 await controller.cancel()
+                if controller.cancellation_error is not None:
+                    raise controller.cancellation_error
                 return {"cancellation_state": controller.record.cancellation_state,
                         **({"cleanup_error": controller.record.cleanup_error} if controller.record.cleanup_error else {})}
             if request["op"] == "session_release":
                 already_retired = controller is not None and controller._retired
                 if controller is not None:
-                    await controller.release()
+                    await controller.release(confirm_quiescent=request.get("confirm_quiescent") is True)
+                else:
+                    from .jobs import require_jobs_closed
+
+                    try:
+                        require_jobs_closed(path, request["opencode_session_id"], require_reference=False)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        raise SessionOperationError.from_exception("jobs.verify_closed", exc) from None
                 from mimir._rmtree import rmtree_missing_ok
                 if not already_retired:
                     rmtree_missing_ok(home, make_writable=True)
+                if controller is not None and controller.record.release_attestation is not None:
+                    return {"released": True, "operator_attestation": controller.record.release_attestation}
                 return {"released": True}
             raise ValueError("invalid session operation")
     finally:
@@ -1379,17 +1481,24 @@ async def _executor_operation(request: dict) -> dict:
 
 
 def main() -> int:
+    operation = None
     try:
         raw = sys.stdin.buffer.read(262145)
         if len(raw) > 262144:
             return 1
-        response = asyncio.run(_executor_operation(json.loads(raw)))
+        request = json.loads(raw)
+        operation = request.get("op")
+        response = asyncio.run(_executor_operation(request))
         sys.stdout.write(json.dumps(response, allow_nan=False))
         return 0
     except FactorySandboxOwnershipError as exc:
         sys.stdout.write(json.dumps({"failure": {"class": type(exc).__name__, "reason": exc.reason}}))
         return 1
     except DaemonClientError as exc:
+        if operation in DIAGNOSTIC_OPERATIONS:
+            diagnostic = SessionOperationError.from_exception(operation, exc)
+            sys.stdout.write(json.dumps({"session_failure": diagnostic.evidence()}))
+            return 0
         if exc.reason in {"transport failure", "missing log watermark"}:
             sys.stdout.write('{"transport_lost":true}')
             return 0
@@ -1398,6 +1507,13 @@ def main() -> int:
                                                  **({"status": exc.status} if type(exc.status) is int else {})}}))
         return 1
     except Exception as exc:
+        if operation in DIAGNOSTIC_OPERATIONS:
+            # Only typed controller failures are allowed to carry free-form
+            # text through this boundary. Unexpected errors can include secrets.
+            message = exc.strerror if isinstance(exc, OSError) else "session helper could not complete the operation"
+            diagnostic = SessionOperationError.from_exception(operation, exc, message=message or "session helper failed")
+            sys.stdout.write(json.dumps({"session_failure": diagnostic.evidence()}))
+            return 0
         # Remote/provider bodies and credential-bearing local errors never cross
         # the helper's stdout protocol or stderr boundary: only the class name does.
         sys.stdout.write(json.dumps({"failure": {"class": type(exc).__name__}}))

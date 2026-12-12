@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import subprocess
-import sys
 import pytest
 from pathlib import Path
 from typing import Sequence
@@ -278,61 +277,27 @@ def test_run_state_roundtrip(tmp_path: Path) -> None:
 
 
 async def _cancel_with_trace(controller, daemon, traces, *, timeout_s=None):
-    """Observe only this controller's swallowed errors and bounded wire metadata."""
-    from mimir_cultivate.worklink.daemon_client import DaemonClientError
-    from mimir_cultivate.worklink.daemon_sessions import SessionController
-
-    trace = {"checkpoints": [], "exceptions": [], "result": None}
+    """Capture the cancellation diagnostic and bounded wire metadata."""
     request_start = len(daemon.requests)
-    code = SessionController.cancel.__code__
+    result = await controller.cancel(**({"timeout_s": timeout_s} if timeout_s is not None else {}))
+    record = controller.record
+    session = daemon.sessions[record.opencode_session_id]
+    error = controller.cancellation_error
+    traces.append({
+        "result": result, "diagnostic": error.evidence() if error is not None else None,
+        "execution": record.execution_state, "cancellation": record.cancellation_state,
+        "active": session.active, "pending": [item["id"] for item in session.inbox][:16],
+        "events": [(event["durable"]["seq"], event["type"]) for event in session.log[-16:]],
+        "requests": [(method, route) for method, route, _, _ in
+                     daemon.requests[max(request_start, len(daemon.requests) - 32):]],
+    })
+    return result
 
-    def observe(frame, event, arg):
-        if frame.f_code is not code or frame.f_locals.get("self") is not controller:
-            return None
-        if event == "exception" and isinstance(arg[1], (TimeoutError, DaemonClientError)):
-            trace["exceptions"].append(type(arg[1]).__name__)
-            del trace["exceptions"][:-16]
-        return observe
 
-    def checkpoint(name, stage, error=None):
-        record = controller.record
-        trace["checkpoints"].append({"name": name, "stage": stage, "error": error,
-            "execution": record.execution_state, "cancellation": record.cancellation_state,
-            "cursor": record.last_seq})
-        del trace["checkpoints"][:-16]
-
-    previous = sys.gettrace()
-    with pytest.MonkeyPatch.context() as patch:
-        for name in ("_read_log", "_messages", "_inbox"):
-            original = getattr(controller, name)
-
-            async def wrapped(*args, _name=name, _original=original, **kwargs):
-                checkpoint(_name, "entered")
-                try:
-                    result = await _original(*args, **kwargs)
-                except BaseException as exc:
-                    checkpoint(_name, "raised", type(exc).__name__)
-                    raise
-                checkpoint(_name, "returned")
-                return result
-
-            patch.setattr(controller, name, wrapped)
-        sys.settrace(observe)
-        try:
-            trace["result"] = await controller.cancel(**({"timeout_s": timeout_s} if timeout_s is not None else {}))
-            return trace["result"]
-        finally:
-            sys.settrace(previous)
-            record = controller.record
-            session = daemon.sessions[record.opencode_session_id]
-            trace.update(execution=record.execution_state, cancellation=record.cancellation_state,
-                         cursor=record.last_seq, active=session.active,
-                         pending=[item["id"] for item in session.inbox][:16],
-                         events=[(event["durable"]["seq"], event["type"]) for event in session.log[-16:]],
-                         requests=[(method, route) for method, route, _, _ in
-                                   daemon.requests[max(request_start, len(daemon.requests) - 32):]])
-            traces.append(trace)
-            del traces[:-8]
+_INBOX_AUTH_FAILURE = {
+    "operation": "opencode.inbox", "error_type": "DaemonClientError", "http_status": 401,
+    "message": "OpenCode daemon HTTP failure (HTTP 401)",
+}
 
 
 @pytest.mark.asyncio
@@ -396,16 +361,17 @@ async def test_failed_leaf_reattach_retains_until_real_session_quiescence(tmp_pa
         claims = ChainlinkClaims(chainlink_bin="chainlink", agent_id="test", runner=lambda args: runner(args))
         claims.transition_issue(561, status="failed", review_ready=False, attempt=1, reason="cleanup unverified")
         labels[:] = ["worklink:failed"]
-        daemon.faults[("GET", f"/api/experimental/session/{sid}/log")].append(SyntheticFault(status=401))
+        # Cancellation relies on inbox and history; an admitted leaf does not need the log watermark.
+        daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=401))
         result = await WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).reattach(561)
         assert result.reason == "session quiescence unverified; recovery retained"
         assert load_run_state(tmp_path, 561) == state
         assert checkout.exists() and controller.path.exists()
         assert ["chainlink", "locks", "release", "561"] not in calls
         assert json.loads(result.evidence_path.read_text())["opencode_session_id"] == sid
-        assert traces[0]["exceptions"] == ["DaemonClientError"], traces
+        assert traces[0]["diagnostic"] == _INBOX_AUTH_FAILURE, traces
         assert traces[0]["result"] is False and traces[0]["active"], traces
-        assert traces[0]["cancellation"] == "unverified" and traces[0]["cursor"] == 0, traces
+        assert traces[0]["cancellation"] == "unverified", traces
 
         daemon.finish(sid, outcome="interrupted")
         if recovery != "terminal":
@@ -424,14 +390,14 @@ async def test_failed_leaf_reattach_retains_until_real_session_quiescence(tmp_pa
                 assert result.status == "failed"
             assert evidence["opencode_session_id"] == sid
             assert not controller.path.exists()
-            assert traces[-1]["result"] is True and traces[-1]["exceptions"] == [], traces
+            assert traces[-1]["result"] is True and traces[-1]["diagnostic"] is None, traces
             assert traces[-1]["execution"] == "interrupted" and not traces[-1]["pending"], traces
             assert traces[-1]["cancellation"] == "verified" and not traces[-1]["active"], traces
             assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == 1
             return
         result = await WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).reattach(561)
         assert result.reason == "retained session cancellation verified"
-        assert traces[-1]["result"] is True and traces[-1]["exceptions"] == [], traces
+        assert traces[-1]["result"] is True and traces[-1]["diagnostic"] is None, traces
         assert traces[-1]["execution"] == "interrupted" and not traces[-1]["pending"], traces
         assert traces[-1]["cancellation"] == "verified" and not traces[-1]["active"], traces
         assert load_run_state(tmp_path, 561) is None
@@ -591,35 +557,28 @@ async def test_cancel_trace_distinguishes_budget_exhaustion_from_protocol_refusa
     controller = await fixture.create("diagnose cancellation")
     sid = controller.record.opencode_session_id
     traces = []
-    original_read = controller._read_log
-    fixture.daemon.faults[("GET", f"/api/experimental/session/{sid}/log")].append(SyntheticFault(status=401))
+    fixture.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=401))
     assert not await _cancel_with_trace(controller, fixture.daemon, traces)
-    assert traces[0]["exceptions"] == ["DaemonClientError"], traces
+    assert traces[0]["diagnostic"] == _INBOX_AUTH_FAILURE, traces
     assert traces[0]["active"] and traces[0]["cancellation"] == "unverified", traces
     fixture.daemon.finish(sid, outcome="interrupted")
     if cause == "deadline":
-        entered, proceed = asyncio.Event(), asyncio.Event()
+        async def blocked_inbox():
+            await asyncio.Event().wait()
 
-        async def held_checkpoint(*args, **kwargs):
-            entered.set()
-            await proceed.wait()
-            return await original_read(*args, **kwargs)
-
-        monkeypatch.setattr(controller, "_read_log", held_checkpoint)
-        # Reproduce the old helper's budget exhaustion with a terminal witness
-        # already present. The owned checkpoint, not machine load, holds it.
-        assert not await asyncio.wait_for(
-            _cancel_with_trace(controller, fixture.daemon, traces, timeout_s=0.5), 3)
-        assert entered.is_set()
-        assert traces[1]["exceptions"] == ["TimeoutError"], traces
-        assert any(item["name"] == "_read_log" and item["error"] == "CancelledError"
-                   for item in traces[1]["checkpoints"]), traces
+        # The daemon has a terminal witness, but cannot return a required inbox read.
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_inbox", blocked_inbox)
+            assert not await asyncio.wait_for(
+                _cancel_with_trace(controller, fixture.daemon, traces, timeout_s=0.5), 3)
+        assert traces[1]["diagnostic"] == {
+            "operation": "opencode.inbox", "error_type": "TimeoutError",
+            "message": "cancellation deadline exceeded",
+        }, traces
         assert not traces[1]["active"] and not traces[1]["pending"], traces
         assert traces[1]["cancellation"] == "unverified", traces
-        monkeypatch.setattr(controller, "_read_log", original_read)
     assert await _cancel_with_trace(controller, fixture.daemon, traces)
-    assert traces[-1]["exceptions"] == [] and traces[-1]["execution"] == "interrupted", traces
-    assert traces[-1]["cursor"] > traces[0]["cursor"], traces
+    assert traces[-1]["diagnostic"] is None and traces[-1]["execution"] == "interrupted", traces
     assert not traces[-1]["active"] and not traces[-1]["pending"], traces
     await controller.release()
     assert not controller.path.exists()
@@ -643,7 +602,7 @@ async def test_completed_initial_evidence_cannot_release_active_repair(tmp_path,
     evidence["opencode_session_id"] = initial_id
     evidence_path.write_text(json.dumps(evidence))
 
-    fixture.daemon.faults[("GET", f"/api/experimental/session/{state.opencode_session_id}/log")].append(
+    fixture.daemon.faults[("GET", f"/api/session/{state.opencode_session_id}/inbox")].append(
         SyntheticFault(status=401))
     result = await fixture.runner.reattach(561)
     assert result.status == "failed" and not result.review_ready
@@ -652,16 +611,16 @@ async def test_completed_initial_evidence_cannot_release_active_repair(tmp_path,
     assert fixture.checkout.exists() and fixture.path.exists()
     assert ["chainlink", "locks", "release", "561"] not in fixture.calls
     assert fixture.operations == [("cancel", state.opencode_session_id, "generation")]
-    assert fixture.traces[0]["exceptions"] == ["DaemonClientError"], fixture.traces
+    assert fixture.traces[0]["diagnostic"] == _INBOX_AUTH_FAILURE, fixture.traces
     assert fixture.traces[0]["active"] and fixture.traces[0]["result"] is False, fixture.traces
-    assert fixture.traces[0]["cancellation"] == "unverified" and fixture.traces[0]["cursor"] == 0, fixture.traces
+    assert fixture.traces[0]["cancellation"] == "unverified", fixture.traces
 
     fixture.daemon.finish(state.opencode_session_id, outcome="interrupted")
     result = await fixture.runner.reattach(561)
     assert result.reason == "retained session cancellation verified"
     assert load_run_state(tmp_path, 561) is None
     assert ["chainlink", "locks", "release", "561"] in fixture.calls
-    assert fixture.traces[-1]["exceptions"] == [] and fixture.traces[-1]["result"] is True, fixture.traces
+    assert fixture.traces[-1]["diagnostic"] is None and fixture.traces[-1]["result"] is True, fixture.traces
     assert fixture.traces[-1]["execution"] == "interrupted" and not fixture.traces[-1]["pending"], fixture.traces
     assert fixture.traces[-1]["cancellation"] == "verified" and not fixture.traces[-1]["active"], fixture.traces
     assert all(sid == state.opencode_session_id and generation == "generation"

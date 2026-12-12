@@ -1452,11 +1452,32 @@ async def test_expired_recovery_retains_unverified_work(tmp_path, monkeypatch):
         controller = await create(client, tmp_path)
         recovered = SessionController.recover(client, controller.path, generation="generation-1", checkout=tmp_path)
         clock[0] += 61
-        daemon.faults[("GET", f"/api/experimental/session/{controller.record.opencode_session_id}/log")].append(SyntheticFault(status=401))
+        daemon.faults[("GET", f"/api/session/{controller.record.opencode_session_id}/inbox")].append(SyntheticFault(status=401))
         outcome = await recovered.observe()
         assert outcome.error.type == "timeout" and outcome.cancellation_state == "unverified"
         assert recovered.path.exists()
         assert daemon.sessions[controller.record.opencode_session_id].active
+
+
+async def test_builder_deadline_does_not_need_log_watermark_to_interrupt(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_sessions.time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        cancel = controller.cancel
+        monkeypatch.setattr(controller, "cancel", lambda: cancel(timeout_s=0.5))
+
+        async def missing_watermark(**kwargs):
+            raise DaemonClientError("missing log watermark")
+
+        monkeypatch.setattr(controller, "_read_log", missing_watermark)
+        clock[0] += 61
+        assert daemon.sessions[sid].active
+        outcome = await controller.observe()
+        assert outcome.error.type == "timeout"
+        assert not daemon.sessions[sid].active
+        assert outcome.cancellation_state == "verified"
 
 
 async def test_failed_stop_checkpoint_does_not_disable_deadline(tmp_path, monkeypatch):
@@ -1983,7 +2004,7 @@ async def release_session(tmp_path, monkeypatch):
         yield SimpleNamespace(
             request=request, home=home, controller=path, checkout=checkout,
             retired=path.with_name(f"{path.stem}.{sid}.retired.json"),
-            lock=sessions / f"{key}.lock",
+            lock=sessions / f"{key}.lock", daemon=daemon,
         )
 
 
@@ -2000,6 +2021,7 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
         current_failure_record, dispatch_failure_state_dir, record_failure,
     )
     from mimir_cultivate.worklink.run_state import WorklinkRunState, run_state_path, save_run_state
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
     session = release_session
@@ -2063,12 +2085,15 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     async def rpc(self, operation, payload):
         fixture.rpc_calls.append(operation)
         info = self.path_checkout.stat()
-        return await _executor_operation({
-            "op": operation, "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
-            "device": info.st_dev, "inode": info.st_ino, **payload,
-        })
+        try:
+            return await _executor_operation({
+                "op": operation, "path": str(self.path_checkout), "issue": self.issue_id, "attempt": self.attempt,
+                "device": info.st_dev, "inode": info.st_ino, **payload,
+            })
+        except SessionOperationError as exc:
+            return {"session_failure": exc.evidence()}
 
-    monkeypatch.setattr(control, "_runner", lambda home: run)
+    monkeypatch.setattr(control, "_runner", lambda home, chainlink_bin="chainlink": run)
     monkeypatch.setattr(control, "load_factory_records_for_issue", lambda *args: fixture.factory_records)
     monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "fixture-chainlink")
     monkeypatch.setattr(WorkerClient, "_session_rpc", rpc)
@@ -2076,6 +2101,7 @@ async def retained_leaf_release(release_session, tmp_path, monkeypatch):
     async def invoke():
         return await asyncio.to_thread(commands.dispatch, args, argparse.ArgumentParser())
     fixture.invoke = invoke
+    fixture.events = lambda: [json.loads(line) for line in (tmp_path / "logs/events.jsonl").read_text().splitlines()]
     fixture.current_incident = lambda: current_failure_record(dispatch_failure_state_dir(tmp_path), 2266)
     return fixture
 
@@ -2170,6 +2196,11 @@ async def test_release_session_retained_leaf_claim(retained_leaf_release, condit
             retired = json.loads(fixture.session.retired.read_text())
             assert retired["cancellation_state"] == "verified"
         else:
+            event = fixture.events()[-1]
+            assert event["type"] == "worklink_session_release_failed"
+            assert event["command"] == "release-session"
+            assert event["operation"] == "session_release"
+            assert event["error_type"] and event["message"] in capsys.readouterr().err
             assert fixture.session.controller.read_bytes() == before
             assert fixture.state_path.read_bytes() == state_before
             assert not any(argv[1:3] == ["locks", "release"] for argv in fixture.calls)
@@ -2194,7 +2225,7 @@ async def test_release_session_claim_failure_is_retryable(retained_leaf_release)
 async def test_release_session_failure_retains_claim(retained_leaf_release, monkeypatch):
     from mimir_cultivate.worklink.worker_client import WorkerClient
 
-    async def fail(self, handle):
+    async def fail(self, handle, *, confirm_quiescent):
         raise RuntimeError("session cancellation unverified")
     monkeypatch.setattr(WorkerClient, "session_release", fail)
     fixture = retained_leaf_release
@@ -2205,7 +2236,8 @@ async def test_release_session_failure_retains_claim(retained_leaf_release, monk
     assert fixture.current_incident() == fixture.incident
 
 
-async def test_release_session_preserves_refs_and_evidence(retained_leaf_release, tmp_path):
+@pytest.mark.parametrize("attested", [False, True])
+async def test_release_session_preserves_refs_and_evidence(retained_leaf_release, tmp_path, job_relay_witness, attested):
     import subprocess
 
     fixture = retained_leaf_release
@@ -2224,11 +2256,310 @@ async def test_release_session_preserves_refs_and_evidence(retained_leaf_release
     evidence.parent.mkdir(parents=True)
     evidence.write_text(json.dumps({"status": "failed", "attempt": 1, "preserved_ref": ref}))
     evidence_before = evidence.read_bytes()
+    if attested:
+        sid = fixture.session.request["opencode_session_id"]
+        job_relay_witness.install(fixture.session.controller, sid, {"closed": True}, exited=True)
+        fixture.session.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=503))
     assert await fixture.invoke() == 0
+    retired = json.loads(fixture.session.retired.read_text())
+    assert (retired.get("release_attestation") is not None) == attested
     assert git("rev-parse", ref) == before
     assert (checkout / "work").read_text() == "preserve checkout"
     assert evidence.read_bytes() == evidence_before
     assert fixture.current_incident() == fixture.incident
+
+
+@pytest.fixture
+def job_relay_witness():
+    """A real PID/start-time witness; retain the process until the test says it exits."""
+    import subprocess
+    from mimir_cultivate.worklink.daemon_processes import _process
+    from mimir_cultivate.worklink.daemon_service import atomic_json
+    from mimir_cultivate.worklink.jobs import reference_path
+
+    relay = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    ticks = _process(relay.pid)[1]
+
+    def exit_relay():
+        relay.stdin.close()
+        assert relay.wait(timeout=10) == 0
+
+    def install(controller, sid, marker=None, *, exited=False, bad_ticks=False):
+        finished = controller.parent / "closed.json"
+        if marker is not None:
+            atomic_json(finished, marker, uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+        atomic_json(reference_path(controller, sid), {
+            "pid": relay.pid, "ticks": 0 if bad_ticks else ticks, "finished": str(finished), "socket": "@fixture",
+        }, uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+        if exited:
+            exit_relay()
+        return finished
+
+    yield SimpleNamespace(install=install, exit=exit_relay)
+    if relay.poll() is None:
+        exit_relay()
+
+
+@pytest.mark.parametrize("fault", ["timeout", "http", "runtime"])
+async def test_release_session_attests_after_daemon_failure(
+    retained_leaf_release, job_relay_witness, fault, monkeypatch, capsys,
+):
+    fixture = retained_leaf_release
+    sid = fixture.session.request["opencode_session_id"]
+    job_relay_witness.install(fixture.session.controller, sid, {"closed": True}, exited=True)
+    if fault == "http":
+        fixture.session.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(
+            SyntheticFault(status=503, body=b"private upstream response"),
+        )
+        expected = {"operation": "opencode.inbox", "error_type": "DaemonClientError",
+                    "http_status": 503, "message": "OpenCode daemon HTTP failure (HTTP 503)"}
+    else:
+        state = fixture.session.daemon.sessions[sid]
+        assert state.messages.pop()["type"] == "idle"
+        state.active = True
+        interrupt = OpenCodeDaemonClient.interrupt
+        cancel = SessionController.cancel
+        if fault == "timeout":
+            monkeypatch.setattr(SessionController, "cancel", lambda self: cancel(self, timeout_s=0.5))
+
+        async def fail(*args):
+            await interrupt(*args)
+            if fault == "timeout":
+                await asyncio.Event().wait()
+            raise RuntimeError(f"daemon client failed: {fixture.session.daemon.password}")
+
+        monkeypatch.setattr(OpenCodeDaemonClient, "interrupt", fail)
+        expected = {"operation": "opencode.interrupt", "error_type": "TimeoutError" if fault == "timeout" else "RuntimeError",
+                    "message": "cancellation deadline exceeded" if fault == "timeout" else "daemon client failed: <redacted>"}
+    # Retry after the claim release fails: the retired record must still carry
+    # the original daemon failure, without re-contacting a recovered daemon.
+    fixture.release_failures = 1
+    assert await fixture.invoke() == 1
+    assert await fixture.invoke() == 0
+    output = capsys.readouterr()
+    assert "succeeded on operator attestation" in output.out
+    assert "private upstream response" not in output.err
+    assert not fixture.state_path.exists() and not fixture.lock_present
+    assert fixture.current_incident() == fixture.incident
+    assert (fixture.session.checkout / "work").read_text() == "preserve checkout"
+    assert json.loads(fixture.session.retired.read_text())["release_attestation"] == expected
+    assert fixture.events()[-1]["release_method"] == "operator_attestation"
+    assert fixture.events()[-1]["daemon_error"] == expected
+
+
+@pytest.mark.parametrize("condition,reason", [
+    ("live-relay", "job relay is still alive"),
+    ("open-channel", "jobs channel has no closed marker"),
+    ("invalid-marker", "jobs channel closed marker is invalid"),
+    ("no-witness", "missing job relay witness"),
+    ("bad-ticks", "invalid session job relay witness"),
+])
+async def test_attested_release_requires_local_job_proof(
+    retained_leaf_release, job_relay_witness, condition, reason, monkeypatch, capsys,
+):
+    fixture = retained_leaf_release
+    sid = fixture.session.request["opencode_session_id"]
+    if condition != "no-witness":
+        marker = {"closed": 1 if condition == "invalid-marker" else True}
+        job_relay_witness.install(
+            fixture.session.controller, sid, None if condition == "open-channel" else marker,
+            exited=condition not in {"live-relay", "bad-ticks"}, bad_ticks=condition == "bad-ticks",
+        )
+
+    if condition == "live-relay":
+        # Keep the cancellation fixture deterministic without waiting five seconds
+        # for a process that will only exit when the test closes its stdin.
+        async def close(*args, **kwargs):
+            raise RuntimeError("fixture relay remains alive")
+
+        monkeypatch.setattr("mimir_cultivate.worklink.jobs.session_jobs", close)
+    fixture.session.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=503))
+    assert await fixture.invoke() == 1
+    assert fixture.state_path.exists() and fixture.lock_present
+    assert fixture.session.controller.exists() and not fixture.session.retired.exists()
+    event = fixture.events()[-1]
+    assert event["type"] == "worklink_session_release_failed"
+    assert event["operation"] == "jobs.verify_closed"
+    assert event["error_type"] == "RuntimeError"
+    assert reason in event["message"] and "HTTP 503" in event["message"]
+    assert event["message"] in capsys.readouterr().err
+
+
+def mutate_session_guard(monkeypatch, owner, name, before, after):
+    import inspect
+    import textwrap
+
+    original = getattr(owner, name)
+    source = textwrap.dedent(inspect.getsource(original))
+    assert source.count(before) == 1
+    namespace = dict(original.__globals__)
+    exec(compile(source.replace(before, after), "<session-release-mutant>", "exec"), namespace)
+    monkeypatch.setattr(owner, name, namespace[name])
+
+
+@pytest.mark.parametrize("condition,name,before,after", [
+    ("live-relay", "release", "require_jobs_closed(self.path, self.record.opencode_session_id)", "pass"),
+    ("live-relay", "require_jobs_closed", 'if _alive([reference["pid"], reference["ticks"]]):', "if False:"),
+    ("open-channel", "require_jobs_closed", "_require_closed_marker(reference)", "pass"),
+    ("invalid-marker", "_require_closed_marker", ' or ended["closed"] is not True', ""),
+    ("no-witness", "require_jobs_closed", "if require_reference:", "if False:"),
+    ("bad-ticks", "_job_reference", ' or reference["ticks"] <= 0', ""),
+])
+async def test_attested_release_local_guards_mutation_killed(
+    retained_leaf_release, job_relay_witness, condition, name, before, after, monkeypatch, capsys,
+):
+    from mimir_cultivate.worklink import jobs
+
+    owner = SessionController if name == "release" else jobs
+    mutate_session_guard(monkeypatch, owner, name, before, after)
+    with pytest.raises(AssertionError):
+        await test_attested_release_requires_local_job_proof(
+            retained_leaf_release, job_relay_witness, condition, "", monkeypatch, capsys,
+        )
+    assert retained_leaf_release.session.retired.exists(), "mutant did not actually release"
+
+
+async def test_stop_reports_daemon_refusal_without_attesting(
+    retained_leaf_release, job_relay_witness, capsys,
+):
+    fixture = retained_leaf_release
+    sid = fixture.session.request["opencode_session_id"]
+    job_relay_witness.install(fixture.session.controller, sid, {"closed": True}, exited=True)
+    fixture.args.worklink_action = "stop"
+    fixture.session.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=503))
+    assert await fixture.invoke() == 1
+    assert fixture.state_path.exists() and fixture.lock_present
+    assert fixture.session.controller.exists() and not fixture.session.retired.exists()
+    event = fixture.events()[-1]
+    assert event["type"] == "worklink_session_release_failed"
+    assert event["command"] == "stop"
+    assert event["operation"] == "opencode.inbox"
+    assert event["error_type"] == "DaemonClientError" and event["http_status"] == 503
+    assert event["message"] in capsys.readouterr().out
+
+
+async def test_release_without_confirmation_never_attests(release_session, job_relay_witness):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
+    session = release_session
+    sid = session.request["opencode_session_id"]
+    job_relay_witness.install(session.controller, sid, {"closed": True}, exited=True)
+    session.daemon.faults[("GET", f"/api/session/{sid}/inbox")].append(SyntheticFault(status=503))
+    with pytest.raises(SessionOperationError, match="opencode.inbox.*HTTP 503"):
+        await _executor_operation(session.request)
+    assert session.controller.exists() and not session.retired.exists()
+
+
+async def test_attestation_confirmation_mutation_killed(release_session, job_relay_witness, monkeypatch):
+    mutate_session_guard(monkeypatch, SessionController, "release", "not confirm_quiescent or ", "")
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        await test_release_without_confirmation_never_attests(release_session, job_relay_witness)
+    assert release_session.retired.exists()
+
+
+@pytest.mark.parametrize("mutated", [False, True])
+async def test_attestation_requires_a_leaf(release_session, monkeypatch, mutated):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
+    session = release_session
+    payload = json.loads(session.controller.read_text())
+    session.controller.write_text(json.dumps({**payload, "kind": "spawn"}))
+    request = {**session.request, "confirm_quiescent": True}
+    if mutated:
+        mutate_session_guard(monkeypatch, SessionController, "release",
+                             'if confirm_quiescent and self.record.kind != "leaf":', "if False:")
+        assert await _executor_operation(request) == {"released": True}
+    else:
+        before = session.daemon.requests.copy()
+        with pytest.raises(SessionOperationError, match="operator attestation requires a retained leaf"):
+            await _executor_operation(request)
+        assert session.daemon.requests == before
+        assert session.controller.exists() and not session.retired.exists()
+
+
+@pytest.mark.parametrize("mutated", [False, True])
+async def test_attestation_cannot_override_reported_activity(release_session, job_relay_witness, monkeypatch, mutated):
+    from mimir_cultivate.worklink.daemon_sessions import _executor_operation
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
+    session = release_session
+    sid = session.request["opencode_session_id"]
+    job_relay_witness.install(session.controller, sid, {"closed": True}, exited=True)
+
+    async def no_quiescence(self):
+        self.cancellation_error = SessionOperationError(
+            "session_quiescence", "TimeoutError", "session was still active after interrupt",
+        )
+        self._persist(stop_requested=True, cancellation_state="unverified")
+        return False
+
+    monkeypatch.setattr(SessionController, "cancel", no_quiescence)
+    request = {**session.request, "confirm_quiescent": True}
+    if mutated:
+        # Mutate both checks: retirement validation also independently rejects
+        # a non-daemon diagnostic if the release guard were removed.
+        mutate_session_guard(monkeypatch, SessionController, "release",
+                             ' or not error.operation.startswith("opencode.")', "")
+        mutate_session_guard(monkeypatch, ControllerRecord, "validate",
+                             ' or not diagnostic.operation.startswith("opencode.")', "")
+        assert (await _executor_operation(request))["released"] is True
+        assert session.retired.exists()
+    else:
+        with pytest.raises(SessionOperationError, match="session was still active after interrupt"):
+            await _executor_operation(request)
+        assert session.controller.exists() and not session.retired.exists()
+
+
+async def test_builder_deadline_relay_close_without_reply(tmp_path, job_relay_witness, monkeypatch):
+    from mimir_cultivate.worklink import jobs
+    from mimir_cultivate.worklink.daemon_service import atomic_json
+
+    clock = [1000.0]
+    monkeypatch.setattr("mimir_cultivate.worklink.daemon_sessions.time", SimpleNamespace(time=lambda: clock[0]))
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        finished = job_relay_witness.install(controller.path, sid)
+
+        async def lost_close(reference, op):
+            assert op == "close"
+            # At expiry the lifetime host can exit and write closure while a
+            # caller that missed its response is still waiting for the listener.
+            atomic_json(finished, {"closed": True}, uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+            job_relay_witness.exit()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(jobs, "_rpc", lost_close)
+        cancel = controller.cancel
+        monkeypatch.setattr(controller, "cancel", lambda: cancel(timeout_s=1))
+        clock[0] += 61
+        outcome = await controller.observe()
+        assert outcome.error.type == "timeout"
+        assert not daemon.sessions[sid].active
+        assert outcome.cancellation_state == "verified"
+
+
+@pytest.mark.parametrize("blocked_by", ["log", "job_close"])
+async def test_builder_cleanup_timeout_reproduces_with_old_ordering(
+    tmp_path, job_relay_witness, monkeypatch, blocked_by,
+):
+    if blocked_by == "log":
+        mutate_session_guard(monkeypatch, SessionController, "_refresh",
+                             'if not (self._cancelling and self.record.kind == "leaf" and self.record.input_id):',
+                             "if True:")
+        reproduce = test_builder_deadline_does_not_need_log_watermark_to_interrupt(tmp_path, monkeypatch)
+    else:
+        mutate_session_guard(monkeypatch, SessionController, "cancel",
+                             "except (OSError, RuntimeError, ValueError):\n                pass",
+                             "except TimeoutError:\n                raise")
+        reproduce = test_builder_deadline_relay_close_without_reply(tmp_path, job_relay_witness, monkeypatch)
+    with pytest.raises(AssertionError, match="assert not True"):
+        await reproduce
+    retained = json.loads((tmp_path / "controller.json").read_text())
+    assert retained["cancellation_state"] == "unverified"
+    assert "TimeoutError" in retained["cleanup_error"]
 
 
 async def test_session_release_removes_readonly_home(release_session, readonly_tree, monkeypatch):
@@ -2462,6 +2793,21 @@ def test_helper_failure_reports_only_class_and_code_literal_reason(monkeypatch, 
     out = capsys.readouterr().out
     assert json.loads(out) == {"failure": expected}
     assert "fragment-secret" not in out
+
+
+def test_session_helper_preserves_typed_release_diagnostic(monkeypatch, capsys):
+    from mimir_cultivate.worklink import daemon_sessions
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
+    failure = SessionOperationError("opencode.interrupt", "DaemonClientError", "HTTP failure", 503)
+
+    async def fail(request):
+        raise failure
+
+    monkeypatch.setattr(daemon_sessions, "_executor_operation", fail)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'{"op":"session_release"}')))
+    assert daemon_sessions.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"session_failure": failure.evidence()}
 
 
 async def test_a_finished_shells_queued_resume_is_valid_inbox_and_not_quiescent(tmp_path):
