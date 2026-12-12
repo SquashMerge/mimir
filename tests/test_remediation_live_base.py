@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ pytest.importorskip("mimir_cultivate")
 from mimir import access_control
 from mimir_cultivate import policy, repository
 from tests.test_repo_tools import (
-    _bounded_subprocess_runner, _git, _repo_scope_and_state,
+    _advance_main, _bounded_subprocess_runner, _git, _repo_scope_and_state,
     provider_test_identities,  # noqa: F401 -- fixture installs the selected policy
 )
 
@@ -122,6 +123,27 @@ def test_remediation_emitters_bind_live_tip_or_defer(
         assert events[0]["base_sha"] == "c" * 40 != pr["base"]["sha"]
 
 
+@pytest.mark.parametrize("remediation", [False, True])
+@pytest.mark.parametrize("event_type", ["pr_review", "pr_ci_failure", "pr_changes_requested_stale"])
+def test_poller_orders_current_base_merge_before_repair_items(capsys, remediation, event_type):
+    import json
+
+    item = "Address the review or CI item."
+    assert poller._emit(item, remediation=remediation, event_type=event_type, repo="o/r", number=42)
+    prompt = json.loads(capsys.readouterr().out)["prompt"]
+    if remediation:
+        assert prompt.startswith(
+            "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base"
+        )
+        assert prompt.index("before review or CI work") < prompt.index(item)
+        assert "Resolve and commit merge conflicts in this checkout" in prompt
+        assert "changed and conflict-resolved paths at the new HEAD" in prompt
+        assert "PR CI covers clean re-merges" in prompt
+    else:
+        assert "review-only turn" in prompt
+        assert "`repo_merge`" not in prompt
+
+
 @pytest.mark.parametrize("has_prior", [False, True])
 def test_reminder_defers_unchanged_without_tip_then_recovers(
     tmp_path, monkeypatch, has_prior,
@@ -201,21 +223,27 @@ def test_reminder_defers_unchanged_without_tip_then_recovers(
     assert reads == [("repos/o/r/git/ref/heads/main", "token")] * 2
 
 
-def test_reminder_refreshes_scope_after_base_advanced_refusal(
+def test_reminder_and_merge_consume_the_live_base(
     tmp_path, monkeypatch, provider_test_identities,
 ):
     origin, source, old_scope, old_state = _repo_scope_and_state(
         tmp_path, event_type="pr_changes_requested_stale",
     )
-    _git(source, "checkout", "-q", "main")
-    (source / "sibling.txt").write_text("landed while PR was idle\n")
-    _git(source, "add", "sibling.txt")
-    _git(source, "commit", "-qm", "advance base")
-    _git(source, "push", "-q", "origin", "HEAD:main")
-    current = _git(source, "rev-parse", "HEAD")
-    with pytest.raises(repository.GitRefusal) as refused:
-        repository.RepoGitTools(old_state).execute(repository.GitMerge())
-    assert refused.value.code == "base_advanced_since_event"
+    current = None
+
+    def advance_during_fetch(argv, **kwargs):
+        nonlocal current
+        result = _bounded_subprocess_runner(argv, **kwargs)
+        if "fetch" in argv and argv[-1] == old_scope.observed_base_sha:
+            current = _advance_main(source, "sibling.txt")
+        return result
+
+    assert repository.RepoGitTools(
+        old_state, runner=advance_during_fetch,
+    ).execute(repository.GitMerge()).ok
+    assert _git(old_state.checkout_lease.path, "log", "-1", "--format=%P").split() == [
+        old_scope.observed_head_sha, current,
+    ]
 
     pr = {
         "number": old_scope.pr_number, "state": "open", "title": "Idle PR",
@@ -301,6 +329,68 @@ def test_reminder_refreshes_scope_after_base_advanced_refusal(
     assert repository.RepoGitTools(state, runner=runner).execute(repository.GitMerge()).ok
     assert next(argv for argv in calls if "merge" in argv)[-1] == current
     assert _git(state.checkout_lease.path, "rev-parse", "HEAD^2") == current
+
+
+@pytest.mark.parametrize("trigger", ["poller", "repo_test_complete"])
+def test_publish_base_remerges_are_bounded_and_feed_poller_fallback(
+    tmp_path, monkeypatch, provider_test_identities, caplog, trigger,
+):
+    import json
+
+    origin, source, scope, state = _repo_scope_and_state(tmp_path, event_type="pr_review")
+    turn = SimpleNamespace(trigger=trigger, channel_id="poller:github-activity",
+                           turn_id="bounded-turn", hard_boundary_denials=[])
+    monkeypatch.setattr("mimir._context.get_current_turn", lambda: turn)
+    records = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda kind, **record: records.append(
+        {"type": kind, "timestamp": NOW.isoformat(), **record},
+    ))
+    lease = state.checkout_lease
+    original = scope.observed_head_sha
+    assert repository.RepoGitTools(state).execute(repository.GitMerge()).ok
+    (lease.path / "repair.txt").write_text("retain this repair\n")
+    assert repository.RepoGitTools(state).execute(
+        repository.GitCommit(("repair.txt",), "repair PR"),
+    ).ok
+    for attempt in range(3):
+        advanced = _advance_main(source, f"advance-{attempt}.txt")
+        result = repository.RepoGitTools(state).execute(repository.GitPush())
+        assert not result.ok and result.code == "base_remerged"
+        assert _git(lease.path, "rev-parse", "HEAD^2") == advanced
+        assert turn.hard_boundary_denials == []
+    retained = _git(lease.path, "rev-parse", "HEAD")
+    stopped_at = _advance_main(source, "fourth-advance.txt")
+    for operation in (repository.GitPush(), repository.GitMerge()):
+        with pytest.raises(repository.GitRefusal) as refused:
+            repository.RepoGitTools(state).execute(operation)
+        assert refused.value.code == "base_merge_limit_reached"
+        assert retained in str(refused.value) and stopped_at in str(refused.value)
+    assert _git(lease.path, "rev-parse", "HEAD") == retained
+    assert (lease.path / "repair.txt").read_text() == "retain this repair\n"
+    assert _git(origin, "rev-parse", scope.destination_ref) == original
+    assert "Base re-merge limit reached" in caplog.text
+    assert json.loads((lease.path / repository._METADATA).read_text())["explicit_restore_head"] == retained
+
+    log = tmp_path / "logs" / "events.jsonl"
+    log.parent.mkdir()
+    item = dict(repo=scope.canonical_repo, number=scope.pr_number, head_sha=original,
+                base_ref=scope.base_ref, base_sha=scope.observed_base_sha,
+                author=scope.pull_request_author or scope.principal)
+    assert len(turn.hard_boundary_denials) == 1
+    if trigger == "poller":
+        assert not records
+        record = {
+            "type": "turn_completed", "channel_id": turn.channel_id, "turn_id": "bounded-turn",
+            "timestamp": NOW.isoformat(), "items": [item], "hard_refusals": turn.hard_boundary_denials,
+        }
+    else:
+        [record] = records
+        assert record["items"] == [item] and record["current_base"] == stopped_at
+    log.write_text(json.dumps(record) + "\n")
+    assert poller._base_advance_refusals(tmp_path, NOW + timedelta(minutes=1)) == {
+        (scope.canonical_repo, scope.pr_number, original, scope.base_ref, item["author"]):
+        [("bounded-turn", item)],
+    }
 
 
 @pytest.mark.parametrize("event_type", [

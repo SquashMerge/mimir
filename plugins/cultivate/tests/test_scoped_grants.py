@@ -629,9 +629,10 @@ def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, m
     if mutation in {"allow_wrong_target", "old_lineage_target"}:
         owner = module = policy
         function = "_valid_interrupted_operation"
-        before = "if evidence.target != evidence.observed_base:\n            return False"
+        boundary = "if evidence.target not in {evidence.observed_base, state.verified_merge_base}:"
+        before = boundary + "\n            return False"
         after = (
-            "if evidence.target != evidence.observed_base:\n            return True"
+            boundary + "\n            return True"
             if mutation == "allow_wrong_target" else
             "if evidence.target != lease.base_sha.lower():\n            return False"
         )
@@ -639,6 +640,7 @@ def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, m
             regression = test_restored_merge_recovery_refuses_lineage_base_as_target
             arguments = (tmp_path, monkeypatch)
     elif mutation == "drop_restore_receipt":
+        function = "_merge_verified_base"
         before = 'object.__setattr__(self._state, "interrupted_operation", receipt)'
         after = (
             'object.__setattr__(self._state, "interrupted_operation", '
@@ -1351,10 +1353,125 @@ def test_conflicted_merge_resolve_stage_commit_push_same_trusted_turn(tmp_path, 
     assert not auth.ifc_state.has_untrusted_active_ingest(), auth.ifc_state.labels.sources
 
 
+@pytest.mark.parametrize("conflicts", [False, True], ids=["clean", "conflict"])
+def test_publish_remerges_live_base_and_tests_final_head(tmp_path, monkeypatch, conflicts):
+    from pathlib import Path
+
+    from mimir_cultivate import repository
+    from tests.test_repo_tools import _advance_main, _configure_test_suites, _local_contained_runner, _test_checkout_factory
+
+    origin, scope, state, auth, invoke = _remediation_turn(
+        tmp_path, monkeypatch, behind_base=True, file_tools=True,
+        event_type="pr_changes_requested_stale",
+    )
+    published = scope.observed_head_sha
+    bound = scope.observed_base_sha
+    source = Path(scope.canonical_root)
+    first = _advance_main(source, "first-advance.txt")
+    assert invoke("repo_merge").status == "success"
+    lease = state.checkout_lease
+    assert _git(lease.path, "rev-parse", "HEAD^2") == first
+    assert (lease.path / "first-advance.txt").is_file()
+    tracked = lease.path / "tracked.txt"
+    edited = invoke("edit_file", file_path=str(tracked), old_string=tracked.read_text(),
+                    new_string="repaired PR change\n")
+    assert edited.status == "success", edited.content
+    assert invoke("repo_commit", paths=("tracked.txt",), message="fix review").status == "success"
+    repair = state.git_expected_head
+
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "focused", "default": True, "command": "/usr/bin/grep -q repaired",
+        "selector_suffixes": [".txt"],
+    }])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    runner = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: runner(
+        state, runner=_local_contained_runner, checkout_factory=_test_checkout_factory,
+    ))
+    tested = invoke("repo_test", selectors=("tracked.txt",))
+    assert json.loads(tested.content)["remerge_test_evidence"], tested.content
+    assert state.remerge_tested_head == repair
+
+    if conflicts:
+        (source / "tracked.txt").write_text("new base behavior\n")
+        _git(source, "commit", "-qam", "advance main with a conflict")
+        _git(source, "push", "-q", "origin", "HEAD:main")
+        advanced = _git(source, "rev-parse", "HEAD")
+    else:
+        advanced = _advance_main(source, "publish-advance.txt")
+    pending = invoke("repo_push")
+    assert _git(origin, "rev-parse", scope.destination_ref) == published
+    if conflicts:
+        assert pending.status == "error" and "[merge_conflict]" in pending.content
+        assert _git(lease.path, "rev-parse", "MERGE_HEAD") == advanced
+        assert state.interrupted_operation.target == advanced != bound
+        # A descendant MERGE_HEAD alone does not grant resolution authority.
+        object.__setattr__(state, "verified_merge_base", first)
+        assert not _decision(auth, scope, "repo_unmerged").allowed
+        object.__setattr__(state, "verified_merge_base", advanced)
+        unmerged = invoke("repo_unmerged")
+        assert unmerged.status == "success" and "tracked.txt" in unmerged.content
+        assert invoke("edit_file", file_path=str(tracked), old_string=tracked.read_text(),
+                      new_string="new base behavior\nrepaired PR change\n").status == "success"
+        command = repository.RepoGitTools._command
+
+        def mismatched_marker(self, argv, **kwargs):
+            if argv == ("rev-parse", "--verify", "MERGE_HEAD"):
+                return repository.GitProcessResult(0, first + "\n")
+            return command(self, argv, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repository.RepoGitTools, "_command", mismatched_marker)
+            refused = invoke("repo_commit", paths=("tracked.txt",), message="wrong merge target")
+            assert refused.status == "error" and "[unverified_base]" in refused.content
+            assert _git(lease.path, "rev-parse", "HEAD") == repair
+        committed = invoke("repo_commit", paths=("tracked.txt",), message="resolve new base")
+        assert committed.status == "success", committed.content
+        assert state.interrupted_operation is None
+    else:
+        assert json.loads(pending.content)["code"] == "base_remerged", pending.content
+    final = state.git_expected_head
+    assert _git(lease.path, "rev-parse", "HEAD^1") == repair
+    assert _git(lease.path, "rev-parse", "HEAD^2") == advanced
+    assert lease.base_sha == lease.verified_base_sha == advanced
+    assert scope.observed_base_sha == bound
+    assert json.loads(invoke("repo_push").content)["code"] == "base_remerge_tests_required"
+    assert _git(origin, "rev-parse", scope.destination_ref) == published
+
+    clean = tracked.read_text()
+    dirty = clean + "dirty working copy\n"
+    for before, after in ((dirty, clean), (clean, dirty)):
+        async def change_during_test(*args, **kwargs):
+            result = await _local_contained_runner(*args, **kwargs)
+            tracked.write_text(after)
+            return result
+
+        tracked.write_text(before)
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "RepoProjectTests", lambda state: runner(
+                state, runner=change_during_test, checkout_factory=_test_checkout_factory,
+            ))
+            dirty_test = json.loads(invoke("repo_test", selectors=("tracked.txt",)).content)
+        assert dirty_test["ok"] and not dirty_test["remerge_test_evidence"]
+    tracked.write_text(clean)
+    assert json.loads(invoke("repo_push").content)["code"] == "base_remerge_tests_required"
+    tested = json.loads(invoke("repo_test", selectors=("tracked.txt",)).content)
+    assert tested["ok"] and tested["remerge_test_evidence"]
+    assert tested["command"][-1] == "tracked.txt"
+    assert not tested["full_suite_evidence"]
+    pushed = json.loads(invoke("repo_push").content)
+    assert pushed["ok"]
+    assert _git(origin, "rev-parse", scope.destination_ref) == final != published
+    assert scope.observed_head_sha == final
+    assert not auth.ifc_state.has_untrusted_active_ingest()
+
+
 def test_conflicting_scope_merge_resolve_test_push_comment_and_rerequest(tmp_path, monkeypatch):
     from mimir_cultivate import forge, repository
     from tests.test_repo_tools import (
-        _configure_conflict_suites, _conflict_commit_evidence,
+        _advance_main, _configure_conflict_suites, _conflict_commit_evidence,
         _local_contained_runner, _test_checkout_factory,
     )
 
@@ -1390,6 +1507,16 @@ def test_conflicting_scope_merge_resolve_test_push_comment_and_rerequest(tmp_pat
     tested = invoke("repo_test")
     assert tested.status == "success", tested.content
     assert state.full_tested_head == state.git_expected_head
+    resolution = state.git_expected_head
+    advanced = _advance_main(scope.canonical_root, "clean-after-conflict.txt")
+    remerged = json.loads(invoke("repo_push").content)
+    assert remerged["code"] == "base_remerged"
+    lease = state.checkout_lease
+    assert _git(lease.path, "rev-parse", "HEAD^1") == resolution
+    assert _git(lease.path, "rev-parse", "HEAD^2") == advanced
+    assert state.full_tested_head is None
+    focused = json.loads(invoke("repo_test", suite="python", selectors=("tracked.txt",)).content)
+    assert focused["ok"] and focused["remerge_test_evidence"] and not focused["full_suite_evidence"]
     pushed = invoke("repo_push")
     assert pushed.status == "success", pushed.content
     assert _git(origin, "rev-parse", scope.destination_ref) == state.git_expected_head
