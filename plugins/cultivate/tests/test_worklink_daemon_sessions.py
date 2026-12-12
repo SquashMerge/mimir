@@ -1644,8 +1644,14 @@ async def test_setup_cannot_post_after_persisted_deadline(tmp_path, monkeypatch)
         clock[0] += 61
         release.set()
         # Hang guard, not a latency budget; the owned clock enforces the deadline.
-        controller = await asyncio.wait_for(task, 60)
+        with pytest.raises(TimeoutError, match="session deadline exceeded"):
+            await asyncio.wait_for(task, 60)
         assert not any(r[1].endswith(("/prompt", "/command")) for r in daemon.requests)
+        controller = SessionController.recover(
+            client, tmp_path / "controller.json", generation="generation-1", checkout=tmp_path,
+        )
+        assert controller.record.admission_state == "created"
+        assert controller.record.input_id is None
         assert (await controller.observe()).error.type == "timeout"
 
 
