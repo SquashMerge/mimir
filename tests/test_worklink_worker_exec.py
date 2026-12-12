@@ -463,6 +463,8 @@ if fault.exists():
         mode = fault.read_text()
         if mode == "no-jobs":
             return {{}}
+        if mode == "job-readiness":
+            raise jobs.JobServiceReadyTimeout("session job service readiness timed out after 60.0s; stderr: fixture startup")
         if mode == "in-process":
             raise TimeoutError("job service startup timed out")
         if mode == "http-timeout":
@@ -504,7 +506,7 @@ async def _boundary_create(boundary):
 
 
 @pytest.mark.parametrize("failure", [
-    "process-killed", "in-process", "http-timeout", "after-dispatch", "lost-response",
+    "process-killed", "in-process", "http-timeout", "job-readiness", "after-dispatch", "lost-response",
     "invalid-recovery", "invalid-absence",
 ])
 async def test_session_create_timeout_after_checkpoint_never_enters_wait(session_boundary, monkeypatch, failure):
@@ -541,7 +543,7 @@ async def test_session_create_timeout_after_checkpoint_never_enters_wait(session
                 response["admission_state"] = "absent"
             del response["retained_admission_state"]
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(response).encode())
-        if operation != "session_create" or invalid_recovery or failure in {"in-process", "http-timeout"}:
+        if operation != "session_create" or invalid_recovery or failure in {"in-process", "http-timeout", "job-readiness"}:
             return real_run(argv, **kwargs)
         if failure == "after-dispatch":
             process = real_run(argv, **kwargs)
@@ -581,6 +583,8 @@ async def test_session_create_timeout_after_checkpoint_never_enters_wait(session
     wait.assert_not_called()
     if failure != "lost-response":
         assert "timed out" in str(raised.value)
+    if failure == "job-readiness":
+        assert "readiness timed out after 60.0s; stderr: fixture startup" in str(raised.value)
     assert operations[:2] == [("session_create", None), ("session_observe", None)]
     if invalid_recovery:
         assert raised.value.uncertain and not raised.value.quiescent and raised.value.handle is None

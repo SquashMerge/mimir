@@ -45,7 +45,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v32-session-timeouts"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v33-job-service-readiness"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())

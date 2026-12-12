@@ -35,7 +35,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v32-session-timeouts"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v33-job-service-readiness"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -358,6 +358,11 @@ class WorkerClient:
                 raise SessionHelperTimeoutError("OpenCode session helper timed out under load")
             if response == {"session_timeout": "create"} and operation == "session_create":
                 raise SessionHelperTimeoutError("OpenCode session creation timed out inside the helper")
+            if (operation == "session_create" and isinstance(response, dict)
+                    and response.keys() == {"session_timeout", "detail"}
+                    and response["session_timeout"] == "job_service_ready"
+                    and isinstance(response["detail"], str) and 0 < len(response["detail"]) <= 1024):
+                raise SessionHelperTimeoutError(response["detail"])
             if not isinstance(response, dict) or "error" in response:
                 from mimir.redaction import redact_text
 

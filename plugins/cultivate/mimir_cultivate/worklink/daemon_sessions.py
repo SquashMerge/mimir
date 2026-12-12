@@ -19,6 +19,7 @@ import uuid
 from .backends.base import SessionError, SessionOutcome, SessionRequest
 from .daemon_client import DaemonClientError, MAX_HISTORY_BYTES, MessageMetadata, OpenCodeDaemonClient
 from .factory_ownership import FactorySandboxOwnershipError
+from .jobs import JobServiceReadyTimeout
 from .lease_wait import SOCKET_ENV
 from .order_timing import render_session_deadline
 from .session_diagnostics import DIAGNOSTIC_OPERATIONS, SessionOperationError
@@ -439,10 +440,12 @@ class SessionController:
             # protocol-only clients without a home do not expose this facility.
             if request.kind == "leaf" and "HOME" in environment:
                 from .jobs import start_service
-                environment.update(await controller._bounded(start_service(
+                # start_service already enforces this deadline from before
+                # spawn, and owns timeout diagnostics and child cleanup.
+                environment.update(await start_service(
                     path, sid, policy=list(request.shell_allowlist), checkout=checkout,
                     environment=environment, deadline_ms=deadline,
-                )))
+                ))
             await controller._bounded(client.set_environment(sid, environment))
         except DaemonClientError as exc:
             if exc.transport_timeout:
@@ -1619,6 +1622,11 @@ def main() -> int:
                                                  **({"status": exc.status} if type(exc.status) is int else {})}}))
         return 1
     except Exception as exc:
+        if operation == "session_create" and isinstance(exc, JobServiceReadyTimeout):
+            # Only the startup path's bounded, already scrubbed diagnostic may
+            # augment this timeout response; generic exception text stays private.
+            sys.stdout.write(json.dumps({"session_timeout": "job_service_ready", "detail": str(exc)}))
+            return 0
         if operation == "session_create" and isinstance(exc, TimeoutError):
             sys.stdout.write('{"session_timeout":"create"}')
             return 0

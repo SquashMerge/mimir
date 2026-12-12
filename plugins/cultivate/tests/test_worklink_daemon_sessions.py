@@ -42,6 +42,101 @@ async def create(client, tmp_path, kind="leaf"):
     )
 
 
+@pytest.mark.parametrize("timeout_s, startup_s, admitted", [
+    (120, 11, True),    # Crosses the former 10-second cutoff.
+    (32, 33, False),    # Session deadline is earlier than the readiness guard.
+    (120, 61, False),   # Readiness guard is earlier than the session deadline.
+])
+async def test_leaf_admission_uses_bounded_job_service_readiness(tmp_path, monkeypatch, timeout_s, startup_s, admitted):
+    from mimir_cultivate.worklink import daemon_sessions, jobs
+
+    assert jobs.JOB_SERVICE_READY_HANG_GUARD_S >= 60
+    home = tmp_path / "home"
+    home.mkdir()
+    synthetic_secret = "fixture-private-startup-material"
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    wall = time.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+    for module in (jobs, daemon_sessions):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: wall() + elapsed))
+
+    async def delayed_ready():
+        nonlocal elapsed
+        elapsed = startup_s
+        # Let the actual event loop run due timeout callbacks before readiness.
+        # The tiny pause is just a scheduling boundary, not the time under test.
+        await asyncio.sleep(0.001)
+        return b"ready\n"
+
+    class ServiceProcess:
+        pid = 23456
+        returncode = None
+
+        def __init__(self):
+            self.stdin = SimpleNamespace(write=self.configure, drain=self.drain,
+                                         close=lambda: None)
+            self.stdout = SimpleNamespace(readline=delayed_ready)
+            self.stderr = asyncio.StreamReader()
+            self.waited = False
+
+        def configure(self, data):
+            auth = json.loads(data)["reference"]["auth"]
+            self.stderr.feed_data(f"fixture import still running {synthetic_secret} {auth}\n".encode())
+
+        async def drain(self):
+            pass
+
+        def kill(self):
+            self.returncode = -9
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            assert self.returncode is not None
+            self.waited = True
+            return self.returncode
+
+    process = ServiceProcess()
+
+    async def spawn(*argv, **kwargs):
+        assert kwargs["stderr"] == asyncio.subprocess.PIPE
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin"}
+        return process
+
+    monkeypatch.setattr(jobs.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(jobs, "_process", lambda pid: (1, 777, "S") if pid == process.pid else None)
+    path = tmp_path / "controller.json"
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        launch = SessionController.create(
+            client, path, request=SessionRequest("leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",)),
+            issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+            environment={"HOME": str(home), "GH_TOKEN": synthetic_secret}, timeout_s=timeout_s,
+        )
+        if admitted:
+            controller = await launch
+            assert controller.record.admission_state == "admitted"
+            assert controller.record.input_id is not None
+            state = daemon.sessions[controller.record.opencode_session_id]
+            assert state.environment[jobs.SOCKET_ENV].startswith("@wl-job-")
+            assert process.returncode is None and not process.waited
+        else:
+            with pytest.raises(jobs.JobServiceReadyTimeout, match="readiness timed out") as raised:
+                await launch
+            detail = str(raised.value)
+            seconds = float(re.search(r"after ([0-9.]+)s;", detail)[1])
+            assert seconds >= startup_s
+            assert "stderr: fixture import still running <redacted> <redacted>" in detail
+            assert synthetic_secret not in detail
+            checkpoint = json.loads(path.read_text())
+            assert (checkpoint["admission_state"], checkpoint["input_id"]) == ("created", None)
+            state = daemon.sessions[checkpoint["opencode_session_id"]]
+            assert not state.environment
+            assert process.returncode == -9 and process.waited
+            assert json.loads((home / f"{checkpoint['opencode_session_id']}.jobs/closed.json").read_text()) == {"closed": True}
+        assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == int(admitted)
+
+
 def test_session_helper_preserves_factory_ownership_refusal(monkeypatch, capsys):
     from mimir_cultivate.worklink import daemon_sessions, worker_exec
     from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
