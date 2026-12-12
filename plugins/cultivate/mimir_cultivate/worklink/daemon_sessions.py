@@ -29,6 +29,12 @@ log = logging.getLogger(__name__)
 CONTROLLER_LOCK_TIMEOUT_S = 10.0
 CONTROLLER_LOCK_RETRY_S = 0.05
 
+# Two passes (including job shutdown) and the controller lock wait must fit
+# inside SESSION_HELPER_TIMEOUT_S, with time left to checkpoint and respond.
+SESSION_CLEANUP_HANG_GUARD_S = 45.0
+SESSION_CLEANUP_ATTEMPTS = 2
+JOB_CLOSE_TIMEOUT_S = 5.0
+
 
 class JobServiceIdle(RuntimeError):
     pass
@@ -263,12 +269,14 @@ class SessionController:
         self._cleanup_operation = "session_cancel"
         self.cancellation_error: SessionOperationError | None = None
         self._shells: list[dict] = []
+        self._cleanup_shell_ids: set[str] | None = None
+        self._cleanup_event_at_ms: int | float | None = None
 
     async def _cleanup_call(self, operation: str, call):
         self._cleanup_operation = operation
         try:
             return await call
-        except DaemonClientError:
+        except (DaemonClientError, TimeoutError):
             raise
         except (OSError, RuntimeError, ValueError) as exc:
             if self._cancelling and self._cleanup_operation == operation:
@@ -494,7 +502,14 @@ class SessionController:
                     or any(v is not None and (not isinstance(v, str) or len(v.encode()) > 4096)
                            for v in page["cursor"].values())):
                 raise DaemonClientError("invalid message page")
-            messages.extend(_message(item) for item in page["data"])
+            items = [_message(item) for item in page["data"]]
+            messages.extend(items)
+            if self._cancelling and items:
+                # The follow stream may supply only a watermark. Use the
+                # timestamps from the durable history we've actually read.
+                self._cleanup_event_at_ms = max(
+                    self._cleanup_event_at_ms or 0, max(item["time"]["created"] for item in items),
+                )
             if len({item["id"] for item in messages}) != len(messages):
                 raise DaemonClientError("duplicate history identity")
             pages += 1
@@ -547,6 +562,9 @@ class SessionController:
                 if (not isinstance(durable, dict) or not isinstance(data, dict)
                         or durable.get("aggregateID") != sid or data.get("sessionID") != sid):
                     raise DaemonClientError("foreign session event")
+                created = event.get("created")
+                if self._cancelling and type(created) in {int, float} and 0 <= created <= 253402300799999:
+                    self._cleanup_event_at_ms = max(self._cleanup_event_at_ms or 0, created)
         finally:
             await stream.aclose()
         raise DaemonClientError("missing log watermark")
@@ -655,6 +673,7 @@ class SessionController:
         # deliveries AFTER deletion too, before taking the final shell witness.
         await self._snapshot_shell_processes(await self._tree_shells(fresh_tree))
         await self._interrupt_tree(fresh_tree)
+        self._cleanup_operation = "session_process_reap"
         survivors = await terminate_descendants(self.record.cleanup_processes)
         self._persist(cleanup_processes=survivors)
         final_tree = await self._cleanup_call("opencode.session_tree", self.client.session_tree(sid))
@@ -685,6 +704,7 @@ class SessionController:
             await self._cleanup_call("opencode.interrupt", self.client.interrupt(session["id"]))
 
     def _record_remaining_shells(self, shells: list[tuple[dict, str]]) -> None:
+        self._cleanup_shell_ids = {shell["id"] for shell, _ in shells}
         detail = ", ".join([*(f"{shell['id']} ({shell['metadata']['sessionID']})" for shell, _ in shells),
                             *(f"PID {pid} (start {ticks})" for pid, ticks in self.record.cleanup_processes)])
         self._persist(cleanup_error=self._redacted("session tree cleanup incomplete: " + detail, 8192)
@@ -725,6 +745,11 @@ class SessionController:
         inbox = await self._cleanup_call("opencode.inbox", self._inbox())
         messages = await self._cleanup_call("opencode.messages", self._messages(metadata_only=self._cancelling))
         self._shells = await self._cleanup_call("opencode.running_shells", self._owned_shells())
+        if self._cancelling:
+            shell_ids = {shell["id"] for shell in self._shells}
+            if self.record.kind == "epic":
+                shell_ids.update(self._cleanup_shell_ids or ())
+            self._cleanup_shell_ids = shell_ids
         stable = True
         if not self._shells and messages and messages[-1].get("type") == "idle":
             # The history was read before the shell listing. A shell can finish and
@@ -906,88 +931,145 @@ class SessionController:
         self._persist(cancellation_state="unverified", cleanup_error=self._redacted(detail, 8192))
         return False
 
-    def _finish_cancellation(self, job_error: SessionOperationError | None) -> bool:
-        if job_error is not None:
-            return self._failed_cancellation(job_error)
+    def _finish_cancellation(self, error: SessionOperationError | None) -> bool:
+        if error is not None:
+            return self._failed_cancellation(error)
         self._persist(cancellation_state="verified", cleanup_error=None)
         return True
 
-    async def cancel(self, timeout_s: float = 25) -> bool:
+    async def _close_session_jobs(self, timeout_s: float) -> SessionOperationError | None:
         from .jobs import require_jobs_closed, session_jobs
+
+        sid = self.record.opencode_session_id
+        # A job exit can queue another turn. Check the local witness before
+        # taking the daemon snapshot, even if the close reply was lost.
+        self._cleanup_operation = "jobs.close"
+        try:
+            async with asyncio.timeout(timeout_s):
+                await session_jobs(self.path, sid, close=True)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        self._cleanup_operation = "jobs.verify_closed"
+        try:
+            require_jobs_closed(self.path, sid, require_reference=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return self._cleanup_diagnostic(exc)
+        return None
+
+    async def _cancel_pass(self) -> bool:
+        sid = self.record.opencode_session_id
+        epic = self.record.kind == "epic"
+        tree_clean = await self._cancel_epic_shells() if epic else True
+        messages, inbox = await self._refresh()
+        # Our input, and the resumes our own shells queued, would restart the
+        # session after the interrupt below.
+        pending = [m for m in inbox if m["id"] == self.record.input_id or m["type"] == "synthetic"]
+        for item in pending:
+            await self._cleanup_call("opencode.delete_inbox", self.client.delete_inbox(sid, item["id"]))
+        # Epic shells discovered by this later refresh need the next tree
+        # pass's pre-deletion process snapshot.
+        if not epic:
+            for shell in self._shells:
+                await self._cleanup_call(
+                    "opencode.delete_shell", self.client.delete_shell(shell["id"], self.record.checkout_path),
+                )
+        if tree_clean and not self._shells and not pending:
+            if self.record.input_id and self.record.execution_state in {"succeeded", "failed", "interrupted"}:
+                return True
+            if (self.record.admission_state == "created" and not inbox
+                    and not any(m["type"] == "user" and m["id"] not in self.record.baseline_message_ids
+                                for m in messages)
+                    and self.record.last_seq == self.record.baseline_seq
+                    and self.record.execution_state in {"pending", "incomplete"}):
+                return True
+        if not epic:
+            await self._cleanup_call("opencode.interrupt", self.client.interrupt(sid))
+        return False
+
+    async def _cancel_until_idle(self, deadline: float) -> None:
+        last_transport_error = None
+        loop = asyncio.get_running_loop()
+        self._cleanup_operation = "session_quiescence"
+        try:
+            async with asyncio.timeout_at(deadline):
+                while loop.time() < deadline:
+                    try:
+                        if await self._cancel_pass():
+                            if loop.time() >= deadline:
+                                raise TimeoutError
+                            return
+                    except DaemonClientError as exc:
+                        if exc.reason not in {"transport failure", "missing log watermark"}:
+                            raise
+                        last_transport_error = self._cleanup_diagnostic(exc)
+                    else:
+                        last_transport_error = None
+                    self._cleanup_operation = "session_quiescence"
+                    await asyncio.sleep(0.05)
+                raise TimeoutError
+        except TimeoutError:
+            if last_transport_error is not None and self._cleanup_operation in {
+                last_transport_error.operation, "session_quiescence",
+            }:
+                self._cleanup_operation = last_transport_error.operation
+                raise TimeoutError(f"last failure: {last_transport_error}") from None
+            raise
+
+    def _cancellation_timeout(self, exc: TimeoutError, *, elapsed: float, attempt: int) -> SessionOperationError:
+        shells = self._cleanup_shell_ids
+        shell_detail = "unknown" if shells is None else str(len(shells))
+        if shells:
+            shell_detail += " (" + ", ".join(sorted(shells)[:3]) + ")"
+        event_age = "unknown"
+        if self._cleanup_event_at_ms is not None:
+            event_age = f"{max(0, time.time() - self._cleanup_event_at_ms / 1000):.3f}s"
+        message = (
+            f"cancellation deadline exceeded after {elapsed:.3f}s (attempt {attempt}); "
+            f"last observed running shells: {shell_detail}; "
+            f"recorded descendant processes: {len(self.record.cleanup_processes)}; "
+            f"last observed event age: {event_age}"
+        )
+        if str(exc):
+            message += f"; {exc}"
+        return self._cleanup_diagnostic(exc, message=message)
+
+    async def cancel(self, timeout_s: float = SESSION_CLEANUP_HANG_GUARD_S) -> bool:
+        """Verify cleanup with up to two attempts, each with the caller's timeout."""
+        if not _number(timeout_s) or timeout_s <= 0:
+            raise ValueError("invalid session cancellation timeout")
 
         async with self._lock:
             if self._retired:
                 return True
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            remaining = self.record.deadline_at_ms / 1000 - time.time()
+            # Both attempts share any unused execution budget. At expiry a
+            # separate, bounded teardown is still needed to stop the session;
+            # this never extends the deadline for admitting or observing work.
+            job_close_timeout = min(JOB_CLOSE_TIMEOUT_S, timeout_s)
+            if remaining <= 0:
+                remaining = SESSION_CLEANUP_ATTEMPTS * (timeout_s + job_close_timeout)
+            session_deadline = started + remaining
             self._cancelling = True
             self.cancellation_error = None
-            last_transport_error = None
+            self._cleanup_shell_ids = None
+            self._cleanup_event_at_ms = None
             try:
                 self._persist(stop_requested=True, cancellation_state="requested", release_attestation=None)
-                sid = self.record.opencode_session_id
-                # Bound job shutdown separately. If it does not answer, the
-                # daemon still gets its own budget. Check the local witness
-                # before taking the daemon snapshot: job exit can trigger a
-                # shell completion and queue another turn.
-                self._cleanup_operation = "jobs.close"
-                try:
-                    async with asyncio.timeout(min(5, timeout_s)):
-                        await session_jobs(self.path, sid, close=True)
-                except (OSError, RuntimeError, ValueError):
-                    pass
-                self._cleanup_operation = "jobs.verify_closed"
-                job_error = None
-                try:
-                    require_jobs_closed(self.path, sid, require_reference=False)
-                except (OSError, RuntimeError, ValueError) as exc:
-                    job_error = self._cleanup_diagnostic(exc)
-                async with asyncio.timeout(min(timeout_s, 25)):
-                    while True:
-                        try:
-                            tree_clean = (await self._cancel_epic_shells() if self.record.kind == "epic" else True)
-                            messages, inbox = await self._refresh()
-                            users = {m["id"] for m in [*messages, *inbox] if m.get("type") == "user"
-                                     and m["id"] not in self.record.baseline_message_ids}
-                            # Our input, and the resumes our own shells queued, would
-                            # restart the session after the interrupt below.
-                            pending = [m for m in inbox
-                                       if m["id"] == self.record.input_id or m["type"] == "synthetic"]
-                            for item in pending:
-                                await self._cleanup_call(
-                                    "opencode.delete_inbox", self.client.delete_inbox(sid, item["id"]),
-                                )
-                            # Epic shells discovered by this later refresh need
-                            # the next tree pass's pre-deletion process snapshot.
-                            if self.record.kind != "epic":
-                                for shell in self._shells:
-                                    await self._cleanup_call(
-                                        "opencode.delete_shell",
-                                        self.client.delete_shell(shell["id"], self.record.checkout_path),
-                                    )
-                            if tree_clean and not self._shells and not pending and self.record.input_id and self.record.execution_state in {"succeeded", "failed", "interrupted"}:
-                                return self._finish_cancellation(job_error)
-                            if (tree_clean and not self._shells and self.record.admission_state == "created" and not inbox and not users
-                                    and self.record.last_seq == self.record.baseline_seq
-                                    and self.record.execution_state in {"pending", "incomplete"}):
-                                return self._finish_cancellation(job_error)
-                            if self.record.kind != "epic":
-                                await self._cleanup_call("opencode.interrupt", self.client.interrupt(sid))
-                        except DaemonClientError as exc:
-                            if exc.reason not in {"transport failure", "missing log watermark"}:
-                                raise
-                            last_transport_error = self._cleanup_diagnostic(exc)
-                        else:
-                            last_transport_error = None
-                        self._cleanup_operation = "session_quiescence"
-                        await asyncio.sleep(0.05)
-            except TimeoutError as exc:
-                if last_transport_error is not None and self._cleanup_operation in {
-                    last_transport_error.operation, "session_quiescence",
-                }:
-                    self._cleanup_operation = last_transport_error.operation
-                    message = f"cancellation deadline exceeded; last failure: {last_transport_error}"
-                else:
-                    message = "cancellation deadline exceeded"
-                return self._failed_cancellation(self._cleanup_diagnostic(exc, message=message))
+                for attempt in range(1, SESSION_CLEANUP_ATTEMPTS + 1):
+                    try:
+                        job_error = await self._close_session_jobs(
+                            min(job_close_timeout, session_deadline - loop.time()),
+                        )
+                        await self._cancel_until_idle(min(loop.time() + timeout_s, session_deadline))
+                    except TimeoutError as exc:
+                        error = self._cancellation_timeout(exc, elapsed=loop.time() - started, attempt=attempt)
+                    else:
+                        error = job_error
+                    if error is None or loop.time() >= session_deadline:
+                        break
+                return self._finish_cancellation(error)
             except (DaemonClientError, SessionOperationError) as exc:
                 return self._failed_cancellation(self._cleanup_diagnostic(exc))
             finally:
