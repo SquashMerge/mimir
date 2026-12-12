@@ -5110,6 +5110,8 @@ async def test_repo_test_oom_background_result(tmp_path, monkeypatch, memory_eve
 
 def _deployment_sccache_fixture(tmp_path, monkeypatch):
     """Stand in for setup's fixed image path, not a PATH-discovered executable."""
+    from mimir_cultivate.setup import toolchain_test_env
+
     wrapper = tmp_path / "setup-bin" / "sccache"
     wrapper.parent.mkdir()
     wrapper.write_text("#!/bin/sh\nexit 0\n")
@@ -5117,8 +5119,10 @@ def _deployment_sccache_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(repository, "_SCCACHE_WRAPPER", str(wrapper))
     if repository._deployment_sccache_env.__globals__ is not vars(repository):
         monkeypatch.setitem(repository._deployment_sccache_env.__globals__, "_SCCACHE_WRAPPER", str(wrapper))
+    deployment_env = toolchain_test_env("rust", sccache_cache_size="30G")
     monkeypatch.setenv("RUSTC_WRAPPER", str(wrapper))
-    monkeypatch.setenv("SCCACHE_DIR", "/var/cache/mimir-sccache")
+    for key in ("SCCACHE_DIR", "SCCACHE_CACHE_SIZE"):
+        monkeypatch.setenv(key, deployment_env[key])
     monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
     return wrapper
 
@@ -5158,7 +5162,7 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         "legs": [
             {"name": "default", "command": command, "env": env},
             {"name": "override", "command": command,
-             "env": {**env, "SCCACHE_DIR": "/explicit-cache"}},
+             "env": {**env, "SCCACHE_DIR": "/explicit-cache", "SCCACHE_CACHE_SIZE": "512M"}},
         ],
     }])
     calls = []
@@ -5180,9 +5184,11 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         if rust_kind != "non_rust":
             assert environment["RUSTC_WRAPPER"] == str(wrapper)
             assert environment["SCCACHE_DIR"] == ("/explicit-cache" if index == 2 else "/var/cache/mimir-sccache")
+            assert environment["SCCACHE_CACHE_SIZE"] == ("512M" if index == 2 else "30G")
         else:
             assert "RUSTC_WRAPPER" not in environment
             assert environment.get("SCCACHE_DIR") == ("/explicit-cache" if index == 2 else None)
+            assert environment.get("SCCACHE_CACHE_SIZE") == ("512M" if index == 2 else None)
 
 
 @pytest.mark.asyncio
@@ -5275,6 +5281,15 @@ def test_repo_test_without_deployment_sccache_unchanged(tmp_path, monkeypatch, m
     assert dict(resolved.env) == {"RUSTUP_HOME": "/opt/rustup"}
 
 
+def test_repo_test_ignores_invalid_deployment_sccache_size(tmp_path, monkeypatch):
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("SCCACHE_CACHE_SIZE", "invalid")
+
+    assert repository._deployment_sccache_env() == {
+        "RUSTC_WRAPPER": str(wrapper), "SCCACHE_DIR": "/var/cache/mimir-sccache",
+    }
+
+
 def test_repo_test_sccache_explicit_env_and_wrapper_allowlist(tmp_path, monkeypatch):
     monkeypatch.setenv("RUSTC_WRAPPER", "/usr/bin/true")
     monkeypatch.setenv("SCCACHE_DIR", "/deployment-cache")
@@ -5332,7 +5347,7 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
     async def runner(*args, **kwargs):
         stderr = b"   Compiling candle-core v0.9.1\n"
         if cache == "fallback":
-            stderr += b'{"event": "worklink_sccache_fallback"}\n'
+            stderr += b' {"event": "worklink_sccache_fallback", "cause": "private cache unavailable"}\n'
         return CollectedExecutionResult(None, test_output, stderr, True, False, 0, 0)
 
     result = await repository.RepoProjectTests(
@@ -5340,6 +5355,12 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
     ).execute(("tests/core.rs",))
     assert not result.ok and result.code == "test_timeout"
     assert state.full_tested_head is None
+    [leg] = result.legs
+    if cache == "fallback":
+        assert leg["cache"] == "fallback"
+        assert leg["cache_cause"] == "private cache unavailable"
+    else:
+        assert "cache" not in leg
     if test_output:
         assert result.timeout_phase == "test"
         assert "a test may hang; investigate before relying on CI" in result.hint
@@ -5354,6 +5375,98 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
         )
         assert "Re-run the same focused repo_test" in guidance
         assert "warm the persistent cache" in guidance and "Hold publication" in guidance
+
+
+@pytest.mark.asyncio
+async def test_repo_test_sccache_fallback_reaches_background_result(tmp_path, monkeypatch):
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    scope = state.action_scope
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "focused", "default": True, "selector_suffixes": [".rs"],
+        "legs": [
+            {"name": name, "command": "/usr/bin/true", "env": {"CARGO_HOME": "/opt/cargo"}}
+            for name in ("with_fallback", "healthy")
+        ],
+    }])
+    events = []
+
+    async def complete(event):
+        events.append(event)
+        return True
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
+    calls = []
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        assert env["RUSTC_WRAPPER"] == str(wrapper)
+        stderr = _lease_start(kwargs["identifier"], repository.time.monotonic())
+        if not calls:
+            warning = b' {"event": "worklink_sccache_fallback", "cause": "cache unavailable at '
+            warning += str(tmp_path / "controller-home").encode() + b'"}\n'
+            noise = b"ordinary compiler progress\n" * 300
+            stderr += noise + warning + noise
+        else:
+            stderr += b'ordinary output mentioning "worklink_sccache_fallback"\n'
+        calls.append(argv)
+        return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    runtime = SimpleNamespace(context=replace(
+        _untainted_ifc_auth(), principal=scope.principal, channel_id="cache-background",
+        repo_review_state=state,
+    ))
+    queued = await repository.repo_test.coroutine(
+        scope.canonical_repo, scope.pr_number, ("tests/core.rs",), runtime=runtime,
+    )
+    assert queued["status"] == "queued"
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    [event] = events
+    for result in (job.record["result"], json.loads(event.content)["result"]):
+        assert result["ok"] and result["code"] == "tests_passed"
+        fallback, healthy = result["legs"]
+        assert fallback["cache"] == "fallback"
+        assert fallback["cache_cause"] == "cache unavailable at <redacted>"
+        assert "worklink_sccache_fallback" not in fallback["stderr"]
+        assert "cache" not in healthy
+
+
+@pytest.mark.asyncio
+async def test_repo_test_compact_failure_preserves_sccache_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    cache = {"cache": "fallback", "cache_cause": "private cache unavailable"}
+    test_result = repository.ProjectTestResult(
+        False, "tests_failed", 1, stderr="raw output",
+        failure_summary={"failed": 1, "failing": []},
+        setup=({"name": "build", "stderr": "raw output", **cache},),
+        legs=({"name": "test", "stderr": "raw output", **cache},),
+    )
+    state = SimpleNamespace(action_scope=SimpleNamespace(observed_head_sha="a" * 40))
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(repository, "_publish_attested_lease_result", lambda *_: None)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda _: SimpleNamespace(
+        execute=AsyncMock(return_value=test_result),
+    ))
+
+    result = await repository._repo_test_unlocked("owner/repo", 7)
+    assert result["summary"]["failed"] == 1
+    assert "stderr" not in result
+    assert result["setup"] == ({"name": "build", **cache},)
+    assert result["legs"] == ({"name": "test", **cache},)
 
 
 @pytest.mark.asyncio

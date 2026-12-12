@@ -1,8 +1,9 @@
 #!/usr/local/bin/python3 -I
-"""Keep sccache's startup socket short without changing the caller's TMPDIR."""
+"""Run sccache with private per-uid directories and a short startup socket."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -13,6 +14,14 @@ import tempfile
 
 SCCACHE = "/usr/local/libexec/sccache"
 SCCACHE_TMPDIR = "/var/tmp/mimir-sccache"
+SCCACHE_DIR = "/var/cache/mimir-sccache"
+MIMIR_UID = 1001
+
+
+def require_private_directory(path: str, uid: int, purpose: str) -> None:
+    metadata = os.lstat(path)
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o077:
+        raise PermissionError(f"sccache {purpose} directory must be private and worker-owned")
 
 
 def compiler_diagnostic(line: bytes) -> bool:
@@ -32,12 +41,27 @@ def run_cache(args: list[str]) -> tuple[int, str, bool, bool]:
     # *server* listens on TCP or SCCACHE_SERVER_UDS. Never use the long worker
     # home here. Setup provisions this short, uid-private directory separately
     # from the cache. It must outlive a client: the daemon inherits TMPDIR too.
-    metadata = os.lstat(SCCACHE_TMPDIR)
-    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
-            or metadata.st_mode & 0o077):
-        raise PermissionError("sccache temporary directory must be private and worker-owned")
-    env = {**os.environ, "TMPDIR": SCCACHE_TMPDIR}
-    with tempfile.TemporaryFile(dir=SCCACHE_TMPDIR) as errors:
+    uid = os.geteuid()
+    temp_dir = SCCACHE_TMPDIR
+    cache_dir = os.environ.get("SCCACHE_DIR", SCCACHE_DIR)
+    if uid == MIMIR_UID:
+        temp_dir += "-mimir"
+        # The image exports the historical worklink path for all processes.
+        # Treat that default as uid-relative. An operator override must also
+        # point at a private directory owned by the calling uid.
+        if cache_dir == SCCACHE_DIR:
+            cache_dir += "-mimir"
+    require_private_directory(temp_dir, uid, "temporary")
+    require_private_directory(cache_dir, uid, "cache")
+    # A default TCP server would let the two uids use the same daemon even
+    # with different disk paths. Keep its socket private and scoped to the
+    # selected cache so overrides do not connect to a different cache either.
+    cache_key = hashlib.sha256(os.fsencode(cache_dir)).hexdigest()[:16]
+    env = {
+        **os.environ, "TMPDIR": temp_dir, "SCCACHE_DIR": cache_dir,
+        "SCCACHE_SERVER_UDS": f"{temp_dir}/{cache_key}.sock",
+    }
+    with tempfile.TemporaryFile(dir=temp_dir) as errors:
         result = subprocess.run([SCCACHE, *args], env=env, stderr=errors, check=False)
         errors.seek(0)
         # sccache returns the compiler's nonzero status too. Only its own
@@ -97,7 +121,10 @@ def main() -> int:
     if not compile_request:
         print(f"sccache: error: {cause}", file=sys.stderr)
         return status if status > 0 else 128 - status
-    print(json.dumps({
+    # Cargo treats a line starting with "{" as a compiler JSON diagnostic
+    # and can hide it for dependencies. Leading space keeps the JSON readable
+    # to log consumers while making Cargo forward it as plain stderr.
+    print("\n " + json.dumps({
         "event": "worklink_sccache_fallback",
         "level": "warning",
         "cause": cause,

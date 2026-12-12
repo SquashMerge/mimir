@@ -227,10 +227,12 @@ checks/lint lanes, use a named leg with e.g.
 `env: {CARGO_HOME: /opt/rust/cargo, RUSTUP_HOME: /opt/rust/rustup}` to identify
 the toolchain. Node-only setup remains unchanged. Explicit leg values win; inherited
 defaults come only from deployment env and the wrapper must be setup's executable
-`/usr/local/bin/sccache`, never a repository-controlled path. Each snapshot keeps
-its own target directory. If a focused run reports `test_timeout` in the compile
-phase before tests start, read the sccache status in `hint` and re-run the same
-focused test: completed compilations warm the persistent cache when active.
+`/usr/local/bin/sccache`, never a repository-controlled path. The wrapper uses
+the persistent cache for its effective UID; each snapshot keeps its own target
+directory. If a leg reports `cache: fallback`, inspect `cache_cause`. If a
+focused run reports `test_timeout` in the compile phase before tests start,
+read the sccache status in `hint` and re-run the same focused test: completed
+compilations warm the persistent cache when active.
 Do not classify this as a failed test or publish before scoped tests pass.
 
 `setup` is optional (omitting it preserves existing behavior), with zero to four
