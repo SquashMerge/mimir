@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -387,20 +387,22 @@ def read_pr_ledger(home: Path, *, blocking: bool = True) -> dict[str, Any]:
 
 
 @contextmanager
-def pr_ledger_transaction(
-    home: Path, *, before_commit: Callable[[ProtectedPRFiles], None] | None = None,
-) -> Iterator[dict[str, Any]]:
+def locked_pr_ledger(files: ProtectedPRFiles) -> Iterator[dict[str, Any]]:
+    state = _read_ledger(files)
+    before = deepcopy(state)
+    yield state
+    if state != before:
+        _validate_ledger(state)
+        files.replace_json(LEDGER, state)
+
+
+@contextmanager
+def pr_ledger_transaction(home: Path) -> Iterator[dict[str, Any]]:
     """Commit a controller-only ledger update once, or leave the old state intact."""
     with protected_pr_lock(home) as files:
         assert files is not None
-        state = _read_ledger(files)
-        before = deepcopy(state)
-        yield state
-        if state != before:
-            if before_commit is not None:
-                before_commit(files)
-            _validate_ledger(state)
-            files.replace_json(LEDGER, state)
+        with locked_pr_ledger(files) as state:
+            yield state
 
 
 @dataclass(frozen=True)
@@ -492,6 +494,16 @@ def leaf_open_recovery(home: Path, issue: int) -> tuple[dict, str | None] | None
     return pending[0] if pending else None
 
 
+def publishing_leaf_open(state: dict, issue: int, attempt: int) -> tuple[dict, str] | None:
+    owner = f"{issue}/{attempt}"
+    binding = state["leaf_bindings"].get(owner)
+    if binding is not None and binding.get("open") is not None:
+        row = state["prs"][binding["key"]]
+        if row["owner_kind"] == "leaf" and row["owner_id"] == owner and row["phase"] == "publishing":
+            return binding["open"], _leaf_url(binding)
+    return None
+
+
 def set_leaf_open_stage(home: Path, issue: int, attempt: int, stage: str) -> None:
     with pr_ledger_transaction(home) as state:
         intent = state["pending_leaves"][f"{issue}/{attempt}"]
@@ -517,7 +529,7 @@ def retire_leaf_open_marker(home: Path, issue: int, attempt: int) -> None:
         return
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > 1024
                 or json.loads(stream.read(1025)) != {"issue": issue, "attempt": attempt}
                 or not _same_inode(info, path.lstat())):
             raise PRControlError("ordinary publication marker differs from protected attempt")
@@ -747,6 +759,7 @@ def publication_is_verified_released(state: dict, issue: int, attempt: int, pr_u
 
 def commit_publication_release(
     state: dict, record: dict, *, checkpoint_payload: dict | None, pending_open: dict | None = None,
+    probe: dict | None = None,
 ) -> None:
     """Commit the existing operator command's verified decision, not its audit marker."""
     from .ci_recovery import _checkpoint_identity
@@ -754,7 +767,10 @@ def commit_publication_release(
     issue, attempt, pr_url = record["issue_id"], record["attempt"], record["pr_url"]
     owner = f"{issue}/{attempt}"
     binding = state["leaf_bindings"].get(owner)
-    if state["pending_leaves"].get(owner) != pending_open:
+    pending = state["pending_leaves"].get(owner)
+    publishing = publishing_leaf_open(state, issue, attempt)
+    expected_open = publishing[0] if publishing is not None else pending
+    if pending_open != expected_open or publishing is not None and not same_github_pr_url(publishing[1], pr_url):
         raise PRControlError("pending provider open differs from the verified operator release")
     if binding is not None:
         if not same_github_pr_url(_leaf_url(binding), pr_url):
@@ -764,13 +780,13 @@ def commit_publication_release(
             raise PRControlError("operator release no longer owns the protected PR")
         if (row["phase"] == "parked_ci") != (checkpoint_payload is not None):
             raise PRControlError("operator release does not match the protected leaf phase")
-        probe = state["ci_probes"].get(str(issue))
-        if probe is not None and probe["lock"] is None:
+        if (str(issue) in state["ci_probes"] and
+                (probe is None or probe["lock"] is None and probe.get("stage") != "prepared")):
             raise PRControlError("operator release cannot retire an unresolved tracker reservation request")
         if checkpoint_payload is not None and binding["checkpoint"] != _checkpoint_identity(checkpoint_payload):
             raise PRControlError("operator release does not match the protected CI checkpoint")
         _advance_owner(state, row, covered=(), now=int(time.time()))
-        binding.update(checkpoint=None, payload=None)
+        binding.update(checkpoint=None, payload=None, open=None)
         state["ci_probes"].pop(str(issue), None)
     else:
         from .ci_gate import _PR
@@ -781,7 +797,7 @@ def commit_publication_release(
     state["publication_releases"][owner] = {
         **record, "checkpoint_payload": checkpoint_payload, "retired": False, "pending_open": pending_open,
     }
-    if pending_open is not None:
+    if pending is not None:
         del state["pending_leaves"][owner]
 
 

@@ -27,6 +27,9 @@ from .safe_git import ControllerGitPublication, SafeGitError
 if TYPE_CHECKING:
     from .ci_gate import StarvedReruns
     from .orchestrator import WorklinkRunResult
+    from .pr_ownership import ProtectedPRFiles
+
+_OBSERVE_RESERVATION = object()
 
 
 def checkpoint_path(home: Path, issue_id: int) -> Path:
@@ -54,6 +57,7 @@ def save_checkpoint(
     protect_bound_leaf: bool = False,
     publication_capture: dict | None = None,
     claims: ChainlinkClaims | None = None,
+    expected_lock: dict | None | object = _OBSERVE_RESERVATION,
 ) -> None:
     from .orchestrator import _evidence_json
 
@@ -72,6 +76,9 @@ def save_checkpoint(
         remote_claim = None
         if claims is not None:
             remote_claim = observe_ci_reservation(home, claims, claim)
+            if (expected_lock is not _OBSERVE_RESERVATION and remote_claim is not None
+                    and remote_claim["lock"] != expected_lock):
+                raise ValueError("CI park observed a replaced tracker reservation")
             payload["lock_identity"] = remote_claim["lock"] if remote_claim is not None else None
             retained = load_run_state(home, claim.issue_id)
             payload["previous_run"] = retained.to_json() if retained is not None else None
@@ -137,43 +144,89 @@ def save_starved_reruns(
     atomic_write_json(path, payload)
 
 
+def _probe_name(issue: int) -> str:
+    return f"ci-probe-{issue}.json"
+
+
+def _probe_outcome(files: ProtectedPRFiles, ledger: dict, issue: int) -> dict | None:
+    probe = ledger["ci_probes"].get(str(issue))
+    if probe is None or probe.get("stage") != "prepared":
+        return probe
+    try:
+        outcome = files.read_json(_probe_name(issue))
+    except FileNotFoundError:
+        return probe
+    if (not isinstance(outcome, dict) or outcome.get("claim") != probe["claim"]
+            or (outcome.get("lock") is None and outcome != {**probe, "stage": "sent"})
+            or (outcome.get("lock") is not None and outcome.keys() != {"claim", "lock"})):
+        raise ValueError("CI probe journal differs from its prepared claim")
+    return outcome
+
+
+def ci_probe_outcome(home: Path, issue: int) -> dict | None:
+    from .pr_ownership import _read_ledger, protected_pr_lock
+
+    with protected_pr_lock(home, create=False) as files:
+        return _probe_outcome(files, _read_ledger(files), issue) if files is not None else None
+
+
 def reserve_checkpoint(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> bool:
-    """Journal the outcome of a fresh parked probe before handing it to CI."""
+    """Record the send boundary separately from the checkpoint update."""
     from .autonomy import _locked_tracker_claims
-    from .pr_ownership import claim_identity, claim_lock_identity, pr_ledger_transaction
+    from .pr_ownership import claim_identity, claim_lock_identity, locked_pr_ledger, protected_pr_lock
 
     issue = record.issue_id
     key = str(issue)
     identity = claim_identity(record)
-    with pr_ledger_transaction(home) as ledger:
-        previous = ledger["ci_probes"].get(key)
-        if previous is not None and (previous["claim"] != identity or previous["lock"] is None):
-            raise ValueError("CI probe has an unresolved reservation request")
-        ledger["ci_probes"][key] = {"claim": identity, "lock": None}
-    with pr_ledger_transaction(home) as ledger, _locked_tracker_claims(home):
-        if not same_ci_claim(latest_ci_claim(claims, issue), record) or claims._lock_still_held_by(record):
-            # No tracker command was sent by this invocation.
-            if previous is None:
-                del ledger["ci_probes"][key]
-            else:
-                ledger["ci_probes"][key] = previous
-            return False
-        reserved = claims._run("locks", "claim", str(issue), check=False)
-        if reserved.returncode != 0 or "already hold" in (reserved.stdout + reserved.stderr).lower():
-            return False
-        lock = claim_lock_identity(claims, issue)
-        if lock is None:
-            raise ValueError("CI probe reservation has no exact tracker receipt")
-        receipt = {"claim": identity, "lock": lock}
-        ledger["ci_probes"][key] = receipt
-        ledger["remote_claims"][key] = receipt
+    name = _probe_name(issue)
+    with protected_pr_lock(home) as files:
+        with locked_pr_ledger(files) as ledger:
+            previous = _probe_outcome(files, ledger, issue)
+            if previous is not None and (previous["claim"] != identity
+                    or previous["lock"] is None and previous.get("stage") != "prepared"):
+                raise ValueError("CI probe has an unresolved reservation request")
+            files.remove_json(name)
+            ledger["ci_probes"][key] = {"claim": identity, "lock": None, "stage": "prepared"}
+        with _locked_tracker_claims(home), locked_pr_ledger(files) as ledger:
+            if (not same_ci_claim(latest_ci_claim(claims, issue), record)
+                    or issue in claims._active_worklink_lock_ids(require_identity=True)):
+                return False
+            files.replace_json(name, {"claim": identity, "lock": None, "stage": "sent"})
+            try:
+                # The ordinary tracker wrapper retries Git contention. Here
+                # any unacknowledged send must be reconciled before another.
+                reserved = claims.runner([claims.chainlink_bin, "locks", "claim", str(issue)])
+            except FileNotFoundError:
+                # The tracker executable never started.
+                files.remove_json(name)
+                return False
+            if reserved.returncode == 0 and "already hold" in ((reserved.stdout or "") + (reserved.stderr or "")).lower():
+                # Chainlink's idempotent acknowledgement did not grant a new lock.
+                files.remove_json(name)
+                return False
+            if reserved.returncode != 0:
+                return False  # Inconclusive; leave the send journal.
+            lock = claim_lock_identity(claims, issue)
+            if lock is None:
+                raise ValueError("CI probe reservation has no exact tracker receipt")
+            receipt = {"claim": identity, "lock": lock}
+            try:
+                files.replace_json(name, receipt)
+            except OSError:
+                # The response and exact reservation were observed under the
+                # tracker mutex. Still attempt to commit that proof in the ledger.
+                pass
+            ledger["ci_probes"][key] = receipt
+            ledger["remote_claims"][key] = receipt
     return True
 
 
 def bind_checkpoint_reservation(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> None:
     """Replace the old lock identity when a parked probe really reserves the issue."""
     from .autonomy import _locked_tracker_claims
-    from .pr_ownership import _verified_leaf_binding, claim_identity, claim_lock_identity, pr_ledger_transaction
+    from .pr_ownership import (
+        _verified_leaf_binding, claim_identity, claim_lock_identity, locked_pr_ledger, protected_pr_lock,
+    )
 
     path = checkpoint_path(home, record.issue_id)
     payload = checkpoint_payload(path, authority_home=home)
@@ -182,17 +235,19 @@ def bind_checkpoint_reservation(home: Path, claims: ChainlinkClaims, record: Cla
         raise ValueError("CI probe reservation differs from the protected claim")
     previous = _checkpoint_identity(payload)
     key = str(claim.issue_id)
-    with pr_ledger_transaction(home) as ledger, _locked_tracker_claims(home):
-        binding = _verified_leaf_binding(ledger, claim.issue_id, claim.attempt, evidence.pr_url, previous)
-        proof = ledger["ci_probes"].get(key)
-        lock = claim_lock_identity(claims, claim.issue_id)
-        if (binding is None or lock is None or proof != {"claim": claim_identity(record), "lock": lock}
-                or not same_ci_claim(latest_ci_claim(claims, claim.issue_id), record)):
-            raise ValueError("CI probe reservation is not the exact recorded acquisition")
-        payload["lock_identity"] = lock
-        binding.update(checkpoint=_checkpoint_identity(payload), payload=payload)
-        ledger["remote_claims"][key] = proof
-        del ledger["ci_probes"][key]
+    with protected_pr_lock(home) as files:
+        with _locked_tracker_claims(home), locked_pr_ledger(files) as ledger:
+            binding = _verified_leaf_binding(ledger, claim.issue_id, claim.attempt, evidence.pr_url, previous)
+            proof = _probe_outcome(files, ledger, claim.issue_id)
+            lock = claim_lock_identity(claims, claim.issue_id)
+            if (binding is None or lock is None or proof != {"claim": claim_identity(record), "lock": lock}
+                    or not same_ci_claim(latest_ci_claim(claims, claim.issue_id), record)):
+                raise ValueError("CI probe reservation is not the exact recorded acquisition")
+            payload["lock_identity"] = lock
+            binding.update(checkpoint=_checkpoint_identity(payload), payload=payload)
+            ledger["remote_claims"][key] = proof
+            del ledger["ci_probes"][key]
+        files.remove_json(_probe_name(claim.issue_id))
 
 
 def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:

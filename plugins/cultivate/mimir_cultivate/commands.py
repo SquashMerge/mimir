@@ -828,7 +828,7 @@ def _release_publication(args: argparse.Namespace) -> int:
     from mimir.event_logger import init_logger
     from .worklink.autonomy import _locked_tracker_claims, chainlink_bin
     from .worklink.ci_recovery import (
-        _parse_checkpoint, checkpoint_path, checkpoint_payload, complete_operator_release,
+        _parse_checkpoint, _probe_outcome, checkpoint_path, checkpoint_payload, complete_operator_release,
         latest_ci_claim, same_ci_claim,
     )
     from .worklink.claims import ChainlinkClaims, claim_records_from_comments
@@ -836,7 +836,10 @@ def _release_publication(args: argparse.Namespace) -> int:
     from .worklink.factory_state import factory_issue_resource_lock
     from .worklink.merge_closure import read_pr_snapshot
     from .worklink.orchestrator import _observe_leaf_open
-    from .worklink.pr_ownership import commit_publication_release, leaf_provider_open_lock, pr_ledger_transaction, read_pr_ledger
+    from .worklink.pr_ownership import (
+        claim_identity, commit_publication_release, leaf_provider_open_lock, locked_pr_ledger, protected_pr_lock,
+        publishing_leaf_open, read_pr_ledger,
+    )
     from .worklink.run_state import WorklinkRunState, load_run_state
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
@@ -851,6 +854,11 @@ def _release_publication(args: argparse.Namespace) -> int:
             protected = read_pr_ledger(home)
             prior = protected["publication_releases"].get(owner)
             pending = protected["pending_leaves"].get(owner)
+            bound = publishing_leaf_open(protected, args.issue_id, args.attempt)
+            if bound is not None:
+                pending, bound_url = bound
+            else:
+                bound_url = None
             evidence_path = home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}.json"
             checkpoint = checkpoint_path(home, args.issue_id)
             payload = None
@@ -897,7 +905,7 @@ def _release_publication(args: argparse.Namespace) -> int:
                 } or (evidence.get("issue"), evidence.get("attempt")) != (args.issue_id, args.attempt):
                     raise ValueError("terminal publication evidence is required")
                 pr_url = evidence.get("pr_url")
-            with pr_ledger_transaction(home) as ledger:
+            with protected_pr_lock(home) as files, locked_pr_ledger(files) as ledger:
                 with _locked_tracker_claims(home):
                     _require_incident_quiescent(home, args.issue_id, run, binary)
                     if claims is not None:
@@ -915,6 +923,8 @@ def _release_publication(args: argparse.Namespace) -> int:
                         )
                         if pr_url is None:
                             raise ValueError("pending leaf has no verified closed-unmerged PR")
+                        if bound_url is not None and bound_url != pr_url:
+                            raise ValueError("closed-unmerged PR differs from the protected binding")
                     else:
                         snapshot = read_pr_snapshot(pr_url, gh_bin="gh", runner=run)
                         if not args.from_ci_wait and snapshot.state != "closed":
@@ -925,9 +935,12 @@ def _release_publication(args: argparse.Namespace) -> int:
                         "issue_id": args.issue_id, "attempt": args.attempt, "pr_url": pr_url,
                         "reason": args.reason.strip(), "released_at": datetime.now(UTC).isoformat(),
                     }
+                    probe = _probe_outcome(files, ledger, args.issue_id)
+                    if probe is not None and (payload is None or probe["claim"] != claim_identity(claim)):
+                        raise ValueError("CI probe does not match the released checkpoint")
                     commit_publication_release(
                         ledger, {**record, "from_ci_wait": args.from_ci_wait}, checkpoint_payload=payload,
-                        pending_open=pending,
+                        pending_open=pending, probe=probe,
                     )
                     init_logger(home / "logs/events.jsonl", session_id=f"worklink-release-{args.issue_id}")
                     log_durable_event_sync("worklink_publication_released", **record)

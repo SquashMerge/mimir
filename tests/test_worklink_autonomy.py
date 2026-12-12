@@ -494,11 +494,17 @@ def test_pr_remediation_shared_arbiter_counts_real_issue_claims_and_alternates(t
     from mimir_cultivate.worklink import pr_ownership as ownership
 
     monkeypatch.delenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", raising=False)
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
     (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 2\n")
 
     class Tracker(FakeChainlink):
         def __call__(self, args):
             result = super().__call__(args)
+            if args[1:3] == ["locks", "list"]:
+                return cp(stdout=json.dumps({"locks": {
+                    str(issue): {"issue_id": issue, "agent_id": "tracker", "claimed_at": str(issue)}
+                    for issue in self.active_locks
+                }}))
             if args[1:3] == ["locks", "claim"]:
                 issue = int(args[3])
                 assert issue not in self.active_locks
@@ -712,7 +718,9 @@ def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["unsafe-base", "cancelled", "partial-rollback"])
+@pytest.mark.parametrize("boundary", [
+    "unsafe-base", "cancelled", "partial-rollback", "manual-receipt", "acquisition-receipt", "reply-lost",
+])
 async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch, shared_issue_claims, boundary):
     import asyncio
 
@@ -724,8 +732,17 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
     (tmp_path / "worklink.yaml").write_text(
         "defaults:\n  max_concurrent: 1\n  allow_autonomous_local_subprocess: true\n",
     )
-    ownership.register_issue_waiter(tmp_path, issue)
-    sequence = ownership.read_pr_ledger(tmp_path)["issues"][str(issue)]["sequence"]
+    manual = boundary == "manual-receipt"
+    waiter = 19 if manual else issue
+    ownership.register_issue_waiter(tmp_path, waiter)
+    sequence = ownership.read_pr_ledger(tmp_path)["issues"][str(waiter)]["sequence"]
+    if manual:
+        assert ownership.admit_or_attach(
+            tmp_path, "acme/widget", 7, head_repo="acme/widget", head_ref="refs/heads/other",
+            delivery_id="full", order={"head_sha": "a" * 40}, expires=int(time.time()) + 300,
+        ) == "queued"
+        assert ownership.try_arm_pr(tmp_path, "acme/widget", 7, claims=claims, cap=1,
+                                    controller_identity={"pid": 1})["slot"]
     monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *_: orchestrator.IssueContext(
         issue, "Fix", "fixture", set(tracker.lifecycle.setdefault(issue, {"worklink:ready"})),
         comments=tuple(tracker.comments.get(issue, [])),
@@ -752,12 +769,45 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
     elif boundary == "unsafe-base":
         result = await worker.run(issue, autonomous=True, backend_name="opencode")
         assert result.status == "refused" and result.reason == "unsafe base checkout"
+    elif boundary == "reply-lost":
+        def lose_reply(args):
+            result = tracker(args)
+            if args[1:3] == ["locks", "claim"]:
+                raise OSError("reservation reply lost")
+            return result
+
+        refused = await replace(worker, runner=lose_reply).run(issue, backend_name="opencode", autonomous=True)
+        repeated = await worker.run(issue, backend_name="opencode", autonomous=True)
+        assert refused.reason == repeated.reason == "protected_admission_recovery_required"
+        assert tracker.generation == 1 and tracker.locks[str(issue)]["claimed_at"] == "1"
+        assert tracker.lifecycle[issue] == {"worklink:ready"} and not tracker.comments.get(issue)
+        assert run_state_path(tmp_path, issue).exists()
+        assert ownership.read_pr_ledger(tmp_path)["issues"][str(waiter)]["sequence"] == sequence
+        return
+    elif boundary == "acquisition-receipt":
+        original_write = ownership.ProtectedPRFiles.replace_json
+
+        def interrupt_reservation_receipt(files, name, payload):
+            if name == f"claim-intent-{issue}.json" and payload["stage"] == "reserved":
+                assert payload["lock"]["claimed_at"] == tracker.locks[str(issue)]["claimed_at"]
+                assert tracker.lifecycle[issue] == {"worklink:ready"} and not tracker.comments.get(issue)
+                raise OSError("first exact reservation receipt write failed")
+            original_write(files, name, payload)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ownership.ProtectedPRFiles, "replace_json", interrupt_reservation_receipt)
+            refused = await worker.run(issue, backend_name="opencode", autonomous=True)
+        assert refused.reason == "protected_admission_deferred"
+        assert tracker.generation == 1 and not tracker.comments.get(issue)
+        assert ownership.read_pr_ledger(tmp_path)["issues"][str(waiter)]["sequence"] == sequence
     else:
         original_write = ownership.ProtectedPRFiles.replace_json
 
-        def fail_after_receipt(files, name, payload):
-            if name == ownership.LEDGER and str(issue) in tracker.locks:
-                raise OSError("admission commit failed")
+        def fail_first_receipt(files, name, payload):
+            if name == f"claim-admission-{issue}.json":
+                assert tracker.lifecycle[issue] == {"worklink:in-progress"}
+                assert claims.attempt_budget(tracker.comments[issue]).charged == 1
+                raise OSError("first admission receipt write failed")
             original_write(files, name, payload)
 
         def lose_credit(args):
@@ -766,18 +816,31 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
             return tracker(args)
 
         with monkeypatch.context() as patch:
-            patch.setattr(ownership.ProtectedPRFiles, "replace_json", fail_after_receipt)
-            refused = await replace(worker, runner=lose_credit).run(issue, autonomous=True, backend_name="opencode")
+            patch.setattr(ownership.ProtectedPRFiles, "replace_json", fail_first_receipt)
+            interrupted = replace(worker, runner=lose_credit)
+            refused = await interrupted.run(issue, autonomous=not manual, backend_name="opencode")
             assert refused.status == "refused" and refused.reason == "protected_admission_recovery_required"
+            repeated = await interrupted.run(issue, autonomous=not manual, backend_name="opencode")
+            assert repeated.reason == refused.reason
+            assert ownership.read_pr_ledger(tmp_path)["issues"][str(waiter)]["sequence"] == sequence
         assert run_state_path(tmp_path, issue).exists() and str(issue) in tracker.locks
         # The first failed rollback did not retire dispatch or budget state.
         assert tracker.lifecycle[issue] == {"worklink:in-progress"}
         assert claims.attempt_budget(tracker.comments[issue]).charged == 1
-        replay = await worker.reattach(issue)
+        from mimir_cultivate.worklink.claims import claim_records_from_comments
+
+        [admitted] = claim_records_from_comments(tracker.comments[issue])
+        assert (admitted.issue_id, admitted.agent_id, admitted.attempt) == (issue, claims.agent_id, 1)
+        assert tracker.generation == 1 and tracker.locks[str(issue)]["claimed_at"] == "1"
+        replay = await worker.run(issue, autonomous=not manual, backend_name="opencode")
         assert replay.reason == "protected_admission_deferred"
         assert claims.attempt_budget(tracker.comments[issue]).charged == 0
         assert claims.next_attempt(tracker.comments[issue]) == 2
-    if boundary != "partial-rollback":
+        assert claim_records_from_comments(tracker.comments[issue]) == [admitted]
+        assert tracker.generation == 1
+        assert ownership.read_pr_ledger(tmp_path)["issues"][str(waiter)]["sequence"] == sequence
+        assert not (ownership.pr_control_directory(tmp_path) / f"claim-intent-{issue}.json").exists()
+    if boundary in {"unsafe-base", "cancelled"}:
         assert not any(call[1:3] == ["locks", "claim"] for call in tracker.calls)
         assert str(issue) not in ownership.read_pr_ledger(tmp_path)["issues"]
         assert sequence > 0

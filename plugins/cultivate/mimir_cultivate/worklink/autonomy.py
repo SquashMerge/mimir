@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -40,6 +41,7 @@ from typing import Callable, Sequence
 from mimir.event_logger import log_event_sync
 from .backends.registry import WorklinkConfig, WorklinkDefaults, WorklinkDefaultsValidationError
 from .claims import (
+    CLAIM_PREFIX,
     ChainlinkClaims,
     ClaimRecord,
     ClaimResult,
@@ -53,7 +55,8 @@ from .claims import (
 )
 from .pr_ownership import (
     PRControlError, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
-    local_issue_claim_ids, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal, protected_pr_lock,
+    local_issue_claim_ids, locked_pr_ledger, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
+    protected_pr_lock,
 )
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
@@ -274,83 +277,91 @@ def reconcile_unlaunched_admission(home: Path, claims: ChainlinkClaims, issue_id
 
     key = str(issue_id)
     name = f"claim-admission-{key}.json"
+    intent_name = f"claim-intent-{key}.json"
     with protected_pr_lock(home, create=False) as files:
         if files is None:
             return False
         try:
             receipt = files.read_json(name)
         except FileNotFoundError:
-            return False
-        [record] = claim_records_from_comments([receipt["claim"]])
+            try:
+                receipt = files.read_json(intent_name)
+            except FileNotFoundError:
+                return False
+        stage = receipt.get("stage", "reserved")
+        record = None
+        if receipt["claim"] is not None:
+            [record] = claim_records_from_comments([receipt["claim"]])
         labels = set(receipt["labels"])
         budget = AttemptBudget(**receipt["budget"])
         pointer = run_state_path(home, issue_id)
         retained = load_run_state(home, issue_id)
-        if (record.issue_id != issue_id or pointer.is_symlink()
+        retained_json = retained.to_json() if retained is not None else None
+        untouched_pointer = stage == "prepared" and retained_json == receipt.get("previous_run")
+        if ((record is not None and record.issue_id != issue_id) or pointer.is_symlink()
                 or (retained is None and pointer.exists())
-                or (retained is not None and retained.to_json() != receipt["run"])):
+                or (retained is not None and retained_json != receipt["run"] and not untouched_pointer)):
             raise ClaimAdmissionUncommitted("aborted admission run pointer has changed")
+        if stage == "prepared":
+            if not untouched_pointer:
+                pointer.unlink(missing_ok=True)
+            files.remove_json(intent_name)
+            return True
+        if stage != "reserved" or receipt["lock"] is None:
+            raise ClaimAdmissionUncommitted("aborted admission has no verified tracker outcome")
         with _locked_tracker_claims(home):
-            if not same_ci_claim(latest_ci_claim(claims, issue_id), record):
+            latest = latest_ci_claim(claims, issue_id)
+            published = record is not None and same_ci_claim(latest, record)
+            if not published and (claim_identity(latest) if latest is not None else None) != receipt.get("prior_claim"):
                 raise ClaimAdmissionUncommitted("aborted admission claim has changed")
-            held = claims._lock_still_held_by(record)
+            held = issue_id in claims._active_worklink_lock_ids(require_identity=True)
             observed = claims._issue_labels(issue_id, strict=True)
             history = claims._issue_comments(issue_id, strict=True)
-            if held:
-                lifecycle = {"worklink:ready", "worklink:in-progress"}
-                if claim_lock_identity(claims, issue_id) != receipt["lock"] or observed - lifecycle != labels - lifecycle:
-                    raise ClaimAdmissionUncommitted("aborted admission reservation or lifecycle has changed")
-                if claims.attempt_budget(history) != budget:
-                    marker = ShutdownAbortRecord(
-                        issue_id, record.attempt, record.agent_id, record.claimed_at, datetime.now(timezone.utc),
-                    ).to_comment()
-                    if claims.attempt_budget([*history, marker]) != budget:
-                        raise ClaimAdmissionUncommitted("aborted admission cannot restore its attempt budget")
-                    claims._run("issue", "comment", key, marker)
-                for label in sorted(labels - observed):
-                    claims._run("issue", "label", key, label)
-                for label in sorted(observed - labels):
-                    claims._run("issue", "unlabel", key, label)
+            lifecycle = {"worklink:ready", "worklink:in-progress"}
+            if ((held and claim_lock_identity(claims, issue_id) != receipt["lock"])
+                    or observed - lifecycle != labels - lifecycle):
+                raise ClaimAdmissionUncommitted("aborted admission reservation or lifecycle has changed")
+            if claims.attempt_budget(history) != budget:
+                if not published:
+                    raise ClaimAdmissionUncommitted("attempt accounting changed independently of this admission")
+                marker = ShutdownAbortRecord(
+                    issue_id, record.attempt, record.agent_id, record.claimed_at, datetime.now(timezone.utc),
+                ).to_comment()
+                if claims.attempt_budget([*history, marker]) != budget:
+                    raise ClaimAdmissionUncommitted("aborted admission cannot restore its attempt budget")
+                claims._run("issue", "comment", key, marker)
+            for label in sorted(labels - observed):
+                claims._run("issue", "label", key, label)
+            for label in sorted(observed - labels):
+                claims._run("issue", "unlabel", key, label)
             if (claims._issue_labels(issue_id, strict=True) != labels
                     or claims.attempt_budget(claims._issue_comments(issue_id, strict=True)) != budget):
                 raise ClaimAdmissionUncommitted("tracker did not confirm the restored lifecycle and attempt budget")
             if held and (claim_lock_identity(claims, issue_id) != receipt["lock"] or not claims.release_issue(issue_id)):
                 raise ClaimAdmissionUncommitted("tracker did not release the exact admission reservation")
-            if claims._lock_still_held_by(record):
+            if issue_id in claims._active_worklink_lock_ids(require_identity=True):
                 raise ClaimAdmissionUncommitted("aborted admission reservation is still present")
             pointer.unlink(missing_ok=True)
             files.remove_json(name)
+            files.remove_json(intent_name)
     return True
 
 
 def claim_ordinary_issue(
     home: Path, claims: ChainlinkClaims, issue_id: int, comments: Sequence[str], *,
-    labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], None],
+    labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], WorklinkRunState | None],
 ) -> ClaimResult:
     """Arbitrate before the real claim; a successful issue is only counted there."""
+    from .ci_recovery import latest_ci_claim
+
     result = None
-    lock = None
-    before_labels = None
-    before_budget = None
+    intent = None
     key = str(issue_id)
     name = f"claim-admission-{key}.json"
-
-    def journal(files) -> None:
-        if result is not None and result.claimed and lock is not None and before_budget is not None:
-            retained = load_run_state(home, issue_id)
-            try:
-                files.read_json(name)
-            except FileNotFoundError:
-                pass
-            else:
-                raise ClaimAdmissionUncommitted("another unlaunched admission receipt is retained")
-            files.replace_json(name, {
-                "claim": result.record.to_comment(), "lock": lock, "labels": sorted(before_labels),
-                "budget": dataclasses.asdict(before_budget), "run": retained.to_json() if retained is not None else None,
-            })
+    intent_name = f"claim-intent-{key}.json"
 
     try:
-        with pr_ledger_transaction(home, before_commit=journal) as state:
+        with protected_pr_lock(home) as files, locked_pr_ledger(files) as state:
             refusal = protected_leaf_claim_refusal(state, issue_id)
             if refusal is not None:
                 state["issues"].pop(key, None)
@@ -365,45 +376,132 @@ def claim_ordinary_issue(
                     return ClaimResult(False, reason="worklink_admission_wait")
 
             def authorize_claim() -> None:
-                nonlocal before_labels, before_budget
-                if limit is not None:
-                    # claim_issue invokes this with its tracker mutex held;
-                    # borrow it for the capacity check as well as the claim.
-                    token = _CLAIM_CRITICAL_SECTION.set(True)
+                nonlocal intent
+                # claim_issue invokes this with its tracker mutex held.
+                token = _CLAIM_CRITICAL_SECTION.set(True)
+                try:
+                    if limit is not None and len(local_issue_claim_ids(state, claims) - {issue_id}) >= limit:
+                        raise _OrdinaryCapacityDeferred
+                    prior = latest_ci_claim(claims, issue_id)
+                    snapshot = {
+                        "claim": None, "lock": None, "stage": "prepared",
+                        "prior_claim": claim_identity(prior) if prior is not None else None,
+                        "labels": sorted(claims._issue_labels(issue_id, strict=True)),
+                        "budget": dataclasses.asdict(claims.attempt_budget(claims._issue_comments(issue_id, strict=True))),
+                    }
+                finally:
+                    _CLAIM_CRITICAL_SECTION.reset(token)
+                for artifact in (intent_name, name):
                     try:
-                        if len(local_issue_claim_ids(state, claims) - {issue_id}) >= limit:
-                            raise _OrdinaryCapacityDeferred
-                        before_labels = claims._issue_labels(issue_id, strict=True)
-                        before_budget = claims.attempt_budget(claims._issue_comments(issue_id, strict=True))
-                    finally:
-                        _CLAIM_CRITICAL_SECTION.reset(token)
-                before_claim()
+                        files.read_json(artifact)
+                    except FileNotFoundError:
+                        continue
+                    raise ClaimAdmissionUncommitted("another unlaunched admission is retained")
+                claiming = before_claim()
+                retained = load_run_state(home, issue_id)
+                snapshot["previous_run"] = retained.to_json() if retained is not None else None
+                snapshot["run"] = claiming.to_json() if claiming is not None else snapshot["previous_run"]
+                intent = snapshot
+                files.replace_json(intent_name, snapshot)
+                if claiming is not None:
+                    save_run_state(home, claiming)
+
+            def tracker(args):
+                nonlocal intent
+                operation = tuple(args[1:4])
+                effect = operation in {("locks", "claim", key), ("locks", "steal", key)}
+                if effect:
+                    if intent is None or intent["stage"] != "prepared":
+                        raise ClaimAdmissionUncommitted("tracker reservation has no prepared admission")
+                    sent = {**intent, "stage": "sent"}
+                    files.replace_json(intent_name, sent)
+                    intent = sent
+                lifecycle_write = (len(operation) == 3 and operation[0] == "issue" and operation[2] == key
+                                   and operation[1] in {"unlabel", "label", "comment"})
+                if intent is not None and intent["stage"] == "sent" and (
+                    lifecycle_write or operation == ("locks", "release", key)
+                ):
+                    raise ClaimAdmissionUncommitted("tracker lifecycle has no exact acquired reservation")
+                if (operation == ("locks", "release", key) and intent is not None
+                        and (intent["lock"] is None or claim_lock_identity(claims, issue_id) != intent["lock"])):
+                    raise ClaimAdmissionUncommitted("tracker release does not match the acquired reservation")
+                if (intent is not None and operation == ("issue", "comment", key)
+                        and args[-1].startswith(CLAIM_PREFIX)):
+                    # Persist the exact prospective comment before sending it.
+                    intent = {**intent, "claim": args[-1]}
+                    files.replace_json(intent_name, intent)
+                try:
+                    response = claims.runner(args)
+                except FileNotFoundError:
+                    if effect:
+                        intent = {**intent, "stage": "prepared"}
+                        files.replace_json(intent_name, intent)
+                    raise
+                if not effect or response.returncode != 0:
+                    return response
+                if "already hold" in ((response.stdout or "") + (response.stderr or "")).lower():
+                    intent = {**intent, "stage": "prepared"}
+                    files.replace_json(intent_name, intent)
+                    return response
+                token = _CLAIM_CRITICAL_SECTION.set(True)
+                try:
+                    lock = claim_lock_identity(claims, issue_id)
+                    if lock is None:
+                        raise ClaimAdmissionUncommitted("tracker did not expose the acquired reservation identity")
+                    acquired = {**intent, "stage": "reserved", "lock": lock}
+                    try:
+                        files.replace_json(intent_name, acquired)
+                    except OSError:
+                        # Preserve the exact acknowledgement for rollback even
+                        # when the first receipt write failed.
+                        try:
+                            files.replace_json(name, acquired)
+                        except OSError:
+                            if claim_lock_identity(claims, issue_id) != lock or not claims.release_issue(issue_id):
+                                raise ClaimAdmissionUncommitted("unrecorded reservation could not be released")
+                            intent = {**intent, "stage": "prepared"}
+                            files.replace_json(intent_name, intent)
+                        raise
+                    intent = acquired
+                finally:
+                    _CLAIM_CRITICAL_SECTION.reset(token)
+                return response
 
             # Shared arbitration replaces both the old cap and its issue-ID
             # ordering, but still uses actual Chainlink reservation and labels.
+            producer = copy(claims)
+            producer.runner = tracker
             try:
-                result = claims.claim_issue(issue_id, comments, labels=labels, issue_title=issue_title,
-                                            before_claim=authorize_claim)
+                result = producer.claim_issue(issue_id, comments, labels=labels, issue_title=issue_title,
+                                              before_claim=authorize_claim)
             except _OrdinaryCapacityDeferred:
                 return ClaimResult(False, reason="worklink_admission_wait")
             if result.claimed:
-                try:
-                    lock = claim_lock_identity(claims, issue_id)
-                except (OSError, ValueError, RuntimeError):
-                    pass  # An uncertain reservation can still be charged; it cannot be rolled back blindly.
+                if intent is None or intent["stage"] != "reserved" or intent["claim"] != result.record.to_comment():
+                    raise ClaimAdmissionUncommitted("tracker admission has no exact protected receipt")
+                files.replace_json(name, intent)
                 state["remote_claims"].pop(key, None)
                 state["last_admitted_class"] = "issue"
                 state["issues"].pop(key, None)
-            elif result.reason != "claim_contention_deferred":
+            elif intent is None and result.reason != "claim_contention_deferred":
                 state["issues"].pop(key, None)
-        if result.claimed and lock is not None and before_budget is not None:
+        if result.claimed:
             with protected_pr_lock(home) as files:
                 files.remove_json(name)
+                files.remove_json(intent_name)
+        elif intent is not None:
+            if result.attempts_exhausted:
+                with protected_pr_lock(home) as files:
+                    if intent["run"] != intent["previous_run"]:
+                        run_state_path(home, issue_id).unlink(missing_ok=True)
+                    files.remove_json(intent_name)  # Normal budget exhaustion already retired the claim.
+            elif not reconcile_unlaunched_admission(home, claims, issue_id):
+                raise ClaimAdmissionUncommitted("tracker admission has no exact recovery proof")
         return result
     except Exception as exc:
-        if result is not None and result.claimed and result.record is not None:
+        if intent is not None:
             try:
-                if reconcile_unlaunched_admission(home, claims, issue_id):
+                if reconcile_unlaunched_admission(home, claims, issue_id) or intent["stage"] == "prepared":
                     return ClaimResult(False, reason="protected_admission_deferred")
             except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
