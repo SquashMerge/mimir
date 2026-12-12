@@ -156,7 +156,7 @@ from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
 from mimir_cultivate.forge import ForgeError, GitHubForgeClient
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
-from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
+from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, BASE_MERGE_LIMIT_EVENT, RepositoryInventory
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
@@ -903,29 +903,31 @@ _REMEDIATION_PUBLICATION_GUIDANCE = (
     "base SHA), infrastructure (runner or environment failure), or requirement conflict "
     "(decision needed). Otherwise keep fixing within tool and turn budgets. "
     "At exhaustion report unfinished work: retained commit or draft, last result, next step. "
-    "Commit before yielding to async tests. After scoped tests pass, report incomplete "
-    "full-suite runs with no observed failures and rely on PR CI. "
-    "Use `pr_rerequest_review` if granted."
+    "Commit before yielding to async tests; checkout archives and resets drafts. "
+    "After scoped tests pass, report incomplete full-suite runs with no observed failures; use PR CI. "
+    "Use `pr_rerequest_review` if granted, or report the need."
+)
+
+_MERGE_FIRST_GUIDANCE = (
+    "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base before review or CI work. "
+    "Resolve and commit conflicts here. On `base_remerged` or `merge_conflict`, resolve and commit "
+    "any conflicts, re-run focused `repo_test` for changed and conflict-resolved paths at the new HEAD, "
+    "then retry `repo_push`. PR CI covers clean re-merges. "
+    "On `base_merge_limit_reached`, report retained work and stop."
 )
 
 _PR_BODY_BRIEF = (
-    "For a requested PR-body correction, use `pr_edit_body` only with `pr.edit` "
-    "authority. After publishing review fixes and confirming hosted CI is green "
-    "at that head, apply the requested edit, then use `pr_mark_ready` and "
-    "`pr_rerequest_review` if authorized. Other metadata changes are outside this "
-    "grant; report them with `unsupported_operation`."
+    "For PR-body corrections, use `pr_edit_body` only with `pr.edit` authority, "
+    "after green hosted CI at the published repair head. Then `pr_mark_ready` and "
+    "`pr_rerequest_review` if authorized. Other metadata edits: `unsupported_operation`."
 )
 
 
 def _verification_guidance() -> str:
     """Describe the selected provider's configured repository test runner."""
     return (
-        "run focused tests for the changed code with repo_test selectors using "
-        "the deployment's own configured test command. Selectors are "
-        "repo-relative paths that must "
-        "already exist and must not be symlinks, and carry no flags; "
-        "`path::node_id` works only when the configured runner accepts that "
-        "form, so prefer plain paths"
+        "run focused tests for the changed code with repo_test selectors. Use repo-relative paths "
+        "that already exist (no symlinks, no flags); use `path::node_id` only when the configured runner accepts it"
     )
 
 
@@ -961,7 +963,9 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
                 )
                 return False
     if remediation and extras.get("repo") and extras.get("number"):
-        prompt = _PR_TOOLS + "\n\n" + prompt
+        prompt = _MERGE_FIRST_GUIDANCE + "\n\n" + prompt
+        if event_type in {"pr_changes_requested_stale", "pr_review", "pr_review_comment", "issue_comment"}:
+            prompt += "\nUse `pr_reviews` and `pr_comments` for the live feedback."
         from mimir_cultivate.repository import repository_test_suite_guidance
 
         suite_guidance = repository_test_suite_guidance(str(extras["repo"]))
@@ -3979,15 +3983,14 @@ def _deliver_pr_ci(
     )
     if repair:
         prompt = (
-            f"CI failed on open PR #{number} on {repo} at immutable head "
-            f"{head_sha}: {names}.\nGoal: repair the failure within the authorized scope. "
-            "Confirm the PR is still open and red at this head. Read `pr_job_log` and classify with "
+            f"CI failed on PR #{number} on {repo} at {head_sha}: {names}.\n"
+            "Confirm the PR is open and red at that head. For the incoming CI failure, "
+            "read `pr_job_log` and call "
             "repo_diff(mode='base', failing_test=<test path>, "
             "imported_modules=<module paths>, inputs=<test input paths>). Fix only if "
-            "the classifier links the failure to the PR or attests exact repair paths. "
-            "Otherwise leave the PR unchanged and report unrelated or insufficient evidence "
-            "via `pr_comment` or operator escalation. "
-            f"For a repair, {_verification_guidance()}.\n"
+            "the classifier links the failure to the PR or attests an exact repair scope. "
+            "Otherwise leave the PR unchanged; report via `pr_comment` or escalate. "
+            f"Then {_verification_guidance()}.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"
         )
@@ -4052,6 +4055,7 @@ def _base_advance_refusals(home: Path, now: datetime) -> _BaseAdvanceRefusals:
     outcomes = _read_outcomes_since(
         home / "logs" / "events.jsonl", f"poller:{POLLER_NAME}",
         (now - BASE_ADVANCED_REFUSAL_WINDOW).isoformat(),
+        additional_types=(BASE_MERGE_LIMIT_EVENT,),
     )
     streaks: _BaseAdvanceRefusals = {}
     for outcome in outcomes:
@@ -4076,7 +4080,7 @@ def _base_advance_refusals(home: Path, now: datetime) -> _BaseAdvanceRefusals:
         if (
             isinstance(refusals, list) and refusals
             and all(refusal == binding for refusal in refusals)
-            and (outcome.get("type") == "turn_completed"
+            and (outcome.get("type") in {"turn_completed", BASE_MERGE_LIMIT_EVENT}
                  or outcome.get("attempt_disposition") == "exempt_hard_refusal")
         ):
             # Repeated calls within the same turn are one refusal.
@@ -4380,12 +4384,10 @@ def _check_own_mergeability(
                 f"PR #{number} on {repo} is {behind_by} commit(s) behind its "
                 f"declared base {base.get('ref')} at {base_sha}: {title}\n"
                 "It has no blocking CHANGES_REQUESTED review and GitHub reports the "
-                "merge as clean. Use the scoped PR checkout and repo_merge to merge "
-                "the lease's declared base commit into the PR branch. Use merge "
-                "commits, never rebase or history rewriting. If the merge conflicts, "
-                "abort with repo_merge_abort and report the conflict on the PR for "
-                "reviewer-facing resolution rather than retrying a behind-base update. "
-                "If it merges cleanly, run the repository tests, then repo_push. The "
+                "merge as clean. Use merge commits, never rebase or rewrite history. "
+                "If the live merge conflicts, preserve both sides' intent; use repo_merge_abort and "
+                "report the conflict on the PR if you cannot resolve it safely. Run focused "
+                "tests for the affected PR paths, then repo_push. The "
                 f"push must retain its lease against starting head {head_sha}; if the "
                 "lease is stale, do not retry or overwrite the concurrent push. Do not "
                 "merge the PR. If validation fails, report the failure and leave the "
@@ -4411,7 +4413,7 @@ def _check_own_mergeability(
             prompt = (
                 f"PR #{number} on {repo} conflicts with its declared base "
                 f"{base.get('ref')} at {base_sha}: {title}\n"
-                "Use the scoped PR checkout and repo_merge to merge the declared base into "
+                "Use the scoped PR checkout and repo_merge to merge the current verified base into "
                 "the PR branch, "
                 "then collect every path with repo_unmerged. Resolve only when you can "
                 "identify the intended property from both the base and head; prefer "
@@ -4422,7 +4424,7 @@ def _check_own_mergeability(
                 "changes: the resulting tree may differ from the merged base only on paths "
                 "already changed by the PR before merging. An outside-path refusal requires "
                 "escalation. Run repo_test with no selectors; every configured leg of the "
-                "default suite must pass at the merge commit. "
+                "default suite must pass at the conflict-resolution commit. "
                 "Then repo_push with the lease against the observed head "
                 f"{head_sha}. After a successful push, post a PR comment listing every "
                 "conflicted path and how its two-sided intent was resolved and verified, "
@@ -4435,9 +4437,9 @@ def _check_own_mergeability(
             event_type = "pr_mergeability_conflicting"
         if retry_advanced_base:
             prompt += (
-                "\nThe previous turn's bound base advanced. Resume the normal scoped "
+                "\nThe previous turn stopped when the base advanced. Resume the normal scoped "
                 "checkout, including any retained unpublished merge candidate. Merge "
-                "this turn's bound base into that candidate without restarting from "
+                "the current verified base into that candidate without restarting from "
                 "the published head."
             )
         dispatched = _emit(

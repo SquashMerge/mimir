@@ -1074,6 +1074,7 @@ def _discard_review_edits(
 def _dispose_prior_turn_draft(
     lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
     notices: list[dict[str, str]] | None = None,
+    *, retained_head: str | None = None,
 ) -> None:
     current = _lease_turn_id()
     if current is not None and lease.last_turn_id == current:
@@ -1139,7 +1140,10 @@ def _dispose_prior_turn_draft(
     # Event delivery is mandatory here, unlike best-effort diagnostic logging.
     log_event_sync("pr_checkout_prior_turn_draft_archived", repository=scope.canonical_repo,
                    pull_request=scope.pr_number, **notice)
-    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", scope.observed_head_sha],
+    # A recorded repair still needs attestation, but archiving its uncommitted
+    # draft must not reset the committed candidate to the published head.
+    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard",
+                  retained_head or scope.observed_head_sha],
          "archived prior-turn draft reset failed")
     _run(runner, ["git", "-C", str(lease.path), "clean", "-fd"], "archived prior-turn draft clean failed")
     if _run(runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1", "--untracked-files=all"],
@@ -2294,9 +2298,17 @@ def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, An
     for bundle in sorted((root / _RECOVERY_DIRECTORY).glob("*.bundle")):
         try:
             record = _read_recovery_record(bundle, root)
-            path = Path(record["lease"]["path"])
-            if (record.get("wake_pending") is True and path.parent == root
-                    and not path.exists()):
+            if record.get("wake_pending") is not True:
+                continue
+            if record["consumed"]:
+                # An operator restore wakes a surviving target checkout.
+                path = Path(record["restored_into"])
+                ready = path.is_dir()
+            else:
+                # A reclamation wakes only after the source checkout is gone.
+                path = Path(record["lease"]["path"])
+                ready = not path.exists()
+            if ready and path.parent == root and path.name != ".." and not path.is_symlink():
                 pending.append((bundle, record))
         except (OSError, RuntimeError, KeyError, TypeError, ValueError):
             continue
@@ -2457,6 +2469,13 @@ def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bo
     )
 
 
+def _same_repair_scope_identity(prior: RepoPRActionScope, scope: RepoPRActionScope) -> bool:
+    return all(getattr(prior, key) == getattr(scope, key) for key in (
+        "principal", "canonical_repo", "canonical_origin", "canonical_root",
+        "pr_number", "destination_ref", "head_repo", "head_remote",
+    ))
+
+
 def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
     return {
         "canonical_repo": scope.canonical_repo,
@@ -2499,15 +2518,16 @@ def _restore_reclaimed_bundles(
     def stranded(
         bundle: Path, record: dict[str, Any], detail: str, *, current_published: str | None = None,
     ) -> None:
+        restore = f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
         notice = {
             "reason": "recovery_bundle_stranded", "bundle_id": bundle.stem,
             "head": record["head"], "published_head": current_published or published,
             "bundle_published_head": record.get("published_head") or "<missing>",
             "detail": detail,
             "recovery": (
-                "re-scope on the next ordinary PR event" if detail == "scoped_head_stale" else
-                "operator action required: inspect with `mimir cultivate pr-lease recovery list`; "
-                f"select with `mimir cultivate pr-lease recovery restore {bundle.stem}` or rebuild"
+                f"re-scope on the next ordinary PR event, or run {restore} with a current matching lease"
+                if detail == "scoped_head_stale" else
+                f"operator action required: obtain a current matching lease, then run {restore} or rebuild"
             ),
         }
         if review_state is not None:
@@ -2558,10 +2578,7 @@ def _restore_reclaimed_bundles(
             attest_resume is not None
             and record.get("published_head") == published
             and prior is not None
-            and all(getattr(prior, key) == getattr(scope, key) for key in (
-                "principal", "canonical_repo", "canonical_origin", "canonical_root",
-                "pr_number", "destination_ref", "head_repo", "head_remote",
-            ))
+            and _same_repair_scope_identity(prior, scope)
         )
         scope_matches = scope_matches or attested_restore
         if not scope_matches and record.get("published_head") == published:
@@ -2605,7 +2622,9 @@ def _restore_reclaimed_bundles(
                 stranded(bundle, record, "lease_head_not_ancestor")
             elif not scope_matches:
                 stranded(bundle, record, "scope_mismatch")
-            elif record["head"] != current:
+            elif record["head"] != current or bundle_id is not None:
+                # An operator can select a refusal snapshot of the current
+                # checkout to re-attest it and request a wake without a reset.
                 eligible.append((bundle, record))
         finally:
             for ref in ("work", "published"):
@@ -2654,7 +2673,7 @@ def _restore_reclaimed_bundles(
         lease, head_sha=record["head"], recovered=True,
         lineage=_recorded_lineage(record["lease"]),
         explicit_restore_head=(
-            record["head"] if bundle_id is not None and record.get("superseded_by")
+            record["head"] if bundle_id is not None
             else _recorded_explicit_restore_head(record["lease"])
         ),
     )
@@ -2679,6 +2698,7 @@ def _restore_reclaimed_bundles(
                                  attest_resume, prior=candidate)
         _write_recovery_record(bundle.with_suffix(".json"), {
             **record, "consumed": True, "restored_into": str(lease.path),
+            "wake_pending": bundle_id is not None,
             "commit_range": f"{published}..{record['head']}",
         })
     except BaseException as exc:
@@ -2875,6 +2895,7 @@ def restore_pr_lease_recovery(
         _assert_unverified_recovery_operator()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", bundle_id):
         raise ValueError("invalid recovery bundle id")
+    restore_command = f"mimir cultivate pr-lease recovery restore {'--unverified ' if unverified else ''}{bundle_id}"
     if lease_root is not None and lease_root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = (lease_root.resolve(strict=True) if lease_root is not None
@@ -2940,17 +2961,16 @@ def restore_pr_lease_recovery(
                        "recovery_bundle_stranded" if state.checkout_recovery_notices else "not_eligible"),
             "bundle_id": bundle_id, "path": str(restored.path),
             "candidate_commits": candidates, "notices": state.checkout_recovery_notices,
-            **({"recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list` "
-                           "and restore under the correct PR authority, or rebuild"}
+            "wake_pending": bool(candidates),
+            **({"recovery": "operator action required: obtain a current matching lease, then run "
+                            f"`{restore_command}` or rebuild"}
                if not candidates else {}),
         }
-    except RuntimeError as exc:
-        if "operator action required:" in str(exc):
-            raise
-        raise RuntimeError(
-            f"{exc}; operator action required: inspect `mimir cultivate pr-lease recovery list`, "
-            "repair the reported condition and restore explicitly, or rebuild"
-        ) from exc
+    except (RuntimeError, LeaseAttestationRefusal, RepoTestPendingRefusal) as exc:
+        if "operator action required:" not in str(exc):
+            exc.args = (f"{exc}; operator action required: repair the reported condition "
+                        f"and run `{restore_command}`, or rebuild",)
+        raise
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -3566,6 +3586,7 @@ def _foreign_candidate_head(
 
 def interrupted_pr_checkout(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner = _default_runner,
+    verified_merge_target: str | None = None,
 ) -> InterruptedGitOperation | None:
     """Prove an interrupted operation belongs to this exact PR, not any detached HEAD."""
     git_dir = lease.path / ".git"
@@ -3619,6 +3640,7 @@ def interrupted_pr_checkout(
         admitted = lease.interrupted_operation
         allowed_targets = {
             scope.observed_base_sha.lower(), lease.base_sha.lower(), lease.scope_base_sha.lower(),
+            verified_merge_target,
         }
         if admitted is not None and admitted.kind == "merge":
             allowed_targets.add(admitted.target)
@@ -3856,9 +3878,8 @@ def _reclaim_changed_base_candidate(
     lease.revoke()
     notice = {
         "reason": "retained_lease_base_changed", "head": head,
-        "bundle": str(bundle), "expires_at": lease.expires_at.isoformat(),
-        "recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list`; "
-                    "review the preserved work or rebuild on the fresh base",
+        "bundle": str(bundle), "bundle_id": bundle.stem, "expires_at": lease.expires_at.isoformat(),
+        "recovery": f"operator action required: `mimir cultivate pr-lease recovery restore {bundle.stem}`",
     }
     notice["message"] = (
         f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: local HEAD {head}, "
@@ -3881,8 +3902,11 @@ def _rebind_foreign_candidate(
     review_state: RepoReviewState | None,
     runner: Runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    retained_repair: bool = False,
 ) -> PRCheckoutLease:
     """Move a proven same-PR lease onto the current immutable turn scope."""
+    if retained_repair and attest_resume is None:
+        raise RuntimeError("retained PR repair requires fresh checkout attestation")
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     _dispose_prior_turn_draft(
         lease, scope, runner,
@@ -3920,13 +3944,15 @@ def _rebind_foreign_candidate(
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
         "fetched PR base is missing during lease recovery",
     ).lower()
-    # The recorded base bounds the attested local history, not the latest
-    # remote tip. Keep it only while both the event and live base bracket it.
-    # An admitted interruption may name the newer base that caused the conflict.
-    # Keep the observed-to-live check without replacing the lineage base until
-    # the merge is actually committed.
+    # Keep the producing turn's exclusion boundary. For an attested repair,
+    # the new scope and the recorded base must both be reachable from the live
+    # base; attestation also checks their relation before excluding old history.
+    scoped_base = scope.observed_base_sha.lower()
+    if (retained_repair and lease.base_sha.lower() != scoped_base
+            and lease.verified_base_sha != lease.base_sha):
+        raise LeaseAttestationRefusal("lineage_metadata_mismatch", existing=True)
     for older, newer in (
-        (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
+        (scoped_base, actual_base if interrupted or retained_repair else lease.base_sha.lower()),
         (lease.base_sha.lower(), actual_base),
     ):
         base_ancestry = runner([
@@ -4167,6 +4193,8 @@ def _discard_divergent_candidate(
         notice = {
             "head": head, "ref": ref, "source_root": str(lease.source_root),
             "patch": str(patch), "bundle": str(bundle), "archive": str(archive),
+            "bundle_id": bundle.stem,
+            "recovery": f"mimir cultivate pr-lease recovery restore --unverified {bundle.stem}",
         }
         _report_retained_candidates(
             "pr_checkout_lease_preserved_divergent", scope, [(patch, head)], **notice,
@@ -4185,6 +4213,43 @@ def _discard_divergent_candidate(
     return True
 
 
+def _retained_repair_publication(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+) -> str | None:
+    """Return its publication SHA, empty for missing proof, or None for no recorded repair."""
+    if lease.head_sha.lower() == scope.observed_head_sha.lower():
+        return None
+    git = ["git", "-C", str(lease.path)]
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    if head.lower() != lease.head_sha.lower():
+        return None
+    proof = runner([*git, "rev-parse", "--verify", f"{PUBLISHED_HEAD_REF}^{{commit}}"])
+    published = proof.stdout.strip().lower() if proof.returncode == 0 else ""
+    return None if published == head.lower() else published
+
+
+def _snapshot_refused_repair(lease: PRCheckoutLease, *, runner: Runner) -> Path:
+    """Give the operator a restorable copy without changing the live lease."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    if not re.fullmatch(r"[0-9a-f]{32}", lease.recovery_id):
+        raise RuntimeError("invalid retained checkout recovery id")
+    if (lease.path in {p.resolve() for p in active_pr_checkout_lease_paths()}
+            or _pending_pr_checkout_job(lease)):
+        raise RuntimeError("checkout is still in use")
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    git = ["git", "-C", str(lease.path)]
+    if (_retained_branch(lease.path, runner) != lease.destination_ref.removeprefix("refs/heads/")
+            or _run(runner, [*git, "config", "--get", "remote.origin.url"],
+                    "retained checkout origin unavailable") != lease.canonical_origin):
+        raise RuntimeError("retained checkout Git identity does not match its lease")
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    # Drafts remain in the checkout for the normal worktree archival path.
+    bundle = _preserve_checkout_head(lease, head, runner)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    return bundle
+
+
 def acquire_pr_checkout_lease(
     scope: RepoPRActionScope,
     *,
@@ -4198,6 +4263,8 @@ def acquire_pr_checkout_lease(
     attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
+    from .scheduler import active_pr_checkout_lease_paths
+
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
@@ -4213,6 +4280,7 @@ def acquire_pr_checkout_lease(
 
     directory_fd = os.open(root, os.O_RDONLY)
     borrowed = borrowed_pr_checkout_lock(root)
+    retained_repairs: dict[Path, PRCheckoutLease] = {}
     try:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
@@ -4224,6 +4292,7 @@ def acquire_pr_checkout_lease(
             return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
         recovery_identity = _recovery_identity(scope)
+        remediation = RepoPRAction.WRITE.value in scope.allowed_operations
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
         retained_pr_paths: list[Path] = []
@@ -4284,15 +4353,34 @@ def acquire_pr_checkout_lease(
                             review_state.checkout_recovery_notices.append(notice)
                         retained_pr_paths.remove(path)
                         continue
+            if remediation and same_pr_identity and raw.get("scope_id") != scope.scope_id:
+                retained = _lease_from_recorded_metadata(path, root)
+                published = _retained_repair_publication(retained, scope, runner=runner)
+                if published is not None:
+                    retained_repairs[path] = retained
+                    prior = retained.action_scope
+                    if (not all(raw.get(key) == value for key, value in recovery_identity.items())
+                            or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref):
+                        raise LeaseAttestationRefusal("scope_lease_mismatch", existing=True)
+                    if published != scope.observed_head_sha.lower():
+                        raise RuntimeError("retained PR repair publication does not match the scoped head")
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
+        # A recovery wake can repeat an existing scope. Do not rotate its lease
+        # identity out from under another active turn's follow-on tools.
+        if remediation and paths:
+            current_path = getattr(getattr(review_state, "checkout_lease", None), "path", None)
+            active = {path.resolve() for path in active_pr_checkout_lease_paths()}
+            if active.intersection(paths) - {current_path}:
+                raise RuntimeError("live PR checkout lease is attached to another turn")
         # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
         # before draft disposition or rebind can change the evidence.
         if (
-            len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
+            not retained_repairs and len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
             and _reclaim_clean_retained_candidate(
                 foreign_leases[0], scope, runner=runner, review_state=review_state,
                 attest_resume=attest_resume, ttl=ttl,
@@ -4303,6 +4391,7 @@ def acquire_pr_checkout_lease(
             _dispose_prior_turn_draft(
                 _lease_from_recorded_metadata(path, root), scope, runner,
                 review_state.checkout_recovery_notices if review_state else None,
+                retained_head=retained_repairs[path].head_sha if path in retained_repairs else None,
             )
         candidates = [
             (path, _retained_candidate_head(
@@ -4314,8 +4403,6 @@ def acquire_pr_checkout_lease(
         foreign_by_path = {lease.path: lease for lease in foreign_leases}
         rebound_candidates: dict[Path, PRCheckoutLease] = {}
         if foreign_leases:
-            from .scheduler import active_pr_checkout_lease_paths
-
             active_paths = {
                 path.resolve(strict=False) for path in active_pr_checkout_lease_paths()
             }
@@ -4349,6 +4436,7 @@ def acquire_pr_checkout_lease(
             stale = [
                 lease for lease in foreign_leases
                 if observed_head is not None and lease.head_sha.lower() != observed_head
+                and lease.path not in retained_repairs
                 and not classified.get(lease.path, ("", False))[1]
             ]
             retained: list[tuple[Path, str]] = []
@@ -4420,16 +4508,16 @@ def acquire_pr_checkout_lease(
                 else:
                     foreign_candidates.append((lease.path, head))
 
-        # Classify before _recover or _rebind writes a new expiry. A checkout
-        # on a different base cannot attest even if its recorded lineage is clean.
+        # Classify before _recover or _rebind writes a new expiry. Recorded
+        # handoffs keep their verified lineage base and are tested at rebind.
         for path, _head in tuple(candidates):
             existing = _lease_from_recorded_metadata(path, root)
             if interrupted_pr_checkout(existing, scope, runner=runner) is not None:
                 continue
-            if _reclaim_changed_base_candidate(
+            if (path not in retained_repairs and _reclaim_changed_base_candidate(
                 existing, scope, _head, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
-            ) or _discard_divergent_candidate(
+            )) or _discard_divergent_candidate(
                 existing, scope, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
             ):
@@ -4497,6 +4585,7 @@ def acquire_pr_checkout_lease(
                     review_state=review_state,
                     runner=runner,
                     attest_resume=attest_resume,
+                    retained_repair=chosen_path in retained_repairs,
                 )
             else:
                 lease = _recover_pr_checkout_lease_unlocked(
@@ -4532,7 +4621,15 @@ def acquire_pr_checkout_lease(
         )
         _report_lease_acquired(lease, acquisition="recovery" if restored else "fresh", runner=runner)
         return lease, restored
-    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal):
+    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
+        repair_bundles = {}
+        for path, retained in retained_repairs.items():
+            if path.is_dir():
+                try:
+                    repair_bundles[path] = _snapshot_refused_repair(retained, runner=runner)
+                except (OSError, RuntimeError, ValueError):
+                    # A live checkout or failed snapshot still retains its work.
+                    continue
         if review_state is not None:
             # Keep a host-derived diagnosis even when pre-turn checkout consumed
             # its one-shot grant and tentative attachment has been revoked.
@@ -4551,19 +4648,30 @@ def acquire_pr_checkout_lease(
                                     "retained checkout head unavailable")
                     except (OSError, RuntimeError):
                         head += " (recorded; inspection unavailable)"
+                    bundle = repair_bundles.get(path)
+                    bundle_id = f"{path.name}-{retained.recovery_id}"
+                    recovery = f"mimir cultivate pr-lease recovery restore {bundle_id}"
                     review_state.checkout_recovery_notices.append({
                         "reason": "retained_lease_requires_recovery",
+                        "bundle_id": bundle_id,
+                        "recovery": recovery,
                         "message": (
                             f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
                             f"local HEAD {head}, expires {retained.expires_at.isoformat()}, "
-                            f"checkout {path}. Operator action required: stop any owning turn/job; "
-                            "preserve the checkout and inspect "
-                            "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
-                            "or rebuild on the live base."
+                            f"checkout {path}. Operator action required: "
+                            + (f"bundle {bundle_id} is available; run `{recovery}` under matching PR authority."
+                               if bundle else f"keep the checkout until bundle {bundle_id} is reclaimed; "
+                               f"then run `{recovery}` under matching PR authority.")
                         ),
                     })
                 except (OSError, RuntimeError, ValueError):
                     continue
+        elif repair_bundles:
+            commands = ", ".join(
+                f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
+                for bundle in repair_bundles.values()
+            )
+            exc.args = (f"{exc}; operator action required: {commands}",)
         raise
     finally:
         if not borrowed:
@@ -4892,6 +5000,13 @@ class GitRefusal(RuntimeError):
 
 
 BASE_ADVANCED_SINCE_EVENT = "base_advanced_since_event"
+BASE_MERGE_LIMIT_EVENT = "repo_merge_base_limit"
+_MAX_BASE_MERGE_ADVANCES = 3
+_REMERGE_TEST_GUIDANCE = (
+    "Run focused repo_test checks for the paths changed by this turn, including any "
+    "conflict-resolved paths, at the new HEAD before retrying repo_push. "
+    "PR CI supplies full-suite evidence for a clean re-merge."
+)
 
 
 def _redact_git_output(text: str) -> str:
@@ -4994,6 +5109,7 @@ class _ConflictMerge:
     base: str
     pr_paths: frozenset[str]
     conflicted_paths: frozenset[str]
+    full_test_required: bool = True
 
 
 @dataclass(frozen=True)
@@ -6063,13 +6179,13 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
-    def _fetch_bound_base(self, *, for_merge: bool = False) -> str:
-        """Fetch immutable authority, refusing a branch that moved since the event."""
-        bound = self._scope.observed_base_sha.lower()
+    def _fetch_base_commit(
+        self, bound: str, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> None:
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, bound,
-        ), network=True)
+        ), network=True, env=env, sensitive_values=sensitive_values)
         fetched = self._command((
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
@@ -6079,6 +6195,11 @@ class RepoGitTools:
                 f"expected bound base {bound}; fetched {fetched}; "
                 "operator action required: repair Git transport/repository integrity",
             )
+
+    def _fetch_bound_base(self) -> str:
+        """Fetch immutable authority for an exact-bound rebase."""
+        bound = self._scope.observed_base_sha.lower()
+        self._fetch_base_commit(bound)
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
@@ -6087,16 +6208,6 @@ class RepoGitTools:
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
         if current != bound:
-            if for_merge:
-                ancestry = self._raw(("merge-base", "--is-ancestor", bound, current))
-                if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
-                    raise GitRefusal("unverified_base", "could not verify the base advance")
-                if ancestry.returncode == 1:
-                    raise GitRefusal(
-                        "base_history_rewritten",
-                        f"declared base history was rewritten: bound base {bound}; current base {current}",
-                    )
-                self._record_base_advanced_merge_refusal(bound)
             raise GitRefusal(
                 BASE_ADVANCED_SINCE_EVENT,
                 f"declared base changed since event: bound base {bound}; current base {current}; "
@@ -6105,12 +6216,46 @@ class RepoGitTools:
         # Never return FETCH_HEAD or a mutable remote-tracking ref.
         return bound
 
-    def _record_base_advanced_merge_refusal(self, bound: str) -> None:
+    def _base_is_ancestor(self, older: str, newer: str) -> bool:
+        ancestry = self._raw(("merge-base", "--is-ancestor", older, newer))
+        if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
+            raise GitRefusal("unverified_base", f"could not verify base ancestry: {older} -> {newer}")
+        return ancestry.returncode == 0
+
+    def _fetch_merge_base(
+        self, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> str:
+        """Resolve the exact canonical ref and verify immutable objects before merging."""
+        bound = self._scope.observed_base_sha.lower()
+        previous = self._state.verified_merge_base or bound
+        origin = self._scope.canonical_origin
+        ref = f"refs/heads/{self._scope.base_ref}"
+        try:
+            self._fetch_base_commit(bound, env=env, sensitive_values=sensitive_values)
+            tip = self._command(
+                ("ls-remote", "--refs", origin, ref), network=True, env=env, sensitive_values=sensitive_values,
+            ).stdout
+            current, _, advertised_ref = tip.rstrip("\n").partition("\t")
+            if not _SHA_RE.fullmatch(current) or advertised_ref != ref:
+                raise GitRefusal("unverified_base", f"canonical origin did not advertise an exact tip for {ref}")
+            current = current.lower()
+            if current != bound:
+                self._fetch_base_commit(current, env=env, sensitive_values=sensitive_values)
+            if current != previous and not self._base_is_ancestor(previous, current):
+                raise GitRefusal(
+                    "base_history_rewritten",
+                    f"declared base history was rewritten: bound base {previous}; current base {current}",
+                )
+        except GitRefusal as exc:
+            if exc.code in {"unverified_base", "base_history_rewritten"}:
+                raise
+            raise GitRefusal("unverified_base", f"could not verify {ref} from canonical origin: {exc}") from exc
+        object.__setattr__(self._state, "verified_merge_base", current)
+        return current
+
+    def _record_base_merge_limit(self, current: str) -> None:
         from mimir._context import get_current_turn
 
-        turn = get_current_turn()
-        if turn is None or turn.trigger != "poller" or turn.channel_id != "poller:github-activity":
-            return
         scope = self._scope
         lease = self._state.checkout_lease
         if lease.head_sha == self._expected_head != scope.observed_head_sha and (
@@ -6126,9 +6271,17 @@ class RepoGitTools:
                     "candidate_retention_failed", "could not retain the unpublished merge candidate",
                 ) from exc
             object.__setattr__(lease, "explicit_restore_head", retained.explicit_restore_head)
+        log.warning(
+            "Base re-merge limit reached for %s#%s at %s; %s",
+            scope.canonical_repo, scope.pr_number, current, self._stranded_work_message(),
+        )
+        turn = get_current_turn()
+        if (turn is None or turn.trigger not in {"poller", "repo_test_complete"}
+                or turn.channel_id != "poller:github-activity"):
+            return
         # The framework includes these server-side records in the terminal
         # outcome even if the turn posted a comment and was charged.
-        turn.hard_boundary_denials.append({
+        refusal = {
             "tool": "repo_merge",
             "boundary": "repo_merge_base_binding",
             "reason": BASE_ADVANCED_SINCE_EVENT,
@@ -6136,9 +6289,110 @@ class RepoGitTools:
             "number": str(scope.pr_number),
             "head_sha": scope.observed_head_sha,
             "base_ref": scope.base_ref,
-            "base_sha": bound,
+            "base_sha": scope.observed_base_sha.lower(),
             "author": scope.pull_request_author or scope.principal,
-        })
+        }
+        if refusal in turn.hard_boundary_denials:
+            return
+        turn.hard_boundary_denials.append(refusal)
+        if turn.trigger == "repo_test_complete":
+            # Completion turns have no poller item in their terminal outcome.
+            # The cap has already made this repair ineligible to publish.
+            from mimir.event_logger import log_event_sync
+
+            ifc = getattr(self._auth_context, "ifc_state", None)
+            item = {
+                "repo": refusal["repo"], "number": scope.pr_number, "head_sha": refusal["head_sha"],
+                "base_ref": refusal["base_ref"], "base_sha": refusal["base_sha"], "author": refusal["author"],
+            }
+            trust = getattr(ifc, "pr_checkout_author_trust", {}).get(scope.scope_id)
+            if type(trust) is bool:
+                item["pr_author_is_trusted"] = trust
+            log_event_sync(
+                BASE_MERGE_LIMIT_EVENT, turn_id=turn.turn_id, channel_id=turn.channel_id,
+                items=[item], hard_refusals=[refusal], current_base=current,
+            )
+
+    def _merge_verified_base(self, base: str, *, for_publish: bool = False) -> GitProcessResult:
+        if self._has_in_progress_merge_or_rebase():
+            raise GitRefusal("merge_in_progress", "finish the in-progress operation before merging the base")
+        previous = self._expected_head
+        contains_base = self._base_is_ancestor(base, previous)
+        advanced = base != self._scope.observed_base_sha.lower()
+        if advanced and not contains_base:
+            if self._state.base_merge_advances >= _MAX_BASE_MERGE_ADVANCES:
+                self._record_base_merge_limit(base)
+                raise GitRefusal(
+                    "base_merge_limit_reached",
+                    f"base moved to {base} after {_MAX_BASE_MERGE_ADVANCES} advance attempts; "
+                    f"{self._stranded_work_message()}; resume on the next eligible turn",
+                )
+            object.__setattr__(self._state, "base_merge_advances", self._state.base_merge_advances + 1)
+        _refresh_lease_index(self)
+        conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
+        prior_proof = self._state.conflict_merge
+        untested_conflict = (
+            isinstance(prior_proof, _ConflictMerge) and prior_proof.full_test_required
+            and self._state.full_tested_head != previous
+        )
+        pr_paths = frozenset()
+        if conflict_resolution:
+            merge_base = self._command((
+                "merge-base", self._scope.observed_head_sha, base,
+            )).stdout.strip()
+            pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
+        receipt = self._interruption_receipt("merge", base)
+        if not contains_base and (advanced or for_publish):
+            object.__setattr__(self._state, "remerge_needs_test", True)
+        try:
+            result = self._command(("merge", "--no-ff", "--no-edit", "--", base), identity=True)
+        except GitRefusal as exc:
+            if receipt is not None and self._has_in_progress_merge_or_rebase():
+                object.__setattr__(self._state, "interrupted_operation", receipt)
+            unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
+            if unmerged:
+                if self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != base:
+                    raise GitRefusal("unverified_base", "conflict target differs from the verified base") from exc
+                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                    previous, base, pr_paths, frozenset(unmerged),
+                ))
+            if self._state.interrupted_operation is not None or unmerged:
+                self._persist_interruption()
+            if not unmerged:
+                raise
+            paths = ", ".join(repr(path) for path in sorted(unmerged))
+            raise GitRefusal(
+                "merge_conflict",
+                f"merge conflict in unmerged path(s): {paths}; inspect with repo_unmerged, "
+                "resolve and commit in this turn, or use repo_merge_abort if resolution "
+                "is unsafe. "
+                + ("Run the configured full suite for the conflict resolution. " if conflict_resolution else "")
+                + f"{_REMERGE_TEST_GUIDANCE} Git output: {exc}",
+            ) from exc
+
+        if not contains_base:
+            self._refresh_expected_head()
+        self._record_local_head(previous, verified_base=base)
+        # A recovered or rebased candidate may contain base but not the scoped
+        # published head. Incorporate it to keep the new merge publishable.
+        previous = self._expected_head
+        missing_published_head = not self._base_is_ancestor(self._scope.observed_head_sha, previous)
+        if missing_published_head:
+            publication_merge = self._command(
+                ("merge", "--no-edit", "--", self._scope.observed_head_sha), identity=True,
+            )
+            self._refresh_expected_head()
+            self._record_local_head(previous)
+            result = GitProcessResult(
+                0, result.stdout + publication_merge.stdout, result.stderr + publication_merge.stderr,
+            )
+        if conflict_resolution and (not contains_base or missing_published_head or prior_proof is None):
+            object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                self._scope.observed_head_sha, base, pr_paths, frozenset(),
+                full_test_required=untested_conflict or not (advanced or for_publish),
+            ))
+            self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+        return result
 
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
@@ -6302,6 +6556,17 @@ class RepoGitTools:
                 not self._retained and self._scope.event_type == "pr_mergeability_conflicting"
             )
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
+            receipt = self._state.interrupted_operation if self._state is not None else None
+            # Only an admitted base merge (same-turn or recovered) can advance
+            # the lineage exemption, after its resolution commits successfully.
+            verified_base = (
+                recovery.target if recovery is not None and recovery.kind == "merge"
+                else receipt.target if receipt is not None and receipt.kind == "merge" else None
+            )
+            if verified_base is not None and (
+                self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != verified_base
+            ):
+                raise GitRefusal("unverified_base", "merge target differs from the verified base")
             allowed_paths = set(paths) | self._merge_commit_paths()
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
@@ -6319,7 +6584,10 @@ class RepoGitTools:
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
                 "--no-renames",
             )).stdout.split("\x00")))
-            if (not staged_after and not conflict_resolution) or not staged_after.issubset(allowed_paths):
+            if (
+                (not staged_after and not conflict_resolution and verified_base is None)
+                or not staged_after.issubset(allowed_paths)
+            ):
                 raise GitRefusal(
                     "dirty_out_of_scope",
                     "staged paths do not match the explicit commit scope: "
@@ -6327,13 +6595,6 @@ class RepoGitTools:
                     "include them in `paths`, or unstage them",
                 )
             previous = self._expected_head
-            receipt = self._state.interrupted_operation if self._state is not None else None
-            # Only an admitted base merge (same-turn or recovered) can advance
-            # the lineage exemption, after its resolution commits successfully.
-            verified_base = (
-                recovery.target if recovery is not None and recovery.kind == "merge"
-                else receipt.target if receipt is not None and receipt.kind == "merge" else None
-            )
             result = self._command(("commit", "-m", message), identity=True)
             self._refresh_expected_head()
             self._record_local_head(previous, verified_base=verified_base)
@@ -6346,75 +6607,7 @@ class RepoGitTools:
                     self._persist_interruption()
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
-            _refresh_lease_index(self)
-            bound_base = self._fetch_bound_base(for_merge=True)
-            previous = self._expected_head
-            conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
-            object.__setattr__(self._state, "conflict_merge", None)
-            pr_paths = frozenset()
-            if conflict_resolution:
-                merge_base = self._command((
-                    "merge-base", self._scope.observed_head_sha, bound_base,
-                )).stdout.strip()
-                pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
-            receipt = self._interruption_receipt("merge", bound_base)
-            try:
-                result = self._command(
-                    ("merge", "--no-edit", "--", bound_base),
-                    identity=True,
-                )
-                # A recovered candidate may already contain base but not the
-                # published PR head. Merge that immutable head too: recovery
-                # must offer a fast-forward path without granting rewrite authority.
-                self._refresh_expected_head()
-                # Bound-base verification is independent of rewrite authority:
-                # merge-only events must refresh stale resumed lease metadata too.
-                self._record_local_head(previous, verified_base=bound_base)
-                previous = self._expected_head
-                # This second merge is not onto the scoped base; it cannot
-                # receive interrupted-base recovery authority.
-                receipt = None
-                publication_merge = self._command(
-                    ("merge", "--no-edit", "--", self._scope.observed_head_sha),
-                    identity=True,
-                )
-                result = GitProcessResult(
-                    0, result.stdout + publication_merge.stdout,
-                    result.stderr + publication_merge.stderr,
-                )
-            except GitRefusal as exc:
-                if receipt is not None and self._has_in_progress_merge_or_rebase():
-                    object.__setattr__(self._state, "interrupted_operation", receipt)
-                unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
-                if unmerged and self._command((
-                    "rev-parse", "--verify", "MERGE_HEAD",
-                )).stdout.strip() == bound_base:
-                    object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                        previous, bound_base, pr_paths, frozenset(unmerged),
-                    ))
-                if self._state.interrupted_operation is not None or self._state.conflict_merge is not None:
-                    # Persist the exact receipt and conflict paths before the
-                    # conflict result can be observed by the next tool call.
-                    self._persist_interruption()
-                if not unmerged:
-                    raise
-                paths = ", ".join(repr(path) for path in sorted(unmerged))
-                raise GitRefusal(
-                    "merge_conflict",
-                    f"merge conflict in unmerged path(s): {paths}; inspect the unmerged "
-                    f"index with repo_unmerged, or abort the merge with repo_merge_abort; "
-                    f"Git output: {exc}",
-                ) from exc
-            self._refresh_expected_head()
-            self._record_local_head(previous)
-            if conflict_resolution:
-                # No per-path entries are needed for a clean merge, but retain
-                # the typed path boundary and the exact-head full-suite gate.
-                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                    self._scope.observed_head_sha, bound_base,
-                    pr_paths, frozenset(),
-                ))
-                self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+            result = self._merge_verified_base(self._fetch_merge_base())
         elif isinstance(operation, GitMergeAbort):
             self._require("repo_merge_abort", RepoPRAction.WRITE)
             _refresh_lease_index(self)
@@ -6511,14 +6704,14 @@ class RepoGitTools:
                         "conflict push refused until the resulting commit names the preserved "
                         "base/head properties and verification for each",
                     )
-                if self._state.full_tested_head != self._expected_head:
+                proof = self._state.conflict_merge
+                if not isinstance(proof, _ConflictMerge):
+                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
+                if proof.full_test_required and self._state.full_tested_head != self._expected_head:
                     raise GitRefusal(
                         "full_test_required",
                         "conflict push requires every configured full suite leg at clean HEAD",
                     )
-                proof = self._state.conflict_merge
-                if not isinstance(proof, _ConflictMerge):
-                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
                 outside = self._changed_paths(proof.base, self._expected_head) - proof.pr_paths
                 if outside:
                     raise GitRefusal(
@@ -6557,6 +6750,22 @@ class RepoGitTools:
                     raise GitRefusal(
                         "stale_scope", self._stranded_work_message(),
                     )
+                current_base = self._fetch_merge_base(env=auth_env, sensitive_values=sensitive_values)
+                if not self._base_is_ancestor(current_base, self._expected_head):
+                    self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+                    merged = self._merge_verified_base(current_base, for_publish=True)
+                    return GitOperationResult(
+                        False, "base_remerged", merged.stdout,
+                        f"Merged verified base {current_base} at local HEAD {self._expected_head}; "
+                        f"the PR head was not pushed. {_REMERGE_TEST_GUIDANCE}",
+                    )
+                if (
+                    self._state.remerge_needs_test
+                    and self._expected_head not in {
+                        self._state.remerge_tested_head, self._state.full_tested_head,
+                    }
+                ):
+                    return GitOperationResult(False, "base_remerge_tests_required", stderr=_REMERGE_TEST_GUIDANCE)
                 push_args = ["push", "--porcelain"]
                 if rewritten_history or self._scope.event_type == "pr_mergeability_conflicting":
                     push_args.append(
@@ -6621,6 +6830,7 @@ class RepoGitTools:
                 # stay fixed; do not cache these objects as immutable head snapshots.
                 object.__setattr__(lease, "head_sha", self._expected_head)
                 object.__setattr__(self._scope, "observed_head_sha", self._expected_head)
+                object.__setattr__(self._state, "remerge_needs_test", False)
                 _record_verified_push(
                     self._scope, previous_head, self._expected_head,
                     fast_forward=not rewritten_history,
@@ -6990,6 +7200,7 @@ class ProjectTestResult:
     failed_leg: str | None = None
     legs: tuple[dict[str, object], ...] = ()
     full_suite_evidence: bool = False
+    remerge_test_evidence: bool = False
     setup: tuple[dict[str, object], ...] = ()
     failed_setup: str | None = None
     signal: str | None = None
@@ -8346,7 +8557,7 @@ class RepoProjectTests:
         conflict_resolution = not retained and scope.event_type == "pr_mergeability_conflicting"
         tested_head = self._state.git_expected_head if not retained else None
         clean_snapshot = (
-            not conflict_resolution
+            (retained or not (conflict_resolution or self._state.remerge_needs_test))
             or (
                 git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
                 and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
@@ -8497,6 +8708,8 @@ class RepoProjectTests:
                     execution_started=True, fixed_message=True,
                 )
             self._state.record_full_test(prepared.scope.scope_id, head)
+        if record_evidence and result.remerge_test_evidence:
+            self._state.record_remerge_test(prepared.scope.scope_id, prepared.tested_head)
         return result
 
     async def close_prepared(
@@ -8930,18 +9143,23 @@ class RepoProjectTests:
             )
             and all(_test_step_passed(summary) for summary in summaries)
         )
-        conflict_snapshot_matches = (
-            not prepared.conflict_resolution
+        remerge_needs_test = not retained and self._state.remerge_needs_test
+        snapshot_matches = (
+            not (prepared.conflict_resolution or remerge_needs_test)
             or _conflict_test_snapshot_matches(prepared, self._state, strict=record_evidence)
         )
         full_suite_evidence = (
             not retained and not selectors and prepared.is_default
-            and all_legs_passed and conflict_snapshot_matches
+            and all_legs_passed and snapshot_matches
         )
         return ProjectTestResult(
             True, "tests_passed", 0, stdout, stderr,
             **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
+            remerge_test_evidence=(
+                remerge_needs_test and (bool(selectors) or not prepared.is_default)
+                and all_legs_passed and snapshot_matches
+            ),
         )
 
 # Model-facing repository tools
@@ -9564,7 +9782,11 @@ def checkout_scoped_pr(
             # The host consumes the existing generic admission reason; opaque
             # provider details carry the structured draft signal to the model.
             "reason": "checkout_state_mismatch",
-            "details": exc.signal,
+            "details": {
+                **exc.signal,
+                **({"retained_leases": state.checkout_recovery_notices}
+                   if state.checkout_recovery_notices else {}),
+            },
         }
     except LeaseAttestationRefusal as exc:
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
@@ -10124,9 +10346,12 @@ async def _queue_repo_test_locked(
                 registry.save(job, result=result)
             if retry is not None:
                 object.__setattr__(state, "_repo_test_retry", retry)
-            if publishable:
+            if publishable or (result["ok"] and result["remerge_test_evidence"]):
                 try:
-                    state.record_full_test(scope.scope_id, head)
+                    if publishable:
+                        state.record_full_test(scope.scope_id, head)
+                    if result["remerge_test_evidence"]:
+                        state.record_remerge_test(scope.scope_id, head)
                 except ValueError:
                     # Test completion is still useful after a checkout grant
                     # expires, but cannot renew that grant or satisfy its gate.
@@ -11512,19 +11737,19 @@ def repo_merge(
 ) -> dict[str, Any]:
     """The default way to update a PR branch with its base in every PR-remediation scope.
 
-    Merge the immutable observed base into the bound checkout. If it merges
-    cleanly, the merge commit already exists; next call repo_push.
+    Call immediately after repo_checkout, before working on reviews or CI.
+    Merges the current tip from canonical origin after verifying descent from
+    the scoped base. If clean, the merge commit already exists.
     On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing
     only paths you resolved or edited (Git's merge-staged paths are included
-    by the server), then repo_push.
-    A pr_mergeability_conflicting scope additionally requires per-path
-    repo_commit conflict_evidence. Run repo_test with no selectors; every configured
-    leg of the default suite must pass at the merge commit before pushing.
-    After push, comment on each resolution
-    and re-request review. Never rebase a conflicting scope.
-    If the base advanced since the event, base_advanced_since_event names both
-    SHAs. Leave the checkout for the next fresh scope; do not merge an unbound
-    revision or restart from the published head.
+    by the server). Run focused tests for changed and conflict-resolved paths
+    before repo_push.
+    In pr_mergeability_conflicting, provide per-path repo_commit conflict_evidence
+    for conflicts. Run repo_test with no selectors after resolving them; every
+    configured leg of the default suite must pass at the merge commit.
+    After push, comment on each resolution and re-request review. Never rebase
+    a conflicting scope.
+    base_merge_limit_reached means local work is retained for a later turn.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 
@@ -11555,8 +11780,7 @@ def repo_rebase(
     _HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):
     `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
-    Merge-only maintenance verifies the event's exact base independently of
-    history-rewrite authority; a moved base requires a fresh event.
+    Exact-bound maintenance rebases still require a fresh event if the base moves.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
@@ -11595,7 +11819,13 @@ def repo_push(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Push HEAD to the one destination ref in the immutable PR scope."""
+    """Publish HEAD to the scope's one PR branch after checking the verified live base.
+
+    On base_remerged, nothing was pushed: run focused tests for this turn's changed
+    paths and any conflict-resolved paths, then retry repo_push in the same repair.
+    On merge_conflict, resolve and commit it in the active checkout before testing
+    and retrying. A clean re-merge does not require a local full suite.
+    """
     return _execute(runtime, repository, pull_request, GitPush())
 
 
