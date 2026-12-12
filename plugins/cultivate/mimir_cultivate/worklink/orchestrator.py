@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -45,7 +46,6 @@ from .backends import (
 from .backends.opencode import OpenCodeBackend
 from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
-    ComputeLaunchError,
     ComputeBackend,
     ComputeResult,
     LaunchHandle,
@@ -60,7 +60,19 @@ from .claims import (
     claim_records_from_comments,
 )
 from .control import operator_stop_requested
-from .autonomy import chainlink_bin, current_agent_id
+from .autonomy import (
+    ClaimAdmissionUncommitted, acquire_ordinary_ci_slot, chainlink_bin, claim_ordinary_issue,
+    commit_ordinary_worker, current_agent_id, mark_ordinary_launch, reconcile_ordinary_admission,
+    record_ordinary_launch_quiescence, retire_ordinary_admission, start_ordinary_ci_repair,
+)
+from .pr_ownership import (
+    begin_leaf_publication, bind_leaf_publication, cancel_issue_waiter, claim_identity, claim_lock_identity,
+    discard_unstarted_leaf_open,
+    finish_leaf_publication, is_protected_leaf, leaf_ci_recoveries, leaf_open_recovery, leaf_provider_open_lock,
+    mark_leaf_open_marker_retired,
+    read_leaf_ci_terminal, read_pr_ledger, record_leaf_ci_terminal, retire_leaf_ci, retire_leaf_open_marker,
+    set_leaf_open_stage,
+)
 from .evidence import (
     _gate_tmp_directory,
     _configured_gate_tmp_root,
@@ -593,6 +605,7 @@ class _TerminalClaimRelease:
     confirmed: bool = False
     retain_for_recovery: bool = False
     label_transition_applied: bool = False
+    release_before_launch: Callable[[], bool] | None = None
 
     def __call__(self) -> bool:
         if self.retain_for_recovery:
@@ -601,13 +614,16 @@ class _TerminalClaimRelease:
             return self.confirmed
         self.attempted = True
         try:
-            self.confirmed = _release_issue_and_clear_run_state(
-                self.claims,
-                home=self.home,
-                issue_id=self.issue_id,
-                attempt=self.attempt,
-                trigger_ready_scan=self.trigger_ready_scan,
-            )
+            if self.release_before_launch is not None:
+                self.confirmed = self.release_before_launch()
+            else:
+                self.confirmed = _release_issue_and_clear_run_state(
+                    self.claims,
+                    home=self.home,
+                    issue_id=self.issue_id,
+                    attempt=self.attempt,
+                    trigger_ready_scan=self.trigger_ready_scan,
+                )
         except Exception:
             self.confirmed = False
         if not self.confirmed:
@@ -1222,10 +1238,22 @@ class WorklinkRunner:
         with factory_issue_resource_lock(self.home, issue_id) as acquired:
             if not acquired:
                 return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
-            result = await self._run_under_issue_lock(
-                issue_id, backend_name=backend_name, dry_run=dry_run,
-                test_command=test_command, base_branch=base_branch, autonomous=autonomous,
-            )
+            keep_waiter = False
+            try:
+                result = await self._run_under_issue_lock(
+                    issue_id, backend_name=backend_name, dry_run=dry_run,
+                    test_command=test_command, base_branch=base_branch, autonomous=autonomous,
+                )
+                keep_waiter = result.reason in {
+                    "worklink_admission_wait", "claim_contention_deferred", "protected_admission_deferred",
+                    "protected_admission_recovery_required",
+                }
+            except ClaimAdmissionUncommitted:
+                keep_waiter = True
+                raise
+            finally:
+                if autonomous and not dry_run and not keep_waiter:
+                    cancel_issue_waiter(self.home, issue_id)
         # Admission can run under reconciliation's claim lock. No attempt
         # ended on refusal; sweeping here would wait on that same lock.
         if not dry_run and result.attempt is not None:
@@ -1254,9 +1282,17 @@ class WorklinkRunner:
         autonomous: bool = False,
     ) -> WorklinkRunResult:
         incident_owner = self._begin_incident_invocation(autonomous)
+        if not dry_run:
+            recovered = self._recover_leaf_admission(issue_id)
+            if recovered is not None:
+                return recovered
+            recovered = self._recover_leaf_open(issue_id)
+            if recovered is not None:
+                return recovered
         if autonomous and not dry_run:
             admission_reason = _autonomous_leaf_block_reason(self.home, issue_id)
             if admission_reason:
+                cancel_issue_waiter(self.home, issue_id)
                 _log_event(
                     "worklink_autonomous_refused",
                     issue_id=issue_id,
@@ -1272,6 +1308,7 @@ class WorklinkRunner:
         except LeafValidationError as exc:
             if not dry_run:
                 if autonomous:
+                    cancel_issue_waiter(self.home, issue.issue_id)
                     admission_reason = _autonomous_leaf_block_reason(
                         self.home, issue.issue_id
                     )
@@ -1362,6 +1399,7 @@ class WorklinkRunner:
                 self.home, issue.issue_id
             )
             if admission_reason:
+                cancel_issue_waiter(self.home, issue.issue_id)
                 _log_event(
                     "worklink_autonomous_refused",
                     issue_id=issue.issue_id,
@@ -1379,6 +1417,7 @@ class WorklinkRunner:
         if autonomous:
             allowed, reason = config.autonomous_compute_allowed(compute.name, compute.capabilities())
             if not allowed:
+                cancel_issue_waiter(self.home, issue.issue_id)
                 _log_event(
                     "worklink_autonomous_refused",
                     issue_id=issue.issue_id,
@@ -1417,10 +1456,8 @@ class WorklinkRunner:
         # not use stale comments and collide with prior attempt-scoped branches.
         issue = ChainlinkIssueReader(chainlink_bin=self.chainlink_bin, runner=runner).read(issue_id)
         predicted_attempt = claims.next_attempt(issue.comments)
-        claiming_state_written = False
 
-        def record_claiming() -> None:
-            nonlocal claiming_state_written
+        def prepare_claiming() -> WorklinkRunState:
             if autonomous:
                 reason = _autonomous_leaf_block_reason(
                     self.home, issue.issue_id
@@ -1428,6 +1465,9 @@ class WorklinkRunner:
                 if reason:
                     raise _AutonomousAdmissionRefused(reason)
             existing = load_run_state(self.home, issue.issue_id)
+            pointer = run_state_path(self.home, issue.issue_id)
+            if pointer.is_symlink() or (existing is None and pointer.exists()):
+                raise WorklinkError("retained Worklink run pointer is unreadable")
             if existing is not None:
                 if autonomous:
                     raise _AutonomousAdmissionRefused(
@@ -1443,52 +1483,47 @@ class WorklinkRunner:
                         "contained worker retirement is unverified; retain recovery "
                         "state before admitting a fresh attempt"
                     )
-            save_run_state(
-                self.home,
-                WorklinkRunState(
-                    issue_id=issue.issue_id,
-                    attempt=predicted_attempt,
-                    backend=selected_name,
-                    compute_name=compute.name,
-                    handle_substrate="controller",
-                    handle_identifier=str(os.getpid()),
-                    branch="",
-                    base_ref=base,
-                    local_base=base,
-                    repo=str(self.repo),
-                    repo_url=repo_url,
-                    test_command=test_cmd,
-                    started_at=datetime.now(UTC).isoformat(),
-                    process_start_ticks=process_start_ticks(os.getpid()),
-                    phase="claiming",
-                ),
+            return WorklinkRunState(
+                issue_id=issue.issue_id,
+                attempt=predicted_attempt,
+                backend=selected_name,
+                # The historical local-process reaper cannot retire a
+                # controller admission based on the controller PID dying.
+                compute_name="controller",
+                handle_substrate="controller",
+                handle_identifier=str(os.getpid()),
+                branch="",
+                base_ref=base,
+                local_base=base,
+                repo=str(self.repo),
+                repo_url=repo_url,
+                test_command=test_cmd,
+                started_at=datetime.now(UTC).isoformat(),
+                process_start_ticks=process_start_ticks(os.getpid()),
+                phase="claiming",
             )
-            claiming_state_written = True
 
         try:
-            claim = claims.claim_issue(
+            claim = claim_ordinary_issue(
+                self.home, claims,
                 issue.issue_id,
                 issue.comments,
                 labels=issue.labels,
                 issue_title=issue.title,
-                max_active_locks=config.defaults.max_concurrent if autonomous else None,
-                exclude_active_label=WORKLINK_EPIC_LABEL,
-                before_claim=record_claiming,
+                cap=config.defaults.max_concurrent if autonomous else None,
+                before_claim=prepare_claiming,
             )
         except _AutonomousAdmissionRefused as exc:
+            cancel_issue_waiter(self.home, issue.issue_id)
             return WorklinkRunResult(issue.issue_id, None, "refused", reason=str(exc))
-        except Exception:
-            if claiming_state_written:
-                clear_run_state(self.home, issue.issue_id)
-            raise
+        except ClaimAdmissionUncommitted:
+            # Do not turn an unsettled tracker claim into an ordinary failed
+            # worker or clear the pointer needed by exact admission recovery.
+            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
         if claim.attempts_exhausted:
-            if claiming_state_written:
-                clear_run_state(self.home, issue.issue_id)
             _log_event("worklink_attempts_exhausted", issue_id=issue.issue_id)
             return WorklinkRunResult(issue.issue_id, None, "blocked", reason="attempts_exhausted")
         if not claim.claimed or claim.record is None:
-            if claiming_state_written:
-                clear_run_state(self.home, issue.issue_id)
             if claim.reason == "claim_contention_deferred":
                 return self._defer_leaf_claim(issue.issue_id, claim, autonomous=autonomous)
             _log_event(
@@ -1504,12 +1539,21 @@ class WorklinkRunner:
         from .dispatch_failures import clear_claim_contention_deferrals, dispatch_failure_state_dir
 
         clear_claim_contention_deferrals(dispatch_failure_state_dir(self.home), issue.issue_id)
+
+        def release_before_launch() -> bool:
+            if not retire_ordinary_admission(self.home, claims, record):
+                return False
+            if autonomous:
+                _trigger_ready_scan_after_release(self.home)
+            return True
+
         terminal_release = _TerminalClaimRelease(
             claims,
             home=self.home,
             issue_id=issue.issue_id,
             attempt=record.attempt,
             trigger_ready_scan=autonomous,
+            release_before_launch=release_before_launch,
         )
         _log_event(
             "worklink_claimed",
@@ -1532,6 +1576,7 @@ class WorklinkRunner:
         retain_session = False
         session_handle = None
         builder_timeout = None
+        launch_pending = False
         try:
             from .dispatch_failures import dispatch_failure_state_dir, prior_builder_lease_hold
 
@@ -1652,52 +1697,67 @@ class WorklinkRunner:
                     model=invocation_model,
                     configured_model=spec.backend_config.get("configured_model"),
                 )
+
+            pending_worker: WorklinkRunState | None = None
+
+            def handoff(worker: WorklinkRunState) -> None:
+                nonlocal launch_pending, pending_worker
+                pending_worker = worker
+                commit_ordinary_worker(self.home, claims, record, worker)
+                terminal_release.release_before_launch = None
+                launch_pending = False
+
+            def persist_worker(handle: LaunchHandle, *, first_launch: bool = False) -> None:
+                _persist_run_state(
+                    self.home, issue=issue, attempt=record.attempt, backend_name=selected_name,
+                    compute=compute, handle=handle, lease=lease, repo=self.repo,
+                    repo_url=repo_url, test_command=test_cmd, started_at=started,
+                    test_env=spec.backend_config.get("test_env", {}),
+                    persist=handoff if first_launch else None,
+                )
+
             async def invoke_backend() -> ComputeResult:
-                nonlocal spec, retain_session, session_handle, builder_timeout
-                handle = None
+                nonlocal retain_session, session_handle, builder_timeout, launch_pending
+                from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
+                from .compute import ComputeCleanupError
+
                 try:
-                    try:
-                        handle = await compute.launch(spec)
-                    except BaseException as exc:
-                        from .compute import ComputeCleanupError
-                        if isinstance(exc, ComputeCleanupError):
-                            remember_session(exc.handle, True)
-                        from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
-                        if isinstance(exc, (SessionAdmissionCancelled, SessionAdmissionError)):
-                            recovery = exc.handle
-                            if recovery is None and exc.uncertain:
-                                recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
-                            remember_session(recovery, not exc.quiescent and (exc.uncertain or exc.handle is not None))
-                        raise
-                    retain_session = (execution.retained_state == "opencode_session"
-                                      and handle.opencode_session_id is not None)
-                    if retain_session:
-                        session_handle = handle
-                    # Atomically replace the provisional controller record with
-                    # the real cancellable worker handle immediately after spawn.
-                    try:
-                        _persist_run_state(
-                            self.home,
-                            issue=issue,
-                            attempt=record.attempt,
-                            backend_name=selected_name,
-                            compute=compute,
-                            handle=handle,
-                            lease=lease,
-                            repo=self.repo,
-                            repo_url=repo_url,
-                            test_command=test_cmd,
-                            started_at=started,
-                            test_env=spec.backend_config.get("test_env", {}),
-                        )
-                    except OSError as exc:
-                        _log_event(
-                            "worklink_run_state_persist_failed",
-                            issue_id=issue.issue_id,
-                            error=str(exc),
-                        )
-                        await compute.cancel(handle)
-                        raise
+                    handle = await compute.launch(spec)
+                except ComputeCleanupError as exc:
+                    session_handle, retain_session = exc.handle, True
+                    persist_worker(exc.handle, first_launch=True)
+                    raise
+                except (SessionAdmissionCancelled, SessionAdmissionError) as exc:
+                    recovery = exc.handle
+                    if recovery is None and exc.uncertain and exc.launch_generation is not None:
+                        recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
+                    session_handle = recovery
+                    if exc.quiescent:
+                        record_ordinary_launch_quiescence(self.home, claims, record)
+                        launch_pending = False
+                    elif recovery is not None:
+                        retain_session = True
+                        persist_worker(recovery, first_launch=True)
+                    raise
+                retain_session = (execution.retained_state == "opencode_session"
+                                  and handle.opencode_session_id is not None)
+                if retain_session:
+                    session_handle = handle
+                # Protect the exact acknowledgement before waiting for the worker.
+                try:
+                    persist_worker(handle, first_launch=True)
+                except Exception as exc:
+                    _log_event(
+                        "worklink_run_state_persist_failed",
+                        issue_id=issue.issue_id,
+                        error=str(exc),
+                    )
+                    await compute.cancel(handle)
+                    await compute.cleanup(handle)
+                    record_ordinary_launch_quiescence(self.home, claims, record, worker=pending_worker)
+                    retain_session = launch_pending = False
+                    raise
+                try:
                     observed = await _heartbeat_while(
                         compute.wait(handle, spec.timeout_s),
                         claims=claims,
@@ -1706,40 +1766,42 @@ class WorklinkRunner:
                     builder_timeout = observed.builder_timeout
                     _persist_leaf_retirement(self.home, issue.issue_id, handle, observed)
                     return observed
-                except ComputeLaunchError as exc:
-                    return ComputeResult(
-                        exit_code=-1,
-                        stdout="",
-                        stderr=str(exc),
-                        launch_error=str(exc),
-                    )
                 finally:
-                    if handle is not None:
-                        if retain_session:
-                            try:
-                                await compute.cancel(handle)
-                            except RuntimeError:
-                                terminal_release.retain_for_recovery = True
-                                raise
+                    if retain_session:
                         try:
-                            await compute.cleanup(handle)
+                            await compute.cancel(handle)
                         except RuntimeError:
-                            retain_session = True
-                            session_handle = handle
                             terminal_release.retain_for_recovery = True
                             raise
-                        retain_session = False
+                    try:
+                        await compute.cleanup(handle)
+                    except RuntimeError:
+                        retain_session = True
+                        session_handle = handle
+                        terminal_release.retain_for_recovery = True
+                        raise
+                    retain_session = False
 
             def remember_session(handle: LaunchHandle | None, retained: bool) -> None:
                 nonlocal session_handle, retain_session
                 session_handle, retain_session = handle, retained
                 if handle is not None:
-                    _persist_run_state(
-                        self.home, issue=issue, attempt=record.attempt, backend_name=selected_name,
-                        compute=compute, handle=handle, lease=lease, repo=self.repo,
-                        repo_url=repo_url, test_command=test_cmd, started_at=started,
-                        test_env=spec.backend_config.get("test_env", {}))
+                    persist_worker(handle)
 
+            launch_pending = True
+            try:
+                mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch)
+            except OSError as exc:
+                # The marker may be durable, but this caller has not invoked compute.
+                record_ordinary_launch_quiescence(self.home, claims, record)
+                if reconcile_ordinary_admission(self.home, claims, issue_id) != "settled":
+                    raise ClaimAdmissionUncommitted("unlaunched admission could not be restored") from exc
+                launch_pending = False
+                terminal_release.attempted = terminal_release.confirmed = True
+                preserve_reason = str(exc)
+                if autonomous:
+                    _trigger_ready_scan_after_release(self.home)
+                return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_deferred")
             compute_result = await invoke_backend()
             # Gates (including reruns) can outlast the claim TTL independently
             # of the backend. Keep the claim alive through publication as well.
@@ -1796,6 +1858,11 @@ class WorklinkRunner:
                     )
             return result
         except Exception as exc:
+            if launch_pending:
+                terminal_release.retain_for_recovery = True
+                retain_session = True
+                _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc))
+                return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
             if _exception_incident_handled(exc) or incident_owner.owns_terminal_failure:
                 incident_owner.bind(exc)
                 raise
@@ -1912,6 +1979,8 @@ class WorklinkRunner:
             # No terminal routing occurred. Keep both recovery handles, even
             # when the finally block below requests release after teardown.
             terminal_release.retain_for_recovery = True
+            if launch_pending:
+                retain_session = True
             preserve_reason = f"interrupted: {type(exc).__name__}: {exc}"
             if execution.retained_state == "opencode_session":
                 _write_session_failure(self.home, issue.issue_id, record.attempt, selected_name,
@@ -2519,21 +2588,75 @@ class WorklinkRunner:
             # for the legacy worktree shape, which shares the parent's refs.
             step = "fence"
             try:
-                with _leaf_publication(self.home, issue.issue_id, attempt) as intent:
+                from mimir.access_control import _github_repo_from_remote
+
+                repository = _github_repo_from_remote(spec.repo_url or "")
+                head_repo = _github_repo_from_remote(getattr(publication, "push_url", None) or spec.repo_url or "")
+                if not repository or not head_repo:
+                    raise WorklinkError("cannot bind leaf PR open to a canonical GitHub repository")
+                validation = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
+                recovery_state = WorklinkRunState(
+                    issue_id=issue.issue_id, attempt=attempt, backend=selected_name,
+                    compute_name="local_subprocess", handle_substrate="controller",
+                    handle_identifier=str(os.getpid()), process_start_ticks=process_start_ticks(os.getpid()),
+                    branch=lease.branch, base_ref=lease.base_ref, local_base=lease.local_base or lease.base_ref,
+                    repo=str(self.repo), repo_url=spec.repo_url or "", test_command=test_cmd,
+                    started_at=started.isoformat(), checkout=str(lease.path), phase="ci_wait",
+                    test_env=spec.backend_config.get("test_env", {}),
+                    ci_deadline_at=(datetime.now(UTC) + timedelta(seconds=config.defaults.ci_wait_timeout_s)).isoformat(),
+                )
+                prior_state = load_run_state(self.home, issue.issue_id)
+                retired_run = None
+                if (prior_state is not None and current_session_handle is not None
+                        and (prior_state.issue_id, prior_state.attempt, prior_state.checkout, prior_state.branch)
+                        == (issue.issue_id, attempt, str(lease.path), lease.branch)
+                        and (prior_state.handle_substrate, prior_state.handle_identifier, prior_state.process_start_ticks,
+                             prior_state.shim_pid, prior_state.opencode_session_id, prior_state.launch_generation)
+                        == (current_session_handle.substrate, current_session_handle.identifier,
+                            current_session_handle.process_start_ticks, current_session_handle.shim_pid,
+                            current_session_handle.opencode_session_id, current_session_handle.launch_generation)):
+                    # Finalization only reaches publication after worker cleanup.
+                    retired_run = prior_state.to_json()
+                recovery = {
+                    "state": recovery_state.to_json(), "claim": claim_record.to_comment(),
+                    "evidence": _evidence_json(validation.evidence),
+                    "disposition": {"status": validation.status, "review_ready": validation.review_ready,
+                                    "reasons": list(validation.reasons)},
+                    "publication": publication.recovery_state() if publication is not None else None,
+                    "lock_identity": claim_lock_identity(claims, issue.issue_id),
+                    "previous_run": prior_state.to_json() if prior_state is not None else None,
+                    "retired_run": retired_run,
+                }
+
+                def prepare(intent: _PublicationIntent) -> None:
+                    intent.prepare(self.home, repository, lease.branch, issue.issue_id, attempt,
+                                   head_repo=head_repo, recovery=recovery)
+                    if publication is not None:
+                        publication.preserve_metadata = True
+
+                with _leaf_publication(self.home, issue.issue_id, attempt, prepare=prepare) as intent:
                     step = "push"
+                    # The builder has already been retired. The pending open
+                    # can outlive this controller, not reopen its worker session.
+                    save_run_state(self.home, replace(recovery_state, phase="claiming", ci_deadline_at=None))
                     _git_push(lease.path, lease.branch, runner=runner, publication=publication)
-                    validation = _with_head_sha(
-                        validation, lease.path, runner=runner, publication=publication
-                    )
+                    published = _with_head_sha(validation, lease.path, runner=runner, publication=publication)
+                    if published.evidence.head_sha != validation.evidence.head_sha:
+                        raise WorklinkError("leaf publication head changed before provider request")
+                    validation = published
                     step = "pull request"
-                    intent.pr_started = True
-                    pr_url = _open_pr(
-                        self.repo, issue, lease.branch, validation.evidence,
-                        pr_body_section=pr_body_section, base=lease.base_ref, runner=runner,
-                        subject=commit_subject, attribution=_publication_attribution(
-                            config.publication, selected_name, invocation_model,
+                    pr_url = intent.open_pr(
+                        self.home, repository, lease.branch, issue.issue_id, attempt,
+                        lambda before_open: _open_pr(
+                            self.repo, issue, lease.branch, validation.evidence,
+                            pr_body_section=pr_body_section, base=lease.base_ref, runner=runner,
+                            subject=commit_subject, attribution=_publication_attribution(
+                                config.publication, selected_name, invocation_model,
+                            ),
+                            before_open=before_open,
+                            **({"draft": True} if gate_mode == "ci" else {}),
                         ),
-                        **({"draft": True} if gate_mode == "ci" else {}),
+                        head_repo=head_repo, recovery=recovery,
                     )
                     _request_tracker_transition(self.home, issue, "pr_opened")
                     validation = _with_pr_url(validation, pr_url)
@@ -2597,12 +2720,13 @@ class WorklinkRunner:
                     )
                     # Bind the original publication before exposing a resumable
                     # phase. Never recapture the builder checkout on restart.
+                    terminal_release.retain_for_recovery = True
                     save_checkpoint(self.home, ci_state, claim_record, replace(
                         validation.evidence, status="ci_waiting", head_sha=sha,
                         pr_url=pr_url, ci_repair_rounds=ci_rounds,
-                    ), publication=publication, starved_reruns=None if legacy_resume else retries)
+                    ), publication=publication, starved_reruns=None if legacy_resume else retries,
+                        protect_bound_leaf=True, claims=claims)
                     save_run_state(self.home, ci_state)
-                    terminal_release.retain_for_recovery = True
                     ci_result = await wait_for_ci(
                         ci_runner, repo_slug, pr_url, sha,
                         timeout_s=max(0.0, (datetime.fromisoformat(ci_deadline_at) - datetime.now(UTC)).total_seconds()),
@@ -2611,7 +2735,7 @@ class WorklinkRunner:
                         ci_starved_reruns=0 if legacy_resume else config.defaults.ci_starved_reruns,
                         starved_reruns=retries,
                         save_starved_reruns=lambda: save_starved_reruns(
-                            checkpoint_path(self.home, issue.issue_id), retries),
+                            checkpoint_path(self.home, issue.issue_id), retries, authority_home=self.home),
                         event_logger=ci_event,
                     )
                     # A rerun on this head must not restart the propagation window.
@@ -2667,26 +2791,41 @@ class WorklinkRunner:
                         ci_reason = "stopped by operator"
                         break
                     # Hosted CI owns no local slot. Re-enter the ordinary cap,
-                    # in issue-id order with other pending repairs, before even
+                    # in ready order with other pending leaves, before even
                     # constructing a builder repair or running checkout gates.
                     next_slot_poll = 0.0
-                    while not claims.try_acquire_ci_slot(claim_record, cap=config.defaults.max_concurrent):
-                        if operator_stop_requested(self.home, issue.issue_id, attempt):
-                            break
-                        now = asyncio.get_running_loop().time()
-                        if now >= next_slot_poll:
-                            from .ci_gate import _snapshot
-                            try:
-                                current_ci = await asyncio.to_thread(_snapshot, ci_runner, repo_slug, pr_url, sha)
-                            except (_CIStateChanged, _TransientForgeReadError, _CIMergeHandoff):
+                    admitted = False
+                    try:
+                        while not admitted:
+                            if operator_stop_requested(self.home, issue.issue_id, attempt):
                                 break
-                            if current_ci.outcome not in {"red", "conflicting"}:
+                            admitted = acquire_ordinary_ci_slot(
+                                self.home, claims, claim_record, cap=config.defaults.max_concurrent,
+                            )
+                            if admitted:
                                 break
-                            next_slot_poll = now + ci_runner.budget.interval(10)
-                        await asyncio.sleep(1)
+                            now = asyncio.get_running_loop().time()
+                            if now >= next_slot_poll:
+                                from .ci_gate import _snapshot
+                                try:
+                                    current_ci = await asyncio.to_thread(_snapshot, ci_runner, repo_slug, pr_url, sha)
+                                except _TransientForgeReadError:
+                                    next_slot_poll = now + ci_runner.budget.interval(10)
+                                    await asyncio.sleep(1)
+                                    continue
+                                except (_CIStateChanged, _CIMergeHandoff):
+                                    break
+                                if current_ci.outcome not in {"red", "conflicting"}:
+                                    break
+                                next_slot_poll = now + ci_runner.budget.interval(10)
+                            await asyncio.sleep(1)
+                    finally:
+                        cancel_issue_waiter(self.home, issue.issue_id)
                     if operator_stop_requested(self.home, issue.issue_id, attempt):
                         ci_reason = "stopped by operator"
                         break
+                    if not admitted:
+                        continue
                     # Local capacity may have taken minutes. The old red or
                     # conflicting fact grants no authority to start a repair now;
                     # route by the live outcome.
@@ -2724,6 +2863,7 @@ class WorklinkRunner:
                     ci_rounds += 1
                     integration_base = None
                     if ci_result.outcome == "conflicting":
+                        start_ordinary_ci_repair(self.home, claim_record)
                         try:
                             integration_base = await asyncio.to_thread(
                                 _prepare_ci_base_integration, lease.path, lease.base_ref,
@@ -2765,6 +2905,8 @@ class WorklinkRunner:
                     handle = None
                     repair_result = None
                     repair_started = datetime.now(UTC)
+                    if ci_result.outcome != "conflicting":
+                        start_ordinary_ci_repair(self.home, claim_record)
                     try:
                         try:
                             handle = await compute.launch(repair_spec)
@@ -2927,9 +3069,9 @@ class WorklinkRunner:
                 if state is None:
                     raise RuntimeError("CI continuation state unavailable; operator action required: restore attempt state")
                 save_checkpoint(self.home, state, claim_record, validation.evidence, publication=publication,
-                                starved_reruns=None if legacy_resume else retries)
+                                starved_reruns=None if legacy_resume else retries, protect_bound_leaf=True,
+                                claims=claims)
         post_publication_errors: list[str] = []
-
         def run_bookkeeping(name: str, action: Callable[[], Any]) -> Any | None:
             return _run_post_publication_bookkeeping(
                 name,
@@ -3050,7 +3192,18 @@ class WorklinkRunner:
                 incident_owner.bind(write_exc)
                 raise
             incident_recorded = autonomous or quota_hold
-        if pr_url:
+        protected_terminal = False
+        if pr_url and validation.status not in {"ci_runner_starved", "ci_waiting"}:
+            protected_terminal = record_leaf_ci_terminal(
+                self.home, issue.issue_id, attempt, pr_url,
+                self._leaf_ci_decision(
+                    validation.evidence, review_ready=validation.review_ready, route="transition",
+                    transition={"status": transition_status, "reason": transition_reason,
+                                "attempt": None if quota_hold else claim_record.budget_attempt or attempt,
+                                "check_leaf_incident": transition_status in {"failed", "quota_hold"}},
+                ),
+            )
+        if pr_url and not protected_terminal:
             # Execution is finished and publication evidence is durable. Retire
             # the worker pointer so startup orphan reconciliation cannot demote
             # this PR; terminal recovery now belongs to the stale-lock reaper.
@@ -3072,7 +3225,7 @@ class WorklinkRunner:
                 raise
             transition_applied = True
             terminal_release.label_transition_applied = True
-            terminal_release.retain_for_recovery = False
+            terminal_release.retain_for_recovery = protected_terminal
 
         def log_transition() -> None:
             _log_event(
@@ -3097,6 +3250,16 @@ class WorklinkRunner:
                 # The transition event is the observable record of this failure;
                 # emit it without turning a failed mutation into a successful run.
                 log_transition()
+        if protected_terminal and transition_applied:
+            try:
+                finish_leaf_publication(self.home, issue.issue_id, attempt, pr_url)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return WorklinkRunResult(
+                    issue.issue_id, attempt, "ci_waiting", pr_url=pr_url, evidence_path=evidence_path,
+                    checkout=lease.path, branch=lease.branch,
+                    reason=f"protected CI terminal routing incomplete: {exc}; next reaper tick retries",
+                )
+            terminal_release.retain_for_recovery = False
         if transition_applied and not terminal_release():
             return WorklinkRunResult(
                 issue.issue_id,
@@ -3110,11 +3273,24 @@ class WorklinkRunner:
                 reason="terminal recovery incomplete: Chainlink lock release failed",
                 incident_recorded=incident_recorded,
             )
-        if (gate_mode == "ci" and transition_applied and terminal_release.confirmed
+        if (pr_url and not protected_terminal and transition_applied and terminal_release.confirmed
+                and validation.status not in {"ci_runner_starved", "ci_waiting"}):
+            run_bookkeeping("protected leaf ownership release",
+                lambda: finish_leaf_publication(self.home, issue.issue_id, attempt, pr_url))
+            if publication is not None and gate_mode != "ci":
+                publication.preserve_metadata = False
+        if ((protected_terminal or gate_mode == "ci") and transition_applied and terminal_release.confirmed
                 and validation.status not in {"ci_runner_starved", "ci_waiting"}):
             from .ci_recovery import checkpoint_path
-            run_bookkeeping("CI checkpoint clear",
-                lambda: checkpoint_path(self.home, issue.issue_id).unlink(missing_ok=True))
+            if protected_terminal:
+                def retire_checkpoint() -> None:
+                    checkpoint_path(self.home, issue.issue_id).unlink(missing_ok=True)
+                    retire_leaf_ci(self.home, issue.issue_id, attempt, pr_url)
+
+                run_bookkeeping("protected CI checkpoint retirement", retire_checkpoint)
+            else:
+                run_bookkeeping("CI checkpoint clear",
+                    lambda: checkpoint_path(self.home, issue.issue_id).unlink(missing_ok=True))
             if publication is not None:
                 publication.preserve_metadata = False
         if transition_status == "blocked":
@@ -3177,15 +3353,22 @@ class WorklinkRunner:
         evidence_path = None
         release.retain_for_recovery = True
         try:
+            protected = record_leaf_ci_terminal(
+                self.home, issue_id, attempt, terminal.pr_url,
+                self._leaf_ci_decision(terminal, review_ready=False, route="block"),
+            )
             evidence_path = _write_evidence(self.home, terminal, review_ready=False)
             block_ci_redispatch(release.claims, issue_id)
             release.label_transition_applied = True
+            if result.outcome == "review_changes_requested":
+                record_review_handoff(self.home, terminal.pr_url, terminal.head_sha, terminal.finished_at)
+            finish_leaf_publication(self.home, issue_id, attempt, terminal.pr_url)
             release.retain_for_recovery = False
             if not release():
                 raise RuntimeError("Chainlink lock release unconfirmed")
-            if result.outcome == "review_changes_requested":
-                record_review_handoff(self.home, terminal.pr_url, terminal.head_sha, terminal.finished_at)
             checkpoint_path(self.home, issue_id).unlink(missing_ok=True)
+            if protected:
+                retire_leaf_ci(self.home, issue_id, attempt, terminal.pr_url)
         except (OSError, RuntimeError, ValueError) as exc:
             status = "ci_waiting"
             reason = f"CI terminal transition incomplete: {exc}; next reaper tick retries"
@@ -3196,16 +3379,65 @@ class WorklinkRunner:
             checkout=Path(evidence.checkout), branch=evidence.branch, reason=reason,
         )
 
+    def _leaf_ci_decision(self, evidence: WorklinkEvidence, *, review_ready: bool, route: str,
+                          transition: dict | None = None) -> dict:
+        retained = load_run_state(self.home, evidence.issue)
+        return {"evidence": _evidence_json(evidence), "review_ready": review_ready, "route": route,
+                "transition": transition, "previous_run": retained.to_json() if retained is not None else None}
+
+    def _replay_leaf_ci_terminal(
+        self, claim: ClaimRecord, claims: ChainlinkClaims, decision: dict, *, expected_lock: dict | None,
+    ) -> WorklinkRunResult:
+        from .autonomy import _locked_tracker_claims
+        from .ci_recovery import _evidence, block_ci_redispatch, checkpoint_path, latest_ci_claim, same_ci_claim
+        from .pr_ownership import record_review_handoff
+
+        evidence = _evidence(decision["evidence"])
+        issue, attempt = claim.issue_id, claim.attempt
+        def verify() -> bool:
+            if not same_ci_claim(latest_ci_claim(claims, issue), claim):
+                raise WorklinkError("terminal publication no longer matches the latest claim")
+            held = claims._lock_still_held_by(claim)
+            if held and (expected_lock is None or claim_lock_identity(claims, issue) != expected_lock):
+                raise WorklinkError("terminal publication has a different tracker reservation")
+            return held
+
+        with _locked_tracker_claims(self.home):
+            verify()
+        ready = decision["review_ready"]
+        path = _write_evidence(self.home, evidence, review_ready=ready)
+        if decision["route"] == "block":
+            block_ci_redispatch(claims, issue)
+            if evidence.ci_outcome == "review_changes_requested":
+                record_review_handoff(self.home, evidence.pr_url, evidence.head_sha, evidence.finished_at)
+        else:
+            if decision["route"] == "merged":
+                summary = f"WORKLINK_EVIDENCE issue={issue} attempt={attempt} status=completed review_ready=true "
+                if not any(comment.startswith(summary) for comment in claims._issue_comments(issue, strict=True)):
+                    _comment_evidence(claims, evidence, validate_evidence(evidence), path)
+            claims.transition_issue(issue, review_ready=ready, **decision["transition"])
+        finish_leaf_publication(self.home, issue, attempt, evidence.pr_url)
+        with _locked_tracker_claims(self.home):
+            if verify() and not claims.release_issue(issue):
+                raise RuntimeError("CI terminal claim release is unconfirmed")
+        run_state_path(self.home, issue).unlink(missing_ok=True)
+        checkpoint_path(self.home, issue).unlink(missing_ok=True)
+        retire_leaf_open_marker(self.home, issue, attempt)
+        retire_leaf_ci(self.home, issue, attempt, evidence.pr_url)
+        return WorklinkRunResult(issue, attempt, evidence.ci_outcome or evidence.status,
+                                 review_ready=ready, pr_url=evidence.pr_url, evidence_path=path,
+                                 checkout=Path(evidence.checkout), branch=evidence.branch)
+
     async def resume_starved_ci(
         self, issue_id: int, *, _restart_state: WorklinkRunState | None = None,
     ) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
         from .ci_recovery import (
-            checkpoint_path, latest_ci_claim, load_checkpoint, load_starved_reruns, merged_checkpoint_commit,
+            bind_checkpoint_reservation, checkpoint_path, checkpoint_payload, ci_probe_outcome, complete_operator_release, latest_ci_claim,
+            load_checkpoint, load_starved_reruns, merged_checkpoint_commit, reserve_checkpoint,
             reattach_publication, same_ci_claim, save_starved_reruns,
         )
         from .ci_gate import _pr_state_data, _snapshot, _PR, rerun_starved_check
-        from .publication_release import publication_is_released
 
         def refused(reason: str) -> WorklinkRunResult:
             return WorklinkRunResult(issue_id, None, "refused", reason=reason)
@@ -3219,11 +3451,9 @@ class WorklinkRunner:
                     "operator action required: reconcile invalid lock ownership, type or permissions"
                 )
             path = checkpoint_path(self.home, issue_id)
-            state, claim, evidence = load_checkpoint(path)
+            state, claim, evidence = load_checkpoint(path, authority_home=self.home)
             evidence_path = self.home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
-            if publication_is_released(self.home, evidence_path, evidence.pr_url):
-                path.unlink(missing_ok=True)  # Interrupted after durable operator release.
-                return WorklinkRunResult(issue_id, claim.attempt, "publication_released", pr_url=evidence.pr_url)
+            protected_leaf = is_protected_leaf(self.home, issue_id, claim.attempt)
             runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
             config = WorklinkConfig.load(self.home / "worklink.yaml")
             ci_runner = CIReadSession(runner, CIPollBudget(self.home, config.defaults.ci_requests_per_hour))
@@ -3233,55 +3463,103 @@ class WorklinkRunner:
                 max_attempts=config.defaults.max_claim_attempts,
             )
             latest = latest_ci_claim(claims, issue_id)
+            if not same_ci_claim(latest, claim) or Path(state.repo).resolve() != self.repo.resolve():
+                return refused("CI continuation lost its exact claim or repository")
+            ledger = read_pr_ledger(self.home)
+            owner = f"{issue_id}/{claim.attempt}"
+            release = ledger["publication_releases"].get(owner)
+            if release is not None:
+                complete_operator_release(self.home, release, claims)
+                return WorklinkRunResult(issue_id, claim.attempt, "publication_released", pr_url=evidence.pr_url)
+            retained = load_run_state(self.home, issue_id)
+            protected_checkpoint = checkpoint_payload(path, authority_home=self.home) if protected_leaf else {}
+            decision = read_leaf_ci_terminal(self.home, issue_id, claim.attempt, evidence.pr_url)
+            # A protected producer can corroborate the retired worker pointer
+            # left behind by a crash before writing the next ordinary phase.
+            previous_run = (decision or protected_checkpoint).get("previous_run")
+            known_retired = retained is None or (
+                retained.attempt == claim.attempt
+                and (retained.to_json() == previous_run or (
+                    retained.handle_substrate == "controller" and retained.phase == "ci_wait"
+                    and retained == state
+                ))
+            )
+            held = claims._lock_still_held_by(claim) if protected_leaf else False
+            lock = claim_lock_identity(claims, issue_id) if held else None
+            probe = ci_probe_outcome(self.home, issue_id) if protected_leaf else None
+            recovered_probe = held and lock is not None and probe == {"claim": claim_identity(claim), "lock": lock}
+            if probe is not None and probe["lock"] is None and probe.get("stage") != "prepared":
+                return refused("CI probe has an unresolved reservation request")
+            charge = ledger["leaf_bindings"].get(owner, {}).get("charged_before_launch")
+            if charge is not None and decision is None and _restart_state is None:
+                if (charge["started"] or not held or charge["claim"] != claim_identity(claim)
+                        or lock != charge["lock"] or retained is None
+                        or retained.to_json() not in (charge["wait"], charge["repair"])):
+                    return refused("protected CI repair has an unresolved local effect")
+                known_retired = True
+            if held and probe is not None and not recovered_probe:
+                return refused("CI probe acquisition lacks an exact retained tracker receipt")
+            restarting_protected = protected_leaf and held and _restart_state is None
+            if restarting_protected and (
+                not known_retired or not recovered_probe and (
+                    lock is None or lock != protected_checkpoint.get("lock_identity")
+                )
+            ):
+                return refused("protected CI continuation cannot verify its retained reservation")
+            if decision is not None:
+                if not known_retired:
+                    return refused("CI terminal decision does not match quiescent retained worker state")
+                return self._replay_leaf_ci_terminal(
+                    claim, claims, decision, expected_lock=protected_checkpoint.get("lock_identity"),
+                )
             labels = claims._issue_labels(issue_id, strict=True)
             if _restart_state is not None:
                 if (state != _restart_state or state.phase != "ci_wait"
                         or state.handle_substrate != "controller" or state.ci_deadline_at is None):
                     return refused("CI restart checkpoint does not match the retained wait")
             waiting_labels = {"worklink:ci-runner-starved", "worklink:ci-waiting"}
-            if _restart_state is not None:
+            if _restart_state is not None or restarting_protected:
                 waiting_labels.add("worklink:in-progress")
             if (
-                not same_ci_claim(latest, claim) or Path(state.repo).resolve() != self.repo.resolve()
-                or labels.intersection({"worklink:ready", "worklink:review"})
+                labels.intersection({"worklink:ready", "worklink:review"})
                 or operator_stop_requested(self.home, issue_id, claim.attempt)
             ):
                 return refused("CI continuation revoked; operator action required: reconcile exact claim and publication ownership")
-            retained = load_run_state(self.home, issue_id)
-            if _restart_state is None and retained is not None and (
+            if _restart_state is None and not restarting_protected and retained is not None and (
                 retained.attempt != claim.attempt or _state_session_handle(retained) is not None
             ):
                 return refused("CI repair session recovery retained; operator action required: verify cancellation through Worklink reattach")
             # A failed label change or lock release may have left a recorded
             # terminal decision with the fence still up. Finish that transition.
             terminal = None
-            try:
-                recorded = json.loads(evidence_path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                pass
-            else:
-                outcome = recorded.get("ci_outcome")
-                if outcome in CI_YIELD_OUTCOMES:
-                    if (recorded.get("issue"), recorded.get("attempt"), recorded.get("branch"),
-                            recorded.get("pr_url"), recorded.get("head_sha")) != (
-                            issue_id, claim.attempt, evidence.branch, evidence.pr_url, evidence.head_sha):
-                        return refused("CI terminal evidence does not match the checkpoint publication")
-                    terminal = CIResult(outcome, recorded["blocked_reason"], tuple(map(tuple, recorded["ci_checks"])))
+            if not protected_leaf:
+                try:
+                    recorded = json.loads(evidence_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    pass
+                else:
+                    outcome = recorded.get("ci_outcome")
+                    if outcome in CI_YIELD_OUTCOMES:
+                        if (recorded.get("issue"), recorded.get("attempt"), recorded.get("branch"),
+                                recorded.get("pr_url"), recorded.get("head_sha")) != (
+                                issue_id, claim.attempt, evidence.branch, evidence.pr_url, evidence.head_sha):
+                            return refused("CI terminal evidence does not match the checkpoint publication")
+                        terminal = CIResult(outcome, recorded["blocked_reason"], tuple(map(tuple, recorded["ci_checks"])))
             if terminal is None and ("worklink:blocked" in labels or not labels.intersection(waiting_labels)):
                 return refused("CI continuation revoked; operator action required: reconcile exact claim and publication ownership")
-            retries = load_starved_reruns(path)
+            retries = load_starved_reruns(path, authority_home=self.home)
             repo_slug = _PR.fullmatch(evidence.pr_url)[1]
             # Restart recovery requires an OPEN PR, unlike parked/merged recovery.
             merged_sha = (None if _restart_state is not None or terminal is not None else
                 await asyncio.to_thread(merged_checkpoint_commit, ci_runner, evidence, self.repo))
             live_terminal = None
             if merged_sha is None and terminal is None:
-                parked = _restart_state is None
+                parked = _restart_state is None and (not restarting_protected or recovered_probe)
                 live = await asyncio.to_thread(
                     _snapshot, ci_runner, repo_slug, evidence.pr_url, evidence.head_sha,
                     recover_cancelled=parked and evidence.status == "ci_runner_starved",
                 )
-                if _restart_state is not None and live.outcome == "moved":
+                if (_restart_state is not None or restarting_protected) and live.outcome == "moved":
                     return refused("CI restart PR head moved by another actor")
                 if live.outcome == "review_changes_requested":
                     live_terminal = live
@@ -3292,21 +3570,24 @@ class WorklinkRunner:
                     return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
                         reason=live.reason + "; next reaper tick rechecks live CI")
             # Do not steal an active controller's issue reservation.
-            if _restart_state is None:
+            if _restart_state is None and not restarting_protected:
                 if claims._lock_still_held_by(claim):
                     return refused("CI issue lock is held; next reaper tick retries")
-                reserved = claims._run("locks", "claim", str(issue_id), check=False)
-                if reserved.returncode != 0:
+                reserved = (reserve_checkpoint(self.home, claims, claim) if protected_leaf else
+                            claims._run("locks", "claim", str(issue_id), check=False).returncode == 0)
+                if not reserved:
                     return refused("CI issue reservation unavailable; next reaper tick retries")
             terminal_release = _TerminalClaimRelease(
                 claims, home=self.home, issue_id=issue_id, attempt=claim.attempt,
-                retain_for_recovery=_restart_state is not None,
+                retain_for_recovery=_restart_state is not None or restarting_protected or protected_leaf,
             )
             publication = None
             publication_error = None
             try:
                 if not claims._lock_still_held_by(claim):
                     return refused("CI issue reservation unavailable; next reaper tick retries")
+                if protected_leaf and (not restarting_protected or recovered_probe) and _restart_state is None:
+                    bind_checkpoint_reservation(self.home, claims, claim)
                 if terminal is not None:
                     return self._finish_ci_hold(evidence, terminal, terminal_release)
                 if live_terminal is not None:
@@ -3316,10 +3597,13 @@ class WorklinkRunner:
                             if (retries.counts.get(item.name, 0) >= config.defaults.ci_starved_reruns
                                     or item.job_id in retries.rerun_jobs):
                                 continue
-                            if await rerun_starved_check(ci_runner, repo_slug, evidence.pr_url, evidence.head_sha,
-                                                        item, retries, lambda: save_starved_reruns(path, retries)):
+                            if await rerun_starved_check(
+                                ci_runner, repo_slug, evidence.pr_url, evidence.head_sha, item, retries,
+                                lambda: save_starved_reruns(path, retries, authority_home=self.home),
+                            ):
                                 rerun_started = True
                         if rerun_started:
+                            terminal_release.retain_for_recovery = False
                             return WorklinkRunResult(issue_id, claim.attempt, evidence.status,
                                 reason=live.reason + "; rerun requested; next reaper tick rechecks live CI")
                     live_pr = await asyncio.to_thread(
@@ -3344,6 +3628,18 @@ class WorklinkRunner:
                         )],
                     )
                     validation = validate_evidence(completed)
+                    decision = self._leaf_ci_decision(
+                        completed, review_ready=validation.review_ready, route="merged",
+                        transition={"status": "completed", "attempt": claim.budget_attempt or claim.attempt},
+                    )
+                    if record_leaf_ci_terminal(
+                        self.home, issue_id, claim.attempt, evidence.pr_url, decision,
+                    ):
+                        terminal_release.retain_for_recovery = True
+                        return self._replay_leaf_ci_terminal(
+                            claim, claims, decision,
+                            expected_lock=checkpoint_payload(path, authority_home=self.home).get("lock_identity"),
+                        )
                     evidence_path = _write_evidence(self.home, completed, review_ready=validation.review_ready)
                     _comment_evidence(claims, completed, validation, evidence_path)
                     # Release clears the controller run state (and therefore its
@@ -3360,6 +3656,7 @@ class WorklinkRunner:
                             review_ready=True, attempt=claim.budget_attempt or claim.attempt),
                         issue_id=issue_id, attempt=claim.attempt, pr_url=evidence.pr_url, errors=errors,
                     )
+                    finish_leaf_publication(self.home, issue_id, claim.attempt, evidence.pr_url)
                     path.unlink(missing_ok=True)
                     _log_event("worklink_ci_resume_finalized_merged",
                         issue_id=issue_id, attempt=claim.attempt, pr_url=evidence.pr_url,
@@ -3430,10 +3727,10 @@ class WorklinkRunner:
                     ci_publication_error=publication_error,
                     # Parked checkpoints are live one-shot probes; only an
                     # interrupted, still-owned wait inherits its old deadline.
-                    ci_deadline_at=state.ci_deadline_at if _restart_state is not None else None,
+                    ci_deadline_at=state.ci_deadline_at if _restart_state is not None or restarting_protected else None,
                     on_session_state=remember_session,
                 ), claims=claims, record=claim)
-                if (result.status not in {"ci_runner_starved", "ci_waiting", "refused"}
+                if (not protected_leaf and result.status not in {"ci_runner_starved", "ci_waiting", "refused"}
                         and load_run_state(self.home, issue_id) is None):
                     path.unlink(missing_ok=True)
                     if publication is not None:
@@ -3442,7 +3739,7 @@ class WorklinkRunner:
             finally:
                 if publication is not None:
                     publication.close()
-                if _restart_state is None and load_run_state(self.home, issue_id) is None:
+                if not protected_leaf and _restart_state is None and load_run_state(self.home, issue_id) is None:
                     # A parked probe has no worker pointer to retain. Leave a
                     # failed terminal transition retryable on the next tick.
                     terminal_release.retain_for_recovery = False
@@ -3454,7 +3751,169 @@ class WorklinkRunner:
         with factory_issue_resource_lock(self.home, issue_id) as acquired:
             if not acquired:
                 return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
+            recovered = self._recover_leaf_admission(issue_id, reattaching=True)
+            if recovered is not None:
+                return recovered
+            recovered = self._recover_leaf_open(issue_id)
+            if recovered is not None:
+                return recovered
             return await self._reattach_under_issue_lock(issue_id, autonomous=autonomous)
+
+    def _recover_leaf_admission(self, issue_id: int, *, reattaching: bool = False) -> WorklinkRunResult | None:
+        runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
+        claims = ChainlinkClaims(chainlink_bin=self.chainlink_bin, agent_id=self.agent_id,
+                                runner=_list_runner(runner), home_path=self.home)
+        try:
+            outcome = reconcile_ordinary_admission(self.home, claims, issue_id)
+            if outcome == "settled":
+                return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_deferred")
+            if outcome == "worker" and not reattaching:
+                return WorklinkRunResult(issue_id, None, "refused", reason="retained worker requires reattach")
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc))
+            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
+        return None
+
+    def _recover_leaf_open(self, issue_id: int) -> WorklinkRunResult | None:
+        """Re-observe a protected attempt before a replacement may publish."""
+        from .autonomy import _locked_tracker_claims
+        from .ci_gate import StarvedReruns
+        from .ci_recovery import _evidence, latest_ci_claim, same_ci_claim, save_checkpoint
+
+        observation = leaf_open_recovery(self.home, issue_id)
+        if observation is None:
+            return None
+        intent, bound_url = observation
+        attempt = intent["attempt"]
+        runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
+        try:
+            with leaf_provider_open_lock(self.home, issue_id):
+                recovery = intent.get("recovery")
+                if recovery is None:
+                    raise WorklinkError("pending leaf requires verified attempt evidence; keep publication fenced")
+                state = WorklinkRunState.from_json(recovery["state"])
+                original = _evidence(recovery["evidence"])
+                [claim] = claim_records_from_comments([recovery["claim"]])
+                claims = ChainlinkClaims(
+                    chainlink_bin=self.chainlink_bin, agent_id=claim.agent_id,
+                    runner=_list_runner(runner), home_path=self.home, event_logger=_log_event,
+                )
+                if ((state.issue_id, state.attempt, original.issue, original.attempt, claim.issue_id, claim.attempt)
+                        != (issue_id, attempt, issue_id, attempt, issue_id, attempt)
+                        or state.branch != original.branch
+                        or not same_ci_claim(latest_ci_claim(claims, issue_id), claim)
+                        or Path(state.repo).resolve() != self.repo.resolve()):
+                    raise WorklinkError("pending leaf no longer matches the exact claim or repository")
+                pointer = run_state_path(self.home, issue_id)
+                retained = load_run_state(self.home, issue_id)
+                if pointer.is_symlink() or (retained is None and pointer.exists()):
+                    raise WorklinkError("publication run pointer is not readable")
+                decision = (read_leaf_ci_terminal(self.home, issue_id, attempt, bound_url) if bound_url else None)
+                expected_run = replace(state, phase="claiming", ci_deadline_at=None)
+                if retained is not None:
+                    known_run = retained in (expected_run, state) or (
+                        decision is not None and retained.to_json() == decision["previous_run"]
+                    ) or retained.to_json() == recovery.get("previous_run")
+                    # The issue lease excludes the original controller, even
+                    # if the process now serves other issues. Its pointer
+                    # alone doesn't establish that a worker was retired.
+                    retired_worker = retained.to_json() == recovery.get("retired_run")
+                    live_local = retained.handle_substrate == "local_subprocess" and process_is_alive(retained)
+                    unverified_worker = (
+                        retained.shim_pid is not None or _state_session_handle(retained) is not None
+                        or (retained.handle_substrate not in {"controller", "local_subprocess"} and process_is_alive(retained))
+                    )
+                    if not known_run or live_local or (unverified_worker and not retired_worker):
+                        raise WorklinkError("pending leaf still has live or unverified worker state")
+                held = claims._lock_still_held_by(claim)
+                if held and (recovery.get("lock_identity") is None
+                             or recovery["lock_identity"] != claim_lock_identity(claims, issue_id)):
+                    raise WorklinkError("pending leaf's exact reservation is unavailable")
+
+                def settle_recovered_park() -> None:
+                    with _locked_tracker_claims(self.home):
+                        def verify_reservation() -> bool:
+                            if not same_ci_claim(latest_ci_claim(claims, issue_id), claim):
+                                raise WorklinkError("recovered CI publication claim changed before retirement")
+                            active = issue_id in claims._active_worklink_lock_ids(require_identity=True)
+                            expected = recovery.get("lock_identity")
+                            if active and (expected is None or claim_lock_identity(claims, issue_id) != expected):
+                                raise WorklinkError("recovered CI publication reservation changed before retirement")
+                            return active
+
+                        verify_reservation()
+                        claims.transition_issue(issue_id, status="ci_waiting", review_ready=False,
+                                                attempt=claim.budget_attempt or attempt)
+                        if verify_reservation() and not claims.release_issue(issue_id):
+                            raise WorklinkError("recovered CI publication still has an unconfirmed claim release")
+                        if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+                            raise WorklinkError("recovered CI publication still has a tracker reservation")
+                        pointer.unlink(missing_ok=True)
+                    retire_leaf_open_marker(self.home, issue_id, attempt)
+                    mark_leaf_open_marker_retired(self.home, issue_id, attempt)
+
+                if decision is not None:
+                    return self._replay_leaf_ci_terminal(
+                        claim, claims, decision, expected_lock=recovery.get("lock_identity"),
+                    )
+                if bound_url and issue_id in leaf_ci_recoveries(self.home):
+                    path = _write_evidence(self.home, replace(original, pr_url=bound_url), review_ready=False)
+                    settle_recovered_park()
+                    return WorklinkRunResult(issue_id, attempt, "ci_waiting", pr_url=bound_url, evidence_path=path)
+                unstarted = intent.get("open_stage") in {"prepared", "not_started"} or intent.get("not_started")
+                if bound_url is None and unstarted:
+                    with _locked_tracker_claims(self.home):
+                        if not same_ci_claim(latest_ci_claim(claims, issue_id), claim):
+                            raise WorklinkError("unstarted leaf claim changed before retirement")
+                        if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+                            if (recovery.get("lock_identity") is None
+                                    or claim_lock_identity(claims, issue_id) != recovery["lock_identity"]):
+                                raise WorklinkError("unstarted leaf reservation changed before retirement")
+                            claims.transition_issue(issue_id, status="failed", review_ready=False,
+                                                    attempt=claim.budget_attempt or attempt,
+                                                    check_leaf_incident=True)
+                            if not claims.release_issue(issue_id):
+                                raise WorklinkError("unstarted leaf reservation release is unconfirmed")
+                        retire_leaf_open_marker(self.home, issue_id, attempt)
+                        pointer.unlink(missing_ok=True)
+                    discard_unstarted_leaf_open(self.home, issue_id, attempt)
+                    return None
+                url = _observe_leaf_open(intent, state.base_ref, original.head_sha, runner=runner)
+                if url is None:
+                    raise WorklinkError("provider effect is unresolved; keep leaf publication fenced")
+                if bound_url is not None and url != bound_url:
+                    raise WorklinkError("observed PR differs from protected publication binding")
+                bind_leaf_publication(self.home, issue_id, attempt, url)
+                evidence = replace(original, pr_url=url)
+                disposition = recovery.get("disposition")
+                validated = validate_evidence(evidence) if disposition is None else EvidenceValidation(
+                    status=disposition["status"], review_ready=disposition["review_ready"],
+                    reasons=tuple(disposition["reasons"]), evidence=evidence,
+                )
+                if not _can_publish_leaf(validated):
+                    raise WorklinkError("recovered PR lacks validated attempt evidence")
+                if evidence.gate_mode == "ci" and validated.review_ready:
+                    save_checkpoint(
+                        self.home, state, claim, replace(evidence, status="ci_waiting"),
+                        starved_reruns=StarvedReruns(), protect_bound_leaf=True,
+                        publication_capture=recovery["publication"], claims=claims, expected_lock=recovery.get("lock_identity"),
+                    )
+                    path = _write_evidence(self.home, evidence, review_ready=False)
+                    settle_recovered_park()
+                    return WorklinkRunResult(issue_id, attempt, "ci_waiting", pr_url=url, evidence_path=path,
+                                             branch=state.branch, checkout=Path(state.checkout))
+                else:
+                    decision = self._leaf_ci_decision(
+                        evidence, review_ready=validated.review_ready, route="transition",
+                        transition={"status": validated.status, "attempt": claim.budget_attempt or attempt,
+                                    "reason": evidence.failure_reason or evidence.blocked_reason},
+                    )
+                    record_leaf_ci_terminal(self.home, issue_id, attempt, url, decision)
+                    return self._replay_leaf_ci_terminal(
+                        claim, claims, decision, expected_lock=recovery.get("lock_identity"),
+                    )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            return WorklinkRunResult(issue_id, attempt, "refused", reason=str(exc))
 
     async def _reattach_under_issue_lock(
         self, issue_id: int, *, autonomous: bool = False
@@ -3469,6 +3928,9 @@ class WorklinkRunner:
         state = load_run_state(self.home, issue_id)
         if state is None:
             return WorklinkRunResult(issue_id, None, "failed", reason="reattach: no run state")
+        if state.phase == "claiming" and state.handle_substrate == "controller":
+            return WorklinkRunResult(issue_id, state.attempt, "refused",
+                                     reason="claiming pointer has no exact recovery receipt")
 
         runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
         config = WorklinkConfig.load(self.home / "worklink.yaml")
@@ -7349,9 +7811,12 @@ def _claim_refusal_status(reason: str | None) -> str:
         "duplicate_run_live",
         "claim_contention_exhausted",
         "claim_contention_deferred",
+        "protected_admission_deferred",
         "lifecycle_state_incompatible",
         "review_ready_evidence_exists",
         "publication_intent_exists",
+        "ci_wait_recovery_required",
+        "worklink_admission_wait",
     } or (reason or "").startswith("concurrency cap reached ("):
         return "refused"
     return "failed"
@@ -7803,13 +8268,14 @@ def _persist_run_state(
     started_at: datetime,
     test_env: Mapping[str, str] | None = None,
     session_handle: LaunchHandle | None = None,
+    persist: Callable[[WorklinkRunState], None] | None = None,
 ) -> None:
     """Record the worker handle so a fresh controller can reattach (#561).
 
     A failed write is fatal to this launch: the caller cancels the worker rather
     than allowing a claimed run with no operator-visible liveness record."""
-    save_run_state(
-        home,
+    write = persist if persist is not None else lambda state: save_run_state(home, state)
+    write(
         WorklinkRunState(
             issue_id=issue.issue_id,
             attempt=attempt,
@@ -8053,12 +8519,97 @@ def _format_work_order(order: WorkOrder, *, backend: str) -> str:
 
 @dataclass
 class _PublicationIntent:
-    pr_started: bool = False
+    prepared: bool = False
     completed: bool = False
+
+    def prepare(
+        self, home: Path, repository: str, branch: str, issue_id: int, attempt: int, *,
+        head_repo: str, recovery: dict | None,
+    ) -> None:
+        begin_leaf_publication(home, repository, branch, issue_id, attempt, head_repo=head_repo, recovery=recovery)
+        self.prepared = True
+
+    def open_pr(
+        self, home: Path, repository: str, branch: str, issue_id: int, attempt: int,
+        create: Callable[[Callable[[], None]], str], *, head_repo: str, recovery: dict | None = None,
+    ) -> str:
+        if not self.prepared:
+            self.prepare(home, repository, branch, issue_id, attempt, head_repo=head_repo, recovery=recovery)
+        with leaf_provider_open_lock(home, issue_id) as fd:
+            token = _LEAF_OPEN_FD.set(fd)
+            try:
+                pr_url = create(lambda: set_leaf_open_stage(home, issue_id, attempt, "sending"))
+            except _LeafOpenNotStarted:
+                set_leaf_open_stage(home, issue_id, attempt, "not_started")
+                raise
+            finally:
+                _LEAF_OPEN_FD.reset(token)
+        bind_leaf_publication(home, issue_id, attempt, pr_url)
+        return pr_url
+
+
+class _LeafOpenNotStarted(WorklinkError):
+    """The provider client could not be executed; no request was sent."""
+
+
+_LEAF_OPEN_FD: ContextVar[int | None] = ContextVar("leaf_open_fd", default=None)
+
+
+def _observe_leaf_open(
+    intent: dict, base_ref: str, head_sha: str, *, runner: Runner, closed_unmerged: bool = False,
+) -> str | None:
+    from .ci_gate import _SHA
+    from urllib.parse import urlencode
+
+    if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+        raise WorklinkError("protected leaf attempt has no verified publication head")
+
+    def read(endpoint: str, *options: str) -> Any:
+        result = runner(["gh", "api", endpoint, *options], timeout=60)
+        if result.returncode != 0:
+            raise WorklinkError("authenticated leaf publication lookup failed")
+        return json.loads(result.stdout)
+
+    repo, head_repo = intent["repository"], intent["head_repo"]
+    branch = intent["head_ref"].removeprefix("refs/heads/")
+    actor = read("user")
+    if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) or not actor["login"]:
+        raise WorklinkError("leaf publication provider identity is unavailable")
+    query = urlencode({"state": "all", "head": f"{head_repo.split('/')[0]}:{branch}", "per_page": 100})
+    pages = read(f"repos/{repo}/pulls?{query}", "--paginate", "--slurp")
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise WorklinkError("leaf publication lookup is incomplete")
+    candidates = [pr for page in pages for pr in page]
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise WorklinkError("multiple provider PRs match the leaf attempt branch")
+    [pr] = candidates
+    try:
+        login = actor["login"]
+        number = pr["number"]
+        head, base = pr["head"], pr["base"]
+        if (type(number) is not int or number < 1
+                or (head["repo"]["full_name"].lower(), head["ref"], head["sha"]) !=
+                    (head_repo, branch, head_sha)
+                or (base["repo"]["full_name"].lower(), base["ref"]) != (repo, base_ref)
+                or pr["user"]["login"].lower() != login.lower()):
+            raise WorklinkError("provider PR identity differs from the protected leaf attempt")
+        if closed_unmerged or pr["state"] != "open":
+            live = read(f"repos/{repo}/pulls/{number}")
+            if (live.get("state") != "closed" or live.get("merged") is not (not closed_unmerged)
+                    or live.get("head") != head or live.get("base") != base
+                    or live.get("number") != number or live.get("user", {}).get("login") != pr["user"]["login"]):
+                raise WorklinkError("provider did not confirm the exact closed leaf and merge disposition")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise WorklinkError("incomplete provider identity for leaf publication") from exc
+    return f"https://github.com/{repo}/pull/{number}"
 
 
 @contextmanager
-def _leaf_publication(home: Path, issue_id: int, attempt: int) -> Iterator[_PublicationIntent]:
+def _leaf_publication(
+    home: Path, issue_id: int, attempt: int, *, prepare: Callable[[_PublicationIntent], None] | None = None,
+) -> Iterator[_PublicationIntent]:
     """Fence even already-admitted replacements, independently of claim liveness.
 
     Exclusive creation is cross-process coordination; the file is deliberately
@@ -8070,21 +8621,17 @@ def _leaf_publication(home: Path, issue_id: int, attempt: int) -> Iterator[_Publ
     path = directory / f"{issue_id}.json"
     intent = _PublicationIntent()
     # Never overwrite an existing intent, including an empty/corrupt one.
-    with path.open("x", encoding="utf-8") as handle:
-        json.dump({"issue": issue_id, "attempt": attempt}, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+    if os.path.lexists(path):
+        raise WorklinkError("an unreconciled ordinary publication marker already exists")
+    marker_created = False
     try:
         # Admission's latest-only check is insufficient for an already-admitted
         # replacement whose newer, pre-publication evidence masks the original.
         evidence_dir = home / "state" / "worklink" / "evidence"
         evidence_dir.mkdir(parents=True, exist_ok=True)
-        from .publication_release import publication_is_released
+        from .pr_ownership import publication_is_verified_released
+
+        state = read_pr_ledger(home)
 
         for evidence_path in evidence_dir.iterdir():
             if not re.fullmatch(rf"{issue_id}-\d+\.json", evidence_path.name):
@@ -8095,19 +8642,37 @@ def _leaf_publication(home: Path, issue_id: int, attempt: int) -> Iterator[_Publ
             }:
                 raise WorklinkError(f"publication evidence unavailable: {evidence_path}")
             if payload.get("pr_url") is not None and not (
-                publication_is_released(home, evidence_path, payload["pr_url"])
+                publication_is_verified_released(
+                    state, issue_id, int(evidence_path.stem.split("-")[1]), payload["pr_url"],
+                )
                 or payload.get("status") == "stopped"
                 and isinstance(payload.get("pr_url"), str)
                 and re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*", payload["pr_url"])
             ):
                 raise WorklinkError(f"publication already recorded: {evidence_path}")
+        if prepare is not None:
+            prepare(intent)
+        # Publish a complete marker without overwriting an unknown prior file.
+        # A crash after linking but before removing the temporary name is safe.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, prefix=".intent-") as handle:
+            json.dump({"issue": issue_id, "attempt": attempt}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.link(handle.name, path, follow_symlinks=False)
+            marker_created = True
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         yield intent
     finally:
-        # A failed push cannot have created a PR. Once PR creation starts, only
-        # durable completed evidence can take over the barrier. Exceptions and
-        # cancellation otherwise retain the intent, including gh nonzero exits.
-        if not intent.pr_started or intent.completed:
+        # Leave interrupted prepared publications to exact recovery. Only
+        # durable completed evidence can take over the ordinary barrier.
+        if marker_created and (not intent.prepared or intent.completed):
             path.unlink()
+            if intent.completed:
+                mark_leaf_open_marker_retired(home, issue_id, attempt)
 
 
 def _write_evidence(home: Path, evidence: WorklinkEvidence, *, review_ready: bool | None = None) -> Path:
@@ -8726,6 +9291,7 @@ def _open_pr(
     subject: str | None = None,
     attribution: tuple[tuple[str, ...], str] | None = None,
     draft: bool = False,
+    before_open: Callable[[], None] | None = None,
 ) -> str:
     if subject is None:
         subject = _fallback_commit_subject(issue.title, issue_id=issue.issue_id)
@@ -8784,7 +9350,12 @@ def _open_pr(
         "--title", title,
         "--body", body,
     ])
-    result = runner(command)
+    if before_open is not None:
+        before_open()
+    try:
+        result = runner(command)
+    except FileNotFoundError as exc:
+        raise _LeafOpenNotStarted("PR client could not be started") from exc
     if result.returncode != 0:
         raise WorklinkError((result.stderr or result.stdout).strip() or "gh pr create failed")
     return result.stdout.strip().splitlines()[-1]
@@ -9198,7 +9769,7 @@ def _runner_for_home(home: Path, chainlink_bin: str) -> Runner:
         command_cwd = home if args and args[0] == chainlink_bin else cwd
         return subprocess.run(
             list(args), cwd=command_cwd, capture_output=True, text=text, check=False,
-            timeout=timeout,
+            timeout=timeout, pass_fds=_leaf_open_fds(args),
         )
 
     return run
@@ -9215,7 +9786,13 @@ def _run(
         from .evidence import _run as run_gate
 
         return run_gate(args, cwd=cwd, text=text, timeout=timeout)
-    return subprocess.run(list(args), cwd=cwd, capture_output=True, text=text, check=False, timeout=timeout)
+    return subprocess.run(list(args), cwd=cwd, capture_output=True, text=text, check=False, timeout=timeout,
+                          pass_fds=_leaf_open_fds(args))
+
+
+def _leaf_open_fds(args: Sequence[str]) -> tuple[int, ...]:
+    fd = _LEAF_OPEN_FD.get()
+    return (fd,) if fd is not None and tuple(args[:3]) == ("gh", "pr", "create") else ()
 
 
 def _record_factory_milestone(

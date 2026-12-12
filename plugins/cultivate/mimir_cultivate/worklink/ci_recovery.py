@@ -27,6 +27,9 @@ from .safe_git import ControllerGitPublication, SafeGitError
 if TYPE_CHECKING:
     from .ci_gate import StarvedReruns
     from .orchestrator import WorklinkRunResult
+    from .pr_ownership import ProtectedPRFiles
+
+_OBSERVE_RESERVATION = object()
 
 
 def checkpoint_path(home: Path, issue_id: int) -> Path:
@@ -51,29 +54,68 @@ def save_checkpoint(
     home: Path, state: WorklinkRunState, claim: ClaimRecord, evidence: WorklinkEvidence,
     *, publication: ControllerGitPublication | None = None,
     starved_reruns: StarvedReruns | None = None,
+    protect_bound_leaf: bool = False,
+    publication_capture: dict | None = None,
+    claims: ChainlinkClaims | None = None,
+    expected_lock: dict | None | object = _OBSERVE_RESERVATION,
 ) -> None:
     from .orchestrator import _evidence_json
 
     path = checkpoint_path(home, claim.issue_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, {
+    payload = {
         "version": 1, "state": state.to_json(), "claim": claim.to_comment(),
         "evidence": _evidence_json(evidence),
-        "publication": publication.recovery_state() if publication is not None else None,
+        "publication": publication.recovery_state() if publication is not None else publication_capture,
         "starved_reruns": _rerun_record(starved_reruns) if starved_reruns is not None else None,
-    })
+    }
+    if protect_bound_leaf:
+        from .autonomy import observe_ci_reservation
+        from .pr_ownership import mark_leaf_ci
+        from .run_state import load_run_state
+
+        remote_claim = None
+        if claims is not None:
+            remote_claim = observe_ci_reservation(home, claims, claim)
+            if (expected_lock is not _OBSERVE_RESERVATION and remote_claim is not None
+                    and remote_claim["lock"] != expected_lock):
+                raise ValueError("CI park observed a replaced tracker reservation")
+            payload["lock_identity"] = remote_claim["lock"] if remote_claim is not None else None
+            retained = load_run_state(home, claim.issue_id)
+            payload["previous_run"] = retained.to_json() if retained is not None else None
+        mark_leaf_ci(home, claim.issue_id, claim.attempt, evidence.pr_url, head=evidence.head_sha,
+                     deadline=state.ci_deadline_at, checkpoint=_checkpoint_identity(payload), payload=payload,
+                     remote_claim=remote_claim)
     if publication is not None:
         publication.preserve_metadata = True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, payload)
 
 
 def _rerun_record(reruns: StarvedReruns) -> dict:
     return {"counts": reruns.counts, "jobs": sorted(reruns.rerun_jobs)}
 
 
-def load_starved_reruns(path: Path) -> StarvedReruns | None:
+def _checkpoint_identity(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def checkpoint_payload(path: Path, *, authority_home: Path | None) -> dict:
+    if authority_home is not None:
+        from .pr_ownership import leaf_ci_recoveries
+
+        protected = leaf_ci_recoveries(authority_home).get(int(path.stem))
+        if protected is not None:
+            return protected
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_starved_reruns(path: Path, *, authority_home: Path | None = None) -> StarvedReruns | None:
     from .ci_gate import StarvedReruns
 
-    record = json.loads(path.read_text(encoding="utf-8")).get("starved_reruns")
+    payload = checkpoint_payload(path, authority_home=authority_home)
+    if authority_home is not None:
+        _parse_checkpoint(path, payload, authority_home=authority_home)
+    record = payload.get("starved_reruns")
     if record is None:
         return None  # Legacy checkpoints cannot prove an unspent allowance.
     counts, jobs = record["counts"], record["jobs"]
@@ -83,11 +125,129 @@ def load_starved_reruns(path: Path) -> StarvedReruns | None:
     return StarvedReruns(counts=counts, rerun_jobs=set(jobs))
 
 
-def save_starved_reruns(path: Path, reruns: StarvedReruns) -> None:
+def save_starved_reruns(
+    path: Path, reruns: StarvedReruns, *, authority_home: Path | None = None,
+) -> None:
     """Update only accounting, under the same issue lease as CI observation."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["starved_reruns"] = _rerun_record(reruns)
+    payload = checkpoint_payload(path, authority_home=authority_home)
+    if authority_home is not None:
+        from .pr_ownership import update_leaf_ci_checkpoint
+
+        _, claim, evidence = _parse_checkpoint(path, payload, authority_home=authority_home)
+        previous = _checkpoint_identity(payload)
+        payload["starved_reruns"] = _rerun_record(reruns)
+        update_leaf_ci_checkpoint(authority_home, claim.issue_id, claim.attempt, evidence.pr_url,
+                                  previous=previous, checkpoint=_checkpoint_identity(payload), payload=payload)
+    else:
+        payload["starved_reruns"] = _rerun_record(reruns)
+    path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, payload)
+
+
+def _probe_name(issue: int) -> str:
+    return f"ci-probe-{issue}.json"
+
+
+def _probe_outcome(files: ProtectedPRFiles, ledger: dict, issue: int) -> dict | None:
+    probe = ledger["ci_probes"].get(str(issue))
+    if probe is None or probe.get("stage") != "prepared":
+        return probe
+    try:
+        outcome = files.read_json(_probe_name(issue))
+    except FileNotFoundError:
+        return probe
+    if (not isinstance(outcome, dict) or outcome.get("claim") != probe["claim"]
+            or (outcome.get("lock") is None and outcome != {**probe, "stage": "sent"})
+            or (outcome.get("lock") is not None and outcome.keys() != {"claim", "lock"})):
+        raise ValueError("CI probe journal differs from its prepared claim")
+    return outcome
+
+
+def ci_probe_outcome(home: Path, issue: int) -> dict | None:
+    from .pr_ownership import _read_ledger, protected_pr_lock
+
+    with protected_pr_lock(home, create=False) as files:
+        return _probe_outcome(files, _read_ledger(files), issue) if files is not None else None
+
+
+def reserve_checkpoint(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> bool:
+    """Record the send boundary separately from the checkpoint update."""
+    from .autonomy import _locked_tracker_claims
+    from .pr_ownership import claim_identity, claim_lock_identity, locked_pr_ledger, protected_pr_lock
+
+    issue = record.issue_id
+    key = str(issue)
+    identity = claim_identity(record)
+    name = _probe_name(issue)
+    with protected_pr_lock(home) as files:
+        with locked_pr_ledger(files) as ledger:
+            previous = _probe_outcome(files, ledger, issue)
+            if previous is not None and (previous["claim"] != identity
+                    or previous["lock"] is None and previous.get("stage") != "prepared"):
+                raise ValueError("CI probe has an unresolved reservation request")
+            files.remove_json(name)
+            ledger["ci_probes"][key] = {"claim": identity, "lock": None, "stage": "prepared"}
+        with _locked_tracker_claims(home), locked_pr_ledger(files) as ledger:
+            if (not same_ci_claim(latest_ci_claim(claims, issue), record)
+                    or issue in claims._active_worklink_lock_ids(require_identity=True)):
+                return False
+            files.replace_json(name, {"claim": identity, "lock": None, "stage": "sent"})
+            try:
+                # The ordinary tracker wrapper retries Git contention. Here
+                # any unacknowledged send must be reconciled before another.
+                reserved = claims.runner([claims.chainlink_bin, "locks", "claim", str(issue)])
+            except FileNotFoundError:
+                # The tracker executable never started.
+                files.remove_json(name)
+                return False
+            if reserved.returncode == 0 and "already hold" in ((reserved.stdout or "") + (reserved.stderr or "")).lower():
+                # Chainlink's idempotent acknowledgement did not grant a new lock.
+                files.remove_json(name)
+                return False
+            if reserved.returncode != 0:
+                return False  # Inconclusive; leave the send journal.
+            lock = claim_lock_identity(claims, issue)
+            if lock is None:
+                raise ValueError("CI probe reservation has no exact tracker receipt")
+            receipt = {"claim": identity, "lock": lock}
+            try:
+                files.replace_json(name, receipt)
+            except OSError:
+                # The response and exact reservation were observed under the
+                # tracker mutex. Still attempt to commit that proof in the ledger.
+                pass
+            ledger["ci_probes"][key] = receipt
+            ledger["remote_claims"][key] = receipt
+    return True
+
+
+def bind_checkpoint_reservation(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> None:
+    """Replace the old lock identity when a parked probe really reserves the issue."""
+    from .autonomy import _locked_tracker_claims
+    from .pr_ownership import (
+        _verified_leaf_binding, claim_identity, claim_lock_identity, locked_pr_ledger, protected_pr_lock,
+    )
+
+    path = checkpoint_path(home, record.issue_id)
+    payload = checkpoint_payload(path, authority_home=home)
+    _, claim, evidence = _parse_checkpoint(path, payload, authority_home=home)
+    if not same_ci_claim(claim, record):
+        raise ValueError("CI probe reservation differs from the protected claim")
+    previous = _checkpoint_identity(payload)
+    key = str(claim.issue_id)
+    with protected_pr_lock(home) as files:
+        with _locked_tracker_claims(home), locked_pr_ledger(files) as ledger:
+            binding = _verified_leaf_binding(ledger, claim.issue_id, claim.attempt, evidence.pr_url, previous)
+            proof = _probe_outcome(files, ledger, claim.issue_id)
+            lock = claim_lock_identity(claims, claim.issue_id)
+            if (binding is None or lock is None or proof != {"claim": claim_identity(record), "lock": lock}
+                    or not same_ci_claim(latest_ci_claim(claims, claim.issue_id), record)):
+                raise ValueError("CI probe reservation is not the exact recorded acquisition")
+            payload["lock_identity"] = lock
+            binding.update(checkpoint=_checkpoint_identity(payload), payload=payload)
+            ledger["remote_claims"][key] = proof
+            del ledger["ci_probes"][key]
+        files.remove_json(_probe_name(claim.issue_id))
 
 
 def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:
@@ -103,10 +263,63 @@ def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:
         raise RuntimeError("CI continuation labels were not retired")
 
 
+def complete_operator_release(home: Path, release: dict, claims: ChainlinkClaims | None = None) -> None:
+    """Replay cleanup of a committed release while holding the issue resource lock."""
+    from .autonomy import _locked_tracker_claims
+    from .pr_ownership import pr_ledger_transaction, retire_leaf_open_marker
+    from .publication_release import activate_publication_release
+    from .run_state import load_run_state, process_is_alive, run_state_path
+
+    if release["retired"]:
+        return
+    issue, attempt = release["issue_id"], release["attempt"]
+    evidence_path = home / "state/worklink/evidence" / f"{issue}-{attempt}.json"
+    record = {key: release[key] for key in ("issue_id", "attempt", "pr_url", "reason", "released_at")}
+    payload = release["checkpoint_payload"]
+    if payload is not None:
+        assert claims is not None
+        path = checkpoint_path(home, issue)
+        state, claim, _ = _parse_checkpoint(path, payload, authority_home=home)
+        with _locked_tracker_claims(home):
+            if not same_ci_claim(latest_ci_claim(claims, issue), claim) or claims._lock_still_held_by(claim):
+                raise ValueError("released CI checkpoint no longer matches a quiescent claim")
+            retained = load_run_state(home, issue)
+            if retained is not None and retained != state:
+                raise ValueError("released CI checkpoint no longer matches retained worker state")
+            block_ci_redispatch(claims, issue)
+            activate_publication_release(home, evidence_path, record)
+            run_state_path(home, issue).unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                return  # The committed release remains discoverable by the next reaper tick.
+    elif release["pending_open"] is not None:
+        assert claims is not None
+        recovery = release["pending_open"]["recovery"]
+        [claim] = claim_records_from_comments([recovery["claim"]])
+        expected = replace(WorklinkRunState.from_json(recovery["state"]), phase="claiming", ci_deadline_at=None)
+        with _locked_tracker_claims(home):
+            retained = load_run_state(home, issue)
+            if (not same_ci_claim(latest_ci_claim(claims, issue), claim) or claims._lock_still_held_by(claim)
+                    or (retained is not None and (retained != expected or process_is_alive(retained)))):
+                raise ValueError("released leaf open is no longer quiescent")
+            activate_publication_release(home, evidence_path, record)
+            retire_leaf_open_marker(home, issue, attempt)
+            run_state_path(home, issue).unlink(missing_ok=True)
+    else:
+        activate_publication_release(home, evidence_path, record)
+    with pr_ledger_transaction(home) as ledger:
+        current = ledger["publication_releases"][f"{issue}/{attempt}"]
+        if current != release:
+            raise ValueError("operator release changed during cleanup")
+        current.update(retired=True, checkpoint_payload=None, pending_open=None)
+
+
 def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:
     """Restore only the capture bound to this validated attempt checkpoint."""
-    state, _, _ = load_checkpoint(checkpoint_path(home, issue_id))
-    data = json.loads(checkpoint_path(home, issue_id).read_text(encoding="utf-8"))
+    path = checkpoint_path(home, issue_id)
+    data = checkpoint_payload(path, authority_home=home)
+    state, _, _ = _parse_checkpoint(path, data, authority_home=home)
     capture = data.get("publication")
     if not isinstance(capture, dict):
         raise SafeGitError(
@@ -153,10 +366,18 @@ def _restore_legacy_ci_hold(data: dict, evidence: WorklinkEvidence) -> WorklinkE
     return evidence
 
 
-def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
+def load_checkpoint(
+    path: Path, *, authority_home: Path | None = None,
+) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
+    return _parse_checkpoint(path, checkpoint_payload(path, authority_home=authority_home),
+                             authority_home=authority_home)
+
+
+def _parse_checkpoint(
+    path: Path, data: dict, *, authority_home: Path | None,
+) -> tuple[WorklinkRunState, ClaimRecord, WorklinkEvidence]:
     from .ci_gate import _PR, _SHA
 
-    data = json.loads(path.read_text(encoding="utf-8"))
     if data["version"] != 1:
         raise ValueError("unsupported CI checkpoint")
     state = WorklinkRunState.from_json(data["state"])
@@ -182,6 +403,14 @@ def load_checkpoint(path: Path) -> tuple[WorklinkRunState, ClaimRecord, Worklink
     published = replace(evidence, status="completed", failure_reason=None, blocked_reason=None)
     if not validate_evidence(published).review_ready:
         raise ValueError("CI checkpoint lost its validated publication evidence")
+    if authority_home is not None:
+        from .pr_ownership import publication_is_verified_released, read_pr_ledger, verify_leaf_ci
+
+        ledger = read_pr_ledger(authority_home)
+        release = ledger["publication_releases"].get(f"{claim.issue_id}/{claim.attempt}")
+        if not (publication_is_verified_released(ledger, claim.issue_id, claim.attempt, evidence.pr_url)
+                and release["checkpoint_payload"] == data):
+            verify_leaf_ci(authority_home, claim.issue_id, claim.attempt, evidence.pr_url, _checkpoint_identity(data))
     return state, claim, evidence
 
 
@@ -192,7 +421,7 @@ def adopt_legacy_starved(
     from .autonomy import make_claims
     from .ci_gate import _PR
     from .factory_state import factory_issue_resource_lock
-    from .publication_release import publication_is_released
+    from .pr_ownership import publication_is_verified_released, read_pr_ledger
 
     repo_raw = repo or os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
     if not repo_raw or not (home / "state" / "worklink" / "evidence").is_dir():
@@ -210,7 +439,7 @@ def adopt_legacy_starved(
             path = home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
             data = json.loads(path.read_text(encoding="utf-8"))
             evidence = _evidence(data)
-            if publication_is_released(home, path, evidence.pr_url):
+            if publication_is_verified_released(read_pr_ledger(home), issue_id, claim.attempt, evidence.pr_url):
                 continue
             match = _PR.fullmatch(evidence.pr_url or "")
             if (evidence.issue != issue_id or evidence.attempt != claim.attempt
@@ -232,9 +461,30 @@ def adopt_legacy_starved(
 
 
 def retained_checkouts(home: Path) -> set[Path]:
-    return {
+    from .pr_ownership import read_pr_ledger
+
+    # Reclamation callers may hold the tracker mutex. Contention must abort
+    # reclamation, never wait for admission or mean "nothing retained".
+    ledger = read_pr_ledger(home, blocking=False)
+    protected = {}
+    open_paths = set()
+    for owner, binding in ledger["leaf_bindings"].items():
+        if binding.get("payload") is not None:
+            protected[int(owner.split("/")[0])] = binding["payload"]
+        pending = binding.get("open")
+        if pending and pending.get("recovery"):
+            open_paths.add(Path(pending["recovery"]["state"]["checkout"]).resolve())
+    for pending in ledger["pending_leaves"].values():
+        if pending.get("recovery"):
+            open_paths.add(Path(pending["recovery"]["state"]["checkout"]).resolve())
+    for release in ledger["publication_releases"].values():
+        if release.get("checkpoint_payload") is not None:
+            protected[release["issue_id"]] = release["checkpoint_payload"]
+
+    return open_paths | {Path(data["state"]["checkout"]).resolve() for data in protected.values()} | {
         Path(load_checkpoint(path)[0].checkout).resolve()
         for path in (home / "state" / "worklink" / "ci-starved").glob("*.json")
+        if not path.stem.isdecimal() or int(path.stem) not in protected
     }
 
 
@@ -345,9 +595,22 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
     path = checkpoint_path(home, issue_id)
     try:
         from .run_state import load_run_state, process_is_alive
+        from .pr_ownership import bound_leaf_settlements, leaf_ci_recoveries, read_leaf_ci_terminal, read_pr_ledger
+
+        settlement = bound_leaf_settlements(home).get(issue_id)
+        if settlement is not None:
+            return await WorklinkRunner(home=home, repo=Path(settlement["repo"])).reattach(issue_id)
+        protected = leaf_ci_recoveries(home).get(issue_id)
+        if protected is not None:
+            state, claim, evidence = _parse_checkpoint(path, protected, authority_home=home)
+            release = read_pr_ledger(home)["publication_releases"].get(f"{issue_id}/{claim.attempt}")
+            if release is not None or read_leaf_ci_terminal(home, issue_id, claim.attempt, evidence.pr_url):
+                return await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
+                    issue_id,
+                )
         retained = load_run_state(home, issue_id)
         retry_at = ci_rate_limit_until(home)
-        if retry_at > time.time() and path.is_file():
+        if retry_at > time.time() and (protected is not None or path.is_file()):
             return WorklinkRunResult(issue_id, retained.attempt if retained else None, "ci_waiting",
                                      reason=str(_RateLimited(retry_at)))
         if (retained is not None and retained.handle_substrate == "controller"
@@ -355,10 +618,11 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
             if process_is_alive(retained):
                 return WorklinkRunResult(issue_id, retained.attempt, "ci_waiting",
                     reason="CI controller still owns the wait")
-            return await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
-                issue_id, autonomous=True,
-            )
-        state, claim, _ = load_checkpoint(path)
+            if protected is None:
+                return await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
+                    issue_id, autonomous=True,
+                )
+        state, claim, _ = load_checkpoint(path, authority_home=home)
         result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
             state.issue_id,
         )
@@ -384,9 +648,10 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
 
 
 async def resume_for_home(home: Path) -> None:
+    from .pr_ownership import bound_leaf_settlements, leaf_ci_recoveries
     from .run_state import list_run_states
 
-    issue_ids = set()
+    issue_ids = set(leaf_ci_recoveries(home)) | set(bound_leaf_settlements(home))
     for state in list_run_states(home):
         if (state.handle_substrate == "controller" and state.phase == "ci_wait"
                 and state.ci_deadline_at is not None):

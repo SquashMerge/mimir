@@ -1,16 +1,1048 @@
-"""Keep PR remediation out of a leaf controller's publication lifecycle."""
+"""Controller-owned PR authority and shared local-build admission."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
+import time
+from typing import TYPE_CHECKING, Any
 
 from mimir.github_identity import same_github_pr_url
-from .publication_release import publication_is_released
 from .run_state import WorklinkRunState, runs_dir
+
+if TYPE_CHECKING:
+    from .claims import ChainlinkClaims, ClaimRecord
+
+LEDGER = "pr-remediation-v1.json"
+_LOCK = "pr-control.lock"
+_REPO = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
+_PHASES = {"queued", "running", "publishing", "parked_ci", "terminal"}
+_CLASSES = {"issue", "pr"}
+_MAX_STATE_BYTES = 32 * 1024 * 1024
+
+
+class PRControlError(RuntimeError):
+    """Authority cannot be established from controller state."""
+
+
+def pr_control_directory(home: Path) -> Path:
+    return home.absolute() / ".mimir/cultivate/pr-control"
+
+
+def _canonical_repo(repository: str) -> str:
+    if not _REPO.fullmatch(repository) or any(p in {".", ".."} for p in repository.split("/")):
+        raise ValueError("invalid PR repository")
+    return repository.lower()
+
+
+def _pr_key(repository: str, number: int) -> str:
+    if type(number) is not int or number < 1:
+        raise ValueError("invalid PR number")
+    return f"{_canonical_repo(repository)}#{number}"
+
+
+def _checked_file(fd: int) -> os.stat_result:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.geteuid() or info.st_nlink != 1):
+        raise PRControlError("invalid PR control file identity")
+    return info
+
+
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _json_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PRControlError("duplicate member in PR control state")
+        result[key] = value
+    return result
+
+
+class ProtectedPRFiles:
+    """Dirfd-relative JSON I/O, available only while holding the stable lock."""
+
+    def __init__(self, directory: Path, fd: int, lock: int) -> None:
+        self.directory = directory
+        self._fd = fd
+        self._lock = lock
+
+    def _verify(self) -> None:
+        from .daemon_service import directory_fd
+
+        with directory_fd(self.directory) as current:
+            info = os.fstat(current)
+            if (not _same_inode(info, os.fstat(self._fd))
+                    or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                    or not _same_inode(_checked_file(self._lock),
+                                       os.stat(_LOCK, dir_fd=current, follow_symlinks=False))):
+                raise PRControlError("PR control directory or lock changed")
+
+    @contextmanager
+    def _file(self, name: str) -> Iterator[int]:
+        if not re.fullmatch(r"[a-z][a-z0-9-]*\.json", name):
+            raise ValueError("invalid PR control file name")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._fd)
+        try:
+            info = _checked_file(fd)
+            if (info.st_size > _MAX_STATE_BYTES
+                    or not _same_inode(info, os.stat(name, dir_fd=self._fd, follow_symlinks=False))):
+                raise PRControlError("invalid PR control state identity")
+            yield fd
+        finally:
+            os.close(fd)
+
+    def read_json(self, name: str) -> Any:
+        try:
+            with self._file(name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(_MAX_STATE_BYTES + 1)
+                if len(raw) > _MAX_STATE_BYTES:
+                    raise PRControlError("PR control state is too large")
+                return json.loads(raw, object_pairs_hook=_json_members, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError) as exc:
+            raise PRControlError("corrupt PR control state") from exc
+
+    def replace_json(self, name: str, payload: Any) -> None:
+        raw = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+        if len(raw) > _MAX_STATE_BYTES:
+            raise PRControlError("PR control state is too large")
+        # Never repair an unexpected inode by silently replacing it.
+        try:
+            with self._file(name):
+                pass
+        except FileNotFoundError:
+            pass
+        temporary = ".write-" + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=self._fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._verify()
+            os.replace(temporary, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+            os.fsync(self._fd)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=self._fd)
+            except FileNotFoundError:
+                pass
+
+    def remove_json(self, name: str) -> None:
+        try:
+            with self._file(name):
+                self._verify()
+                os.unlink(name, dir_fd=self._fd)
+                os.fsync(self._fd)
+        except FileNotFoundError:
+            pass
+
+
+def _invalid_constant(_value: str) -> None:
+    raise PRControlError("invalid number in PR control state")
+
+
+@contextmanager
+def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True) -> Iterator[ProtectedPRFiles | None]:
+    """Common authority lock; always acquire it before *waiting* on another lock.
+
+    A read-only caller may pass create=False. An absent directory is empty;
+    an initialized directory with a missing lock and existing state is not.
+    """
+    from .daemon_service import directory_fd
+
+    directory = pr_control_directory(home)
+    if create:
+        for path in (directory.parent.parent, directory.parent, directory):
+            with directory_fd(path.parent) as parent:
+                try:
+                    os.mkdir(path.name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                else:
+                    os.fsync(parent)
+    with directory_fd(directory.parent.parent.parent) as home_fd:
+        if os.fstat(home_fd).st_uid != os.geteuid():
+            raise PRControlError("invalid PR control home owner")
+    for ancestor in (directory.parent.parent, directory.parent):
+        try:
+            with directory_fd(ancestor) as fd:
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise PRControlError("invalid PR control parent identity")
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(directory_fd(directory))
+        except FileNotFoundError:
+            if create or os.path.lexists(directory):
+                raise
+            yield None
+            return
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PRControlError("invalid PR control directory")
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            lock = os.open(_LOCK, flags, dir_fd=fd)
+        except FileNotFoundError:
+            entries = os.listdir(fd)
+            try:
+                # A competing initializer may have committed between ENOENT
+                # and readdir. Open its sidecar rather than replacing it.
+                lock = os.open(_LOCK, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if entries:
+                    raise PRControlError("PR control state has no lock") from None
+                if not create:
+                    yield None
+                    return
+                try:
+                    lock = os.open(_LOCK, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                except FileExistsError:
+                    lock = os.open(_LOCK, flags, dir_fd=fd)
+        stack.callback(os.close, lock)
+        _checked_file(lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        files = ProtectedPRFiles(directory, fd, lock)
+        files._verify()
+        yield files
+
+
+def _new_ledger() -> dict[str, Any]:
+    return {
+        "version": 1, "next_ready_sequence": 1, "last_admitted_class": None,
+        "pending_leaves": {}, "leaf_bindings": {}, "prs": {}, "deliveries": {}, "issues": {},
+        "publication_releases": {}, "remote_claims": {}, "ci_probes": {},
+    }
+
+
+def _record(kind: str, owner_id: str, phase: str, **values: Any) -> dict[str, Any]:
+    return {
+        "owner_kind": kind, "owner_id": owner_id, "phase": phase,
+        "order": None, "attachments": [], "ready_sequence": None, "slot": False,
+        "controller_identity": None, "launch_generation": 0, "cas": None,
+        "result": None, "ci": None, "comment": None, "head_repo": None, "head_ref": None,
+        **values,
+    }
+
+
+def _positive(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _validate_ledger(state: Any) -> None:
+    if (not isinstance(state, dict) or state.keys() != _new_ledger().keys()
+            or type(state["version"]) is not int or state["version"] != 1
+            or not _positive(state["next_ready_sequence"])
+            or state["last_admitted_class"] not in (*_CLASSES, None)
+            or any(not isinstance(state[k], dict) for k in
+                   ("pending_leaves", "leaf_bindings", "prs", "deliveries", "issues",
+                    "publication_releases", "remote_claims", "ci_probes"))):
+        raise PRControlError("invalid PR control ledger")
+    for owner, release in state["publication_releases"].items():
+        if (not isinstance(release, dict)
+                or release.keys() != {"issue_id", "attempt", "pr_url", "reason", "released_at",
+                                      "from_ci_wait", "checkpoint_payload", "retired", "pending_open"}
+                or not _positive(release["issue_id"]) or not _positive(release["attempt"])
+                or owner != f"{release['issue_id']}/{release['attempt']}"
+                or not isinstance(release["reason"], str) or not release["reason"].strip()
+                or type(release["from_ci_wait"]) is not bool or type(release["retired"]) is not bool
+                or not isinstance(release["pr_url"], str)
+                or re.fullmatch(r"https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9]\d*", release["pr_url"]) is None
+                or datetime.fromisoformat(release["released_at"]).utcoffset() is None
+                or (release["from_ci_wait"] and release["pending_open"] is not None)
+                or (release["checkpoint_payload"] is not None) != (release["from_ci_wait"] and not release["retired"])
+                or (release["checkpoint_payload"] is not None and not isinstance(release["checkpoint_payload"], dict))
+                or (release["pending_open"] is not None and (release["retired"] or not isinstance(release["pending_open"], dict)))):
+            raise PRControlError("invalid protected publication release")
+        issue, attempt = release["issue_id"], release["attempt"]
+        _, _, _, org, repo, _, _ = release["pr_url"].split("/")
+        _canonical_repo(f"{org}/{repo}")
+        if release["checkpoint_payload"] is not None:
+            from .ci_recovery import _parse_checkpoint
+
+            _, claim, evidence = _parse_checkpoint(
+                Path(f"{issue}.json"), release["checkpoint_payload"], authority_home=None,
+            )
+            if ((claim.issue_id, claim.attempt) != (issue, attempt)
+                    or not same_github_pr_url(evidence.pr_url, release["pr_url"])):
+                raise PRControlError("protected release checkpoint differs from the verified publication")
+        if (pending := release["pending_open"]) is not None:
+            from .claims import claim_records_from_comments
+
+            [claim] = claim_records_from_comments([pending["recovery"]["claim"]])
+            run = WorklinkRunState.from_json(pending["recovery"]["state"])
+            if ((pending["issue"], pending["attempt"], claim.issue_id, claim.attempt, run.issue_id, run.attempt)
+                    != (issue, attempt, issue, attempt, issue, attempt)
+                    or pending["repository"] != f"{org}/{repo}".lower()
+                    or pending["head_ref"] != f"refs/heads/{run.branch}"):
+                raise PRControlError("protected release pending attempt differs from the verified publication")
+    sequences = set()
+
+    def sequence(value: Any) -> None:
+        if not _positive(value) or value >= state["next_ready_sequence"] or value in sequences:
+            raise PRControlError("invalid PR control ready sequence")
+        sequences.add(value)
+
+    for key, row in state["issues"].items():
+        if re.fullmatch(r"[1-9]\d*", key) is None or not isinstance(row, dict) or not _positive(row.get("expires")):
+            raise PRControlError("invalid issue waiter")
+        sequence(row.get("sequence"))
+    for key, row in state["pending_leaves"].items():
+        if (not isinstance(row, dict) or not _positive(row.get("issue")) or not _positive(row.get("attempt"))
+                or key != f"{row['issue']}/{row['attempt']}"
+                or _canonical_repo(row["repository"]) != row["repository"]
+                or _canonical_repo(row["head_repo"]) != row["head_repo"]
+                or not isinstance(row.get("head_ref"), str) or not row["head_ref"].startswith("refs/heads/")):
+            raise PRControlError("invalid pending leaf")
+    for key, row in state["prs"].items():
+        repo, _, number = key.partition("#")
+        if (_pr_key(repo, int(number)) != key or not isinstance(row, dict)
+                or row.keys() != _record("", "", "").keys()
+                or row["phase"] not in _PHASES or row["owner_kind"] not in {"leaf", "pr"}
+                or not isinstance(row["owner_id"], str) or not row["owner_id"]
+                or type(row["slot"]) is not bool or not isinstance(row["attachments"], list)
+                or type(row["launch_generation"]) is not int or row["launch_generation"] < 0
+                or row["slot"] != (row["owner_kind"] == "pr" and row["phase"] in {"running", "publishing"})
+                or (row["owner_kind"] == "pr") != isinstance(row["order"], dict)
+                or (row["phase"] == "queued") != (row["ready_sequence"] is not None)):
+            raise PRControlError("invalid protected PR record")
+        if row["phase"] == "queued":
+            if row["owner_kind"] != "pr":
+                raise PRControlError("invalid queued PR owner")
+            sequence(row["ready_sequence"])
+        if (_canonical_repo(row["head_repo"]) != row["head_repo"]
+                or not row["head_ref"].startswith("refs/heads/")):
+            raise PRControlError("invalid protected PR head")
+        if row["owner_kind"] == "pr":
+            source = state["deliveries"].get(row["owner_id"])
+            if (not isinstance(source, dict)
+                    or (source.get("key"), source.get("order"), source.get("head_repo"), source.get("head_ref"))
+                    != (key, row["order"], row["head_repo"], row["head_ref"])
+                    or (row["phase"] == "terminal") != (source.get("status") in {"consumed", "stale", "expired"})):
+                raise PRControlError("protected PR order differs from its source")
+        elif state["leaf_bindings"].get(row["owner_id"], {}).get("key") != key:
+            raise PRControlError("protected leaf has no exact binding")
+        for delivery in row["attachments"]:
+            proof = state["deliveries"].get(delivery)
+            if not isinstance(proof, dict) or proof.get("key") != key or proof.get("status") != "attached":
+                raise PRControlError("invalid attached PR delivery")
+    for row in state["deliveries"].values():
+        if (not isinstance(row, dict) or row.get("key") not in state["prs"]
+                or row.get("status") not in {"queued", "attached", "consumed", "stale", "expired"}
+                or not isinstance(row.get("order"), dict) or not _positive(row.get("expires"))):
+            raise PRControlError("invalid PR delivery")
+    for owner, binding in state["leaf_bindings"].items():
+        if (not re.fullmatch(r"[1-9]\d*/[1-9]\d*", owner) or not isinstance(binding, dict)
+                or binding.get("key") not in state["prs"] or owner in state["pending_leaves"]
+                or (binding.get("checkpoint") is not None
+                    and not re.fullmatch(r"[0-9a-f]{64}", binding["checkpoint"]))):
+            raise PRControlError("invalid protected leaf binding")
+
+
+def _read_ledger(files: ProtectedPRFiles | None) -> dict[str, Any]:
+    if files is None:
+        return _new_ledger()
+    try:
+        state = files.read_json(LEDGER)
+    except FileNotFoundError:
+        return _new_ledger()
+    try:
+        if isinstance(state, dict):
+            state.setdefault("publication_releases", {})
+            state.setdefault("remote_claims", {})
+            state.setdefault("ci_probes", {})
+            for release in state["publication_releases"].values():
+                if isinstance(release, dict):
+                    release.setdefault("pending_open", None)
+        _validate_ledger(state)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise PRControlError("invalid PR control ledger") from exc
+    return state
+
+
+def read_pr_ledger(home: Path, *, blocking: bool = True) -> dict[str, Any]:
+    """Internal controller snapshot; never return this through a poller/tool."""
+    with protected_pr_lock(home, create=False, blocking=blocking) as files:
+        return _read_ledger(files)
+
+
+@contextmanager
+def locked_pr_ledger(files: ProtectedPRFiles) -> Iterator[dict[str, Any]]:
+    state = _read_ledger(files)
+    before = deepcopy(state)
+    yield state
+    if state != before:
+        _validate_ledger(state)
+        files.replace_json(LEDGER, state)
+
+
+@contextmanager
+def pr_ledger_transaction(home: Path) -> Iterator[dict[str, Any]]:
+    """Commit a controller-only ledger update once, or leave the old state intact."""
+    with protected_pr_lock(home) as files:
+        assert files is not None
+        with locked_pr_ledger(files) as state:
+            yield state
+
+
+@dataclass(frozen=True)
+class PROwner:
+    owner_kind: str
+    owner_id: str
+    phase: str
+    delivery_disposition: str | None = None
+
+
+def resolve_pr_owner(
+    home: Path, repository: str, number: int, *, delivery_id: str | None = None,
+    head_repo: str | None = None, head_ref: str | None = None,
+) -> PROwner | None:
+    """Read-only projection for the trusted poller, never an authority input."""
+    key = _pr_key(repository, number)
+    state = read_pr_ledger(home)
+    row = state["prs"].get(key)
+    if row is None:
+        if head_repo is not None and head_ref is not None:
+            branch_owner = _pending_branch_owner(state, repository.lower(), _canonical_repo(head_repo), head_ref)
+            if branch_owner is not None:
+                return PROwner("leaf", branch_owner, "publishing")
+        return None
+    delivery = state["deliveries"].get(delivery_id)
+    return PROwner(row["owner_kind"], row["owner_id"], row["phase"],
+                   delivery["status"] if delivery is not None and delivery["key"] == key else None)
+
+
+def _next_sequence(state: dict[str, Any]) -> int:
+    sequence = state["next_ready_sequence"]
+    state["next_ready_sequence"] += 1
+    return sequence
+
+
+def _pending_branch_owner(state: dict[str, Any], repo: str, head_repo: str, head_ref: str) -> str | None:
+    return next((owner for owner, row in state["pending_leaves"].items()
+                 if (row["repository"], row["head_repo"], row["head_ref"]) == (repo, head_repo, head_ref)), None)
+
+
+def protected_leaf_claim_refusal(state: dict, issue: int) -> str | None:
+    if any(row["issue"] == issue for row in state["pending_leaves"].values()):
+        return "publication_intent_exists"
+    prefix = f"{issue}/"
+    for owner, binding in state["leaf_bindings"].items():
+        if owner.startswith(prefix):
+            row = state["prs"][binding["key"]]
+            if (binding.get("payload") is not None or binding.get("terminal") is not None
+                    or (row["owner_id"] == owner and row["phase"] == "parked_ci")):
+                return "ci_wait_recovery_required"
+            if row["owner_id"] == owner and row["phase"] == "publishing":
+                return "publication_intent_exists"
+    if any(owner.startswith(prefix) and not release["retired"]
+           for owner, release in state["publication_releases"].items()):
+        return "publication_intent_exists"
+    return None
+
+
+def begin_leaf_publication(
+    home: Path, repository: str, branch: str, issue: int, attempt: int, *, head_repo: str,
+    recovery: dict | None = None,
+) -> None:
+    repo = _canonical_repo(repository)
+    head_repo = _canonical_repo(head_repo)
+    owner = f"{issue}/{attempt}"
+    with pr_ledger_transaction(home) as state:
+        if (protected_leaf_claim_refusal(state, issue) is not None
+                or owner in state["leaf_bindings"]
+                or _pending_branch_owner(state, repo, head_repo, f"refs/heads/{branch}") is not None):
+            raise PRControlError("leaf PR open requires reconciliation of a pending provider effect")
+        state["pending_leaves"][owner] = {
+            "repository": repo, "head_repo": head_repo, "head_ref": f"refs/heads/{branch}",
+            "issue": issue, "attempt": attempt, "recovery": recovery, "open_stage": "prepared",
+        }
+
+
+def leaf_open_recovery(home: Path, issue: int) -> tuple[dict, str | None] | None:
+    state = read_pr_ledger(home)
+    pending = [(row, None) for row in state["pending_leaves"].values() if row["issue"] == issue]
+    for owner, binding in state["leaf_bindings"].items():
+        row = state["prs"][binding["key"]]
+        if owner.startswith(f"{issue}/") and binding.get("open") is not None:
+            if ((row["owner_id"] == owner and row["phase"] == "publishing")
+                    or not binding["open"].get("marker_retired")
+                    or (binding.get("terminal") and binding.get("payload") is None)):
+                pending.append((binding["open"], _leaf_url(binding)))
+    if len(pending) > 1:
+        raise PRControlError("multiple pending leaf publications for one issue")
+    return pending[0] if pending else None
+
+
+def publishing_leaf_open(state: dict, issue: int, attempt: int) -> tuple[dict, str] | None:
+    owner = f"{issue}/{attempt}"
+    binding = state["leaf_bindings"].get(owner)
+    if binding is not None and binding.get("open") is not None:
+        row = state["prs"][binding["key"]]
+        if row["owner_kind"] == "leaf" and row["owner_id"] == owner and row["phase"] == "publishing":
+            return binding["open"], _leaf_url(binding)
+    return None
+
+
+def set_leaf_open_stage(home: Path, issue: int, attempt: int, stage: str) -> None:
+    with pr_ledger_transaction(home) as state:
+        intent = state["pending_leaves"][f"{issue}/{attempt}"]
+        if (intent.get("open_stage"), stage) not in {("prepared", "sending"), ("sending", "not_started")}:
+            raise PRControlError("invalid leaf publication stage")
+        intent["open_stage"] = stage
+
+
+def discard_unstarted_leaf_open(home: Path, issue: int, attempt: int) -> None:
+    with pr_ledger_transaction(home) as state:
+        owner = f"{issue}/{attempt}"
+        intent = state["pending_leaves"].get(owner, {})
+        if intent.get("open_stage") not in {"prepared", "not_started"} and not intent.get("not_started"):
+            raise PRControlError("leaf PR open may still have a provider effect")
+        del state["pending_leaves"][owner]
+
+
+def retire_leaf_open_marker(home: Path, issue: int, attempt: int) -> None:
+    path = home / "state/worklink/publications" / f"{issue}.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > 1024
+                or json.loads(stream.read(1025)) != {"issue": issue, "attempt": attempt}
+                or not _same_inode(info, path.lstat())):
+            raise PRControlError("ordinary publication marker differs from protected attempt")
+        path.unlink(missing_ok=True)
+
+
+def mark_leaf_open_marker_retired(home: Path, issue: int, attempt: int) -> None:
+    with pr_ledger_transaction(home) as state:
+        binding = state["leaf_bindings"].get(f"{issue}/{attempt}")
+        if binding is not None and binding.get("open") is not None:
+            binding["open"]["marker_retired"] = True
+
+
+@contextmanager
+def leaf_provider_open_lock(home: Path, issue: int) -> Iterator[int]:
+    """Exclude an in-flight gh process even if its controller has died."""
+    from .daemon_service import directory_fd
+
+    if not _positive(issue):
+        raise ValueError("invalid issue ID")
+    name = f"leaf-open-{issue}.lock"
+    with directory_fd(pr_control_directory(home)) as directory:
+        fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not _same_inode(_checked_file(fd), os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                raise PRControlError("leaf publication lock changed")
+            yield fd
+        finally:
+            # Do not unlock explicitly: an inherited descriptor must retain it
+            # if controller execution is interrupted before the child exits.
+            os.close(fd)
+
+
+def bind_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -> None:
+    """Bind a provider result before clearing the crash-gap intent, in one commit."""
+    from .ci_gate import _PR
+
+    match = _PR.fullmatch(pr_url)
+    if match is None:
+        raise PRControlError("invalid leaf publication PR")
+    key = _pr_key(match[1], int(match[2]))
+    owner = f"{issue}/{attempt}"
+    with pr_ledger_transaction(home) as state:
+        pending = state["pending_leaves"].get(owner)
+        previous = state["prs"].get(key)
+        if pending is None and previous is not None and (
+            previous["owner_kind"], previous["owner_id"]
+        ) == ("leaf", owner):
+            return
+        if (pending is None or pending["repository"] != match[1].lower()
+                or (previous is not None and previous["phase"] != "terminal")):
+            raise PRControlError("leaf PR publication conflicts with protected ownership")
+        state["prs"][key] = _record("leaf", owner, "publishing",
+                                     head_repo=pending["head_repo"], head_ref=pending["head_ref"])
+        state["leaf_bindings"][owner] = {"key": key, "checkpoint": None, "open": pending}
+        del state["pending_leaves"][owner]
+
+
+def mark_leaf_ci(
+    home: Path, issue: int, attempt: int, pr_url: str, *,
+    head: str, deadline: str | None, checkpoint: str, payload: dict, remote_claim: dict | None,
+) -> None:
+    """An ordinary producer can park only its own previously bound PR."""
+    with pr_ledger_transaction(home) as state:
+        row = _bound_leaf(state, issue, attempt, pr_url)
+        if row is not None and row["phase"] != "terminal":
+            binding = state["leaf_bindings"][f"{issue}/{attempt}"]
+            if binding.get("terminal") is not None:
+                raise PRControlError("cannot replace a terminal CI decision")
+            row.update(phase="parked_ci", ci={"head": head, "deadline": deadline})
+            binding.update(checkpoint=checkpoint, payload=payload)
+            if binding.get("open", {}) and binding["open"].get("marker_retired"):
+                binding["open"] = None
+            binding.pop("charged_before_launch", None)
+            state["ci_probes"].pop(str(issue), None)
+        elif f"{issue}/{attempt}" in state["leaf_bindings"]:
+            raise PRControlError("CI checkpoint no longer owns the protected leaf")
+        else:
+            _verified_leaf_binding(state, issue, attempt, pr_url, checkpoint)
+        freed = remote_claim is not None and state["remote_claims"].get(str(issue)) != remote_claim
+        if remote_claim is None:
+            state["remote_claims"].pop(str(issue), None)
+        else:
+            state["remote_claims"][str(issue)] = remote_claim
+    if freed:
+        from mimir.poller_triggers import notify_poller
+
+        notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+
+
+def is_protected_leaf(home: Path, issue: int, attempt: int) -> bool:
+    return f"{issue}/{attempt}" in read_pr_ledger(home)["leaf_bindings"]
+
+
+def verify_leaf_ci(home: Path, issue: int, attempt: int, pr_url: str, checkpoint: str) -> bool:
+    """Corroborate a checkpoint without importing pre-upgrade leaf authority."""
+    return _verified_leaf_binding(read_pr_ledger(home), issue, attempt, pr_url, checkpoint) is not None
+
+
+def update_leaf_ci_checkpoint(
+    home: Path, issue: int, attempt: int, pr_url: str, *, previous: str, checkpoint: str, payload: dict,
+) -> None:
+    with pr_ledger_transaction(home) as state:
+        binding = _verified_leaf_binding(state, issue, attempt, pr_url, previous)
+        if binding is not None:
+            if binding.get("terminal") is not None:
+                raise PRControlError("cannot update reruns after terminal CI decision")
+            binding.update(checkpoint=checkpoint, payload=payload)
+
+
+def _verified_leaf_binding(
+    state: dict[str, Any], issue: int, attempt: int, pr_url: str, checkpoint: str,
+) -> dict[str, Any] | None:
+    owner = f"{issue}/{attempt}"
+    if owner not in state["leaf_bindings"]:
+        from .ci_gate import _PR
+
+        match = _PR.fullmatch(pr_url)
+        if (protected_leaf_claim_refusal(state, issue) is not None or match is None
+                or _pr_key(match[1], int(match[2])) in state["prs"]):
+            raise PRControlError("CI checkpoint has no matching protected leaf publication")
+        return None
+    binding = state["leaf_bindings"][owner]
+    if (not same_github_pr_url(_leaf_url(binding), pr_url)
+            or binding["checkpoint"] != checkpoint):
+        raise PRControlError("CI checkpoint differs from the protected leaf publication")
+    return binding
+
+
+def _leaf_url(binding: dict) -> str:
+    repo, number = binding["key"].split("#")
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+def leaf_ci_recoveries(home: Path, *, blocking: bool = True) -> dict[int, dict]:
+    state = read_pr_ledger(home, blocking=blocking)
+    recoveries = {}
+    for owner, binding in state["leaf_bindings"].items():
+        issue, _ = map(int, owner.split("/"))
+        if binding.get("payload") is not None:
+            if issue in recoveries:
+                raise PRControlError("multiple protected CI checkpoints for one issue")
+            recoveries[issue] = binding["payload"]
+    for release in state["publication_releases"].values():
+        if release.get("checkpoint_payload") is not None and not release.get("retired"):
+            recoveries[release["issue_id"]] = release["checkpoint_payload"]
+    return recoveries
+
+
+def bound_leaf_settlements(home: Path) -> dict[int, dict]:
+    """Only assigned ordinary cleanup, not a sweep of ambiguous provider opens."""
+    return {
+        int(owner.split("/")[0]): binding["open"]["recovery"]["state"]
+        for owner, binding in read_pr_ledger(home)["leaf_bindings"].items()
+        if binding.get("open") and binding["open"].get("recovery")
+        and ((binding.get("terminal") is not None and binding.get("payload") is None)
+             or (binding.get("terminal") is None and binding.get("payload") is not None
+                 and not binding["open"].get("marker_retired")))
+    }
+
+
+def _bound_leaf(state: dict[str, Any], issue: int, attempt: int, pr_url: str) -> dict[str, Any] | None:
+    from .ci_gate import _PR
+
+    match = _PR.fullmatch(pr_url)
+    if match is None:
+        raise PRControlError("invalid leaf publication PR")
+    row = state["prs"].get(_pr_key(match[1], int(match[2])))
+    if row is not None and (row["owner_kind"], row["owner_id"]) == ("leaf", f"{issue}/{attempt}"):
+        return row
+    return None
+
+
+def record_leaf_ci_terminal(home: Path, issue: int, attempt: int, pr_url: str, decision: dict) -> bool:
+    with pr_ledger_transaction(home) as state:
+        row = _bound_leaf(state, issue, attempt, pr_url)
+        if row is not None and row["phase"] in {"publishing", "parked_ci"}:
+            binding = state["leaf_bindings"][f"{issue}/{attempt}"]
+            # A terminal record must retain its exact checkpoint until replay
+            # completes, even if the ordinary file has already disappeared.
+            if row["phase"] == "parked_ci" and binding.get("payload") is None:
+                raise PRControlError("protected CI recovery payload is missing")
+            if binding.get("terminal") not in (None, decision):
+                raise PRControlError("protected CI terminal decision changed")
+            binding["terminal"] = decision
+            return True
+        if f"{issue}/{attempt}" in state["leaf_bindings"]:
+            raise PRControlError("CI terminal decision has no parked leaf")
+        return False
+
+
+def read_leaf_ci_terminal(home: Path, issue: int, attempt: int, pr_url: str) -> dict[str, Any] | None:
+    binding = read_pr_ledger(home)["leaf_bindings"].get(f"{issue}/{attempt}")
+    if binding is not None and same_github_pr_url(_leaf_url(binding), pr_url):
+        return binding.get("terminal")
+    return None
+
+
+def retire_leaf_ci(home: Path, issue: int, attempt: int, pr_url: str) -> None:
+    with pr_ledger_transaction(home) as state:
+        binding = state["leaf_bindings"].get(f"{issue}/{attempt}")
+        if binding is not None and same_github_pr_url(_leaf_url(binding), pr_url):
+            row = _bound_leaf(state, issue, attempt, pr_url)
+            if row is not None and row["phase"] != "terminal":
+                raise PRControlError("cannot retire a live protected CI checkpoint")
+            binding.update(checkpoint=None, payload=None, terminal=None, open=None)
+            state["ci_probes"].pop(str(issue), None)
+
+
+def finish_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -> None:
+    with pr_ledger_transaction(home) as state:
+        binding = state["leaf_bindings"].get(f"{issue}/{attempt}")
+        if binding is not None and not same_github_pr_url(_leaf_url(binding), pr_url):
+            raise PRControlError("terminal PR differs from the protected leaf")
+        row = _bound_leaf(state, issue, attempt, pr_url)
+        if row is not None and row["phase"] != "terminal":
+            _advance_owner(state, row, covered=(), now=int(time.time()))
+            if binding.get("terminal") is None:
+                binding.pop("open", None)
+
+
+def publication_is_verified_released(state: dict, issue: int, attempt: int, pr_url: str) -> bool:
+    release = state["publication_releases"].get(f"{issue}/{attempt}")
+    return release is not None and same_github_pr_url(release["pr_url"], pr_url)
+
+
+def commit_publication_release(
+    state: dict, record: dict, *, checkpoint_payload: dict | None, pending_open: dict | None = None,
+    probe: dict | None = None,
+) -> None:
+    """Commit the existing operator command's verified decision, not its audit marker."""
+    from .ci_recovery import _checkpoint_identity
+
+    issue, attempt, pr_url = record["issue_id"], record["attempt"], record["pr_url"]
+    owner = f"{issue}/{attempt}"
+    binding = state["leaf_bindings"].get(owner)
+    pending = state["pending_leaves"].get(owner)
+    publishing = publishing_leaf_open(state, issue, attempt)
+    expected_open = publishing[0] if publishing is not None else pending
+    if pending_open != expected_open or publishing is not None and not same_github_pr_url(publishing[1], pr_url):
+        raise PRControlError("pending provider open differs from the verified operator release")
+    if binding is not None:
+        if not same_github_pr_url(_leaf_url(binding), pr_url):
+            raise PRControlError("operator release differs from the protected leaf PR")
+        row = _bound_leaf(state, issue, attempt, pr_url)
+        if row is None or binding.get("terminal") is not None:
+            raise PRControlError("operator release no longer owns the protected PR")
+        if (row["phase"] == "parked_ci") != (checkpoint_payload is not None):
+            raise PRControlError("operator release does not match the protected leaf phase")
+        if (str(issue) in state["ci_probes"] and
+                (probe is None or probe["lock"] is None and probe.get("stage") != "prepared")):
+            raise PRControlError("operator release cannot retire an unresolved tracker reservation request")
+        if checkpoint_payload is not None and binding["checkpoint"] != _checkpoint_identity(checkpoint_payload):
+            raise PRControlError("operator release does not match the protected CI checkpoint")
+        _advance_owner(state, row, covered=(), now=int(time.time()))
+        binding.update(checkpoint=None, payload=None, open=None)
+        state["ci_probes"].pop(str(issue), None)
+    else:
+        from .ci_gate import _PR
+
+        match = _PR.fullmatch(pr_url)
+        if match is None or _pr_key(match[1], int(match[2])) in state["prs"]:
+            raise PRControlError("operator release has no matching protected owner")
+    state["publication_releases"][owner] = {
+        **record, "checkpoint_payload": checkpoint_payload, "retired": False, "pending_open": pending_open,
+    }
+    if pending is not None:
+        del state["pending_leaves"][owner]
+
+
+def _advance_owner(
+    state: dict[str, Any], row: dict[str, Any], *, covered: tuple[str, ...], now: int,
+) -> None:
+    remaining = []
+    for delivery_id in row["attachments"]:
+        delivery = state["deliveries"][delivery_id]
+        if delivery_id in covered:
+            delivery["status"] = "consumed"
+        elif delivery["expires"] <= now:
+            delivery["status"] = "expired"
+        else:
+            remaining.append(delivery_id)
+    row.update(phase="terminal", slot=False, ready_sequence=None, attachments=[])
+    if remaining:
+        _queue_delivery(state, row, remaining[0], remaining[1:])
+
+
+def _queue_delivery(
+    state: dict[str, Any], row: dict[str, Any], delivery_id: str, attachments: list[str],
+) -> None:
+    delivery = state["deliveries"][delivery_id]
+    delivery["status"] = "queued"
+    head_repo, head_ref = delivery["head_repo"], delivery["head_ref"]
+    row.update(_record("pr", delivery_id, "queued", order=deepcopy(delivery["order"]),
+                       attachments=attachments, ready_sequence=_next_sequence(state),
+                       head_repo=head_repo, head_ref=head_ref))
+
+
+def admit_or_attach(
+    home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
+    delivery_id: str, order: dict[str, Any], expires: int,
+) -> str:
+    """Persist one already-authenticated delivery, without charging a build slot."""
+    key = _pr_key(repository, number)
+    head_repo = _canonical_repo(head_repo)
+    if (not head_ref.startswith("refs/heads/") or not delivery_id or not isinstance(order, dict)
+            or not _positive(expires) or expires <= time.time()):
+        raise ValueError("invalid PR delivery")
+    with pr_ledger_transaction(home) as state:
+        previous = state["deliveries"].get(delivery_id)
+        if previous is not None:
+            if (previous["key"], previous["head_repo"], previous["head_ref"], previous["order"]) != (
+                key, head_repo, head_ref, order,
+            ):
+                raise PRControlError("PR delivery identity changed")
+            return previous["status"]
+        row = state["prs"].get(key)
+        if row is None or row["phase"] == "terminal":
+            if _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None:
+                return "deferred"
+            if row is None and _legacy_ownership_refusal(home, repository, number, state) is not None:
+                return "deferred"
+            row = state["prs"].setdefault(key, {})
+            status = "queued"
+        else:
+            status = "attached"
+        state["deliveries"][delivery_id] = {
+            "key": key, "order": deepcopy(order), "status": status, "expires": expires,
+            "head_repo": head_repo, "head_ref": head_ref,
+        }
+        if status == "queued":
+            _queue_delivery(state, row, delivery_id, [])
+        else:
+            row["attachments"].append(delivery_id)
+        return status
+
+
+def update_pr_owner(
+    home: Path, repository: str, number: int, *, owner_id: str, generation: int,
+    phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", **updates: Any,
+) -> None:
+    """Checkpoint one exact protected generation, park it, or settle and transfer."""
+    transitions = {
+        "running": {"running", "publishing", "parked_ci", "terminal"},
+        "publishing": {"publishing", "parked_ci", "terminal"},
+        "parked_ci": {"parked_ci", "queued", "terminal"},
+    }
+    if (updates.keys() - {"cas", "result", "ci", "comment", "controller_identity"}
+            or disposition not in {"consumed", "stale", "expired"}):
+        raise ValueError("invalid PR generation update")
+    key = _pr_key(repository, number)
+    freed = False
+    with pr_ledger_transaction(home) as state:
+        row = state["prs"].get(key)
+        if (row is None or (row["owner_kind"], row["owner_id"], row["launch_generation"]) !=
+                ("pr", owner_id, generation) or phase not in transitions.get(row["phase"], set())):
+            raise PRControlError("PR generation is no longer owned")
+        if phase == "parked_ci" and not (updates.get("ci") or row["ci"]):
+            raise PRControlError("cannot park without a protected CI checkpoint")
+        freed = row["slot"] and phase in {"parked_ci", "terminal"}
+        row.update(updates, phase=phase, slot=phase in {"running", "publishing"})
+        if phase == "queued":
+            row["ready_sequence"] = _next_sequence(state)
+        if phase == "terminal":
+            state["deliveries"][owner_id]["status"] = disposition
+            _advance_owner(state, row, covered=covered, now=int(time.time()))
+        elif covered:
+            for delivery_id in tuple(row["attachments"]):
+                if delivery_id in covered:
+                    state["deliveries"][delivery_id]["status"] = "consumed"
+                    row["attachments"].remove(delivery_id)
+    if freed:
+        from mimir.poller_triggers import notify_poller
+
+        notify_poller(home, "worklink-ready-queue", reason="worklink_slot_released")
+
+
+def charged_pr_slots(state: dict[str, Any]) -> int:
+    return sum(row["slot"] for row in state["prs"].values())
+
+
+def claim_lock_identity(claims: ChainlinkClaims, issue: int) -> dict | None:
+    from .claims import worklink_lock_claimant
+
+    locks = claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False))
+    lock = locks.get(issue)
+    if lock is not None and lock.get("agent_id") == worklink_lock_claimant(claims.home_path):
+        stamp = lock.get("claimed_at")
+        if isinstance(stamp, str) and stamp and lock.get("agent_id"):
+            return {"agent_id": lock["agent_id"], "claimed_at": stamp}
+    return None
+
+
+def claim_identity(record: ClaimRecord) -> list:
+    return [record.attempt, record.agent_id, record.claimed_at.isoformat()]
+
+
+def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
+    from .ci_recovery import latest_ci_claim
+    from .claims import WORKLINK_EPIC_LABEL
+
+    active = claims._active_worklink_lock_ids(require_identity=True) - set(claims._list_issue_ids(WORKLINK_EPIC_LABEL))
+    for issue in tuple(active):
+        remote = state["remote_claims"].get(str(issue))
+        if remote is None:
+            continue
+        try:
+            latest = latest_ci_claim(claims, issue)
+            if (latest is not None and claim_identity(latest) == remote["claim"]
+                    and claim_lock_identity(claims, issue) == remote["lock"]):
+                active.remove(issue)
+        except (OSError, ValueError, RuntimeError):
+            continue  # Unverifiable lock identity is charged.
+    return active
+
+
+def register_issue_waiter(home: Path, issue: int, *, ttl: int = 300) -> None:
+    """Arm an ordinary leaf before detaching it; repeated arming preserves FIFO."""
+    if not _positive(issue) or not _positive(ttl):
+        raise ValueError("invalid issue waiter")
+    with pr_ledger_transaction(home) as state:
+        arm_issue(state, issue, expires=int(time.time()) + ttl)
+
+
+def cancel_issue_waiter(home: Path, issue: int) -> None:
+    with pr_ledger_transaction(home) as state:
+        state["issues"].pop(str(issue), None)
+
+
+def arm_issue(state: dict[str, Any], issue: int, *, expires: int) -> None:
+    key = str(issue)
+    if key not in state["issues"] or state["issues"][key]["expires"] <= time.time():
+        state["issues"][key] = {"sequence": _next_sequence(state), "expires": expires}
+    else:
+        state["issues"][key]["expires"] = expires
+
+
+def next_ready_owner(state: dict[str, Any]) -> tuple[str, str] | None:
+    """Select the oldest eligible waiter in each class, alternating between classes."""
+    from ..repository import legacy_pr_write_in_flight
+
+    now = int(time.time())
+    for key, waiter in tuple(state["issues"].items()):
+        if waiter["expires"] <= now:
+            del state["issues"][key]
+    issue = min(state["issues"], default=None, key=lambda key: state["issues"][key]["sequence"])
+    pr = None
+    queued = sorted(((key, row) for key, row in state["prs"].items() if row["phase"] == "queued"),
+                    key=lambda item: item[1]["ready_sequence"])
+    for key, row in queued:
+        delivery = state["deliveries"][row["owner_id"]]
+        if delivery["expires"] <= now:
+            delivery["status"] = "expired"
+            _advance_owner(state, row, covered=(), now=now)
+            continue
+        repo, number = key.split("#")
+        if not legacy_pr_write_in_flight(repo, int(number), head_ref=row["head_ref"]):
+            pr = key
+            break
+    if issue is not None and (pr is None or state["last_admitted_class"] == "pr"):
+        return "issue", issue
+    return ("pr", pr) if pr is not None else None
+
+
+def try_arm_pr(
+    home: Path, repository: str, number: int, *, claims: ChainlinkClaims, cap: int,
+    controller_identity: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Reserve one PR slot using the same lock and count as ordinary issue claims."""
+    if not _positive(cap) or not isinstance(controller_identity, dict) or not controller_identity:
+        raise ValueError("PR arming requires a positive cap and controller identity")
+    key = _pr_key(repository, number)
+    with pr_ledger_transaction(home) as state:
+        if (next_ready_owner(state) != ("pr", key)
+                or len(local_issue_claim_ids(state, claims)) + charged_pr_slots(state) >= cap):
+            return None
+        row = state["prs"][key]
+        row.update(phase="running", ready_sequence=None, slot=True,
+                   controller_identity=deepcopy(controller_identity),
+                   launch_generation=row["launch_generation"] + 1)
+        state["last_admitted_class"] = "pr"
+        return deepcopy(row)
+
+
+def legacy_checkout_refusal(
+    state: dict[str, Any], repository: str, number: int, *, head_repo: str, head_ref: str,
+    continuing: bool = False,
+) -> str | None:
+    """A queued PR excludes new write attachments, not the exact draining writer."""
+    row = state["prs"].get(_pr_key(repository, number))
+    if ((row is not None and row["phase"] != "terminal"
+         and (row["phase"] != "queued" or not continuing))
+            or _pending_branch_owner(state, repository.lower(), head_repo.lower(), head_ref) is not None):
+        return "Worklink owns this PR; a new legacy write checkout cannot be attached."
+    return None
+
+
+@contextmanager
+def hold_legacy_pr_admission(
+    home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
+    continuing: bool = False,
+) -> Iterator[bool]:
+    with protected_pr_lock(home) as files:
+        state = _read_ledger(files)
+        refusal = legacy_checkout_refusal(
+            state, repository, number, head_repo=head_repo, head_ref=head_ref, continuing=continuing,
+        )
+        if refusal is not None:
+            raise PRControlError(refusal)
+        yield legacy_checkout_refusal(
+            state, repository, number, head_repo=head_repo, head_ref=head_ref,
+        ) is None
 
 
 def _review_handoff_path(home: Path, repository: str, pull_request: int) -> Path:
@@ -49,7 +1081,25 @@ def review_handoff_at(repository: str, pull_request: int, head: str) -> datetime
 
 
 def remediation_ownership_refusal(repository: str, pull_request: int) -> str | None:
-    """Read live run pointers joined to their exact attempt's publication evidence.
+    """Compatibility check for the pre-dispatch poller and legacy preflight."""
+    home_value = os.environ.get("MIMIR_HOME", "").strip()
+    if not home_value:
+        return None
+    home = Path(home_value)
+    try:
+        state = read_pr_ledger(home)
+        owner = state["prs"].get(_pr_key(repository, pull_request))
+        if owner is not None:
+            if owner["phase"] in {"terminal", "queued"}:
+                return None  # Queued PRs must allow the exact legacy writer to drain.
+            return f"Worklink owns this PR ({owner['owner_kind']}, {owner['phase']})."
+        return _legacy_ownership_refusal(home, repository, pull_request, state)
+    except (OSError, ValueError, RuntimeError):
+        return "Worklink PR ownership could not be verified; remediation is withheld."
+
+
+def _legacy_ownership_refusal(home: Path, repository: str, pull_request: int, state: dict) -> str | None:
+    """Defer for a pre-upgrade run, without importing an authoritative owner.
 
     Evidence alone is historical, and ``status=completed`` is written *before*
     the CI gate. Neither that status, PID liveness, nor the PR author releases
@@ -59,10 +1109,6 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
     Do not compare the event's head to the evidence head: repair can advance it,
     and a foreign push must not cause remediation to mask the gate's detection.
     """
-    home_value = os.environ.get("MIMIR_HOME", "").strip()
-    if not home_value:
-        return None  # No configured Worklink state in this runtime.
-    home = Path(home_value)
     target = f"https://github.com/{repository}/pull/{pull_request}"
     try:
         from .ci_recovery import load_checkpoint
@@ -71,9 +1117,8 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
                 _, claim, evidence = load_checkpoint(path)
             except FileNotFoundError:
                 continue  # Terminal routing retired the checkpoint during this read.
-            if same_github_pr_url(evidence.pr_url, target) and not publication_is_released(
-                home, home / "state" / "worklink" / "evidence" / f"{claim.issue_id}-{claim.attempt}.json",
-                evidence.pr_url,
+            if same_github_pr_url(evidence.pr_url, target) and not publication_is_verified_released(
+                state, claim.issue_id, claim.attempt, evidence.pr_url,
             ):
                 return "Worklink owns this PR's parked CI continuation; next reaper tick rechecks live CI."
         try:
@@ -102,7 +1147,7 @@ def remediation_ownership_refusal(repository: str, pull_request: int) -> str | N
             head = evidence.get("head_sha")
             if not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) is None:
                 raise ValueError("publication head is unavailable")
-            if publication_is_released(home, evidence_path, evidence["pr_url"]):
+            if publication_is_verified_released(state, run.issue_id, run.attempt, evidence["pr_url"]):
                 continue
             return (
                 f"Worklink owns this PR (issue {run.issue_id}, attempt {run.attempt}, "

@@ -1216,6 +1216,16 @@ def _renew_pr_checkout_handoff(
     ttl: timedelta = timedelta(hours=2),
 ) -> None:
     """Persist before updating the shared object; never mint a new identity."""
+    if lease.action_scope is not None:
+        with _legacy_pr_admission(lease.action_scope, continuing=True):
+            _renew_pr_checkout_handoff_locked(lease, last_turn_id=last_turn_id, ttl=ttl)
+    else:
+        _renew_pr_checkout_handoff_locked(lease, last_turn_id=last_turn_id, ttl=ttl)
+
+
+def _renew_pr_checkout_handoff_locked(
+    lease: PRCheckoutLease, *, last_turn_id: str | None, ttl: timedelta = timedelta(hours=2),
+) -> None:
     metadata = lease.path / _METADATA
     if metadata.is_symlink() or metadata.parent.is_symlink():
         raise RuntimeError("PR checkout lease metadata may not be a symlink")
@@ -1294,6 +1304,116 @@ def configured_pr_checkout_lease_root() -> Path:
     if root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     return root.resolve(strict=True)
+
+
+def _legacy_pr_admission(scope: RepoPRActionScope, *, continuing: bool = False):
+    from .worklink.pr_ownership import hold_legacy_pr_admission
+
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if not home or _review_only_scope(scope):
+        return nullcontext(True)
+    return hold_legacy_pr_admission(
+        Path(home), scope.canonical_repo, scope.pr_number,
+        head_repo=scope.head_repo, head_ref=scope.destination_ref, continuing=continuing,
+    )
+
+
+def _lock_pr_lease_root(fd: int, operation: int) -> None:
+    # BudgetGate may already hold this inode before entering a repository
+    # handler. Never wait for it while holding the admission lock in reverse.
+    if os.environ.get("MIMIR_HOME", "").strip():
+        operation |= fcntl.LOCK_NB
+    try:
+        fcntl.flock(fd, operation)
+    except BlockingIOError as exc:
+        raise RuntimeError("PR checkout lease root is busy; retry checkout") from exc
+
+
+@contextmanager
+def _hold_cached_pr_admission(scope: RepoPRActionScope, lease: PRCheckoutLease) -> Iterator[None]:
+    from mimir.tools.budget_gate import borrowed_pr_checkout_lock
+
+    if _review_only_scope(scope):
+        if not lease.review_only:
+            raise RuntimeError("a review checkout cannot reuse a legacy write lease")
+        yield
+        return
+    with _legacy_pr_admission(scope, continuing=True):
+        root = lease.lease_root
+        def verify() -> None:
+            try:
+                assert_live_pr_checkout_lease(lease)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
+
+        if borrowed_pr_checkout_lock(root):
+            verify()
+            yield
+            return
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
+        try:
+            _lock_pr_lease_root(fd, fcntl.LOCK_SH)
+            verify()
+            yield
+        finally:
+            os.close(fd)
+
+
+def legacy_pr_write_in_flight(repository: str, pull_request: int, *, head_ref: str) -> bool:
+    """Check legacy writers under the admission lock, without provisioning a root."""
+    from mimir.repo_test_jobs import get_registry
+    from .scheduler import active_pr_checkout_lease_paths
+    from .worklink.daemon_service import directory_fd
+
+    registry = get_registry()
+    pending = registry.pending_for_scope(repository, pull_request) if registry is not None else None
+    if pending is not None:
+        scope = getattr(pending.grant_binding, "scope", None)
+        if not isinstance(scope, RepoPRActionScope) or not _review_only_scope(scope):
+            return True
+    value = os.environ.get(_LEASE_ROOT_ENV, "").strip()
+    if not value:
+        return False
+    root = Path(value)
+    try:
+        with directory_fd(root) as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            active_paths = active_pr_checkout_lease_paths()
+            for path in root.iterdir():
+                if path.name.startswith(".") or not path.is_dir():
+                    continue
+                metadata = path / _METADATA
+                if path.is_symlink() or metadata.parent.is_symlink() or metadata.is_symlink():
+                    return True
+                try:
+                    raw = json.loads(metadata.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    if path in active_paths:
+                        return True
+                    continue
+                if not isinstance(raw, dict) or not isinstance(raw.get("canonical_repo"), str):
+                    return True
+                if raw["canonical_repo"].casefold() != repository.casefold():
+                    continue
+                recorded_number = raw.get("pr_number")
+                if recorded_number != pull_request and not (
+                    not recorded_number and raw.get("destination_ref") == head_ref
+                ):
+                    continue
+                lease = _lease_from_recorded_metadata(path, root)
+                if not lease.review_only and (lease.is_active or path in active_paths):
+                    return True
+    except FileNotFoundError:
+        return os.path.lexists(root)  # An absent root has no writer; a broken link is unsafe.
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
 
 
 def active_pr_checkout_lease_for_path(path: str | Path) -> PRCheckoutLease | None:
@@ -1583,6 +1703,17 @@ def create_pr_checkout_lease(
     runner: Runner = _default_runner,
 ) -> PRCheckoutLease:
     """Publish a self-contained checkout only after exact scope verification."""
+    with _legacy_pr_admission(scope):
+        return _create_pr_checkout_lease_locked(
+            scope, owner=owner, lease_root=lease_root, ttl=ttl, review_state=review_state, runner=runner,
+        )
+
+
+def _create_pr_checkout_lease_locked(
+    scope: RepoPRActionScope, *, owner: str, lease_root: Path | None = None,
+    ttl: timedelta = timedelta(hours=2), review_state: RepoReviewState | None = None,
+    runner: Runner = _default_runner,
+) -> PRCheckoutLease:
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
@@ -1731,20 +1862,20 @@ def recover_pr_checkout_lease(
     runner: Runner = _default_runner,
 ) -> PRCheckoutLease:
     """Rebind an existing checkout only while no handler can hold its old identity."""
-    root = lease_root if lease_root is not None else configured_pr_checkout_lease_root()
-    if root.is_symlink():
-        raise RuntimeError("PR checkout lease root may not be a symlink")
-    directory_fd = os.open(root.resolve(strict=True), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        return _recover_pr_checkout_lease_unlocked(
-            path, scope, owner=owner, lease_root=lease_root,
-            renew_expired=renew_expired, ttl=ttl,
-            review_state=review_state, runner=runner,
-        )
-    finally:
-        fcntl.flock(directory_fd, fcntl.LOCK_UN)
-        os.close(directory_fd)
+    with _legacy_pr_admission(scope):
+        root = lease_root if lease_root is not None else configured_pr_checkout_lease_root()
+        if root.is_symlink():
+            raise RuntimeError("PR checkout lease root may not be a symlink")
+        fd = os.open(root.resolve(strict=True), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            _lock_pr_lease_root(fd, fcntl.LOCK_EX)
+            return _recover_pr_checkout_lease_unlocked(
+                path, scope, owner=owner, lease_root=lease_root,
+                renew_expired=renew_expired, ttl=ttl,
+                review_state=review_state, runner=runner,
+            )
+        finally:
+            os.close(fd)
 
 
 def _recover_pr_checkout_lease_unlocked(
@@ -1778,6 +1909,8 @@ def _recover_pr_checkout_lease_unlocked(
         raw = json.loads((path / _METADATA).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError("PR checkout lease recovery metadata is invalid") from exc
+    if not isinstance(raw, dict) or (raw.get("review_only") is True) != _review_only_scope(scope):
+        raise RuntimeError("PR checkout lease recovery scope mismatch")
     expected = {
         "canonical_repo": scope.canonical_repo,
         "canonical_origin": scope.canonical_origin,
@@ -2474,6 +2607,8 @@ def _restore_reclaimed_bundles(
     bundle_id: str | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Restore only fast-forward candidates while the caller holds the root lock."""
+    if _review_only_scope(scope):
+        return lease, ()
     root = lease.lease_root
     recovery = root / _RECOVERY_DIRECTORY
     if recovery.is_symlink():
@@ -2873,15 +3008,9 @@ def restore_pr_lease_recovery(
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = (lease_root.resolve(strict=True) if lease_root is not None
             else configured_pr_checkout_lease_root())
-    fd = os.open(root, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        bundle = root / _RECOVERY_DIRECTORY / f"{bundle_id}.bundle"
-        if unverified:
-            return _restore_unverified_bundle(bundle, root)
-        record = _read_recovery_record(bundle, root)
-        if record["consumed"]:
-            return {"status": "consumed", "bundle_id": bundle_id}
+    bundle = root / _RECOVERY_DIRECTORY / f"{bundle_id}.bundle"
+
+    def current_writer(record: dict) -> PRCheckoutLease:
         raw = record["lease"]
         matches = []
         for path in sorted(root.iterdir()):
@@ -2892,16 +3021,16 @@ def restore_pr_lease_recovery(
             except RuntimeError:
                 continue
             if (lease.canonical_repo == raw.get("canonical_repo")
-                    and lease.pr_number == raw.get("pr_number") and lease.is_active):
+                    and lease.pr_number == raw.get("pr_number")
+                    and not lease.review_only and lease.is_active):
                 matches.append(lease)
         if len(matches) != 1:
             raise RuntimeError("recovery requires exactly one current lease for the bundle's PR")
-        lease = matches[0]
+        return matches[0]
+
+    def restore_locked(lease: PRCheckoutLease, scope: RepoPRActionScope) -> dict:
         if lease.path.resolve() in {p.resolve() for p in active_pr_checkout_lease_paths()}:
             raise RuntimeError("recovery cannot modify a lease attached to a live turn")
-        scope = lease.action_scope
-        if scope is None:
-            raise RuntimeError("current lease has no verifiable action scope")
         state = RepoReviewState(scope)
         state.attach_checkout_lease(lease)
         context = AuthContext(
@@ -2938,6 +3067,35 @@ def restore_pr_lease_recovery(
                            "and restore under the correct PR authority, or rebuild"}
                if not candidates else {}),
         }
+
+    try:
+        if unverified:
+            fd = os.open(root, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                return _restore_unverified_bundle(bundle, root)
+            finally:
+                os.close(fd)
+        record = _read_recovery_record(bundle, root)
+        if record["consumed"]:
+            return {"status": "consumed", "bundle_id": bundle_id}
+        candidate = current_writer(record)
+        scope = candidate.action_scope
+        if scope is None:
+            raise RuntimeError("current lease has no verifiable action scope")
+        with _legacy_pr_admission(scope):
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                _lock_pr_lease_root(fd, fcntl.LOCK_EX)
+                record = _read_recovery_record(bundle, root)
+                if record["consumed"]:
+                    return {"status": "consumed", "bundle_id": bundle_id}
+                lease = current_writer(record)
+                if lease != candidate:
+                    raise RuntimeError("current writable lease changed during recovery admission")
+                return restore_locked(lease, scope)
+            finally:
+                os.close(fd)
     except RuntimeError as exc:
         if "operator action required:" in str(exc):
             raise
@@ -2945,9 +3103,6 @@ def restore_pr_lease_recovery(
             f"{exc}; operator action required: inspect `mimir cultivate pr-lease recovery list`, "
             "repair the reported condition and restore explicitly, or rebuild"
         ) from exc
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def _supersede_recovery_bundle(bundle: Path, record: dict[str, Any], reason: str) -> None:
@@ -3153,7 +3308,7 @@ def _checkout_from_published(
             bundles.append((bundle, record))
 
     # Fetch and verify the exact scoped PR head before changing disposition.
-    fresh = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root, ttl=ttl, runner=runner)
+    fresh = _create_pr_checkout_lease_locked(scope, owner=scope.principal, lease_root=root, ttl=ttl, runner=runner)
     try:
         for lease in leases:
             current = attached if attached is not None and lease.path == attached.path else None
@@ -4192,6 +4347,20 @@ def acquire_pr_checkout_lease(
     attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
+    with _legacy_pr_admission(scope):
+        return _acquire_pr_checkout_lease_locked(
+            scope, owner=owner, lease_root=lease_root, ttl=ttl, review_state=review_state,
+            runner=runner, attest_resume=attest_resume, from_published_head=from_published_head,
+            attached=attached,
+        )
+
+
+def _acquire_pr_checkout_lease_locked(
+    scope: RepoPRActionScope, *, owner: str, lease_root: Path | None,
+    ttl: timedelta, review_state: RepoReviewState | None, runner: Runner,
+    attest_resume: Callable[[PRCheckoutLease], None] | None,
+    from_published_head: bool, attached: PRCheckoutLease | None,
+) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
@@ -4209,7 +4378,7 @@ def acquire_pr_checkout_lease(
     borrowed = borrowed_pr_checkout_lock(root)
     try:
         if not borrowed:
-            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            _lock_pr_lease_root(directory_fd, fcntl.LOCK_EX)
         if from_published_head:
             lease = _checkout_from_published(
                 scope, root, ttl=ttl, runner=runner, review_state=review_state, attached=attached,
@@ -4247,6 +4416,10 @@ def acquire_pr_checkout_lease(
             if same_pr_identity:
                 retained_pr_paths.append(path)
             same_pr = same_pr_identity and raw.get("owner") == owner
+            if (raw.get("review_only") is True) != _review_only_scope(scope):
+                if same_pr_identity:
+                    retained_pr_paths.remove(path)
+                continue  # Never rebind, archive or recover across the write/review boundary.
             # A rebind changes scope_id but keeps the creating scope's directory.
             # A prefix collision is suspicious only outside this PR/owner; all
             # retained candidates still undergo identity and resume attestation.
@@ -4513,7 +4686,7 @@ def acquire_pr_checkout_lease(
             )
             _report_lease_acquired(lease, acquisition="resume", runner=runner)
             return lease, restored or tuple(distinct)
-        lease = create_pr_checkout_lease(
+        lease = _create_pr_checkout_lease_locked(
             scope,
             owner=owner,
             lease_root=root,
@@ -4576,19 +4749,23 @@ def cleanup_pr_checkout_lease(
     """Reclaim a checkout without racing an active repository handler."""
     if lease.lease_root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
-    directory_fd = os.open(
-        lease.lease_root.resolve(strict=True), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-    )
-    try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        return _cleanup_pr_checkout_lease_unlocked(
-            lease, base_ref=base_ref, review_state=review_state,
-            runner=runner, deleter=deleter, before_bundle=before_bundle,
-            maintenance_only=maintenance_only,
-        )
-    finally:
-        fcntl.flock(directory_fd, fcntl.LOCK_UN)
-        os.close(directory_fd)
+    from mimir.tools.budget_gate import borrowed_pr_checkout_lock
+
+    root = lease.lease_root.resolve(strict=True)
+    scope = lease.action_scope
+    admission = _legacy_pr_admission(scope, continuing=True) if scope is not None else nullcontext(False)
+    with admission as may_remint:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not borrowed_pr_checkout_lock(root):
+                _lock_pr_lease_root(fd, fcntl.LOCK_EX)
+            return _cleanup_pr_checkout_lease_unlocked(
+                lease, base_ref=base_ref, review_state=review_state,
+                runner=runner, deleter=deleter, before_bundle=before_bundle,
+                maintenance_only=maintenance_only, may_remint=may_remint,
+            )
+        finally:
+            os.close(fd)
 
 
 def _cleanup_pr_checkout_lease_unlocked(
@@ -4600,6 +4777,7 @@ def _cleanup_pr_checkout_lease_unlocked(
     deleter: Callable[[PRCheckoutLease], None] | None = None,
     before_bundle: Callable[[], None] | None = None,
     maintenance_only: bool = False,
+    may_remint: bool = False,
 ) -> bool:
     """Remove an exact lease, preserving any work not proven published."""
     if not lease.path.exists() and not lease.path.is_symlink():
@@ -4639,14 +4817,14 @@ def _cleanup_pr_checkout_lease_unlocked(
         if review_state is not None:
             review_state.checkout_recovery_notices.append(notice)
             review_state.revoke_checkout_lease(lease)
-            if maintenance_only:
+            if maintenance_only and may_remint:
                 # Re-establish a lease only after the candidate is safely out
                 # of circulation. If the remote moved, ordinary checkout will
                 # create it under a fresh scope instead.
                 scope = review_state.action_scope
-                fresh = create_pr_checkout_lease(
+                fresh = _create_pr_checkout_lease_locked(
                     scope, owner=scope.principal, lease_root=lease.lease_root,
-                    review_state=review_state, runner=runner,
+                    review_state=review_state, runner=runner, ttl=timedelta(hours=2),
                 )
                 review_state.record_git_head(scope.scope_id, fresh.head_sha)
         return True
@@ -5412,12 +5590,20 @@ class RepoGitTools:
                 )
             return
         assert isinstance(self._scope, RepoPRActionScope)
-        if any(action in {RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH} for action in actions):
-            from .worklink.pr_ownership import remediation_ownership_refusal
+        if (not _review_only_scope(self._scope) and any(
+            action in {RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH, RepoPRAction.TEST}
+            for action in actions
+        )):
+            from .worklink.pr_ownership import PRControlError, remediation_ownership_refusal
 
             refusal = remediation_ownership_refusal(self._scope.canonical_repo, self._scope.pr_number)
             if refusal is not None:
                 raise GitRefusal("worklink_pr_owned", refusal, execution_started=False)
+            try:
+                with _legacy_pr_admission(self._scope, continuing=True):
+                    pass
+            except (OSError, PRControlError) as exc:
+                raise GitRefusal("worklink_pr_owned", str(exc), execution_started=False) from exc
         decision = authorize_repo_pr_tool(
             tool_name,
             self._scope,
@@ -9317,6 +9503,8 @@ def checkout_scoped_pr(
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
     from .forge import _client, pr_trust_verdict, remediation_checkout_preflight
+    from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
+    from .worklink.pr_ownership import PRControlError
 
     context = getattr(runtime, "context", None) if runtime is not None else None
     grants = getattr(context, "scoped_pr_grants", None)
@@ -9355,7 +9543,20 @@ def checkout_scoped_pr(
                 "repository checkout rejected: checkout lifecycle belongs to the parent turn "
                 "while it holds a lease for this PR; use the parent's existing checkout"
             )
-    state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+    known = None
+    if isinstance(repository, str) and type(pull_request) is int:
+        for registry in (getattr(context, "server_discovered_pr_states", None),
+                         getattr(context, "repo_pr_scope_registry", None)):
+            if isinstance(registry, (RepoPRScopeRegistry, ServerDiscoveredPRStates)):
+                known = registry.resolve(repository, pull_request)
+                if known is not None:
+                    break
+    if known is not None and _review_only_scope(known.action_scope):
+        # Leave already issued review authority pinned; the write preflight may
+        # remint legacy remediation or withhold it while a publisher owns the PR.
+        state, stopped = known, None
+    else:
+        state, stopped = remediation_checkout_preflight(context, repository, pull_request)
     if stopped is not None:
         return {
             "status": "stopped",
@@ -9386,17 +9587,22 @@ def checkout_scoped_pr(
     if framework_match and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
 
-        attestation = pr_checkout_lease_attestation(context, scope, existing)
-        if not attestation.ok:
+        try:
+            with _hold_cached_pr_admission(scope, existing):
+                attestation = pr_checkout_lease_attestation(context, scope, existing)
+                if not attestation.ok:
+                    raise LeaseAttestationRefusal(attestation.reason, existing=True)
+                _publish_attested_lease_result(runtime, state)
+        except LeaseAttestationRefusal as refusal:
             from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
-            refusal = LeaseAttestationRefusal(attestation.reason, existing=True)
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
             context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
             existing.revoke()
             state.revoke_checkout_lease(existing)
-            raise refusal
-        _publish_attested_lease_result(runtime, state)
+            raise
+        except PRControlError as exc:
+            return {"status": "stopped", "message": str(exc)}
         return {
             "status": "resumed", "path": str(existing.path), "scope_id": existing.scope_id,
             "head_sha": existing.head_sha,
@@ -9451,7 +9657,7 @@ def checkout_scoped_pr(
 
         turn = get_current_turn()
         prior_turn_id = existing.last_turn_id
-        _renew_pr_checkout_handoff(existing, last_turn_id=getattr(turn, "turn_id", None))
+        _renew_pr_checkout_handoff_locked(existing, last_turn_id=getattr(turn, "turn_id", None))
         from mimir.event_logger import log_event_sync
 
         log_event_sync(
@@ -9472,7 +9678,10 @@ def checkout_scoped_pr(
 
     try:
         if continuation is not None and not from_published_head:
-            return resume_completion()
+            if existing is None:
+                return resume_completion()  # Reports the mismatched handoff before any effect.
+            with _hold_cached_pr_admission(scope, existing):
+                return resume_completion()
         lease, candidates = acquire_pr_checkout_lease(
             state.action_scope, owner=state.action_scope.principal,
             review_state=state,
@@ -9483,6 +9692,8 @@ def checkout_scoped_pr(
         )
         if framework_match and from_published_head:
             context.ifc_state.framework_pr_checkouts[scope.scope_id] = (framework[0], ())
+    except PRControlError as exc:
+        return {"status": "stopped", "message": str(exc)}
     except DirtyPRCheckoutLeaseRefusal as exc:
         if context is not None and context.ifc_state is not None:
             context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)

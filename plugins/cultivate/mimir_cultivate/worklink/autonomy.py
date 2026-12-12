@@ -23,7 +23,9 @@ neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -34,18 +36,28 @@ import shlex
 import stat
 import subprocess
 import time
-from typing import Callable, Sequence
+from typing import Callable, Literal, Sequence
 
+from mimir._atomic import atomic_write_json
 from mimir.event_logger import log_event_sync
 from .backends.registry import WorklinkConfig, WorklinkDefaults, WorklinkDefaultsValidationError
 from .claims import (
+    CLAIM_PREFIX,
     ChainlinkClaims,
     ClaimRecord,
+    ClaimResult,
+    ShutdownAbortRecord,
     ReapResult,
     ShutdownClaimFailure,
     WORKLINK_CLAIM_OWNER_ENV,
     WORKLINK_EPIC_LABEL,
+    _CLAIM_CRITICAL_SECTION,
     worklink_lock_claimant,
+)
+from .pr_ownership import (
+    PRControlError, ProtectedPRFiles, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
+    local_issue_claim_ids, locked_pr_ledger, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
+    protected_pr_lock,
 )
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
@@ -64,11 +76,14 @@ from .factory_state import (
 )
 from .run_state import (
     OrphanBlockRecord,
+    WorklinkRunState,
     clear_orphan_block_record,
     list_run_states,
     load_orphan_block_record,
     load_run_state,
     list_orphan_block_records,
+    save_run_state,
+    run_state_path,
 )
 
 # Fallback for claim comments from standalone callers without an identity.
@@ -188,6 +203,10 @@ def release_claims_for_graceful_shutdown(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(args, timeout_s)
+        if len(args) >= 4 and str(args[3]).isdigit() and tuple(args[1:3]) in {
+            ("locks", "release"), ("issue", "comment"), ("issue", "label"), ("issue", "unlabel"),
+        } and _admission_retained(home, int(args[3])):
+            return subprocess.CompletedProcess(args, 1, "", "protected admission requires recovery")
         return subprocess.run(
             args,
             cwd=str(home),
@@ -229,19 +248,549 @@ def check_concurrency(
 ) -> ConcurrencyCheck:
     """Whether autonomous dispatch may start one more leaf right now.
 
-    ``allowed`` is ``active < cap`` where ``active`` is the active non-epic
-    Chainlink local-phase reservation count (hosted CI waiters are excluded).
-    Per-issue exclusivity and the final hard-cap reservation
-    are both enforced by ``chainlink locks claim`` inside
-    :meth:`ChainlinkClaims.claim_issue`; this preflight is advisory/fail-closed
-    so callers can skip work before entering the executor when the cap is
-    already full.
+    Count protected PR slots and non-epic local-phase reservations (hosted CI
+    waiters are free). The final issue claim takes the same admission lock.
     """
     cap = worklink_defaults(home).max_concurrent
     cl = claims or make_claims(home, agent_id=agent_id)
-    active = cl.active_worklink_lock_count(exclude_label=WORKLINK_EPIC_LABEL)
+    with pr_ledger_transaction(home) as state:
+        active = len(local_issue_claim_ids(state, cl)) + charged_pr_slots(state)
     return ConcurrencyCheck(allowed=active < cap, active=active, cap=cap)
 
+
+class ClaimAdmissionUncommitted(PRControlError):
+    """A real reservation may remain; do not clear its recovery pointer."""
+
+
+class _OrdinaryCapacityDeferred(Exception):
+    pass
+
+
+@contextmanager
+def _locked_tracker_claims(home: Path):
+    with _claim_mutex(home):
+        token = _CLAIM_CRITICAL_SECTION.set(True)
+        try:
+            yield
+        finally:
+            _CLAIM_CRITICAL_SECTION.reset(token)
+
+
+def _admission_receipt(issue_id: int) -> str:
+    return f"claim-admission-{issue_id}.json"
+
+
+def _admission_intent(issue_id: int) -> str:
+    return f"claim-intent-{issue_id}.json"
+
+
+def _admission_retained(home: Path, issue_id: int) -> bool:
+    # These callers can already hold the tracker mutex.
+    try:
+        with protected_pr_lock(home, create=False, blocking=False) as files:
+            if files is not None:
+                for name in (_admission_receipt(issue_id), _admission_intent(issue_id)):
+                    try:
+                        files.read_json(name)
+                    except FileNotFoundError:
+                        continue
+                    return True
+    except (OSError, PRControlError):
+        return True
+    return False
+
+
+def _retire_admission_journal(files: ProtectedPRFiles, issue_id: int) -> None:
+    # A failed acquisition-receipt write can leave a stale "sent" intent.
+    # Delete it before the only exact receipt, not the other way around.
+    files.remove_json(_admission_intent(issue_id))
+    files.remove_json(_admission_receipt(issue_id))
+
+
+def _admission_pointer(home: Path, issue_id: int) -> dict | None:
+    path = run_state_path(home, issue_id)
+    state = load_run_state(home, issue_id)
+    if path.is_symlink() or (state is None and path.exists()):
+        raise ClaimAdmissionUncommitted("admission run pointer is unreadable")
+    return state.to_json() if state is not None else None
+
+
+def _require_active_admission(claims: ChainlinkClaims, record: ClaimRecord, receipt: dict) -> None:
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    if (receipt["claim"] != record.to_comment() or receipt["lock"] is None
+            or claim_lock_identity(claims, record.issue_id) != receipt["lock"]
+            or not same_ci_claim(latest_ci_claim(claims, record.issue_id), record)):
+        raise ClaimAdmissionUncommitted("worker handoff lost its exact active admission")
+
+
+def mark_ordinary_launch(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, checkout: Path, branch: str,
+) -> None:
+    """Fence before invoking compute."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        retained = _admission_pointer(home, issue_id)
+        if receipt["stage"] != "reserved" or retained != receipt["run"]:
+            raise ClaimAdmissionUncommitted("worker launch does not match the protected claiming pointer")
+        claiming = replace(WorklinkRunState.from_json(retained), attempt=record.attempt, checkout=str(checkout), branch=branch)
+        # Both pointer shapes are still unlaunched until the send boundary.
+        receipt["launch_run"] = claiming.to_json()
+        files.replace_json(name, receipt)
+        _save_admission_pointer(home, claiming)
+        files.replace_json(name, {**receipt, "stage": "launching"})
+
+
+def record_ordinary_launch_quiescence(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, worker: WorklinkRunState | None = None,
+) -> None:
+    """Record live no-launch proof or verified retirement of the exact worker."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        retained = _admission_pointer(home, issue_id)
+        stage = receipt["stage"]
+        launch_run = receipt.get("launch_run")
+        if stage == "reserved" and worker is None:
+            expected = (receipt["run"], launch_run)
+        elif stage == "launching":
+            expected = (launch_run,)
+        elif stage == "worker" and worker is not None and worker.to_json() == receipt["worker"]:
+            expected = (launch_run, receipt["worker"])
+        else:
+            raise ClaimAdmissionUncommitted("quiescence does not match the protected launch")
+        if retained is None or retained not in expected:
+            raise ClaimAdmissionUncommitted("quiescence would overwrite a different run")
+        receipt.pop("launch_run", None)
+        receipt.pop("worker", None)
+        files.replace_json(name, {**receipt, "stage": "reserved", "run": retained})
+
+
+def _sync_admission_directory(directory: Path, *, missing_ok: bool = False) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _save_admission_pointer(home: Path, state: WorklinkRunState) -> None:
+    path = run_state_path(home, state.issue_id)
+    atomic_write_json(path, state.to_json())
+    # The atomic writer's directory sync is best-effort. This handoff isn't.
+    _sync_admission_directory(path.parent)
+    _sync_admission_directory(path.parent.parent)
+    clear_orphan_block_record(home, state.issue_id)
+
+
+def _clear_admission_pointer(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _sync_admission_directory(path.parent, missing_ok=True)
+
+
+def _publish_worker_handoff(home: Path, files: ProtectedPRFiles, issue_id: int, receipt: dict) -> None:
+    worker = WorklinkRunState.from_json(receipt["worker"])
+    if worker.issue_id != issue_id or _admission_pointer(home, issue_id) not in (
+        None, receipt["launch_run"], worker.to_json(),
+    ):
+        raise ClaimAdmissionUncommitted("worker handoff would overwrite a different run")
+    _save_admission_pointer(home, worker)
+    _retire_admission_journal(files, issue_id)
+
+
+def commit_ordinary_worker(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, worker: WorklinkRunState,
+) -> None:
+    """Protect the acknowledged handle before replacing the provisional run pointer."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        if (receipt["stage"] != "launching" or _admission_pointer(home, issue_id) != receipt["launch_run"]
+                or (worker.issue_id, worker.attempt) != (issue_id, record.attempt)
+                or worker.phase not in {"spawned", "admission_uncertain"}):
+            raise ClaimAdmissionUncommitted("worker state does not match the protected launch")
+        receipt = {**receipt, "stage": "worker", "worker": WorklinkRunState.from_json(worker.to_json()).to_json()}
+        files.replace_json(name, receipt)
+        try:
+            _publish_worker_handoff(home, files, issue_id, receipt)
+        except OSError:
+            # An unlink can succeed before its directory sync fails. Keep the
+            # exact receipt available to the caller retiring the acknowledged worker.
+            try:
+                files.read_json(name)
+            except FileNotFoundError:
+                files.replace_json(name, receipt)
+            raise
+
+
+def _retire_claiming_pointer(home: Path, claims: ChainlinkClaims, issue_id: int, receipt: dict) -> None:
+    if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+        if claim_lock_identity(claims, issue_id) != receipt["lock"] or not claims.release_issue(issue_id):
+            raise ClaimAdmissionUncommitted("tracker did not release the exact admission reservation")
+    if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+        raise ClaimAdmissionUncommitted("admission reservation is still present")
+    _clear_admission_pointer(run_state_path(home, issue_id))
+
+
+def retire_ordinary_admission(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> bool:
+    """Retire an observed terminal result without changing its accounting."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        if receipt["stage"] != "reserved" or _admission_pointer(home, issue_id) != receipt["run"]:
+            raise ClaimAdmissionUncommitted("terminal admission has no proof of quiescence")
+        files.replace_json(name, {**receipt, "stage": "retiring"})
+        _retire_claiming_pointer(home, claims, issue_id, receipt)
+        _retire_admission_journal(files, issue_id)
+    return True
+
+
+def reconcile_ordinary_admission(
+    home: Path, claims: ChainlinkClaims, issue_id: int,
+) -> Literal["settled", "worker"] | None:
+    """Replay admission under the issue resource lock, never inferring launch liveness."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+    from .claims import AttemptBudget, claim_records_from_comments
+
+    key = str(issue_id)
+    name = _admission_receipt(issue_id)
+    intent_name = _admission_intent(issue_id)
+    with protected_pr_lock(home, create=False) as files:
+        if files is None:
+            return None
+        try:
+            receipt = files.read_json(name)
+        except FileNotFoundError:
+            try:
+                receipt = files.read_json(intent_name)
+            except FileNotFoundError:
+                return None
+        stage = receipt.get("stage", "reserved")
+        record = None
+        if receipt["claim"] is not None:
+            [record] = claim_records_from_comments([receipt["claim"]])
+        if record is not None and record.issue_id != issue_id:
+            raise ClaimAdmissionUncommitted("admission receipt has a different issue")
+        if stage == "worker":
+            with _locked_tracker_claims(home):
+                if record is None or receipt["worker"]["attempt"] != record.attempt:
+                    raise ClaimAdmissionUncommitted("worker handoff does not match the admitted attempt")
+                _require_active_admission(claims, record, receipt)
+                _publish_worker_handoff(home, files, issue_id, receipt)
+            return "worker"
+        if stage == "launching":
+            raise ClaimAdmissionUncommitted("worker launch could not be verified")
+        pointer = run_state_path(home, issue_id)
+        retained_json = _admission_pointer(home, issue_id)
+        untouched_pointer = stage == "prepared" and retained_json == receipt.get("previous_run")
+        if retained_json not in (None, receipt["run"], receipt.get("launch_run")) and not untouched_pointer:
+            raise ClaimAdmissionUncommitted("aborted admission run pointer has changed")
+        if stage == "prepared":
+            if not untouched_pointer:
+                _clear_admission_pointer(pointer)
+            files.remove_json(intent_name)
+            return "settled"
+        if stage not in {"reserved", "retiring"} or receipt["lock"] is None:
+            raise ClaimAdmissionUncommitted("aborted admission has no verified tracker outcome")
+        with _locked_tracker_claims(home):
+            latest = latest_ci_claim(claims, issue_id)
+            published = record is not None and same_ci_claim(latest, record)
+            if stage == "retiring":
+                if not published:
+                    raise ClaimAdmissionUncommitted("terminal admission claim has changed")
+                _retire_claiming_pointer(home, claims, issue_id, receipt)
+                _retire_admission_journal(files, issue_id)
+                return "settled"
+            if not published and (claim_identity(latest) if latest is not None else None) != receipt.get("prior_claim"):
+                raise ClaimAdmissionUncommitted("aborted admission claim has changed")
+            labels = set(receipt["labels"])
+            budget = AttemptBudget(**receipt["budget"])
+            held = issue_id in claims._active_worklink_lock_ids(require_identity=True)
+            observed = claims._issue_labels(issue_id, strict=True)
+            history = claims._issue_comments(issue_id, strict=True)
+            lifecycle = {"worklink:ready", "worklink:in-progress"}
+            if ((held and claim_lock_identity(claims, issue_id) != receipt["lock"])
+                    or observed - lifecycle != labels - lifecycle):
+                raise ClaimAdmissionUncommitted("aborted admission reservation or lifecycle has changed")
+            if claims.attempt_budget(history) != budget:
+                if not published:
+                    raise ClaimAdmissionUncommitted("attempt accounting changed independently of this admission")
+                marker = ShutdownAbortRecord(
+                    issue_id, record.attempt, record.agent_id, record.claimed_at, datetime.now(timezone.utc),
+                ).to_comment()
+                if claims.attempt_budget([*history, marker]) != budget:
+                    raise ClaimAdmissionUncommitted("aborted admission cannot restore its attempt budget")
+                claims._run("issue", "comment", key, marker)
+            for label in sorted(labels - observed):
+                claims._run("issue", "label", key, label)
+            for label in sorted(observed - labels):
+                claims._run("issue", "unlabel", key, label)
+            if (claims._issue_labels(issue_id, strict=True) != labels
+                    or claims.attempt_budget(claims._issue_comments(issue_id, strict=True)) != budget):
+                raise ClaimAdmissionUncommitted("tracker did not confirm the restored lifecycle and attempt budget")
+            _retire_claiming_pointer(home, claims, issue_id, receipt)
+        if (waiter := receipt.get("waiter")) is not None:
+            with locked_pr_ledger(files) as ledger:
+                current = ledger["issues"].get(key)
+                if current is None or current["sequence"] >= waiter["sequence"]:
+                    ledger["issues"][key] = {**waiter, "expires": max(
+                        int(time.time()) + 300, waiter["expires"], current["expires"] if current else 0,
+                    )}
+        _retire_admission_journal(files, issue_id)
+    return "settled"
+
+
+def claim_ordinary_issue(
+    home: Path, claims: ChainlinkClaims, issue_id: int, comments: Sequence[str], *,
+    labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], WorklinkRunState | None],
+) -> ClaimResult:
+    """Arbitrate before the real claim; a successful issue is only counted there."""
+    from .ci_recovery import latest_ci_claim
+
+    result = None
+    intent = None
+    key = str(issue_id)
+    name = _admission_receipt(issue_id)
+    intent_name = _admission_intent(issue_id)
+    managed_launch = False
+
+    try:
+        with protected_pr_lock(home) as files, locked_pr_ledger(files) as state:
+            refusal = protected_leaf_claim_refusal(state, issue_id)
+            if refusal is not None:
+                state["issues"].pop(key, None)
+                return ClaimResult(False, reason=refusal)
+            limit = None
+            if cap is not None:
+                arm_issue(state, issue_id, expires=int(time.time()) + 300)
+                if next_ready_owner(state) != ("issue", key):
+                    return ClaimResult(False, reason="worklink_admission_wait")
+                limit = cap - charged_pr_slots(state)
+                if limit <= 0:
+                    return ClaimResult(False, reason="worklink_admission_wait")
+
+            def authorize_claim() -> None:
+                nonlocal intent, managed_launch
+                # claim_issue invokes this with its tracker mutex held.
+                token = _CLAIM_CRITICAL_SECTION.set(True)
+                try:
+                    if limit is not None and len(local_issue_claim_ids(state, claims) - {issue_id}) >= limit:
+                        raise _OrdinaryCapacityDeferred
+                    prior = latest_ci_claim(claims, issue_id)
+                    snapshot = {
+                        "claim": None, "lock": None, "stage": "prepared",
+                        "prior_claim": claim_identity(prior) if prior is not None else None,
+                        "labels": sorted(claims._issue_labels(issue_id, strict=True)),
+                        "budget": dataclasses.asdict(claims.attempt_budget(claims._issue_comments(issue_id, strict=True))),
+                    }
+                finally:
+                    _CLAIM_CRITICAL_SECTION.reset(token)
+                for artifact in (intent_name, name):
+                    try:
+                        files.read_json(artifact)
+                    except FileNotFoundError:
+                        continue
+                    raise ClaimAdmissionUncommitted("another unlaunched admission is retained")
+                claiming = before_claim()
+                managed_launch = claiming is not None
+                retained = load_run_state(home, issue_id)
+                snapshot["previous_run"] = retained.to_json() if retained is not None else None
+                snapshot["run"] = claiming.to_json() if claiming is not None else snapshot["previous_run"]
+                snapshot["waiter"] = state["issues"].get(key) if cap is not None else None
+                intent = snapshot
+                files.replace_json(intent_name, snapshot)
+                if claiming is not None:
+                    _save_admission_pointer(home, claiming)
+
+            def tracker(args):
+                nonlocal intent
+                operation = tuple(args[1:4])
+                effect = operation in {("locks", "claim", key), ("locks", "steal", key)}
+                if effect:
+                    if intent is None or intent["stage"] != "prepared":
+                        raise ClaimAdmissionUncommitted("tracker reservation has no prepared admission")
+                    sent = {**intent, "stage": "sent"}
+                    files.replace_json(intent_name, sent)
+                    intent = sent
+                lifecycle_write = (len(operation) == 3 and operation[0] == "issue" and operation[2] == key
+                                   and operation[1] in {"unlabel", "label", "comment"})
+                if intent is not None and intent["stage"] == "sent" and (
+                    lifecycle_write or operation == ("locks", "release", key)
+                ):
+                    raise ClaimAdmissionUncommitted("tracker lifecycle has no exact acquired reservation")
+                if (operation == ("locks", "release", key) and intent is not None
+                        and (intent["lock"] is None or claim_lock_identity(claims, issue_id) != intent["lock"])):
+                    raise ClaimAdmissionUncommitted("tracker release does not match the acquired reservation")
+                if (intent is not None and operation == ("issue", "comment", key)
+                        and args[-1].startswith(CLAIM_PREFIX)):
+                    # Persist the exact prospective comment before sending it.
+                    intent = {**intent, "claim": args[-1]}
+                    files.replace_json(intent_name, intent)
+                try:
+                    response = claims.runner(args)
+                except FileNotFoundError:
+                    if effect:
+                        intent = {**intent, "stage": "prepared"}
+                        files.replace_json(intent_name, intent)
+                    raise
+                if not effect or response.returncode != 0:
+                    return response
+                if "already hold" in ((response.stdout or "") + (response.stderr or "")).lower():
+                    intent = {**intent, "stage": "prepared"}
+                    files.replace_json(intent_name, intent)
+                    return response
+                token = _CLAIM_CRITICAL_SECTION.set(True)
+                try:
+                    lock = claim_lock_identity(claims, issue_id)
+                    if lock is None:
+                        raise ClaimAdmissionUncommitted("tracker did not expose the acquired reservation identity")
+                    acquired = {**intent, "stage": "reserved", "lock": lock}
+                    try:
+                        files.replace_json(intent_name, acquired)
+                    except OSError:
+                        # Preserve the exact acknowledgement for rollback even
+                        # when the first receipt write failed.
+                        try:
+                            files.replace_json(name, acquired)
+                        except OSError:
+                            if claim_lock_identity(claims, issue_id) != lock or not claims.release_issue(issue_id):
+                                raise ClaimAdmissionUncommitted("unrecorded reservation could not be released")
+                            intent = {**intent, "stage": "prepared"}
+                            files.replace_json(intent_name, intent)
+                        raise
+                    intent = acquired
+                finally:
+                    _CLAIM_CRITICAL_SECTION.reset(token)
+                return response
+
+            # Shared arbitration replaces both the old cap and its issue-ID
+            # ordering, but still uses actual Chainlink reservation and labels.
+            producer = copy(claims)
+            producer.runner = tracker
+            try:
+                result = producer.claim_issue(issue_id, comments, labels=labels, issue_title=issue_title,
+                                              before_claim=authorize_claim)
+            except _OrdinaryCapacityDeferred:
+                return ClaimResult(False, reason="worklink_admission_wait")
+            if result.claimed:
+                if intent is None or intent["stage"] != "reserved" or intent["claim"] != result.record.to_comment():
+                    raise ClaimAdmissionUncommitted("tracker admission has no exact protected receipt")
+                files.replace_json(name, intent)
+                state["remote_claims"].pop(key, None)
+                state["last_admitted_class"] = "issue"
+                state["issues"].pop(key, None)
+            elif intent is None and result.reason != "claim_contention_deferred":
+                state["issues"].pop(key, None)
+        if result.claimed:
+            if not managed_launch:
+                with protected_pr_lock(home) as files:
+                    _retire_admission_journal(files, issue_id)
+        elif intent is not None:
+            if result.attempts_exhausted:
+                with protected_pr_lock(home) as files:
+                    if intent["run"] != intent["previous_run"]:
+                        _clear_admission_pointer(run_state_path(home, issue_id))
+                    files.remove_json(intent_name)  # Normal budget exhaustion already retired the claim.
+            elif reconcile_ordinary_admission(home, claims, issue_id) != "settled":
+                raise ClaimAdmissionUncommitted("tracker admission has no exact recovery proof")
+        return result
+    except Exception as exc:
+        if intent is not None:
+            try:
+                if reconcile_ordinary_admission(home, claims, issue_id) == "settled" or intent["stage"] == "prepared":
+                    return ClaimResult(False, reason="protected_admission_deferred")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
+            raise ClaimAdmissionUncommitted("claim retained without a durable admission receipt") from exc
+        if getattr(exc, "claim_reserved", False):
+            raise ClaimAdmissionUncommitted("tracker admission is incomplete; claiming pointer retained") from exc
+        raise
+
+
+def observe_ci_reservation(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> dict | None:
+    """Pair a hosted-CI checkpoint with the exact live tracker reservation."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    try:
+        with _locked_tracker_claims(home):
+            lock = claim_lock_identity(claims, record.issue_id)
+            if lock is not None and same_ci_claim(latest_ci_claim(claims, record.issue_id), record):
+                return {"claim": claim_identity(record), "lock": lock}
+    except (OSError, ValueError, RuntimeError):
+        pass  # A valid hosted checkpoint need not prove that its reservation is free.
+    return None
+
+
+def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, cap: int) -> bool:
+    """Apply the shared arbiter only when hosted CI requests local repair."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    issue_id = record.issue_id
+    key = str(issue_id)
+    try:
+        with pr_ledger_transaction(home) as state, _locked_tracker_claims(home):
+            run = load_run_state(home, issue_id)
+            remote = state["remote_claims"].get(key)
+            if (run is None or run.attempt != record.attempt or run.handle_substrate != "controller"
+                    or run.phase not in {"ci_wait", "ci_slot_wait"}
+                    or not claims._lock_still_held_by(record)
+                    or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
+                    or (remote is not None and (
+                        claim_identity(record) != remote["claim"] or claim_lock_identity(claims, issue_id) != remote["lock"]
+                    ))):
+                raise PRControlError("CI repair admission lost its exact claim or wait state")
+            arm_issue(state, issue_id, expires=int(time.time()) + 300)
+            if (next_ready_owner(state) != ("issue", key)
+                    or len(local_issue_claim_ids(state, claims) - {issue_id}) + charged_pr_slots(state) >= cap):
+                return False
+            state["remote_claims"].pop(key, None)
+            state["last_admitted_class"] = "issue"
+            state["issues"].pop(key, None)
+            repair = dataclasses.replace(run, phase="ci_repair")
+            binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
+            if binding is not None:
+                lock = claim_lock_identity(claims, issue_id)
+                if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
+                    raise PRControlError("CI repair charge lost the protected checkpoint reservation")
+                binding["charged_before_launch"] = {
+                    "wait": run.to_json(), "repair": repair.to_json(),
+                    "claim": claim_identity(record), "lock": lock, "started": False,
+                }
+        # The exact reservation is already charged. A failed write cannot
+        # authorize local work or make the reservation invisible to admission.
+        save_run_state(home, repair)
+        return True
+    except BaseException:
+        cancel_issue_waiter(home, issue_id)
+        raise
+
+
+def start_ordinary_ci_repair(home: Path, record: ClaimRecord) -> None:
+    """After this write, a missing worker receipt does not prove no launch."""
+    with pr_ledger_transaction(home) as ledger:
+        binding = ledger["leaf_bindings"].get(f"{record.issue_id}/{record.attempt}")
+        if binding is None:
+            return
+        charge = binding.get("charged_before_launch")
+        run = load_run_state(home, record.issue_id)
+        if (charge is None or charge["started"] or charge["claim"] != claim_identity(record)
+                or run is None or run.to_json() != charge["repair"]):
+            raise PRControlError("CI repair launch has no exact unstarted charge")
+        charge["started"] = True
 
 
 def _attempt_is_active(
@@ -820,6 +1369,8 @@ def reap_stale_claims_for_home(
     def record_reaped_incident(record: ClaimRecord, transition: str) -> None:
         from .dispatch_failures import dispatch_failure_state_dir, record_failure
 
+        if _admission_retained(home, record.issue_id):
+            raise ClaimAdmissionUncommitted("protected admission requires recovery")
         state = load_run_state(home, record.issue_id)
         heartbeat = record.heartbeat_at or record.claimed_at
         record_failure(
@@ -839,7 +1390,16 @@ def reap_stale_claims_for_home(
 
     if not isinstance(cl, ChainlinkClaims):
         return cl.reap_home(ttl=ttl)
-    return cl.reap_home(ttl=ttl, before_rearm=record_reaped_incident)
+
+    def guarded_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        # The release-only reaper path does not call before_rearm.
+        if tuple(args[1:3]) == ("locks", "steal") and _admission_retained(home, int(args[3])):
+            return subprocess.CompletedProcess(args, 1, "", "protected admission requires recovery")
+        return cl.runner(args)
+
+    reaper = copy(cl)
+    reaper.runner = guarded_runner
+    return reaper.reap_home(ttl=ttl, before_rearm=record_reaped_incident)
 
 
 @dataclasses.dataclass(frozen=True)
