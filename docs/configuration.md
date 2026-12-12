@@ -853,7 +853,7 @@ Each repository can declare `test_suites` (default `[]`) in
 | `command` | str | one of `command` or `legs` required | Non-empty, operator-configured test command, POSIX-split into fixed arguments. |
 | `legs` | list[leg] | one of `command` or `legs` required | Ordered list of 1–4 named legs; stops at the first failed leg. Each leg's `command` is shell-free. |
 | `setup` | list[step] | `[]` | Up to four named shell-free commands run before the legs, without selectors. Each has its own 1800-second bound, separate from the test budget. |
-| `timeout_s` | int | `1800` | Shared run-only budget for this suite's legs, 60–10800 seconds inclusive. Booleans, strings and fractional values are rejected. Lease waiting and kill grace add on top. |
+| `timeout_s` | int | `1800` | Run-only budget, 60–10800 seconds inclusive. Used for single commands and shared across focused legs. Also the fallback for selector-free multi-leg runs (see below). Booleans, strings and fractional values are rejected. |
 | `tier` | str | `medium` | Local compile scheduler weight: `medium` takes 1 of 2 slots; `large` takes both. Focused Rust runs hold these slots across setup and all test legs. |
 | `ci_gated` | bool | `false` | Operator assertion that hosted CI covers the same lane; labels the local run advisory. Not a publication authorization or a test pass. |
 | `default` | bool | `false` | Select this suite when neither a suite name nor selectors are supplied. At most one suite may set `default: true`. |
@@ -899,8 +899,8 @@ test_suites:
         default_paths: [tests, plugins/cultivate/tests]
 ```
 
-Each leg requires a unique safe `name` and a non-empty `command`; `env` and
-`default_paths` are optional. `env` accepts `MIMIR_PLUGINS` and
+Each leg requires a unique safe `name` and a non-empty `command`; `env`,
+`default_paths` and a per-leg `timeout_s` are optional. `env` accepts `MIMIR_PLUGINS` and
 `MIMIR_ACCESS_CONTROL_ENFORCED`, with string values matching
 `^[A-Za-z0-9_,.-]{0,64}$`, plus the Rust allowlist: `RUSTUP_HOME`, `CARGO_HOME`,
 `RUSTC_WRAPPER`, `SCCACHE_DIR`, `SCCACHE_CACHE_SIZE`. Rust paths must be absolute
@@ -918,10 +918,25 @@ Target directories remain private to each snapshot. Selectors are validated and
 appended to **every** leg; a leg's `default_paths` are used only when no
 selectors are given. All paths must exist in the authorized checkout. Results
 include bounded per-leg output and pytest summaries, plus `failed_leg` on
-failure. All legs share the suite's `timeout_s`, measured from the
-first leg's start; subsequent legs receive only the remaining budget. Exhaustion
-returns `test_timeout` with `failed_leg` naming the timed-out leg (or the next
-leg if the budget expired before it could start). A focused Rust timeout with
+failure. When a suite has multiple legs and no selectors, each leg starts
+with a fresh run budget. A leg's explicit `timeout_s` (integer, 60–10800
+seconds) overrides the suite fallback. Without an override, named legs
+`core` and `cultivate` get at least 3000 and 4200 seconds respectively; other
+legs use the suite's timeout. Lease waiting does not use the leg's run-only
+budget. A leg deadline reports `leg_deadline_exceeded`, `failed_leg` and
+`progress_percent` (null when no percentage was reported).
+
+For a conflict-remediation background job that ended only because of a leg
+deadline, repeat the same selector-free default suite in the same clean
+checkout at the same commit. Setup runs again, and passed legs from that
+suite can be reused. The retry records their original job IDs in
+`reused_legs`; publication still requires every leg to pass. Retry eligibility
+is process-local and is not restored from job records after a restart.
+
+With selectors, the legs share the suite's `timeout_s`; subsequent legs
+receive only the remaining budget. A shared-budget or single-leg timeout
+returns `test_timeout`; `failed_leg` names the timed-out leg (or the next leg
+if the shared budget expired before it could start). A focused Rust timeout with
 compile output but no test-start/compile-completion output additionally reports
 `timeout_phase: compile` and a hint naming whether sccache was active. Re-run
 that focused command: completed compilations warm the cache when enabled; this
