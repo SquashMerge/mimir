@@ -6682,6 +6682,7 @@ from mimir.repo_test_jobs import sweep_repo_test_outputs, register_repo_test_out
 
 from .worklink.backends.registry import WorklinkConfig
 from .worklink.identities import get_identities
+from .worklink.pytest_environment import PYTEST_GUARD_ROOT
 from .worklink.worker_client import StaleWorkerExecutorError
 
 
@@ -7763,6 +7764,7 @@ def _reported_test_argv(
 
 def _lease_test_command(
     command: tuple[str, ...], environment: dict[str, str], identifier: str, remaining: float,
+    *, wrapper: str,
 ) -> tuple[str, ...]:
     """Use the lease helper's timeout selection, in the worker's fixed PATH."""
     tool = environment.get("MIMIR_HEAVY_TIMEOUT_TOOL") or environment.get("MIMIR_HEAVY_GTIMEOUT")
@@ -7773,7 +7775,7 @@ def _lease_test_command(
             candidates[0],
         )
     return (
-        "sh", "./scripts/heavy_run.sh", tool, "-k", "10s", f"{remaining}s",
+        "sh", wrapper, tool, "-k", "10s", f"{remaining}s",
         "python3", "-c", _LEASE_RUN_START, f"\x1erepo-test-{identifier}:",
         *command,
     )
@@ -8536,13 +8538,39 @@ class RepoProjectTests:
         # Focused Rust uses the same local slots as builders, not a host lease.
         # Other toolchains and selector-free/full runs retain their lease.
         focused_rust = _focused_rust(selected, legs)
-        leased = bool(lease_environment) and not focused_rust
-        if leased and not (checkout.path / "scripts/heavy_run.sh").is_file():
-            await safe_log_event(
-                "repo_test_lease_warning", reason_code="wrapper_missing", level="warning",
-                repository=repository, pull_request=issue,
-            )
-            leased = False
+        lease_wrapper = None
+        if lease_environment and not focused_rust:
+            # executor.sh installs these together, outside the checkout and
+            # owned by root. Prefer them even when a checkout ships a wrapper.
+            installed_wrapper = Path(PYTEST_GUARD_ROOT) / "heavy_run.sh"
+            missing = [
+                str(path) for path in (installed_wrapper, installed_wrapper.with_suffix(".py"))
+                if not path.is_file() or path.resolve() != path
+            ]
+            if not missing:
+                lease_wrapper = str(installed_wrapper)
+            elif (checkout.path / "scripts/heavy_run.sh").is_file():
+                lease_wrapper = "./scripts/heavy_run.sh"
+            else:
+                from mimir.tools.operator_alert import send_operator_notice
+
+                message = (
+                    "repo_test refused to run without the configured heavy-run lease: "
+                    f"deployment helper unavailable at {', '.join(missing)} and no checkout wrapper. "
+                    "Restore the executor image's lease helper and retry."
+                )
+                log.warning("%s (%s #%s)", message, repository, issue)
+                await safe_log_event(
+                    "repo_test_lease_warning", reason_code="wrapper_missing", level="warning",
+                    missing_helpers=missing, repository=repository, pull_request=issue,
+                )
+                try:
+                    await send_operator_notice(message)
+                except Exception:
+                    log.warning("repo_test could not deliver the heavy-run lease operator notice")
+                raise ProjectTestRefusal(
+                    "repo_test_lease_helper_missing", message, execution_started=False,
+                )
         prepared_legs = []
         sweep_repo_test_outputs(Path(os.environ["MIMIR_HOME"]))
         lease = None if retained else self._state.checkout_lease
@@ -8573,12 +8601,21 @@ class RepoProjectTests:
                 # Disable ambient uv config above the fd-entered checkout.
                 environment["UV_NO_CONFIG"] = "1"
                 environment.setdefault("UV_CACHE_DIR", f'{environment["XDG_CACHE_HOME"]}/uv')
-            if leased:
+            if lease_wrapper is not None:
+                environment.update(lease_environment)
                 environment.setdefault("MIMIR_HEAVY_TIER", "medium")
                 environment.setdefault("MIMIR_HEAVY_LOCK_TIMEOUT", str(_LEASE_TIMEOUT_SECONDS))
                 for name in ("MIMIR_HEAVY_TIMEOUT_TOOL", "MIMIR_HEAVY_GTIMEOUT"):
                     if name in os.environ:
-                        environment[name] = os.environ[name]
+                        value = os.environ[name]
+                        # A relative override with a slash resolves in the
+                        # worker's checkout, before the lease is acquired.
+                        if "/" in value and not Path(value).is_absolute():
+                            raise ProjectTestRefusal(
+                                "test_config_invalid", f"{name} must be a tool name or an absolute path",
+                                execution_started=False,
+                            )
+                        environment[name] = value
             if any(scrubber.contains_sensitive(value) for value in (*command, *environment.values())):
                 raise ProjectTestRefusal(
                     "test_config_invalid", "project test command or environment contains a controller path",
@@ -8628,8 +8665,10 @@ class RepoProjectTests:
                             argv = (*command, *paths)
                             executed_argv = argv
                             wait_timeout = remaining
-                            if leased:
-                                argv = _lease_test_command(argv, environment, identifier, remaining)
+                            if lease_wrapper is not None:
+                                argv = _lease_test_command(
+                                    argv, environment, identifier, remaining, wrapper=lease_wrapper,
+                                )
                                 # Leave room for the helper's queue+run bound and
                                 # both timeout tools' termination grace periods.
                                 wait_timeout += (
@@ -8648,7 +8687,7 @@ class RepoProjectTests:
                             )
                             leg_oom_killed = oom_kill_delta(oom_before)
                             total_oom_killed += leg_oom_killed
-                            if leased:
+                            if lease_wrapper is not None:
                                 result, queued = _lease_test_result(
                                     result, identifier, launched, time.monotonic(),
                                 )
@@ -10372,6 +10411,8 @@ def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool
         )
     if code == "repo_test_lease_wait_timeout":
         return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
+    if code == "repo_test_lease_helper_missing":
+        return "No tests ran: the operator must restore the deployment lease helper before retrying."
     if code == "test_timeout" and compile_timeout:
         return (
             "The Rust compile phase timed out before tests ran, not a test failure. "

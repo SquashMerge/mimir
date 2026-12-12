@@ -4140,6 +4140,14 @@ def _repo_test_lock_file(tmp_path):
     return str(tmp_path / "heavy.lock")
 
 
+def _copy_lease_helpers(directory):
+    directory.mkdir()
+    source = Path(__file__).resolve().parents[3] / "scripts"
+    for name in ("heavy_run.sh", "heavy_run.py"):
+        (directory / name).write_bytes((source / name).read_bytes())
+    return directory / "heavy_run.sh"
+
+
 def _repo_test_lease_fixture(
     tmp_path, monkeypatch, *, command="/usr/bin/true", wrapper=True,
     event_type="pr_changes_requested_stale", advance_base=False, conflicting=False,
@@ -4164,10 +4172,8 @@ def _repo_test_lease_fixture(
     (root / "tests/test_changed.py").write_text("def test_changed(): pass\n")
     (root / "plugins/cultivate/tests").mkdir(parents=True)
     if wrapper:
-        (root / "scripts").mkdir()
-        source = Path(__file__).resolve().parents[3] / "scripts"
-        for name in ("heavy_run.sh", "heavy_run.py"):
-            (root / "scripts" / name).write_bytes((source / name).read_bytes())
+        _copy_lease_helpers(root / "scripts")
+    monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(tmp_path.resolve() / "pytest-guard"))
     home = tmp_path / "home"
     _configure_test_suites(home, state, test_suites=_two_leg_suites(command))
     monkeypatch.setenv("MIMIR_HOME", str(home))
@@ -5696,6 +5702,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     from mimir_cultivate.setup import rust_focused_test_suites, toolchain_test_env
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    installed_wrapper = _copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT))
     root = state.checkout_lease.path
     (root / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n')
     (root / 'tests/native_records.rs').write_text('#[test] fn native_records() {}\n')
@@ -5751,7 +5758,7 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
         assert not any(key.startswith('MIMIR_HEAVY_') for key in env)
         assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
     else:
-        assert argv[:2] == ('sh', './scripts/heavy_run.sh')
+        assert argv[:2] == ('sh', str(installed_wrapper))
         expected = ('./tools/verify',) if selection == 'default' else (
             str(cargo), 'nextest', 'run', '--locked')
         assert argv[10:] == expected
@@ -7133,6 +7140,7 @@ async def test_repo_test_retained_freezes_under_effect_lease(tmp_path, monkeypat
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=False)
+    installed_wrapper = _copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT))
     root = state.checkout_lease.path
     scope = RetainedFactoryScope(
         issue_id=state.pr_number, signature="signature", occurrence_id="occurrence",
@@ -7166,9 +7174,12 @@ async def test_repo_test_retained_freezes_under_effect_lease(tmp_path, monkeypat
             path=source, capability=SimpleNamespace(path=source), close=lambda: closed.append(True),
         )
 
-    async def runner(*args, **kwargs):
+    async def runner(argv, *args, **kwargs):
         assert not held
-        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+        assert argv[:2] == ("sh", str(installed_wrapper))
+        return CollectedExecutionResult(
+            0, b"", _lease_start(kwargs["identifier"], time.monotonic()), False, False, 0, 0,
+        )
 
     real = repository.RepoProjectTests
     monkeypatch.setattr(repository, "RepoProjectTests", lambda **kwargs: real(
@@ -7492,6 +7503,8 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
     ])
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    installed_wrapper = _copy_lease_helpers(tmp_path.resolve() / "pytest-guard")
+    monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(installed_wrapper.parent))
     clean = (root / "tracked.txt").read_text()
     if case in {"dirty", "dirty_then_clean"}:
         (root / "tracked.txt").write_text(clean + "untested edit\n")
@@ -7538,7 +7551,8 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
             _git(root, "update-ref", scope.destination_ref, advanced)
         return CollectedExecutionResult(
             1 if case == "failed_leg" and len(calls) == 2 else 0,
-            b"1 passed in 0.01s\n", b"", False, False, 0, 0,
+            b"1 passed in 0.01s\n", _lease_start(kwargs["identifier"], time.monotonic()),
+            False, False, 0, 0,
         )
 
     if case == "missing_leg":
@@ -7635,6 +7649,8 @@ async def _check_repo_test_deadline_retry(tmp_path, monkeypatch, case, *, mutati
     monkeypatch.setenv("MIMIR_HOME", str(home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    installed_wrapper = _copy_lease_helpers(tmp_path.resolve() / "pytest-guard")
+    monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(installed_wrapper.parent))
     events, attempts = [], []
     monkeypatch.setattr(repository, "read_oom_kill", lambda: None)
     if case == "oom_during_core":
@@ -7669,13 +7685,15 @@ async def _check_repo_test_deadline_retry(tmp_path, monkeypatch, case, *, mutati
         monkeypatch.setattr(registry, "save", save)
 
     async def runner(argv, *args, **kwargs):
-        leg = argv[1]
+        assert argv[:2] == ("sh", str(installed_wrapper))
+        leg = argv[11]
+        lease_start = _lease_start(kwargs["identifier"], time.monotonic())
         attempts[-1].append(leg)
         if len(attempts) == 1 and leg == "cultivate":
             marker = b"...F" if case == "visible_failure" else b"...."
             return CollectedExecutionResult(
                 1 if case == "failure_exit" else None,
-                b"..... [ 67%]\n" + marker + b" \x1b[32m[ 68%]\x1b[0m\n", b"",
+                b"..... [ 67%]\n" + marker + b" \x1b[32m[ 68%]\x1b[0m\n", lease_start,
                 True, False, int(case == "lost_output"), 0,
             )
         if len(attempts) == 2 and leg == "cultivate" and case == "rebound_in_flight":
@@ -7689,7 +7707,7 @@ async def _check_repo_test_deadline_retry(tmp_path, monkeypatch, case, *, mutati
         )
         return CollectedExecutionResult(
             int(failed), b"1 failed in 0.01s\n" if failed else b"1 passed in 0.01s\n",
-            b"", False, False, 0, 0,
+            lease_start, False, False, 0, 0,
         )
 
     def checkout(source, **kwargs):
@@ -9002,12 +9020,22 @@ async def test_repo_test_retained_async_refuses_expired_effect_scope(tmp_path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["medium", "large", "no_lease", "missing_wrapper"])
+@pytest.mark.parametrize("wrapper,mode", [
+    ("checkout", "medium"),
+    ("deployment", "medium"),
+    ("deployment", "large"),
+    ("both", "medium"),
+    ("deployment", "no_lease"),
+])
 @pytest.mark.parametrize("selectors", [(), ("tests/test_changed.py",)])
-async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, mode, selectors):
+async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, wrapper, mode, selectors):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
-    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=mode != "missing_wrapper")
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=wrapper != "deployment")
+    expected_wrapper = (
+        "./scripts/heavy_run.sh" if wrapper == "checkout" else
+        str(_copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT)))
+    )
     if mode == "large":
         monkeypatch.setenv("MIMIR_HEAVY_TIER", "large")
         monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "20000")
@@ -9039,7 +9067,7 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, mode, sele
     for index, (argv, env, kwargs) in enumerate(calls):
         paths = selectors or (() if index == 0 else ("tests", "plugins/cultivate/tests"))
         if mode in {"medium", "large"}:
-            assert argv[:5] == ("sh", "./scripts/heavy_run.sh", "timeout", "-k", "10s")
+            assert argv[:5] == ("sh", expected_wrapper, "timeout", "-k", "10s")
             budget = float(argv[5][:-1])
             if selectors:
                 assert 0 < budget <= 1800
@@ -9060,11 +9088,61 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, mode, sele
         assert env.get("MIMIR_PLUGINS") == (None if index == 0 else "cultivate")
     assert result.stderr == "leg stderr"
     assert all(leg["stderr"] == "leg stderr" for leg in result.legs)
-    assert bool(events) is (mode == "missing_wrapper")
-    if events:
-        assert events[0][0] == "repo_test_lease_warning"
-        assert events[0][1]["reason_code"] == "wrapper_missing"
-        assert events[0][1]["level"] == "warning"
+    assert not events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["both", "heavy_run.sh", "heavy_run.py", "redirected"])
+async def test_repo_test_missing_lease_helper_refuses_and_notifies(
+    tmp_path, monkeypatch, caplog, unavailable,
+):
+    import importlib
+    from unittest.mock import AsyncMock
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=False)
+    guard_root = Path(repository.PYTEST_GUARD_ROOT)
+    if unavailable == "both":
+        missing_paths = [guard_root / name for name in ("heavy_run.sh", "heavy_run.py")]
+    else:
+        _copy_lease_helpers(guard_root)
+        missing = guard_root / ("heavy_run.py" if unavailable == "redirected" else unavailable)
+        missing.unlink()
+        missing_paths = [missing]
+        if unavailable == "redirected":
+            checkout_helper = state.checkout_lease.path / "heavy_run.py"
+            checkout_helper.write_text("raise SystemExit(0)\n")
+            missing.symlink_to(checkout_helper)
+    events = AsyncMock()
+    monkeypatch.setattr(repository, "safe_log_event", events)
+    notice = AsyncMock(return_value=True)
+    monkeypatch.setattr(importlib.import_module("mimir.tools.operator_alert"), "send_operator_notice", notice)
+    calls, closed = [], []
+
+    async def runner(*args, **kwargs):
+        calls.append(args)
+        pytest.fail("a configured lease must not start a worker without a helper")
+
+    def checkout(source, **kwargs):
+        snapshot = _test_checkout_factory(source)
+        snapshot.close = lambda: closed.append(True)
+        return snapshot
+
+    with pytest.raises(repository.ProjectTestRefusal) as error:
+        await repository.RepoProjectTests(state, runner=runner, checkout_factory=checkout).execute()
+    assert error.value.code == "repo_test_lease_helper_missing"
+    assert not error.value.execution_started
+    for path in missing_paths:
+        assert str(path) in str(error.value)
+        assert str(path) in caplog.text
+    events.assert_awaited_once_with(
+        "repo_test_lease_warning", reason_code="wrapper_missing", level="warning",
+        missing_helpers=[str(path) for path in missing_paths],
+        repository=state.repo, pull_request=state.pr_number,
+    )
+    notice.assert_awaited_once_with(str(error.value))
+    assert "Restore the executor image's lease helper" in notice.call_args.args[0]
+    assert not calls and closed == [True]
+    assert state.full_tested_head is None
 
 
 @pytest.mark.asyncio
@@ -9183,13 +9261,17 @@ async def test_repo_test_lease_wait_refusal_reaches_tool_without_failure_guidanc
 
 
 @pytest.mark.asyncio
-async def test_repo_test_lease_timeout_override_cannot_forward_controller_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override", ["controller_path", "./tools/timeout", "../timeout"])
+async def test_repo_test_lease_timeout_override_cannot_run_untrusted_paths(tmp_path, monkeypatch, override):
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
-    monkeypatch.setenv("MIMIR_HEAVY_TIMEOUT_TOOL", str(tmp_path / "home" / "timeout"))
+    _copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT))
+    if override == "controller_path":
+        override = str(tmp_path / "home" / "timeout")
+    monkeypatch.setenv("MIMIR_HEAVY_TIMEOUT_TOOL", override)
     closed = []
 
     async def forbidden(*args, **kwargs):
-        pytest.fail("controller path must not reach the worker")
+        pytest.fail("an unsafe override must not reach the worker")
 
     def checkout(source, **kwargs):
         return SimpleNamespace(path=source, capability=SimpleNamespace(path=source),
@@ -9241,23 +9323,34 @@ def test_repo_test_lease_timeout_tool_selection(monkeypatch, platform, available
     env = {"PATH": "/fixed/path"}
     if override:
         env["MIMIR_HEAVY_TIMEOUT_TOOL"] = override
-    assert repository._lease_test_command(("test",), env, "id", 12)[2:6] == (expected, "-k", "10s", "12s")
+    argv = repository._lease_test_command(("test",), env, "id", 12, wrapper="./scripts/heavy_run.sh")
+    assert argv[2:6] == (expected, "-k", "10s", "12s")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deployment", [False, True], ids=["checkout", "deployment"])
 @pytest.mark.parametrize("outcome", ["pass", "run_timeout", "queue_timeout"])
-async def test_repo_test_real_lease_and_run_timeout(tmp_path, monkeypatch, outcome):
+async def test_repo_test_real_lease_and_run_timeout(tmp_path, monkeypatch, outcome, deployment):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
-    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch, wrapper=not deployment)
     root = state.checkout_lease.path
+    wrapper = (_copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT)) if deployment
+               else root / "scripts/heavy_run.sh")
     command = "/usr/bin/true" if outcome != "run_timeout" else "/bin/sleep 5"
+    if outcome == "pass":
+        payload = root / "check-lease.sh"
+        payload.write_text(
+            '#!/bin/sh\n'
+            'test "$MIMIR_HEAVY_LOCK_HELD" = 1 && test -d "$MIMIR_HEAVY_LOCK_FILE.lease"\n'
+        )
+        payload.chmod(0o755)
+        command = "./check-lease.sh"
     _configure_test_suites(tmp_path / "home", state, test_suites=[{
-        "name": "unit", "default": True, "command": command,
+        "name": "lint", "default": True, "command": command,
     }])
     if outcome == "queue_timeout":
         # Scale only the fixture copy's outer timeout to keep the test fast.
-        wrapper = root / "scripts/heavy_run.sh"
         wrapper.write_text(wrapper.read_text().replace(
             '${MIMIR_HEAVY_LOCK_TIMEOUT:-7200}', "0.3",
         ))
@@ -9283,14 +9376,14 @@ async def test_repo_test_real_lease_and_run_timeout(tmp_path, monkeypatch, outco
     )
     if outcome == "queue_timeout":
         with pytest.raises(repository.ProjectTestRefusal) as error:
-            await executor.execute()
+            await executor.execute(suite="lint")
         assert error.value.code == "repo_test_lease_wait_timeout"
         assert not error.value.execution_started
     else:
-        result = await executor.execute()
+        result = await executor.execute(suite="lint")
         assert result.code == ("tests_passed" if outcome == "pass" else "test_timeout")
         assert "\x1erepo-test-" not in result.stderr
-    assert calls[0][:2] == ("sh", "./scripts/heavy_run.sh")
+    assert calls[0][:2] == ("sh", str(wrapper) if deployment else "./scripts/heavy_run.sh")
     assert not (tmp_path / "heavy.lock.lease").exists()
     assert not (tmp_path / "heavy.lock.lease2").exists()
 
