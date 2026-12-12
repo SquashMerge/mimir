@@ -62,7 +62,7 @@ def startup(tmp_path):
     status = run / "status/status.json"
     status.write_text(json.dumps({"version": 1, "launch_generation": generation,
         "checked_at_ms": int(time.time() * 1000), "daemon_state": "ready",
-        "daemon_version": "2.4.3", "login_state": "locally_unexpired",
+        "daemon_version": "2.5.1", "login_state": "locally_unexpired",
         "login_expires_at_ms": int(time.time() * 1000) + 60000, "telemetry_state": "off"}))
     status.chmod(0o644)
     snapshot = run / "agent/launch.json"

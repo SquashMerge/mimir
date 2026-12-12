@@ -8,6 +8,14 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc30] — 2026-12-12
+
+- Worklink `stop` and `release-session` report and log typed OpenCode cleanup failures. Operators can release a retained leaf after confirming quiescence when Worklink also verifies that its job relay exited and its jobs channel closed.
+
+- Pin Worklink's feature factory, OpenCode adapter and Claude plugin to 0.15.1, and OpenCode to 2.5.1. Under `verify_scope: integration`, a factory PR needs passing Step 5 `repository_verify` evidence bound to the integration head, worktree and committed verify command before Worklink accepts it (#2415).
+
+- Give Worklink session cleanup more time and retry before retaining an unverified session. Slow cleanup no longer turns a verified factory park into a failed run, and timeout incidents include the elapsed time, last observed activity, and remaining shells (#2419).
+
 ## [1.0.0rc29] — 2026-12-11
 
 - Fix Worklink session recovery and orphan-lock reconciliation to recognize the deployment's configured Chainlink identity, including `cultivate-worklink` on setup deployments.

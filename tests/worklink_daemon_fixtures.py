@@ -11,10 +11,12 @@ import base64
 import copy
 import json
 import secrets
+import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,6 +25,45 @@ from aiohttp.test_utils import TestServer
 from jsonschema import Draft202012Validator, ValidationError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "worklink"
+
+
+@pytest.fixture
+async def cleanup_clock(monkeypatch):
+    """Advance time past a cleanup timer without sleeping for its whole budget."""
+    from mimir_cultivate.worklink import daemon_sessions
+
+    loop = asyncio.get_running_loop()
+    loop_time = loop.time
+    offset = 0.0
+    epoch = time.time()
+
+    def wall_time():
+        return epoch + offset
+
+    def jump(seconds):
+        nonlocal offset
+        offset += seconds
+
+    monkeypatch.setattr(loop, "time", lambda: loop_time() + offset)
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=wall_time, monotonic=time.monotonic))
+
+    async def advance(seconds):
+        resumed = loop.create_future()
+
+        def resume():
+            if not resumed.done():
+                resumed.set_result(None)
+
+        # Give timeouts earlier than the target a chance to fire before
+        # resuming the intercepted operation.
+        timer = loop.call_at(loop.time() + seconds, resume)
+        jump(seconds)
+        try:
+            await resumed
+        finally:
+            timer.cancel()
+
+    return SimpleNamespace(advance=advance, jump=jump, wall_time=wall_time)
 
 
 class OpenCodeSchema:

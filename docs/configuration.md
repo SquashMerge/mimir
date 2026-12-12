@@ -591,7 +591,7 @@ repository files and model-generated values never add permission entries.
 | `MIMIR_SCRATCH_JANITOR_ROOTS` | list | `scratch` | Comma-separated home-relative roots to sweep (nested paths allowed, e.g. `state/worklink/transcripts`); absolute or `..` entries are rejected. |
 | `MIMIR_CHAINLINK_AUTOINIT` | bool | `1` (on) | Auto-run `chainlink init` on boot if `.chainlink` absent and the CLI is present. |
 | `MIMIR_FACTORY_EPICS_ENABLED` | bool | on | Factory epic dispatch in the chainlink-orchestrator poller (`worklink:epic`). Only explicit `0`/`false`/`no`/`off` (case-insensitive) disables it; unset and other values enable it. |
-| `MIMIR_FACTORY_ENTRYPOINT` | absolute path | `/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` | Package-bound feature-factory 0.15.0 launcher. Worklink rejects relative, missing, unpinned, or adapter-version-mismatched entrypoints. |
+| `MIMIR_FACTORY_ENTRYPOINT` | absolute path | `/opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` | Package-bound feature-factory 0.15.1 launcher. Worklink rejects relative, missing, unpinned, or adapter-version-mismatched entrypoints. |
 | `MIMIR_FACTORY_MAX_CONCURRENT` | positive int | `1` | Factory-only concurrent Chainlink claim cap. The ordinary leaf cap remains `defaults.max_concurrent` with default `2`. |
 | `MIMIR_FACTORY_MAX_RETRIES` | ASCII decimal integer | `5` | Factory `/feature` retry budget. Accepts exactly ASCII `[0-9]+` valued from `1` through `9007199254740991`; absent or invalid values fall back to `5`. |
 | `MIMIR_FACTORY_RUN_TIMEOUT_S` | float | `43200` (12h) | OpenCode process liveness backstop. Expiry cancels only the verified process group. |
@@ -648,7 +648,7 @@ above configures the Mimir process. Omitted keys use the defaults below.
 | `backends` | mapping | `{}` | Configures the shipping tool-backend adapters. | `backends: {opencode: {bin: opencode}}` |
 | `opencode` | mapping | `{}` | Operator-only private daemon settings; accepts `factory_profiles`. | `opencode: {factory_profiles: {builder: {variant: high}}}` |
 | `compute_backends` | mapping | `{}` | Configures compute substrates; the sole shipping substrate accepts an empty block only. | `compute_backends: {local_subprocess: {}}` |
-| `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.4.3", smoke: "opencode --version"}]` |
+| `tool_pins` | list[mapping] | `[]` | Records operator-owned external-tool pins for drift and bump issue generation. | `tool_pins: [{name: opencode, category: coding-cli, pin: "2.5.1", smoke: "opencode --version"}]` |
 
 ### Cultivate operator overrides
 
@@ -910,15 +910,21 @@ cache size a positive size such as `20G`. Invalid configuration refuses `repo_te
 fresh environment, plus its own declared `env`. A Rust leg or setup step
 (command `cargo …`, including absolute cargo paths, or declared env containing
 `CARGO_HOME`/`RUSTUP_HOME`) also defaults `RUSTC_WRAPPER` and `SCCACHE_DIR` from the
-deployment environment when both are supplied. Explicit values win. The wrapper
-must be the executable, canonical setup path `/usr/local/bin/sccache`; invalid
-defaults are ignored with a `repo_test_sccache_ignored` event. No repository file,
-tool argument or PATH lookup supplies these defaults. Non-Rust legs are unaffected.
+deployment environment when both are supplied, along with `SCCACHE_CACHE_SIZE`
+when set. Explicit values win. The wrapper must be the executable, canonical
+setup path `/usr/local/bin/sccache`; invalid defaults are ignored with a
+`repo_test_sccache_ignored` event. No repository file, tool argument or PATH
+lookup supplies these defaults. Non-Rust legs are unaffected. The wrapper
+selects the persistent cache and socket directory for its effective UID.
+A custom `SCCACHE_DIR` must also be a private directory owned by that UID.
 Target directories remain private to each snapshot. Selectors are validated and
 appended to **every** leg; a leg's `default_paths` are used only when no
 selectors are given. All paths must exist in the authorized checkout. Results
 include bounded per-leg output and pytest summaries, plus `failed_leg` on
-failure. When a suite has multiple legs and no selectors, each leg starts
+failure. A wrapper fallback adds `cache: fallback` and a bounded, redacted
+`cache_cause` to the affected leg or setup step, even if it succeeds.
+
+When a suite has multiple legs and no selectors, each leg starts
 with a fresh run budget. A leg's explicit `timeout_s` (integer, 60–10800
 seconds) overrides the suite fallback. Without an override, named legs
 `core` and `cultivate` get at least 3000 and 4200 seconds respectively; other
@@ -933,10 +939,11 @@ suite can be reused. The retry records their original job IDs in
 `reused_legs`; publication still requires every leg to pass. Retry eligibility
 is process-local and is not restored from job records after a restart.
 
-With selectors, the legs share the suite's `timeout_s`; subsequent legs
-receive only the remaining budget. A shared-budget or single-leg timeout
-returns `test_timeout`; `failed_leg` names the timed-out leg (or the next leg
-if the shared budget expired before it could start). A focused Rust timeout with
+With selectors, the legs share the suite's `timeout_s`, measured from the
+first leg's start; subsequent legs receive only the remaining budget. A
+shared-budget or single-leg timeout returns `test_timeout`; `failed_leg` names
+the timed-out leg (or the next leg if the shared budget expired before it could
+start). A focused Rust timeout with
 compile output but no test-start/compile-completion output additionally reports
 `timeout_phase: compile` and a hint naming whether sccache was active. Re-run
 that focused command: completed compilations warm the cache when enabled; this
@@ -1051,13 +1058,13 @@ bypass that gate; the default Python suite remains required.
 | `defaults.max_concurrent` | positive int | `2` | Caps claims across autonomous poller/tool dispatch; the operator CLI is uncapped. | `max_concurrent: 4` |
 | `defaults.reaper_ttl_s` | positive int | `86400` | Lost-heartbeat recovery grace in seconds. Minimum `2 * timeout_s` (3600 for a 1800-second leaf); lower values warn and are raised at load. Backend waiting and finalization, including gate reruns, heartbeat throughout; this is not a total-runtime bound or atomic publication fence. Factory claims are excluded from the leaf reaper. | `reaper_ttl_s: 86400` |
 | `defaults.allow_autonomous_local_subprocess` | bool | `false` | Allows autonomous use of `local_subprocess`, which has shared filesystem access and no network isolation. This accepts that blast radius; the operator CLI is unaffected. | `allow_autonomous_local_subprocess: true` |
-| `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.15.0 runtime consumes it. | `epic_branch_prefix: "epic/"` |
-| `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.0 runtime consumes it. | `max_review_retries: 3` |
-| `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.15.0 runtime consumes it. | `max_claim_attempts: 5` |
+| `defaults.epic_branch_prefix` | str | `epic/` | Compatibility-only field retained after integrated epic execution was removed; no 0.15.1 runtime consumes it. | `epic_branch_prefix: "epic/"` |
+| `defaults.max_review_retries` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_review_retries: 3` |
+| `defaults.max_claim_attempts` | positive int | `3` | Compatibility-only parsed field; no 0.15.1 runtime consumes it. | `max_claim_attempts: 5` |
 | `defaults.tiered_review` | mapping | framework defaults | Compatibility-only parsed review classifier; its child keys are described below. | `tiered_review: {multi_vote_reviewer_count: 5}` |
 
 `defaults.trusted_test_retries` is **retired**, not an operator setting in
-0.15.0. It belonged to the removed distributed trusted-test runner. A value in
+0.15.1. It belonged to the removed distributed trusted-test runner. A value in
 YAML has no effect and must not be used as a retry guarantee; for example,
 remove `trusted_test_retries: 1` from an older deployment file.
 
@@ -1109,7 +1116,7 @@ routes:
 ### Backend blocks
 
 `backends` defaults to `{}`. Only `opencode` and `feature_factory` ship in
-0.15.0. An unknown referenced backend fails configuration loading; stale settings
+0.15.1. An unknown referenced backend fails configuration loading; stale settings
 for an unreferenced backend are warned and dropped.
 
 | Key | Type | Default | Effect | Example |
@@ -1120,7 +1127,7 @@ for an unreferenced backend are warned and dropped.
 | `backends.opencode.bash_allowlist` | list[str] | `["git *", "uv *"]` | Replaces the deny-first shell command grants sent through `OPENCODE_PERMISSION`. Empty denies all shell commands; catch-all `*` is rejected. This is not a process sandbox. | `bash_allowlist: ["git *", "npm test*"]` |
 | `backends.feature_factory.entrypoint` | absolute path | `MIMIR_FACTORY_ENTRYPOINT` or the fixed image path | Exact `feature-factory/bin/factory.js` used by every `node` control command and retained recovery record. | `entrypoint: /opt/mimir-opencode/lib/node_modules/feature-factory/bin/factory.js` |
 
-The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.15.0` and `opencode2-feature-factory@0.15.0` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
+The retired `backends.feature_factory.bin`, `args`, `ready`, and `reviewer` keys are rejected with migration guidance. The image installs `feature-factory@0.15.1` and `opencode2-feature-factory@0.15.1` under one npm prefix and registers only the OpenCode adapter. Its exact factory dependency must match; managed V1 siblings are refused. The optional Claude adapter is not required. Runtime controls are `status`, `resume`, `heartbeat`, and run-ID-first `lock` actions; cancellation uses `mimir worklink stop` and never invokes a factory cancel transition or shared-daemon database maintenance.
 
 ### OpenCode factory profiles
 
@@ -1222,7 +1229,7 @@ remaining fields are optional and default to unset.
 |---|---|---|---|---|
 | `tool_pins[].name` | str | required | Stable local tool name. | `name: opencode` |
 | `tool_pins[].category` | str | required | Tool class used in maintenance output. | `category: coding-cli` |
-| `tool_pins[].pin` | str | required | Expected version, tag, or SHA. | `pin: "2.4.3"` |
+| `tool_pins[].pin` | str | required | Expected version, tag, or SHA. | `pin: "2.5.1"` |
 | `tool_pins[].smoke` | str | required | Command recorded as bump evidence; issue rendering does not execute it. | `smoke: "opencode --version"` |
 | `tool_pins[].source` | str | unset | Upstream lookup strategy. | `source: npm` |
 | `tool_pins[].package` | str | unset | Upstream package identifier. | `package: "@opencode/cli"` |

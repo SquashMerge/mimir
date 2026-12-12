@@ -19,8 +19,8 @@ from unittest.mock import Mock, call
 
 import pytest
 
-FACTORY_VERSION = "0.15.0"
-OPENCODE_VERSION = "2.4.3"
+FACTORY_VERSION = "0.15.1"
+OPENCODE_VERSION = "2.5.1"
 from mimir.plugin_dockerfile import main as assemble_main, verify_pins
 
 DOCKERFILE = Path(__file__).resolve().parents[1] / "Dockerfile"

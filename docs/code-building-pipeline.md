@@ -133,7 +133,7 @@ running agent can instead activate a newly installed poller through its
 
 Factory epics use the same repository declaration and isolated-checkout allocator,
 but have separate admission and concurrency. The image installs
-`feature-factory@0.15.0` and `opencode2-feature-factory@0.15.0` under
+`feature-factory@0.15.1` and `opencode2-feature-factory@0.15.1` under
 `/opt/mimir-opencode`; `MIMIR_FACTORY_ENTRYPOINT` names the absolute
 `feature-factory/bin/factory.js`. The poller dispatches `worklink:epic` issues by
 default. Only explicit `MIMIR_FACTORY_EPICS_ENABLED=0/false/no/off`
@@ -142,15 +142,20 @@ actionable epics raise an operator notice naming their IDs, deduped after delive
 for the same set; leaves continue normally. `MIMIR_FACTORY_MAX_CONCURRENT` defaults
 to `1`, independently of the leaf default `2`.
 
-In 0.15.0, slice builders run targeted slice tests; by default the full repository
+Slice builders run targeted slice tests; by default the full repository
 verification runs once per attempt in the factory's `observe` step, shared
 rather than duplicated when both name the same shell-free executable command.
-This does not replace Worklink's independent final repository gate below.
+With `verify_scope: "integration"`, the configured suite runs at Step 5 in the
+`test-verifier` observation, after all slices merge and any base sync. Gate 3
+and PR recording require a passing `repository_verify` for the integration
+head's committed command and its recorded worktree. Verification failure can
+open a remediation slice; no exit status or the configured unavailable exit
+(75 for Mimir CI) pauses without falling back to a local full suite.
 
-Park retained epics before switching factory versions. A 0.14.3 run parked at
-the story, brief, or slice stage can resume normally on 0.15.0. A retained run
-with `artifacts/post-merge-repairs.md` must be finished or discarded on 0.14.3
-first; Worklink refuses to recover it on 0.15.0.
+Park retained epics with a snapshot before switching factory versions. A 0.15.0
+run can resume on 0.15.1; before publication it needs the new Step 5 evidence if
+using integration scope. A retained run with `artifacts/post-merge-repairs.md`
+must be finished or discarded on 0.14.3 first; current Worklink refuses recovery.
 
 The daemon receives command `feature` with exactly `--autonomous --max-retries 5
 chainlink-<id>`. `MIMIR_FACTORY_MAX_RETRIES` defaults to `5`, accepts exactly ASCII
@@ -188,7 +193,8 @@ claims and resumes the parked run. A running retained host is observed again
 without another POST. Successful model turns never imply factory completion.
 
 A factory `completed` status does not by itself move the issue to review.
-Worklink independently runs the configured repository test command, requires a
+Worklink's independent final repository gate starts after any required Step 5 proof is checked.
+It runs the configured Worklink test command, requires a
 clean stable checkout HEAD, and verifies the canonical GitHub PR is open,
 non-draft, in the declared repository, based on the expected base, and points
 the expected head branch at that same tested SHA. Any mismatch retains the

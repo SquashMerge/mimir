@@ -25,15 +25,34 @@ OPENCODE_PIN_SITES = {
     "plugins/cultivate/mimir_cultivate/worklink/tool_pins.py": r'OPENCODE_VERSION = "([^"]+)"',
     "plugins/cultivate/mimir_cultivate/docker/base.sh": r"@opencode/cli@([0-9.]+)",
     "plugins/cultivate/mimir_cultivate/defaults/skills/worklink-tool-pins/SKILL.md": r'(?s)name: opencode\b.*?pin: "([0-9.]+)"',
-    "docs/internal/WORKLINK.md": r'(?s)name: opencode\b.*?pin: "([0-9.]+)"',
+    "docs/internal/WORKLINK.md": r'(?s)(?:image pins OpenCode \*\*|name: opencode\b.*?pin: ")([0-9.]+)',
     "docs/configuration.md": r'pin: "([0-9.]+)"',
+    "docs/plugins.md": r"OpenCode ([0-9.]+) daemon",
+    "docs/credentials.md": r"(?:pinned |OpenCode )([0-9.]+)(?: `auth export`|'s no-refresh)",
+}
+
+
+FACTORY_PIN_SITES = {
+    "Dockerfile": (r"ARG FACTORY_VERSION=([\d.]+)", 1),
+    "mimir/scaffold_docker.py": (r'"opencode2-feature-factory@([\d.]+)"', 2),
+    "plugins/cultivate/mimir_cultivate/docker/base.sh": (
+        r'# factory-version: ([\d.]+)|"(?:claude-code-)?feature-factory", "([\d.]+)"\]', 3,
+    ),
+    "plugins/cultivate/mimir_cultivate/setup.py": (r'"(?:claude-code-)?feature-factory": "([\d.]+)"', 2),
+    "plugins/cultivate/mimir_cultivate/worklink/backends/feature_factory.py": (r'FACTORY_VERSION = "([\d.]+)"', 1),
+    "plugins/cultivate/mimir_cultivate/worklink/claude_factory_host.py": (r'FACTORY_VERSION = "([\d.]+)"', 1),
+    "plugins/cultivate/mimir_cultivate/worklink/daemon_config.py": (r'"opencode2-feature-factory@([\d.]+)"', 1),
+    "plugins/cultivate/mimir_cultivate/worklink/tool_pins.py": (
+        r'name="(?:feature-factory|opencode2-feature-factory|claude-code-feature-factory)",(?:(?!ToolPin\().)*?pin="([\d.]+)"',
+        3,
+    ),
 }
 
 
 def _assert_opencode_sites(sources):
     for path, pattern in OPENCODE_PIN_SITES.items():
         versions = re.findall(pattern, sources[path])
-        assert versions and all(v == "2.4.3" for v in versions), path
+        assert versions and all(v == "2.5.1" for v in versions), path
 
 
 def test_every_opencode_pin_site_and_packaged_skill_bytes():
@@ -41,7 +60,7 @@ def test_every_opencode_pin_site_and_packaged_skill_bytes():
     _assert_opencode_sites({p: (root / p).read_text() for p in OPENCODE_PIN_SITES})
     defaults = root / "plugins/cultivate/mimir_cultivate/defaults"
     releases = json.loads((defaults / "skill_releases.json").read_text())
-    recorded = releases["2297-opencode-2.4.3"]["worklink-tool-pins"]
+    recorded = releases["2415-opencode-2.5.1"]["worklink-tool-pins"]
     for path, digest in recorded.items():
         assert hashlib.sha256((defaults / "skills/worklink-tool-pins" / path).read_bytes()).hexdigest() == digest
 
@@ -54,16 +73,34 @@ def test_single_stale_opencode_pin_site_mutation_is_detected(path):
     # Exercise the same assertion used above with each occurrence independently
     # stale (configuration.md has two), not just an all-sites version change.
     for match in re.finditer(OPENCODE_PIN_SITES[path], sources[path]):
-        if match.group(1) != "2.4.3":
-            continue
-        stale = sources[path][:match.start(1)] + "2.3.0" + sources[path][match.end(1):]
+        stale = sources[path][:match.start(1)] + "2.4.3" + sources[path][match.end(1):]
         with pytest.raises(AssertionError, match=re.escape(path)):
             _assert_opencode_sites({**sources, path: stale})
 
 
+@pytest.mark.parametrize("path", FACTORY_PIN_SITES)
+def test_each_factory_pin_and_its_stale_mutation(path):
+    root = Path(__file__).resolve().parents[1]
+    pattern, count = FACTORY_PIN_SITES[path]
+    source = (root / path).read_text()
+
+    def matches(text):
+        return list(re.finditer(pattern, text, flags=re.DOTALL))
+
+    def assert_pins(text):
+        versions = [match.group(match.lastindex) for match in matches(text)]
+        assert versions == ["0.15.1"] * count, path
+
+    assert_pins(source)
+    for match in matches(source):
+        start, end = match.span(match.lastindex)
+        with pytest.raises(AssertionError, match=re.escape(path)):
+            assert_pins(source[:start] + "0.15.0" + source[end:])
+
+
 def test_daemon_health_uses_canonical_pin_not_another_literal():
     from mimir_cultivate.worklink import daemon_health
-    assert daemon_health.OPENCODE_VERSION == OPENCODE_VERSION == "2.4.3"
+    assert daemon_health.OPENCODE_VERSION == OPENCODE_VERSION == "2.5.1"
     source = Path(daemon_health.__file__).read_text()
     assert 'version != OPENCODE_VERSION' in source
     assert 'version == OPENCODE_VERSION' in source
@@ -77,7 +114,7 @@ def test_shipped_skill_example_matches_canonical_opencode_inventory() -> None:
     example = yaml.safe_load(skill.split("```yaml\n", 1)[1].split("```", 1)[0])
     entry = next(row for row in example["tool_pins"] if row["name"] == "opencode")
     pin = next(pin for pin in default_tool_pins() if pin.name == "opencode")
-    assert entry["pin"] == pin.pin == "2.4.3"
+    assert entry["pin"] == pin.pin == "2.5.1"
     assert entry["package"] == pin.package == "@opencode/cli"
     assert entry["smoke"] == pin.smoke == "opencode --version"
     assert "opencode-ai" not in skill
@@ -86,7 +123,7 @@ def test_shipped_skill_example_matches_canonical_opencode_inventory() -> None:
 
 def test_default_tool_pin_inventory_covers_distinct_executable_risk_surfaces() -> None:
     pins = {pin.name: pin for pin in default_tool_pins()}
-    assert pins["opencode"].pin == "2.4.3"
+    assert pins["opencode"].pin == "2.5.1"
 
     expected = {
         "chainlink", "mermaid-cli", "osv-scanner", "gogcli",
@@ -175,7 +212,7 @@ def test_default_tool_pin_inventory_matches_shipped_installs() -> None:
     factory_arg = re.search(r"(?m)^ARG FACTORY_VERSION=([^\s]+)$", dockerfile)
     assert factory_arg is not None
     assert FACTORY_VERSION == pins["feature-factory"].pin == factory_arg.group(1)
-    assert FACTORY_VERSION == "0.15.0"
+    assert FACTORY_VERSION == "0.15.1"
     cultivate = install_sources["plugins/cultivate/mimir_cultivate/docker/base.sh"]
     assert cultivate.splitlines()[1] == f"# factory-version: {FACTORY_VERSION}"
     assert "feature-factory@${FACTORY_VERSION}" in cultivate
@@ -223,7 +260,7 @@ def test_factory_daemon_scaffold_and_fixture_pins_match_installs(tmp_path: Path)
     from tests.opencode_fixtures import seed_factory_install
 
     pins = {pin.name: pin.pin for pin in default_tool_pins()}
-    assert pins["feature-factory"] == pins["opencode2-feature-factory"] == FACTORY_VERSION == "0.15.0"
+    assert pins["feature-factory"] == pins["opencode2-feature-factory"] == FACTORY_VERSION == "0.15.1"
     expected = {"package": f"opencode2-feature-factory@{FACTORY_VERSION}"}
     daemon = daemon_configuration({}, resolve_daemon_credentials({})).config
     assert daemon["plugins"][0] == expected
@@ -244,7 +281,7 @@ def test_claude_setup_and_install_metadata_pins_match_inventory() -> None:
     from mimir_cultivate.worklink.claude_factory_host import FACTORY_VERSION as CLAUDE_FACTORY_VERSION
 
     pins = {pin.name: pin.pin for pin in default_tool_pins()}
-    assert pins["claude-code-feature-factory"] == CLAUDE_FACTORY_VERSION == FACTORY_VERSION == "0.15.0"
+    assert pins["claude-code-feature-factory"] == CLAUDE_FACTORY_VERSION == FACTORY_VERSION == "0.15.1"
     assert _worklink_toolchain() == {"host": "claude_code", "packages": {
         "@anthropic-ai/claude-code": pins["claude-code"],
         "claude-code-feature-factory": FACTORY_VERSION,

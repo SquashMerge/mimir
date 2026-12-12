@@ -23,7 +23,8 @@ from mimir_cultivate.worklink.daemon_config import resolve_daemon_credentials
 from mimir_cultivate.worklink.daemon_sessions import SessionController, session_environment
 from mimir_cultivate.worklink.factory_state import FactoryRunRecord, load_factory_record, save_factory_record
 from mimir_cultivate.worklink.orchestrator import IssueContext, WorklinkError, WorklinkRunner, WorklinkRunResult
-from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon, SyntheticFault, effective_permission
+from tests.timing import HANG_GUARD_SECONDS
+from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon, SyntheticFault, cleanup_clock, effective_permission
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +87,7 @@ class EpicBoundary:
                                                    reattach_timeout_s=reattach_timeout_s))["recovery"]
 
 
-async def admit(tmp_path, daemon, client):
+async def admit(tmp_path, daemon, client, *, timeout_s=30):
     sandbox = tmp_path / "checkout/.factory-sandboxes/chainlink-2125"
     sandbox.mkdir(parents=True)
     (sandbox / ".git").mkdir()
@@ -97,7 +98,7 @@ async def admit(tmp_path, daemon, client):
     manifest.write_text("{}")
     manifest.chmod(0o600)
     checkout = sandbox.parent.parent
-    order = WorkOrder(2125, checkout, "not a second prompt", None, 30,
+    order = WorkOrder(2125, checkout, "not a second prompt", None, timeout_s,
         {"MIMIR_MODEL_SPEC": "codex-plus:gpt-test#high",
          "MIMIR_WORK_ITEM_JSON": json.dumps({"run_id": "chainlink-2125", "title": "epic", "body": "build"}),
          "FACTORY_PUBLISHING_IDENTITY": "fixture-bot"}, tmp_path / "transcripts")
@@ -591,7 +592,7 @@ async def test_epic_cancel_reaps_real_setsid_child_after_daemon_forgets_shell(tm
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     child_pid = None
     try:
-        child_pid = int(await asyncio.wait_for(asyncio.to_thread(parent.stdout.readline), 5))
+        child_pid = int(await asyncio.wait_for(asyncio.to_thread(parent.stdout.readline), HANG_GUARD_SECONDS))
         assert os.getpgid(child_pid) == child_pid != os.getpgid(parent.pid)
         async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
             _, boundary, compute, handle, record = await admit(tmp_path, daemon, client)
@@ -677,7 +678,7 @@ async def test_pidfd_fallback_confines_identity_and_rechecks_after_signal(monkey
 
 
 @pytest.mark.parametrize("survives", [False, True])
-async def test_epic_idle_cancel_requires_no_surviving_orphan_pids(tmp_path, monkeypatch, survives):
+async def test_epic_idle_cancel_requires_no_surviving_orphan_pids(tmp_path, monkeypatch, cleanup_clock, survives):
     from mimir_cultivate.worklink import daemon_processes as processes
     import signal
 
@@ -701,7 +702,7 @@ async def test_epic_idle_cancel_requires_no_surviving_orphan_pids(tmp_path, monk
         return result
     monkeypatch.setattr(processes, "terminate_descendants", terminate_without_wait)
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
-        _, boundary, _, handle, record = await admit(tmp_path, daemon, client)
+        _, boundary, _, handle, record = await admit(tmp_path, daemon, client, timeout_s=180)
         shell = daemon.start_shell(handle.identifier, record.session_checkout)
         daemon.shells[shell]["pid"] = 200
         # A real durable idle witness makes the session eligible for verified
@@ -715,7 +716,16 @@ async def test_epic_idle_cancel_requires_no_surviving_orphan_pids(tmp_path, monk
             table.pop(200)
             table[201] = (1, 101, "S")
         monkeypatch.setattr(client, "delete_shell", orphan)
-        verified = await boundary.controller.cancel(timeout_s=2)
+        cancel_pass = boundary.controller._cancel_pass
+        async def pass_with_survivor():
+            verified = await cancel_pass()
+            if survives and not verified:
+                # Allow the real reaper and idle checks to finish before
+                # expiring the attempt on the surviving process witness.
+                await cleanup_clock.advance(31)
+            return verified
+        monkeypatch.setattr(boundary.controller, "_cancel_pass", pass_with_survivor)
+        verified = await boundary.controller.cancel(timeout_s=30)
         assert completed and completed[0] == ([[201, 101]] if survives else [])
         assert (201, signal.SIGTERM) in sent
         assert boundary.controller.record.execution_state == "succeeded"
@@ -2081,18 +2091,38 @@ async def test_factory_completion_refuses_sandbox_outside_recorded_attempt(tmp_p
 
 
 @pytest.mark.parametrize("deadline_phase", ["before-verification", "during-snapshot"])
-@pytest.mark.parametrize("failure", [None, "missing-ack", "unverified-cancel"])
+@pytest.mark.parametrize("failure", [None, "missing-ack", "unverified-cancel", "cleanup-timeout"])
 @pytest.mark.parametrize("entrypoint", ["supervisor", "outer"])
 async def test_budget_park_verifies_after_exhausted_work_deadline(
-    tmp_path, monkeypatch, supervisor_clock, deadline_phase, failure, entrypoint,
+    tmp_path, monkeypatch, supervisor_clock, cleanup_clock, deadline_phase, failure, entrypoint,
 ):
     from mimir_cultivate.worklink import orchestrator
+    from mimir_cultivate.worklink.dispatch_failures import current_failure_record, dispatch_failure_state_dir
     from mimir_cultivate.worklink.factory_state import factory_checkout_interlock, factory_issue_resource_lock
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
-        _, boundary, compute, handle, record = await admit(tmp_path, daemon, client)
+        _, boundary, compute, handle, record = await admit(tmp_path, daemon, client, timeout_s=240)
         boundary.finish = False
         boundary.cancel_verified = failure != "unverified-cancel"
         calls = []
+        shell = None
+        delete_attempts = []
+        delete_shell = client.delete_shell
+        if failure in {None, "cleanup-timeout"}:
+            child = daemon.child_session(handle.identifier, record.sandbox)
+            shell = daemon.start_shell(child, record.sandbox)
+            daemon.activity(child, cleanup_clock.wall_time() * 1000)
+
+            async def slow_delete(shell_id, directory):
+                delete_attempts.append(shell_id)
+                # First attempt consumes its entire guard. On retry, a
+                # response after more than 25s is sufficient for a clean park.
+                if len(delete_attempts) == 1 or failure == "cleanup-timeout":
+                    await cleanup_clock.advance(46)
+                    pytest.fail("shell shutdown outlived the cleanup attempt")
+                await cleanup_clock.advance(30)
+                await delete_shell(shell_id, directory)
+
+            monkeypatch.setattr(client, "delete_shell", slow_delete)
         current = record.status
         snapshot = Path(record.sandbox).parent.parent / ".factory/.parked" / record.run_id
         real_cancel = compute.cancel
@@ -2172,10 +2202,11 @@ async def test_budget_park_verifies_after_exhausted_work_deadline(
             monkeypatch.setattr(orchestrator, "_verify_factory_recovery_target", lambda **kw: Path(record.sandbox))
             monkeypatch.setattr(orchestrator, "_verify_factory_recovery_binding", lambda **kw: Path(record.sandbox))
             monkeypatch.setattr(orchestrator, "_request_tracker_transition", lambda *a, **kw: None)
+            (tmp_path / "worklink.yaml").write_text("defaults:\n  allow_autonomous_local_subprocess: true\n")
             controller = replace(controller,
                 registry=SimpleNamespace(get=lambda name: factory, select_compute=lambda **kw: compute),
                 runner=lambda argv: subprocess.CompletedProcess(argv, 0, "", ""))
-            results = await asyncio.gather(controller._run_factory_070(2125, autonomous=False), return_exceptions=True)
+            results = await asyncio.gather(controller._run_factory_070(2125, autonomous=True), return_exceptions=True)
         else:
             with factory_checkout_interlock(tmp_path) as outer, factory_issue_resource_lock(tmp_path, 2125) as inner:
                 assert outer and inner
@@ -2188,7 +2219,8 @@ async def test_budget_park_verifies_after_exhausted_work_deadline(
             with factory_checkout_interlock(tmp_path, pruning=True) as outer, factory_issue_resource_lock(tmp_path, 2125) as inner:
                 return outer, inner
         assert await asyncio.to_thread(resources_available) == (True, True)
-        if failure == "unverified-cancel":
+        incident = current_failure_record(dispatch_failure_state_dir(tmp_path), 2125)
+        if failure in {"unverified-cancel", "cleanup-timeout"}:
             if entrypoint == "outer":
                 assert isinstance(result, WorklinkRunResult) and result.status == "failed"
                 assert "daemon session quiescence unverified" in result.reason
@@ -2203,6 +2235,16 @@ async def test_budget_park_verifies_after_exhausted_work_deadline(
             assert saved.session == saved.opencode_session_id == handle.identifier
             assert boundary.controller.path.exists() and Path(record.sandbox).is_dir()
             assert not (tmp_path / "state/worklink/clean-parks/2125-1.json").exists()
+            if failure == "cleanup-timeout":
+                assert delete_attempts == [shell, shell]
+                assert daemon.shells[shell]["status"] == "running"
+                assert "cancellation deadline exceeded after " in saved.controller_error
+                assert f"last observed running shells: 1 ({shell})" in saved.controller_error
+                assert "last observed event age: 92.000s" in saved.controller_error
+                if entrypoint == "outer":
+                    assert incident and incident["failure_kind"] == "operator_required"
+                    assert saved.controller_error in incident["terminal_error"]
+                monkeypatch.setattr(client, "delete_shell", delete_shell)
             boundary.cancel_verified = True
             await compute.cancel(handle)
             await compute.cleanup(handle)
@@ -2219,6 +2261,10 @@ async def test_budget_park_verifies_after_exhausted_work_deadline(
         assert saved.mcp_servers == ("fixture-mcp",)
         assert not boundary.controller.path.exists() and Path(record.sandbox).is_dir()
         assert not compute.job_alive(handle)
+        assert incident is None
+        if failure is None:
+            assert delete_attempts == [shell, shell]
+            assert daemon.shells[shell]["status"] == "killed"
         assert (tmp_path / "state/worklink/clean-parks/2125-1.json").is_file() == (failure is None)
         if failure == "missing-ack":
             assert "snapshot publication failed" in saved.controller_error

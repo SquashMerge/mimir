@@ -45,6 +45,7 @@ from .run_state import (
     save_orphan_block_record,
     save_run_state,
 )
+from .session_diagnostics import SessionOperationError
 from mimir._atomic import atomic_write_json
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -641,10 +642,33 @@ def clear_worklink_leaf_state(
         run_state_path(home, issue_id).unlink()
 
 
+def _session_event(home: Path, event: str, *, issue_id: int, attempt: int, **payload: Any) -> None:
+    from mimir.event_logger import EventLogger
+
+    EventLogger(home / "logs/events.jsonl", session_id=f"worklink-session-{issue_id}").log_durable_sync(
+        event, issue_id=issue_id, attempt=attempt, **payload,
+    )
+
+
+def report_session_refusal(
+    home: Path, issue_id: int, attempt: int, *, command: str, operation: str, exc: Exception,
+) -> str:
+    cause = exc.__cause__
+    diagnostic = SessionOperationError.from_exception(
+        operation, cause if isinstance(cause, SessionOperationError) else exc,
+    )
+    try:
+        _session_event(home, "worklink_session_release_failed", issue_id=issue_id, attempt=attempt,
+                       command=command, **diagnostic.evidence())
+    except (OSError, RuntimeError, ValueError) as audit_error:
+        return f"{diagnostic}; {SessionOperationError.from_exception('write_session_event', audit_error)}"
+    return str(diagnostic)
+
+
 def release_worklink_leaf_session(
-    home: Path, issue_id: int, attempt: int, *, runner: Runner, chainlink_bin: str,
-) -> bool:
-    """Release a retained daemon leaf, or return False for the epic path.
+    home: Path, issue_id: int, attempt: int, *, confirm_quiescent: bool, runner: Runner, chainlink_bin: str,
+) -> bool | None:
+    """Return whether a released leaf used attestation, or None for the epic path.
 
     Runs and reattachments hold the per-issue kernel lease for their entire
     lifetime, including before claim publication. Acquiring it proves no owning
@@ -666,7 +690,7 @@ def release_worklink_leaf_session(
             try:
                 payload = path.read_text(encoding="utf-8")
             except FileNotFoundError:
-                return False
+                return None
             state = WorklinkRunState.from_json(json.loads(payload))
             if (state.issue_id != issue_id or state.attempt != attempt
                     or state.backend == "feature_factory" or state.compute_name != "opencode_daemon"
@@ -688,16 +712,18 @@ def release_worklink_leaf_session(
                     opencode_session_id=state.opencode_session_id,
                     launch_generation=state.launch_generation,
                 )
-                # The executor must still verify session/descendant retirement.
-                # Its durable retirement witness makes partial cleanup retryable.
-                asyncio.run(client.session_release(handle))
+                attestation = asyncio.run(client.session_release(handle, confirm_quiescent=confirm_quiescent))
+                if attestation is not None:
+                    _session_event(home, "worklink_session_released", issue_id=issue_id, attempt=attempt,
+                                   opencode_session_id=state.opencode_session_id,
+                                   release_method="operator_attestation", daemon_error=attestation)
                 if claim is not None and not claims.release_issue(issue_id):
                     raise RuntimeError("session released but claim release failed; retry release-session")
                 path.unlink()
             finally:
                 _CLAIM_CRITICAL_SECTION.reset(token)
     # Keep the checkout, preserved refs, evidence and operator incident untouched.
-    return True
+    return attestation is not None
 
 
 def stop_worklink(
@@ -786,7 +812,9 @@ def stop_worklink(
                     except (RuntimeError, OSError, ValueError) as exc:
                         from .orchestrator import _factory_controller_error
 
-                        detail = _factory_controller_error(f"session cancellation or ownership unverified: {exc}")
+                        failure = report_session_refusal(home, issue_id, factory.attempt, command="stop",
+                                                         operation="session_cancel", exc=exc)
+                        detail = _factory_controller_error(f"session cancellation or ownership unverified: {failure}")
                         factory = replace(factory, children_reaped=False, controller_error=detail)
                         save_factory_record(home, factory)
                         _write_factory_host_evidence(home, factory, "failed", detail)
@@ -915,16 +943,16 @@ def stop_worklink(
             handle = LaunchHandle(state.handle_substrate, state.handle_identifier,
                                   opencode_session_id=state.opencode_session_id,
                                   launch_generation=state.launch_generation)
-            client = WorkerClient.for_path_checkout(Path(state.checkout), issue_id=state.issue_id,
-                attempt=state.attempt, run_uid=get_identities().worklink_uid)
-            async def cancel_owned_session() -> None:
-                backend = OpenCodeDaemonComputeBackend(client=client)
-                await backend.cancel(handle)
-            _mark_operator_stop(home, issue_id, state.attempt)
             try:
-                asyncio.run(cancel_owned_session())
-            except (RuntimeError, OSError, ValueError):
-                return WorklinkStopResult(issue_id, False, reason="session cancellation unverified; recovery state retained")
+                client = WorkerClient.for_path_checkout(Path(state.checkout), issue_id=state.issue_id,
+                    attempt=state.attempt, run_uid=get_identities().worklink_uid)
+                _mark_operator_stop(home, issue_id, state.attempt)
+                asyncio.run(OpenCodeDaemonComputeBackend(client=client).cancel(handle))
+            except (RuntimeError, OSError, ValueError) as exc:
+                detail = report_session_refusal(home, issue_id, state.attempt, command="stop",
+                                                operation="session_cancel", exc=exc)
+                return WorklinkStopResult(issue_id, False,
+                                          reason=f"session cancellation unverified; {detail}; recovery state retained")
             # The waiter still needs its correlation record to observe the stop.
             # Finalization (or explicit reattach) releases it and routes the claim.
             return WorklinkStopResult(issue_id, True,

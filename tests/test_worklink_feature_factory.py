@@ -936,7 +936,7 @@ def test_status_rejects_invalid_utf8_nul_and_oversize(payload: bytes) -> None:
 def test_resolve_entrypoint_is_absolute_package_bound_and_lockstep(tmp_path: Path) -> None:
     entrypoint = package_entrypoint(tmp_path)
     assert resolve_factory_entrypoint(entrypoint) == entrypoint.resolve()
-    assert FACTORY_VERSION == "0.15.0"
+    assert FACTORY_VERSION == "0.15.1"
     with pytest.raises(FactoryContractError, match="absolute"):
         resolve_factory_entrypoint(Path("feature-factory/bin/factory.js"))
 
@@ -946,7 +946,7 @@ def test_admit_rejects_nonexistent_entrypoint(tmp_path: Path) -> None:
         FeatureFactoryBackend(entrypoint=str(tmp_path / "factory.js")).admit()
 
 
-@pytest.mark.parametrize("dependency", [None, "^0.15.0", "0.14.1", "0.14.3", "*", {"version": "0.15.0"}])
+@pytest.mark.parametrize("dependency", [None, "^0.15.1", "0.15.0", "0.14.1", "0.14.3", "*", {"version": "0.15.1"}])
 def test_resolver_requires_exact_adapter_dependency(tmp_path, dependency):
     entrypoint = package_entrypoint(tmp_path)
     manifest = entrypoint.parents[2] / "opencode2-feature-factory/package.json"
@@ -977,7 +977,7 @@ def test_resolver_refuses_managed_v1_but_ignores_optional_claude(tmp_path):
     ],
 )
 @pytest.mark.parametrize("installed_version", [
-    "0.10.11", "0.14.1", "^0.15.0",
+    "0.10.11", "0.14.1", "0.15.0", "^0.15.1",
     pytest.param("0.14.3", id="previous-release"),
 ])
 def test_admit_rejects_either_package_version_mismatch(
@@ -1610,11 +1610,9 @@ def test_migrated_factory_consumers_have_finite_legacy_free_inventory() -> None:
             assert "run.json" not in source, relative
             continue
 
-        # Status/ownership must still come from qualified factory controls.
-        # The pinned status schema has no post-merge verify stop reason or merge
-        # SHA, so diagnostics cross-check recorded verify evidence against the
-        # current manifest. Allow only this bounded, no-follow read, not a return
-        # to legacy manifest-based lifecycle/status discovery.
+        # Status/ownership still come from qualified factory controls. The
+        # bounded test-verifier projection binds the observation to the
+        # recorded worktree and checks the legacy merge SHA for stop diagnostics.
         tree = ast.parse(source)
         reads = [
             node for node in ast.walk(tree)
@@ -1623,14 +1621,14 @@ def test_migrated_factory_consumers_have_finite_legacy_free_inventory() -> None:
         assert len(reads) == 1
         reason_reader, = [
             node for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "factory_driver_stop_reason"
+            if isinstance(node, ast.FunctionDef) and node.name == "read_test_verifier"
         ]
         calls = [
             node for node in ast.walk(reason_reader)
             if isinstance(node, ast.Call) and reads[0] in ast.walk(node)
         ]
         expected = ast.parse(
-            '_read_stop_evidence(sandbox, (".factory", record.run_id, "run.json"))',
+            '_read_factory_json(sandbox, (*plane, "run.json"))',
             mode="eval",
         ).body
         assert len(calls) == 1 and ast.dump(calls[0]) == ast.dump(expected)

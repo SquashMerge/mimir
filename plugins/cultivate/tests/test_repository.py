@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,7 @@ from tests.test_repo_tools import (
     _git, _history_runtime, _lineage_turn, _repo_scope_and_state, _test_checkout_factory,
 )
 from tests.lease_attestation_helper import assert_lease_attested
+from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS
 
 
 @pytest.mark.parametrize("args, stderr, transport", [
@@ -4134,6 +4136,10 @@ async def test_repo_test_focused_legs_share_timeout_budget(
     assert state.full_tested_head is None
 
 
+def _repo_test_lock_file(tmp_path):
+    return str(tmp_path / "heavy.lock")
+
+
 def _repo_test_lease_fixture(
     tmp_path, monkeypatch, *, command="/usr/bin/true", wrapper=True,
     event_type="pr_changes_requested_stale", advance_base=False, conflicting=False,
@@ -4165,7 +4171,7 @@ def _repo_test_lease_fixture(
     home = tmp_path / "home"
     _configure_test_suites(home, state, test_suites=_two_leg_suites(command))
     monkeypatch.setenv("MIMIR_HOME", str(home))
-    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", _repo_test_lock_file(tmp_path))
     monkeypatch.delenv("MIMIR_HEAVY_LOCK_TIMEOUT", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIER", raising=False)
     monkeypatch.delenv("MIMIR_HEAVY_TIMEOUT_TOOL", raising=False)
@@ -4193,6 +4199,54 @@ def _focused_compile_fixture(tmp_path, monkeypatch, *, tier="medium"):
                  for name in ("first", "second")],
     }])
     return state
+
+
+@pytest.fixture
+async def ready_compile_scheduler(tmp_path):
+    """Serve the real scheduler protocol for this test's private lease key."""
+    from mimir_cultivate.worklink.jobs import local_job_key
+
+    key = local_job_key({"MIMIR_HEAVY_LOCK_FILE": _repo_test_lock_file(tmp_path)})
+    # A separate loop can serve the synchronous LocalJobSlot client. Keep the
+    # listener alive through fixture teardown so it cannot retire between slots.
+    code = """
+import asyncio
+import sys
+from mimir_cultivate.worklink.jobs import LocalScheduler
+
+async def serve():
+    endpoint = "\\0wl-local-jobs-" + sys.argv[1]
+    async with await asyncio.start_unix_server(LocalScheduler().accept, endpoint) as server:
+        print("ready", flush=True)
+        await server.serve_forever()
+
+asyncio.run(serve())
+"""
+    started = time.monotonic()
+    broker = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-c", code, key,
+        cwd="/", env={"PATH": "/usr/bin:/bin"}, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    ready = b""
+    try:
+        with suppress(TimeoutError):
+            ready = await asyncio.wait_for(broker.stdout.readline(), SUBPROCESS_HANG_GUARD_SECONDS)
+        if ready == b"ready\n":
+            yield
+            return
+    finally:
+        with suppress(ProcessLookupError):
+            broker.kill()
+        stdout, stderr = await broker.communicate()
+    pytest.fail(
+        f"compile scheduler did not signal readiness after {time.monotonic() - started:.2f}s "
+        f"(hang guard: {SUBPROCESS_HANG_GUARD_SECONDS}s, pid={broker.pid}, "
+        f"returncode={broker.returncode})\n"
+        f"stdout:\n{(ready + stdout).decode(errors='replace')}\n"
+        f"stderr:\n{stderr.decode(errors='replace')}",
+        pytrace=False,
+    )
 
 
 @pytest.mark.asyncio
@@ -5157,6 +5211,8 @@ async def test_repo_test_oom_background_result(tmp_path, monkeypatch, memory_eve
 
 def _deployment_sccache_fixture(tmp_path, monkeypatch):
     """Stand in for setup's fixed image path, not a PATH-discovered executable."""
+    from mimir_cultivate.setup import toolchain_test_env
+
     wrapper = tmp_path / "setup-bin" / "sccache"
     wrapper.parent.mkdir()
     wrapper.write_text("#!/bin/sh\nexit 0\n")
@@ -5164,8 +5220,10 @@ def _deployment_sccache_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(repository, "_SCCACHE_WRAPPER", str(wrapper))
     if repository._deployment_sccache_env.__globals__ is not vars(repository):
         monkeypatch.setitem(repository._deployment_sccache_env.__globals__, "_SCCACHE_WRAPPER", str(wrapper))
+    deployment_env = toolchain_test_env("rust", sccache_cache_size="30G")
     monkeypatch.setenv("RUSTC_WRAPPER", str(wrapper))
-    monkeypatch.setenv("SCCACHE_DIR", "/var/cache/mimir-sccache")
+    for key in ("SCCACHE_DIR", "SCCACHE_CACHE_SIZE"):
+        monkeypatch.setenv(key, deployment_env[key])
     monkeypatch.setenv("HOME", str(tmp_path / "controller-home"))
     return wrapper
 
@@ -5205,7 +5263,7 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         "legs": [
             {"name": "default", "command": command, "env": env},
             {"name": "override", "command": command,
-             "env": {**env, "SCCACHE_DIR": "/explicit-cache"}},
+             "env": {**env, "SCCACHE_DIR": "/explicit-cache", "SCCACHE_CACHE_SIZE": "512M"}},
         ],
     }])
     calls = []
@@ -5227,9 +5285,11 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
         if rust_kind != "non_rust":
             assert environment["RUSTC_WRAPPER"] == str(wrapper)
             assert environment["SCCACHE_DIR"] == ("/explicit-cache" if index == 2 else "/var/cache/mimir-sccache")
+            assert environment["SCCACHE_CACHE_SIZE"] == ("512M" if index == 2 else "30G")
         else:
             assert "RUSTC_WRAPPER" not in environment
             assert environment.get("SCCACHE_DIR") == ("/explicit-cache" if index == 2 else None)
+            assert environment.get("SCCACHE_CACHE_SIZE") == ("512M" if index == 2 else None)
 
 
 @pytest.mark.asyncio
@@ -5322,6 +5382,15 @@ def test_repo_test_without_deployment_sccache_unchanged(tmp_path, monkeypatch, m
     assert dict(resolved.env) == {"RUSTUP_HOME": "/opt/rustup"}
 
 
+def test_repo_test_ignores_invalid_deployment_sccache_size(tmp_path, monkeypatch):
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("SCCACHE_CACHE_SIZE", "invalid")
+
+    assert repository._deployment_sccache_env() == {
+        "RUSTC_WRAPPER": str(wrapper), "SCCACHE_DIR": "/var/cache/mimir-sccache",
+    }
+
+
 def test_repo_test_sccache_explicit_env_and_wrapper_allowlist(tmp_path, monkeypatch):
     monkeypatch.setenv("RUSTC_WRAPPER", "/usr/bin/true")
     monkeypatch.setenv("SCCACHE_DIR", "/deployment-cache")
@@ -5379,7 +5448,7 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
     async def runner(*args, **kwargs):
         stderr = b"   Compiling candle-core v0.9.1\n"
         if cache == "fallback":
-            stderr += b'{"event": "worklink_sccache_fallback"}\n'
+            stderr += b' {"event": "worklink_sccache_fallback", "cause": "private cache unavailable"}\n'
         return CollectedExecutionResult(None, test_output, stderr, True, False, 0, 0)
 
     result = await repository.RepoProjectTests(
@@ -5387,6 +5456,12 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
     ).execute(("tests/core.rs",))
     assert not result.ok and result.code == "test_timeout"
     assert state.full_tested_head is None
+    [leg] = result.legs
+    if cache == "fallback":
+        assert leg["cache"] == "fallback"
+        assert leg["cache_cause"] == "private cache unavailable"
+    else:
+        assert "cache" not in leg
     if test_output:
         assert result.timeout_phase == "test"
         assert "a test may hang; investigate before relying on CI" in result.hint
@@ -5401,6 +5476,98 @@ async def test_repo_test_rust_compile_timeout_diagnosis(tmp_path, monkeypatch, c
         )
         assert "Re-run the same focused repo_test" in guidance
         assert "warm the persistent cache" in guidance and "Hold publication" in guidance
+
+
+@pytest.mark.asyncio
+async def test_repo_test_sccache_fallback_reaches_background_result(tmp_path, monkeypatch):
+    from mimir import repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _sccache_compile_fixture(tmp_path, monkeypatch)
+    wrapper = _deployment_sccache_fixture(tmp_path, monkeypatch)
+    scope = state.action_scope
+    _configure_test_suites(tmp_path / "home", state, test_suites=[{
+        "name": "focused", "default": True, "selector_suffixes": [".rs"],
+        "legs": [
+            {"name": name, "command": "/usr/bin/true", "env": {"CARGO_HOME": "/opt/cargo"}}
+            for name in ("with_fallback", "healthy")
+        ],
+    }])
+    events = []
+
+    async def complete(event):
+        events.append(event)
+        return True
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_state", lambda *args: state)
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: scope.observed_head_sha)
+    monkeypatch.setattr(repository, "was_superseded_by_own_push", lambda *args: False)
+    calls = []
+
+    async def runner(argv, capability, env, projections, **kwargs):
+        assert env["RUSTC_WRAPPER"] == str(wrapper)
+        stderr = _lease_start(kwargs["identifier"], repository.time.monotonic())
+        if not calls:
+            warning = b' {"event": "worklink_sccache_fallback", "cause": "cache unavailable at '
+            warning += str(tmp_path / "controller-home").encode() + b'"}\n'
+            noise = b"ordinary compiler progress\n" * 300
+            stderr += noise + warning + noise
+        else:
+            stderr += b'ordinary output mentioning "worklink_sccache_fallback"\n'
+        calls.append(argv)
+        return CollectedExecutionResult(0, b"", stderr, False, False, 0, 0)
+
+    real = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+    runtime = SimpleNamespace(context=replace(
+        _untainted_ifc_auth(), principal=scope.principal, channel_id="cache-background",
+        repo_review_state=state,
+    ))
+    queued = await repository.repo_test.coroutine(
+        scope.canonical_repo, scope.pr_number, ("tests/core.rs",), runtime=runtime,
+    )
+    assert queued["status"] == "queued"
+    job = registry.jobs[queued["job_id"]]
+    await job.task
+    [event] = events
+    for result in (job.record["result"], json.loads(event.content)["result"]):
+        assert result["ok"] and result["code"] == "tests_passed"
+        fallback, healthy = result["legs"]
+        assert fallback["cache"] == "fallback"
+        assert fallback["cache_cause"] == "cache unavailable at <redacted>"
+        assert "worklink_sccache_fallback" not in fallback["stderr"]
+        assert "cache" not in healthy
+
+
+@pytest.mark.asyncio
+async def test_repo_test_compact_failure_preserves_sccache_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    cache = {"cache": "fallback", "cache_cause": "private cache unavailable"}
+    test_result = repository.ProjectTestResult(
+        False, "tests_failed", 1, stderr="raw output",
+        failure_summary={"failed": 1, "failing": []},
+        setup=({"name": "build", "stderr": "raw output", **cache},),
+        legs=({"name": "test", "stderr": "raw output", **cache},),
+    )
+    state = SimpleNamespace(action_scope=SimpleNamespace(observed_head_sha="a" * 40))
+    monkeypatch.setattr(repository, "_state", lambda *_: state)
+    monkeypatch.setattr(repository, "_publish_attested_lease_result", lambda *_: None)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda _: SimpleNamespace(
+        execute=AsyncMock(return_value=test_result),
+    ))
+
+    result = await repository._repo_test_unlocked("owner/repo", 7)
+    assert result["summary"]["failed"] == 1
+    assert "stderr" not in result
+    assert result["setup"] == ({"name": "build", **cache},)
+    assert result["legs"] == ({"name": "test", **cache},)
 
 
 @pytest.mark.asyncio
@@ -5863,7 +6030,9 @@ def test_nextest_target_root_must_be_conventional_file(tmp_path, target, selecto
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout', 'missing'])
 @pytest.mark.parametrize('same_package', [False, True])
-async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, outcome, same_package):
+async def test_nextest_widening_executes_and_lists_files(
+    tmp_path, monkeypatch, outcome, same_package, ready_compile_scheduler,
+):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from mimir_cultivate.setup import rust_focused_test_suites
 
@@ -5895,26 +6064,36 @@ async def test_nextest_widening_executes_and_lists_files(tmp_path, monkeypatch, 
             None if outcome == 'timeout' else int(outcome == 'fail'),
             b'worker output', passed + b'worker error', outcome == 'timeout', False, 0, 0)
 
-    result = await repository.RepoProjectTests(
-        state, runner=runner, checkout_factory=_test_checkout_factory,
-    ).execute(('tests/core/main.rs::works', custom))
-    assert len(calls) == 1
-    assert calls[0][:4] == (str(cargo), 'nextest', 'run', '--locked')
+    started = time.monotonic()
+    try:
+        result = await repository.RepoProjectTests(
+            state, runner=runner, checkout_factory=_test_checkout_factory,
+        ).execute(('tests/core/main.rs::works', custom))
+    except repository.ProjectTestRefusal as exc:
+        exc.add_note(f"nextest refused after {time.monotonic() - started:.2f}s; worker calls={calls!r}")
+        raise
+    details = (
+        f"after {time.monotonic() - started:.2f}s: worker calls={calls!r}, "
+        f"code={result.code}, hint={result.hint!r}, tested head={state.full_tested_head!r}\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    assert len(calls) == 1, details
+    assert calls[0][:4] == (str(cargo), 'nextest', 'run', '--locked'), details
     if same_package:
-        assert calls[0][4:] == ('-p', 'fixture')
+        assert calls[0][4:] == ('-p', 'fixture'), details
     else:
         assert calls[0][4:] == (
             '-p', 'fixture', '-p', 'member', '-E',
-            '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))')
-    assert result.ok is (outcome == 'pass')
+            '(package(=fixture) & kind(test) & binary(=core) & test(=works)) | (package(=member))'), details
+    assert result.ok is (outcome == 'pass'), details
     if outcome == 'missing':
-        assert result.code == 'test_selector_matched_nothing'
-        assert 'tests/core/main.rs::works' in result.hint
-        assert custom not in result.hint
-    assert f'Rust selectors widened to whole-package scope: {custom}\n' in result.stderr
-    assert custom in result.legs[0]['stderr']
-    assert 'worker error' in result.stderr
-    assert not result.full_suite_evidence and state.full_tested_head is None
+        assert result.code == 'test_selector_matched_nothing', details
+        assert 'tests/core/main.rs::works' in result.hint, details
+        assert custom not in result.hint, details
+    assert f'Rust selectors widened to whole-package scope: {custom}\n' in result.stderr, details
+    assert custom in result.legs[0]['stderr'], details
+    assert 'worker error' in result.stderr, details
+    assert not result.full_suite_evidence and state.full_tested_head is None, details
 
 
 @pytest.mark.asyncio
@@ -6869,16 +7048,15 @@ async def test_repo_test_background_failure_detail_reaches_event_and_record(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_repo_test_focused_background_queue_position_and_retirement(tmp_path, monkeypatch, cancel):
-    import sys
+async def test_repo_test_focused_background_queue_position_and_retirement(
+    tmp_path, monkeypatch, cancel, ready_compile_scheduler,
+):
     from unittest.mock import AsyncMock
     from mimir import repo_test_jobs
     from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
     state = _focused_compile_fixture(tmp_path, monkeypatch)
-    occupying = LocalJobSlot(local_job_key(), "large")
-    assert occupying.poll()
     entered = []
 
     async def runner(*args, **kwargs):
@@ -6895,7 +7073,13 @@ async def test_repo_test_focused_background_queue_position_and_retirement(tmp_pa
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    started = time.monotonic()
+    occupying = queued = job = None
+    step = "occupying the scheduler"
     try:
+        occupying = LocalJobSlot(local_job_key(), "large")
+        assert occupying.poll()
+        step = "queuing the background job"
         queued = await repository._queue_repo_test(
             registry, SimpleNamespace(context=_untainted_ifc_auth()), state, ("tests/core.rs",), None,
         )
@@ -6905,25 +7089,36 @@ async def test_repo_test_focused_background_queue_position_and_retirement(tmp_pa
         assert not entered
         assert job.record["queue_position"] == 1
         if cancel:
-            await registry.cancel(job.job_id)
+            step = "cancelling the queued job"
+            async with asyncio.timeout(HANG_GUARD_SECONDS):
+                await registry.cancel(job.job_id)
             assert not entered
             assert job.record["status"] == "cancelled"
         else:
+            step = "waiting for the job to report SIGKILL"
             occupying.close()
-            await asyncio.wait_for(job.task, 5)
+            await asyncio.wait_for(job.task, HANG_GUARD_SECONDS)
             assert entered == [True]
             assert job.record["result"]["code"] == "test_killed"
             assert job.record["result"]["signal"] == "SIGKILL"
             assert not job.record["result"]["evidence"]
             assert "memory pressure" in registry.on_complete.call_args.args[0].content
         occupying.close()
+        step = "reacquiring both slots after retirement"
         probe = LocalJobSlot(local_job_key(), "large")
         try:
-            await asyncio.wait_for(probe.acquire(), 5)
+            await asyncio.wait_for(probe.acquire(), HANG_GUARD_SECONDS)
         finally:
             probe.close()
+    except (AssertionError, OSError, ValueError, repository.ProjectTestRefusal) as exc:
+        exc.add_note(
+            f"{step} after {time.monotonic() - started:.2f}s; worker entered={entered!r}, "
+            f"queue response={queued!r}, job record={job.record if job else None!r}"
+        )
+        raise
     finally:
-        occupying.close()
+        if occupying is not None:
+            occupying.close()
         await registry.close()
 
 
