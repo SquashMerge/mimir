@@ -3790,7 +3790,7 @@ async def test_repo_test_setup_has_own_timeout_budget(tmp_path, monkeypatch, ela
         state, runner=runner, checkout_factory=_test_checkout_factory, timeout=10.0,
     ).execute(job_checkpoint=lambda *, worker: None)
     assert commands[0][10:] == ("/usr/bin/true", "ci")
-    assert result.ok and budgets == [10.0, 10.0, 9.0]
+    assert result.ok and budgets == [10.0, 10.0, 10.0]
     assert len(set(workers)) == 3
     assert [step["name"] for step in result.setup] == ["node"]
     assert [leg["name"] for leg in result.legs] == ["core", "cultivate"]
@@ -4088,7 +4088,7 @@ async def test_repo_test_legs_stop_at_first_failure(tmp_path: Path, monkeypatch:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_elapsed", [6.0, 10.0, 11.0])
-async def test_repo_test_legs_share_timeout_budget(
+async def test_repo_test_focused_legs_share_timeout_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_elapsed: float,
 ) -> None:
     from types import SimpleNamespace
@@ -4100,6 +4100,7 @@ async def test_repo_test_legs_share_timeout_budget(
     _configure_test_suites(home, state, test_suites=_two_leg_suites("/usr/bin/true"))
     monkeypatch.setenv("MIMIR_HOME", str(home))
     (state.checkout_lease.path / "tests").mkdir()
+    (state.checkout_lease.path / "tests/test_changed.py").touch()
     (state.checkout_lease.path / "plugins/cultivate/tests").mkdir(parents=True)
     now = [100.0]
     # Replace only this module's clock, not asyncio's process-global clock.
@@ -4117,7 +4118,7 @@ async def test_repo_test_legs_share_timeout_budget(
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory, timeout=10.0,
-    ).execute()
+    ).execute(("tests/test_changed.py",))
     assert timeouts == ([10.0, 4.0] if first_elapsed == 6.0 else [10.0])
     assert not result.ok and result.code == "test_timeout"
     assert result.failed_leg == "cultivate"
@@ -4125,11 +4126,11 @@ async def test_repo_test_legs_share_timeout_budget(
     assert [leg["timed_out"] for leg in result.legs] == [False, True]
     if first_elapsed == 6.0:
         assert result.command == result.legs[1]["command"] == (
-            "/usr/bin/true", "tests", "plugins/cultivate/tests",
+            "/usr/bin/true", "tests/test_changed.py",
         )
     else:
         assert result.legs[1]["command"] == ()
-        assert result.command == result.legs[0]["command"] == ("/usr/bin/true",)
+        assert result.command == result.legs[0]["command"] == ("/usr/bin/true", "tests/test_changed.py")
     assert state.full_tested_head is None
 
 
@@ -4494,7 +4495,7 @@ def test_repo_test_suite_tier_fails_closed(tier):
     (101, b"process didn't exit successfully (signal: 9, SIGKILL: kill)", False, "test_killed", "SIGKILL"),
     (101, b"could not compile: type error", False, "tests_failed", None),
     (1, b"assertion failed", False, "tests_failed", None),
-    (137, b"", True, "test_timeout", None),
+    (137, b"", True, "leg_deadline_exceeded", None),
 ])
 async def test_repo_test_killed_leg(tmp_path, monkeypatch, returncode, stderr, timed_out, expected, signame):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
@@ -4536,6 +4537,16 @@ def test_repo_test_suite_timeout_fails_closed(timeout_s):
         repository._parse_test_suites(
             [{"name": "lint", "command": "/usr/bin/true", "timeout_s": timeout_s}],
             "suites", None,
+        )
+
+
+@pytest.mark.parametrize("timeout_s", [59, 10801, True, 60.0, "4200", None])
+def test_repo_test_leg_timeout_fails_closed(timeout_s):
+    with pytest.raises(ValueError, match=r"legs\[0\]\.timeout_s"):
+        repository._parse_test_suites(
+            [{"name": "python", "legs": [
+                {"name": "core", "command": "/usr/bin/true", "timeout_s": timeout_s},
+            ]}], "suites", None,
         )
 
 
@@ -4669,10 +4680,45 @@ async def test_repo_test_suite_timeout_honored(tmp_path, monkeypatch, timeout_s,
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ).execute()
     limit = 1800 if timeout_s is None else timeout_s
-    assert result.ok and result.timeout_s == limit
-    assert budgets == ([limit, limit - 1] if multi_leg else [limit])
+    assert budgets == ([max(limit, 3000), max(limit, 4200)] if multi_leg else [limit])
+    assert result.ok and result.timeout_s == budgets[-1]
     extra = repository._LEASE_TIMEOUT_SECONDS + 2 * repository._LEASE_KILL_GRACE_SECONDS if leased else 0
     assert waits == [budget + extra for budget in budgets]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [False, True])
+async def test_repo_test_leg_deadlines_after_loaded_core(tmp_path, monkeypatch, overrides):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    state = _repo_test_lease_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    suite = _two_leg_suites("/usr/bin/true")[0]
+    suite["timeout_s"] = 3600
+    if overrides:
+        suite["legs"][0]["timeout_s"] = 3100
+        suite["legs"][1]["timeout_s"] = 4350
+    _configure_test_suites(tmp_path / "home", state, test_suites=[suite])
+    now, budgets = [100.0], []
+    monkeypatch.setattr(repository, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    async def runner(argv, *args, **kwargs):
+        budget = float(argv[5].removesuffix("s"))
+        budgets.append(budget)
+        now[0] += 100
+        started = now[0]
+        elapsed = 1920 if len(budgets) == 1 else 2700
+        now[0] += min(budget, elapsed)
+        return CollectedExecutionResult(
+            0 if elapsed <= budget else 124, b"", _lease_start(kwargs["identifier"], started),
+            False, False, 0, 0,
+        )
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute()
+    assert result.ok and budgets == ([3100, 4350] if overrides else [3600, 4200])
+    assert [leg["timeout_s"] for leg in result.legs] == budgets
 
 
 @pytest.mark.asyncio
@@ -4699,7 +4745,7 @@ async def test_repo_test_suite_timeout_setup_independent(tmp_path, monkeypatch):
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ).execute()
-    assert result.ok and budgets == [1800, 1800, 5400, 5399]
+    assert result.ok and budgets == [1800, 1800, 5400, 5400]
     assert [step["timeout_s"] for step in result.setup] == [1800, 1800]
 
 
@@ -4833,7 +4879,8 @@ def test_repo_test_suite_ci_coverage_guidance(tmp_path, monkeypatch, ci_gated):
 @pytest.mark.asyncio
 async def test_repo_test_suite_timeout_honor_mutation_killed(tmp_path, monkeypatch):
     monkeypatch.setattr(repository, "_configured_command", _compile_repo_test_mutant(
-        repository._configured_command, "timeout_s=chosen.timeout_s", "timeout_s=1800",
+        repository._configured_command, "if independent_deadlines else chosen.timeout_s",
+        "if independent_deadlines else 1800",
     ))
     with pytest.raises(AssertionError):
         await test_repo_test_suite_timeout_honored(tmp_path, monkeypatch, 5400, False, False)
@@ -7360,6 +7407,278 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
     assert state.full_tested_head == (head if qualifies else None)
 
 
+async def _check_repo_test_deadline_retry(tmp_path, monkeypatch, case, *, mutation=None):
+    from mimir import repo_test_jobs
+    from mimir.agent import _create_turn_auth_context
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from tests.test_repo_tools import _conflict_commit_evidence, _two_sided_conflict_tools
+
+    origin, scope, state, tools = _two_sided_conflict_tools(tmp_path)
+    with pytest.raises(repository.GitRefusal, match="merge conflict"):
+        tools.execute(repository.GitMerge())
+    path = state.checkout_lease.path / "tracked.txt"
+    clean = "base property\nhead property\n"
+    path.write_text(clean)
+    tools.execute(repository.GitStage(("tracked.txt",)))
+    tools.execute(repository.GitCommit(
+        ("tracked.txt", "base-test", "head-test", "suite"), "resolve merge",
+        _conflict_commit_evidence(),
+    ))
+    original_head = state.git_expected_head
+    lease_expiry = state.checkout_lease.expires_at
+    home = tmp_path / "home"
+    suite = {
+        "name": "python", "default": True,
+        "setup": [{"name": "prepare", "command": "/usr/bin/true prepare"}],
+        "legs": [
+            {"name": "core", "command": "/usr/bin/true core"},
+            {"name": "cultivate", "command": "/usr/bin/true cultivate"},
+        ],
+    }
+    _configure_test_suites(home, state, test_suites=[suite])
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+    events, attempts = [], []
+    monkeypatch.setattr(repository, "read_oom_kill", lambda: None)
+    if case == "oom_during_core":
+        monkeypatch.setattr(repository, "oom_kill_delta", lambda _: int(attempts == [["prepare", "core"]]))
+    monkeypatch.setattr(repository, "_ancestral_verified_pushes", type(repository._ancestral_verified_pushes)())
+    monkeypatch.setattr(forge, "_client", lambda scope: object())
+    live_head = None if case == "stale_first" else scope.observed_head_sha
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *args: live_head)
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal,
+        channel_id="repo-test-deadline", enforcement_enabled=False,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+    )
+    async def complete(event):
+        events.append(event)
+
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    real_executor = repository.RepoProjectTests
+    if case in {"failed_origin_audit", "failed_audit_write"}:
+        real_save = registry.save
+
+        def save(job, **updates):
+            result = updates.get("result", {})
+            writing_proof = (
+                result.get("deadline_only") if case == "failed_origin_audit" else result.get("reused_legs")
+            )
+            if "status" not in updates and writing_proof:
+                raise OSError("fixture audit write failure")
+            real_save(job, **updates)
+
+        monkeypatch.setattr(registry, "save", save)
+
+    async def runner(argv, *args, **kwargs):
+        leg = argv[1]
+        attempts[-1].append(leg)
+        if len(attempts) == 1 and leg == "cultivate":
+            marker = b"...F" if case == "visible_failure" else b"...."
+            return CollectedExecutionResult(
+                1 if case == "failure_exit" else None,
+                b"..... [ 67%]\n" + marker + b" \x1b[32m[ 68%]\x1b[0m\n", b"",
+                True, False, int(case == "lost_output"), 0,
+            )
+        if len(attempts) == 2 and leg == "cultivate" and case == "rebound_in_flight":
+            object.__setattr__(state, "checkout_lease", replace(state.checkout_lease))
+        if len(attempts) == 2 and leg == "cultivate" and case == "expired_in_flight":
+            object.__setattr__(state.checkout_lease, "expires_at", datetime.now(UTC) - timedelta(seconds=1))
+        # If core must be rerun, make it fail on the retry. A green Cultivate
+        # alone must never grant publication at another head.
+        failed = len(attempts) == 2 and (
+            leg in {"core", "new-core"} or (leg == "cultivate" and case == "failed_retry")
+        )
+        return CollectedExecutionResult(
+            int(failed), b"1 failed in 0.01s\n" if failed else b"1 passed in 0.01s\n",
+            b"", False, False, 0, 0,
+        )
+
+    def checkout(source, **kwargs):
+        snapshot = _test_checkout_factory(source, **kwargs)
+        if case == "failed_cleanup" and len(attempts) == 2:
+            def fail_cleanup():
+                raise OSError("fixture cleanup failure")
+
+            snapshot.close = fail_cleanup
+        return snapshot
+
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: real_executor(
+        state, runner=runner, checkout_factory=checkout,
+    ))
+    if mutation is not None:
+        function, before, after = mutation
+        owner = real_executor if function == "_execute_prepared" else repository
+        mutant = _compile_repo_test_mutant(getattr(owner, function), before, after)
+        monkeypatch.setattr(owner, function, mutant)
+
+    async def submit(turn_auth, selectors=()):
+        attempts.append([])
+        queued = await repository.repo_test.coroutine(
+            scope.canonical_repo, scope.pr_number, selectors,
+            runtime=SimpleNamespace(context=turn_auth), suite=suite["name"],
+        )
+        job_id = queued["job_id"]
+        await registry.jobs[job_id].task
+        registry.release_completion(job_id)
+        record = json.loads((registry.directory / f"{job_id}.json").read_text())
+        event = events[-1]
+        assert json.loads(event.content)["result"] == record["result"]
+        followup = _create_turn_auth_context(
+            event, None, policy_version=None, enforce=False, ifc_labels=event.ifc_labels,
+        )
+        return record, followup
+
+    if case == "dirty_first":
+        path.write_text(clean + "uncommitted\n")
+    first, followup = await submit(auth)
+    result = first["result"]
+    assert attempts[0] == ["prepare", "core", "cultivate"]
+    assert first["head_sha"] == original_head
+    if case == "failed_origin_audit":
+        assert first["status"] == "failed", "retry source was accepted without a durable result"
+    else:
+        assert first["status"] == "completed"
+        assert result["code"] == "leg_deadline_exceeded" and result["failed_leg"] == "cultivate"
+        assert result["progress_percent"] == 68 and "68%" in result["hint"]
+        assert result["deadline_only"] is (case not in {
+            "visible_failure", "lost_output", "failure_exit", "oom_during_core",
+        }), "mixed failure reported as deadline-only"
+        assert [leg["returncode"] for leg in result["legs"]] == [0, 1 if case == "failure_exit" else None]
+        assert not result["ok"] and not result["full_suite_evidence"]
+    assert state.full_tested_head is None
+    if case == "different_commit":
+        # A new merge commit with identical parents and tree must still miss.
+        root = path.parent
+        first_parent, second_parent = _git(root, "show", "-s", "--format=%P", "HEAD").split()
+        tree = _git(root, "rev-parse", "HEAD^{tree}")
+        head = _git(root, "-c", "user.name=test", "-c", "user.email=test@example.test",
+                    "commit-tree", tree, "-p", first_parent, "-p", second_parent, "-m", "new commit")
+        _git(root, "update-ref", scope.destination_ref, head)
+        tools._refresh_expected_head()
+        state.record_conflict_evidence(scope.scope_id, head)
+    elif case == "changed_plan":
+        suite["legs"][0]["command"] = "/usr/bin/true new-core"
+        _configure_test_suites(home, state, test_suites=[suite])
+    elif case == "renamed_suite":
+        suite["name"] = "new-python"
+        _configure_test_suites(home, state, test_suites=[suite])
+    elif case == "non_default":
+        suite["default"] = False
+        _configure_test_suites(home, state, test_suites=[suite, {
+            "name": "other", "default": True, "command": "/usr/bin/true",
+        }])
+    elif case == "replaced_lease":
+        object.__setattr__(state, "checkout_lease", replace(state.checkout_lease))
+    elif case == "dirty_first":
+        path.write_text(clean)
+    elif case == "dirty_retry":
+        path.write_text(clean + "uncommitted\n")
+    elif case == "pruned_audit":
+        with monkeypatch.context() as patch:
+            patch.setattr(repo_test_jobs, "_MAX_DELIVERED_RECORDS", 0)
+            registry.prune()
+        assert first["job_id"] not in registry.jobs
+    live_head = scope.observed_head_sha
+
+    selectors = ("tracked.txt",) if case == "focused_retry" else ()
+    second, followup = await submit(followup, selectors)
+    result = second["result"]
+    reused = case in {
+        "same_commit", "failed_retry", "failed_cleanup", "failed_audit_write",
+        "rebound_in_flight", "expired_in_flight",
+    }
+    assert attempts[1] == [
+        "prepare", "cultivate" if reused else "new-core" if case == "changed_plan" else "core",
+    ], "retry launched the wrong legs"
+    assert second["head_sha"] == state.git_expected_head
+    assert (second["head_sha"] == original_head) is (case != "different_commit")
+    if case != "same_commit":
+        assert state.full_tested_head is None, "retry incorrectly granted publication evidence"
+    assert result.get("reused_legs") == (
+        {"core": first["job_id"]} if reused and case not in {"failed_cleanup", "failed_audit_write"} else None
+    )
+    runtime = SimpleNamespace(context=followup)
+    if case == "dirty_retry":
+        path.write_text(clean)
+    if case == "expired_in_flight":
+        object.__setattr__(state.checkout_lease, "expires_at", lease_expiry)
+    if case == "same_commit":
+        assert result["ok"] and result["full_suite_evidence"]
+        assert [leg["name"] for leg in result["legs"]] == ["cultivate"]
+        assert repository.repo_push.func(scope.canonical_repo, scope.pr_number, runtime=runtime)["ok"]
+        assert _git(origin, "rev-parse", scope.destination_ref) == original_head
+    else:
+        assert not result.get("full_suite_evidence"), "retry incorrectly granted publication evidence"
+        with pytest.raises(repository.ToolException, match=r"\[full_test_required\]"):
+            repository.repo_push.func(scope.canonical_repo, scope.pr_number, runtime=runtime)
+    if case == "failed_retry":
+        assert result["code"] == "tests_failed"
+        third, _ = await submit(followup)
+        assert attempts[2] == ["prepare", "core", "cultivate"]
+        assert "reused_legs" not in third["result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("case", [
+    "same_commit", "different_commit", "failed_retry", "visible_failure", "lost_output",
+    "failure_exit", "dirty_first", "dirty_retry", "stale_first", "changed_plan",
+    "renamed_suite", "non_default", "focused_retry", "pruned_audit", "failed_cleanup",
+    "failed_origin_audit", "failed_audit_write",
+    "replaced_lease", "rebound_in_flight", "expired_in_flight", "oom_during_core",
+])
+async def test_repo_test_conflict_deadline_retry(tmp_path, monkeypatch, case):
+    await _check_repo_test_deadline_retry(tmp_path, monkeypatch, case)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.parametrize("case,function,before,after", [
+    ("different_commit", "_reusable_repo_test_legs", "and retry.head == head", ""),
+    ("replaced_lease", "_reusable_repo_test_legs", "and retry.lease is lease", ""),
+    ("dirty_retry", "_reusable_repo_test_legs", "and prepared.clean_snapshot", ""),
+    ("renamed_suite", "_reusable_repo_test_legs", "and retry.suite == prepared.suite_name", ""),
+    ("changed_plan", "_reusable_repo_test_legs", "and retry.plan == _repo_test_retry_plan(prepared)", ""),
+    ("pruned_audit", "_reusable_repo_test_legs",
+     'source in registry.jobs and registry.jobs[source].record["status"] == "completed"', "True"),
+    ("visible_failure", "_execute_prepared", "and not observed_failure", ""),
+    ("lost_output", "_execute_prepared",
+     "and not (result.output_overflow or result.stdout_dropped_bytes or result.stderr_dropped_bytes)", ""),
+    ("failure_exit", "_execute_prepared",
+     "result.exit_code in {None, 124, 137, 143, -signal.SIGKILL, -signal.SIGTERM}", "True"),
+    ("oom_during_core", "_execute_prepared", "and not total_oom_killed", ""),
+    ("dirty_first", "_queue_repo_test_locked", "or not _conflict_test_snapshot_matches(prepared, state)", ""),
+    ("stale_first", "_queue_repo_test_locked",
+     "if not _repo_test_head_matches(state, head, live_head, snapshot_head, observed_head):", "if False:"),
+    ("focused_retry", "_queue_repo_test_locked", "and not selected and prepared.is_default",
+     "and prepared.is_default"),
+    ("non_default", "_queue_repo_test_locked", "and not selected and prepared.is_default", "and not selected"),
+    ("failed_retry", "_queue_repo_test_locked", 'publishable = result["ok"] and result["full_suite_evidence"]',
+     'publishable = reused_legs or (result["ok"] and result["full_suite_evidence"])'),
+    ("failed_cleanup", "_queue_repo_test_locked", "await registry._cleanup(job)", "pass"),
+    ("failed_origin_audit", "_queue_repo_test_locked", "registry.save(job, result=result)", "pass"),
+    ("failed_audit_write", "_queue_repo_test_locked", "registry.save(job, result=result)", "pass"),
+    ("rebound_in_flight", "_queue_repo_test_locked",
+     "state.checkout_lease is not checkout_lease\n                    or ", ""),
+    ("expired_in_flight", "_queue_repo_test_locked", "or not checkout_lease.is_active", ""),
+])
+async def test_repo_test_conflict_deadline_retry_guard_mutations(tmp_path, monkeypatch, case, function, before, after):
+    if function == "_execute_prepared":
+        diagnosis = "mixed failure reported as deadline-only"
+    elif case == "failed_origin_audit":
+        diagnosis = "retry source was accepted without a durable result"
+    elif case in {"failed_retry", "failed_cleanup", "failed_audit_write", "rebound_in_flight", "expired_in_flight"}:
+        diagnosis = "retry incorrectly granted publication evidence"
+    else:
+        diagnosis = "retry launched the wrong legs"
+    with pytest.raises(AssertionError, match=diagnosis):
+        await _check_repo_test_deadline_retry(tmp_path, monkeypatch, case, mutation=(function, before, after))
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("repository_git_policy")
 @pytest.mark.parametrize("case", [
@@ -8526,7 +8845,11 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, mode, sele
         paths = selectors or (() if index == 0 else ("tests", "plugins/cultivate/tests"))
         if mode in {"medium", "large"}:
             assert argv[:5] == ("sh", "./scripts/heavy_run.sh", "timeout", "-k", "10s")
-            assert 0 < float(argv[5][:-1]) <= repository._TIMEOUT_SECONDS
+            budget = float(argv[5][:-1])
+            if selectors:
+                assert 0 < budget <= 1800
+            else:
+                assert budget == (3000, 4200)[index]
             assert argv[6:9] == ("python3", "-c", repository._LEASE_RUN_START)
             assert argv[10:] == ("/usr/bin/true", *paths)
             assert env["MIMIR_HEAVY_TIER"] == mode
@@ -8535,7 +8858,10 @@ async def test_repo_test_lease_wraps_every_leg(tmp_path, monkeypatch, mode, sele
             assert kwargs["timeout_s"] == float(argv[5][:-1]) + lease_timeout + 20
         else:
             assert argv == ("/usr/bin/true", *paths)
-            assert kwargs["timeout_s"] <= repository._TIMEOUT_SECONDS
+            if selectors:
+                assert 0 < kwargs["timeout_s"] <= 1800
+            else:
+                assert kwargs["timeout_s"] == (3000, 4200)[index]
         assert env.get("MIMIR_PLUGINS") == (None if index == 0 else "cultivate")
     assert result.stderr == "leg stderr"
     assert all(leg["stderr"] == "leg stderr" for leg in result.legs)
@@ -8596,7 +8922,7 @@ async def test_repo_test_lease_queue_does_not_spend_multileg_run_budget(tmp_path
 
     result = await repository.RepoProjectTests(
         state, runner=runner, checkout_factory=_test_checkout_factory, timeout=10,
-    ).execute()
+    ).execute(("tests/test_changed.py",))
     assert budgets == [10, 4]
     assert result.code == "test_timeout" and result.failed_leg == "cultivate"
     assert result.legs[-1]["timed_out"]
@@ -8625,7 +8951,7 @@ async def test_repo_test_lease_wait_timeout_is_not_test_failure(tmp_path, monkey
 
     executor = repository.RepoProjectTests(state, runner=runner, checkout_factory=checkout)
     if started:
-        expected = "test_killed" if outcome == "exit137" else "test_timeout"
+        expected = "test_killed" if outcome == "exit137" else "leg_deadline_exceeded"
         assert (await executor.execute()).code == expected
     else:
         with pytest.raises(repository.ProjectTestRefusal) as error:
