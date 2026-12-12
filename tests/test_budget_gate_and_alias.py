@@ -3359,6 +3359,69 @@ async def test_tool_gate_denial_has_no_auto_message_id(asynchronous):
 
 
 @pytest.mark.asyncio
+async def test_tool_gate_permission_denial_has_no_auto_message_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir.tools import budget_gate
+
+    call_id = "permission-denied"
+    denial = "operator denied the tool call"
+
+    def deny_permission(request: ToolCallRequest, *_args: Any) -> str:
+        assert request.tool_call["id"] == call_id
+        return denial
+
+    async def deny_permission_async(request: ToolCallRequest, *args: Any) -> str:
+        return deny_permission(request, *args)
+
+    monkeypatch.setattr(budget_gate, "_request_permission_sync", deny_permission)
+    monkeypatch.setattr(budget_gate, "_request_permission_async", deny_permission_async)
+
+    finish = budget_gate._finish_tool_result
+    refusals: list[str] = []
+
+    def observe_refusal(call, capture, result, **kwargs):
+        # Shared result normalization can also clear a generated ID. Assert
+        # that the permission refusal was constructed without one in the first place.
+        assert isinstance(result, ToolMessage)
+        assert result.id is None
+        assert "id" in result.model_fields_set
+        refusals.append(result.tool_call_id)
+        return finish(call, capture, result, **kwargs)
+
+    monkeypatch.setattr(budget_gate, "_finish_tool_result", observe_refusal)
+
+    def handler(_request: ToolCallRequest) -> ToolMessage:
+        pytest.fail("permission denial dispatched the tool")
+
+    async def async_handler(request: ToolCallRequest) -> ToolMessage:
+        return handler(request)
+
+    gate = BudgetGateMiddleware()
+    results = []
+    for asynchronous in (False, True):
+        auth = _untainted_ifc_auth()
+        turn_token = set_current_turn(_ifc_turn(auth))
+        try:
+            request = _make_request("write_todos", call_id, auth)
+            result = (
+                await gate.awrap_tool_call(request, async_handler)
+                if asynchronous else gate.wrap_tool_call(request, handler)
+            )
+        finally:
+            reset_current_turn(turn_token)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.id is None
+        assert result.tool_call_id == call_id
+        assert result.content == denial
+        results.append(result.model_dump(mode="json"))
+
+    assert refusals == [call_id, call_id]
+    assert results[0] == results[1]
+
+
+@pytest.mark.asyncio
 async def test_sync_and_async_tool_gate_paths_remain_in_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
