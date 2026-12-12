@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -142,13 +142,22 @@ class ProtectedPRFiles:
             except FileNotFoundError:
                 pass
 
+    def remove_json(self, name: str) -> None:
+        try:
+            with self._file(name):
+                self._verify()
+                os.unlink(name, dir_fd=self._fd)
+                os.fsync(self._fd)
+        except FileNotFoundError:
+            pass
+
 
 def _invalid_constant(_value: str) -> None:
     raise PRControlError("invalid number in PR control state")
 
 
 @contextmanager
-def protected_pr_lock(home: Path, *, create: bool = True) -> Iterator[ProtectedPRFiles | None]:
+def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True) -> Iterator[ProtectedPRFiles | None]:
     """Common authority lock; always acquire it before *waiting* on another lock.
 
     A read-only caller may pass create=False. An absent directory is empty;
@@ -212,7 +221,7 @@ def protected_pr_lock(home: Path, *, create: bool = True) -> Iterator[ProtectedP
                     lock = os.open(_LOCK, flags, dir_fd=fd)
         stack.callback(os.close, lock)
         _checked_file(lock)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         files = ProtectedPRFiles(directory, fd, lock)
         files._verify()
         yield files
@@ -222,7 +231,7 @@ def _new_ledger() -> dict[str, Any]:
     return {
         "version": 1, "next_ready_sequence": 1, "last_admitted_class": None,
         "pending_leaves": {}, "leaf_bindings": {}, "prs": {}, "deliveries": {}, "issues": {},
-        "publication_releases": {}, "remote_claims": {},
+        "publication_releases": {}, "remote_claims": {}, "ci_probes": {},
     }
 
 
@@ -247,8 +256,46 @@ def _validate_ledger(state: Any) -> None:
             or state["last_admitted_class"] not in (*_CLASSES, None)
             or any(not isinstance(state[k], dict) for k in
                    ("pending_leaves", "leaf_bindings", "prs", "deliveries", "issues",
-                    "publication_releases", "remote_claims"))):
+                    "publication_releases", "remote_claims", "ci_probes"))):
         raise PRControlError("invalid PR control ledger")
+    for owner, release in state["publication_releases"].items():
+        if (not isinstance(release, dict)
+                or release.keys() != {"issue_id", "attempt", "pr_url", "reason", "released_at",
+                                      "from_ci_wait", "checkpoint_payload", "retired", "pending_open"}
+                or not _positive(release["issue_id"]) or not _positive(release["attempt"])
+                or owner != f"{release['issue_id']}/{release['attempt']}"
+                or not isinstance(release["reason"], str) or not release["reason"].strip()
+                or type(release["from_ci_wait"]) is not bool or type(release["retired"]) is not bool
+                or not isinstance(release["pr_url"], str)
+                or re.fullmatch(r"https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9]\d*", release["pr_url"]) is None
+                or datetime.fromisoformat(release["released_at"]).utcoffset() is None
+                or (release["from_ci_wait"] and release["pending_open"] is not None)
+                or (release["checkpoint_payload"] is not None) != (release["from_ci_wait"] and not release["retired"])
+                or (release["checkpoint_payload"] is not None and not isinstance(release["checkpoint_payload"], dict))
+                or (release["pending_open"] is not None and (release["retired"] or not isinstance(release["pending_open"], dict)))):
+            raise PRControlError("invalid protected publication release")
+        issue, attempt = release["issue_id"], release["attempt"]
+        _, _, _, org, repo, _, _ = release["pr_url"].split("/")
+        _canonical_repo(f"{org}/{repo}")
+        if release["checkpoint_payload"] is not None:
+            from .ci_recovery import _parse_checkpoint
+
+            _, claim, evidence = _parse_checkpoint(
+                Path(f"{issue}.json"), release["checkpoint_payload"], authority_home=None,
+            )
+            if ((claim.issue_id, claim.attempt) != (issue, attempt)
+                    or not same_github_pr_url(evidence.pr_url, release["pr_url"])):
+                raise PRControlError("protected release checkpoint differs from the verified publication")
+        if (pending := release["pending_open"]) is not None:
+            from .claims import claim_records_from_comments
+
+            [claim] = claim_records_from_comments([pending["recovery"]["claim"]])
+            run = WorklinkRunState.from_json(pending["recovery"]["state"])
+            if ((pending["issue"], pending["attempt"], claim.issue_id, claim.attempt, run.issue_id, run.attempt)
+                    != (issue, attempt, issue, attempt, issue, attempt)
+                    or pending["repository"] != f"{org}/{repo}".lower()
+                    or pending["head_ref"] != f"refs/heads/{run.branch}"):
+                raise PRControlError("protected release pending attempt differs from the verified publication")
     sequences = set()
 
     def sequence(value: Any) -> None:
@@ -323,20 +370,26 @@ def _read_ledger(files: ProtectedPRFiles | None) -> dict[str, Any]:
         if isinstance(state, dict):
             state.setdefault("publication_releases", {})
             state.setdefault("remote_claims", {})
+            state.setdefault("ci_probes", {})
+            for release in state["publication_releases"].values():
+                if isinstance(release, dict):
+                    release.setdefault("pending_open", None)
         _validate_ledger(state)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise PRControlError("invalid PR control ledger") from exc
     return state
 
 
-def read_pr_ledger(home: Path) -> dict[str, Any]:
+def read_pr_ledger(home: Path, *, blocking: bool = True) -> dict[str, Any]:
     """Internal controller snapshot; never return this through a poller/tool."""
-    with protected_pr_lock(home, create=False) as files:
+    with protected_pr_lock(home, create=False, blocking=blocking) as files:
         return _read_ledger(files)
 
 
 @contextmanager
-def pr_ledger_transaction(home: Path) -> Iterator[dict[str, Any]]:
+def pr_ledger_transaction(
+    home: Path, *, before_commit: Callable[[ProtectedPRFiles], None] | None = None,
+) -> Iterator[dict[str, Any]]:
     """Commit a controller-only ledger update once, or leave the old state intact."""
     with protected_pr_lock(home) as files:
         assert files is not None
@@ -344,6 +397,8 @@ def pr_ledger_transaction(home: Path) -> Iterator[dict[str, Any]]:
         before = deepcopy(state)
         yield state
         if state != before:
+            if before_commit is not None:
+                before_commit(files)
             _validate_ledger(state)
             files.replace_json(LEDGER, state)
 
@@ -393,7 +448,8 @@ def protected_leaf_claim_refusal(state: dict, issue: int) -> str | None:
     for owner, binding in state["leaf_bindings"].items():
         if owner.startswith(prefix):
             row = state["prs"][binding["key"]]
-            if binding.get("payload") is not None or (row["owner_id"] == owner and row["phase"] == "parked_ci"):
+            if (binding.get("payload") is not None or binding.get("terminal") is not None
+                    or (row["owner_id"] == owner and row["phase"] == "parked_ci")):
                 return "ci_wait_recovery_required"
             if row["owner_id"] == owner and row["phase"] == "publishing":
                 return "publication_intent_exists"
@@ -417,7 +473,7 @@ def begin_leaf_publication(
             raise PRControlError("leaf PR open requires reconciliation of a pending provider effect")
         state["pending_leaves"][owner] = {
             "repository": repo, "head_repo": head_repo, "head_ref": f"refs/heads/{branch}",
-            "issue": issue, "attempt": attempt, "recovery": recovery,
+            "issue": issue, "attempt": attempt, "recovery": recovery, "open_stage": "prepared",
         }
 
 
@@ -426,25 +482,53 @@ def leaf_open_recovery(home: Path, issue: int) -> tuple[dict, str | None] | None
     pending = [(row, None) for row in state["pending_leaves"].values() if row["issue"] == issue]
     for owner, binding in state["leaf_bindings"].items():
         row = state["prs"][binding["key"]]
-        if owner.startswith(f"{issue}/") and row["owner_id"] == owner and row["phase"] == "publishing":
-            if binding.get("open") is not None:
+        if owner.startswith(f"{issue}/") and binding.get("open") is not None:
+            if ((row["owner_id"] == owner and row["phase"] == "publishing")
+                    or not binding["open"].get("marker_retired")
+                    or (binding.get("terminal") and binding.get("payload") is None)):
                 pending.append((binding["open"], _leaf_url(binding)))
     if len(pending) > 1:
         raise PRControlError("multiple pending leaf publications for one issue")
     return pending[0] if pending else None
 
 
-def mark_leaf_open_not_started(home: Path, issue: int, attempt: int) -> None:
+def set_leaf_open_stage(home: Path, issue: int, attempt: int, stage: str) -> None:
     with pr_ledger_transaction(home) as state:
-        state["pending_leaves"][f"{issue}/{attempt}"]["not_started"] = True
+        intent = state["pending_leaves"][f"{issue}/{attempt}"]
+        if (intent.get("open_stage"), stage) not in {("prepared", "sending"), ("sending", "not_started")}:
+            raise PRControlError("invalid leaf publication stage")
+        intent["open_stage"] = stage
 
 
 def discard_unstarted_leaf_open(home: Path, issue: int, attempt: int) -> None:
     with pr_ledger_transaction(home) as state:
         owner = f"{issue}/{attempt}"
-        if not state["pending_leaves"].get(owner, {}).get("not_started"):
+        intent = state["pending_leaves"].get(owner, {})
+        if intent.get("open_stage") not in {"prepared", "not_started"} and not intent.get("not_started"):
             raise PRControlError("leaf PR open may still have a provider effect")
         del state["pending_leaves"][owner]
+
+
+def retire_leaf_open_marker(home: Path, issue: int, attempt: int) -> None:
+    path = home / "state/worklink/publications" / f"{issue}.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024
+                or json.loads(stream.read(1025)) != {"issue": issue, "attempt": attempt}
+                or not _same_inode(info, path.lstat())):
+            raise PRControlError("ordinary publication marker differs from protected attempt")
+        path.unlink(missing_ok=True)
+
+
+def mark_leaf_open_marker_retired(home: Path, issue: int, attempt: int) -> None:
+    with pr_ledger_transaction(home) as state:
+        binding = state["leaf_bindings"].get(f"{issue}/{attempt}")
+        if binding is not None and binding.get("open") is not None:
+            binding["open"]["marker_retired"] = True
 
 
 @contextmanager
@@ -505,7 +589,11 @@ def mark_leaf_ci(
             if binding.get("terminal") is not None:
                 raise PRControlError("cannot replace a terminal CI decision")
             row.update(phase="parked_ci", ci={"head": head, "deadline": deadline})
-            binding.update(checkpoint=checkpoint, payload=payload, open=None)
+            binding.update(checkpoint=checkpoint, payload=payload)
+            if binding.get("open", {}) and binding["open"].get("marker_retired"):
+                binding["open"] = None
+            binding.pop("charged_before_launch", None)
+            state["ci_probes"].pop(str(issue), None)
         elif f"{issue}/{attempt}" in state["leaf_bindings"]:
             raise PRControlError("CI checkpoint no longer owns the protected leaf")
         else:
@@ -565,8 +653,8 @@ def _leaf_url(binding: dict) -> str:
     return f"https://github.com/{repo}/pull/{number}"
 
 
-def leaf_ci_recoveries(home: Path) -> dict[int, dict]:
-    state = read_pr_ledger(home)
+def leaf_ci_recoveries(home: Path, *, blocking: bool = True) -> dict[int, dict]:
+    state = read_pr_ledger(home, blocking=blocking)
     recoveries = {}
     for owner, binding in state["leaf_bindings"].items():
         issue, _ = map(int, owner.split("/"))
@@ -578,6 +666,18 @@ def leaf_ci_recoveries(home: Path) -> dict[int, dict]:
         if release.get("checkpoint_payload") is not None and not release.get("retired"):
             recoveries[release["issue_id"]] = release["checkpoint_payload"]
     return recoveries
+
+
+def bound_leaf_settlements(home: Path) -> dict[int, dict]:
+    """Only assigned ordinary cleanup, not a sweep of ambiguous provider opens."""
+    return {
+        int(owner.split("/")[0]): binding["open"]["recovery"]["state"]
+        for owner, binding in read_pr_ledger(home)["leaf_bindings"].items()
+        if binding.get("open") and binding["open"].get("recovery")
+        and ((binding.get("terminal") is not None and binding.get("payload") is None)
+             or (binding.get("terminal") is None and binding.get("payload") is not None
+                 and not binding["open"].get("marker_retired")))
+    }
 
 
 def _bound_leaf(state: dict[str, Any], issue: int, attempt: int, pr_url: str) -> dict[str, Any] | None:
@@ -595,18 +695,16 @@ def _bound_leaf(state: dict[str, Any], issue: int, attempt: int, pr_url: str) ->
 def record_leaf_ci_terminal(home: Path, issue: int, attempt: int, pr_url: str, decision: dict) -> bool:
     with pr_ledger_transaction(home) as state:
         row = _bound_leaf(state, issue, attempt, pr_url)
-        if row is not None and row["phase"] == "parked_ci":
+        if row is not None and row["phase"] in {"publishing", "parked_ci"}:
             binding = state["leaf_bindings"][f"{issue}/{attempt}"]
             # A terminal record must retain its exact checkpoint until replay
             # completes, even if the ordinary file has already disappeared.
-            if binding.get("payload") is None:
+            if row["phase"] == "parked_ci" and binding.get("payload") is None:
                 raise PRControlError("protected CI recovery payload is missing")
             if binding.get("terminal") not in (None, decision):
                 raise PRControlError("protected CI terminal decision changed")
             binding["terminal"] = decision
             return True
-        if row is not None and row["phase"] == "publishing":
-            return False  # No CI wait was ever committed for this publication.
         if f"{issue}/{attempt}" in state["leaf_bindings"]:
             raise PRControlError("CI terminal decision has no parked leaf")
         return False
@@ -626,7 +724,8 @@ def retire_leaf_ci(home: Path, issue: int, attempt: int, pr_url: str) -> None:
             row = _bound_leaf(state, issue, attempt, pr_url)
             if row is not None and row["phase"] != "terminal":
                 raise PRControlError("cannot retire a live protected CI checkpoint")
-            binding.update(checkpoint=None, payload=None, terminal=None)
+            binding.update(checkpoint=None, payload=None, terminal=None, open=None)
+            state["ci_probes"].pop(str(issue), None)
 
 
 def finish_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -> None:
@@ -637,7 +736,8 @@ def finish_leaf_publication(home: Path, issue: int, attempt: int, pr_url: str) -
         row = _bound_leaf(state, issue, attempt, pr_url)
         if row is not None and row["phase"] != "terminal":
             _advance_owner(state, row, covered=(), now=int(time.time()))
-            binding.pop("open", None)
+            if binding.get("terminal") is None:
+                binding.pop("open", None)
 
 
 def publication_is_verified_released(state: dict, issue: int, attempt: int, pr_url: str) -> bool:
@@ -645,15 +745,17 @@ def publication_is_verified_released(state: dict, issue: int, attempt: int, pr_u
     return release is not None and same_github_pr_url(release["pr_url"], pr_url)
 
 
-def commit_publication_release(state: dict, record: dict, *, checkpoint_payload: dict | None) -> None:
+def commit_publication_release(
+    state: dict, record: dict, *, checkpoint_payload: dict | None, pending_open: dict | None = None,
+) -> None:
     """Commit the existing operator command's verified decision, not its audit marker."""
     from .ci_recovery import _checkpoint_identity
 
     issue, attempt, pr_url = record["issue_id"], record["attempt"], record["pr_url"]
     owner = f"{issue}/{attempt}"
     binding = state["leaf_bindings"].get(owner)
-    if owner in state["pending_leaves"]:
-        raise PRControlError("pending provider open requires reconciliation before release")
+    if state["pending_leaves"].get(owner) != pending_open:
+        raise PRControlError("pending provider open differs from the verified operator release")
     if binding is not None:
         if not same_github_pr_url(_leaf_url(binding), pr_url):
             raise PRControlError("operator release differs from the protected leaf PR")
@@ -662,10 +764,14 @@ def commit_publication_release(state: dict, record: dict, *, checkpoint_payload:
             raise PRControlError("operator release no longer owns the protected PR")
         if (row["phase"] == "parked_ci") != (checkpoint_payload is not None):
             raise PRControlError("operator release does not match the protected leaf phase")
+        probe = state["ci_probes"].get(str(issue))
+        if probe is not None and probe["lock"] is None:
+            raise PRControlError("operator release cannot retire an unresolved tracker reservation request")
         if checkpoint_payload is not None and binding["checkpoint"] != _checkpoint_identity(checkpoint_payload):
             raise PRControlError("operator release does not match the protected CI checkpoint")
         _advance_owner(state, row, covered=(), now=int(time.time()))
         binding.update(checkpoint=None, payload=None)
+        state["ci_probes"].pop(str(issue), None)
     else:
         from .ci_gate import _PR
 
@@ -673,8 +779,10 @@ def commit_publication_release(state: dict, record: dict, *, checkpoint_payload:
         if match is None or _pr_key(match[1], int(match[2])) in state["prs"]:
             raise PRControlError("operator release has no matching protected owner")
     state["publication_releases"][owner] = {
-        **record, "checkpoint_payload": checkpoint_payload, "retired": False,
+        **record, "checkpoint_payload": checkpoint_payload, "retired": False, "pending_open": pending_open,
     }
+    if pending_open is not None:
+        del state["pending_leaves"][owner]
 
 
 def _advance_owner(

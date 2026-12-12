@@ -821,6 +821,8 @@ def _emit_work_item(args: argparse.Namespace) -> int:
 
 
 def _release_publication(args: argparse.Namespace) -> int:
+    from contextlib import ExitStack
+    from dataclasses import replace
     from datetime import UTC, datetime
 
     from mimir.event_logger import init_logger
@@ -829,23 +831,26 @@ def _release_publication(args: argparse.Namespace) -> int:
         _parse_checkpoint, checkpoint_path, checkpoint_payload, complete_operator_release,
         latest_ci_claim, same_ci_claim,
     )
-    from .worklink.claims import ChainlinkClaims
+    from .worklink.claims import ChainlinkClaims, claim_records_from_comments
     from .worklink.control import _runner
     from .worklink.factory_state import factory_issue_resource_lock
     from .worklink.merge_closure import read_pr_snapshot
-    from .worklink.pr_ownership import commit_publication_release, pr_ledger_transaction, read_pr_ledger
-    from .worklink.run_state import load_run_state
+    from .worklink.orchestrator import _observe_leaf_open
+    from .worklink.pr_ownership import commit_publication_release, leaf_provider_open_lock, pr_ledger_transaction, read_pr_ledger
+    from .worklink.run_state import WorklinkRunState, load_run_state
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
     run, binary = _runner(home), chainlink_bin()
     try:
         if args.issue_id < 1 or args.attempt < 1 or not args.reason.strip():
             raise ValueError("positive issue/attempt and a nonempty --reason are required")
-        with factory_issue_resource_lock(home, args.issue_id) as acquired:
+        with factory_issue_resource_lock(home, args.issue_id) as acquired, ExitStack() as locks:
             if not acquired:
                 raise ValueError("issue resource lock unavailable")
             owner = f"{args.issue_id}/{args.attempt}"
-            prior = read_pr_ledger(home)["publication_releases"].get(owner)
+            protected = read_pr_ledger(home)
+            prior = protected["publication_releases"].get(owner)
+            pending = protected["pending_leaves"].get(owner)
             evidence_path = home / "state/worklink/evidence" / f"{args.issue_id}-{args.attempt}.json"
             checkpoint = checkpoint_path(home, args.issue_id)
             payload = None
@@ -856,10 +861,27 @@ def _release_publication(args: argparse.Namespace) -> int:
                 if prior["checkpoint_payload"] is not None:
                     _, claim, _ = _parse_checkpoint(checkpoint, prior["checkpoint_payload"], authority_home=home)
                     claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+                elif prior["pending_open"] is not None:
+                    locks.enter_context(leaf_provider_open_lock(home, args.issue_id))
+                    [claim] = claim_records_from_comments([prior["pending_open"]["recovery"]["claim"]])
+                    claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
                 complete_operator_release(home, prior, claims)
                 print(f"worklink #{args.issue_id} attempt {args.attempt}: publication released")
                 return 0
-            if args.from_ci_wait:
+            if pending is not None:
+                if (args.from_ci_wait or pending.get("recovery") is None or pending.get("not_started")
+                        or pending.get("open_stage") in {"prepared", "not_started"}):
+                    raise ValueError("pending open requires its exact publication attempt, not a CI wait")
+                locks.enter_context(leaf_provider_open_lock(home, args.issue_id))
+                recovery = pending["recovery"]
+                state = WorklinkRunState.from_json(recovery["state"])
+                [claim] = claim_records_from_comments([recovery["claim"]])
+                if ((claim.issue_id, claim.attempt, state.issue_id, state.attempt)
+                        != (args.issue_id, args.attempt, args.issue_id, args.attempt)):
+                    raise ValueError("pending publication claim differs from requested attempt")
+                claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+                pr_url = None
+            elif args.from_ci_wait:
                 payload = checkpoint_payload(checkpoint, authority_home=home)
                 state, claim, evidence = _parse_checkpoint(checkpoint, payload, authority_home=home)
                 if claim.attempt != args.attempt:
@@ -882,19 +904,30 @@ def _release_publication(args: argparse.Namespace) -> int:
                         if not same_ci_claim(latest_ci_claim(claims, args.issue_id), claim):
                             raise ValueError("CI checkpoint does not match the latest claim")
                         retained = load_run_state(home, args.issue_id)
-                        if retained is not None and (retained != state or retained.opencode_session_id is not None):
+                        expected = replace(state, phase="claiming", ci_deadline_at=None) if pending is not None else state
+                        if retained is not None and (retained != expected or retained.opencode_session_id is not None
+                                                     or retained.shim_pid is not None):
                             raise ValueError("CI checkpoint has retained worker state; reconcile it before release")
-                    snapshot = read_pr_snapshot(pr_url, gh_bin="gh", runner=run)
-                    if not args.from_ci_wait and snapshot.state != "closed":
-                        raise ValueError("recorded PR is not CLOSED")
-                    if snapshot.merged:
-                        raise ValueError("recorded PR is merged")
+                    if pending is not None:
+                        pr_url = _observe_leaf_open(
+                            pending, state.base_ref, recovery["evidence"]["head_sha"],
+                            runner=lambda argv, **_: run(argv), closed_unmerged=True,
+                        )
+                        if pr_url is None:
+                            raise ValueError("pending leaf has no verified closed-unmerged PR")
+                    else:
+                        snapshot = read_pr_snapshot(pr_url, gh_bin="gh", runner=run)
+                        if not args.from_ci_wait and snapshot.state != "closed":
+                            raise ValueError("recorded PR is not CLOSED")
+                        if snapshot.merged:
+                            raise ValueError("recorded PR is merged")
                     record = {
                         "issue_id": args.issue_id, "attempt": args.attempt, "pr_url": pr_url,
                         "reason": args.reason.strip(), "released_at": datetime.now(UTC).isoformat(),
                     }
                     commit_publication_release(
                         ledger, {**record, "from_ci_wait": args.from_ci_wait}, checkpoint_payload=payload,
+                        pending_open=pending,
                     )
                     init_logger(home / "logs/events.jsonl", session_id=f"worklink-release-{args.issue_id}")
                     log_durable_event_sync("worklink_publication_released", **record)

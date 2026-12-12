@@ -43,6 +43,7 @@ from .claims import (
     ChainlinkClaims,
     ClaimRecord,
     ClaimResult,
+    ShutdownAbortRecord,
     ReapResult,
     ShutdownClaimFailure,
     WORKLINK_CLAIM_OWNER_ENV,
@@ -52,7 +53,7 @@ from .claims import (
 )
 from .pr_ownership import (
     PRControlError, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
-    local_issue_claim_ids, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
+    local_issue_claim_ids, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal, protected_pr_lock,
 )
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
@@ -77,6 +78,7 @@ from .run_state import (
     load_run_state,
     list_orphan_block_records,
     save_run_state,
+    run_state_path,
 )
 
 # Fallback for claim comments from standalone callers without an identity.
@@ -265,18 +267,90 @@ def _locked_tracker_claims(home: Path):
             _CLAIM_CRITICAL_SECTION.reset(token)
 
 
+def reconcile_unlaunched_admission(home: Path, claims: ChainlinkClaims, issue_id: int) -> bool:
+    """Settle only a recorded, never-launched claim, under the issue resource lock."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+    from .claims import AttemptBudget, claim_records_from_comments
+
+    key = str(issue_id)
+    name = f"claim-admission-{key}.json"
+    with protected_pr_lock(home, create=False) as files:
+        if files is None:
+            return False
+        try:
+            receipt = files.read_json(name)
+        except FileNotFoundError:
+            return False
+        [record] = claim_records_from_comments([receipt["claim"]])
+        labels = set(receipt["labels"])
+        budget = AttemptBudget(**receipt["budget"])
+        pointer = run_state_path(home, issue_id)
+        retained = load_run_state(home, issue_id)
+        if (record.issue_id != issue_id or pointer.is_symlink()
+                or (retained is None and pointer.exists())
+                or (retained is not None and retained.to_json() != receipt["run"])):
+            raise ClaimAdmissionUncommitted("aborted admission run pointer has changed")
+        with _locked_tracker_claims(home):
+            if not same_ci_claim(latest_ci_claim(claims, issue_id), record):
+                raise ClaimAdmissionUncommitted("aborted admission claim has changed")
+            held = claims._lock_still_held_by(record)
+            observed = claims._issue_labels(issue_id, strict=True)
+            history = claims._issue_comments(issue_id, strict=True)
+            if held:
+                lifecycle = {"worklink:ready", "worklink:in-progress"}
+                if claim_lock_identity(claims, issue_id) != receipt["lock"] or observed - lifecycle != labels - lifecycle:
+                    raise ClaimAdmissionUncommitted("aborted admission reservation or lifecycle has changed")
+                if claims.attempt_budget(history) != budget:
+                    marker = ShutdownAbortRecord(
+                        issue_id, record.attempt, record.agent_id, record.claimed_at, datetime.now(timezone.utc),
+                    ).to_comment()
+                    if claims.attempt_budget([*history, marker]) != budget:
+                        raise ClaimAdmissionUncommitted("aborted admission cannot restore its attempt budget")
+                    claims._run("issue", "comment", key, marker)
+                for label in sorted(labels - observed):
+                    claims._run("issue", "label", key, label)
+                for label in sorted(observed - labels):
+                    claims._run("issue", "unlabel", key, label)
+            if (claims._issue_labels(issue_id, strict=True) != labels
+                    or claims.attempt_budget(claims._issue_comments(issue_id, strict=True)) != budget):
+                raise ClaimAdmissionUncommitted("tracker did not confirm the restored lifecycle and attempt budget")
+            if held and (claim_lock_identity(claims, issue_id) != receipt["lock"] or not claims.release_issue(issue_id)):
+                raise ClaimAdmissionUncommitted("tracker did not release the exact admission reservation")
+            if claims._lock_still_held_by(record):
+                raise ClaimAdmissionUncommitted("aborted admission reservation is still present")
+            pointer.unlink(missing_ok=True)
+            files.remove_json(name)
+    return True
+
+
 def claim_ordinary_issue(
     home: Path, claims: ChainlinkClaims, issue_id: int, comments: Sequence[str], *,
     labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], None],
 ) -> ClaimResult:
     """Arbitrate before the real claim; a successful issue is only counted there."""
-    from .ci_recovery import latest_ci_claim, same_ci_claim
-
     result = None
     lock = None
+    before_labels = None
+    before_budget = None
     key = str(issue_id)
+    name = f"claim-admission-{key}.json"
+
+    def journal(files) -> None:
+        if result is not None and result.claimed and lock is not None and before_budget is not None:
+            retained = load_run_state(home, issue_id)
+            try:
+                files.read_json(name)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ClaimAdmissionUncommitted("another unlaunched admission receipt is retained")
+            files.replace_json(name, {
+                "claim": result.record.to_comment(), "lock": lock, "labels": sorted(before_labels),
+                "budget": dataclasses.asdict(before_budget), "run": retained.to_json() if retained is not None else None,
+            })
+
     try:
-        with pr_ledger_transaction(home) as state:
+        with pr_ledger_transaction(home, before_commit=journal) as state:
             refusal = protected_leaf_claim_refusal(state, issue_id)
             if refusal is not None:
                 state["issues"].pop(key, None)
@@ -291,6 +365,7 @@ def claim_ordinary_issue(
                     return ClaimResult(False, reason="worklink_admission_wait")
 
             def authorize_claim() -> None:
+                nonlocal before_labels, before_budget
                 if limit is not None:
                     # claim_issue invokes this with its tracker mutex held;
                     # borrow it for the capacity check as well as the claim.
@@ -298,6 +373,8 @@ def claim_ordinary_issue(
                     try:
                         if len(local_issue_claim_ids(state, claims) - {issue_id}) >= limit:
                             raise _OrdinaryCapacityDeferred
+                        before_labels = claims._issue_labels(issue_id, strict=True)
+                        before_budget = claims.attempt_budget(claims._issue_comments(issue_id, strict=True))
                     finally:
                         _CLAIM_CRITICAL_SECTION.reset(token)
                 before_claim()
@@ -319,18 +396,20 @@ def claim_ordinary_issue(
                 state["issues"].pop(key, None)
             elif result.reason != "claim_contention_deferred":
                 state["issues"].pop(key, None)
+        if result.claimed and lock is not None and before_budget is not None:
+            with protected_pr_lock(home) as files:
+                files.remove_json(name)
         return result
     except Exception as exc:
-        if result is not None and result.claimed:
+        if result is not None and result.claimed and result.record is not None:
             try:
-                with _locked_tracker_claims(home):
-                    released = (lock is not None and claim_lock_identity(claims, issue_id) == lock
-                                and same_ci_claim(latest_ci_claim(claims, issue_id), result.record)
-                                and claims.release_issue(issue_id))
-            except (OSError, RuntimeError, ValueError):
-                released = False
-            if not released:
+                if reconcile_unlaunched_admission(home, claims, issue_id):
+                    return ClaimResult(False, reason="protected_admission_deferred")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
+            raise ClaimAdmissionUncommitted("claim retained without a durable admission receipt") from exc
+        if getattr(exc, "claim_reserved", False):
+            raise ClaimAdmissionUncommitted("tracker admission is incomplete; claiming pointer retained") from exc
         raise
 
 
@@ -373,14 +452,37 @@ def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimR
             state["remote_claims"].pop(key, None)
             state["last_admitted_class"] = "issue"
             state["issues"].pop(key, None)
+            repair = dataclasses.replace(run, phase="ci_repair")
+            binding = state["leaf_bindings"].get(f"{issue_id}/{record.attempt}")
+            if binding is not None:
+                lock = claim_lock_identity(claims, issue_id)
+                if lock is None or binding.get("payload", {}).get("lock_identity") != lock:
+                    raise PRControlError("CI repair charge lost the protected checkpoint reservation")
+                binding["charged_before_launch"] = {
+                    "wait": run.to_json(), "repair": repair.to_json(),
+                    "claim": claim_identity(record), "lock": lock, "started": False,
+                }
         # The exact reservation is already charged. A failed write cannot
         # authorize local work or make the reservation invisible to admission.
-        save_run_state(home, dataclasses.replace(run, phase="ci_repair"))
+        save_run_state(home, repair)
         return True
     except BaseException:
         cancel_issue_waiter(home, issue_id)
         raise
 
+
+def start_ordinary_ci_repair(home: Path, record: ClaimRecord) -> None:
+    """After this write, a missing worker receipt does not prove no launch."""
+    with pr_ledger_transaction(home) as ledger:
+        binding = ledger["leaf_bindings"].get(f"{record.issue_id}/{record.attempt}")
+        if binding is None:
+            return
+        charge = binding.get("charged_before_launch")
+        run = load_run_state(home, record.issue_id)
+        if (charge is None or charge["started"] or charge["claim"] != claim_identity(record)
+                or run is None or run.to_json() != charge["repair"]):
+            raise PRControlError("CI repair launch has no exact unstarted charge")
+        charge["started"] = True
 
 
 def _attempt_is_active(
