@@ -910,15 +910,20 @@ cache size a positive size such as `20G`. Invalid configuration refuses `repo_te
 fresh environment, plus its own declared `env`. A Rust leg or setup step
 (command `cargo …`, including absolute cargo paths, or declared env containing
 `CARGO_HOME`/`RUSTUP_HOME`) also defaults `RUSTC_WRAPPER` and `SCCACHE_DIR` from the
-deployment environment when both are supplied. Explicit values win. The wrapper
-must be the executable, canonical setup path `/usr/local/bin/sccache`; invalid
-defaults are ignored with a `repo_test_sccache_ignored` event. No repository file,
-tool argument or PATH lookup supplies these defaults. Non-Rust legs are unaffected.
+deployment environment when both are supplied, along with `SCCACHE_CACHE_SIZE`
+when set. Explicit values win. The wrapper must be the executable, canonical
+setup path `/usr/local/bin/sccache`; invalid defaults are ignored with a
+`repo_test_sccache_ignored` event. No repository file, tool argument or PATH
+lookup supplies these defaults. Non-Rust legs are unaffected. The wrapper
+selects the persistent cache and socket directory for its effective UID.
+A custom `SCCACHE_DIR` must also be a private directory owned by that UID.
 Target directories remain private to each snapshot. Selectors are validated and
 appended to **every** leg; a leg's `default_paths` are used only when no
 selectors are given. All paths must exist in the authorized checkout. Results
 include bounded per-leg output and pytest summaries, plus `failed_leg` on
-failure. All legs share the suite's `timeout_s`, measured from the
+failure. A wrapper fallback adds `cache: fallback` and a bounded, redacted
+`cache_cause` to the affected leg or setup step, even if it succeeds.
+All legs share the suite's `timeout_s`, measured from the
 first leg's start; subsequent legs receive only the remaining budget. Exhaustion
 returns `test_timeout` with `failed_leg` naming the timed-out leg (or the next
 leg if the budget expired before it could start). A focused Rust timeout with

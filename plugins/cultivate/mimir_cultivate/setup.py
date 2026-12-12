@@ -139,6 +139,7 @@ UV_SHA256 = {
 DEFAULT_SCCACHE_VERSION = "0.20.1"
 DEFAULT_SCCACHE_CACHE_SIZE = "20G"
 SCCACHE_DIR = "/var/cache/mimir-sccache"
+SCCACHE_MIMIR_DIR = f"{SCCACHE_DIR}-mimir"
 # Upstream release .tar.gz.sha256 files, also matched against GitHub asset digests.
 # Version overrides never fetch trust data at build time: add reviewed pins here.
 SCCACHE_SHA256 = {
@@ -872,6 +873,7 @@ def render_layer(kind: str, version: str, root_image: str, *,
                 "install -o root -g root -m 0755 \"/tmp/sccache-install/$archive/sccache\" /usr/local/bin/sccache && "
                 "rm -r /tmp/sccache-install /tmp/sccache.tar.gz\n"
                 f"RUN set -eu; install -d -o worklink -g worklink -m 0700 {SCCACHE_DIR}\n"
+                f"RUN set -eu; install -d -o mimir -g mimir -m 0700 {SCCACHE_MIMIR_DIR}\n"
                 + "ENV " + " ".join(f"{key}={env[key]}" for key in
                                     ("RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE")) + "\n")
             # Leave the checksum-verified install above and all public env
@@ -881,6 +883,7 @@ def render_layer(kind: str, version: str, root_image: str, *,
             encoded = base64.b64encode(launcher).decode("ascii")
             install += (
                 "RUN set -eu; install -d -o worklink -g worklink -m 0700 /var/tmp/mimir-sccache\n"
+                "RUN set -eu; install -d -o mimir -g mimir -m 0700 /var/tmp/mimir-sccache-mimir\n"
                 "RUN set -eu; install -d -o root -g root -m 0755 /usr/local/libexec && "
                 "mv /usr/local/bin/sccache /usr/local/libexec/sccache && "
                 f"printf %s {encoded} | base64 -d > /usr/local/bin/sccache && "
@@ -1041,7 +1044,7 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
         if kind == "rust":
             volumes.append("cargo:/var/cache/mimir-cargo")
         if kind == "rust" and sccache:
-            volumes.append("sccache:" + SCCACHE_DIR)
+            volumes.extend(("sccache:" + SCCACHE_DIR, "sccache-mimir:" + SCCACHE_MIMIR_DIR))
         if codex:
             volumes.append("./codex:/home/mimir/.codex")
             environment["CODEX_HOME"] = "/home/mimir/.codex"
@@ -1080,8 +1083,10 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
                 " && install -d -o worklink -g worklink -m 0700 /var/cache/mimir-cargo")
         if kind == "rust" and sccache:
             doc["volumes"]["sccache"] = None
+            doc["volumes"]["sccache-mimir"] = None
             doc["services"]["init"]["command"][0] += (
-                f" && install -d -o worklink -g worklink -m 0700 {SCCACHE_DIR}")
+                f" && install -d -o worklink -g worklink -m 0700 {SCCACHE_DIR}"
+                f" && install -d -o mimir -g mimir -m 0700 {SCCACHE_MIMIR_DIR}")
         return yaml.safe_dump(doc, sort_keys=False)
     except (KeyError, TypeError, AttributeError, yaml.YAMLError):
         raise SetupError("Incompatible scaffold Compose template; expected agent build and environment mapping.") from None

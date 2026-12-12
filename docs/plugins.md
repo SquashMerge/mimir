@@ -225,17 +225,22 @@ Python uv is explicitly pinned. For additional repository-declared tools, see
 limits, worker image checks (including `--no-start`) and read-only drift inspection.
 Installing tools does not add bash permissions.
 Rust setup enables checksum-pinned `sccache` by default (`--sccache`;
-`--no-sccache` opts out), with a persistent compiler-cache volume and a default
-20G cap configurable via `--sccache-cache-size`. Rust `repo_test` legs and setup
-steps inherit deployment `RUSTC_WRAPPER` and `SCCACHE_DIR` without copying them
-into `repositories.yaml`; explicit step/leg values take precedence. A step is
+`--no-sccache` opts out). The `worklink` and `mimir` users have separate
+persistent cache volumes and private socket directories. The wrapper selects
+them by effective UID. Each cache defaults to a 20G cap configurable via
+`--sccache-cache-size`. Rerun setup with the updated release to provision the
+volumes on an existing deployment. Rust `repo_test` legs and setup steps inherit
+deployment `RUSTC_WRAPPER`, `SCCACHE_DIR`, and the configured cache size.
+Explicit step/leg values take precedence. A step is
 Rust when its command is `cargo …` (including an absolute cargo path), or its
 declared env contains `CARGO_HOME` or `RUSTUP_HOME`. Only the executable,
 non-symlink setup path `/usr/local/bin/sccache` is inherited as the wrapper;
 invalid deployment values are ignored with a `repo_test_sccache_ignored` event.
 These defaults come from the deployment environment, not repository files or
 PATH discovery. Snapshot target directories remain separate; only compiler
-artifacts are cached. See [repair lane guidance](internal/WORKLINK.md#repair-validation-declare-builder-equivalent-suites).
+artifacts are cached. If the wrapper falls back to compiling without sccache,
+the affected step or leg reports `cache: fallback` and `cache_cause`.
+See [repair lane guidance](internal/WORKLINK.md#repair-validation-declare-builder-equivalent-suites).
 The target working checkout is `/workspace/<repo-name>`. Setup also clones the
 same origin and base branch into the persistent Worklink volume at
 `/workspace/worklink/base/<repo-name>` and sets `WORKLINK_REPO` to that dedicated

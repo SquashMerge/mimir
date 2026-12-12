@@ -7048,7 +7048,38 @@ def _deployment_sccache_env() -> dict[str, str]:
     except ValueError:
         _report_sccache_ignored("invalid_cache_dir")
         return {}
-    return {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    # The image's cache path is a default; the wrapper selects and validates
+    # the cache for the runner's euid after launch.
+    env = {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    size = os.environ.get("SCCACHE_CACHE_SIZE")
+    if size is not None:
+        try:
+            validate_test_env({"SCCACHE_CACHE_SIZE": size})
+        except ValueError:
+            _report_sccache_ignored("invalid_cache_size")
+        else:
+            env["SCCACHE_CACHE_SIZE"] = size
+    return env
+
+
+def _sccache_fallback_cause(stderr: bytes, scrubber: SensitiveMaterialScrubber) -> str | None:
+    event = b"worklink_sccache_fallback"
+    if event not in stderr:
+        return None
+    # Read the first complete launcher warning before the returned stderr
+    # excerpt is trimmed. This is advisory output, not test evidence.
+    for match in re.finditer(rb"(?m)^[ \t]*\{[^\r\n]{1,8192}\}\r?$", stderr):
+        line = match[0]
+        if event not in line:
+            continue
+        try:
+            warning = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        cause = warning.get("cause")
+        if warning.get("event") == event.decode() and isinstance(cause, str) and cause.strip():
+            return _safe_output(cause.encode("utf-8", errors="replace"), scrubber, _RETURN_LINE_CHARS)[0]
+    return None
 
 
 def _test_runner_started(result: CollectedExecutionResult) -> bool:
@@ -8648,6 +8679,8 @@ class RepoProjectTests:
                         if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
                     )
                     summaries = setup_summaries if leg.is_setup else leg_summaries
+                    cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
+                    cache_cause = _sccache_fallback_cause(result.stderr, scrubber) if cache_active else None
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,
@@ -8665,6 +8698,8 @@ class RepoProjectTests:
                         "stderr_path": stderr_relative if keep_output else "",
                         **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
+                    if cache_cause is not None:
+                        summaries[-1].update(cache="fallback", cache_cause=cache_cause)
                     if not leg.is_setup:
                         leg_command, omitted = _reported_test_argv(executed_argv, len(command), scrubber)
                         summaries[-1].update(command=leg_command, command_args_omitted=omitted)
@@ -8751,7 +8786,6 @@ class RepoProjectTests:
             )
         if result.timed_out:
             compile_timeout = _rust_compile_timeout(selected, leg, result)
-            cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
             tests_started = _test_runner_started(result)
             hint = (
                 f"tests started or test progress is unknown and did not finish within {limit:g}s; "
@@ -8763,7 +8797,7 @@ class RepoProjectTests:
             )
             if compile_timeout:
                 cache_status = "active (wrapper enabled)" if cache_active else "inactive"
-                if b"worklink_sccache_fallback" in result.stderr:
+                if cache_cause is not None:
                     cache_status = "inactive (wrapper reported compiler fallback)"
                 hint = (
                     f"Rust compile phase timed out before any test output within {limit:g}s; sccache {cache_status}. "
@@ -9715,7 +9749,7 @@ async def _repo_test_unlocked(
         _publish_attested_lease_result(runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
-            # Compact summaries omit per-leg diagnostics and optional metadata.
+            # Compact summaries omit output and most per-leg diagnostics.
             # Keep the complete result when container-wide OOM evidence exists.
             and not result.get("oom_killed")
             and failure_summary is not None
@@ -9726,6 +9760,10 @@ async def _repo_test_unlocked(
             and len(selectors) <= 32
             and all(isinstance(item, str) and _SUMMARY_SELECTOR.fullmatch(item) for item in selectors)
         ):
+            setup_fallbacks = tuple(
+                {name: step[name] for name in ("name", "cache", "cache_cause")}
+                for step in result["setup"] if step.get("cache") == "fallback"
+            )
             return {
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
@@ -9735,8 +9773,10 @@ async def _repo_test_unlocked(
                 "legs": tuple({
                     name: leg[name] for name in (
                         "name", "command", "command_args_omitted", "stdout_path", "stderr_path",
-                    )
+                        "cache", "cache_cause",
+                    ) if name in leg
                 } for leg in result["legs"]),
+                **({"setup": setup_fallbacks} if setup_fallbacks else {}),
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
