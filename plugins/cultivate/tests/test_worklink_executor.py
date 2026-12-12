@@ -228,7 +228,7 @@ def test_contained_ingress_drops_sensitive_endpoint_without_safe_override(name: 
 
 
 def test_worker_protocol_matches_executor_image_contract() -> None:
-    expected_protocol = "worklink-executor-v31-factory-ownership"
+    expected_protocol = "worklink-executor-v32-session-timeouts"
     assert worker_client.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_exec.EXECUTOR_PROTOCOL_IDENTITY == expected_protocol
     assert worker_client.MAX_REQUEST_BYTES == worker_exec.MAX_REQUEST_BYTES == 256 * 1024
@@ -263,8 +263,8 @@ def test_factory_ownership_rpc_refuses_invalid_contract(monkeypatch, defect):
 def test_retained_recovery_rejects_stale_executor_protocol_before_dispatch(
     operation: str, stale_side: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current_identity = "worklink-executor-v31-factory-ownership"
-    old_identity = "worklink-executor-v27-review-exec"
+    current_identity = "worklink-executor-v32-session-timeouts"
+    old_identity = "worklink-executor-v31-factory-ownership"
     request = {
         "version": 1, "op": operation, "executor_identity": current_identity,
         "issue": 2173, "attempt": 1, "device": 1, "inode": 2,

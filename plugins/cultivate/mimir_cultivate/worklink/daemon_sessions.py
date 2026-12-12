@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 # Leave ample time for the operation itself before the executor kills the helper.
 CONTROLLER_LOCK_TIMEOUT_S = 10.0
 CONTROLLER_LOCK_RETRY_S = 0.05
+SESSION_ADMISSION_GRACE_MS = 180_000
 
 # Two passes (including job shutdown) and the controller lock wait must fit
 # inside SESSION_HELPER_TIMEOUT_S, with time left to checkpoint and respond.
@@ -162,6 +163,7 @@ class ControllerRecord:
     job_service_failure: str | None = None
     operator_reattach_pending: bool = False
     release_attestation: dict | None = None
+    created_at_ms: int | None = None
 
     def validate(self) -> None:
         from .factory_intake import valid_run_id
@@ -203,6 +205,8 @@ class ControllerRecord:
         for value in (self.issue_id, self.attempt, self.checkout_inode, self.deadline_at_ms):
             if type(value) is not int or value <= 0:
                 raise ValueError("invalid session controller binding")
+        if self.created_at_ms is not None and (type(self.created_at_ms) is not int or self.created_at_ms <= 0):
+            raise ValueError("invalid session creation time")
         for value in (self.checkout_device, self.baseline_seq, self.last_seq,
                       self.job_down_since_ms, self.job_progress_at_ms):
             if type(value) is not int or value < 0:
@@ -225,9 +229,9 @@ class ControllerRecord:
             if not isinstance(value, str) or not re.fullmatch(r"msg_[A-Za-z0-9_-]{1,128}", value):
                 raise ValueError("invalid session message identity")
         if ((self.admission_state == "admitted" and not self.input_id)
-                or (self.cancellation_state != "none" and not self.stop_requested)
-                or (self.stop_requested and self.cancellation_state == "none")
-                or (self.admission_state == "created" and self.input_id is not None)):
+                 or (self.cancellation_state != "none" and not self.stop_requested)
+                 or (self.stop_requested and self.cancellation_state == "none")
+                 or (self.admission_state == "created" and self.input_id is not None)):
             raise ValueError("inconsistent session controller state")
 
 
@@ -420,7 +424,7 @@ class SessionController:
                                   generation, str(checkout), info.st_dev, info.st_ino, 0, 0, [],
                                   None, "created", "pending", False, "none",
                                    deadline)
-        record = replace(record, factory_run_id=factory_run_id)
+        record = replace(record, factory_run_id=factory_run_id, created_at_ms=int(time.time() * 1000))
         controller = cls(client, path, record)
         controller.sensitive_values = tuple(environment[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if k in environment)
         controller._persist()
@@ -435,15 +439,14 @@ class SessionController:
             # protocol-only clients without a home do not expose this facility.
             if request.kind == "leaf" and "HOME" in environment:
                 from .jobs import start_service
-                environment.update(await start_service(
+                environment.update(await controller._bounded(start_service(
                     path, sid, policy=list(request.shell_allowlist), checkout=checkout,
                     environment=environment, deadline_ms=deadline,
-                ))
+                )))
             await controller._bounded(client.set_environment(sid, environment))
-        except TimeoutError:
-            await controller.cancel()
-            return controller
-        except DaemonClientError:
+        except DaemonClientError as exc:
+            if exc.transport_timeout:
+                raise
             if controller.record.execution_state == "pending":
                 controller._persist(execution_state="incomplete")
             return controller
@@ -467,11 +470,13 @@ class SessionController:
                 controller._persist(input_id=admitted["data"]["id"], admission_state="admitted")
         except TimeoutError:
             controller._persist(admission_state="uncertain")
-            await controller.cancel()
+            raise
         except DaemonClientError as exc:
             controller._persist(admission_state="uncertain", **(
                 {"execution_state": "incomplete"} if exc.status == 401 else {}
             ))
+            if exc.transport_timeout:
+                raise
         return controller
 
     async def _messages(self, session_id: str | None = None, *, metadata_only: bool = False) -> list[dict]:
@@ -877,6 +882,27 @@ class SessionController:
 
     async def _observe(self, *, stdout_limit: int) -> SessionOutcome:
         async with self._lock:
+            if (self.record.kind == "leaf" and self.record.admission_state == "created"
+                    and self.record.execution_state == "pending" and not self.record.stop_requested):
+                # The helper holds the attempt lock. A record still in `created`
+                # has no owned input and no concurrent create can dispatch it. Check
+                # before daemon reads; cleanup separately verifies quiescence.
+                now = int(time.time() * 1000)
+                created_at_ms = self.record.created_at_ms
+                if created_at_ms is None:
+                    # Legacy records start the grace period on first observation.
+                    created_at_ms = now
+                    self._persist(created_at_ms=created_at_ms)
+                elapsed_ms = now - created_at_ms
+                if elapsed_ms >= SESSION_ADMISSION_GRACE_MS:
+                    error = SessionError(
+                        "session_not_admitted",
+                        f"OpenCode leaf session never admitted after {elapsed_ms / 1000:.3f}s "
+                        f"(admission_state=created, execution_state=pending, "
+                        f"last_seq={self.record.last_seq}, input_id=None)",
+                    )
+                    return SessionOutcome(self.record.opencode_session_id, "not_admitted",
+                                          self.record.cancellation_state, error)
             question = await self._pending_question()
             if question is not None:
                 # Incomplete is already operator-visible through the supervisor's
@@ -1418,7 +1444,8 @@ async def _executor_operation(request: dict) -> dict:
                 controller = SessionController.recover(client, path, generation=request["generation"], checkout=checkout)
                 if (controller.record.issue_id, controller.record.attempt) != (request["issue"], request["attempt"]):
                     raise ValueError("session attempt mismatch")
-                return {"admission_state": "retained", "opencode_session_id": controller.record.opencode_session_id}
+                return {"admission_state": "retained", "opencode_session_id": controller.record.opencode_session_id,
+                        "retained_admission_state": controller.record.admission_state}
             if request["op"] == "session_create":
                 launch = read_json(paths.daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
                 if launch.get("launch_generation") != request["generation"]:
@@ -1577,6 +1604,9 @@ def main() -> int:
         sys.stdout.write(json.dumps({"failure": {"class": type(exc).__name__, "reason": exc.reason}}))
         return 1
     except DaemonClientError as exc:
+        if operation == "session_create" and exc.transport_timeout:
+            sys.stdout.write('{"session_timeout":"create"}')
+            return 0
         if operation in DIAGNOSTIC_OPERATIONS:
             diagnostic = SessionOperationError.from_exception(operation, exc)
             sys.stdout.write(json.dumps({"session_failure": diagnostic.evidence()}))
@@ -1589,6 +1619,9 @@ def main() -> int:
                                                  **({"status": exc.status} if type(exc.status) is int else {})}}))
         return 1
     except Exception as exc:
+        if operation == "session_create" and isinstance(exc, TimeoutError):
+            sys.stdout.write('{"session_timeout":"create"}')
+            return 0
         if operation in DIAGNOSTIC_OPERATIONS:
             # Only typed controller failures are allowed to carry free-form
             # text through this boundary. Unexpected errors can include secrets.

@@ -454,6 +454,22 @@ identities.get_identities = lambda: ids
 def fixture_identity(value):
     assert os.geteuid() == value.worklink_uid and os.getegid() == value.worklink_gid
 identities.assert_worklink_identity = fixture_identity
+fault = paths.daemon / "create-timeout"
+if fault.exists():
+    import asyncio
+    from mimir_cultivate.worklink import jobs
+    from mimir_cultivate.worklink.daemon_client import DaemonClientError
+    async def stall_job_start(*args, **kwargs):
+        mode = fault.read_text()
+        if mode == "no-jobs":
+            return {{}}
+        if mode == "in-process":
+            raise TimeoutError("job service startup timed out")
+        if mode == "http-timeout":
+            raise DaemonClientError("transport failure", transport_type="SocketTimeoutError", transport_timeout=True)
+        print("checkpoint persisted", flush=True)
+        await asyncio.Future()
+    jobs.start_service = stall_job_start
 raise SystemExit(daemon_sessions.main())
 ''')
         shim.chmod(0o700)
@@ -485,6 +501,181 @@ async def _boundary_create(boundary):
     })
     sid = response["opencode_session_id"]
     return LaunchHandle("opencode_daemon", sid, opencode_session_id=sid, launch_generation=boundary.generation)
+
+
+@pytest.mark.parametrize("failure", [
+    "process-killed", "in-process", "http-timeout", "after-dispatch", "lost-response",
+    "invalid-recovery", "invalid-absence",
+])
+async def test_session_create_timeout_after_checkpoint_never_enters_wait(session_boundary, monkeypatch, failure):
+    import select
+    from unittest.mock import AsyncMock
+
+    from mimir_cultivate.worklink import daemon_gate
+    from mimir_cultivate.worklink.backends.base import SessionAdmissionError, SessionNotAdmittedError, SessionRequest
+    from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend, WorkSpec
+
+    boundary = session_boundary
+    monkeypatch.setattr(daemon_gate, "prepare_daemon_health",
+                        lambda env: {"ok": True, "launch_generation": boundary.generation})
+    invalid_recovery = failure in {"invalid-recovery", "invalid-absence"}
+    modes = {"after-dispatch": "no-jobs", "invalid-recovery": "in-process",
+             "invalid-absence": "in-process", "lost-response": "in-process"}
+    (boundary.records.parent / "create-timeout").write_text(modes.get(failure, failure))
+    loop = asyncio.get_running_loop()
+
+    async def finish(sid):
+        boundary.daemon.finish(sid)
+
+    real_run = subprocess.run
+    operations = []
+
+    def run(argv, **kwargs):
+        packet = json.loads(kwargs["input"])
+        operation = packet["op"]
+        operations.append((operation, packet.get("opencode_session_id")))
+        if invalid_recovery and operation == "session_observe":
+            process = real_run(argv, **kwargs)
+            response = json.loads(process.stdout)
+            if failure == "invalid-absence":
+                response["admission_state"] = "absent"
+            del response["retained_admission_state"]
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(response).encode())
+        if operation != "session_create" or invalid_recovery or failure in {"in-process", "http-timeout"}:
+            return real_run(argv, **kwargs)
+        if failure == "after-dispatch":
+            process = real_run(argv, **kwargs)
+            sid = json.loads(process.stdout)["opencode_session_id"]
+            asyncio.run_coroutine_threadsafe(finish(sid), loop).result(timeout=10)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "lost-response":
+            process = real_run(argv, **kwargs)
+            assert json.loads(process.stdout) == {"session_timeout": "create"}
+            return subprocess.CompletedProcess(argv, 1, stdout=b"")
+        launch = {name: kwargs[name] for name in ("env", "cwd", "stdout", "stderr", "pass_fds")}
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, **launch) as process:
+            try:
+                process.stdin.write(kwargs["input"])
+                process.stdin.close()
+                assert select.select([process.stdout], [], [], SUBPROCESS_HANG_GUARD_SECONDS)[0]
+                assert process.stdout.readline() == b"checkpoint persisted\n"
+                path, = boundary.records.glob("*.json")
+                record = json.loads(path.read_text())
+                assert (record["admission_state"], record["input_id"]) == ("created", None)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(worker_exec.subprocess, "run", run)
+    backend = OpenCodeDaemonComputeBackend(client=boundary.client)
+    wait = AsyncMock(side_effect=AssertionError("never enter the build wait loop"))
+    monkeypatch.setattr(backend, "wait", wait)
+    spec = WorkSpec(41, 2, "", "main", "issue/41", "build", None, "", "opencode", 600,
+                    local_checkout=boundary.checkout, session_request=SessionRequest(
+                        "leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",)))
+    expected = SessionAdmissionError if invalid_recovery or failure == "after-dispatch" else SessionNotAdmittedError
+    with pytest.raises(expected) as raised:
+        await backend.wait(await backend.launch(spec), spec.timeout_s)
+    wait.assert_not_called()
+    if failure != "lost-response":
+        assert "timed out" in str(raised.value)
+    assert operations[:2] == [("session_create", None), ("session_observe", None)]
+    if invalid_recovery:
+        assert raised.value.uncertain and not raised.value.quiescent and raised.value.handle is None
+        assert len(operations) == 2
+        monkeypatch.setattr(worker_exec.subprocess, "run", real_run)
+        handle = await boundary.client.session_recover_admission(boundary.generation)
+        await backend.cancel(handle)
+        await backend.cleanup(handle)
+    else:
+        assert isinstance(raised.value, SessionNotAdmittedError) is (failure != "after-dispatch")
+        assert raised.value.quiescent
+        sid = raised.value.handle.identifier
+        assert operations[2:] == [("session_cancel", sid), ("session_release", sid)]
+        retired, = boundary.records.glob("*.retired.json")
+        record = json.loads(retired.read_text())
+        assert record["admission_state"] == ("admitted" if failure == "after-dispatch" else "created")
+        assert record["cancellation_state"] == "verified"
+    assert sum(route.endswith("/prompt") for _, route, _, _ in boundary.daemon.requests) == (
+        1 if failure == "after-dispatch" else 0)
+
+
+@pytest.mark.parametrize("scenario", [
+    "transient", "exhausted", "transport-lost", "missing", "mismatch", "reply-mismatch",
+    "invalid", "invalid-timeout", "wrong-operation-timeout", "invalid-transport", "invalid-admission",
+    "malformed-error", "invalid-error-fields", "extra-field",
+])
+async def test_session_observe_retries_only_helper_timeouts(session_boundary, monkeypatch, scenario):
+    from mimir_cultivate.worklink import compute
+    from mimir_cultivate.worklink.daemon_config import SESSION_HELPER_TIMEOUT_S
+
+    boundary = session_boundary
+    handle = compute.LaunchHandle("opencode_daemon", "ses_owned", opencode_session_id="ses_owned",
+                                  launch_generation=boundary.generation)
+    observed = []
+    cancellations = []
+    success = {"opencode_session_id": handle.identifier, "execution_state": "succeeded", "cancellation_state": "none"}
+    first_response = {
+        "transport-lost": {"transport_lost": True},
+        "reply-mismatch": {**success, "opencode_session_id": "ses_foreign"},
+        "invalid": {"opencode_session_id": handle.identifier, "cancellation_state": "none"},
+        "invalid-timeout": {"session_timeout": "helper", "extra": True},
+        "wrong-operation-timeout": {"session_timeout": "create"},
+        "invalid-transport": {"transport_lost": 1},
+        "invalid-admission": {**success, "execution_state": "not_admitted",
+                              "error_detail": {"type": "backend_error", "message": "fixture error"}},
+        "malformed-error": {**success, "error_detail": []},
+        "invalid-error-fields": {**success, "error_detail": {"type": 1, "message": "fixture error"}},
+        "extra-field": {**success, "transport_lost": True},
+    }
+
+    def run(argv, **kwargs):
+        packet = json.loads(kwargs["input"])
+        if packet["op"] == "session_cancel":
+            cancellations.append(packet["opencode_session_id"])
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"cancellation_state":"verified"}')
+        assert packet["op"] == "session_observe"
+        observed.append(kwargs["timeout"])
+        timeout_count = {"exhausted": 3, "transient": 1}.get(scenario, 0)
+        if len(observed) <= timeout_count:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if len(observed) == 1 and scenario in {"missing", "mismatch"}:
+            error_type = "FileNotFoundError" if scenario == "missing" else "ValueError"
+            return subprocess.CompletedProcess(argv, 1, stdout=json.dumps({"failure": {"class": error_type}}).encode())
+        reply = first_response.get(scenario, success) if len(observed) == 1 else success
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(reply).encode())
+
+    delays = []
+
+    async def backoff(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(worker_exec.subprocess, "run", run)
+    monkeypatch.setattr(compute, "asyncio", SimpleNamespace(
+        get_running_loop=asyncio.get_running_loop, timeout=asyncio.timeout, sleep=backoff))
+    backend = compute.OpenCodeDaemonComputeBackend(client=boundary.client)
+    result = await backend.wait(handle, 30)
+    if scenario in {"transient", "transport-lost"}:
+        assert result.exit_code == 0
+        assert result.session_outcome.execution_state == "succeeded"
+        assert delays == ([1] if scenario == "transient" else [0.1])
+        assert observed == [SESSION_HELPER_TIMEOUT_S] * 2
+    elif scenario == "exhausted":
+        assert result.exit_code == 1
+        assert result.session_error.type == "session_observe_helper_timeout"
+        assert "helper timed out under load; observation retries exhausted" in result.session_error.message
+        assert delays == [1, 2]
+        assert observed == [SESSION_HELPER_TIMEOUT_S] * 3
+    else:
+        assert result.exit_code == 1
+        assert not result.timed_out
+        assert result.session_outcome.execution_state == "incomplete"
+        assert result.session_error.type == "backend_error"
+        assert observed == [SESSION_HELPER_TIMEOUT_S]
+        assert delays == []
+    assert cancellations == ([] if result.exit_code == 0 else [handle.identifier])
 
 
 async def test_session_executor_lease_reaches_builder_environment(session_boundary, session_lease):

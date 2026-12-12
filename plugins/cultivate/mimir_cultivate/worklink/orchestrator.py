@@ -56,7 +56,7 @@ from .compute import (
 from .claims import (
     ChainlinkClaims, ClaimRecord, ClaimResult, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
     SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
-    WORKLINK_EPIC_LABEL, record_clean_park,
+    SESSION_NOT_ADMITTED_PREFIX, WORKLINK_EPIC_LABEL, record_clean_park,
     claim_records_from_comments,
 )
 from .control import operator_stop_requested
@@ -1655,6 +1655,7 @@ class WorklinkRunner:
             async def invoke_backend() -> ComputeResult:
                 nonlocal spec, retain_session, session_handle, builder_timeout
                 handle = None
+                observed = None
                 try:
                     try:
                         handle = await compute.launch(spec)
@@ -1715,14 +1716,8 @@ class WorklinkRunner:
                     )
                 finally:
                     if handle is not None:
-                        if retain_session:
-                            try:
-                                await compute.cancel(handle)
-                            except RuntimeError:
-                                terminal_release.retain_for_recovery = True
-                                raise
                         try:
-                            await compute.cleanup(handle)
+                            await _cleanup_leaf_compute(compute, handle, observed)
                         except RuntimeError:
                             retain_session = True
                             session_handle = handle
@@ -1800,10 +1795,12 @@ class WorklinkRunner:
                 incident_owner.bind(exc)
                 raise
             base_fetch_deferred = False
+            session_deferred = False
             failure_status = "failed"
             transition_applied = False
             transition_error = None
             from .compute import ComputeCleanupError
+            from .backends.base import SessionNotAdmittedError
             from .dispatch_failures import terminal_error
 
             if isinstance(exc, ComputeCleanupError):
@@ -1841,6 +1838,13 @@ class WorklinkRunner:
                     if base_fetch_deferred:
                         deferred_comment = candidate
                         failure_status = "refused"
+                elif isinstance(exc, SessionNotAdmittedError) and exc.quiescent:
+                    candidate = _session_admission_retry_marker(claims, issue.issue_id, record.attempt)
+                    if candidate is not None:
+                        claims._run("issue", "comment", str(issue.issue_id), candidate)
+                        deferred_comment = candidate
+                        session_deferred = True
+                        failure_status = "refused"
                 try:
                     incident_owner.record(
                         producer="leaf_exception",
@@ -1850,12 +1854,12 @@ class WorklinkRunner:
                         error=failure_error,
                         builder_timeout=builder_timeout,
                         exit_status=1,
-                        autonomous=autonomous,
+                        autonomous=autonomous or session_deferred,
                         preserved_ref=lease.branch if lease else None,
                         work_path=str(lease.path) if lease else None,
                         work_started=False if base_fetch_deferred else None,
                         failure_kind=(
-                            "base_fetch_transient"
+                            "session_not_admitted" if session_deferred else "base_fetch_transient"
                             if base_fetch_deferred and isinstance(exc, BaseFetchTransientError)
                             else "operator_required"
                         ),
@@ -1863,7 +1867,7 @@ class WorklinkRunner:
                 except OSError as write_exc:
                     incident_owner.bind(write_exc)
                     raise
-                if deferred_comment is not None:
+                if base_fetch_deferred:
                     # Persist credit before rearming/releasing. Relabelling alone
                     # cannot undo a claim charged by the history-based budget.
                     claims._run("issue", "comment", str(issue.issue_id), deferred_comment)
@@ -1871,7 +1875,7 @@ class WorklinkRunner:
                     issue.issue_id,
                     status=failure_status,
                     review_ready=False,
-                    attempt=None if base_fetch_deferred else record.budget_attempt or record.attempt,
+                    attempt=None if deferred_comment is not None else record.budget_attempt or record.attempt,
                     reason=None if base_fetch_deferred else preserve_reason,
                     check_leaf_incident=True,
                 )
@@ -2289,6 +2293,12 @@ class WorklinkRunner:
             compute_result = continuation_result
             raw = await backend.interpret(continuation_order, compute_result)
             spec = continuation_spec
+        # Only a pre-publication admission failure can schedule fresh dispatch.
+        # A CI repair on a published head belongs to the original attempt.
+        admission_retry_marker = (
+            _session_admission_retry_marker(claims, issue.issue_id, attempt)
+            if raw.backend_status == "session_not_admitted" else None
+        )
         builder_timeout = _builder_timeout(compute_result, started)
         if builder_timeout is not None:
             raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
@@ -2997,8 +3007,12 @@ class WorklinkRunner:
         terminal_release.retain_for_recovery = True
         incident_recorded = False
         quota_hold = False
+        session_deferred = False
         if transition_status == "failed":
             try:
+                if admission_retry_marker is not None:
+                    claims._run("issue", "comment", str(issue.issue_id), admission_retry_marker)
+                    session_deferred = True
                 quota_pool = _backend_quota_pool(backend)
                 quota_failure = quota_pool is not None and raw.backend_status == "quota_exhausted"
                 if quota_failure and type(raw.retry_after_ms) is int and 0 <= raw.retry_after_ms <= 8 * 86400 * 1000:
@@ -3015,13 +3029,14 @@ class WorklinkRunner:
                     attempt=attempt,
                     error=transition_reason or "Worklink run failed",
                     failure_kind=(
+                        "session_not_admitted" if session_deferred else
                         "quota_exhausted" if quota_failure else "tests_failed"
                         if "tests_failed" in validation.reasons
                         else "operator_required"
                     ),
                     quota_reset_at=reset_at,
                     exit_status=raw.exit_code if raw.exit_code != 0 else 1,
-                    autonomous=autonomous or quota_failure,
+                    autonomous=autonomous or quota_failure or session_deferred,
                     preserved_ref=lease.branch,
                     work_path=str(lease.path),
                     builder_timeout=builder_timeout,
@@ -3049,7 +3064,9 @@ class WorklinkRunner:
             except OSError as write_exc:
                 incident_owner.bind(write_exc)
                 raise
-            incident_recorded = autonomous or quota_hold
+            if session_deferred:
+                transition_status = "refused"
+            incident_recorded = autonomous or quota_hold or session_deferred
         if pr_url:
             # Execution is finished and publication evidence is durable. Retire
             # the worker pointer so startup orphan reconciliation cannot demote
@@ -3063,9 +3080,9 @@ class WorklinkRunner:
                     issue.issue_id,
                     status=transition_status,
                     review_ready=validation.review_ready,
-                    attempt=None if quota_hold else claim_record.budget_attempt or attempt,
+                    attempt=None if (quota_hold or session_deferred) else claim_record.budget_attempt or attempt,
                     reason=transition_reason,
-                    check_leaf_incident=transition_status in {"failed", "quota_hold"},
+                    check_leaf_incident=session_deferred or transition_status in {"failed", "quota_hold"},
                 )
             except Exception as exc:
                 transition_error = str(exc)
@@ -7438,6 +7455,25 @@ def run_worklink(
     return result
 
 
+def _session_admission_retry_marker(claims: ChainlinkClaims, issue_id: int, attempt: int) -> str | None:
+    history = claims._issue_comments(issue_id, strict=True)
+    # The attempt can have been reattached by a new controller. Bind credit
+    # to the original claim rather than the new waiter or its start time.
+    matching_claims = {
+        (claim.agent_id, claim.claimed_at)
+        for claim in claim_records_from_comments(history)
+        if (claim.issue_id, claim.attempt) == (issue_id, attempt)
+    }
+    if len(matching_claims) != 1:
+        return None
+    agent, claimed_at = matching_claims.pop()
+    deferred = ShutdownAbortRecord(issue_id, attempt, agent, claimed_at, datetime.now(UTC))
+    marker = SESSION_NOT_ADMITTED_PREFIX + deferred.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)
+    if claims.attempts_used([*history, marker]) >= claims.attempts_used(history):
+        return None
+    return marker
+
+
 def _record_run_failure(
     *,
     home: Path,
@@ -7457,7 +7493,9 @@ def _record_run_failure(
     builder_timeout: BuilderTimeout | None = None,
     lease_signature: str | None = None,
 ) -> dict[str, Any] | None:
-    from .dispatch_failures import dispatch_failure_state_dir, record_failure, record_lease_wait_backoff, terminal_error
+    from .dispatch_failures import (
+        INFRASTRUCTURE_DEFERRAL_KINDS, dispatch_failure_state_dir, record_failure, record_lease_wait_backoff, terminal_error,
+    )
 
     if operator_stop_requested(home, issue_id, attempt):
         return None
@@ -7472,6 +7510,7 @@ def _record_run_failure(
         issue_id=issue_id,
         attempt=attempt,
         attempt_consumed=(attempt is not None and work_started is not False
+                          and failure_kind not in INFRASTRUCTURE_DEFERRAL_KINDS
                           and failure_kind not in {"quota_exhausted", "lease_wait_timeout"}),
         failure_kind=failure_kind,
         exit_status=exit_status,
@@ -7885,6 +7924,10 @@ async def _cleanup_leaf_compute(
     except ComputeCleanupError as exc:
         if result is not None:
             exc.builder_timeout = result.builder_timeout
+            if result.session_error is not None and result.session_error.type in {
+                "session_not_admitted", "session_observe_helper_timeout",
+            }:
+                exc.args = (f"{exc}; {result.session_error.message}",)
         raise
 
 

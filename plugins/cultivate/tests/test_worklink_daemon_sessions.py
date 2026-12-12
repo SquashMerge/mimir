@@ -790,6 +790,85 @@ async def test_setup_http_401_keeps_created_identity_and_is_not_provider_auth(tm
         assert await controller.cancel(timeout_s=5)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_observe_never_admitted_leaf_after_grace(tmp_path, monkeypatch, cleanup_clock, legacy):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        async def timeout(*args):
+            raise TimeoutError("startup exceeded its deadline")
+
+        path = tmp_path / "controller.json"
+        monkeypatch.setattr(client, "set_environment", timeout)
+        with pytest.raises(TimeoutError, match="startup"):
+            await SessionController.create(
+                client, path, request=SessionRequest(
+                    "leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",),
+                ), issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+                environment={}, timeout_s=5400,
+            )
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        assert controller.record.admission_state == "created"
+        if legacy:
+            payload = json.loads(path.read_text())
+            del payload["created_at_ms"]
+            path.write_text(json.dumps(payload))
+            controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - 1 if not legacy else 0)
+        assert (await controller.observe()).execution_state == "pending"
+        cleanup_clock.jump(1 if not legacy else SESSION_ADMISSION_GRACE_MS / 1000)
+        # Each observation helper reopens the checkpoint.
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        requests_before = len(daemon.requests)
+        outcome = await controller.observe()
+        assert outcome.execution_state == "not_admitted"
+        assert outcome.error.type == "session_not_admitted"
+        assert "never admitted after 180.000s" in outcome.error.message
+        assert all(witness in outcome.error.message for witness in (
+            "admission_state=created", "execution_state=pending", "last_seq=0", "input_id=None",
+        ))
+        assert len(daemon.requests) == requests_before
+        assert not any(route.endswith("/prompt") for _, route, _, _ in daemon.requests)
+
+
+@pytest.mark.parametrize("case", ["admitted", "dispatching", "spawn", "stopped", "incomplete"])
+async def test_observe_grace_only_applies_to_fresh_pending_leaves(tmp_path, case):
+    import uuid
+
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        session = await client.create_session(directory=str(tmp_path), model={"providerID": "openai", "id": "fixture"},
+                                              permissions=[])
+        sid = session["data"]["id"]
+        now = int(time.time() * 1000)
+        controller = SessionController(client, tmp_path / "controller.json", ControllerRecord(
+            1, str(uuid.uuid4()), 2125, 1, "spawn" if case == "spawn" else "leaf", sid, "generation",
+            str(tmp_path), tmp_path.stat().st_dev, tmp_path.stat().st_ino, 0, 0, [],
+            "msg_queued" if case == "admitted" else None,
+            case if case in {"admitted", "dispatching"} else "created",
+            "incomplete" if case == "incomplete" else "pending",
+            case == "stopped", "verified" if case == "stopped" else "none", now + 60_000,
+            created_at_ms=now - SESSION_ADMISSION_GRACE_MS,
+        ))
+        assert (await controller.observe()).execution_state != "not_admitted"
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"created_at_ms": True}, "creation time"),
+    ({"created_at_ms": 0}, "creation time"),
+    ({"admission_state": "created"}, "inconsistent session controller state"),
+])
+async def test_invalid_admission_checkpoint_refuses_observation(tmp_path, changes, reason):
+    from dataclasses import replace
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        with pytest.raises(ValueError, match=reason):
+            replace(controller.record, **changes).validate()
+
+
 async def test_generation_and_inode_binding(tmp_path):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await create(client, tmp_path)
