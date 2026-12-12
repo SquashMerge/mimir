@@ -7,6 +7,7 @@ import errno
 import hashlib
 import io
 import os
+import re
 import stat
 import sys
 import time
@@ -20,7 +21,7 @@ import pytest
 from mimir_cultivate.worklink.backends.base import SessionRequest
 from mimir_cultivate.worklink.daemon_client import DaemonClientError, OpenCodeDaemonClient, ServerEvent
 from mimir_cultivate.worklink.daemon_sessions import ControllerRecord, SessionController, session_environment
-from tests.worklink_daemon_fixtures import FIXTURES, FakeOpenCodeDaemon, SyntheticFault, effective_permission
+from tests.worklink_daemon_fixtures import FIXTURES, FakeOpenCodeDaemon, SyntheticFault, cleanup_clock, effective_permission
 from tests.rmtree_fixtures import readonly_tree  # noqa: F401
 
 
@@ -610,6 +611,150 @@ async def test_queued_cancel_and_delivery_race(tmp_path, race):
         assert state.inbox == []
         assert not state.active
         assert controller.record.cancellation_state == "verified"
+
+
+@pytest.mark.parametrize(("timeout_s", "delay"), [(None, 30), (75, 55)])
+async def test_cancel_verifies_after_more_than_25_seconds(tmp_path, monkeypatch, cleanup_clock, timeout_s, delay):
+    from mimir_cultivate.worklink.daemon_config import SESSION_HELPER_TIMEOUT_S
+    from mimir_cultivate.worklink.daemon_sessions import (
+        CONTROLLER_LOCK_TIMEOUT_S, JOB_CLOSE_TIMEOUT_S, SESSION_CLEANUP_ATTEMPTS, SESSION_CLEANUP_HANG_GUARD_S,
+    )
+
+    assert (
+        CONTROLLER_LOCK_TIMEOUT_S + SESSION_CLEANUP_ATTEMPTS * (JOB_CLOSE_TIMEOUT_S + SESSION_CLEANUP_HANG_GUARD_S)
+        < SESSION_HELPER_TIMEOUT_S
+    )
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        controller._persist(deadline_at_ms=int((cleanup_clock.wall_time() + 180) * 1000))
+        sid = controller.record.opencode_session_id
+        interrupt = client.interrupt
+        calls = []
+
+        async def slow_interrupt(session_id):
+            calls.append(session_id)
+            await cleanup_clock.advance(delay)
+            return await interrupt(session_id)
+
+        monkeypatch.setattr(client, "interrupt", slow_interrupt)
+        options = {} if timeout_s is None else {"timeout_s": timeout_s}
+        assert await controller.cancel(**options)
+        assert calls == [sid]
+        assert not daemon.sessions[sid].active
+        assert controller.record.cancellation_state == "verified"
+        assert controller.record.cleanup_error is None
+
+
+@pytest.mark.parametrize("keep_hanging", [False, True])
+async def test_cancel_retries_a_timed_out_abort(tmp_path, monkeypatch, cleanup_clock, keep_hanging):
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        sid = controller.record.opencode_session_id
+        shell = daemon.start_shell(sid, str(tmp_path))
+        interrupt = client.interrupt
+        delete_shell = client.delete_shell
+        interrupts = []
+        shell_deletes = []
+
+        async def hanging_interrupt(session_id):
+            interrupts.append(session_id)
+            if keep_hanging or len(interrupts) == 1:
+                # The daemon is still running and generated another event
+                # while the abort was stuck. The retry must read it afresh.
+                daemon.activity(sid, cleanup_clock.wall_time() * 1000)
+                await cleanup_clock.advance(12)
+                pytest.fail("hung interrupt outlived the attempt timeout")
+            return await interrupt(session_id)
+
+        async def delete(shell_id, directory):
+            shell_deletes.append(shell_id)
+            if not keep_hanging and len(interrupts) == 1:
+                await delete_shell(shell_id, directory)
+
+        monkeypatch.setattr(client, "interrupt", hanging_interrupt)
+        monkeypatch.setattr(client, "delete_shell", delete)
+        assert await controller.cancel(timeout_s=10) is (not keep_hanging)
+        assert interrupts == [sid, sid]
+        assert shell_deletes == [shell, shell]
+
+        if keep_hanging:
+            assert daemon.sessions[sid].active and daemon.shells[shell]["status"] == "running"
+            persisted = json.loads(controller.path.read_text())
+            assert persisted["stop_requested"] and persisted["cancellation_state"] == "unverified"
+            error = controller.cancellation_error
+            assert isinstance(error, SessionOperationError)
+            assert error.operation == "opencode.interrupt" and error.error_type == "TimeoutError"
+            elapsed = re.search(r"exceeded after (\d+\.\d+)s \(attempt 2\)", error.message)
+            assert elapsed and float(elapsed[1]) >= 24
+            assert f"last observed running shells: 1 ({shell})" in error.message
+            assert "last observed event age: 24.000s" in error.message
+            assert error.message in persisted["cleanup_error"]
+        else:
+            assert not daemon.sessions[sid].active and daemon.shells[shell]["status"] == "killed"
+            assert controller.record.cancellation_state == "verified"
+            assert controller.cancellation_error is None
+
+
+@pytest.mark.parametrize(("remaining", "expected_attempts"), [(36, 2), (12, 1)])
+async def test_cancel_retry_cannot_run_past_remaining_session_deadline(
+    tmp_path, monkeypatch, cleanup_clock, remaining, expected_attempts,
+):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        controller._persist(deadline_at_ms=int((cleanup_clock.wall_time() + remaining) * 1000))
+        sid = controller.record.opencode_session_id
+        interrupts = []
+        close_calls = []
+        close_jobs = controller._close_session_jobs
+
+        async def close(timeout_s):
+            close_calls.append(timeout_s)
+            return await close_jobs(timeout_s)
+
+        async def interrupt(session_id):
+            interrupts.append(session_id)
+            # With 36 seconds left, the second attempt only gets what the
+            # first did not use. With 12 seconds left, there is no retry.
+            await cleanup_clock.advance(24 if len(interrupts) == 1 else 14)
+            pytest.fail("interrupt outlived the remaining cleanup budget")
+
+        monkeypatch.setattr(controller, "_close_session_jobs", close)
+        monkeypatch.setattr(client, "interrupt", interrupt)
+        assert not await controller.cancel(timeout_s=20)
+        assert interrupts == [sid] * expected_attempts
+        assert len(close_calls) == expected_attempts
+        assert daemon.sessions[sid].active and controller.record.cancellation_state == "unverified"
+
+
+@pytest.mark.parametrize("expires_during", ["job_close", "idle_witness"])
+async def test_cancel_checks_deadline_even_before_timer_delivery(tmp_path, monkeypatch, cleanup_clock, expires_during):
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        daemon.finish(controller.record.opencode_session_id)
+        controller._persist(deadline_at_ms=int((cleanup_clock.wall_time() + 15) * 1000))
+        close_jobs = controller._close_session_jobs
+        cancel_pass = controller._cancel_pass
+        passes = []
+
+        async def close(timeout_s):
+            result = await close_jobs(timeout_s)
+            if expires_during == "job_close":
+                cleanup_clock.jump(20)
+            return result
+
+        async def read_idle():
+            passes.append(True)
+            assert await cancel_pass()
+            cleanup_clock.jump(20)  # Cross the deadline synchronously as the last witness arrives.
+            return True
+
+        monkeypatch.setattr(controller, "_close_session_jobs", close)
+        monkeypatch.setattr(controller, "_cancel_pass", read_idle)
+        assert not await controller.cancel()
+        assert len(passes) == (1 if expires_during == "idle_witness" else 0)
+        assert controller.record.cancellation_state == "unverified"
 
 
 async def test_interrupt_false_retains_controller(tmp_path):
@@ -1504,7 +1649,8 @@ async def test_blocked_read_uses_remaining_budget_not_http_timeout(tmp_path, mon
     # Freeze the owned wall clock while fsync/HTTP setup runs. The remaining
     # 50ms is then enforced by asyncio's monotonic timeout at the blocked read,
     # not consumed by fixture setup or checkpoint I/O under xdist contention.
-    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: 1000.0))
+    clock = [1000.0]
+    monkeypatch.setattr(daemon_sessions, "time", SimpleNamespace(time=lambda: clock[0]))
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await create(client, tmp_path)
         entered = asyncio.Event()
@@ -1518,7 +1664,10 @@ async def test_blocked_read_uses_remaining_budget_not_http_timeout(tmp_path, mon
         async def blocked(*args, **kwargs):
             if not controller._cancelling:
                 entered.set()
-                await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    clock[0] += 1  # The cancellation follows expiry, even on the frozen wall clock.
             return await original(*args, **kwargs)
         monkeypatch.setattr(client, "messages", blocked)
         task = asyncio.create_task(controller.observe())
@@ -2323,14 +2472,14 @@ async def test_release_session_attests_after_daemon_failure(
             monkeypatch.setattr(SessionController, "cancel", lambda self: cancel(self, timeout_s=0.5))
 
         async def fail(*args):
-            await interrupt(*args)
             if fault == "timeout":
                 await asyncio.Event().wait()
+            await interrupt(*args)
             raise RuntimeError(f"daemon client failed: {fixture.session.daemon.password}")
 
         monkeypatch.setattr(OpenCodeDaemonClient, "interrupt", fail)
         expected = {"operation": "opencode.interrupt", "error_type": "TimeoutError" if fault == "timeout" else "RuntimeError",
-                    "message": "cancellation deadline exceeded" if fault == "timeout" else "daemon client failed: <redacted>"}
+                    "message": "daemon client failed: <redacted>"}
     # Retry after the claim release fails: the retired record must still carry
     # the original daemon failure, without re-contacting a recovered daemon.
     fixture.release_failures = 1
@@ -2342,7 +2491,12 @@ async def test_release_session_attests_after_daemon_failure(
     assert not fixture.state_path.exists() and not fixture.lock_present
     assert fixture.current_incident() == fixture.incident
     assert (fixture.session.checkout / "work").read_text() == "preserve checkout"
-    assert json.loads(fixture.session.retired.read_text())["release_attestation"] == expected
+    attestation = json.loads(fixture.session.retired.read_text())["release_attestation"]
+    if fault == "timeout":
+        assert attestation["message"].startswith("cancellation deadline exceeded after ")
+        assert "(attempt 2)" in attestation["message"]
+        expected["message"] = attestation["message"]
+    assert attestation == expected
     assert fixture.events()[-1]["release_method"] == "operator_attestation"
     assert fixture.events()[-1]["daemon_error"] == expected
 
@@ -2523,15 +2677,16 @@ async def test_builder_deadline_relay_close_without_reply(tmp_path, job_relay_wi
         sid = controller.record.opencode_session_id
         finished = job_relay_witness.install(controller.path, sid)
 
-        async def lost_close(reference, op):
-            assert op == "close"
+        async def lost_close(path, session, *, close):
+            assert (path, session, close) == (controller.path, sid, True)
             # At expiry the lifetime host can exit and write closure while a
             # caller that missed its response is still waiting for the listener.
-            atomic_json(finished, {"closed": True}, uid=os.geteuid(), gid=os.getegid(), mode=0o600)
-            job_relay_witness.exit()
+            if not finished.exists():
+                atomic_json(finished, {"closed": True}, uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+                job_relay_witness.exit()
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(jobs, "_rpc", lost_close)
+        monkeypatch.setattr(jobs, "session_jobs", lost_close)
         cancel = controller.cancel
         monkeypatch.setattr(controller, "cancel", lambda: cancel(timeout_s=1))
         clock[0] += 61
@@ -2551,9 +2706,9 @@ async def test_builder_cleanup_timeout_reproduces_with_old_ordering(
                              "if True:")
         reproduce = test_builder_deadline_does_not_need_log_watermark_to_interrupt(tmp_path, monkeypatch)
     else:
-        mutate_session_guard(monkeypatch, SessionController, "cancel",
-                             "except (OSError, RuntimeError, ValueError):\n                pass",
-                             "except TimeoutError:\n                raise")
+        mutate_session_guard(monkeypatch, SessionController, "_close_session_jobs",
+                             "except (OSError, RuntimeError, ValueError):\n        pass",
+                             "except TimeoutError:\n        raise")
         reproduce = test_builder_deadline_relay_close_without_reply(tmp_path, job_relay_witness, monkeypatch)
     with pytest.raises(AssertionError, match="assert not True"):
         await reproduce

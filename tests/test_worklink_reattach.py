@@ -571,10 +571,11 @@ async def test_cancel_trace_distinguishes_budget_exhaustion_from_protocol_refusa
             patch.setattr(controller, "_inbox", blocked_inbox)
             assert not await asyncio.wait_for(
                 _cancel_with_trace(controller, fixture.daemon, traces, timeout_s=0.5), 3)
-        assert traces[1]["diagnostic"] == {
-            "operation": "opencode.inbox", "error_type": "TimeoutError",
-            "message": "cancellation deadline exceeded",
-        }, traces
+        diagnostic = traces[1]["diagnostic"]
+        assert diagnostic["operation"] == "opencode.inbox", traces
+        assert diagnostic["error_type"] == "TimeoutError", traces
+        assert diagnostic["message"].startswith("cancellation deadline exceeded after "), traces
+        assert "(attempt 2)" in diagnostic["message"], traces
         assert not traces[1]["active"] and not traces[1]["pending"], traces
         assert traces[1]["cancellation"] == "unverified", traces
     assert await _cancel_with_trace(controller, fixture.daemon, traces)
