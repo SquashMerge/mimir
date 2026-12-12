@@ -1,4 +1,4 @@
-"""Per-issue checkout lifecycle for Worklink."""
+"""Issue and PR checkout lifecycle for Worklink."""
 
 from __future__ import annotations
 
@@ -52,6 +52,10 @@ _BASE_FETCH_PERMANENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _BASE_FETCH_STALE_LOCK_SECONDS = 10 * 60
+_EXACT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_REPOSITORY_SLUG = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+PR_REMEDIATION_EVIDENCE_DIR = ".worklink-remediation-evidence"
 BASE_PERMISSIONS_REMEDIATION = (
     '(cd "$WORKLINK_REPO" && { printf \'.\\0\'; git ls-files -z; '
     'git ls-tree -r -d -z --name-only HEAD; find .git -print0; } | '
@@ -104,6 +108,197 @@ class CheckoutLease:
     isolated_checkout: bool = False
     worker_authorized: bool = False
     authorization: Any | None = None
+
+
+@dataclass(frozen=True)
+class ExactPRCheckout(CheckoutLease):
+    """A path-addressed checkout; issue_id/attempt are executor correlations."""
+
+    repo_slug: str = ""
+    tree_oid: str = ""
+    device: int = 0
+    inode: int = 0
+
+    def open(self) -> int:
+        """Return an owned FD for the original worker-eligible directory."""
+        identities = get_identities()
+        root = worklink_checkout_root()
+        fd = _open_issued_checkout(root, self.path.relative_to(root))
+        try:
+            observed = os.fstat(fd)
+            if (
+                (observed.st_dev, observed.st_ino) != (self.device, self.inode)
+                or (observed.st_uid, observed.st_gid) != (identities.mimir_uid, identities.worklink_gid)
+                or stat.S_IMODE(observed.st_mode) != 0o2770
+            ):
+                raise RuntimeError("exact PR checkout identity, ownership or mode changed")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def verify(self) -> None:
+        """Check the fresh checkout's branch, OID/tree and clean Git status.
+
+        After worker execution, the controller must observe evidence with its
+        own Git metadata; this is not an attestation of worker-writable state.
+        """
+        fd = self.open()
+        try:
+            _verify_exact_pr_tree(self.path, self.branch, self.local_base, self.tree_oid)
+        finally:
+            os.close(fd)
+
+
+def canonical_pr_repository(repo_slug: str) -> str:
+    if not isinstance(repo_slug, str) or len(repo_slug) > 255 or not repo_slug.isascii():
+        raise ValueError("invalid PR repository slug")
+    slug = repo_slug.lower()
+    if not _REPOSITORY_SLUG.fullmatch(slug) or any(part in {".", ".."} for part in slug.split("/")):
+        raise ValueError("invalid PR repository slug")
+    return slug
+
+
+def _exact_git(path: Path, *args: str) -> str:
+    # Do not inherit a checkout override, object alternates, hooks, or remote
+    # configuration when materializing a controller-verified object.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+               GIT_ALLOW_PROTOCOL="file")
+    result = subprocess.run(
+        ["git", "--no-pager", "-C", str(path), "-c", "core.hooksPath=/dev/null",
+         "-c", "core.fsmonitor=false", *args],
+        env=env, capture_output=True, text=True, errors="surrogateescape", check=False,
+    )
+    if result.returncode != 0:
+        detail = redact_text(result.stderr.strip())[:1024]
+        raise RuntimeError(f"exact PR checkout: git {args[0]} failed: {detail}")
+    return result.stdout
+
+
+def _verify_exact_pr_tree(path: Path, branch: str, oid: str, tree: str) -> None:
+    observed = _exact_git(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if observed != oid:
+        raise RuntimeError("exact PR checkout HEAD does not match the expected commit")
+    if _exact_git(path, "rev-parse", "--verify", "HEAD^{tree}").strip() != tree:
+        raise RuntimeError("exact PR checkout tree does not match the expected tree")
+    if _exact_git(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}":
+        raise RuntimeError("exact PR checkout branch changed")
+    if _exact_git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise RuntimeError("exact PR checkout is not clean")
+
+
+def create_pr_gate_checkout(
+    source: Path, *, repo_slug: str, pr_number: int, gate_sequence: int,
+    candidate_oid: str, candidate_tree: str,
+) -> ExactPRCheckout:
+    """Materialize a finalized local candidate, without needing a remote ref.
+
+    The caller owns the protected sequence, candidate verification and checkout
+    retirement. ``source`` is a controller-owned local Git repository (bare is OK).
+    """
+    if not isinstance(candidate_tree, str) or not _EXACT_OID.fullmatch(candidate_tree):
+        raise ValueError("expected a full candidate tree ID")
+    return _create_exact_pr_checkout(
+        source, repo_slug=repo_slug, pr_number=pr_number, sequence=gate_sequence,
+        oid=candidate_oid, expected_tree=candidate_tree, branch="worklink/pr-gate",
+        namespace="pr-gate",
+    )
+
+
+def create_pr_remediation_checkout(
+    source: Path, *, repo_slug: str, pr_number: int, launch_sequence: int,
+    reviewed_head: str, head_ref: str, identity_repo: Path | None = None,
+) -> ExactPRCheckout:
+    """Make a fresh builder checkout from the controller's verified reviewed object."""
+    if not isinstance(head_ref, str) or not head_ref.startswith("refs/heads/"):
+        raise ValueError("expected a full PR head ref")
+    return _create_exact_pr_checkout(
+        source, repo_slug=repo_slug, pr_number=pr_number, sequence=launch_sequence,
+        oid=reviewed_head, expected_tree=None, branch=head_ref.removeprefix("refs/heads/"),
+        namespace="pr-remediation", identity_repo=identity_repo or source,
+    )
+
+
+def _create_exact_pr_checkout(
+    source: Path, *, repo_slug: str, pr_number: int, sequence: int, oid: str,
+    expected_tree: str | None, branch: str, namespace: str, identity_repo: Path | None = None,
+) -> ExactPRCheckout:
+    if any(type(value) is not int or not 0 < value < 2**63 for value in (pr_number, sequence)):
+        raise ValueError("PR and checkout sequence must be positive integers")
+    if not isinstance(oid, str) or not _EXACT_OID.fullmatch(oid):
+        raise ValueError("expected full Git object IDs")
+    source = source.resolve(strict=True)
+    _assert_base_separate_from_controller(source)
+    if not branch or branch.startswith("-"):
+        raise ValueError("invalid PR checkout branch")
+    _exact_git(source, "check-ref-format", f"refs/heads/{branch}")
+    slug = canonical_pr_repository(repo_slug)
+    digest = hashlib.sha256(slug.encode("ascii")).hexdigest()
+    root = worklink_checkout_root()
+    path = root / f"{namespace}-{digest}" / f"{pr_number}-{sequence}"
+    if path.is_relative_to(source):
+        raise ValueError("exact PR checkout cannot be inside its source repository")
+    identities = get_identities()
+    try:
+        root.mkdir(mode=0o755, parents=True)
+    except FileExistsError:
+        pass
+    else:
+        root.chmod(0o755)
+    path.parent.mkdir(mode=0o755, exist_ok=True)
+    parent_fd = _open_issued_checkout(root, path.parent.relative_to(root))
+    try:
+        parent = os.fstat(parent_fd)
+        if parent.st_uid not in {os.geteuid(), identities.mimir_uid} or parent.st_mode & 0o022:
+            raise RuntimeError("exact PR checkout namespace is not controller-owned")
+        if not parent.st_mode & 0o001:
+            os.fchmod(parent_fd, 0o711)  # Traverse even under a private controller umask.
+        os.mkdir(path.name, mode=0o700, dir_fd=parent_fd)
+        try:
+            fd = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+            try:
+                # Local upload-pack transfers the exact reachable object graph
+                # even from a private object store with alternates. A local
+                # hardlink clone could retain those dependencies or copy config.
+                _exact_git(path, "init", "--quiet", "--template=",
+                           f"--object-format={'sha1' if len(oid) == 40 else 'sha256'}")
+                _exact_git(path, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                           "--no-auto-maintenance", "--", str(source), oid)
+                _exact_git(path, "checkout", "--quiet", "--no-track", "-b", branch, oid)
+                tree = _exact_git(path, "rev-parse", "--verify", "HEAD^{tree}").strip()
+                _verify_exact_pr_tree(path, branch, oid, expected_tree if expected_tree is not None else tree)
+                if (_exact_git(path, "rev-parse", "--show-toplevel").rstrip("\n") != str(path)
+                        or _exact_git(path, "rev-parse", "--absolute-git-dir").rstrip("\n") != str(path / ".git")
+                        or (path / ".git/objects/info/alternates").exists()):
+                    raise RuntimeError("exact PR checkout is not self-contained")
+                if identity_repo is not None:
+                    if _exact_git(path, "ls-files", "-z", "--", PR_REMEDIATION_EVIDENCE_DIR):
+                        raise RuntimeError("tracked path collides with reserved PR remediation evidence")
+                    # Avoid incidental staging by ordinary Git (e.g. git add .).
+                    # Publication still must reject any force-added evidence.
+                    info = path / ".git/info"
+                    info.mkdir(exist_ok=True)
+                    (info / "exclude").write_text(f"/{PR_REMEDIATION_EVIDENCE_DIR}\n", encoding="utf-8")
+                    _configure_build_identity(
+                        identity_repo, path, runner=_default_runner,
+                        write_config=lambda key, value: _exact_git(path, "config", key, value),
+                    )
+                value = os.fstat(fd)
+                _normalize_checkout_fd(fd, owner_uid=identities.mimir_uid, group_gid=identities.worklink_gid)
+            finally:
+                os.close(fd)
+        except BaseException:
+            shutil.rmtree(path.name, dir_fd=parent_fd)
+            raise
+    finally:
+        os.close(parent_fd)
+    return ExactPRCheckout(
+        issue_id=pr_number, attempt=sequence, repo=source, path=path, branch=branch,
+        base_ref=oid, local_base=oid, isolated_checkout=True, repo_slug=slug, tree_oid=tree,
+        device=value.st_dev, inode=value.st_ino,
+    )
 
 
 def create_worktree(
@@ -551,6 +746,7 @@ def _configure_build_identity(
     *,
     runner: Runner,
     event_logger: EventLogger | None = None,
+    write_config: Callable[[str, str], str] | None = None,
 ) -> tuple[str, str]:
     """Give the attempt checkout its own committer identity, in LOCAL config.
 
@@ -576,6 +772,9 @@ def _configure_build_identity(
         raise ValueError("build_identity_unconfigured")
     inherited = len(resolved) == 2
     for key, value in (("user.name", name), ("user.email", email)):
+        if write_config is not None:
+            write_config(key, value)
+            continue
         applied = runner(["git", "-C", str(path), "config", key, value])
         if applied.returncode != 0:
             raise RuntimeError(

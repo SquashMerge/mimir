@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import errno
+import hashlib
 import inspect
 import json
 import multiprocessing
@@ -27,6 +28,7 @@ from mimir_cultivate.worklink.checkout import (
     _assert_self_contained_checkout,
     cleanup_checkout,
     create_isolated_checkout,
+    create_pr_gate_checkout,
     create_worktree,
     prune_attempt_checkouts,
 )
@@ -256,6 +258,119 @@ def _repo_with_main(tmp_path: Path) -> Path:
     for entry in [repo, *repo.rglob("*")]:
         entry.chmod(entry.stat().st_mode & ~0o022)
     return repo
+
+
+def test_pr_remediation_gate_allocates_exact_finalized_local_candidate(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import worker_exec
+    from mimir_cultivate.worklink.identities import WorklinkIdentities
+
+    identities = WorklinkIdentities(os.geteuid(), checkout_module.get_identities().worklink_uid, os.getegid())
+    monkeypatch.setattr(checkout_module, "get_identities", lambda: identities)
+    monkeypatch.setattr(worker_exec, "get_identities", lambda: identities)
+    repo = _repo_with_main(tmp_path)
+    (repo / "shared.txt").write_text("finalized locally\n")
+    _git(repo, "commit", "-qam", "local candidate")
+    oid, tree = (_git(repo, "rev-parse", ref) for ref in ("HEAD", "HEAD^{tree}"))
+    _git(repo, "reset", "--hard", "origin/main")
+    assert subprocess.run(
+        ["git", "-C", str(tmp_path / "origin.git"), "cat-file", "-e", oid], capture_output=True,
+    ).returncode != 0
+
+    lease = create_pr_gate_checkout(
+        repo, repo_slug="Acme/Widget", pr_number=85, gate_sequence=6,
+        candidate_oid=oid, candidate_tree=tree,
+    )
+    root = tmp_path / ".worklink"
+    namespace = "pr-gate-" + hashlib.sha256(b"acme/widget").hexdigest()
+    assert lease.path == root / namespace / "85-6"
+    assert (lease.issue_id, lease.attempt) == (85, 6)
+    observed = lease.path.stat()
+    assert (observed.st_uid, observed.st_gid) == (identities.mimir_uid, identities.worklink_gid)
+    assert stat.S_IMODE(observed.st_mode) == 0o2770
+    request = {"path": str(lease.path), "issue": 85, "attempt": 6, "run_uid": identities.worklink_uid}
+    fd = worker_exec._open_path_checkout(request)
+    os.close(fd)
+    with pytest.raises(RuntimeError, match="shape"):
+        worker_exec._open_path_checkout({**request, "attempt": 7})
+    assert _git(lease.path, "rev-parse", "HEAD") == oid
+    assert _git(lease.path, "rev-parse", "HEAD^{tree}") == tree
+    assert _git(lease.path, "status", "--porcelain") == ""
+    assert (lease.path / ".git").is_dir()
+    assert not (lease.path / ".git/objects/info/alternates").exists()
+
+    ordinary = create_isolated_checkout(repo, issue_id=85, attempt=6)
+    assert ordinary.path == root / repo.name / "85-6"
+    assert ordinary.branch == "issue/85-a6"
+    assert ordinary.base_ref == "main"
+    assert ordinary.local_base == _git(repo, "rev-parse", "main")
+    shutil.rmtree(repo)
+    lease.verify()
+    assert (lease.path / "shared.txt").read_text() == "finalized locally\n"
+
+
+def test_pr_remediation_gate_refuses_wrong_tree_and_never_reuses_path(tmp_path, monkeypatch):
+    identities = SimpleNamespace(mimir_uid=os.geteuid(), worklink_gid=os.getegid())
+    monkeypatch.setattr(checkout_module, "get_identities", lambda: identities)
+    repo = _repo_with_main(tmp_path)
+    oid, tree = (_git(repo, "rev-parse", ref) for ref in ("HEAD", "HEAD^{tree}"))
+    args = dict(repo_slug="acme/widget", pr_number=85, gate_sequence=6, candidate_oid=oid)
+    with pytest.raises(RuntimeError, match="tree does not match"):
+        create_pr_gate_checkout(repo, candidate_tree=oid, **args)
+    lease = create_pr_gate_checkout(repo, candidate_tree=tree, **args)
+    with pytest.raises(FileExistsError):
+        create_pr_gate_checkout(repo, candidate_tree=tree, **args)
+    lease.verify()
+    with pytest.raises(ValueError, match="positive"):
+        create_pr_gate_checkout(repo, candidate_tree=tree, **{**args, "gate_sequence": 0})
+
+
+def test_pr_remediation_evidence_collision_and_no_follow_cleanup(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
+    from mimir_cultivate.worklink.compute import (
+        PRRemediationCI, PRRemediationOrder, cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf,
+    )
+
+    identities = SimpleNamespace(mimir_uid=os.geteuid(), worklink_gid=os.getegid())
+    monkeypatch.setattr(checkout_module, "get_identities", lambda: identities)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-5")
+    repo = _repo_with_main(tmp_path)
+    reviewed = _git(repo, "rev-parse", "HEAD")
+    reserved = checkout_module.PR_REMEDIATION_EVIDENCE_DIR
+    protected = tmp_path / "outside"
+    protected.mkdir()
+    outside_log = protected / "5-6.log"
+    outside_log.write_text("outside sentinel")
+    (repo / reserved).symlink_to(protected)
+    _git(repo, "add", reserved)
+    _git(repo, "commit", "-qm", "PR tracks the reserved path")
+    collision = _git(repo, "rev-parse", "HEAD")
+    args = dict(repo_slug="acme/widget", pr_number=31, launch_sequence=2, head_ref="refs/heads/fix")
+    with pytest.raises(RuntimeError, match="tracked path collides"):
+        checkout_module.create_pr_remediation_checkout(repo, reviewed_head=collision, **args)
+    lease = checkout_module.create_pr_remediation_checkout(repo, reviewed_head=reviewed, **args)
+    order = PRRemediationOrder(
+        "order-1", "acme/widget", 31, "author", "acme/widget", args["head_ref"], reviewed,
+        "acme/widget", "refs/heads/main", reviewed, "bot_author", "Fix the regression.",
+        ci=(PRRemediationCI("acme/widget", reviewed, 4, 5, 6, "available", "test failure"),),
+    )
+    destination = lease.path / reserved
+    destination.symlink_to(protected)
+    backend = OpenCodeBackend()
+    with pytest.raises(FileExistsError):
+        prepare_pr_remediation_leaf(order, lease, backend=backend, home=tmp_path, timeout_s=30)
+    assert destination.is_symlink() and outside_log.read_text() == "outside sentinel"
+    cleanup_pr_remediation_evidence(lease)
+    assert not destination.is_symlink()
+
+    prepare_pr_remediation_leaf(order, lease, backend=backend, home=tmp_path, timeout_s=30)
+    projected = destination / "5-6.log"
+    assert stat.S_ISREG(projected.lstat().st_mode) and projected.read_text() == "test failure"
+    _git(lease.path, "add", ".")
+    assert _git(lease.path, "ls-files", "--", reserved) == ""
+    (destination / "worker-link").symlink_to(protected, target_is_directory=True)
+    cleanup_pr_remediation_evidence(lease)
+    cleanup_pr_remediation_evidence(lease)  # Idempotent after retirement.
+    assert not destination.exists() and outside_log.read_text() == "outside sentinel"
 
 
 def _base_refusal(repo: Path) -> tuple[str, dict[str, object]]:
