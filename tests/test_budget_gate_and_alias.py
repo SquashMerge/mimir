@@ -3117,31 +3117,37 @@ async def test_forked_task_uses_auth_context_ifc_labels_when_contextvar_is_unset
 
 @pytest.mark.asyncio
 async def test_forked_task_blocks_incompatible_egress_from_auth_context_labels():
-    mw = BudgetGateMiddleware()
-    auth = AuthContext(
-        principal="slack-U1",
-        canonical_principal="user-1",
-        roles=(),
-        event_ingress=None,
-        trigger="user_message",
-        channel_id="ch-1",
-        interactivity=None,
-        enforcement_enabled=True,
-        ifc_labels=_ifc_labels(sources=frozenset({"ch-private"})),
-    )
-    handler_calls: list[ToolCallRequest] = []
+    def request() -> ToolCallRequest:
+        # Each path gets fresh IFC state and no active turn context.
+        auth = AuthContext(
+            principal="slack-U1",
+            canonical_principal="user-1",
+            roles=(),
+            event_ingress=None,
+            trigger="user_message",
+            channel_id="ch-1",
+            interactivity=None,
+            enforcement_enabled=True,
+            ifc_labels=_ifc_labels(sources=frozenset({"ch-private"})),
+        )
+        return _make_request("send_message", "ifc-block", auth)
 
-    async def handler(req: ToolCallRequest) -> ToolMessage:
-        handler_calls.append(req)
-        return ToolMessage(content="should not run", tool_call_id=req.tool_call["id"])
+    def handler(_request: ToolCallRequest) -> ToolMessage:
+        pytest.fail("IFC policy refusal dispatched the tool")
 
-    out = await mw.awrap_tool_call(
-        _make_request("send_message", "ifc-block", auth), handler,
-    )
+    async def async_handler(tool_request: ToolCallRequest) -> ToolMessage:
+        return handler(tool_request)
 
-    assert out.status == "error"
-    assert "ifc_label_blocked:same_channel" in str(out.content)
-    assert handler_calls == []
+    sync_result = BudgetGateMiddleware().wrap_tool_call(request(), handler)
+    async_result = await BudgetGateMiddleware().awrap_tool_call(request(), async_handler)
+
+    for result in (sync_result, async_result):
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.id is None
+        assert result.tool_call_id == "ifc-block"
+        assert "ifc_label_blocked:same_channel" in str(result.content)
+    assert async_result.model_dump(mode="json") == sync_result.model_dump(mode="json")
 
 
 @pytest.mark.asyncio
