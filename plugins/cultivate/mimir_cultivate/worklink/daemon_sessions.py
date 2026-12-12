@@ -56,7 +56,7 @@ def _structured_error(value: object) -> dict:
     return value
 
 
-# ``Session.Inbox.Info`` in the OpenCode 2.4.3 schema is still these four
+# ``Session.Inbox.Info`` in the OpenCode 2.5.1 schema is still these four
 # items, all with one envelope. Only ``user`` is input Worklink owns; the daemon
 # enqueues the others itself (a finished background shell queues ``synthetic``
 # to resume the session), and each means the session still has work to admit.
@@ -486,7 +486,7 @@ class SessionController:
     async def _read_log(self, *, baseline: bool = False) -> None:
         """Advance the durable sequence watermark; never a source of execution state.
 
-        OpenCode 2.4.3's credential-free queued-input probe still returns only its ``log.synced``
+        OpenCode 2.5.1's credential-free queued-input probe still returns only its ``log.synced``
         watermark. The historical 2.2.7 live-provider capture also omitted every
         ``session.execution.*`` event on follow and replay (see
         ``tests/fixtures/worklink/opencode_2_2_7/session-lifecycle.json``). Execution

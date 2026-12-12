@@ -360,11 +360,11 @@ async def test_wrong_password_has_no_payload_in_error(stores):
 
 
 def test_pinned_auth_export_import_contract():
-    root = FIXTURES / "opencode_2_4_3"
+    root = FIXTURES / "opencode_2_5_1"
     # Exported value shape is unchanged; historical export remains labelled.
     exported = json.loads((FIXTURES / "opencode_2_3_0/auth-export.json").read_text())
     result = json.loads((root / "auth-import-result.json").read_text())
-    assert result == {"version": "2.4.3", "unauthenticated": 401, "import_stdout": "",
+    assert result == {"version": "2.5.1", "unauthenticated": 401, "import_stdout": "",
                       "create_status": 200, "replacement_method": "chatgpt-headless",
                       "replacement_status": 200, "remove_status": 204, "active_method_id": None}
     for entry in exported:

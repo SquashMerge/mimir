@@ -1,0 +1,91 @@
+{
+  "binary_version": "2.5.1",
+  "config_plugins": [
+    {
+      "package": "opencode2-feature-factory@0.15.1"
+    },
+    {
+      "package": "@devtheops/opencode-plugin-otel@2.1.0",
+      "options": {
+        "enabled": false
+      }
+    }
+  ],
+  "package": {
+    "name": "opencode2-feature-factory",
+    "version": "0.15.1",
+    "engines": {
+      "node": ">=22"
+    },
+    "dependencies": {
+      "feature-factory": "0.15.1"
+    },
+    "peerDependencies": {
+      "solid-js": "^1.9.0",
+      "@opentui/solid": ">=0.5.17"
+    }
+  },
+  "active": {
+    "devtheops.otel": "@devtheops/opencode-plugin-otel@2.1.0",
+    "feature-factory": "opencode2-feature-factory@0.15.1"
+  },
+  "agents": [
+    "backend-builder",
+    "build",
+    "codebase-researcher",
+    "compaction",
+    "design-interpreter",
+    "explore",
+    "feature-factory",
+    "frontend-builder",
+    "general",
+    "implementation-validator",
+    "plan",
+    "run-orchestrator",
+    "spec-writer",
+    "story-writer",
+    "summary",
+    "test-verifier",
+    "title",
+    "work-decomposer",
+    "work-reviewer"
+  ],
+  "skills": [
+    "browser",
+    "feature",
+    "opencode",
+    "report"
+  ],
+  "commands": [
+    "automation",
+    "feature",
+    "goal",
+    "init",
+    "review"
+  ],
+  "mcp_servers": [],
+  "server_awaited": true,
+  "server_exit": 143,
+  "strict_policy": [
+    {
+      "action": "plugin.use",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "opencode2-feature-factory",
+      "effect": "allow"
+    },
+    {
+      "action": "plugin.use",
+      "resource": "@devtheops/opencode-plugin-otel",
+      "effect": "allow"
+    }
+  ],
+  "strict_active": {
+    "devtheops.otel": "@devtheops/opencode-plugin-otel@2.1.0",
+    "feature-factory": "opencode2-feature-factory@0.15.1"
+  },
+  "strict_server_awaited": true
+}

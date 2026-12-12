@@ -95,8 +95,8 @@ value in argv. Setup stores only `CLAUDE_CODE_OAUTH_TOKEN` in mode-0600
 model is `claude-code:sonnet:low`; local embeddings need no API key.
 
 This route installs the official Claude CLI **2.1.326** and
-`claude-code-feature-factory` **0.15.0** under `/opt/mimir-claude`, using that
-plugin's vendored factory **0.15.0** for every epic control. Worklink YAML selects
+`claude-code-feature-factory` **0.15.1** under `/opt/mimir-claude`, using that
+plugin's vendored factory **0.15.1** for every epic control. Worklink YAML selects
 `claude_code` and `feature_factory.host: claude_code`. Leaves use restricted,
 contained subprocesses; factory drivers use the plugin's upstream tool policy
 in a contained foreground subprocess. There is no OpenCode daemon, telemetry
@@ -143,7 +143,7 @@ tokens are single-use, and sharing one login across deployments can revoke
 the entire token family. Log in separately for **each** deployment. This is the
 agent's login: the controller also seeds the Worklink daemon's credential store.
 
-On legacy routes, Worklink uses a separate OpenCode 2.4.3 daemon, supervised by the
+On legacy routes, Worklink uses a separate OpenCode 2.5.1 daemon, supervised by the
 `worklink-opencode` s6 longrun as `worklink` (uid 1002). Setup starts the container
 and waits at most 60 seconds for local daemon readiness. The Mimir workload is
 gated, but the daemon remains available when login is missing. As `mimir`, the

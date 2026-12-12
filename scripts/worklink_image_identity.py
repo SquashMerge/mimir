@@ -309,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
             sessions[sid] = {'info': info, 'kind': kind, 'messages': [], 'events': []}
             return self.send({'data': info})
         if path == '/api/shell' and self.command == 'GET':
-            # Use the 2.4.3 shell-list contract; the fixed proof
+            # Use the 2.5.1 shell-list contract; the fixed proof
             # payloads run in the foreground, so none is ever still running.
             return self.send({'location': {'directory': '/'}, 'data': []})
         parts = path.split('/')

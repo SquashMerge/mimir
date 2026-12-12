@@ -12,10 +12,11 @@ from mimir_cultivate.worklink import daemon_sessions
 from mimir_cultivate.worklink.worker_client import WorkerClient
 from mimir_cultivate.worklink.backends.base import SessionAdmissionError
 from mimir_cultivate.worklink.backends.feature_factory import FACTORY_VERSION, parse_factory_status
+from mimir_cultivate.worklink.daemon_config import daemon_configuration, resolve_daemon_credentials
 from mimir_cultivate.worklink.factory_control_output import _status_projection
 from mimir_cultivate.worklink.tool_pins import OPENCODE_VERSION
 
-ROOT = Path(__file__).parent / "fixtures/worklink/opencode_2_4_3"
+ROOT = Path(__file__).parent / "fixtures/worklink/opencode_2_5_1"
 
 
 def load(name):
@@ -29,9 +30,9 @@ def test_new_version_credential_and_no_refresh_contract():
                       "replacement_status": 200, "remove_status": 204, "active_method_id": None}
     review = load("contract-review.json")
     assert ".expires!==0&&" in review["oauth_stale"]["source"]
-    assert "return M.value;return yield*z(e.refresh" in review["oauth_resolve"]["source"]
+    assert "return y.value;return yield*Ie(e.refresh" in review["oauth_resolve"]["source"]
     assert review["binary_version"] == OPENCODE_VERSION
-    assert len(review["operations_checked"]) == 18 and review["schemas_checked"] == 270
+    assert len(review["operations_checked"]) == 18 and review["schemas_checked"] == 274
     # Neither credential shapes nor inbox variants changed in the real schema.
     assert not any(p.startswith("/schemas/Credential.") for p in review["changed_paths"])
     assert not any(p.startswith("/schemas/Session.Inbox.") and not p.endswith("/description")
@@ -70,14 +71,26 @@ def test_new_version_observed_queued_input_and_worker_admission_handle():
     assert responses["PUT environment"]["status"] == 204
     assert responses["POST interrupt"]["status"] == 200
     assert responses["DELETE inbox"]["status"] == 204
+    assert json.loads(responses["/api/shell"]["body"])["data"] == []
 
 
 def test_published_factory_pair_registers_on_new_version():
     result = load("factory-result.json")
     assert result["binary_version"] == OPENCODE_VERSION
-    assert result["server_awaited"] and result["active"] == ["feature-factory"]
+    assert result["server_awaited"] and result["strict_server_awaited"]
+    assert result["active"] == result["strict_active"] == {
+        "feature-factory": f"opencode2-feature-factory@{FACTORY_VERSION}",
+        "devtheops.otel": "@devtheops/opencode-plugin-otel@2.1.0",
+    }
+    assert result["config_plugins"] == daemon_configuration({}, resolve_daemon_credentials({})).config["plugins"]
+    assert result["strict_policy"] == [
+        {"action": "plugin.use", "resource": "*", "effect": "deny"},
+        {"action": "plugin.use", "resource": "opencode2-feature-factory", "effect": "allow"},
+        {"action": "plugin.use", "resource": "@devtheops/opencode-plugin-otel", "effect": "allow"},
+    ]
+    assert result["mcp_servers"] == []
     package = result["package"]
-    assert package["version"] == package["dependencies"]["feature-factory"] == FACTORY_VERSION == "0.15.0"
+    assert package["version"] == package["dependencies"]["feature-factory"] == FACTORY_VERSION == "0.15.1"
     assert package["engines"] == {"node": ">=22"}
     assert package["peerDependencies"] == {"solid-js": "^1.9.0", "@opentui/solid": ">=0.5.17"}
     assert "feature" in result["skills"] and "feature" in result["commands"]
@@ -91,8 +104,9 @@ def test_published_factory_pair_registers_on_new_version():
 @pytest.mark.parametrize(("stage", "next_action"), [
     ("story", "gate:story"), ("brief", "gate:brief"), ("slice", "dispatch-slice:docs"),
 ])
-def test_factory_upgrade_preserves_the_parked_run(stage, next_action):
-    capture = json.loads((ROOT.parent / "feature_factory_0_14_3/resume.json").read_text())[stage]
+@pytest.mark.parametrize("version", ["0_14_3", "0_15_1"])
+def test_factory_upgrade_preserves_the_parked_run(stage, next_action, version):
+    capture = json.loads((ROOT.parent / f"feature_factory_{version}/resume.json").read_text())[stage]
     manifest = capture["manifest"]
     parked = parse_factory_status(_status_projection(capture["status"]))
     resumed = parse_factory_status(_status_projection(capture["resumed"]))
@@ -114,3 +128,17 @@ def test_factory_upgrade_preserves_the_parked_run(stage, next_action):
     decision = capture["decision"]
     assert decision["status"] == "needs-human"
     assert decision["operator_decision"] == capture["resumed"]["operator_decision"]
+
+
+def test_factory_upgrade_refreshes_pre_pr_evidence_in_the_existing_run():
+    result = json.loads((ROOT.parent / "feature_factory_0_15_1/step5.json").read_text())["upgrade_pre_pr"]
+    status = parse_factory_status(_status_projection(result["parked"]))
+    assert status.valid and status.is_parked and status.park_snapshot and status.lock == "absent"
+    assert status.require_recovery_next() == "gate:pre_pr"
+    decision = result["decision"]
+    assert decision["run_id"] == status.run_id and decision["status"] == "needs-human"
+    assert decision["operator_decision"]["digest"].startswith("sha256:")
+    assert result["merge_verify_runs"] == result["step5_verify_runs"] == 1
+    assert "records no passing configured verify" in result["gate_refusal"]["stderr"]
+    assert result["evidence"]["review_ready"] and result["evidence"]["commit"] == result["head"]
+    assert result["pr"]["run_id"] == status.run_id

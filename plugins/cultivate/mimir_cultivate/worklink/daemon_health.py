@@ -123,7 +123,7 @@ def classify_native(value: object, method: object, *, now: int) -> NativeLogin:
     """Classify one active ``openai`` credential row.
 
     ``method`` is the row's ``method_id`` column. A native ``auth login`` sets
-    it; OpenCode 2.4.3's ``POST /api/credential`` (the supported import the
+    it; OpenCode 2.5.1's ``POST /api/credential`` (the supported import the
     controller reconcile uses) leaves it NULL and records the method only as
     the value's ``methodID``. A NULL column therefore defers to the value; a
     present column must still be supported and agree with it.
