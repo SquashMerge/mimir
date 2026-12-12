@@ -1068,6 +1068,7 @@ def _discard_review_edits(
 def _dispose_prior_turn_draft(
     lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
     notices: list[dict[str, str]] | None = None,
+    *, retained_head: str | None = None,
 ) -> None:
     current = _lease_turn_id()
     if current is not None and lease.last_turn_id == current:
@@ -1133,7 +1134,10 @@ def _dispose_prior_turn_draft(
     # Event delivery is mandatory here, unlike best-effort diagnostic logging.
     log_event_sync("pr_checkout_prior_turn_draft_archived", repository=scope.canonical_repo,
                    pull_request=scope.pr_number, **notice)
-    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", scope.observed_head_sha],
+    # A recorded repair still needs attestation, but archiving its uncommitted
+    # draft must not reset the committed candidate to the published head.
+    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard",
+                  retained_head or scope.observed_head_sha],
          "archived prior-turn draft reset failed")
     _run(runner, ["git", "-C", str(lease.path), "clean", "-fd"], "archived prior-turn draft clean failed")
     if _run(runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1", "--untracked-files=all"],
@@ -2288,9 +2292,17 @@ def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, An
     for bundle in sorted((root / _RECOVERY_DIRECTORY).glob("*.bundle")):
         try:
             record = _read_recovery_record(bundle, root)
-            path = Path(record["lease"]["path"])
-            if (record.get("wake_pending") is True and path.parent == root
-                    and not path.exists()):
+            if record.get("wake_pending") is not True:
+                continue
+            if record["consumed"]:
+                # An operator restore wakes a surviving target checkout.
+                path = Path(record["restored_into"])
+                ready = path.is_dir()
+            else:
+                # A reclamation wakes only after the source checkout is gone.
+                path = Path(record["lease"]["path"])
+                ready = not path.exists()
+            if ready and path.parent == root and path.name != ".." and not path.is_symlink():
                 pending.append((bundle, record))
         except (OSError, RuntimeError, KeyError, TypeError, ValueError):
             continue
@@ -2451,6 +2463,13 @@ def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bo
     )
 
 
+def _same_repair_scope_identity(prior: RepoPRActionScope, scope: RepoPRActionScope) -> bool:
+    return all(getattr(prior, key) == getattr(scope, key) for key in (
+        "principal", "canonical_repo", "canonical_origin", "canonical_root",
+        "pr_number", "destination_ref", "head_repo", "head_remote",
+    ))
+
+
 def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
     return {
         "canonical_repo": scope.canonical_repo,
@@ -2493,15 +2512,16 @@ def _restore_reclaimed_bundles(
     def stranded(
         bundle: Path, record: dict[str, Any], detail: str, *, current_published: str | None = None,
     ) -> None:
+        restore = f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
         notice = {
             "reason": "recovery_bundle_stranded", "bundle_id": bundle.stem,
             "head": record["head"], "published_head": current_published or published,
             "bundle_published_head": record.get("published_head") or "<missing>",
             "detail": detail,
             "recovery": (
-                "re-scope on the next ordinary PR event" if detail == "scoped_head_stale" else
-                "operator action required: inspect with `mimir cultivate pr-lease recovery list`; "
-                f"select with `mimir cultivate pr-lease recovery restore {bundle.stem}` or rebuild"
+                f"re-scope on the next ordinary PR event, or run {restore} with a current matching lease"
+                if detail == "scoped_head_stale" else
+                f"operator action required: obtain a current matching lease, then run {restore} or rebuild"
             ),
         }
         if review_state is not None:
@@ -2552,10 +2572,7 @@ def _restore_reclaimed_bundles(
             attest_resume is not None
             and record.get("published_head") == published
             and prior is not None
-            and all(getattr(prior, key) == getattr(scope, key) for key in (
-                "principal", "canonical_repo", "canonical_origin", "canonical_root",
-                "pr_number", "destination_ref", "head_repo", "head_remote",
-            ))
+            and _same_repair_scope_identity(prior, scope)
         )
         scope_matches = scope_matches or attested_restore
         if not scope_matches and record.get("published_head") == published:
@@ -2599,7 +2616,9 @@ def _restore_reclaimed_bundles(
                 stranded(bundle, record, "lease_head_not_ancestor")
             elif not scope_matches:
                 stranded(bundle, record, "scope_mismatch")
-            elif record["head"] != current:
+            elif record["head"] != current or bundle_id is not None:
+                # An operator can select a refusal snapshot of the current
+                # checkout to re-attest it and request a wake without a reset.
                 eligible.append((bundle, record))
         finally:
             for ref in ("work", "published"):
@@ -2648,7 +2667,7 @@ def _restore_reclaimed_bundles(
         lease, head_sha=record["head"], recovered=True,
         lineage=_recorded_lineage(record["lease"]),
         explicit_restore_head=(
-            record["head"] if bundle_id is not None and record.get("superseded_by")
+            record["head"] if bundle_id is not None
             else _recorded_explicit_restore_head(record["lease"])
         ),
     )
@@ -2673,6 +2692,7 @@ def _restore_reclaimed_bundles(
                                  attest_resume, prior=candidate)
         _write_recovery_record(bundle.with_suffix(".json"), {
             **record, "consumed": True, "restored_into": str(lease.path),
+            "wake_pending": bundle_id is not None,
             "commit_range": f"{published}..{record['head']}",
         })
     except BaseException as exc:
@@ -2869,6 +2889,7 @@ def restore_pr_lease_recovery(
         _assert_unverified_recovery_operator()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", bundle_id):
         raise ValueError("invalid recovery bundle id")
+    restore_command = f"mimir cultivate pr-lease recovery restore {'--unverified ' if unverified else ''}{bundle_id}"
     if lease_root is not None and lease_root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = (lease_root.resolve(strict=True) if lease_root is not None
@@ -2934,17 +2955,16 @@ def restore_pr_lease_recovery(
                        "recovery_bundle_stranded" if state.checkout_recovery_notices else "not_eligible"),
             "bundle_id": bundle_id, "path": str(restored.path),
             "candidate_commits": candidates, "notices": state.checkout_recovery_notices,
-            **({"recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list` "
-                           "and restore under the correct PR authority, or rebuild"}
+            "wake_pending": bool(candidates),
+            **({"recovery": "operator action required: obtain a current matching lease, then run "
+                            f"`{restore_command}` or rebuild"}
                if not candidates else {}),
         }
-    except RuntimeError as exc:
-        if "operator action required:" in str(exc):
-            raise
-        raise RuntimeError(
-            f"{exc}; operator action required: inspect `mimir cultivate pr-lease recovery list`, "
-            "repair the reported condition and restore explicitly, or rebuild"
-        ) from exc
+    except (RuntimeError, LeaseAttestationRefusal, RepoTestPendingRefusal) as exc:
+        if "operator action required:" not in str(exc):
+            exc.args = (f"{exc}; operator action required: repair the reported condition "
+                        f"and run `{restore_command}`, or rebuild",)
+        raise
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -3850,9 +3870,8 @@ def _reclaim_changed_base_candidate(
     lease.revoke()
     notice = {
         "reason": "retained_lease_base_changed", "head": head,
-        "bundle": str(bundle), "expires_at": lease.expires_at.isoformat(),
-        "recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list`; "
-                    "review the preserved work or rebuild on the fresh base",
+        "bundle": str(bundle), "bundle_id": bundle.stem, "expires_at": lease.expires_at.isoformat(),
+        "recovery": f"operator action required: `mimir cultivate pr-lease recovery restore {bundle.stem}`",
     }
     notice["message"] = (
         f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: local HEAD {head}, "
@@ -3875,8 +3894,11 @@ def _rebind_foreign_candidate(
     review_state: RepoReviewState | None,
     runner: Runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    retained_repair: bool = False,
 ) -> PRCheckoutLease:
     """Move a proven same-PR lease onto the current immutable turn scope."""
+    if retained_repair and attest_resume is None:
+        raise RuntimeError("retained PR repair requires fresh checkout attestation")
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     _dispose_prior_turn_draft(
         lease, scope, runner,
@@ -3914,13 +3936,15 @@ def _rebind_foreign_candidate(
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
         "fetched PR base is missing during lease recovery",
     ).lower()
-    # The recorded base bounds the attested local history, not the latest
-    # remote tip. Keep it only while both the event and live base bracket it.
-    # An admitted interruption may name the newer base that caused the conflict.
-    # Keep the observed-to-live check without replacing the lineage base until
-    # the merge is actually committed.
+    # Keep the producing turn's exclusion boundary. For an attested repair,
+    # the new scope and the recorded base must both be reachable from the live
+    # base; attestation also checks their relation before excluding old history.
+    scoped_base = scope.observed_base_sha.lower()
+    if (retained_repair and lease.base_sha.lower() != scoped_base
+            and lease.verified_base_sha != lease.base_sha):
+        raise LeaseAttestationRefusal("lineage_metadata_mismatch", existing=True)
     for older, newer in (
-        (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
+        (scoped_base, actual_base if interrupted or retained_repair else lease.base_sha.lower()),
         (lease.base_sha.lower(), actual_base),
     ):
         base_ancestry = runner([
@@ -4161,6 +4185,8 @@ def _discard_divergent_candidate(
         notice = {
             "head": head, "ref": ref, "source_root": str(lease.source_root),
             "patch": str(patch), "bundle": str(bundle), "archive": str(archive),
+            "bundle_id": bundle.stem,
+            "recovery": f"mimir cultivate pr-lease recovery restore --unverified {bundle.stem}",
         }
         _report_retained_candidates(
             "pr_checkout_lease_preserved_divergent", scope, [(patch, head)], **notice,
@@ -4179,6 +4205,43 @@ def _discard_divergent_candidate(
     return True
 
 
+def _retained_repair_publication(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+) -> str | None:
+    """Return its publication SHA, empty for missing proof, or None for no recorded repair."""
+    if lease.head_sha.lower() == scope.observed_head_sha.lower():
+        return None
+    git = ["git", "-C", str(lease.path)]
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    if head.lower() != lease.head_sha.lower():
+        return None
+    proof = runner([*git, "rev-parse", "--verify", f"{PUBLISHED_HEAD_REF}^{{commit}}"])
+    published = proof.stdout.strip().lower() if proof.returncode == 0 else ""
+    return None if published == head.lower() else published
+
+
+def _snapshot_refused_repair(lease: PRCheckoutLease, *, runner: Runner) -> Path:
+    """Give the operator a restorable copy without changing the live lease."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    if not re.fullmatch(r"[0-9a-f]{32}", lease.recovery_id):
+        raise RuntimeError("invalid retained checkout recovery id")
+    if (lease.path in {p.resolve() for p in active_pr_checkout_lease_paths()}
+            or _pending_pr_checkout_job(lease)):
+        raise RuntimeError("checkout is still in use")
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    git = ["git", "-C", str(lease.path)]
+    if (_retained_branch(lease.path, runner) != lease.destination_ref.removeprefix("refs/heads/")
+            or _run(runner, [*git, "config", "--get", "remote.origin.url"],
+                    "retained checkout origin unavailable") != lease.canonical_origin):
+        raise RuntimeError("retained checkout Git identity does not match its lease")
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    # Drafts remain in the checkout for the normal worktree archival path.
+    bundle = _preserve_checkout_head(lease, head, runner)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    return bundle
+
+
 def acquire_pr_checkout_lease(
     scope: RepoPRActionScope,
     *,
@@ -4192,6 +4255,8 @@ def acquire_pr_checkout_lease(
     attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
+    from .scheduler import active_pr_checkout_lease_paths
+
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
@@ -4207,6 +4272,7 @@ def acquire_pr_checkout_lease(
 
     directory_fd = os.open(root, os.O_RDONLY)
     borrowed = borrowed_pr_checkout_lock(root)
+    retained_repairs: dict[Path, PRCheckoutLease] = {}
     try:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
@@ -4218,6 +4284,7 @@ def acquire_pr_checkout_lease(
             return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
         recovery_identity = _recovery_identity(scope)
+        remediation = RepoPRAction.WRITE.value in scope.allowed_operations
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
         retained_pr_paths: list[Path] = []
@@ -4278,15 +4345,34 @@ def acquire_pr_checkout_lease(
                             review_state.checkout_recovery_notices.append(notice)
                         retained_pr_paths.remove(path)
                         continue
+            if remediation and same_pr_identity and raw.get("scope_id") != scope.scope_id:
+                retained = _lease_from_recorded_metadata(path, root)
+                published = _retained_repair_publication(retained, scope, runner=runner)
+                if published is not None:
+                    retained_repairs[path] = retained
+                    prior = retained.action_scope
+                    if (not all(raw.get(key) == value for key, value in recovery_identity.items())
+                            or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref):
+                        raise LeaseAttestationRefusal("scope_lease_mismatch", existing=True)
+                    if published != scope.observed_head_sha.lower():
+                        raise RuntimeError("retained PR repair publication does not match the scoped head")
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
+        # A recovery wake can repeat an existing scope. Do not rotate its lease
+        # identity out from under another active turn's follow-on tools.
+        if remediation and paths:
+            current_path = getattr(getattr(review_state, "checkout_lease", None), "path", None)
+            active = {path.resolve() for path in active_pr_checkout_lease_paths()}
+            if active.intersection(paths) - {current_path}:
+                raise RuntimeError("live PR checkout lease is attached to another turn")
         # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
         # before draft disposition or rebind can change the evidence.
         if (
-            len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
+            not retained_repairs and len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
             and _reclaim_clean_retained_candidate(
                 foreign_leases[0], scope, runner=runner, review_state=review_state,
                 attest_resume=attest_resume, ttl=ttl,
@@ -4297,6 +4383,7 @@ def acquire_pr_checkout_lease(
             _dispose_prior_turn_draft(
                 _lease_from_recorded_metadata(path, root), scope, runner,
                 review_state.checkout_recovery_notices if review_state else None,
+                retained_head=retained_repairs[path].head_sha if path in retained_repairs else None,
             )
         candidates = [
             (path, _retained_candidate_head(
@@ -4308,8 +4395,6 @@ def acquire_pr_checkout_lease(
         foreign_by_path = {lease.path: lease for lease in foreign_leases}
         rebound_candidates: dict[Path, PRCheckoutLease] = {}
         if foreign_leases:
-            from .scheduler import active_pr_checkout_lease_paths
-
             active_paths = {
                 path.resolve(strict=False) for path in active_pr_checkout_lease_paths()
             }
@@ -4343,6 +4428,7 @@ def acquire_pr_checkout_lease(
             stale = [
                 lease for lease in foreign_leases
                 if observed_head is not None and lease.head_sha.lower() != observed_head
+                and lease.path not in retained_repairs
                 and not classified.get(lease.path, ("", False))[1]
             ]
             retained: list[tuple[Path, str]] = []
@@ -4414,16 +4500,16 @@ def acquire_pr_checkout_lease(
                 else:
                     foreign_candidates.append((lease.path, head))
 
-        # Classify before _recover or _rebind writes a new expiry. A checkout
-        # on a different base cannot attest even if its recorded lineage is clean.
+        # Classify before _recover or _rebind writes a new expiry. Recorded
+        # handoffs keep their verified lineage base and are tested at rebind.
         for path, _head in tuple(candidates):
             existing = _lease_from_recorded_metadata(path, root)
             if interrupted_pr_checkout(existing, scope, runner=runner) is not None:
                 continue
-            if _reclaim_changed_base_candidate(
+            if (path not in retained_repairs and _reclaim_changed_base_candidate(
                 existing, scope, _head, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
-            ) or _discard_divergent_candidate(
+            )) or _discard_divergent_candidate(
                 existing, scope, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
             ):
@@ -4491,6 +4577,7 @@ def acquire_pr_checkout_lease(
                     review_state=review_state,
                     runner=runner,
                     attest_resume=attest_resume,
+                    retained_repair=chosen_path in retained_repairs,
                 )
             else:
                 lease = _recover_pr_checkout_lease_unlocked(
@@ -4526,7 +4613,15 @@ def acquire_pr_checkout_lease(
         )
         _report_lease_acquired(lease, acquisition="recovery" if restored else "fresh", runner=runner)
         return lease, restored
-    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal):
+    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
+        repair_bundles = {}
+        for path, retained in retained_repairs.items():
+            if path.is_dir():
+                try:
+                    repair_bundles[path] = _snapshot_refused_repair(retained, runner=runner)
+                except (OSError, RuntimeError, ValueError):
+                    # A live checkout or failed snapshot still retains its work.
+                    continue
         if review_state is not None:
             # Keep a host-derived diagnosis even when pre-turn checkout consumed
             # its one-shot grant and tentative attachment has been revoked.
@@ -4545,19 +4640,30 @@ def acquire_pr_checkout_lease(
                                     "retained checkout head unavailable")
                     except (OSError, RuntimeError):
                         head += " (recorded; inspection unavailable)"
+                    bundle = repair_bundles.get(path)
+                    bundle_id = f"{path.name}-{retained.recovery_id}"
+                    recovery = f"mimir cultivate pr-lease recovery restore {bundle_id}"
                     review_state.checkout_recovery_notices.append({
                         "reason": "retained_lease_requires_recovery",
+                        "bundle_id": bundle_id,
+                        "recovery": recovery,
                         "message": (
                             f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
                             f"local HEAD {head}, expires {retained.expires_at.isoformat()}, "
-                            f"checkout {path}. Operator action required: stop any owning turn/job; "
-                            "preserve the checkout and inspect "
-                            "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
-                            "or rebuild on the live base."
+                            f"checkout {path}. Operator action required: "
+                            + (f"bundle {bundle_id} is available; run `{recovery}` under matching PR authority."
+                               if bundle else f"keep the checkout until bundle {bundle_id} is reclaimed; "
+                               f"then run `{recovery}` under matching PR authority.")
                         ),
                     })
                 except (OSError, RuntimeError, ValueError):
                     continue
+        elif repair_bundles:
+            commands = ", ".join(
+                f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
+                for bundle in repair_bundles.values()
+            )
+            exc.args = (f"{exc}; operator action required: {commands}",)
         raise
     finally:
         if not borrowed:
@@ -9465,7 +9571,11 @@ def checkout_scoped_pr(
             # The host consumes the existing generic admission reason; opaque
             # provider details carry the structured draft signal to the model.
             "reason": "checkout_state_mismatch",
-            "details": exc.signal,
+            "details": {
+                **exc.signal,
+                **({"retained_leases": state.checkout_recovery_notices}
+                   if state.checkout_recovery_notices else {}),
+            },
         }
     except LeaseAttestationRefusal as exc:
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
