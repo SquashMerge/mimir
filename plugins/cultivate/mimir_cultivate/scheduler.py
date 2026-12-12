@@ -182,7 +182,7 @@ def add_pr_checkout_lease_reaper_job(
 
 
 async def _wake_reclaimed_pr_checkouts(scheduler: Any, lease_root: Path) -> None:
-    """Retry durable recovery wakes; mint authority solely from live forge facts."""
+    """Deliver reclaim and operator-restore wakes using fresh forge authority."""
     from mimir.access_control import (
         builtin_trigger_service_principal, create_server_discovered_heartbeat_scope,
         is_configured_github_repo,
@@ -222,12 +222,18 @@ async def _wake_reclaimed_pr_checkouts(scheduler: Any, lease_root: Path) -> None
                 authority = builtin_trigger_service_principal(
                     "heartbeat", scheduler._home, policy=scheduler._policy,
                 )
+            if (record["consumed"]
+                    and Path(record["restored_into"]) in active_pr_checkout_lease_paths()):
+                # The operator CLI runs outside the server. Leave the wake
+                # pending if the server still has this checkout in use.
+                continue
+            disposition = "restored into a checkout lease" if record["consumed"] else "preserved in recovery"
             event = AgentEvent(
                 trigger="scheduled_tick", channel_id=f"scheduler:pr-lease-{repo}#{number}",
                 service_principal=authority.canonical, service_authority=authority,
                 repo_pr_action_scope=scope,
                 content=(
-                    f"Retained checkout work for {repo}#{number} was preserved in recovery. "
+                    f"Retained checkout work for {repo}#{number} was {disposition}. "
                     "Resume maintenance of this PR with repo_checkout; inspect preserved_prior_work. "
                     "Do not adopt unverified recovery history."
                 ),
