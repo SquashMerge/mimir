@@ -46,7 +46,6 @@ from .backends import (
 from .backends.opencode import OpenCodeBackend
 from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
-    ComputeLaunchError,
     ComputeBackend,
     ComputeResult,
     LaunchHandle,
@@ -63,7 +62,8 @@ from .claims import (
 from .control import operator_stop_requested
 from .autonomy import (
     ClaimAdmissionUncommitted, acquire_ordinary_ci_slot, chainlink_bin, claim_ordinary_issue,
-    current_agent_id, reconcile_unlaunched_admission, start_ordinary_ci_repair,
+    commit_ordinary_worker, current_agent_id, mark_ordinary_launch, reconcile_ordinary_admission,
+    retire_ordinary_admission, start_ordinary_ci_repair,
 )
 from .pr_ownership import (
     begin_leaf_publication, bind_leaf_publication, cancel_issue_waiter, claim_identity, claim_lock_identity,
@@ -605,6 +605,7 @@ class _TerminalClaimRelease:
     confirmed: bool = False
     retain_for_recovery: bool = False
     label_transition_applied: bool = False
+    release_before_launch: Callable[[], bool] | None = None
 
     def __call__(self) -> bool:
         if self.retain_for_recovery:
@@ -613,13 +614,16 @@ class _TerminalClaimRelease:
             return self.confirmed
         self.attempted = True
         try:
-            self.confirmed = _release_issue_and_clear_run_state(
-                self.claims,
-                home=self.home,
-                issue_id=self.issue_id,
-                attempt=self.attempt,
-                trigger_ready_scan=self.trigger_ready_scan,
-            )
+            if self.release_before_launch is not None:
+                self.confirmed = self.release_before_launch()
+            else:
+                self.confirmed = _release_issue_and_clear_run_state(
+                    self.claims,
+                    home=self.home,
+                    issue_id=self.issue_id,
+                    attempt=self.attempt,
+                    trigger_ready_scan=self.trigger_ready_scan,
+                )
         except Exception:
             self.confirmed = False
         if not self.confirmed:
@@ -1483,7 +1487,9 @@ class WorklinkRunner:
                 issue_id=issue.issue_id,
                 attempt=predicted_attempt,
                 backend=selected_name,
-                compute_name=compute.name,
+                # The historical local-process reaper cannot retire a
+                # controller admission based on the controller PID dying.
+                compute_name="controller",
                 handle_substrate="controller",
                 handle_identifier=str(os.getpid()),
                 branch="",
@@ -1533,12 +1539,21 @@ class WorklinkRunner:
         from .dispatch_failures import clear_claim_contention_deferrals, dispatch_failure_state_dir
 
         clear_claim_contention_deferrals(dispatch_failure_state_dir(self.home), issue.issue_id)
+
+        def release_before_launch() -> bool:
+            if not retire_ordinary_admission(self.home, claims, record):
+                return False
+            if autonomous:
+                _trigger_ready_scan_after_release(self.home)
+            return True
+
         terminal_release = _TerminalClaimRelease(
             claims,
             home=self.home,
             issue_id=issue.issue_id,
             attempt=record.attempt,
             trigger_ready_scan=autonomous,
+            release_before_launch=release_before_launch,
         )
         _log_event(
             "worklink_claimed",
@@ -1561,6 +1576,7 @@ class WorklinkRunner:
         retain_session = False
         session_handle = None
         builder_timeout = None
+        launch_pending = False
         try:
             from .dispatch_failures import dispatch_failure_state_dir, prior_builder_lease_hold
 
@@ -1681,22 +1697,48 @@ class WorklinkRunner:
                     model=invocation_model,
                     configured_model=spec.backend_config.get("configured_model"),
                 )
+
+            def handoff(worker: WorklinkRunState) -> None:
+                nonlocal launch_pending
+                commit_ordinary_worker(self.home, claims, record, worker)
+                terminal_release.release_before_launch = None
+                launch_pending = False
+
+            def persist_worker(handle: LaunchHandle, *, first_launch: bool = False) -> None:
+                _persist_run_state(
+                    self.home, issue=issue, attempt=record.attempt, backend_name=selected_name,
+                    compute=compute, handle=handle, lease=lease, repo=self.repo,
+                    repo_url=repo_url, test_command=test_cmd, started_at=started,
+                    test_env=spec.backend_config.get("test_env", {}),
+                    persist=handoff if first_launch else None,
+                )
+
             async def invoke_backend() -> ComputeResult:
-                nonlocal spec, retain_session, session_handle, builder_timeout
+                nonlocal retain_session, session_handle, builder_timeout, launch_pending
                 handle = None
                 try:
+                    launch_pending = True
+                    mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch)
                     try:
                         handle = await compute.launch(spec)
                     except BaseException as exc:
                         from .compute import ComputeCleanupError
                         if isinstance(exc, ComputeCleanupError):
-                            remember_session(exc.handle, True)
+                            session_handle, retain_session = exc.handle, True
+                            persist_worker(exc.handle, first_launch=True)
                         from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
                         if isinstance(exc, (SessionAdmissionCancelled, SessionAdmissionError)):
                             recovery = exc.handle
-                            if recovery is None and exc.uncertain:
+                            if recovery is None and exc.uncertain and exc.launch_generation is not None:
                                 recovery = LaunchHandle("opencode_daemon", "admission", launch_generation=exc.launch_generation)
-                            remember_session(recovery, not exc.quiescent and (exc.uncertain or exc.handle is not None))
+                            session_handle = recovery
+                            if exc.quiescent:
+                                mark_ordinary_launch(self.home, claims, record, checkout=lease.path, branch=lease.branch,
+                                                     quiescent=True)
+                                launch_pending = False
+                            elif recovery is not None:
+                                retain_session = True
+                                persist_worker(recovery, first_launch=True)
                         raise
                     retain_session = (execution.retained_state == "opencode_session"
                                       and handle.opencode_session_id is not None)
@@ -1705,20 +1747,7 @@ class WorklinkRunner:
                     # Atomically replace the provisional controller record with
                     # the real cancellable worker handle immediately after spawn.
                     try:
-                        _persist_run_state(
-                            self.home,
-                            issue=issue,
-                            attempt=record.attempt,
-                            backend_name=selected_name,
-                            compute=compute,
-                            handle=handle,
-                            lease=lease,
-                            repo=self.repo,
-                            repo_url=repo_url,
-                            test_command=test_cmd,
-                            started_at=started,
-                            test_env=spec.backend_config.get("test_env", {}),
-                        )
+                        persist_worker(handle, first_launch=True)
                     except OSError as exc:
                         _log_event(
                             "worklink_run_state_persist_failed",
@@ -1735,13 +1764,6 @@ class WorklinkRunner:
                     builder_timeout = observed.builder_timeout
                     _persist_leaf_retirement(self.home, issue.issue_id, handle, observed)
                     return observed
-                except ComputeLaunchError as exc:
-                    return ComputeResult(
-                        exit_code=-1,
-                        stdout="",
-                        stderr=str(exc),
-                        launch_error=str(exc),
-                    )
                 finally:
                     if handle is not None:
                         if retain_session:
@@ -1763,11 +1785,7 @@ class WorklinkRunner:
                 nonlocal session_handle, retain_session
                 session_handle, retain_session = handle, retained
                 if handle is not None:
-                    _persist_run_state(
-                        self.home, issue=issue, attempt=record.attempt, backend_name=selected_name,
-                        compute=compute, handle=handle, lease=lease, repo=self.repo,
-                        repo_url=repo_url, test_command=test_cmd, started_at=started,
-                        test_env=spec.backend_config.get("test_env", {}))
+                    persist_worker(handle)
 
             compute_result = await invoke_backend()
             # Gates (including reruns) can outlast the claim TTL independently
@@ -1825,6 +1843,11 @@ class WorklinkRunner:
                     )
             return result
         except Exception as exc:
+            if launch_pending:
+                terminal_release.retain_for_recovery = True
+                retain_session = True
+                _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc))
+                return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
             if _exception_incident_handled(exc) or incident_owner.owns_terminal_failure:
                 incident_owner.bind(exc)
                 raise
@@ -1941,6 +1964,8 @@ class WorklinkRunner:
             # No terminal routing occurred. Keep both recovery handles, even
             # when the finally block below requests release after teardown.
             terminal_release.retain_for_recovery = True
+            if launch_pending:
+                retain_session = True
             preserve_reason = f"interrupted: {type(exc).__name__}: {exc}"
             if execution.retained_state == "opencode_session":
                 _write_session_failure(self.home, issue.issue_id, record.attempt, selected_name,
@@ -3711,7 +3736,7 @@ class WorklinkRunner:
         with factory_issue_resource_lock(self.home, issue_id) as acquired:
             if not acquired:
                 return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
-            recovered = self._recover_leaf_admission(issue_id)
+            recovered = self._recover_leaf_admission(issue_id, reattaching=True)
             if recovered is not None:
                 return recovered
             recovered = self._recover_leaf_open(issue_id)
@@ -3719,13 +3744,16 @@ class WorklinkRunner:
                 return recovered
             return await self._reattach_under_issue_lock(issue_id, autonomous=autonomous)
 
-    def _recover_leaf_admission(self, issue_id: int) -> WorklinkRunResult | None:
+    def _recover_leaf_admission(self, issue_id: int, *, reattaching: bool = False) -> WorklinkRunResult | None:
         runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
         claims = ChainlinkClaims(chainlink_bin=self.chainlink_bin, agent_id=self.agent_id,
                                 runner=_list_runner(runner), home_path=self.home)
         try:
-            if reconcile_unlaunched_admission(self.home, claims, issue_id):
+            outcome = reconcile_ordinary_admission(self.home, claims, issue_id)
+            if outcome == "settled":
                 return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_deferred")
+            if outcome == "worker" and not reattaching:
+                return WorklinkRunResult(issue_id, None, "refused", reason="retained worker requires reattach")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc))
             return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
@@ -8225,13 +8253,14 @@ def _persist_run_state(
     started_at: datetime,
     test_env: Mapping[str, str] | None = None,
     session_handle: LaunchHandle | None = None,
+    persist: Callable[[WorklinkRunState], None] | None = None,
 ) -> None:
     """Record the worker handle so a fresh controller can reattach (#561).
 
     A failed write is fatal to this launch: the caller cancels the worker rather
     than allowing a claimed run with no operator-visible liveness record."""
-    save_run_state(
-        home,
+    write = persist if persist is not None else lambda state: save_run_state(home, state)
+    write(
         WorklinkRunState(
             issue_id=issue.issue_id,
             attempt=attempt,

@@ -25,7 +25,7 @@ from __future__ import annotations
 import dataclasses
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -36,8 +36,9 @@ import shlex
 import stat
 import subprocess
 import time
-from typing import Callable, Sequence
+from typing import Callable, Literal, Sequence
 
+from mimir._atomic import atomic_write_json
 from mimir.event_logger import log_event_sync
 from .backends.registry import WorklinkConfig, WorklinkDefaults, WorklinkDefaultsValidationError
 from .claims import (
@@ -54,7 +55,7 @@ from .claims import (
     worklink_lock_claimant,
 )
 from .pr_ownership import (
-    PRControlError, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
+    PRControlError, ProtectedPRFiles, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
     local_issue_claim_ids, locked_pr_ledger, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
     protected_pr_lock,
 )
@@ -75,6 +76,7 @@ from .factory_state import (
 )
 from .run_state import (
     OrphanBlockRecord,
+    WorklinkRunState,
     clear_orphan_block_record,
     list_run_states,
     load_orphan_block_record,
@@ -201,6 +203,10 @@ def release_claims_for_graceful_shutdown(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(args, timeout_s)
+        if len(args) >= 4 and str(args[3]).isdigit() and tuple(args[1:3]) in {
+            ("locks", "release"), ("issue", "comment"), ("issue", "label"), ("issue", "unlabel"),
+        } and _admission_retained(home, int(args[3])):
+            return subprocess.CompletedProcess(args, 1, "", "protected admission requires recovery")
         return subprocess.run(
             args,
             cwd=str(home),
@@ -270,50 +276,217 @@ def _locked_tracker_claims(home: Path):
             _CLAIM_CRITICAL_SECTION.reset(token)
 
 
-def reconcile_unlaunched_admission(home: Path, claims: ChainlinkClaims, issue_id: int) -> bool:
-    """Settle only a recorded, never-launched claim, under the issue resource lock."""
+def _admission_receipt(issue_id: int) -> str:
+    return f"claim-admission-{issue_id}.json"
+
+
+def _admission_intent(issue_id: int) -> str:
+    return f"claim-intent-{issue_id}.json"
+
+
+def _admission_retained(home: Path, issue_id: int) -> bool:
+    # These callers can already hold the tracker mutex.
+    try:
+        with protected_pr_lock(home, create=False, blocking=False) as files:
+            if files is not None:
+                for name in (_admission_receipt(issue_id), _admission_intent(issue_id)):
+                    try:
+                        files.read_json(name)
+                    except FileNotFoundError:
+                        continue
+                    return True
+    except (OSError, PRControlError):
+        return True
+    return False
+
+
+def _retire_admission_journal(files: ProtectedPRFiles, issue_id: int) -> None:
+    # A failed acquisition-receipt write can leave a stale "sent" intent.
+    # Delete it before the only exact receipt, not the other way around.
+    files.remove_json(_admission_intent(issue_id))
+    files.remove_json(_admission_receipt(issue_id))
+
+
+def _admission_pointer(home: Path, issue_id: int) -> dict | None:
+    path = run_state_path(home, issue_id)
+    state = load_run_state(home, issue_id)
+    if path.is_symlink() or (state is None and path.exists()):
+        raise ClaimAdmissionUncommitted("admission run pointer is unreadable")
+    return state.to_json() if state is not None else None
+
+
+def _require_active_admission(claims: ChainlinkClaims, record: ClaimRecord, receipt: dict) -> None:
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    if (receipt["claim"] != record.to_comment() or receipt["lock"] is None
+            or claim_lock_identity(claims, record.issue_id) != receipt["lock"]
+            or not same_ci_claim(latest_ci_claim(claims, record.issue_id), record)):
+        raise ClaimAdmissionUncommitted("worker handoff lost its exact active admission")
+
+
+def mark_ordinary_launch(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, checkout: Path, branch: str, quiescent: bool = False,
+) -> None:
+    """Fence before invoking compute; undo that boundary only with verified quiescence."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        retained = _admission_pointer(home, issue_id)
+        if quiescent and receipt["stage"] == "launching" and retained == receipt["launch_run"]:
+            receipt.update(stage="reserved", run=receipt.pop("launch_run"))
+            files.replace_json(name, receipt)
+            return
+        if quiescent or receipt["stage"] != "reserved" or retained != receipt["run"]:
+            raise ClaimAdmissionUncommitted("worker launch does not match the protected claiming pointer")
+        claiming = replace(WorklinkRunState.from_json(retained), attempt=record.attempt, checkout=str(checkout), branch=branch)
+        # Both pointer shapes are still unlaunched until the send boundary.
+        receipt["launch_run"] = claiming.to_json()
+        files.replace_json(name, receipt)
+        _save_admission_pointer(home, claiming)
+        files.replace_json(name, {**receipt, "stage": "launching"})
+
+
+def _sync_admission_directory(directory: Path, *, missing_ok: bool = False) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _save_admission_pointer(home: Path, state: WorklinkRunState) -> None:
+    path = run_state_path(home, state.issue_id)
+    atomic_write_json(path, state.to_json())
+    # The atomic writer's directory sync is best-effort. This handoff isn't.
+    _sync_admission_directory(path.parent)
+    _sync_admission_directory(path.parent.parent)
+    clear_orphan_block_record(home, state.issue_id)
+
+
+def _clear_admission_pointer(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _sync_admission_directory(path.parent, missing_ok=True)
+
+
+def _publish_worker_handoff(home: Path, files: ProtectedPRFiles, issue_id: int, receipt: dict) -> None:
+    worker = WorklinkRunState.from_json(receipt["worker"])
+    if worker.issue_id != issue_id or _admission_pointer(home, issue_id) not in (
+        None, receipt["launch_run"], worker.to_json(),
+    ):
+        raise ClaimAdmissionUncommitted("worker handoff would overwrite a different run")
+    _save_admission_pointer(home, worker)
+    _retire_admission_journal(files, issue_id)
+
+
+def commit_ordinary_worker(
+    home: Path, claims: ChainlinkClaims, record: ClaimRecord, worker: WorklinkRunState,
+) -> None:
+    """Protect the acknowledged handle before replacing the provisional run pointer."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        if (receipt["stage"] != "launching" or _admission_pointer(home, issue_id) != receipt["launch_run"]
+                or (worker.issue_id, worker.attempt) != (issue_id, record.attempt)
+                or worker.phase not in {"spawned", "admission_uncertain"}):
+            raise ClaimAdmissionUncommitted("worker state does not match the protected launch")
+        receipt = {**receipt, "stage": "worker", "worker": WorklinkRunState.from_json(worker.to_json()).to_json()}
+        files.replace_json(name, receipt)
+        _publish_worker_handoff(home, files, issue_id, receipt)
+
+
+def _retire_claiming_pointer(home: Path, claims: ChainlinkClaims, issue_id: int, receipt: dict) -> None:
+    if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+        if claim_lock_identity(claims, issue_id) != receipt["lock"] or not claims.release_issue(issue_id):
+            raise ClaimAdmissionUncommitted("tracker did not release the exact admission reservation")
+    if issue_id in claims._active_worklink_lock_ids(require_identity=True):
+        raise ClaimAdmissionUncommitted("admission reservation is still present")
+    _clear_admission_pointer(run_state_path(home, issue_id))
+
+
+def retire_ordinary_admission(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> bool:
+    """Retire an observed terminal result without changing its accounting."""
+    issue_id = record.issue_id
+    name = _admission_receipt(issue_id)
+    with protected_pr_lock(home) as files, _locked_tracker_claims(home):
+        receipt = files.read_json(name)
+        _require_active_admission(claims, record, receipt)
+        if receipt["stage"] != "reserved" or _admission_pointer(home, issue_id) != receipt["run"]:
+            raise ClaimAdmissionUncommitted("terminal admission has no proof of quiescence")
+        files.replace_json(name, {**receipt, "stage": "retiring"})
+        _retire_claiming_pointer(home, claims, issue_id, receipt)
+        _retire_admission_journal(files, issue_id)
+    return True
+
+
+def reconcile_ordinary_admission(
+    home: Path, claims: ChainlinkClaims, issue_id: int,
+) -> Literal["settled", "worker"] | None:
+    """Replay admission under the issue resource lock, never inferring launch liveness."""
     from .ci_recovery import latest_ci_claim, same_ci_claim
     from .claims import AttemptBudget, claim_records_from_comments
 
     key = str(issue_id)
-    name = f"claim-admission-{key}.json"
-    intent_name = f"claim-intent-{key}.json"
+    name = _admission_receipt(issue_id)
+    intent_name = _admission_intent(issue_id)
     with protected_pr_lock(home, create=False) as files:
         if files is None:
-            return False
+            return None
         try:
             receipt = files.read_json(name)
         except FileNotFoundError:
             try:
                 receipt = files.read_json(intent_name)
             except FileNotFoundError:
-                return False
+                return None
         stage = receipt.get("stage", "reserved")
         record = None
         if receipt["claim"] is not None:
             [record] = claim_records_from_comments([receipt["claim"]])
-        labels = set(receipt["labels"])
-        budget = AttemptBudget(**receipt["budget"])
+        if record is not None and record.issue_id != issue_id:
+            raise ClaimAdmissionUncommitted("admission receipt has a different issue")
+        if stage == "worker":
+            with _locked_tracker_claims(home):
+                if record is None or receipt["worker"]["attempt"] != record.attempt:
+                    raise ClaimAdmissionUncommitted("worker handoff does not match the admitted attempt")
+                _require_active_admission(claims, record, receipt)
+                _publish_worker_handoff(home, files, issue_id, receipt)
+            return "worker"
+        if stage == "launching":
+            raise ClaimAdmissionUncommitted("worker launch could not be verified")
         pointer = run_state_path(home, issue_id)
-        retained = load_run_state(home, issue_id)
-        retained_json = retained.to_json() if retained is not None else None
+        retained_json = _admission_pointer(home, issue_id)
         untouched_pointer = stage == "prepared" and retained_json == receipt.get("previous_run")
-        if ((record is not None and record.issue_id != issue_id) or pointer.is_symlink()
-                or (retained is None and pointer.exists())
-                or (retained is not None and retained_json != receipt["run"] and not untouched_pointer)):
+        if retained_json not in (None, receipt["run"], receipt.get("launch_run")) and not untouched_pointer:
             raise ClaimAdmissionUncommitted("aborted admission run pointer has changed")
         if stage == "prepared":
             if not untouched_pointer:
-                pointer.unlink(missing_ok=True)
+                _clear_admission_pointer(pointer)
             files.remove_json(intent_name)
-            return True
-        if stage != "reserved" or receipt["lock"] is None:
+            return "settled"
+        if stage not in {"reserved", "retiring"} or receipt["lock"] is None:
             raise ClaimAdmissionUncommitted("aborted admission has no verified tracker outcome")
         with _locked_tracker_claims(home):
             latest = latest_ci_claim(claims, issue_id)
             published = record is not None and same_ci_claim(latest, record)
+            if stage == "retiring":
+                if not published:
+                    raise ClaimAdmissionUncommitted("terminal admission claim has changed")
+                _retire_claiming_pointer(home, claims, issue_id, receipt)
+                _retire_admission_journal(files, issue_id)
+                return "settled"
             if not published and (claim_identity(latest) if latest is not None else None) != receipt.get("prior_claim"):
                 raise ClaimAdmissionUncommitted("aborted admission claim has changed")
+            labels = set(receipt["labels"])
+            budget = AttemptBudget(**receipt["budget"])
             held = issue_id in claims._active_worklink_lock_ids(require_identity=True)
             observed = claims._issue_labels(issue_id, strict=True)
             history = claims._issue_comments(issue_id, strict=True)
@@ -337,14 +510,16 @@ def reconcile_unlaunched_admission(home: Path, claims: ChainlinkClaims, issue_id
             if (claims._issue_labels(issue_id, strict=True) != labels
                     or claims.attempt_budget(claims._issue_comments(issue_id, strict=True)) != budget):
                 raise ClaimAdmissionUncommitted("tracker did not confirm the restored lifecycle and attempt budget")
-            if held and (claim_lock_identity(claims, issue_id) != receipt["lock"] or not claims.release_issue(issue_id)):
-                raise ClaimAdmissionUncommitted("tracker did not release the exact admission reservation")
-            if issue_id in claims._active_worklink_lock_ids(require_identity=True):
-                raise ClaimAdmissionUncommitted("aborted admission reservation is still present")
-            pointer.unlink(missing_ok=True)
-            files.remove_json(name)
-            files.remove_json(intent_name)
-    return True
+            _retire_claiming_pointer(home, claims, issue_id, receipt)
+        if (waiter := receipt.get("waiter")) is not None:
+            with locked_pr_ledger(files) as ledger:
+                current = ledger["issues"].get(key)
+                if current is None or current["sequence"] >= waiter["sequence"]:
+                    ledger["issues"][key] = {**waiter, "expires": max(
+                        int(time.time()) + 300, waiter["expires"], current["expires"] if current else 0,
+                    )}
+        _retire_admission_journal(files, issue_id)
+    return "settled"
 
 
 def claim_ordinary_issue(
@@ -357,8 +532,9 @@ def claim_ordinary_issue(
     result = None
     intent = None
     key = str(issue_id)
-    name = f"claim-admission-{key}.json"
-    intent_name = f"claim-intent-{key}.json"
+    name = _admission_receipt(issue_id)
+    intent_name = _admission_intent(issue_id)
+    managed_launch = False
 
     try:
         with protected_pr_lock(home) as files, locked_pr_ledger(files) as state:
@@ -376,7 +552,7 @@ def claim_ordinary_issue(
                     return ClaimResult(False, reason="worklink_admission_wait")
 
             def authorize_claim() -> None:
-                nonlocal intent
+                nonlocal intent, managed_launch
                 # claim_issue invokes this with its tracker mutex held.
                 token = _CLAIM_CRITICAL_SECTION.set(True)
                 try:
@@ -398,13 +574,15 @@ def claim_ordinary_issue(
                         continue
                     raise ClaimAdmissionUncommitted("another unlaunched admission is retained")
                 claiming = before_claim()
+                managed_launch = claiming is not None
                 retained = load_run_state(home, issue_id)
                 snapshot["previous_run"] = retained.to_json() if retained is not None else None
                 snapshot["run"] = claiming.to_json() if claiming is not None else snapshot["previous_run"]
+                snapshot["waiter"] = state["issues"].get(key) if cap is not None else None
                 intent = snapshot
                 files.replace_json(intent_name, snapshot)
                 if claiming is not None:
-                    save_run_state(home, claiming)
+                    _save_admission_pointer(home, claiming)
 
             def tracker(args):
                 nonlocal intent
@@ -486,22 +664,22 @@ def claim_ordinary_issue(
             elif intent is None and result.reason != "claim_contention_deferred":
                 state["issues"].pop(key, None)
         if result.claimed:
-            with protected_pr_lock(home) as files:
-                files.remove_json(name)
-                files.remove_json(intent_name)
+            if not managed_launch:
+                with protected_pr_lock(home) as files:
+                    _retire_admission_journal(files, issue_id)
         elif intent is not None:
             if result.attempts_exhausted:
                 with protected_pr_lock(home) as files:
                     if intent["run"] != intent["previous_run"]:
-                        run_state_path(home, issue_id).unlink(missing_ok=True)
+                        _clear_admission_pointer(run_state_path(home, issue_id))
                     files.remove_json(intent_name)  # Normal budget exhaustion already retired the claim.
-            elif not reconcile_unlaunched_admission(home, claims, issue_id):
+            elif reconcile_ordinary_admission(home, claims, issue_id) != "settled":
                 raise ClaimAdmissionUncommitted("tracker admission has no exact recovery proof")
         return result
     except Exception as exc:
         if intent is not None:
             try:
-                if reconcile_unlaunched_admission(home, claims, issue_id) or intent["stage"] == "prepared":
+                if reconcile_ordinary_admission(home, claims, issue_id) == "settled" or intent["stage"] == "prepared":
                     return ClaimResult(False, reason="protected_admission_deferred")
             except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                 raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
@@ -1159,6 +1337,8 @@ def reap_stale_claims_for_home(
     def record_reaped_incident(record: ClaimRecord, transition: str) -> None:
         from .dispatch_failures import dispatch_failure_state_dir, record_failure
 
+        if _admission_retained(home, record.issue_id):
+            raise ClaimAdmissionUncommitted("protected admission requires recovery")
         state = load_run_state(home, record.issue_id)
         heartbeat = record.heartbeat_at or record.claimed_at
         record_failure(
@@ -1178,7 +1358,16 @@ def reap_stale_claims_for_home(
 
     if not isinstance(cl, ChainlinkClaims):
         return cl.reap_home(ttl=ttl)
-    return cl.reap_home(ttl=ttl, before_rearm=record_reaped_incident)
+
+    def guarded_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        # The release-only reaper path does not call before_rearm.
+        if tuple(args[1:3]) == ("locks", "steal") and _admission_retained(home, int(args[3])):
+            return subprocess.CompletedProcess(args, 1, "", "protected admission requires recovery")
+        return cl.runner(args)
+
+    reaper = copy(cl)
+    reaper.runner = guarded_runner
+    return reaper.reap_home(ttl=ttl, before_rearm=record_reaped_incident)
 
 
 @dataclasses.dataclass(frozen=True)
