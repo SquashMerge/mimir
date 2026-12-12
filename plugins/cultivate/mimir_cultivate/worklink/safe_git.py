@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+import base64
 import ctypes
 import errno
 import fcntl
@@ -22,10 +24,96 @@ _MAX_FILE_BYTES = 1024 * 1024
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _METADATA_TOKEN_FILE = "identity-token"
 _METADATA_TOKEN = re.compile(r"[0-9a-f]{64}")
+_GITHUB_REPO = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+")
 
 
 class SafeGitError(RuntimeError):
     pass
+
+
+class ExistingPRPushCode(StrEnum):
+    DESTINATION_NOT_AUTHORIZED = "destination_not_authorized"
+    UNVERIFIABLE_LINEAGE = "unverifiable_lineage"
+    NOT_FAST_FORWARD = "not_fast_forward"
+    CONCURRENT_UPDATE = "concurrent_update"
+    PUSH_FAILED = "push_failed"
+
+
+class ExistingPRPushRefusal(SafeGitError):
+    def __init__(self, code: ExistingPRPushCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True, kw_only=True)
+class GitHubRepositoryIdentity:
+    repository_id: int
+    slug: str
+
+    def matches(self, other: GitHubRepositoryIdentity) -> bool:
+        return self.repository_id == other.repository_id and self.slug.lower() == other.slug.lower()
+
+
+@dataclass(frozen=True, kw_only=True)
+class GitHubRepositoryAccess:
+    """Identity and permission from an authenticated repository response."""
+
+    repository: GitHubRepositoryIdentity
+    principal_id: int
+    can_push: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class VerifiedGitHubPushCredential:
+    """Controller-captured token whose provider identity has been verified."""
+
+    principal_id: int
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class VerifiedPRPushTarget:
+    """Live controller observations for the bound, open, bot-owned PR.
+
+    ``maintainer_edit_eligible`` includes verified fork eligibility and opt-in,
+    not just the PR's opt-in flag. None of these fields come from the worker.
+    """
+
+    head_repo: GitHubRepositoryIdentity
+    base_repo: GitHubRepositoryIdentity
+    head_ref: str
+    expected_oid: str
+    head_access: GitHubRepositoryAccess
+    base_access: GitHubRepositoryAccess | None = None
+    maintainer_edit_eligible: bool = False
+
+    def _authorized_url(self, credential: VerifiedGitHubPushCredential) -> str:
+        base = self.base_access
+        can_edit_fork = (
+            self.maintainer_edit_eligible is True
+            and self.head_repo.repository_id != self.base_repo.repository_id
+            and base is not None
+            and base.repository.matches(self.base_repo)
+            and base.principal_id == credential.principal_id
+            and base.can_push is True
+        )
+        slug = self.head_repo.slug
+        if (
+            not _GITHUB_REPO.fullmatch(slug)
+            or slug.split("/")[1] in {".", ".."}
+            or self.head_repo.repository_id <= 0
+            or credential.principal_id <= 0
+            or not credential.token
+            or any(char.isspace() for char in credential.token)
+            or not self.head_access.repository.matches(self.head_repo)
+            or self.head_access.principal_id != credential.principal_id
+            or not (self.head_access.can_push is True or can_edit_fork)
+        ):
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
+                "the verified GitHub principal cannot push to the PR head repository",
+            )
+        return f"https://github.com/{slug}.git"
 
 
 @dataclass(frozen=True)
@@ -271,6 +359,17 @@ class ControllerGitPublication:
         text: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess:
+        return self._run(*args, check=check, input=input, text=text, timeout=timeout)
+
+    def _run(
+        self,
+        *args: str,
+        check: bool = False,
+        input: str | bytes | None = None,
+        text: bool = True,
+        timeout: float | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
         if not args or any(not isinstance(value, str) or "\x00" in value for value in args):
             raise ValueError("publication Git arguments must be non-empty strings")
         with self._lock:
@@ -290,7 +389,7 @@ class ControllerGitPublication:
                 command,
                 capture_output=True,
                 check=False,
-                env=_publication_environment(self._index_path),
+                env=_publication_environment(self._index_path) | (env_overrides or {}),
                 input=input,
                 pass_fds=(self._checkout_fd, self._git_fd, self._object_fd),
                 text=text,
@@ -318,6 +417,82 @@ class ControllerGitPublication:
             check=check,
             timeout=timeout,
         )
+
+    def push_existing_pr(
+        self,
+        target: VerifiedPRPushTarget,
+        *,
+        credential: VerifiedGitHubPushCredential,
+        candidate_oid: str,
+        timeout: float = 120,
+    ) -> None:
+        """Conditionally advance the verified PR head to the exact tested commit.
+
+        The caller verifies PR ownership, provider activity and candidate evidence
+        before calling, and re-observes the PR before claiming a published result.
+        """
+        url = target._authorized_url(credential)
+        ref = target.head_ref
+        try:
+            if not ref.startswith("refs/heads/"):
+                raise SafeGitError("not a branch ref")
+            _validated_branch_ref(ref.removeprefix("refs/heads/"))
+        except SafeGitError as exc:
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
+                "the PR head destination is not a full branch ref",
+            ) from exc
+
+        expected_oid = target.expected_oid
+        for oid in (expected_oid, candidate_oid):
+            if _OBJECT_ID.fullmatch(oid) and oid.strip("0"):
+                resolved = self.run(
+                    "--no-replace-objects", "rev-parse", "--verify", f"{oid}^{{commit}}",
+                    timeout=timeout,
+                )
+                if resolved.returncode == 0 and resolved.stdout.strip() == oid:
+                    continue
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.UNVERIFIABLE_LINEAGE,
+                "the expected head and candidate must be exact, locally available commit OIDs",
+            )
+        ancestry = self.run(
+            "--no-replace-objects", "merge-base", "--is-ancestor", expected_oid, candidate_oid,
+            timeout=timeout,
+        )
+        if ancestry.returncode == 1 or expected_oid == candidate_oid:
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.NOT_FAST_FORWARD, "the candidate does not advance the expected PR head",
+            )
+        if ancestry.returncode != 0:
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.UNVERIFIABLE_LINEAGE, "the PR head ancestry could not be verified",
+            )
+
+        auth = base64.b64encode(f"x-access-token:{credential.token}".encode()).decode("ascii")
+        refspec = f"{candidate_oid}:{ref}"
+        try:
+            pushed = self._run(
+                "--no-replace-objects",
+                "-c", "credential.helper=",
+                "-c", "http.followRedirects=false",
+                "-c", "protocol.allow=never",
+                "-c", "protocol.https.allow=always",
+                "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                f"--force-with-lease={ref}:{expected_oid}", url, refspec,
+                timeout=timeout,
+                env_overrides={
+                    "LC_ALL": "C",  # Git translates even porcelain's status summaries.
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": f"http.{url}.extraheader",
+                    "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
+                },
+            )
+        except subprocess.TimeoutExpired:
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.PUSH_FAILED, "the PR push timed out; re-observe the head before retrying",
+            ) from None
+        _check_existing_pr_push(pushed, refspec, ref, expected_oid)
 
     def reclaim_checkout(self) -> list[str]:
         """Repair worker permissions, then refresh only the private index stats."""
@@ -400,6 +575,42 @@ class ControllerGitPublication:
                 raise SafeGitError("checkout Git object database was replaced")
         finally:
             os.close(reopened_objects)
+
+
+def _check_existing_pr_push(
+    result: subprocess.CompletedProcess[str], refspec: str, ref: str, expected_oid: str,
+) -> None:
+    for line in result.stdout.splitlines():
+        fields = line.split("\t", 2)
+        if len(fields) != 3 or fields[1] != refspec:
+            continue
+        flag, _, status = fields
+        if flag == " " and result.returncode == 0:
+            return
+        # Git checks "up to date" before the lease. That is not our update.
+        if flag == "=" or status == "[rejected] (stale info)" or (
+            status == "[remote rejected] (failed to update ref)"
+            and any(
+                f"cannot lock ref '{ref}'" in diagnostic and f"but expected {expected_oid}" in diagnostic
+                for diagnostic in result.stderr.splitlines()
+            )
+        ):
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.CONCURRENT_UPDATE, "the PR head changed before the conditional update",
+            )
+        if status.startswith("[remote rejected]") and status != "[remote rejected] (failed to update ref)":
+            raise ExistingPRPushRefusal(
+                ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused the PR head update",
+            )
+    if re.search(r"The requested URL returned error: (401|403)\b", result.stderr):
+        raise ExistingPRPushRefusal(
+            ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused authentication or push access",
+        )
+    # Do not relay subprocess diagnostics from an authenticated command. An
+    # unknown outcome must be reconciled by observing the provider before retry.
+    raise ExistingPRPushRefusal(
+        ExistingPRPushCode.PUSH_FAILED, "the PR head update was not confirmed; re-observe it before retrying",
+    )
 
 
 def _validate_metadata_token(metadata_fd: int, expected: object) -> None:
