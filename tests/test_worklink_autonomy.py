@@ -554,6 +554,145 @@ def test_pr_remediation_shared_arbiter_counts_real_issue_claims_and_alternates(t
     assert arm(7)["slot"]
 
 
+@pytest.fixture
+def shared_issue_claims(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink.ci_recovery import save_checkpoint
+    from mimir_cultivate.worklink.evidence import WorklinkEvidence
+    from mimir_cultivate.worklink.run_state import WorklinkRunState, save_run_state
+
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+    monkeypatch.delenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", raising=False)
+    (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
+
+    class Tracker(FakeChainlink):
+        generation = 0
+        locks = None
+
+        def __call__(self, args):
+            tail = args[1:]
+            if tail[:2] == ["locks", "list"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"locks": self.locks}), "")
+            if tail[:2] == ["locks", "claim"]:
+                self.generation += 1
+                self.locks[tail[2]] = {"issue_id": int(tail[2]), "agent_id": "tracker",
+                                       "claimed_at": str(self.generation)}
+            if tail[:2] == ["locks", "release"]:
+                del self.locks[tail[2]]
+            if tail[:2] == ["issue", "comment"]:
+                self.comments.setdefault(int(tail[2]), []).append(tail[3])
+            return super().__call__(args)
+
+    tracker = Tracker()
+    tracker.locks = {}
+    claims = ChainlinkClaims(agent_id="controller", runner=tracker, home_path=tmp_path)
+
+    def reserve(issue):
+        return autonomy.claim_ordinary_issue(tmp_path, claims, issue, [], labels=["worklink:ready"],
+                                             issue_title="leaf", cap=1, before_claim=lambda: None)
+
+    def write_phase(record, phase):
+        state = WorklinkRunState(
+            record.issue_id, record.attempt, "opencode", "local_subprocess", "controller", "0",
+            f"issue/{record.issue_id}-a1", "main", "main", str(tmp_path), "https://github.com/acme/widget.git",
+            None, record.claimed_at.isoformat(), phase=phase,
+        )
+        save_run_state(tmp_path, state)
+        return state
+
+    def park(record, phase="ci_wait"):
+        state = write_phase(record, phase)
+        evidence = WorklinkEvidence(
+            issue=state.issue_id, attempt=state.attempt, backend=state.backend,
+            branch=state.branch, base_ref=state.base_ref, checkout=state.checkout,
+            started_at=state.started_at, finished_at=state.started_at, files_changed=["fix.py"],
+            diff_stat="1 file", commands=[], tests=None, pr_url=f"https://github.com/acme/widget/pull/{state.issue_id}",
+            status="ci_waiting", builder_complete=True, gate_mode="ci", head_sha="a" * 40,
+        )
+        save_checkpoint(tmp_path, state, record, evidence, protect_bound_leaf=True, claims=claims)
+
+    return tracker, claims, reserve, write_phase, park
+
+
+def test_pr_remediation_only_exact_parked_claim_is_free(tmp_path, shared_issue_claims):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    tracker, claims, reserve, write_phase, park = shared_issue_claims
+    record = reserve(29).record
+    write_phase(record, "ci_wait")
+    assert not autonomy.check_concurrency(tmp_path, claims=claims).allowed
+    assert ownership.admit_or_attach(
+        tmp_path, "acme/widget", 7, head_repo="acme/widget", head_ref="refs/heads/repair",
+        delivery_id="review", order={"head_sha": "a" * 40}, expires=int(time.time()) + 300,
+    ) == "queued"
+
+    def arm():
+        return ownership.try_arm_pr(tmp_path, "acme/widget", 7, claims=claims, cap=1,
+                                    controller_identity={"pid": 1})
+
+    assert arm() is None
+    park(record)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    tracker.locks["29"]["claimed_at"] = "different reservation"
+    assert arm() is None
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 1
+    tracker.locks["29"]["claimed_at"] = "1"
+    assert arm()["slot"]
+    assert not autonomy.acquire_ordinary_ci_slot(tmp_path, claims, record, cap=1)
+    sequence = ownership.read_pr_ledger(tmp_path)["issues"]["29"]["sequence"]
+    assert not autonomy.acquire_ordinary_ci_slot(tmp_path, claims, record, cap=1)
+    assert ownership.read_pr_ledger(tmp_path)["issues"]["29"]["sequence"] == sequence
+    ownership.update_pr_owner(tmp_path, "acme/widget", 7, owner_id="review", generation=1, phase="terminal")
+    assert autonomy.acquire_ordinary_ci_slot(tmp_path, claims, record, cap=1)
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 1
+    assert len(tracker.locks) == 1
+
+
+def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(tmp_path, monkeypatch, shared_issue_claims):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+    from mimir_cultivate.worklink.run_state import load_run_state
+
+    tracker, claims, reserve, _, park = shared_issue_claims
+    earlier = reserve(29).record
+    park(earlier)
+    later = reserve(18).record
+    park(later, "ci_slot_wait")
+    ownership.register_issue_waiter(tmp_path, 29)
+    ownership.register_issue_waiter(tmp_path, 18)
+    assert not autonomy.acquire_ordinary_ci_slot(tmp_path, claims, later, cap=1)
+    assert autonomy.acquire_ordinary_ci_slot(tmp_path, claims, earlier, cap=1)
+    assert claims.release_issue(29)
+
+    original = ownership.ProtectedPRFiles.replace_json
+
+    def fail_commit(*_):
+        raise OSError("admission write failed")
+
+    with monkeypatch.context() as patch:
+        # Fail once at the repair charge, not at the invalid waiter cleanup.
+        def fail_charge(files, name, state):
+            if "18" not in state["remote_claims"]:
+                fail_commit()
+            original(files, name, state)
+
+        patch.setattr(ownership.ProtectedPRFiles, "replace_json", fail_charge)
+        with pytest.raises(OSError, match="admission write failed"):
+            autonomy.acquire_ordinary_ci_slot(tmp_path, claims, later, cap=1)
+    assert load_run_state(tmp_path, 18).phase == "ci_slot_wait"
+    assert "18" not in ownership.read_pr_ledger(tmp_path)["issues"]
+    assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    ownership.register_issue_waiter(tmp_path, 91)
+    with monkeypatch.context() as patch:
+        patch.setattr(ownership.ProtectedPRFiles, "replace_json", fail_commit)
+        with pytest.raises(OSError, match="admission write failed"):
+            reserve(91)
+    assert "91" not in tracker.locks
+    ownership.cancel_issue_waiter(tmp_path, 91)
+
+    with pytest.raises(ownership.PRControlError, match="lost its exact claim"):
+        autonomy.acquire_ordinary_ci_slot(tmp_path, claims, replace(later, attempt=2), cap=1)
+    assert not ownership.read_pr_ledger(tmp_path)["issues"]
+
+
 def test_configured_attempt_budget_reaches_every_blocking_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

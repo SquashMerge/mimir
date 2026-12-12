@@ -23,6 +23,7 @@ neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -46,9 +47,13 @@ from .claims import (
     ShutdownClaimFailure,
     WORKLINK_CLAIM_OWNER_ENV,
     WORKLINK_EPIC_LABEL,
+    _CLAIM_CRITICAL_SECTION,
     worklink_lock_claimant,
 )
-from .pr_ownership import arm_issue, charged_pr_slots, next_ready_owner, pr_ledger_transaction
+from .pr_ownership import (
+    PRControlError, arm_issue, cancel_issue_waiter, charged_pr_slots, claim_identity, claim_lock_identity,
+    local_issue_claim_ids, next_ready_owner, pr_ledger_transaction, protected_leaf_claim_refusal,
+)
 from .checkout import prune_attempt_checkouts, report_foreign_owned_git_objects
 from .control import _claim_mutex
 from .dispatch_failures import _find_latest_evidence_file_for_issue
@@ -71,6 +76,7 @@ from .run_state import (
     load_orphan_block_record,
     load_run_state,
     list_orphan_block_records,
+    save_run_state,
 )
 
 # Fallback for claim comments from standalone callers without an identity.
@@ -237,8 +243,26 @@ def check_concurrency(
     cap = worklink_defaults(home).max_concurrent
     cl = claims or make_claims(home, agent_id=agent_id)
     with pr_ledger_transaction(home) as state:
-        active = cl.active_worklink_lock_count(exclude_label=WORKLINK_EPIC_LABEL) + charged_pr_slots(state)
+        active = len(local_issue_claim_ids(state, cl)) + charged_pr_slots(state)
     return ConcurrencyCheck(allowed=active < cap, active=active, cap=cap)
+
+
+class ClaimAdmissionUncommitted(PRControlError):
+    """A real reservation may remain; do not clear its recovery pointer."""
+
+
+class _OrdinaryCapacityDeferred(Exception):
+    pass
+
+
+@contextmanager
+def _locked_tracker_claims(home: Path):
+    with _claim_mutex(home):
+        token = _CLAIM_CRITICAL_SECTION.set(True)
+        try:
+            yield
+        finally:
+            _CLAIM_CRITICAL_SECTION.reset(token)
 
 
 def claim_ordinary_issue(
@@ -246,45 +270,116 @@ def claim_ordinary_issue(
     labels: Sequence[str], issue_title: str, cap: int | None, before_claim: Callable[[], None],
 ) -> ClaimResult:
     """Arbitrate before the real claim; a successful issue is only counted there."""
-    with pr_ledger_transaction(home) as state:
-        limit = None
-        if cap is not None:
-            arm_issue(state, issue_id, expires=int(time.time()) + 300)
-            if next_ready_owner(state) != ("issue", str(issue_id)):
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    result = None
+    lock = None
+    key = str(issue_id)
+    try:
+        with pr_ledger_transaction(home) as state:
+            refusal = protected_leaf_claim_refusal(state, issue_id)
+            if refusal is not None:
+                state["issues"].pop(key, None)
+                return ClaimResult(False, reason=refusal)
+            limit = None
+            if cap is not None:
+                arm_issue(state, issue_id, expires=int(time.time()) + 300)
+                if next_ready_owner(state) != ("issue", key):
+                    return ClaimResult(False, reason="worklink_admission_wait")
+                limit = cap - charged_pr_slots(state)
+                if limit <= 0:
+                    return ClaimResult(False, reason="worklink_admission_wait")
+
+            def authorize_claim() -> None:
+                if limit is not None:
+                    # claim_issue invokes this with its tracker mutex held;
+                    # borrow it for the capacity check as well as the claim.
+                    token = _CLAIM_CRITICAL_SECTION.set(True)
+                    try:
+                        if len(local_issue_claim_ids(state, claims) - {issue_id}) >= limit:
+                            raise _OrdinaryCapacityDeferred
+                    finally:
+                        _CLAIM_CRITICAL_SECTION.reset(token)
+                before_claim()
+
+            # Shared arbitration replaces both the old cap and its issue-ID
+            # ordering, but still uses actual Chainlink reservation and labels.
+            try:
+                result = claims.claim_issue(issue_id, comments, labels=labels, issue_title=issue_title,
+                                            before_claim=authorize_claim)
+            except _OrdinaryCapacityDeferred:
                 return ClaimResult(False, reason="worklink_admission_wait")
-            limit = cap - charged_pr_slots(state)
-            if limit <= 0:
-                return ClaimResult(False, reason="worklink_admission_wait")
-        result = claims.claim_issue(
-            issue_id, comments, labels=labels, issue_title=issue_title,
-            max_active_locks=limit, exclude_active_label=WORKLINK_EPIC_LABEL, before_claim=before_claim,
-        )
-        if result.claimed:
-            state["last_admitted_class"] = "issue"
-            state["issues"].pop(str(issue_id), None)
-        elif not ((result.reason or "").startswith("concurrency cap reached (")
-                  or result.reason == "claim_contention_deferred"):
-            state["issues"].pop(str(issue_id), None)
+            if result.claimed:
+                try:
+                    lock = claim_lock_identity(claims, issue_id)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # An uncertain reservation can still be charged; it cannot be rolled back blindly.
+                state["remote_claims"].pop(key, None)
+                state["last_admitted_class"] = "issue"
+                state["issues"].pop(key, None)
+            elif result.reason != "claim_contention_deferred":
+                state["issues"].pop(key, None)
         return result
+    except Exception as exc:
+        if result is not None and result.claimed:
+            try:
+                with _locked_tracker_claims(home):
+                    released = (lock is not None and claim_lock_identity(claims, issue_id) == lock
+                                and same_ci_claim(latest_ci_claim(claims, issue_id), result.record)
+                                and claims.release_issue(issue_id))
+            except (OSError, RuntimeError, ValueError):
+                released = False
+            if not released:
+                raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
+        raise
+
+
+def observe_ci_reservation(home: Path, claims: ChainlinkClaims, record: ClaimRecord) -> dict | None:
+    """Pair a hosted-CI checkpoint with the exact live tracker reservation."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
+    try:
+        with _locked_tracker_claims(home):
+            lock = claim_lock_identity(claims, record.issue_id)
+            if lock is not None and same_ci_claim(latest_ci_claim(claims, record.issue_id), record):
+                return {"claim": claim_identity(record), "lock": lock}
+    except (OSError, ValueError, RuntimeError):
+        pass  # A valid hosted checkpoint need not prove that its reservation is free.
+    return None
 
 
 def acquire_ordinary_ci_slot(home: Path, claims: ChainlinkClaims, record: ClaimRecord, *, cap: int) -> bool:
     """Apply the shared arbiter only when hosted CI requests local repair."""
+    from .ci_recovery import latest_ci_claim, same_ci_claim
+
     issue_id = record.issue_id
-    with pr_ledger_transaction(home) as state:
-        arm_issue(state, issue_id, expires=int(time.time()) + 300)
-        if next_ready_owner(state) != ("issue", str(issue_id)):
-            return False
-        limit = cap - charged_pr_slots(state)
-        if limit <= 0:
-            return False
-        if claims.try_acquire_ci_slot(record, cap=limit):
+    key = str(issue_id)
+    try:
+        with pr_ledger_transaction(home) as state, _locked_tracker_claims(home):
+            run = load_run_state(home, issue_id)
+            remote = state["remote_claims"].get(key)
+            if (run is None or run.attempt != record.attempt or run.handle_substrate != "controller"
+                    or run.phase not in {"ci_wait", "ci_slot_wait"}
+                    or not claims._lock_still_held_by(record)
+                    or not same_ci_claim(latest_ci_claim(claims, issue_id), record)
+                    or (remote is not None and (
+                        claim_identity(record) != remote["claim"] or claim_lock_identity(claims, issue_id) != remote["lock"]
+                    ))):
+                raise PRControlError("CI repair admission lost its exact claim or wait state")
+            arm_issue(state, issue_id, expires=int(time.time()) + 300)
+            if (next_ready_owner(state) != ("issue", key)
+                    or len(local_issue_claim_ids(state, claims) - {issue_id}) + charged_pr_slots(state) >= cap):
+                return False
+            state["remote_claims"].pop(key, None)
             state["last_admitted_class"] = "issue"
-            state["issues"].pop(str(issue_id), None)
-            return True
-        if claims._earlier_ci_slot_waiter(issue_id):
-            state["issues"].pop(str(issue_id), None)
-        return False
+            state["issues"].pop(key, None)
+        # The exact reservation is already charged. A failed write cannot
+        # authorize local work or make the reservation invisible to admission.
+        save_run_state(home, dataclasses.replace(run, phase="ci_repair"))
+        return True
+    except BaseException:
+        cancel_issue_waiter(home, issue_id)
+        raise
 
 
 

@@ -58,18 +58,21 @@ def test_active_run_owns_publication_through_gate_and_repairs(tmp_path, monkeypa
     assert remediation_ownership_refusal("another/repo", 7) is None
 
 
-@pytest.mark.parametrize("release", ["ready", "blocked", "terminal", "salvaged"])
-def test_released_publications_are_not_owned(tmp_path, monkeypatch, release):
+def test_completed_publication_without_run_pointer_is_not_owned(tmp_path, monkeypatch):
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    run, evidence_path = _own_pr(tmp_path)
-    if release == "salvaged":
-        path = publication_release_path(tmp_path, evidence_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"pr_url": "https://github.com/owner/repo/pull/7"}))
-    else:
-        # All normal terminal paths retire this pointer; the evidence remains.
-        clear_run_state(tmp_path, run.issue_id)
+    run, _ = _own_pr(tmp_path)
+    clear_run_state(tmp_path, run.issue_id)
     assert remediation_ownership_refusal("owner/repo", 7) is None
+
+
+def test_pr_remediation_unverified_publication_release_does_not_open_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    _, evidence_path = _own_pr(tmp_path)
+    path = publication_release_path(tmp_path, evidence_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"pr_url": "https://github.com/owner/repo/pull/7"}))
+    assert "Worklink owns this PR" in remediation_ownership_refusal("owner/repo", 7)
+    assert _submit(tmp_path) == "deferred"
 
 
 def test_old_attempt_does_not_own_pr_for_new_run(tmp_path, monkeypatch):
@@ -254,7 +257,7 @@ def test_pr_remediation_editable_state_is_not_authority_after_restart(tmp_path, 
     assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7) is None
     clear_run_state(tmp_path, run.issue_id)
     assert _submit(tmp_path) == "queued"
-    claims = SimpleNamespace(active_worklink_lock_count=lambda **_: 0)
+    claims = SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: [])
     running = ownership.try_arm_pr(tmp_path, "owner/repo", 7, claims=claims, cap=1,
                                    controller_identity={"pid": 123, "start_ticks": 456})
     assert running["slot"]
@@ -326,70 +329,261 @@ def test_pr_remediation_ledger_atomic_abort_and_invalid_identity(tmp_path):
     assert decoy.read_bytes() == before
 
 
-def test_pr_remediation_leaf_open_crash_gap_and_protected_ci(tmp_path):
-    from mimir_cultivate.worklink.ci_gate import StarvedReruns
-    from mimir_cultivate.worklink.ci_recovery import (
-        checkpoint_path, load_checkpoint, load_starved_reruns, save_checkpoint, save_starved_reruns,
-    )
+def test_pr_remediation_concurrent_sidecar_initialization(tmp_path, monkeypatch):
+    directory = ownership.pr_control_directory(tmp_path)
+    for path in (directory.parent.parent, directory.parent, directory):
+        path.mkdir(mode=0o700)
+    original_open = ownership.os.open
+    original_listdir = ownership.os.listdir
+    sampled = []
+
+    def interleaved_open(path, *args, **kwargs):
+        try:
+            return original_open(path, *args, **kwargs)
+        except FileNotFoundError:
+            if path == "pr-control.lock":
+                monkeypatch.setattr(ownership.os, "open", original_open)
+                assert _submit(tmp_path) == "queued"
+                reader = kwargs["dir_fd"]
+
+                def list_after_commit(path):
+                    if type(path) is int and path == reader:
+                        monkeypatch.setattr(ownership.os, "listdir", original_listdir)
+                        entries = original_listdir(directory)
+                        assert ownership.LEDGER in entries and "pr-control.lock" in entries
+                        sampled.extend(entries)
+                        return entries
+                    return original_listdir(path)
+
+                monkeypatch.setattr(ownership.os, "listdir", list_after_commit)
+            raise
+
+    monkeypatch.setattr(ownership.os, "open", interleaved_open)
+    try:
+        observed = ownership.resolve_pr_owner(tmp_path, "owner/repo", 7)
+    except ownership.PRControlError as exc:
+        observed = str(exc)
+    assert observed == ownership.PROwner("pr", "real", "queued")
+    assert ownership.LEDGER in sampled
+
+    (directory / "pr-control.lock").unlink()
+    with pytest.raises(ownership.PRControlError, match="state has no lock"):
+        ownership.resolve_pr_owner(tmp_path, "owner/repo", 7)
+
+
+@pytest.fixture
+def protected_leaf(tmp_path):
     from mimir_cultivate.worklink.claims import ClaimRecord
     from mimir_cultivate.worklink.evidence import WorklinkEvidence
-    from mimir_cultivate.worklink.orchestrator import _leaf_publication
+    from test_worklink_ci_gate import A, PR, Forge, check
 
-    url = "https://github.com/owner/repo/pull/7"
-    attempts = []
-
-    def open_then_lose_receipt():
-        attempts.append(url)
-        assert _submit(tmp_path) == "deferred"
-        raise ConnectionError("provider reply lost after open")
-
-    with pytest.raises(ConnectionError, match="provider reply lost"):
-        with _leaf_publication(tmp_path, 2252, 1) as intent:
-            intent.open_pr(tmp_path, "owner/repo", "worklink/7", 2252, 1, open_then_lose_receipt,
-                           head_repo="owner/repo")
-    (tmp_path / "state/worklink/publications/2252.json").unlink()
-    with pytest.raises(ownership.PRControlError, match="pending provider effect"):
-        with _leaf_publication(tmp_path, 2252, 1) as intent:
-            intent.open_pr(tmp_path, "owner/repo", "worklink/7", 2252, 1, open_then_lose_receipt,
-                           head_repo="owner/repo")
-    assert attempts == [url]
-    assert ownership.resolve_pr_owner(
-        tmp_path, "owner/repo", 7, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
-    ) == ownership.PROwner("leaf", "2252/1", "publishing")
-    assert _submit(tmp_path) == "deferred"
-
-    # The controller recovered the one authenticated provider result.
-    ownership.bind_leaf_publication(tmp_path, 2252, 1, url)
-    assert not ownership.read_pr_ledger(tmp_path)["pending_leaves"]
-    assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7).owner_id == "2252/1"
-    assert _submit(tmp_path) == "attached"
     now = datetime.now(UTC)
-    claim = ClaimRecord(2252, 1, "controller", now)
+    claim = ClaimRecord(2050, 1, "controller", now)
     run = WorklinkRunState(
-        2252, 1, "opencode", "local_subprocess", "controller", "123", "worklink/7",
-        "main", "main", str(tmp_path), "https://github.com/owner/repo.git",
+        2050, 1, "opencode", "local_subprocess", "controller", "0", "issue/2050-a1",
+        "main", "main", str(tmp_path), "https://github.com/acme/widget.git",
         None, now.isoformat(), checkout=str(tmp_path), phase="ci_wait",
     )
     evidence = WorklinkEvidence(
-        issue=2252, attempt=1, backend=run.backend, branch=run.branch, checkout=run.checkout,
+        issue=2050, attempt=1, backend=run.backend, branch=run.branch, checkout=run.checkout, base_ref="main",
         started_at=run.started_at, finished_at=now.isoformat(), files_changed=["fix.py"],
-        diff_stat="1 file", commands=[], tests=None, pr_url=url, status="ci_waiting",
-        builder_complete=True, gate_mode="ci", head_sha="a" * 40,
+        diff_stat="1 file", commands=[], tests=None, pr_url=PR, status="ci_waiting",
+        builder_complete=True, gate_mode="ci", head_sha=A,
     )
-    save_checkpoint(tmp_path, run, claim, evidence, protect_bound_leaf=True, starved_reruns=StarvedReruns())
-    checkpoint = checkpoint_path(tmp_path, 2252)
-    assert load_checkpoint(checkpoint, authority_home=tmp_path)[2].head_sha == "a" * 40
-    save_starved_reruns(checkpoint, StarvedReruns(counts={"suite": 1}, rerun_jobs={123}),
-                       authority_home=tmp_path)
-    assert load_starved_reruns(checkpoint, authority_home=tmp_path).rerun_jobs == {123}
-    forged = json.loads(checkpoint.read_text())
-    forged["starved_reruns"] = {"counts": {}, "jobs": []}
-    checkpoint.write_text(json.dumps(forged))
-    with pytest.raises(ownership.PRControlError, match="differs"):
-        load_checkpoint(checkpoint, authority_home=tmp_path)
+    fake = Forge({A: [check("success")]})
+    fake.locks.clear()
+    fake.comments.append(claim.to_comment())
+    fake.labels = {"worklink:ci-waiting"}
+
+    def bind():
+        ownership.begin_leaf_publication(tmp_path, "acme/widget", run.branch, 2050, 1, head_repo="acme/widget")
+        ownership.bind_leaf_publication(tmp_path, 2050, 1, PR)
+
+    def attach():
+        return ownership.admit_or_attach(
+            tmp_path, "acme/widget", 1, head_repo="acme/widget", head_ref=f"refs/heads/{run.branch}",
+            delivery_id="follow-up", order={"head_sha": A}, expires=int(time.time()) + 60,
+        )
+
+    return run, claim, evidence, fake, bind, attach
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["provider", "bound", "unknown", "not-started"])
+async def test_pr_remediation_leaf_open_crash_gap(tmp_path, monkeypatch, protected_leaf, failure):
+    from mimir_cultivate.worklink import orchestrator
+
+    state, claim, evidence, fake, _, attach = protected_leaf
+    pr = {
+        "number": 1, "state": "open", "user": {"login": "bot"},
+        "head": {"repo": {"full_name": "acme/widget"}, "ref": state.branch, "sha": evidence.head_sha},
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+    created = []
+
+    def create():
+        assert attach() == "deferred"
+        if failure == "not-started":
+            raise orchestrator._LeafOpenNotStarted("client could not start")
+        if failure != "unknown":
+            created.append(pr)
+        if failure != "bound":
+            raise ConnectionError("provider reply lost")
+        return evidence.pr_url
+
+    def runner(args, **kwargs):
+        if args == ["gh", "api", "user"]:
+            return subprocess.CompletedProcess(args, 0, '{"login":"bot"}', "")
+        if args[:2] == ["gh", "api"] and args[2].startswith("repos/acme/widget/pulls?"):
+            assert "state=all" in args[2] and "head=acme%3Aissue%2F2050-a1" in args[2]
+            return subprocess.CompletedProcess(args, 0, json.dumps([created]), "")
+        return fake(args, **kwargs)
+
+    with pytest.raises((OSError, RuntimeError)):
+        with orchestrator._leaf_publication(tmp_path, claim.issue_id, claim.attempt) as intent:
+            intent.open_pr(tmp_path, "acme/widget", state.branch, claim.issue_id, claim.attempt,
+                           create, head_repo="acme/widget", recovery={
+                               "state": state.to_json(), "claim": claim.to_comment(), "publication": None,
+                               "evidence": orchestrator._evidence_json(replace(evidence, pr_url=None, status="completed")),
+                           })
+            raise OSError("crashed before evidence write")
+    marker = tmp_path / "state/worklink/publications/2050.json"
+    assert marker.exists()
+    worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path, runner=runner)
+    if failure == "not-started":
+        # Reattach resolves a proven no-effect; ordinary reattach then reports
+        # no retained worker, without manufacturing a new attempt.
+        result = await worker.reattach(2050)
+        assert result.pr_url is None and not marker.exists()
+        assert not ownership.read_pr_ledger(tmp_path)["pending_leaves"]
+    elif failure == "unknown":
+        result = await worker.run(2050)
+        assert result.status == "refused" and "unresolved" in result.reason
+        assert marker.exists() and attach() == "deferred"
+    else:
+        result = await worker.run(2050)
+        assert result.status == "ci_waiting" and result.pr_url == evidence.pr_url
+        assert len(created) == 1 and not marker.exists()
+        assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+        assert attach() == "attached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["review_changes_requested", "merged"])
+async def test_pr_remediation_protected_ci_commit_and_terminal_replay(tmp_path, monkeypatch, protected_leaf, outcome):
+    from mimir_cultivate.worklink import ci_gate, ci_recovery, orchestrator
+    from test_worklink_ci_gate import changes_requested, is_pr_query
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    bind()
+    assert attach() == "attached"
+    checkpoint = ci_recovery.checkpoint_path(tmp_path, claim.issue_id)
+    original_write = ci_recovery.atomic_write_json
+
+    def interrupt_checkpoint(path, payload):
+        if path == checkpoint:
+            raise OSError("crashed writing ordinary checkpoint")
+        original_write(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ci_recovery, "atomic_write_json", interrupt_checkpoint)
+        with pytest.raises(OSError, match="ordinary checkpoint"):
+            ci_recovery.save_checkpoint(
+                tmp_path, state, claim, evidence, protect_bound_leaf=True, starved_reruns=ci_gate.StarvedReruns(),
+            )
+        assert not checkpoint.exists()
+        assert ci_recovery.load_checkpoint(checkpoint, authority_home=tmp_path)[2].head_sha == evidence.head_sha
+        with pytest.raises(OSError, match="ordinary checkpoint"):
+            ci_recovery.save_starved_reruns(checkpoint, ci_gate.StarvedReruns(counts={"suite": 1}, rerun_jobs={123}),
+                                           authority_home=tmp_path)
+    checkpoint.write_text('{"starved_reruns":{"counts":{},"jobs":[]}}')
+    assert ci_recovery.load_starved_reruns(checkpoint, authority_home=tmp_path).rerun_jobs == {123}
     with pytest.raises(ownership.PRControlError, match="no matching"):
-        ownership.verify_leaf_ci(tmp_path, 2252, 2, url, "b" * 64)
-    ownership.finish_leaf_publication(tmp_path, 2252, 1, url)
-    assert ownership.resolve_pr_owner(tmp_path, "owner/repo", 7, delivery_id="real") == (
-        ownership.PROwner("pr", "real", "queued", "queued")
-    )
+        ownership.verify_leaf_ci(tmp_path, 2050, 2, evidence.pr_url, "b" * 64)
+
+    if outcome == "merged":
+        fake.state = "MERGED"
+    else:
+        fake.reviews = [changes_requested()]
+    monkeypatch.setattr(ci_gate, "_github_author_is_trusted", lambda *a, **kw: True)
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", "tracker")
+
+    def runner(args, **kwargs):
+        result = fake(args, **kwargs)
+        if args[1:3] == ["locks", "claim"]:
+            fake.locks[str(claim.issue_id)].update(agent_id="tracker", claimed_at="reservation-1")
+        if is_pr_query(args) and "mergeCommit" in args[-1]:
+            result.stdout = json.dumps({**json.loads(result.stdout), "mergeCommit": {"oid": "c" * 40}})
+        return result
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    with monkeypatch.context() as patch:
+        def interrupt_finish(*_):
+            raise OSError("crashed after issue routing")
+
+        patch.setattr(orchestrator, "finish_leaf_publication", interrupt_finish)
+        await ci_recovery.resume_for_home(tmp_path)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    assert ("worklink:review" if outcome == "merged" else "worklink:blocked") in fake.labels
+    assert ownership.leaf_ci_recoveries(tmp_path)
+    checkpoint.unlink()
+    await ci_recovery.resume_for_home(tmp_path)
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert not ownership.leaf_ci_recoveries(tmp_path)
+    assert not fake.locks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_pr_remediation_operator_release_commits_before_retirement(
+    tmp_path, monkeypatch, protected_leaf, interrupted,
+):
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import autonomy, ci_recovery, control, orchestrator
+
+    state, claim, evidence, fake, bind, attach = protected_leaf
+    bind()
+    ci_recovery.save_checkpoint(tmp_path, state, claim, evidence, protect_bound_leaf=True)
+    assert attach() == "attached"
+    pr = {
+        "number": 1, "html_url": evidence.pr_url, "state": "open", "merged": False,
+        "base": {"repo": {"full_name": "acme/widget"}, "ref": "main"},
+    }
+
+    def runner(args, **kwargs):
+        if args == ["gh", "api", "repos/acme/widget/pulls/1"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(pr), "")
+        return fake(args, **kwargs)
+
+    monkeypatch.setattr(control, "_runner", lambda *_: runner)
+    monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *_: runner)
+    checkpoint = ci_recovery.checkpoint_path(tmp_path, claim.issue_id)
+    args = SimpleNamespace(home=tmp_path, issue_id=claim.issue_id, attempt=2,
+                           reason="Release this exact publication", from_ci_wait=True)
+    assert commands._release_publication(args) == 1
+    assert checkpoint.exists()
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).phase == "parked_ci"
+    assert not ownership.read_pr_ledger(tmp_path)["publication_releases"]
+    args.attempt = claim.attempt
+
+    unlink = Path.unlink
+
+    def interrupt_retirement(path, *pos, **kwargs):
+        if path == checkpoint:
+            assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+            raise OSError("checkpoint retirement interrupted")
+        return unlink(path, *pos, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if interrupted:
+            patch.setattr(Path, "unlink", interrupt_retirement)
+        assert commands._release_publication(args) == 0
+    assert ownership.resolve_pr_owner(tmp_path, "acme/widget", 1).owner_id == "follow-up"
+    assert checkpoint.exists() is interrupted
+    assert fake.labels == {"worklink:blocked"}
+    await ci_recovery.resume_for_home(tmp_path)
+    assert not checkpoint.exists()
+    assert not ownership.leaf_ci_recoveries(tmp_path)
+    assert commands._release_publication(args) == 0
+    assert len([comment for comment in fake.comments if comment.startswith("WORKLINK_PUBLICATION_RELEASED")]) == 1
