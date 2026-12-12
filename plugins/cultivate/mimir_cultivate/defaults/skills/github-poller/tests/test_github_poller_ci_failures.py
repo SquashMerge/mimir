@@ -30,9 +30,9 @@ def test_ci_remediation_dispatch_classifies_before_editing(monkeypatch, tmp_path
     )
     prompt, = prompts
     assert "repo_diff(mode='base', failing_test=" in prompt
-    assert "when the classifier links the failure to the PR or attests an exact repair scope" in prompt
-    assert "report unrelated or insufficient evidence with `pr_comment` or operator escalation" in prompt
-    assert "leave the PR unchanged" in prompt
+    assert "Fix only if the classifier links the failure to the PR or attests exact repair paths" in prompt
+    assert "Otherwise leave the PR unchanged and report unrelated or insufficient evidence" in prompt
+    assert "via `pr_comment` or operator escalation" in prompt
 
 
 @pytest.fixture
