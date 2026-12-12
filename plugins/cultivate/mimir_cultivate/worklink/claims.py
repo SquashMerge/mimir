@@ -68,6 +68,7 @@ QUOTA_HOLD_PREFIX = "WORKLINK_QUOTA_HOLD "
 CI_RUNNER_STARVED_PREFIX = "WORKLINK_CI_RUNNER_STARVED "
 # Credit only the matching pre-checkout claim; ordinals still advance.
 BASE_FETCH_DEFERRED_PREFIX = "WORKLINK_BASE_FETCH_DEFERRED "
+SESSION_NOT_ADMITTED_PREFIX = "WORKLINK_SESSION_NOT_ADMITTED "
 LEASE_WAIT_PREFIX = "WORKLINK_LEASE_WAIT_TIMEOUT "
 MAX_LEASE_WAIT_RELEASES = 2
 # A planned restart must not consume the ordinary retry budget, but repeated
@@ -75,6 +76,11 @@ MAX_LEASE_WAIT_RELEASES = 2
 MAX_SHUTDOWN_ABORT_FORGIVENESS = 2
 # Automatic infrastructure retries need their own finite, per-generation cap.
 MAX_BASE_FETCH_DEFERRAL_FORGIVENESS = 2
+MAX_SESSION_ADMISSION_DEFERRALS = 2
+_INFRASTRUCTURE_DEFERRAL_LIMITS = {
+    BASE_FETCH_DEFERRED_PREFIX: MAX_BASE_FETCH_DEFERRAL_FORGIVENESS,
+    SESSION_NOT_ADMITTED_PREFIX: MAX_SESSION_ADMISSION_DEFERRALS,
+}
 REAPER_PREFIX = "WORKLINK_REAPER "
 REAPER_SKIP_SAMPLE_LIMIT = 20
 _CLEAN_PARK_MAX_BYTES = 2 * 1024 * 1024
@@ -299,7 +305,8 @@ def _parse_dt(value: str) -> datetime:
 
 def _scan_claim_history(
     comments: Iterable[str],
-) -> tuple[list[ClaimRecord], list[ShutdownAbortRecord], list[ShutdownAbortRecord], list[ShutdownAbortRecord], list[ShutdownAbortRecord], int]:
+) -> tuple[list[ClaimRecord], list[ShutdownAbortRecord], list[ShutdownAbortRecord],
+           dict[str, list[ShutdownAbortRecord]], list[ShutdownAbortRecord], int]:
     """Parse every claim record with its reset generation, plus the final one.
 
     Scans in comment order, so a ``WORKLINK_CLAIM_RESET`` marker advances the
@@ -320,7 +327,7 @@ def _scan_claim_history(
     records: list[ClaimRecord] = []
     aborts: list[ShutdownAbortRecord] = []
     stops: list[ShutdownAbortRecord] = []
-    deferrals: list[ShutdownAbortRecord] = []
+    deferrals: dict[str, list[ShutdownAbortRecord]] = {prefix: [] for prefix in _INFRASTRUCTURE_DEFERRAL_LIMITS}
     lease_waits: list[ShutdownAbortRecord] = []
     seen_claims: set[tuple[int, int, str, datetime]] = set()
     generation = 0
@@ -334,7 +341,7 @@ def _scan_claim_history(
                 prefix = next((p for p in (
                     SHUTDOWN_ABORT_PREFIX, OPERATOR_STOP_PREFIX, QUOTA_HOLD_PREFIX,
                     CI_RUNNER_STARVED_PREFIX,
-                    BASE_FETCH_DEFERRED_PREFIX,
+                    *_INFRASTRUCTURE_DEFERRAL_LIMITS,
                     LEASE_WAIT_PREFIX,
                 ) if line.startswith(p)), None)
                 if prefix is None:
@@ -355,7 +362,7 @@ def _scan_claim_history(
                     continue
                 target = (
                     aborts if prefix == SHUTDOWN_ABORT_PREFIX else
-                    deferrals if prefix == BASE_FETCH_DEFERRED_PREFIX else
+                    deferrals[prefix] if prefix in deferrals else
                     lease_waits if prefix == LEASE_WAIT_PREFIX else stops
                 )
                 target.append(replace(abort, generation=generation))
@@ -1445,15 +1452,16 @@ class ChainlinkClaims:
             for record in records
             if record.generation == generation
         }
-        deferred_keys: set[tuple[int, int, str, datetime]] = set()
-        for deferred in deferrals:
-            key = (deferred.issue_id, deferred.attempt, deferred.agent_id, deferred.claimed_at)
-            if deferred.generation != generation or key not in active_claims or key in deferred_keys:
-                continue
-            if len(deferred_keys) >= MAX_BASE_FETCH_DEFERRAL_FORGIVENESS:
-                break
-            deferred_keys.add(key)
-        forgiven.update(deferred_keys)
+        for prefix, markers in deferrals.items():
+            deferred_keys: set[tuple[int, int, str, datetime]] = set()
+            for deferred in markers:
+                key = (deferred.issue_id, deferred.attempt, deferred.agent_id, deferred.claimed_at)
+                if deferred.generation != generation or key not in active_claims or key in deferred_keys:
+                    continue
+                if len(deferred_keys) >= _INFRASTRUCTURE_DEFERRAL_LIMITS[prefix]:
+                    break
+                deferred_keys.add(key)
+            forgiven.update(deferred_keys)
         lease_keys: set[tuple[int, int, str, datetime]] = set()
         for hold in lease_waits:
             key = (hold.issue_id, hold.attempt, hold.agent_id, hold.claimed_at)

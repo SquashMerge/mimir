@@ -19,14 +19,15 @@ from mimir.redaction import redact_text
 STATE_FILE = "dispatch_failures.json"
 POLLER_NAME = "worklink-ready-queue"
 INITIAL_BACKOFF_MINUTES = 15
-BASE_FETCH_TRANSIENT_BACKOFF_MINUTES = 5
+INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES = 5
 MAX_BACKOFF_MINUTES = 240
 MAX_NOTIFIED_SIGNATURES = 32
 INCIDENT_REMINDER_INTERVAL = timedelta(hours=4)
 MERGE_RETRY_PASSES = 3
 # A fresh attempt can repair a failing gate; spec and operational incidents
 # require changed external state and therefore remain operator-gated.
-AUTO_RESUMABLE_FAILURE_KINDS = frozenset({"tests_failed", "quota_exhausted", "base_fetch_transient", "lease_wait_timeout"})
+INFRASTRUCTURE_DEFERRAL_KINDS = frozenset({"base_fetch_transient", "session_not_admitted"})
+AUTO_RESUMABLE_FAILURE_KINDS = INFRASTRUCTURE_DEFERRAL_KINDS | {"tests_failed", "quota_exhausted", "lease_wait_timeout"}
 MAX_CONSECUTIVE_QUOTA_HOLDS = 4
 CLAIM_CONTENTION_WARNING_AFTER = 3
 MAX_CONSECUTIVE_CLAIM_DEFERRALS = 6
@@ -155,8 +156,9 @@ def autonomous_dispatch_block_reason(
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get("active"), bool):
         return "dispatch failure state unavailable: invalid issue record"
-    if entry.get("failure_kind") == "base_fetch_transient" and _incident_blocks_dispatch(entry, now):
-        return "transient base fetch backoff blocks fresh autonomous dispatch"
+    if entry.get("failure_kind") in INFRASTRUCTURE_DEFERRAL_KINDS and _incident_blocks_dispatch(entry, now):
+        resource = "transient base fetch" if entry["failure_kind"] == "base_fetch_transient" else "session admission"
+        return f"{resource} backoff blocks fresh autonomous dispatch"
     if entry["active"] and _incident_blocks_dispatch(entry, now):
         return "an unresolved Worklink incident blocks fresh autonomous dispatch"
     return None
@@ -821,8 +823,8 @@ def record_failure(
     ``work_started=False`` is reserved for preconditions decided before this
     dispatch creates or adopts a checkout/sandbox or invokes a backend. Such a
     refusal is retained for diagnosis, but is inactive and does not consume an
-    attempt. Transient base fetch refusals also carry a dispatch backoff without
-    an active incident or intervention prompt. The default preserves the historical
+    attempt. Infrastructure deferrals carry a dispatch backoff without an
+    active incident or intervention prompt. The default preserves the historical
     attempt-based classification for callers that do not own that lifecycle boundary.
     """
     now = now or datetime.now(UTC)
@@ -861,6 +863,7 @@ def record_failure(
             if quota_holds > MAX_CONSECUTIVE_QUOTA_HOLDS:
                 failure_kind = "operator_required"
         prework_refusal = work_started is False
+        infrastructure_deferral = failure_kind in INFRASTRUCTURE_DEFERRAL_KINDS
         same_occurrence = (
             not prework_refusal
             and prior.get("active") is True
@@ -877,10 +880,11 @@ def record_failure(
             MAX_BACKOFF_MINUTES,
         )
         entry = {
-            "active": not prework_refusal,
+            "active": not prework_refusal and not infrastructure_deferral,
             "issue_id": issue_id,
             "attempt": attempt,
-            "attempt_consumed": attempt is not None and not prework_refusal and failure_kind != "quota_exhausted",
+            "attempt_consumed": (attempt is not None and not prework_refusal
+                                 and not infrastructure_deferral and failure_kind != "quota_exhausted"),
             "exit_status": exit_status,
             "terminal_error": safe_error,
             "failure_kind": failure_kind,
@@ -897,9 +901,9 @@ def record_failure(
             ),
             "retry_after": (
                 None
-                if prework_refusal and failure_kind != "base_fetch_transient"
-                else (now + timedelta(minutes=BASE_FETCH_TRANSIENT_BACKOFF_MINUTES)
-                      if failure_kind == "base_fetch_transient"
+                if prework_refusal and not infrastructure_deferral
+                else (now + timedelta(minutes=INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES)
+                      if infrastructure_deferral
                       else quota_reset_at if failure_kind == "quota_exhausted" and quota_reset_at is not None
                       else now + timedelta(minutes=delay)).isoformat()
             ),
@@ -954,7 +958,7 @@ def pending_failure_alerts(
                 backed_off.add(int(issue_id))
         for entry in state["issues"].values():
             if not isinstance(entry, dict) or (
-                entry.get("active") is not True and entry.get("failure_kind") != "base_fetch_transient"
+                entry.get("active") is not True and entry.get("failure_kind") not in INFRASTRUCTURE_DEFERRAL_KINDS
             ):
                 continue
             try:
@@ -964,7 +968,7 @@ def pending_failure_alerts(
             fenced = _incident_blocks_dispatch(entry, now)
             if fenced:
                 backed_off.add(issue_id)
-            if entry.get("failure_kind") in {"quota_exhausted", "base_fetch_transient"}:
+            if entry.get("failure_kind") == "quota_exhausted" or entry.get("failure_kind") in INFRASTRUCTURE_DEFERRAL_KINDS:
                 continue  # A scheduled hold is not an operator incident.
             signature = str(entry.get("signature") or "")
             notified = entry.get("notified_signatures")

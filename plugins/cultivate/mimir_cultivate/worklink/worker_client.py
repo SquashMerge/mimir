@@ -21,7 +21,7 @@ from mimir.otel_credentials import filter_otlp_env
 from mimir_cultivate import install_identity
 from . import identities
 from .compute import LaunchHandle
-from .backends.base import SessionOutcome, SessionRequest, SessionTransportLostError
+from .backends.base import SessionHelperTimeoutError, SessionOutcome, SessionRequest, SessionTransportLostError
 from .factory_ownership import FactorySandboxOwnershipError
 
 DEFAULT_EXECUTOR_SOCKET = Path("/run/mimir-worklink/socket/worklink-execd.sock")
@@ -35,7 +35,7 @@ CANCEL_SOCKET_TIMEOUT_S = 20.0
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v31-factory-ownership"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v32-session-timeouts"
 STALE_EXECUTOR_DIAGNOSTIC = (
     "stale root executor image: controller and mimir_cultivate.worklink.worker_exec protocol "
     "or install identities do not match; rebuild the image and restart the container"
@@ -354,6 +354,10 @@ class WorkerClient:
             ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights))] if rights else []
             sock.sendmsg([raw], ancillary)
             response = json.loads(await asyncio.to_thread(sock.recv, MAX_REQUEST_BYTES + 1))
+            if response == {"session_timeout": "helper"} and operation in {"session_create", "session_observe"}:
+                raise SessionHelperTimeoutError("OpenCode session helper timed out under load")
+            if response == {"session_timeout": "create"} and operation == "session_create":
+                raise SessionHelperTimeoutError("OpenCode session creation timed out inside the helper")
             if not isinstance(response, dict) or "error" in response:
                 from mimir.redaction import redact_text
 
@@ -368,7 +372,10 @@ class WorkerClient:
                 # retries this just like a lost transport, without cancelling the
                 # host or manufacturing a backend_error. Other failures stay fatal.
                 raise SessionTransportLostError("controller_busy")
-            if output is not None:
+            if (operation == "session_observe" and response.keys() == {"transport_lost"}
+                    and response["transport_lost"] is True):
+                raise SessionTransportLostError("session observation transport lost")
+            if output is not None and payload.get("opencode_session_id") is not None:
                 captured, dropped = output.read_bounded()
                 response["stdout"] = captured.decode("utf-8", "ignore")
                 response["output_overflow"] = bool(response.get("output_overflow") or dropped or output.did_overflow)
@@ -392,7 +399,7 @@ class WorkerClient:
         """
         from dataclasses import asdict
         from .daemon_gate import prepare_daemon_health
-        from .backends.base import SessionAdmissionError
+        from .backends.base import SessionAdmissionError, SessionNotAdmittedError
 
         health = await asyncio.to_thread(prepare_daemon_health, dict(os.environ))
         if health.get("ok") is not True:
@@ -403,10 +410,30 @@ class WorkerClient:
                 "generation": generation, "request": asdict(request), "timeout_s": timeout_s,
                 "pass_env": dict(pass_env or {}), "git_settings": list(git_settings),
             })
-        except (OSError, RuntimeError, ValueError):
-            recovered = await self.session_recover_admission(str(generation))
-            if recovered is None:
-                raise SessionAdmissionError(uncertain=False, generation=str(generation)) from None
+        except (OSError, RuntimeError, ValueError) as exc:
+            timeout = isinstance(exc, (SessionHelperTimeoutError, TimeoutError))
+            timeout_reason = (str(exc) if isinstance(exc, SessionHelperTimeoutError)
+                              else "OpenCode session create RPC timed out")
+            try:
+                recovered, retained_stage = await self._recover_session_admission(str(generation))
+            except SessionAdmissionError as recovery_error:
+                if timeout:
+                    recovery_error.args = (f"{timeout_reason}; admission recovery unverified",)
+                raise recovery_error from None
+            # A checkpoint in `created` is an identity for cleanup, not a
+            # successful create. An explicit timeout is a failed create even
+            # if the recovered record shows that dispatch had already begun.
+            if request.kind == "leaf" and (retained_stage == "created" or (timeout and recovered is None)):
+                reason = "OpenCode leaf session never admitted"
+                if timeout:
+                    reason += f": {timeout_reason}"
+                raise SessionNotAdmittedError(uncertain=False, generation=str(generation),
+                                              handle=recovered, reason=reason) from None
+            if timeout or recovered is None:
+                raise SessionAdmissionError(uncertain=recovered is not None, generation=str(generation),
+                                           handle=recovered, reason=timeout_reason if timeout else None) from None
+            if retained_stage == "created":
+                raise SessionAdmissionError(uncertain=False, generation=str(generation), handle=recovered) from None
             return recovered
         if response.get("admission_state") == "refused":
             error = SessionAdmissionError(uncertain=True, generation=str(generation))
@@ -428,6 +455,10 @@ class WorkerClient:
 
     async def session_recover_admission(self, generation: str) -> LaunchHandle | None:
         """Read the owned attempt record; never repeat create or input admission."""
+        handle, _ = await self._recover_session_admission(generation)
+        return handle
+
+    async def _recover_session_admission(self, generation: str) -> tuple[LaunchHandle | None, str | None]:
         from .backends.base import SessionAdmissionError
         from .daemon_config import SESSION_RPC_TIMEOUT_S
         try:
@@ -440,12 +471,14 @@ class WorkerClient:
                     except (OSError, RuntimeError, ValueError):
                         await asyncio.sleep(0.1)
                         continue
-                    stage = response.get("admission_state")
-                    if stage == "absent":
-                        return None
-                    if stage == "retained":
-                        return self._admission_handle(response, generation)
-                    if stage != "busy":
+                    if response == {"admission_state": "absent"}:
+                        return None, None
+                    if response.get("admission_state") == "retained":
+                        retained_stage = response.get("retained_admission_state")
+                        if retained_stage not in ("created", "dispatching", "admitted", "uncertain"):
+                            raise SessionAdmissionError(uncertain=True, generation=generation)
+                        return self._admission_handle(response, generation), retained_stage
+                    if response != {"admission_state": "busy"}:
                         raise SessionAdmissionError(uncertain=True, generation=generation)
                     await asyncio.sleep(0.1)
         except TimeoutError:
@@ -487,10 +520,25 @@ class WorkerClient:
         from .backends.base import SessionError, SessionOutcome
 
         response = await self._session_handle_rpc("session_observe", handle, stdout_limit=stdout_limit)
-        if response.get("transport_lost") is True:
-            raise SessionTransportLostError("session observation transport lost")
         if response.get("opencode_session_id") != handle.identifier:
             raise RuntimeError("session executor identity mismatch")
+        if response.keys() - {"opencode_session_id", "execution_state", "cancellation_state", "error_detail",
+                              "builder_reports", "stdout", "output_overflow"}:
+            raise ValueError("invalid session executor outcome fields")
+        execution_state = response.get("execution_state")
+        cancellation_state = response.get("cancellation_state")
+        if (execution_state not in ("pending", "started", "succeeded", "failed", "interrupted", "incomplete", "not_admitted")
+                or cancellation_state not in ("none", "requested", "verified", "unverified")):
+            raise ValueError("invalid session executor outcome state")
+        raw_error = response.get("error_detail")
+        try:
+            error = SessionError(**raw_error) if raw_error is not None else None
+        except TypeError:
+            raise ValueError("invalid session executor error detail") from None
+        if error is not None and not all(isinstance(value, str) for value in (error.type, error.message, error.body)):
+            raise ValueError("invalid session executor error detail")
+        if execution_state == "not_admitted" and (error is None or error.type != "session_not_admitted"):
+            raise ValueError("invalid session executor admission failure")
         if self.report_home is not None and response.get("builder_reports"):
             from .builder_reports import record_reports
 
@@ -500,10 +548,8 @@ class WorkerClient:
                                         identity.attempt, response["builder_reports"])
             except (OSError, ValueError, RecursionError):
                 logging.getLogger(__name__).warning("Worklink builder report evidence could not be recorded")
-        error = response.get("error_detail")
-        return SessionOutcome(response["opencode_session_id"], response["execution_state"],
-                              response["cancellation_state"], SessionError(**error) if error else None,
-                              response.get("stdout", ""), response.get("output_overflow", False))
+        return SessionOutcome(response["opencode_session_id"], execution_state, cancellation_state, error,
+                               response.get("stdout", ""), response.get("output_overflow", False))
 
     async def session_cancel(self, handle: LaunchHandle) -> None:
         response = await self._session_handle_rpc("session_cancel", handle)

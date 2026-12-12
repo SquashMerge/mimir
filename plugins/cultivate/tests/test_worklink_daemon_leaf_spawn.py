@@ -364,9 +364,9 @@ class AdmissionBoundary(SessionBoundary):
         from mimir_cultivate.worklink.worker_client import WorkerClient
         return WorkerClient._admission_handle(response, generation)
 
-    async def session_recover_admission(self, generation):
+    async def _recover_session_admission(self, generation):
         from mimir_cultivate.worklink.worker_client import WorkerClient
-        return await WorkerClient.session_recover_admission(self, generation)
+        return await WorkerClient._recover_session_admission(self, generation)
 
     async def _session_rpc(self, operation, payload):
         if operation == "session_create":
@@ -383,7 +383,8 @@ class AdmissionBoundary(SessionBoundary):
             return {"opencode_session_id": handle.identifier}
         assert operation == "session_observe" and payload["opencode_session_id"] is None
         self.recoveries += 1
-        return {"admission_state": "retained", "opencode_session_id": self.controller.record.opencode_session_id}
+        return {"admission_state": "retained", "opencode_session_id": self.controller.record.opencode_session_id,
+                "retained_admission_state": self.controller.record.admission_state}
 
 
 @pytest.mark.parametrize("consumer", ["leaf", "repair", "spawn"])

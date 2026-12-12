@@ -68,6 +68,7 @@ LEAF_ENDING_NOTICES = {
     "stopped": None,  # Explicit operator stop.
     "quota_hold": None,  # Scheduled quota retry, no decision needed.
     "lease_wait": None,  # Bounded scheduled lease retry; no operator decision.
+    "refused": None,  # Bounded scheduled session admission retry; no operator decision.
     "attempts_exhausted": "leaf_attempts_exhausted",
     "template_invalid": "leaf_template_invalid",
     "claim_reaped": "leaf_claim_reaped",
@@ -102,7 +103,7 @@ def test_leaf_ending_inventory_is_closed():
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
     }
     assert evidence_statuses == {"completed", "blocked", "failed"}
-    assert final_statuses == {"review_ready", "blocked", "failed", "stopped", "quota_hold", "lease_wait"}
+    assert final_statuses == {"review_ready", "blocked", "failed", "stopped", "quota_hold", "lease_wait", "refused"}
     assert set(LEAF_ENDING_NOTICES) == final_statuses | {
         "completed", "attempts_exhausted", "template_invalid", "claim_reaped",
     }
