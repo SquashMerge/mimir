@@ -560,6 +560,7 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     from mimir_cultivate.worklink.backends.base import WorkOrder
     from mimir_cultivate.worklink.backends.feature_factory import FeatureFactoryBackend
     from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
 
     boundary = session_boundary
     daemon_service.RuntimePaths().snapshot.write_text(json.dumps({
@@ -626,9 +627,10 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     monkeypatch.setattr(daemon_health, "daemon_health", lambda env: {"ok": True, "launch_generation": boundary.generation})
     client = WorkerClient.for_path_checkout(outer, issue_id=41, attempt=2, run_uid=boundary.identities.worklink_uid)
     monkeypatch.setattr(client, "_connect", boundary.connect)
-    # This is a hang guard, not a latency assertion. The deadline starts at launch
-    # and covers the three denied RPCs and the final observation, each with a fresh helper.
-    spec = FeatureFactoryBackend().work_spec(WorkOrder(41, outer, "ignored", None, SUBPROCESS_HANG_GUARD_SECONDS,
+    # Launch, the three denied RPCs, and final observation start fresh helpers.
+    # This is a hang guard; keep main's 180-second floor for their shared budget.
+    session_budget_s = max(180, SUBPROCESS_HANG_GUARD_SECONDS)
+    spec = FeatureFactoryBackend().work_spec(WorkOrder(41, outer, "ignored", None, session_budget_s,
         {"MIMIR_MODEL_SPEC": "codex-plus:gpt-test#high", "MIMIR_WORK_ITEM_JSON":
          json.dumps({"run_id": "chainlink-41", "title": "epic", "body": "build"})}),
         attempt=2, repo_url="repo", base_ref="main", branch="feature/chainlink-41", test_command="pytest")
@@ -658,10 +660,17 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     unrecorded = WorkerClient.for_path_checkout(sandbox, issue_id=41, attempt=2,
                                                run_uid=boundary.identities.worklink_uid)
     monkeypatch.setattr(unrecorded, "_connect", boundary.connect)
-    for unrecorded_operation in (unrecorded.session_observe, unrecorded.session_cancel, unrecorded.session_release):
-        # The sandbox exists, but it has no controller record for this handle.
-        with pytest.raises(RuntimeError, match=r"session executor operation failed: session operation failed \(FileNotFoundError\)"):
+    # The sandbox exists, but it has no controller record for this handle.
+    requests = len(boundary.daemon.requests)
+    with pytest.raises(RuntimeError, match=r"^session executor operation failed: session operation failed \(FileNotFoundError\)"):
+        await unrecorded.session_observe(handle)
+    for unrecorded_operation in (unrecorded.session_cancel, unrecorded.session_release):
+        with pytest.raises(SessionOperationError) as refusal:
             await unrecorded_operation(handle)
+        assert refusal.value.operation == unrecorded_operation.__name__
+        assert refusal.value.error_type == "FileNotFoundError"
+        assert refusal.value.message
+    assert len(boundary.daemon.requests) == requests
     boundary.daemon.finish(handle.identifier)
     result = await backend.wait(handle, spec.timeout_s)
     outcome = result.session_outcome
@@ -828,8 +837,8 @@ async def test_operator_stop_preserves_correlation_until_waiter_finalizes(sessio
     try:
         await asyncio.wait_for(observed.wait(), 10)
         if not verified:
-            route = f"/api/experimental/session/{handle.identifier}/log"
-            boundary.daemon.faults[("GET", route)].append(SyntheticFault(status=401))
+            route = f"/api/session/{handle.identifier}/interrupt"
+            boundary.daemon.faults[("POST", route)].append(SyntheticFault(status=401))
         result = await asyncio.to_thread(stop_worklink, home, 41,
                                         runner=lambda argv: subprocess.CompletedProcess(argv, 0, "", ""))
         assert result.stopped is verified
@@ -839,6 +848,7 @@ async def test_operator_stop_preserves_correlation_until_waiter_finalizes(sessio
         assert list(boundary.records.glob("*.json"))
         assert boundary.daemon.sessions[handle.identifier].active is not verified
         if not verified:
+            assert "opencode.interrupt (DaemonClientError, HTTP 401)" in result.reason
             await boundary.client.session_cancel(handle)
         resume.set()
         outcome = await asyncio.wait_for(waiter, 10)
@@ -961,6 +971,7 @@ async def test_transferred_checkout_still_rejects_wrong_owner_and_modes(session_
 
 @pytest.mark.asyncio
 async def test_real_session_boundary_racing_cancel_and_unverified_retention(session_boundary):
+    from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
     from tests.worklink_daemon_fixtures import SyntheticFault
 
     boundary = session_boundary
@@ -973,13 +984,14 @@ async def test_real_session_boundary_racing_cancel_and_unverified_retention(sess
     await boundary.client.session_release(handle)
     boundary.daemon.auto_deliver = True
     handle = await _boundary_create(boundary)
-    route = f"/api/experimental/session/{handle.identifier}/log"
+    route = f"/api/session/{handle.identifier}/interrupt"
     for _ in range(2):
-        boundary.daemon.faults[("GET", route)].append(SyntheticFault(status=401))
-    with pytest.raises(RuntimeError, match="unverified"):
-        await boundary.client.session_cancel(handle)
-    with pytest.raises(RuntimeError):
-        await boundary.client.session_release(handle)
+        boundary.daemon.faults[("POST", route)].append(SyntheticFault(status=401))
+    for operation in (boundary.client.session_cancel, boundary.client.session_release):
+        with pytest.raises(SessionOperationError, match="opencode.interrupt.*HTTP 401") as refusal:
+            await operation(handle)
+        assert refusal.value.status == 401
+        assert refusal.value.message
     assert list(boundary.records.glob("*.json")) and list(boundary.records.glob("*.home"))
     assert boundary.daemon.sessions[handle.identifier].active
     await boundary.client.session_release(handle)

@@ -178,7 +178,8 @@ async def test_turn_timeout_is_refreshed_in_resource_usage_per_model_call(tmp_pa
 
     def sample_clock():
         # Use an exact epoch and advance only when the fake model answers.
-        return 100.0 + 19 * model_call_index
+        # Keep the second sample away from the whole-second truncation boundary.
+        return 100.0 + 19.5 * model_call_index
 
     model = RecordingModel(messages=iter([
         AIMessage(content="", tool_calls=[{

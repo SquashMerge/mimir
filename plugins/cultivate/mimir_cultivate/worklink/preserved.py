@@ -2,12 +2,12 @@
 
 An attempt that ends blocked, failed or interrupted without a published PR is
 kept as ``refs/worklink/<issue>/<attempt>`` in the operator repository plus a
-bounded patch under worklink state. The next attempt always starts fresh from
-the current base; it only *reads* the most recent preserved attempt, the reason
-it stopped, and how the spec changed since, as untrusted reference.
+bounded patch under worklink state. Normally the next attempt starts fresh and
+reads the snapshot as untrusted reference. A controller-recorded lease-timeout
+retry can restore its own predecessor's snapshot onto the current base.
 
 Preserved material confers no authority: refs are never pushed to the forge,
-never seed a checkout, and prior test results never count as verification.
+and prior test results never count as verification.
 
 The checkout is worker-controlled, so it is only ever read through
 ``ControllerGitPublication`` (controller-owned Git dir and index, hooks off,
@@ -104,7 +104,8 @@ def _preservation_lock(home: Path, issue_id: int) -> Iterator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _load_lifecycle(home: Path, issue_id: int, attempt: int) -> dict[str, Any]:
+def load_preservation_state(home: Path, issue_id: int, attempt: int) -> dict[str, Any]:
+    """Read the controller's snapshot outcome, including an empty attempt."""
     for directory in (_lifecycle_dir(home, issue_id), _state_dir(home, issue_id)):
         try:
             data = json.loads((directory / f"{attempt}.json").read_text(encoding="utf-8"))
@@ -356,7 +357,7 @@ def _preserve_attempt(
     issue_id: int, attempt: int, base_candidates: Sequence[str], reason: str | None,
     runner: Runner, publication: ControllerGitPublication | None,
 ) -> PreservedAttempt | None:
-    previous = _load_lifecycle(home, issue_id, attempt)
+    previous = load_preservation_state(home, issue_id, attempt)
     # Legacy successful records are terminal too; legacy errors get one bounded
     # migration into the new failure state machine.
     previous_status = previous.get("status") or ("preserved" if previous and not previous.get("error") else None)
@@ -536,7 +537,7 @@ def list_preserved(home: Path, issue_id: int) -> list[dict[str, Any]]:
         except (OSError, ValueError):
             continue
         if (isinstance(data, dict) and data.get("attempt") == int(path.stem)
-                and _load_lifecycle(home, issue_id, int(path.stem)).get("status") != "pruned"):
+                and load_preservation_state(home, issue_id, int(path.stem)).get("status") != "pruned"):
             records.append(data)
     return sorted(records, key=lambda item: item["attempt"])
 

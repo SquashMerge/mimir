@@ -898,6 +898,23 @@ def test_preclaim_registry_crash_emits_scrubbed_failure_event(
     _reset_logger_for_tests()
 
 
+def test_run_failure_records_descriptive_message_for_bare_timeout(tmp_path: Path) -> None:
+    from mimir_cultivate.worklink.dispatch_failures import (
+        dispatch_failure_state_dir,
+        load_failure_state,
+    )
+    from mimir_cultivate.worklink.orchestrator import _record_run_failure
+
+    _record_run_failure(
+        home=tmp_path, issue_id=441, attempt=1, error=TimeoutError(),
+        exit_status=124, autonomous=True,
+    )
+
+    incident = load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"]["441"]
+    assert incident["active"] is True
+    assert incident["terminal_error"] == "TimeoutError: Worklink operation exceeded its deadline"
+
+
 def test_preclaim_multiline_git_contention_does_not_persist_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3558,16 +3575,27 @@ def test_bounded_timeout_routes_failure_before_releasing_lock(tmp_path: Path) ->
     assert load_run_state(tmp_path, 441) is None
 
 
-@pytest.mark.parametrize("wait_s,prior_releases,elapsed_s,expected", [
-    (0, 0, 10, "failed"), (4.99, 0, 10, "failed"), (5, 0, 10, "lease_wait"),
-    (9, 2, 10, "failed"), (0, 0, 0, "failed"),
+@pytest.mark.parametrize("cause,wait_s,prior_releases,recurrence,snapshot_fails,expected", [
+    ("base_budget", 0, 0, False, False, "failed"),
+    ("credited_extension", 4.99, 0, False, False, "failed"),
+    ("credited_extension", 5, 0, False, False, "lease_wait"),
+    ("daemon_ceiling", 3.1, 0, False, False, "lease_wait"),
+    ("credited_extension", 9, 2, False, False, "failed"),
+    ("credited_extension", 7, 1, True, False, "failed"),
+    pytest.param("credited_extension", 5, 0, False, True, "failed", id="snapshot-error"),
 ])
 def test_builder_lease_timeout_classification_and_release_closure(
-    tmp_path, monkeypatch, wait_s, prior_releases, elapsed_s, expected,
+    tmp_path, monkeypatch, cause, wait_s, prior_releases, recurrence, snapshot_fails, expected,
 ):
     import mimir_cultivate.worklink.orchestrator as orch
+    import mimir_cultivate.worklink.preserved as preservation
     from mimir_cultivate.worklink.claims import LEASE_WAIT_PREFIX, SHUTDOWN_ABORT_PREFIX, ShutdownAbortRecord
-    from mimir_cultivate.worklink.dispatch_failures import dispatch_failure_state_dir, load_failure_state, pending_failure_alerts
+    from mimir_cultivate.worklink.dispatch_failures import (
+        autonomous_dispatch_block_reason, dispatch_failure_state_dir, error_signature,
+        load_failure_state, pending_failure_alerts, prior_builder_lease_hold, record_lease_wait_backoff,
+    )
+    from mimir_cultivate.worklink.lease_wait import BuilderTimeout
+    from mimir_cultivate.worklink.preserved import preserved_ref
 
     checkout = tmp_path / "checkout"
     checkout.mkdir()
@@ -3578,6 +3606,13 @@ def test_builder_lease_timeout_classification_and_release_closure(
         hold = ShutdownAbortRecord(441, attempt, "agent", prior.claimed_at, datetime.now(UTC))
         comments += [prior.to_comment(), LEASE_WAIT_PREFIX + hold.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)]
     attempt = prior_releases + 1
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    signature = error_signature(f"builder lease wait timeout:{cause}")
+    if recurrence:
+        record_lease_wait_backoff(
+            state_dir, 441, attempt - 1, error="same cause with different elapsed time",
+            signature=signature, preserved_ref=preserved_ref(441, attempt - 1),
+        )
     claim = ClaimRecord(441, attempt, "agent", datetime.now(UTC))
     comments.append(claim.to_comment())
 
@@ -3590,22 +3625,37 @@ def test_builder_lease_timeout_classification_and_release_closure(
     monkeypatch.setattr(orch, "_log_event", lambda event, **fields: events.append((event, fields)))
     claims = ChainlinkClaims(chainlink_bin="chainlink", agent_id="agent", runner=runner, home_path=tmp_path)
     monkeypatch.setattr(claims, "_issue_comments", lambda *_, **__: list(comments))
+    ref = preserved_ref(441, attempt)
+    if snapshot_fails:
+        (checkout / "changed.txt").write_text("unpublished builder work", encoding="utf-8")
+
+        def fail_snapshot(*args, **kwargs):
+            raise OSError("snapshot storage temporarily unavailable")
+
+        monkeypatch.setattr(preservation, "_checkout_git", fail_snapshot)
+    else:
+        monkeypatch.setattr(preservation, "load_preservation_state", lambda *_: {"status": "preserved"})
+        monkeypatch.setattr(WorklinkRunner, "_preserve_unpublished_attempt", lambda *_: None)
     terminal = orch._TerminalClaimRelease(claims, tmp_path, 441, attempt)
-    backend = FakeBackend()
+    backend = FakeBackend(write_change=not snapshot_fails)
     order = WorkOrder(441, checkout, "build", None, 1, transcript_root=tmp_path / "transcripts")
     spec = backend.work_spec(order, attempt=attempt, repo_url="", base_ref="main",
                              branch="issue/441", test_command="echo ok")
     lease = CheckoutLease(441, attempt, tmp_path / "repo", checkout, "issue/441", "main", isolated_checkout=True)
+    credited_s = min(wait_s, 3) if cause == "daemon_ceiling" else wait_s
+    timeout = BuilderTimeout(cause, 10, credited_s, wait_s - credited_s)
+    if snapshot_fails:
+        assert timeout.lease_driven  # Same timeout as the successful snapshot control.
     result = asyncio.run(WorklinkRunner(home=tmp_path, repo=tmp_path / "repo", runner=runner)._finalize(
         issue=IssueContext(441, "Build", "Criteria", set()), claims=claims, claim_record=claim,
         attempt=attempt, config=WorklinkConfig(), backend=backend, compute=FakeCompute(),
         compute_result=ComputeResult(124, "", "", timed_out=True, lease_wait_s=wait_s,
-                                     lease_extension_s=min(wait_s, 3), run_duration_s=elapsed_s),
+                                     lease_extension_s=credited_s, run_duration_s=10, builder_timeout=timeout),
         order=order, lease=lease, spec=spec, started=datetime.now(UTC), test_cmd="echo ok",
         root_dirty_before=(), runner=runner, terminal_release=terminal, autonomous=True,
     ))
     assert result.status == expected
-    state = load_failure_state(dispatch_failure_state_dir(tmp_path))
+    state = load_failure_state(state_dir)
     ledger = (state["issues"]["441"] if expected == "failed" else state["lease_wait_backoffs"]["441"])
     assert ledger["attempt_consumed"] is (expected == "failed")
     assert ledger["active"] is (expected == "failed")
@@ -3617,14 +3667,36 @@ def test_builder_lease_timeout_classification_and_release_closure(
     assert result.evidence_path is not None
     evidence = json.loads(result.evidence_path.read_text())
     assert evidence["builder_lease_wait_s"] == wait_s
+    failed, = [fields for event, fields in events if event == "worklink_run_failed"]
+    for key in ("timeout_cause", "elapsed_s", "lease_wait_credited_s", "lease_wait_uncredited_s"):
+        assert evidence[key] == failed[key] == getattr(timeout, key)
+    assert evidence["failure_reason"] == failed["terminal_error"] == str(timeout)
+    assert failed["failure_kind"] == ledger["failure_kind"]
+    assert failed["attempt_consumed"] == ledger["attempt_consumed"]
+    if snapshot_fails:
+        snapshot = preservation.load_preservation_state(tmp_path, 441, attempt)
+        assert snapshot["status"] == "retry_pending"
+        assert "snapshot storage temporarily unavailable" in snapshot["error"]
+        assert snapshot["ref"] is None
+        assert not any(comment.startswith(LEASE_WAIT_PREFIX) for comment in comments)
+        assert prior_builder_lease_hold(state_dir, 441, attempt + 1) == {}
+        assert result.incident_recorded
+        assert ledger["work_path"] == str(checkout)
+        assert (checkout / "changed.txt").read_text(encoding="utf-8") == "unpublished builder work"
     if expected == "lease_wait":
         assert ledger["failure_kind"] == "lease_wait_timeout"
-        assert pending_failure_alerts(dispatch_failure_state_dir(tmp_path))[1] == []
-        assert any(event == "worklink_lease_wait_timeout" for event, _ in events)
+        assert pending_failure_alerts(state_dir)[1] == []
+        retry_at = datetime.fromisoformat(ledger["retry_after"])
+        assert autonomous_dispatch_block_reason(state_dir, 441, now=retry_at - timedelta(seconds=1))
+        assert autonomous_dispatch_block_reason(state_dir, 441, now=retry_at) is None
+        assert prior_builder_lease_hold(state_dir, 441, attempt + 1)["preserved_ref"] == ref
+        assert prior_builder_lease_hold(state_dir, 441, attempt + 2) == {}
+        assert failed["preserved_ref"] == ref
         assert not result.incident_recorded
     else:
         assert ledger["failure_kind"] == "operator_required"
-        assert any(event == "worklink_run_failed" for event, _ in events)
+        assert ["chainlink", "issue", "label", "441", "worklink:blocked"] in calls
+        assert ["chainlink", "issue", "label", "441", "worklink:ready"] not in calls
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux factory executor uses SOCK_SEQPACKET")
@@ -3774,10 +3846,14 @@ def test_deadline_before_worker_collection_records_timeout(
             assert [step for step, _ in preservation] == ["close"]
             return
         assert result.status == "failed", (result, events)
-        assert result.reason == (
-            "Worklink worker timed out (timeout_s=37)" if deadline else "worker exited 7"
-        )
         failure = next(fields for name, fields in events if name == "worklink_run_failed")
+        if deadline:
+            assert failure["timeout_cause"] == "base_budget"
+            assert failure["elapsed_s"] > 0
+            assert failure["lease_wait_credited_s"] == failure["lease_wait_uncredited_s"] == 0
+            assert result.reason.startswith("Worklink builder deadline exceeded: base_budget;")
+        else:
+            assert result.reason == "worker exited 7"
         transition = next(fields for name, fields in events if name == "worklink_transition")
         assert failure["terminal_error"] == transition["reason"] == result.reason
         assert any(
@@ -5237,7 +5313,7 @@ def test_base_fetch_contention_defers_without_consuming_attempt(
                         assert ref_lock.read_text() == "external lock"
                     break
                 assert sum(c.startswith(BASE_FETCH_DEFERRED_PREFIX) for c in comments) == 2
-                assert labels == ({"worklink:blocked"} if ordinal == 5 else {"worklink:ready"})
+                assert labels == {"worklink:blocked"}
                 if ordinal == 3:
                     comments_before = list(comments)
                     fetch_count_before = len(fetches)
@@ -5472,8 +5548,8 @@ def test_gate_timeout_blocks_instead_of_retrying(tmp_path: Path, monkeypatch, ti
     assert result.status == ("blocked" if timed_out else "failed")
     assert not result.review_ready
     assert result.pr_url is None
-    assert (["chainlink", "issue", "label", "441", "worklink:blocked"] in calls) is timed_out
-    assert (["chainlink", "issue", "label", "441", "worklink:ready"] in calls) is (not timed_out)
+    assert ["chainlink", "issue", "label", "441", "worklink:blocked"] in calls
+    assert ["chainlink", "issue", "label", "441", "worklink:ready"] not in calls
     assert ["chainlink", "locks", "release", "441"] in calls
     assert not any(isinstance(call, list) and call[:3] == ["gh", "pr", "create"] for call in calls)
     evidence = json.loads(result.evidence_path.read_text(encoding="utf-8"))

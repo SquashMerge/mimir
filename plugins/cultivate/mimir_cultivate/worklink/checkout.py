@@ -612,6 +612,7 @@ def create_isolated_checkout(
     runner: Runner = _default_runner,
     worker_eligible: bool = False,
     factory_worker: bool = False,
+    resume_from_attempt: int | None = None,
 ) -> CheckoutLease:
     """Create an attempt-scoped local clone with its own ``.git`` directory.
 
@@ -723,6 +724,19 @@ def create_isolated_checkout(
 
     try:
         _configure_build_identity(repo, path, runner=runner, event_logger=event_logger)
+        if resume_from_attempt is not None:
+            from .preserved import preserved_ref
+
+            ref = preserved_ref(issue_id, resume_from_attempt)
+            source = runner(["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"])
+            if source.returncode != 0:
+                raise RuntimeError(f"cannot resume: preserved ref {ref} is unavailable")
+            # The fresh clone already has the local objects. Squash the prior
+            # work into the new base and leave it for the new builder and gate.
+            resume = runner(["git", "-C", str(path), "-c", "core.hooksPath=/dev/null",
+                             "merge", "--squash", "--", source.stdout.strip()])
+            if resume.returncode != 0:
+                raise RuntimeError(f"cannot resume {ref} onto {base}: {(resume.stderr or resume.stdout).strip()}")
     except (RuntimeError, ValueError):
         shutil.rmtree(path, ignore_errors=True)
         raise

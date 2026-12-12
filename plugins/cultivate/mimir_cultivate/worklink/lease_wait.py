@@ -8,7 +8,7 @@ files (which are writable by participants) are trusted as timing evidence.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hmac
 import json
 import os
@@ -17,7 +17,7 @@ import secrets
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING
 
 from mimir.heavy_run import helper_path
 
@@ -27,6 +27,35 @@ AUTH_ENV = "WORKLINK_LEASE_AUTH"
 if TYPE_CHECKING:
     from .compute import WorkSpec, ComputeResult
     from .backends.base import LaunchHandle
+
+
+@dataclass(frozen=True)
+class BuilderTimeout:
+    timeout_cause: Literal["base_budget", "credited_extension", "daemon_ceiling"]
+    elapsed_s: float
+    lease_wait_credited_s: float = 0.0
+    lease_wait_uncredited_s: float = 0.0
+
+    @property
+    def lease_driven(self) -> bool:
+        # At least half the elapsed session must be controller-witnessed queue
+        # time, unless the ceiling actually prevented more queue time being credited.
+        waited = self.lease_wait_credited_s + self.lease_wait_uncredited_s
+        return (self.elapsed_s > 0 and waited >= self.elapsed_s / 2
+                or self.timeout_cause == "daemon_ceiling" and self.lease_wait_uncredited_s > 0)
+
+    def __str__(self) -> str:
+        return (
+            f"Worklink builder deadline exceeded: {self.timeout_cause}; elapsed_s={self.elapsed_s:.3f}; "
+            f"lease_wait_credited_s={self.lease_wait_credited_s:.3f}; "
+            f"lease_wait_uncredited_s={self.lease_wait_uncredited_s:.3f}"
+        )
+
+
+class BuilderDeadlineExceeded(TimeoutError):
+    def __init__(self, timeout: BuilderTimeout) -> None:
+        super().__init__(str(timeout))
+        self.timeout = timeout
 
 
 class LeaseRelay:
@@ -65,7 +94,10 @@ class LeaseRelay:
 
     @property
     def wait_s(self) -> float:
-        return self.total + (time.monotonic() - self.queued_since if self.queued_since is not None else 0)
+        return self._wait_at(time.monotonic())
+
+    def _wait_at(self, now: float) -> float:
+        return self.total + (max(0, now - self.queued_since) if self.queued_since is not None else 0)
 
     @property
     def credit_s(self) -> float:
@@ -161,12 +193,20 @@ class LeaseRelay:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.directory.cleanup()
 
-    async def wait(self, task: asyncio.Task, timeout_s: float, *, started: float) -> object:
+    def timeout_at(self, now: float, *, ceiling: bool = False) -> BuilderTimeout:
+        waited = self._wait_at(now)
+        credited = min(waited, int(self.cap) if ceiling else self.cap)
+        cause = ("daemon_ceiling" if ceiling or (waited > 0 and credited == self.cap)
+                 else "credited_extension" if credited > 0 else "base_budget")
+        return BuilderTimeout(cause, now - self.started, credited, waited - credited)
+
+    async def wait(self, task: asyncio.Task, timeout_s: float) -> object:
         """Only actual queue time moves the deadline, and never beyond the cap."""
         while True:
-            remaining = started + timeout_s + self.credit_s - time.monotonic()
+            now = time.monotonic()
+            remaining = self.started + timeout_s + min(self._wait_at(now), self.cap) - now
             if remaining <= 0:
-                raise TimeoutError
+                raise BuilderDeadlineExceeded(self.timeout_at(now))
             done, _ = await asyncio.wait((task,), timeout=min(remaining, 0.05))
             if done:
                 return task.result()
@@ -175,9 +215,21 @@ class LeaseRelay:
 class BuilderLeaseCompute:
     """Shared deadline boundary; gates and non-builder work remain unchanged."""
 
+    def _builder_deadline(self, handle: LaunchHandle, *, daemon_ceiling: bool = False) -> BuilderTimeout | None:
+        now = time.monotonic()
+        entry = getattr(self, "_lease_relays", {}).get(handle.identifier)
+        if entry is not None:
+            # The inner executor was given the maximum budget.
+            return entry[0].timeout_at(now, ceiling=True)
+        started = getattr(self, "_builder_starts", {}).get(handle.identifier)
+        if started is None:
+            return None
+        return BuilderTimeout("daemon_ceiling" if daemon_ceiling else "base_budget", now - started)
+
     async def launch(self, spec: WorkSpec) -> LaunchHandle:
-        from .compute import ComputeLaunchError, _heavy_lock_environment, with_worker_environment
+        from .compute import _heavy_lock_environment, with_worker_environment
         relay = None
+        started = time.monotonic()
         original_timeout = spec.timeout_s
         try:
             if spec.builder_lease_credit:
@@ -195,9 +247,7 @@ class BuilderLeaseCompute:
             else:
                 launch = asyncio.create_task(self._launch(spec))
                 try:
-                    handle = await relay.wait(launch, original_timeout, started=relay.started)
-                except TimeoutError as exc:
-                    raise ComputeLaunchError("builder launch deadline exceeded") from exc
+                    handle = await relay.wait(launch, original_timeout)
                 finally:
                     if not launch.done():
                         launch.cancel()
@@ -206,29 +256,58 @@ class BuilderLeaseCompute:
             if relay is not None:
                 await relay.close()
             raise
-        if relay is not None:
+        if spec.builder_lease_credit:
             if not hasattr(self, "_lease_relays"):
                 self._lease_relays = {}
-            self._lease_relays[handle.identifier] = (relay, original_timeout)
+                self._builder_starts = {}
+            self._builder_starts[handle.identifier] = started
+            if relay is not None:
+                self._lease_relays[handle.identifier] = (relay, original_timeout)
         return handle
 
     async def wait(self, handle: LaunchHandle, timeout_s: float) -> ComputeResult:
+        from .compute import ComputeCleanupError, ComputeResult
+
         entry = getattr(self, "_lease_relays", {}).get(handle.identifier)
         if entry is None:
-            return await self._wait(handle, timeout_s)
+            result = await self._wait(handle, timeout_s)
+            if result.timed_out:
+                timeout = result.builder_timeout or self._builder_deadline(
+                    handle, daemon_ceiling=result.daemon_deadline_fired,
+                )
+                if timeout is not None:
+                    result = replace(result, builder_timeout=timeout, run_duration_s=timeout.elapsed_s)
+            return result
         relay, original_timeout = entry
         task = asyncio.create_task(self._wait(handle, original_timeout + relay.cap))
         try:
             try:
-                result = await relay.wait(task, min(timeout_s, original_timeout), started=relay.started)
-            except TimeoutError:
-                wait_s, credit_s = relay.wait_s, relay.credit_s
-                elapsed_s = time.monotonic() - relay.started
-                await self.cancel(handle)
+                result = await relay.wait(task, min(timeout_s, original_timeout))
+            except BuilderDeadlineExceeded as exc:
+                timeout = exc.timeout
+                try:
+                    await self.cancel(handle)
+                except ComputeCleanupError as cleanup:
+                    cleanup.builder_timeout = timeout
+                    raise
                 # Preserve the worker's terminal/quiescence witness and bounded
                 # transcript. A deadline is still authoritative over a zero exit.
-                result = await asyncio.wait_for(asyncio.shield(task), 10)
-                result = replace(result, timed_out=True)
+                try:
+                    result = await asyncio.wait_for(asyncio.shield(task), 10)
+                except TimeoutError:
+                    if handle.substrate != "opencode_daemon":
+                        raise exc
+                    # A verified cancel can leave an incomplete daemon session
+                    # with no terminal turn to observe. Cleanup still owns release.
+                    result = ComputeResult(124, "", "", handle=handle)
+                result = replace(result, timed_out=True, builder_timeout=timeout)
+            else:
+                timeout = (result.builder_timeout or self._builder_deadline(handle)) if result.timed_out else None
+                result = replace(result, builder_timeout=timeout)
+            if timeout is not None:
+                credit_s = timeout.lease_wait_credited_s
+                wait_s = credit_s + timeout.lease_wait_uncredited_s
+                elapsed_s = timeout.elapsed_s
             else:
                 wait_s, credit_s = relay.wait_s, relay.credit_s
                 elapsed_s = time.monotonic() - relay.started
@@ -242,6 +321,7 @@ class BuilderLeaseCompute:
     async def cleanup(self, handle: LaunchHandle) -> None:
         # Keep the relay/lease alive until worker quiescence is verified.
         await self._cleanup(handle)
+        getattr(self, "_builder_starts", {}).pop(handle.identifier, None)
         entry = getattr(self, "_lease_relays", {}).pop(handle.identifier, None)
         if entry is not None:
             await entry[0].close()

@@ -1527,6 +1527,28 @@ def test_isolated_checkout_uses_explicit_effective_pushurl(tmp_path: Path) -> No
     assert calls.index(parent_resolve) < calls.index(checkout_resolve) < calls.index(branch_checkout)
 
 
+def test_builder_lease_resume_seeds_isolated_checkout_from_issue_ref(tmp_path: Path) -> None:
+    repo = _repo_with_main(tmp_path)
+    first = create_isolated_checkout(repo, issue_id=441, attempt=1)
+    (first.path / "unfinished.txt").write_text("preserved work\n")
+    _git(first.path, "add", "unfinished.txt")
+    _git(first.path, "commit", "-m", "preserved snapshot")
+    _git(first.path, "push", str(repo), "HEAD:refs/worklink/441/1")
+
+    (repo / "new-base.txt").write_text("current base\n")
+    _git(repo, "add", "new-base.txt")
+    _git(repo, "commit", "-m", "base advances")
+    _git(repo, "push", "origin", "HEAD:main")
+
+    resumed = create_isolated_checkout(repo, issue_id=441, attempt=2, resume_from_attempt=1)
+    assert (resumed.path / "unfinished.txt").read_text() == "preserved work\n"
+    assert (resumed.path / "new-base.txt").read_text() == "current base\n"
+    assert _git(resumed.path, "rev-parse", "HEAD") == resumed.local_base
+    assert _git(resumed.path, "diff", "--cached", "--name-only") == "unfinished.txt"
+    with pytest.raises(RuntimeError, match="preserved ref refs/worklink/442/1 is unavailable"):
+        create_isolated_checkout(repo, issue_id=442, attempt=2, resume_from_attempt=1)
+
+
 def test_isolated_checkout_uses_push_instead_of_effective_target(tmp_path: Path) -> None:
     repo = _repo_with_main(tmp_path)
     fetch_target = _git(repo, "remote", "get-url", "origin")

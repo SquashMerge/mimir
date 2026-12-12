@@ -45,6 +45,7 @@ from .run_state import (
     save_orphan_block_record,
     save_run_state,
 )
+from .session_diagnostics import SessionOperationError
 from mimir._atomic import atomic_write_json
 
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -233,6 +234,86 @@ def _worklink_issue_labels(
     return labels_by_issue, errors
 
 
+def _open_idle_leaf_labels(run: Runner, binary: str, issue_id: int) -> set[str] | None:
+    details: dict[int, dict[str, Any]] = {}
+    labels, errors = _worklink_issue_labels(run, binary, {issue_id}, details=details)
+    if errors:
+        raise RuntimeError(errors[issue_id])
+    current = labels[issue_id]
+    if details[issue_id].get("status") != "open" or current & {
+        "worklink:epic", "worklink:in-progress", "worklink:review",
+        "worklink:ci-waiting", "worklink:ci-runner-starved",
+    }:
+        return None
+    return current
+
+
+def _set_incident_label(run: Runner, binary: str, issue_id: int, labels: set[str], *, fenced: bool) -> None:
+    wanted, other = ("worklink:blocked", "worklink:ready") if fenced else ("worklink:ready", "worklink:blocked")
+    for command, label in (("label", wanted), ("unlabel", other)):
+        if (label in labels) == (command == "label"):
+            continue
+        result = run([binary, "issue", command, str(issue_id), label])
+        if result.returncode != 0:
+            raise RuntimeError(f"could not {command} issue {issue_id} {label}: {result.stderr.strip()}")
+
+
+def restore_cleared_leaf_label(run: Runner, binary: str, issue_id: int, entry: dict[str, Any]) -> None:
+    """Restore eligibility for a quiescent leaf while its incident is still fenced."""
+    if entry.get("run_id"):
+        return
+    labels = _open_idle_leaf_labels(run, binary, issue_id)
+    if labels is not None:
+        _set_incident_label(run, binary, issue_id, labels, fenced=False)
+
+
+def reconcile_leaf_incident_labels(
+    home: Path, run: Runner, binary: str, *, should_stop: Callable[[], bool],
+    event_logger: EventLogger,
+) -> set[int]:
+    """Repair legacy/interrupted label changes and rearm elapsed incident backoffs."""
+    from .dispatch_failures import (
+        _incident_blocks_dispatch, dispatch_failure_state_dir, failure_state_transaction, load_failure_state,
+    )
+
+    directory = dispatch_failure_state_dir(home)
+    reminder_ids = set()
+    for key, record in load_failure_state(directory)["issues"].items():
+        if should_stop():
+            break
+        if (not isinstance(record, dict) or record.get("active") is not True
+                or record.get("run_id") or type(record.get("issue_id")) is not int
+                or record["issue_id"] < 1 or str(record["issue_id"]) != key):
+            continue
+        issue_id = record["issue_id"]
+        try:
+            with factory_issue_resource_lock(home, issue_id) as acquired:
+                if not acquired:
+                    continue
+                with _claim_mutex(home), failure_state_transaction(directory) as state:
+                    entry = state["issues"].get(key)
+                    if entry != record:
+                        continue
+                    blocked = _incident_blocks_dispatch(entry, datetime.now(UTC))
+                    if not blocked and entry.get("label_fenced") is not True:
+                        continue
+                    if operator_stop_requested(home, issue_id, entry.get("attempt")):
+                        continue
+                    labels = _open_idle_leaf_labels(run, binary, issue_id)
+                    if labels is None:
+                        continue
+                    if blocked:
+                        reminder_ids.add(issue_id)
+                    if entry.get("label_fenced") is True or blocked and (
+                        "worklink:ready" in labels or "worklink:blocked" not in labels
+                    ):
+                        _set_incident_label(run, binary, issue_id, labels, fenced=blocked)
+                        entry["label_fenced"] = blocked
+        except (OSError, RuntimeError) as exc:
+            event_logger("worklink_incident_label_reconciliation_failed", issue_id=issue_id, error=str(exc))
+    return reminder_ids
+
+
 def _factory_elapsed(record: FactoryRunRecord, detail: dict[str, Any], *,
                      now: datetime | None) -> float | None:
     from .claims import claim_records_from_comments
@@ -264,8 +345,11 @@ def worklink_status(
 ) -> list[WorklinkStatus]:
     """Read leaf and factory state alongside current Chainlink labels, without locks."""
     from .ci_budget import ci_rate_limit_until
+    from .dispatch_failures import _incident_blocks_dispatch, dispatch_failure_state_dir, load_failure_state
 
-    ci_rate_limited = ci_rate_limit_until(home) > (now or datetime.now(UTC)).timestamp()
+    now = now or datetime.now(UTC)
+    failures = load_failure_state(dispatch_failure_state_dir(home))["issues"]
+    ci_rate_limited = ci_rate_limit_until(home) > now.timestamp()
     states = {state.issue_id: state for state in list_run_states(home)}
     try:
         listing = list_factory_records(home)
@@ -411,6 +495,11 @@ def worklink_status(
                 f"rm -- {shlex.quote(str(intents[issue_id].absolute()))}"
             )
             disagreement = f"{disagreement}; {detail}" if disagreement else detail
+        incident = failures.get(str(issue_id))
+        if (factory is None and issue_id not in factory_errors and "worklink:epic" not in (labels or ())
+                and isinstance(incident, dict) and incident.get("active") is True
+                and not incident.get("run_id") and _incident_blocks_dispatch(incident, now)):
+            classification = "incident"
         rows.append(
             WorklinkStatus(
                 issue_id=issue_id,
@@ -553,10 +642,33 @@ def clear_worklink_leaf_state(
         run_state_path(home, issue_id).unlink()
 
 
+def _session_event(home: Path, event: str, *, issue_id: int, attempt: int, **payload: Any) -> None:
+    from mimir.event_logger import EventLogger
+
+    EventLogger(home / "logs/events.jsonl", session_id=f"worklink-session-{issue_id}").log_durable_sync(
+        event, issue_id=issue_id, attempt=attempt, **payload,
+    )
+
+
+def report_session_refusal(
+    home: Path, issue_id: int, attempt: int, *, command: str, operation: str, exc: Exception,
+) -> str:
+    cause = exc.__cause__
+    diagnostic = SessionOperationError.from_exception(
+        operation, cause if isinstance(cause, SessionOperationError) else exc,
+    )
+    try:
+        _session_event(home, "worklink_session_release_failed", issue_id=issue_id, attempt=attempt,
+                       command=command, **diagnostic.evidence())
+    except (OSError, RuntimeError, ValueError) as audit_error:
+        return f"{diagnostic}; {SessionOperationError.from_exception('write_session_event', audit_error)}"
+    return str(diagnostic)
+
+
 def release_worklink_leaf_session(
-    home: Path, issue_id: int, attempt: int, *, runner: Runner, chainlink_bin: str,
-) -> bool:
-    """Release a retained daemon leaf, or return False for the epic path.
+    home: Path, issue_id: int, attempt: int, *, confirm_quiescent: bool, runner: Runner, chainlink_bin: str,
+) -> bool | None:
+    """Return whether a released leaf used attestation, or None for the epic path.
 
     Runs and reattachments hold the per-issue kernel lease for their entire
     lifetime, including before claim publication. Acquiring it proves no owning
@@ -578,7 +690,7 @@ def release_worklink_leaf_session(
             try:
                 payload = path.read_text(encoding="utf-8")
             except FileNotFoundError:
-                return False
+                return None
             state = WorklinkRunState.from_json(json.loads(payload))
             if (state.issue_id != issue_id or state.attempt != attempt
                     or state.backend == "feature_factory" or state.compute_name != "opencode_daemon"
@@ -600,16 +712,18 @@ def release_worklink_leaf_session(
                     opencode_session_id=state.opencode_session_id,
                     launch_generation=state.launch_generation,
                 )
-                # The executor must still verify session/descendant retirement.
-                # Its durable retirement witness makes partial cleanup retryable.
-                asyncio.run(client.session_release(handle))
+                attestation = asyncio.run(client.session_release(handle, confirm_quiescent=confirm_quiescent))
+                if attestation is not None:
+                    _session_event(home, "worklink_session_released", issue_id=issue_id, attempt=attempt,
+                                   opencode_session_id=state.opencode_session_id,
+                                   release_method="operator_attestation", daemon_error=attestation)
                 if claim is not None and not claims.release_issue(issue_id):
                     raise RuntimeError("session released but claim release failed; retry release-session")
                 path.unlink()
             finally:
                 _CLAIM_CRITICAL_SECTION.reset(token)
     # Keep the checkout, preserved refs, evidence and operator incident untouched.
-    return True
+    return attestation is not None
 
 
 def stop_worklink(
@@ -651,6 +765,19 @@ def stop_worklink(
         if state is None:
             factories = load_factory_records_for_issue(home, issue_id)
             if not factories:
+                from .dispatch_failures import _incident_blocks_dispatch, current_failure_record, dispatch_failure_state_dir
+
+                try:
+                    incident = current_failure_record(dispatch_failure_state_dir(home), issue_id)
+                    if (incident and type(incident.get("attempt")) is int and not incident.get("run_id")
+                            and _incident_blocks_dispatch(incident, datetime.now(UTC))):
+                        labels = _open_idle_leaf_labels(run, chainlink_bin, issue_id)
+                        if labels is not None:
+                            _set_incident_label(run, chainlink_bin, issue_id, labels, fenced=True)
+                            _mark_operator_stop(home, issue_id, incident["attempt"])
+                            return WorklinkStopResult(issue_id, True, reason="incident stopped")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return WorklinkStopResult(issue_id, False, state_cleared=state_cleared, reason=str(exc))
                 return WorklinkStopResult(
                     issue_id, False, state_cleared=state_cleared, reason="no live run"
                 )
@@ -685,7 +812,9 @@ def stop_worklink(
                     except (RuntimeError, OSError, ValueError) as exc:
                         from .orchestrator import _factory_controller_error
 
-                        detail = _factory_controller_error(f"session cancellation or ownership unverified: {exc}")
+                        failure = report_session_refusal(home, issue_id, factory.attempt, command="stop",
+                                                         operation="session_cancel", exc=exc)
+                        detail = _factory_controller_error(f"session cancellation or ownership unverified: {failure}")
                         factory = replace(factory, children_reaped=False, controller_error=detail)
                         save_factory_record(home, factory)
                         _write_factory_host_evidence(home, factory, "failed", detail)
@@ -814,16 +943,16 @@ def stop_worklink(
             handle = LaunchHandle(state.handle_substrate, state.handle_identifier,
                                   opencode_session_id=state.opencode_session_id,
                                   launch_generation=state.launch_generation)
-            client = WorkerClient.for_path_checkout(Path(state.checkout), issue_id=state.issue_id,
-                attempt=state.attempt, run_uid=get_identities().worklink_uid)
-            async def cancel_owned_session() -> None:
-                backend = OpenCodeDaemonComputeBackend(client=client)
-                await backend.cancel(handle)
-            _mark_operator_stop(home, issue_id, state.attempt)
             try:
-                asyncio.run(cancel_owned_session())
-            except (RuntimeError, OSError, ValueError):
-                return WorklinkStopResult(issue_id, False, reason="session cancellation unverified; recovery state retained")
+                client = WorkerClient.for_path_checkout(Path(state.checkout), issue_id=state.issue_id,
+                    attempt=state.attempt, run_uid=get_identities().worklink_uid)
+                _mark_operator_stop(home, issue_id, state.attempt)
+                asyncio.run(OpenCodeDaemonComputeBackend(client=client).cancel(handle))
+            except (RuntimeError, OSError, ValueError) as exc:
+                detail = report_session_refusal(home, issue_id, state.attempt, command="stop",
+                                                operation="session_cancel", exc=exc)
+                return WorklinkStopResult(issue_id, False,
+                                          reason=f"session cancellation unverified; {detail}; recovery state retained")
             # The waiter still needs its correlation record to observe the stop.
             # Finalization (or explicit reattach) releases it and routes the claim.
             return WorklinkStopResult(issue_id, True,
