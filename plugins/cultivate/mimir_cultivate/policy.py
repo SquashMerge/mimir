@@ -28,6 +28,7 @@ from mimir.plugins.registry import TrustedScopeConstructors
 if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
+    from .repository import _RepoTestRetry
 
 
 class RepoPRScopeProvenance(StrEnum):
@@ -135,6 +136,8 @@ class RepoReviewState:
     checkout_cleanup_deferred: bool = field(default=False, init=False, repr=False, compare=False)
     git_expected_head: str | None = field(default=None, init=False, repr=False, compare=False)
     full_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Host-only proof of passed legs from an incomplete background run.
+    _repo_test_retry: _RepoTestRetry | None = field(default=None, init=False, repr=False, compare=False)
     conflict_evidence_head: str | None = field(default=None, init=False, repr=False, compare=False)
     conflict_merge: object = field(default=None, init=False, repr=False, compare=False)
     interrupted_operation: InterruptedPROperation | None = field(

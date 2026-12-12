@@ -1665,6 +1665,15 @@
       "tests/test_worklink_tool_pins_poller.py": "1ce74f66db36488f50afcb40ced0b7c45ff44c85a8ca7d5ad720145cd19a3603"
     }
   },
+  "2415-opencode-2.5.1": {
+    "worklink-tool-pins": {
+      "SKILL.md": "cd7a76a0672ce3154841c8b390b10ff758e2f36c01ac3b7a6184a2b15c1623c2",
+      "pollers.json": "0f1a6281e89ce354681add39dac58a9e95c12c5d4dfa6d3408c0fdf7bd897c4a",
+      "scripts/poller.py": "de83dba8293ac100a723de5398fcae560f083297fb862fd7e0c3438ff7dc972a",
+      "tests/conftest.py": "5df4b16fedf0d178373d2c2196d579d9571ecc0d7c5f1c394360b5b45a937c1a",
+      "tests/test_worklink_tool_pins_poller.py": "1ce74f66db36488f50afcb40ced0b7c45ff44c85a8ca7d5ad720145cd19a3603"
+    }
+  },
   "2304-before-live-ci": {
     "github-ci-watch": {
       "SKILL.md": "15b13f76e7a7e007c16fae4a988e742ed491c5fe9ccb3a4b6fe21292728ea109",

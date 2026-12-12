@@ -28,6 +28,7 @@ class RepositoryTestLeg:
     command: str
     env: tuple[tuple[str, str], ...] = ()
     default_paths: tuple[str, ...] = ()
+    timeout_s: int | None = None
 
 
 _TEST_LEG_ENV_NAMES = frozenset({"MIMIR_PLUGINS", "MIMIR_ACCESS_CONTROL_ENFORCED"})
@@ -289,7 +290,7 @@ def _parse_test_suites(
                 leg_label = f"{suite_label}.{field}[{leg_index}]"
                 allowed = {"name", "command", "env"}
                 if field == "legs":
-                    allowed.add("default_paths")
+                    allowed.update({"default_paths", "timeout_s"})
                 if not isinstance(entry, dict) or set(entry) - allowed:
                     raise ValueError(f"{leg_label} must be a mapping with known fields")
                 leg_name = entry.get("name")
@@ -310,8 +311,13 @@ def _parse_test_suites(
                 paths = entry.get("default_paths", [])
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError(f"{leg_label}.default_paths must be a list of paths")
+                leg_timeout = entry.get("timeout_s")
+                if "timeout_s" in entry and (
+                    type(leg_timeout) is not int or not 60 <= leg_timeout <= 10800
+                ):
+                    raise ValueError(f"{leg_label}.timeout_s must be an integer between 60 and 10800")
                 leg_names.add(leg_name)
-                legs.append(RepositoryTestLeg(leg_name, leg_command, leg_env, tuple(paths)))
+                legs.append(RepositoryTestLeg(leg_name, leg_command, leg_env, tuple(paths), leg_timeout))
             steps[field] = tuple(legs)
         default = item.get("default", False)
         if not isinstance(default, bool):
@@ -6807,6 +6813,8 @@ from .worklink.worker_client import StaleWorkerExecutorError
 #: through nine review rounds on #1594.
 # Operator-declared suites may override this default with validated timeout_s.
 _TIMEOUT_SECONDS = 1800.0
+# The loaded #431 run needed about 32 minutes for core and 45 for Cultivate.
+_FULL_SUITE_LEG_TIMEOUTS = {"core": 3000, "cultivate": 4200}
 _LEASE_TIMEOUT_SECONDS = 14400
 _LEASE_KILL_GRACE_SECONDS = 10
 # Executed inside the run-only timeout, after the lease has been acquired.
@@ -7094,6 +7102,8 @@ class ProjectTestResult:
     timeout_phase: str | None = None
     timeout_s: float = _TIMEOUT_SECONDS
     ci_gated: bool = False
+    progress_percent: int | None = field(default=None, kw_only=True)
+    deadline_only: bool = field(default=False, kw_only=True)
     oom_killed: int | None = field(default=None, kw_only=True)
 
 
@@ -7153,7 +7163,38 @@ def _deployment_sccache_env() -> dict[str, str]:
     except ValueError:
         _report_sccache_ignored("invalid_cache_dir")
         return {}
-    return {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    # The image's cache path is a default; the wrapper selects and validates
+    # the cache for the runner's euid after launch.
+    env = {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    size = os.environ.get("SCCACHE_CACHE_SIZE")
+    if size is not None:
+        try:
+            validate_test_env({"SCCACHE_CACHE_SIZE": size})
+        except ValueError:
+            _report_sccache_ignored("invalid_cache_size")
+        else:
+            env["SCCACHE_CACHE_SIZE"] = size
+    return env
+
+
+def _sccache_fallback_cause(stderr: bytes, scrubber: SensitiveMaterialScrubber) -> str | None:
+    event = b"worklink_sccache_fallback"
+    if event not in stderr:
+        return None
+    # Read the first complete launcher warning before the returned stderr
+    # excerpt is trimmed. This is advisory output, not test evidence.
+    for match in re.finditer(rb"(?m)^[ \t]*\{[^\r\n]{1,8192}\}\r?$", stderr):
+        line = match[0]
+        if event not in line:
+            continue
+        try:
+            warning = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        cause = warning.get("cause")
+        if warning.get("event") == event.decode() and isinstance(cause, str) and cause.strip():
+            return _safe_output(cause.encode("utf-8", errors="replace"), scrubber, _RETURN_LINE_CHARS)[0]
+    return None
 
 
 def _test_runner_started(result: CollectedExecutionResult) -> bool:
@@ -7170,6 +7211,26 @@ def _test_runner_started(result: CollectedExecutionResult) -> bool:
         rb"|^\s*\S+\.py(?:::\S+)?\s+[.FsxXE]+(?:\s|$)"
         rb"|\[\s*\d+%\]|\b\d+\s+(?:passed|failed|skipped|errors?)\b", output,
     ))
+
+
+def _test_deadline_observations(result: CollectedExecutionResult) -> tuple[int | None, bool]:
+    """Extract the last pytest percentage and visible failures from captured output."""
+    progress = None
+    failed = False
+    # Most runners write progress on stdout; use stderr only as a fallback.
+    for stream in (result.stderr, result.stdout):
+        output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", stream)
+        for match in re.finditer(rb"\[[ \t]*(100|[0-9]{1,2})%\]", output):
+            progress = int(match[1])
+        marks = re.finditer(
+            rb"(?m)^[ \t]*(?:\S+\.py[ \t]+)?([.FsxXE]+)(?=[ \t\r\n\[]|$)", output,
+        )
+        failed |= any(b"F" in match[1] or b"E" in match[1] for match in marks) or bool(re.search(
+            rb"(?m)\b(?:FAILED|FAIL|ERROR)\b|\b[1-9][0-9]* (?:failed|errors?)\b"
+            rb"|^[ \t]*(?:not ok\b|error:)",
+            output,
+        ))
+    return progress, failed
 
 
 def _rust_compile_timeout(
@@ -7348,11 +7409,17 @@ def _configured_command(
         "GIT_TERMINAL_PROMPT": "0",
     }
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
+    independent_deadlines = not selectors and len(configured_legs) > 1
     resolved_legs = tuple(
         replace(
             _resolve_test_leg(leg, root, env, selectors, legacy, source,
                               project_tool_env=project_tool_env),
-            tier=chosen.tier, timeout_s=chosen.timeout_s, ci_gated=chosen.ci_gated,
+            tier=chosen.tier,
+            timeout_s=(
+                leg.timeout_s or max(chosen.timeout_s, _FULL_SUITE_LEG_TIMEOUTS.get(leg.name, 0))
+                if independent_deadlines else chosen.timeout_s
+            ),
+            ci_gated=chosen.ci_gated,
         )
         for leg in configured_legs
     )
@@ -8173,6 +8240,28 @@ class _PreparedProjectTest:
     local_slot: Any = None
 
 
+def _test_step_passed(summary: Mapping[str, object]) -> bool:
+    return summary["returncode"] == 0 and not (summary["timed_out"] or summary["output_limited"])
+
+
+def _conflict_test_snapshot_matches(
+    prepared: _PreparedProjectTest, state: RepoReviewState, *, strict: bool = False,
+) -> bool:
+    git = prepared.git_tools
+    try:
+        return (
+            prepared.clean_snapshot
+            and state.git_expected_head == prepared.tested_head
+            and git._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == prepared.tested_head
+            and not git._command(("status", "--porcelain", "--untracked-files=all")).stdout
+        )
+    except (GitRefusal, OSError, RuntimeError, ValueError):
+        if strict:
+            raise
+        # A frozen job still has a result if its live checkout was reclaimed.
+        return False
+
+
 def _repo_test_failure_detail(exc: BaseException, *, snapshot: bool = False) -> str:
     """Only host-owned categories, never exception messages or paths."""
     from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
@@ -8486,6 +8575,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool = True,
         job_checkpoint: Callable[..., None] | None = None,
         close_checkout: bool = True,
+        reused_legs: frozenset[str] = frozenset(),
     ) -> ProjectTestResult:
         closed = False
 
@@ -8498,7 +8588,7 @@ class RepoProjectTests:
         try:
             result = await self._execute_prepared(
                 prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
-                close=close,
+                close=close, reused_legs=reused_legs,
             )
         finally:
             # Also covers configuration failures before the first worker.
@@ -8539,6 +8629,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool,
         job_checkpoint: Callable[..., None] | None,
         close: Callable[[], Awaitable[None]],
+        reused_legs: frozenset[str],
     ) -> ProjectTestResult:
         checkout, root, scope = prepared.checkout, prepared.root, prepared.scope
         repository, issue = prepared.repository, prepared.issue
@@ -8546,9 +8637,6 @@ class RepoProjectTests:
         legs, paths_by_leg = prepared.legs, prepared.paths_by_leg
         nextest_legs, lease_environment = prepared.nextest_legs, prepared.lease_environment
         command_source, suite_name = prepared.command_source, prepared.suite_name
-        is_default, git_tools = prepared.is_default, prepared.git_tools
-        tested_head, clean_snapshot = prepared.tested_head, prepared.clean_snapshot
-        conflict_resolution = prepared.conflict_resolution
         node_inventory, scrubber = prepared.node_inventory, prepared.scrubber
         retained = isinstance(scope, RetainedFactoryScope)
         scrubber.add_path(checkout.path)
@@ -8612,14 +8700,17 @@ class RepoProjectTests:
         reported_command: tuple[str, ...] = ()
         command_args_omitted = 0
         deadline: float | None = None
+        independent_deadlines = not selectors and sum(not leg.is_setup for leg in legs) > 1
         try:
             if focused_rust:
                 # Admission precedes the first leg and its timeout budget. Hold
                 # the slot across all legs, until contained cleanup completes.
                 await prepared.local_slot.acquire(job_checkpoint)
-            for leg, paths, widened_files, prepared_leg in zip(
+            for leg_index, (leg, paths, widened_files, prepared_leg) in enumerate(zip(
                 legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
-            ):
+            )):
+                if not leg.is_setup and leg.name in reused_legs:
+                    continue
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative, selections) = prepared_leg
                 executed_argv: tuple[str, ...] = ()
@@ -8627,10 +8718,10 @@ class RepoProjectTests:
                 leg_oom_killed = 0
                 try:
                     try:
-                        # Each setup step has its own bound. Test legs share the
-                        # suite budget; lease queueing extends only that deadline.
+                        # Setup and selector-free multi-leg runs get fresh
+                        # budgets. Focused legs share a run-only deadline.
                         limit = self._timeout if self._timeout is not None else leg.timeout_s
-                        if leg.is_setup:
+                        if leg.is_setup or independent_deadlines:
                             remaining = limit
                         elif deadline is None:
                             remaining = limit
@@ -8668,7 +8759,7 @@ class RepoProjectTests:
                                 result, queued = _lease_test_result(
                                     result, identifier, launched, time.monotonic(),
                                 )
-                                if not leg.is_setup:
+                                if not leg.is_setup and deadline is not None:
                                     deadline += queued
                     except ProjectTestRefusal:
                         raise
@@ -8755,6 +8846,8 @@ class RepoProjectTests:
                         if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
                     )
                     summaries = setup_summaries if leg.is_setup else leg_summaries
+                    cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
+                    cache_cause = _sccache_fallback_cause(result.stderr, scrubber) if cache_active else None
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,
@@ -8772,6 +8865,8 @@ class RepoProjectTests:
                         "stderr_path": stderr_relative if keep_output else "",
                         **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
+                    if cache_cause is not None:
+                        summaries[-1].update(cache="fallback", cache_cause=cache_cause)
                     if not leg.is_setup:
                         leg_command, omitted = _reported_test_argv(executed_argv, len(command), scrubber)
                         summaries[-1].update(command=leg_command, command_args_omitted=omitted)
@@ -8857,8 +8952,23 @@ class RepoProjectTests:
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
+            if independent_deadlines:
+                progress, observed_failure = _test_deadline_observations(result)
+                deadline_only = (
+                    result.exit_code in {None, 124, 137, 143, -signal.SIGKILL, -signal.SIGTERM}
+                    and not observed_failure
+                    and not total_oom_killed
+                    and not (result.output_overflow or result.stdout_dropped_bytes or result.stderr_dropped_bytes)
+                )
+                progress_text = f"last reported progress: {progress}%" if progress is not None else "progress unknown"
+                return ProjectTestResult(
+                    False, "leg_deadline_exceeded", None, stdout, stderr,
+                    **result_fields, **parsed, **leg_report,
+                    git_context=_git_execution_context(), progress_percent=progress,
+                    deadline_only=deadline_only,
+                    hint=f"{leg.name} exceeded its {limit:g}s deadline ({progress_text}).",
+                )
             compile_timeout = _rust_compile_timeout(selected, leg, result)
-            cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
             tests_started = _test_runner_started(result)
             hint = (
                 f"tests started or test progress is unknown and did not finish within {limit:g}s; "
@@ -8870,7 +8980,7 @@ class RepoProjectTests:
             )
             if compile_timeout:
                 cache_status = "active (wrapper enabled)" if cache_active else "inactive"
-                if b"worklink_sccache_fallback" in result.stderr:
+                if cache_cause is not None:
                     cache_status = "inactive (wrapper reported compiler fallback)"
                 hint = (
                     f"Rust compile phase timed out before any test output within {limit:g}s; sccache {cache_status}. "
@@ -8902,7 +9012,7 @@ class RepoProjectTests:
                 hint=redact_text(scrubber.scrub_text(selector_failure)), git_context=_git_execution_context(),
             )
         if result.exit_code != 0 or result.output_overflow:
-            if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
+            if nextest_legs[leg_index] and result.exit_code == 4:
                 stderr = "No tests matched the selectors (cargo nextest exit 4).\n" + stderr
             code = "tests_failed"
             if result.output_overflow:
@@ -8919,31 +9029,20 @@ class RepoProjectTests:
         # This controller-computed qualification is shared by synchronous and
         # asynchronous publication. Plugin names are not part of the contract:
         # every configured default-suite leg must actually complete successfully.
+        summaries = (*setup_summaries, *leg_summaries)
         all_legs_passed = (
-            len(leg_summaries) + len(setup_summaries) == len(legs)
-            and all(
-                summary["name"] == leg.name
-                and summary["returncode"] == 0
-                and not summary["timed_out"]
-                and not summary["output_limited"]
-                for leg, summary in zip(legs, (*setup_summaries, *leg_summaries))
+            tuple(summary["name"] for summary in summaries) == tuple(
+                leg.name for leg in legs if leg.is_setup or leg.name not in reused_legs
             )
+            and all(_test_step_passed(summary) for summary in summaries)
         )
-        try:
-            snapshot_matches = (
-                clean_snapshot
-                and self._state.git_expected_head == tested_head
-                and git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
-                and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
-            ) if not retained and (conflict_resolution or self._state.remerge_needs_test) else True
-        except (GitRefusal, OSError, RuntimeError, ValueError):
-            if record_evidence:
-                raise
-            # The frozen run still has a result after cleanup/reclamation, but
-            # cannot authorize publication of a missing or rebound live tree.
-            snapshot_matches = False
+        remerge_needs_test = not retained and self._state.remerge_needs_test
+        snapshot_matches = (
+            not (prepared.conflict_resolution or remerge_needs_test)
+            or _conflict_test_snapshot_matches(prepared, self._state, strict=record_evidence)
+        )
         full_suite_evidence = (
-            not retained and not selectors and is_default
+            not retained and not selectors and prepared.is_default
             and all_legs_passed and snapshot_matches
         )
         return ProjectTestResult(
@@ -8951,8 +9050,8 @@ class RepoProjectTests:
             **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
             remerge_test_evidence=(
-                not retained and self._state.remerge_needs_test
-                and (bool(selectors) or not is_default) and all_legs_passed and snapshot_matches
+                remerge_needs_test and (bool(selectors) or not prepared.is_default)
+                and all_legs_passed and snapshot_matches
             ),
         )
 
@@ -9826,7 +9925,7 @@ async def _repo_test_unlocked(
         _publish_attested_lease_result(runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
-            # Compact summaries omit per-leg diagnostics and optional metadata.
+            # Compact summaries omit output and most per-leg diagnostics.
             # Keep the complete result when container-wide OOM evidence exists.
             and not result.get("oom_killed")
             and failure_summary is not None
@@ -9837,6 +9936,10 @@ async def _repo_test_unlocked(
             and len(selectors) <= 32
             and all(isinstance(item, str) and _SUMMARY_SELECTOR.fullmatch(item) for item in selectors)
         ):
+            setup_fallbacks = tuple(
+                {name: step[name] for name in ("name", "cache", "cache_cause")}
+                for step in result["setup"] if step.get("cache") == "fallback"
+            )
             return {
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
@@ -9846,8 +9949,10 @@ async def _repo_test_unlocked(
                 "legs": tuple({
                     name: leg[name] for name in (
                         "name", "command", "command_args_omitted", "stdout_path", "stderr_path",
-                    )
+                        "cache", "cache_cause",
+                    ) if name in leg
                 } for leg in result["legs"]),
+                **({"setup": setup_fallbacks} if setup_fallbacks else {}),
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
@@ -9897,6 +10002,43 @@ def _repo_test_head_matches(
         and snapshot_head == head
         and not was_superseded_by_own_push(scope.canonical_repo, scope.pr_number, observed_head)
     )
+
+
+@dataclass(frozen=True)
+class _RepoTestRetry:
+    """Scoped, in-memory proof. Job records are an audit trail, not authority."""
+
+    job_id: str
+    lease: PRCheckoutLease
+    head: str
+    suite: str
+    plan: tuple[_ResolvedTestLeg, ...]
+    passed: dict[str, str]  # Leg name -> ID of the job that ran and passed it.
+
+
+def _repo_test_retry_plan(prepared: _PreparedProjectTest) -> tuple[_ResolvedTestLeg, ...]:
+    # Adjusting deadlines does not change which checks a leg performs.
+    return tuple(replace(leg, timeout_s=0) for leg in prepared.legs)
+
+
+def _reusable_repo_test_legs(
+    retry: _RepoTestRetry | None, prepared: _PreparedProjectTest, lease: PRCheckoutLease,
+    head: str, registry: Any,
+) -> dict[str, str]:
+    if (
+        retry is not None
+        and retry.head == head
+        and retry.lease is lease
+        and prepared.clean_snapshot
+        and retry.suite == prepared.suite_name
+        and retry.plan == _repo_test_retry_plan(prepared)
+        and all(
+            source in registry.jobs and registry.jobs[source].record["status"] == "completed"
+            for source in {retry.job_id, *retry.passed.values()}
+        )
+    ):
+        return retry.passed.copy()
+    return {}
 
 
 async def _queue_repo_test(
@@ -10033,8 +10175,11 @@ async def _queue_repo_test_locked(
         try:
             result = _project_test_payload(await executor.execute_prepared(
                 prepared, record_evidence=False, job_checkpoint=checkpoint,
-                close_checkout=False,
+                close_checkout=False, reused_legs=frozenset(reused_legs),
             ))
+            if retry_scope and (reused_legs or result["deadline_only"]):
+                # Both parts of combined evidence must survive snapshot cleanup.
+                await registry._cleanup(job)
         finally:
             if binding is not None:
                 # A removed/reclaimed checkout cannot invalidate execution on
@@ -10047,6 +10192,8 @@ async def _queue_repo_test_locked(
                 except (OSError, RuntimeError, ValueError):
                     registry.release_binding(binding)
         result.pop("failure_summary", None)
+        if reused_legs:
+            result["reused_legs"] = reused_legs
         result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selected))
         if retained:
             result["evidence"] = False
@@ -10060,9 +10207,36 @@ async def _queue_repo_test_locked(
             result.update(stale=True, evidence=False, message="stale: head moved")
         else:
             result["evidence"] = True
-            if result["ok"] and (result["full_suite_evidence"] or result["remerge_test_evidence"]):
+            retry = None
+            if retry_scope and (reused_legs or result["deadline_only"]):
+                if (
+                    state.checkout_lease is not checkout_lease
+                    or not checkout_lease.is_active
+                    or not _conflict_test_snapshot_matches(prepared, state)
+                ):
+                    result["full_suite_evidence"] = False
+                elif result["deadline_only"]:
+                    passed = {
+                        **reused_legs,
+                        **{leg["name"]: job.job_id for leg in result["legs"] if _test_step_passed(leg)},
+                    }
+                    if passed:
+                        retry = _RepoTestRetry(
+                            job.job_id, checkout_lease, head, suite_name, _repo_test_retry_plan(prepared), passed,
+                        )
+                        result["remediation_guidance"] += (
+                            " Retry the same selector-free suite at this commit to reuse passed legs."
+                        )
+            publishable = result["ok"] and result["full_suite_evidence"]
+            if retry is not None or (reused_legs and publishable):
+                # Record the audit before making either a reusable pass or a
+                # combined push proof available. The registry finalizes status.
+                registry.save(job, result=result)
+            if retry is not None:
+                object.__setattr__(state, "_repo_test_retry", retry)
+            if publishable or (result["ok"] and result["remerge_test_evidence"]):
                 try:
-                    if result["full_suite_evidence"]:
+                    if publishable:
                         state.record_full_test(scope.scope_id, head)
                     if result["remerge_test_evidence"]:
                         state.record_remerge_test(scope.scope_id, head)
@@ -10113,6 +10287,11 @@ async def _queue_repo_test_locked(
             (state.checkout_lease.path / _METADATA).write_text(
                 json.dumps(_metadata(state.checkout_lease), sort_keys=True) + "\n", encoding="utf-8",
             )
+        retry_scope = not retained and prepared.conflict_resolution and not selected and prepared.is_default
+        reused_legs = (
+            _reusable_repo_test_legs(state._repo_test_retry, prepared, checkout_lease, head, registry)
+            if retry_scope else {}
+        )
         queued = registry.enqueue(
             repository=repository, pull_request=pull_request,
             head_sha=head, suite=suite_name, selectors=selected,
@@ -10122,6 +10301,10 @@ async def _queue_repo_test_locked(
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
         )
         handed_off = True
+        if retry_scope:
+            # Any new attempt consumes the receipt, even if cancelled before
+            # starting. Only a new deadline-only result can replace it.
+            object.__setattr__(state, "_repo_test_retry", None)
         if prepared.local_slot is not None:
             prepared.local_slot.poll()
             registry.save(
@@ -10190,8 +10373,11 @@ async def repo_test(
     The top-level ``command`` shows the last test leg run, or the failed setup
     command if setup failed. ``command_args_omitted`` counts trailing arguments
     left out of a long command report.
-    Each setup step has its own 1800s bound; legs share the suite's timeout_s
-    (default 1800s). Operator-set ci_gated suites are locally advisory: hosted
+    Each setup step has its own 1800s bound. Selector-free multi-leg runs give
+    each leg its own timeout; focused legs share the suite timeout. For a
+    deadline-only conflict-scope background job, retry the same selector-free
+    default suite at the same commit to reuse eligible passed legs.
+    Operator-set ci_gated suites are locally advisory: hosted
     CI covers the same lane. This is guidance, not permission to bypass policy.
     With a heavy-run lease and an agent channel, tests run in the background.
     A ``repo_test_complete`` turn delivers the bounded result (or folds it into
@@ -10268,6 +10454,10 @@ def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> st
         guidance = result["hint"]
         if scoped:
             guidance += " Hold publication: scoped tests must pass before pushing."
+    elif result["code"] == "leg_deadline_exceeded":
+        guidance = result["hint"] + " The suite did not complete."
+        if not result["deadline_only"]:
+            guidance += " Inspect the results for other failures before retrying."
     else:
         guidance = _remediation_test_guidance(result["code"], scoped=scoped)
     return guidance + _advisory_test_guidance(result)

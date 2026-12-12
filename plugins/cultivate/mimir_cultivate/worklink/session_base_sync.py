@@ -13,7 +13,7 @@ from .daemon_client import DaemonClientError
 from .factory_ownership import require_git_owner
 from .factory_state import (
     FactoryRepairJournalRetired,
-    _read_stop_evidence,
+    _read_factory_json,
     require_no_factory_repair_journal_at,
 )
 
@@ -72,7 +72,7 @@ def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[
                 checkout, record.issue_id, record.attempt, run_id):
             raise DaemonClientError("base_sync_binding_invalid")
         repo = checkout / ".factory-sandboxes" / run_id
-        manifest = _read_stop_evidence(repo, (".factory", run_id, "run.json"))
+        manifest = _read_factory_json(repo, (".factory", run_id, "run.json"))
         worktree = repo / manifest["worktree"]
         if (manifest.get("run_id") != run_id or not worktree.is_dir()
                 or worktree.resolve() != worktree.absolute()

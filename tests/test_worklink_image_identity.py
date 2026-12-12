@@ -301,7 +301,7 @@ async def test_missing_login_image_payload_uses_real_health_and_refuses_before_s
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     generation = "12345678-1234-4234-8234-123456789abc"
     status = {"version": 1, "launch_generation": generation, "checked_at_ms": time.time_ns() // 1_000_000,
-              "daemon_state": "ready", "daemon_version": "2.4.3", "login_state": "missing",
+              "daemon_state": "ready", "daemon_version": "2.5.1", "login_state": "missing",
               "login_expires_at_ms": None, "telemetry_state": "off"}
     snapshot = make_launch_snapshot(resolve_daemon_credentials(dict(os.environ)), generation).to_dict()
     monkeypatch.setattr(health_module, "resolve_activation", lambda env: DaemonActivation(True, "enabled"))
@@ -334,10 +334,11 @@ def test_positive_image_proofs_keep_session_fixture_boundaries_and_evidence():
 
 
 @pytest.mark.parametrize(("version", "uid", "accept"), [
-    pytest.param("2.4.3", 1001, True, id="accept_opencode_2_4_3"),
+    pytest.param("2.5.1", 1001, True, id="accept_opencode_2_5_1"),
+    pytest.param("2.4.3", 1001, False, id="reject_old_opencode_2_4_3"),
     pytest.param("2.3.0", 1001, False, id="reject_opencode_2_3_0"),
     pytest.param("2.2.7", 1001, False, id="reject_opencode_2_2_7"),
-    pytest.param("2.4.3", 0, False, id="reject_root_uid"),
+    pytest.param("2.5.1", 0, False, id="reject_root_uid"),
 ])
 async def test_native_image_factory_registration_payload(version, uid, accept, capsys):
     pytest.importorskip("mimir_cultivate", reason="daemon transport belongs to Cultivate")

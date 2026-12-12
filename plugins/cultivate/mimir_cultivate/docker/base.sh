@@ -1,5 +1,5 @@
 #!/bin/sh
-# factory-version: 0.15.0
+# factory-version: 0.15.1
 set -eu
 case "$MIMIR_ENABLE_OPENCODE" in 0|1) ;; *) exit 1 ;; esac
 case "${MIMIR_WORKLINK_HOST:-opencode}:${MIMIR_ENABLE_CLAUDE_CODE:-0}:$MIMIR_ENABLE_OPENCODE" in
@@ -19,7 +19,7 @@ curl -fsSL "https://deb.nodesource.com/setup_${NODE_VERSION}.x" | bash -
 apt-get install -y --no-install-recommends nodejs
 if [ "$MIMIR_ENABLE_OPENCODE" = "1" ]; then
     npm install --global --prefix /opt/mimir-opencode \
-        @opencode/cli@2.4.3 \
+        @opencode/cli@2.5.1 \
         @openai/codex@0.139.0 \
         @devtheops/opencode-plugin-otel@2.1.0
     # The factory's peers are for its optional TUI, not the daemon plugin.
@@ -40,8 +40,8 @@ if [ "${MIMIR_WORKLINK_HOST:-opencode}" = claude_code ]; then
       const root = "/opt/mimir-claude/lib/node_modules/";
       for (const [path, name, version] of [
         ["@anthropic-ai/claude-code", "@anthropic-ai/claude-code", "2.1.326"],
-        ["claude-code-feature-factory", "claude-code-feature-factory", "0.15.0"],
-        ["claude-code-feature-factory/vendor/feature-factory", "feature-factory", "0.15.0"]
+        ["claude-code-feature-factory", "claude-code-feature-factory", "0.15.1"],
+        ["claude-code-feature-factory/vendor/feature-factory", "feature-factory", "0.15.1"]
       ]) {
         const pkg = JSON.parse(fs.readFileSync(root + path + "/package.json", "utf8"));
         if (pkg.name !== name || pkg.version !== version) process.exit(1);
