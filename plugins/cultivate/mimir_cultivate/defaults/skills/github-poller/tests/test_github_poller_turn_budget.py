@@ -156,6 +156,7 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
     elif event_type in {"pr_changes_requested_stale", "pr_ci_failure"}:
         assert "start with `repo_checkout`, then `repo_merge` the verified base" in prompt
         assert "Fix failures your changes caused; rerun focused tests" in prompt
+        assert "Configured scoped tests must pass before `repo_push`" in prompt
         assert "Hold only with evidence: unrelated (same failure on unmodified base SHA)" in prompt
         assert "infrastructure (runner/env evidence), or requirement conflict (decision needed)" in prompt
         assert "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)" in prompt

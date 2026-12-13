@@ -99,7 +99,7 @@ def _assert_repair_brief(prompt):
         "infrastructure (runner/env evidence), or requirement conflict (decision needed)",
         "Otherwise keep fixing within budget",
         "on exhaustion report retained work, last result, next step",
-        "Use `repo_push` only after scoped tests pass",
+        "Configured scoped tests must pass before `repo_push`",
         "checkout archives/resets drafts",
         "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)",
         "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
