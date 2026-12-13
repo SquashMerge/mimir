@@ -100,6 +100,58 @@ def _repo_and_scope(tmp_path: Path) -> tuple[Path, RepoPRActionScope]:
     )
 
 
+@pytest.mark.parametrize("disposal", ["turn", "expiry"])
+def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
+    tmp_path, monkeypatch, disposal,
+):
+    from mimir_cultivate.policy import issue_repo_scope
+
+    _, seed = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    ref = f"refs/pull/{seed.pr_number}/head"
+    scope = issue_repo_scope(
+        is_remediation=False, pinned_review=True, provenance=seed.provenance,
+        canonical_repo=seed.canonical_repo, canonical_root=seed.canonical_root,
+        canonical_origin=seed.canonical_origin, principal=seed.principal,
+        event_type="pr_review", pr_number=seed.pr_number, head_repo="fork/repo",
+        head_remote="origin", destination_ref=seed.destination_ref,
+        observed_head_sha=seed.observed_head_sha, base_ref=seed.base_ref,
+        observed_base_sha=seed.observed_base_sha, checkout_ref=ref, pull_request_author="contributor",
+    )
+    state = RepoReviewState(scope)
+    remote = Path(seed.canonical_origin)
+    # The named branch still matches the scope, but that is not the PR ref.
+    _git(remote, "update-ref", ref, seed.observed_base_sha)
+    with pytest.raises(RuntimeError, match="fetched head"):
+        acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=root, review_state=state,
+            review_validator=lambda: True,
+        )
+    assert state.checkout_lease is None and not list(root.iterdir())
+
+    _git(remote, "update-ref", ref, seed.observed_head_sha)
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+        review_validator=lambda: True,
+    )
+    assert candidates == () and lease.is_active
+    (lease.path / "file.txt").write_text("disposable edit\n")
+    assert not lease.is_active
+    if disposal == "turn":
+        assert cleanup_pr_checkout_lease(lease, review_state=state)
+    else:
+        [result] = reclaim_expired_pr_checkout_leases(
+            root, now=lease.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+        )
+        assert result.reclaimed and result.recovery_bundle is None, result
+    assert not list(root.iterdir())
+    assert not (home / "state/pr-lease-drafts").exists()
+
+
 @pytest.fixture
 def pr_remediation_admission(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import pr_ownership as ownership

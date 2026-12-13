@@ -803,7 +803,7 @@ def offline_canary_probes() -> tuple[ParityProbe, ...]:
 
 
 # Scope-bound checkout leases
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -1180,6 +1180,8 @@ class PRCheckoutLease:
     last_turn_id: str | None = None
     # Disposition only, never authority. Unknown prior scopes preserve drafts.
     review_only: bool = False
+    pinned_review: bool = False
+    review_validator: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     # Private scope snapshot for the operator CLI, not author/lineage authority.
     action_scope: RepoPRActionScope | None = None
     # Disposition only: keep this exact candidate eligible for attested recovery
@@ -1195,6 +1197,12 @@ class PRCheckoutLease:
 
     @property
     def is_active(self) -> bool:
+        if self.pinned_review:
+            return (
+                not self.revoked and self.path.is_dir() and datetime.now(UTC) < self.expires_at
+                and self.review_validator is not None and self.review_validator()
+                and _pinned_checkout_matches(self)
+            )
         return (
             not self.revoked and self.path.is_dir()
             and (datetime.now(UTC) < self.expires_at or _pending_pr_checkout_job(self))
@@ -1202,6 +1210,25 @@ class PRCheckoutLease:
 
     def revoke(self) -> None:
         object.__setattr__(self, "revoked", True)
+
+
+def _pinned_checkout_matches(lease: PRCheckoutLease) -> bool:
+    try:
+        if lease.path.is_symlink() or lease.path.resolve(strict=True).parent != lease.lease_root.resolve(strict=True):
+            return False
+        result = hardened_git_command(
+            lease.path, ("status", "--porcelain=v2", "--branch", "--untracked-files=all",
+                         "--ignored=matching"), timeout=10,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    lines = result.stdout.splitlines()
+    return (
+        result.returncode == 0
+        and f"# branch.oid {lease.head_sha}" in lines
+        and f"# branch.head {lease.destination_ref.removeprefix('refs/heads/')}" in lines
+        and all(line.startswith("# ") for line in lines)
+    )
 
 
 def _pending_pr_checkout_job(lease: PRCheckoutLease) -> bool:
@@ -1531,7 +1558,8 @@ def _metadata(lease: PRCheckoutLease) -> dict[str, object]:
         "verified_base_sha": lease.verified_base_sha,
         "last_turn_id": lease.last_turn_id,
         "review_only": lease.review_only,
-        "action_scope": _scope_metadata(lease.action_scope),
+        **({"pinned_review": True} if lease.pinned_review else {}),
+        "action_scope": None if lease.pinned_review else _scope_metadata(lease.action_scope),
         "explicit_restore_head": lease.explicit_restore_head,
     }
 
@@ -1567,7 +1595,8 @@ def _scope_metadata(scope: RepoPRActionScope | None) -> dict[str, object] | None
         return None
     return {
         name: sorted(value) if isinstance(value, frozenset) else value
-        for name in scope.__dataclass_fields__ if name != "scope_id"
+        for name in scope.__dataclass_fields__
+        if name not in {"scope_id", "pinned_review", "pr_handoff", "pr_control_home"}
         for value in (getattr(scope, name),)
     }
 
@@ -1626,7 +1655,7 @@ def assert_live_pr_checkout_lease(lease: PRCheckoutLease) -> None:
         not lease.is_active
         or (path / _RECLAMATION_METADATA).exists()
         or any(getattr(recorded, key) != getattr(lease, key) for key in (
-            "scope_id", "owner", "recovery_id", "expires_at", "head_sha",
+            "scope_id", "owner", "recovery_id", "expires_at", "head_sha", "pinned_review",
         ))
     ):
         raise RuntimeError("PR checkout lease is no longer live")
@@ -1713,12 +1742,15 @@ def _create_pr_checkout_lease_locked(
     scope: RepoPRActionScope, *, owner: str, lease_root: Path | None = None,
     ttl: timedelta = timedelta(hours=2), review_state: RepoReviewState | None = None,
     runner: Runner = _default_runner,
+    review_validator: Callable[[], bool] | None = None,
 ) -> PRCheckoutLease:
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
     if owner != scope.principal:
         raise RuntimeError("PR checkout lease owner does not match scope")
+    if scope.pinned_review and (review_validator is None or not review_validator()):
+        raise LeaseAttestationRefusal("no_author_trust")
     if ttl <= timedelta(0):
         raise ValueError("PR checkout lease ttl must be positive")
 
@@ -1808,6 +1840,8 @@ def _create_pr_checkout_lease_locked(
             canonical_repo=scope.canonical_repo,
             last_turn_id=_lease_turn_id(),
             review_only=_review_only_scope(scope),
+            pinned_review=scope.pinned_review,
+            review_validator=review_validator,
             canonical_origin=scope.canonical_origin,
             source_root=source,
             scope_base_sha=scoped_base,
@@ -1843,6 +1877,8 @@ def _create_pr_checkout_lease_locked(
             "could not record the published PR head",
         )
         _assert_self_contained_checkout(staging, runner=runner)
+        if review_validator is not None and not review_validator():
+            raise LeaseAttestationRefusal("no_author_trust")
         (staging / _METADATA).write_text(
             json.dumps(_metadata(lease), sort_keys=True) + "\n", encoding="utf-8",
         )
@@ -1851,7 +1887,13 @@ def _create_pr_checkout_lease_locked(
         shutil.rmtree(staging, ignore_errors=True)
         raise
     if review_state is not None:
-        review_state.attach_checkout_lease(lease)
+        try:
+            review_state.attach_checkout_lease(lease)
+        except ValueError:
+            if not scope.pinned_review:
+                raise
+            shutil.rmtree(path, ignore_errors=True)
+            raise LeaseAttestationRefusal("no_author_trust") from None
     return lease
 
 
@@ -2074,6 +2116,7 @@ def _lease_from_recorded_metadata(path: Path, root: Path) -> PRCheckoutLease:
             action_scope=_recorded_action_scope(raw),
             last_turn_id=raw.get("last_turn_id") if isinstance(raw.get("last_turn_id"), str) else None,
             review_only=raw.get("review_only") is True,
+            pinned_review=raw.get("pinned_review") is True,
             explicit_restore_head=_recorded_explicit_restore_head(raw),
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -3195,6 +3238,9 @@ def _archive_superseded_lease(
     """Archive under the recovery directory, outside every live lease scan."""
     from .scheduler import active_pr_checkout_lease_paths
 
+    if lease.pinned_review:
+        raise RuntimeError("pinned review checkouts are disposable and cannot be archived")
+
     def assert_retained() -> None:
         if (lease.path in {path.resolve() for path in active_pr_checkout_lease_paths()}
                 and attached is None):
@@ -3291,7 +3337,8 @@ def _checkout_from_published(
         if path.name.startswith(".") or path.is_symlink() or not path.is_dir():
             continue
         raw = _disposition_lease_record(path, root)
-        if raw is not None and all(raw.get(key) == value for key, value in expected.items()):
+        if (raw is not None and raw.get("pinned_review") is not True
+                and all(raw.get(key) == value for key, value in expected.items())):
             leases.append(_lease_from_recorded_metadata(path, root))
     if attached is not None:
         assert_live_pr_checkout_lease(attached)
@@ -3483,16 +3530,17 @@ def reclaim_expired_pr_checkout_leases(
 
             try:
                 size_bytes = _checkout_size_bytes(path)
-                proof = runner([
-                    "git", "-C", str(path), "rev-parse", "--verify",
-                    f"{PUBLISHED_HEAD_REF}^{{commit}}",
-                ]).returncode == 0
-                head = _run(
-                    runner,
-                    ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
-                    "PR checkout lease reclamation found no HEAD",
-                ).lower()
-                canonical_origin_contains_head = _origin_contains_head(lease, head, runner)
+                if not lease.pinned_review:
+                    proof = runner([
+                        "git", "-C", str(path), "rev-parse", "--verify",
+                        f"{PUBLISHED_HEAD_REF}^{{commit}}",
+                    ]).returncode == 0
+                    head = _run(
+                        runner,
+                        ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
+                        "PR checkout lease reclamation found no HEAD",
+                    ).lower()
+                    canonical_origin_contains_head = _origin_contains_head(lease, head, runner)
                 reclaimed = _cleanup_pr_checkout_lease_unlocked(
                     lease, runner=runner, deleter=delete_verified,
                     before_bundle=lambda: on_step("bundle"),
@@ -3507,9 +3555,10 @@ def reclaim_expired_pr_checkout_leases(
                 continue
             except (OSError, RuntimeError) as exc:
                 error = str(exc)
-                if error in {
-                    "PR checkout lease cleanup found no publication proof",
-                } or error.startswith("PR checkout lease cleanup publication mismatch:"):
+                if not lease.pinned_review and (
+                    error == "PR checkout lease cleanup found no publication proof"
+                    or error.startswith("PR checkout lease cleanup publication mismatch:")
+                ):
                     try:
                         on_step("proof")
                         head = _run(
@@ -4345,6 +4394,7 @@ def acquire_pr_checkout_lease(
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
     from_published_head: bool = False,
     attached: PRCheckoutLease | None = None,
+    review_validator: Callable[[], bool] | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
     with _legacy_pr_admission(scope):
@@ -4352,6 +4402,7 @@ def acquire_pr_checkout_lease(
             scope, owner=owner, lease_root=lease_root, ttl=ttl, review_state=review_state,
             runner=runner, attest_resume=attest_resume, from_published_head=from_published_head,
             attached=attached,
+            review_validator=review_validator,
         )
 
 
@@ -4360,6 +4411,7 @@ def _acquire_pr_checkout_lease_locked(
     ttl: timedelta, review_state: RepoReviewState | None, runner: Runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None,
     from_published_head: bool, attached: PRCheckoutLease | None,
+    review_validator: Callable[[], bool] | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
@@ -4379,6 +4431,15 @@ def _acquire_pr_checkout_lease_locked(
     try:
         if not borrowed:
             _lock_pr_lease_root(directory_fd, fcntl.LOCK_EX)
+        if scope.pinned_review:
+            if from_published_head:
+                raise RuntimeError("pinned review cannot abandon retained work")
+            lease = _create_pr_checkout_lease_locked(
+                scope, owner=owner, lease_root=root, ttl=ttl, review_state=review_state,
+                runner=runner, review_validator=review_validator,
+            )
+            _report_lease_acquired(lease, acquisition="fresh", runner=runner)
+            return lease, ()
         if from_published_head:
             lease = _checkout_from_published(
                 scope, root, ttl=ttl, runner=runner, review_state=review_state, attached=attached,
@@ -4403,6 +4464,8 @@ def _acquire_pr_checkout_lease_locked(
                 if path.name.startswith(prefix):
                     raise RuntimeError("PR checkout lease recovery metadata is invalid")
                 continue
+            if raw.get("pinned_review") is True:
+                continue  # Disposable reviews never enter the retained-work path.
             same_pr_identity = (
                 raw.get("canonical_repo") == scope.canonical_repo
                 and (
@@ -4811,6 +4874,20 @@ def _cleanup_pr_checkout_lease_unlocked(
                 f"PR checkout lease cleanup metadata {key} mismatch: "
                 f"expected {value!r}; actual {raw[key]!r}"
             )
+    if lease.pinned_review:
+        if not lease.review_only or raw.get("pinned_review") is not True or (lease.path / _METADATA).is_symlink():
+            raise RuntimeError("pinned review checkout cleanup identity mismatch")
+        if maintenance_only:
+            return False
+        if deleter is None:
+            rmtree_missing_ok(lease.path)
+        else:
+            deleter(lease)
+        _release_repo_test_reservation(lease)
+        if review_state is not None:
+            review_state.revoke_checkout_lease(lease)
+        lease.revoke()
+        return True
     attached = review_state is not None and review_state.checkout_lease is lease
     notice = _supersede_maintenance_checkout(lease, runner=runner, attached=attached)
     if notice is not None:
@@ -5564,6 +5641,10 @@ class RepoGitTools:
             or lease.scope_id != self._scope.scope_id
             or lease.owner != self._scope.principal
             or not lease.is_active
+            or (self._scope.pinned_review and (
+                not lease.pinned_review or self._state.git_expected_head != self._scope.observed_head_sha
+                or lease.head_sha != self._scope.observed_head_sha
+            ))
         ):
             raise GitRefusal("inactive_checkout", "an active matching checkout lease is required", execution_started=False)
         path = Path(lease.path)
@@ -9249,7 +9330,7 @@ def _publish_attested_lease_result(
     # base branch; local descendants retain their separate lineage checks.
     if (
         scope.head_remote != "origin"
-        or scope.head_repo != scope.canonical_repo
+        or (scope.head_repo != scope.canonical_repo and not scope.pinned_review)
         or (_github_repo_from_remote(scope.canonical_origin) or "").casefold() != scope.canonical_repo.casefold()
         or not scope.destination_ref.startswith("refs/heads/")
         or scope.destination_ref != f"refs/heads/{scope.head_ref}"
@@ -9551,13 +9632,27 @@ def checkout_scoped_pr(
                 known = registry.resolve(repository, pull_request)
                 if known is not None:
                     break
-    if known is not None and _review_only_scope(known.action_scope):
+    if known is not None and _review_only_scope(known.action_scope) and not known.action_scope.pinned_review:
         # Leave already issued review authority pinned; the write preflight may
         # remint legacy remediation or withhold it while a publisher owns the PR.
         state, stopped = known, None
     else:
         state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+    def invalidate_pinned_checkout(state: RepoReviewState) -> None:
+        state.refuse_pinned_checkout()
+        scope_id = state.action_scope.scope_id
+        if context is not None and context.ifc_state is not None:
+            context.ifc_state.framework_pr_checkouts.pop(scope_id, None)
+            context.ifc_state.pr_content_trusted_scopes.discard(scope_id)
+            context.ifc_state.pr_checkout_author_trust[scope_id] = False
+        lease = state.checkout_lease
+        if lease is not None:
+            lease.revoke()
+            state.revoke_checkout_lease(lease)
+
     if stopped is not None:
+        if state is not None and state.action_scope.pinned_review:
+            invalidate_pinned_checkout(state)
         return {
             "status": "stopped",
             "message": stopped,
@@ -9584,11 +9679,23 @@ def checkout_scoped_pr(
         existing is not None and framework is not None
         and framework[0] == (str(existing.path), existing.recovery_id)
     )
-    if framework_match and not from_published_head:
+
+    def live_review_verdict() -> bool | None:
+        if context is None or context.ifc_state is None:
+            return None
+        return pr_trust_verdict(context, scope, _client(scope))
+
+    if (framework_match or (scope.pinned_review and existing is not None)) and not from_published_head:
         from mimir.access_control import pr_checkout_lease_attestation
 
         try:
             with _hold_cached_pr_admission(scope, existing):
+                if scope.pinned_review:
+                    context.ifc_state.pr_checkout_author_trust[scope.scope_id] = live_review_verdict()
+                    try:
+                        assert_live_pr_checkout_lease(existing)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True) from exc
                 attestation = pr_checkout_lease_attestation(context, scope, existing)
                 if not attestation.ok:
                     raise LeaseAttestationRefusal(attestation.reason, existing=True)
@@ -9597,16 +9704,21 @@ def checkout_scoped_pr(
             from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
             log_pr_checkout_lease_attestation_refused(context, scope, refusal.reason)
-            context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
-            existing.revoke()
-            state.revoke_checkout_lease(existing)
+            if scope.pinned_review:
+                invalidate_pinned_checkout(state)
+                if getattr(runtime, "pre_turn_checkout", False):
+                    return {"status": "attestation_refused", "reason": refusal.reason}
+            else:
+                context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
+                existing.revoke()
+                state.revoke_checkout_lease(existing)
             raise
         except PRControlError as exc:
             return {"status": "stopped", "message": str(exc)}
         return {
             "status": "resumed", "path": str(existing.path), "scope_id": existing.scope_id,
             "head_sha": existing.head_sha,
-            "candidate_commits": framework[1],
+            "candidate_commits": framework[1] if framework_match else (),
             **_resumed_candidate_details(scope, state.git_expected_head),
             **({"preserved_prior_work": state.checkout_recovery_notices}
                if state.checkout_recovery_notices else {}),
@@ -9621,11 +9733,10 @@ def checkout_scoped_pr(
         # Record only turn-local authority, never trust checkout metadata.
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = None
         context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = "author_unresolved"
-        client = _client(scope)
         from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
 
         _github_author_trust_cause.set(None)
-        verdict = pr_trust_verdict(context, scope, client)
+        verdict = live_review_verdict()
         context.ifc_state.pr_checkout_author_trust[scope.scope_id] = verdict
         if verdict is None:
             context.ifc_state.pr_checkout_author_trust_cause[scope.scope_id] = (
@@ -9687,6 +9798,8 @@ def checkout_scoped_pr(
             review_state=state,
             # Tool and framework resumes share the no-renewal-on-refusal rule.
             attest_resume=attest_resume,
+            **({"review_validator": lambda: live_review_verdict() is True}
+               if scope.pinned_review else {}),
             **({"from_published_head": True, "attached": existing if framework_match else None}
                if from_published_head else {}),
         )
@@ -9716,6 +9829,8 @@ def checkout_scoped_pr(
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
 
         log_pr_checkout_lease_attestation_refused(context, scope, exc.reason)
+        if scope.pinned_review:
+            invalidate_pinned_checkout(state)
         recovery_details = "; ".join(
             notice["message"] for notice in state.checkout_recovery_notices
             if notice.get("reason") in {"retained_lease_requires_recovery", "retained_lease_base_changed"}
@@ -9763,6 +9878,13 @@ def checkout_scoped_pr(
             }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
     resolve_author_trust()
+    if scope.pinned_review and (
+        context.ifc_state.pr_checkout_author_trust.get(scope.scope_id) is not True or not lease.is_active
+    ):
+        invalidate_pinned_checkout(state)
+        if getattr(runtime, "pre_turn_checkout", False):
+            return {"status": "attestation_refused", "reason": "no_author_trust"}
+        raise LeaseAttestationRefusal("no_author_trust")
     _publish_attested_lease_result(runtime, state)
     if getattr(lease, "interrupted_operation", None) is not None:
         interrupted = lease.interrupted_operation
@@ -9836,10 +9958,11 @@ def cleanup_deferred_pr_checkouts(context: AuthContext) -> None:
             and lease.head_sha != state.action_scope.observed_head_sha
             and not _pending_pr_checkout_job(lease)
         )
-        if state.checkout_cleanup_deferred or maintenance:
+        if state.checkout_cleanup_deferred or maintenance or lease.pinned_review:
             try:
                 cleanup_pr_checkout_lease(
-                    lease, review_state=state, maintenance_only=not state.checkout_cleanup_deferred,
+                    lease, review_state=state,
+                    maintenance_only=not (state.checkout_cleanup_deferred or lease.pinned_review),
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 # Leave the lease/request for the unchanged expiry reaper.

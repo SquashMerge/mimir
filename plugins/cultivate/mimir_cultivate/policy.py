@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 import hashlib
@@ -28,6 +28,7 @@ from mimir.plugins.registry import TrustedScopeConstructors
 if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
+    from mimir.pollers import GithubPRHandoff
 
 
 class RepoPRScopeProvenance(StrEnum):
@@ -69,6 +70,9 @@ class RepoPRActionScope:
     checkout_ref: str | None = None
     pull_request_author: str | None = None
     owner: str = "cultivate"
+    pinned_review: bool = False
+    pr_handoff: GithubPRHandoff | None = None
+    pr_control_home: str | None = None
     scope_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -99,6 +103,25 @@ class RepoPRActionScope:
             authority["checkout_ref"] = self.checkout_ref
         if self.pull_request_author is not None:
             authority["pull_request_author"] = self.pull_request_author
+        if self.pinned_review:
+            if self.checkout_ref != f"refs/pull/{self.pr_number}/head" or not self.allowed_operations <= _REVIEW_ACTIONS:
+                raise ValueError("pinned PR scopes are review only")
+            authority["pinned_review"] = True
+        if self.pr_handoff is not None:
+            from mimir.pollers import GithubPRHandoff, GithubPRHead
+
+            if (
+                not self.pinned_review or type(self.pr_handoff) is not GithubPRHandoff
+                or self.pr_handoff.head != GithubPRHead(
+                    self.canonical_repo, self.pr_number, self.pull_request_author,
+                    self.head_repo, self.head_ref, self.observed_head_sha,
+                )
+                or self.pr_handoff.recipient != self.principal.casefold()
+                or not self.pr_control_home or not Path(self.pr_control_home).is_absolute()
+            ):
+                raise ValueError("PR handoff must bind the exact pinned scope")
+            authority["pr_handoff"] = asdict(self.pr_handoff)
+            authority["pr_control_home"] = self.pr_control_home
         encoded = json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()
         object.__setattr__(self, "scope_id", hashlib.sha256(encoded).hexdigest())
 
@@ -133,6 +156,7 @@ class RepoReviewState:
     checked_out: bool = field(default=False, init=False, compare=False)
     checkout_lease: object = field(default=None, init=False, repr=False, compare=False)
     checkout_cleanup_deferred: bool = field(default=False, init=False, repr=False, compare=False)
+    pinned_checkout_refused: bool = field(default=False, init=False, repr=False, compare=False)
     git_expected_head: str | None = field(default=None, init=False, repr=False, compare=False)
     full_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
     conflict_evidence_head: str | None = field(default=None, init=False, repr=False, compare=False)
@@ -174,6 +198,8 @@ class RepoReviewState:
         lease = self.checkout_lease
         if lease is not None and getattr(lease, "is_active", False):
             return str(lease.path)
+        if self.action_scope.pinned_review:
+            return ""  # An inactive pinned checkout is not the canonical worktree.
         return self.action_scope.canonical_root
 
     def attach_checkout_lease(self, lease: object) -> None:
@@ -252,6 +278,9 @@ class RepoReviewState:
     def defer_checkout_cleanup(self) -> None:
         """Keep the parent's lease live until host turn-end cleanup."""
         object.__setattr__(self, "checkout_cleanup_deferred", True)
+
+    def refuse_pinned_checkout(self) -> None:
+        object.__setattr__(self, "pinned_checkout_refused", True)
 
 
 @dataclass(frozen=True)
@@ -466,6 +495,8 @@ class ServerDiscoveredPRStates:
         replacement_target = (state.repo.lower(), state.pr_number)
         if (
             target != replacement_target
+            or original.action_scope.pinned_review
+            or state.action_scope.pinned_review
             or original.action_scope.event_type not in {"pr_changes_requested_stale", "pr_ci_failure"}
             or state.action_scope.event_type != original.action_scope.event_type
             or state.action_scope.provenance != RepoPRScopeProvenance.SERVER_DISCOVERED
@@ -557,6 +588,8 @@ def issue_repo_scope(
     unresolved trusted changes request. The live lookup fails closed without
     interpreting reviewer prose. Ready has its own exact-authorship guard.
     """
+    if fields.get("pinned_review") is True:
+        return RepoPRActionScope(allowed_operations=_REVIEW_ACTIONS, **fields)
     if (
         is_remediation
         and fields.get("provenance") == RepoPRScopeProvenance.SERVER_DISCOVERED
@@ -678,6 +711,12 @@ def _live_scoped_pr_lease(
     attached = getattr(review_state, "checkout_lease", None)
     if attached is None or not getattr(attached, "is_active", False):
         return refuse("checkout lease absent or inactive")
+    if getattr(scope, "pinned_review", False) and (
+        not getattr(attached, "pinned_review", False)
+        or attached.head_sha != scope.observed_head_sha
+        or review_state.git_expected_head != scope.observed_head_sha
+    ):
+        return refuse("pinned review lease does not match the exact head")
     try:
         root = Path(os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"])
         if not root.is_absolute() or root.is_symlink():
@@ -707,6 +746,8 @@ def _live_scoped_pr_lease(
             "canonical_repo", "pr_number", "destination_ref",
         )):
             return refuse("lease metadata identity differs from attached lease")
+        if getattr(scope, "pinned_review", False) and raw.get("pinned_review") is not True:
+            return refuse("pinned review lease metadata does not match")
         expires = datetime.fromisoformat(raw["expires_at"])
         if expires.tzinfo is None or expires <= datetime.now(UTC) or expires != attached.expires_at:
             return refuse("lease metadata expiry is invalid, elapsed or differs from attached lease")

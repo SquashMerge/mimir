@@ -154,7 +154,10 @@ from mimir.github_identity import own_conflict_pr_author, same_github_pr_url
 from mimir.poller_recovery import _read_outcomes_since
 from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
-from mimir_cultivate.forge import ForgeError, GitHubForgeClient
+from mimir_cultivate.forge import (
+    ForgeError, GitHubForgeClient, _activity_prose, _direct_handoff, _handoff_prose,
+    _looks_like_change_request,
+)
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
 
@@ -897,37 +900,10 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Done when: the scoped tests pass and the authorized repair is published with "
-    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
-    "Commit before yielding to asynchronous tests "
-    "because the next checkout archives and resets uncommitted work. A completed "
-    "run with observed test counts and nonempty `failed_tests` blocks publication. "
-    "Report incomplete full-suite evidence (such as timeouts or infrastructure "
-    "refusals) and rely on hosted PR CI for the full-suite gate at the published head "
-    "once scoped tests pass. Re-request review with `pr_rerequest_review` if granted, "
-    "or report the need."
+    "This is exact-head, review-only triage. Do not edit the checkout, commit or push. "
+    "Read the current evidence, answer or ask for clarification on the PR as appropriate, "
+    "and report what needs to change. Leave remediation and publication to Worklink."
 )
-
-_PR_BODY_BRIEF = (
-    "For a requested PR-body correction, use `pr_edit_body` only with `pr.edit` "
-    "authority. After publishing review fixes and confirming hosted CI is green "
-    "at that head, apply the requested edit, then use `pr_mark_ready` and "
-    "`pr_rerequest_review` if authorized. Other metadata changes are outside this "
-    "grant; report them with `unsupported_operation`."
-)
-
-
-def _verification_guidance() -> str:
-    """Describe the selected provider's configured repository test runner."""
-    return (
-        "run focused tests for the changed code with repo_test selectors using "
-        "the deployment's own configured test command. Selectors are "
-        "repo-relative paths that must "
-        "already exist and must not be symlinks, and carry no flags; "
-        "`path::node_id` works only when the configured runner accepts that "
-        "form, so prefer plain paths"
-    )
-
 
 def _eprint(*args: object, **kwargs: object) -> None:
     """Stderr printer (captured by framework into poller_stderr)."""
@@ -947,7 +923,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     ``poller_review_missed_submission`` algedonically.
     """
     event_type = extras.get("event_type")
-    if remediation:
+    if remediation and extras.get("pr_remediation_review") is not True:
         from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
 
         repo, number = extras.get("repo"), extras.get("number")
@@ -961,7 +937,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
                 )
                 return False
     if remediation and extras.get("repo") and extras.get("number"):
-        prompt = _PR_TOOLS + "\n\n" + prompt
+        prompt = _PR_TOOLS + "\n\n" + prompt + "\n\n" + _REMEDIATION_PUBLICATION_GUIDANCE
         from mimir_cultivate.repository import repository_test_suite_guidance
 
         suite_guidance = repository_test_suite_guidance(str(extras["repo"]))
@@ -969,13 +945,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
             prompt += "\n\n" + suite_guidance
     if isinstance(event_type, str) and event_type.startswith("pr_"):
         extras.setdefault("subject_type", "pull_request")
-    if remediation:
-        if event_type in {
-            "pr_changes_requested_stale", "pr_ci_failure", "pr_review", "pr_review_comment",
-            "issue_comment",
-        }:
-            prompt += "\n\n" + _PR_BODY_BRIEF
-    elif extras.get("subject_type") == "pull_request":
+    if not remediation and extras.get("subject_type") == "pull_request":
         if event_type != "pr_ci_attention" and event_type not in REVIEW_NEEDED_EVENT_TYPES:
             prompt = _PR_TOOLS + "\n\n" + prompt
         prompt = _PR_DISCUSSION_GUIDANCE + "\n\n" + prompt
@@ -1235,41 +1205,6 @@ def _review_requested(pr: dict, me: str) -> bool:
     )
 
 
-def _activity_prose(body: str, *, code_placeholder: str = "") -> str:
-    """Keep the prose outside fenced and inline Markdown code."""
-    fence = None
-    prose = []
-    for line in body.splitlines(keepends=True):
-        marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
-        if fence:
-            if (marker and marker.group(1)[0] == fence[0]
-                    and len(marker.group(1)) >= len(fence)
-                    and not line[marker.end():].strip()):
-                fence = None
-            continue
-        if marker:
-            fence = marker.group(1)
-            continue
-        if line.startswith(("    ", "\t")):
-            continue  # Indented Markdown code block.
-        prose.append(line)
-    text = "".join(prose)
-    # An unmatched backtick opens a code span through the rest of the body.
-    visible = []
-    pos = 0
-    while match := re.search(r"`+", text[pos:]):
-        start = pos + match.start()
-        visible.append(text[pos:start])
-        visible.append(code_placeholder)
-        ticks = match.group()
-        end = re.search(r"(?<!`)" + re.escape(ticks) + r"(?!`)", text[start + len(ticks):])
-        if end is None:
-            return "".join(visible)
-        pos = start + len(ticks) + end.end()
-    visible.append(text[pos:])
-    return "".join(visible)
-
-
 def _mentions_login(body: str, me: str) -> bool:
     """Find a prose @-mention, ignoring fenced and inline Markdown code."""
     if not me:
@@ -1279,43 +1214,8 @@ def _mentions_login(body: str, me: str) -> bool:
     ))
 
 
-# Match direct requests. Ambiguous prose can still be discussed as review
-# feedback, but must not be interpreted by the model as an authority decision.
-_CHANGE_REQUEST = (
-    r"(?:(?:could|can|would|will) you\s+)?(?:please\s+)?"
-    r"(?:"
-    r"(?:fix|change|update|implement|resolve|address|apply|patch|repair|handle|"
-    r"take (?:over|ownership of|on)|push (?:a|the|your) fix)[ \t]+"
-    r"(?!(?:your |the )?(?:review|comment)(?:[.?! \t]|$))\S|"
-    r"take (?:this(?: (?:PR|change|work))?|it|the (?:change|PR))"
-    r"(?:[ \t]+(?:on|over))?[ \t]*(?=[.?!]|$)|"
-    r"make (?:this|the|these|those|a) (?:requested )?changes?\b"
-    r")"
-)
-_REQUEST_GREETING = r"(?:(?:hi|hey|hello|please)[ \t]+)?"
-
-
-def _handoff_prose(body: str) -> str:
-    body = re.sub(r"<!--.*?(?:-->|$)", "", body, flags=re.DOTALL)
-    prose = []
-    quoted = False
-    for line in _activity_prose(body, code_placeholder="\0").splitlines():
-        # Markdown paragraphs in a quote can continue without a `>` marker.
-        quoted = bool(line.strip()) and (quoted or bool(re.match(r"^\s*(?:>|&gt;)", line)))
-        if not quoted:
-            prose.append(line)
-    return "\n".join(prose)
-
-
-def _looks_like_change_request(prose: str) -> bool:
-    return bool(re.search(
-        rf"^[ \t]*(?:{_REQUEST_GREETING}@[\w-]+(?:\[bot\])?(?:[,:][ \t]*|[ \t]+))?{_CHANGE_REQUEST}",
-        prose, re.IGNORECASE | re.MULTILINE,
-    ))
-
-
 class _RemediationOwnership:
-    """PR admission facts shared by the feedback and reconciliation passes."""
+    """Discovery hints shared by the feedback and reconciliation passes."""
 
     def __init__(self, repo: str, me: str, token: str, budget: TickBudget | None,
                  mentions: dict | None = None):
@@ -1352,20 +1252,18 @@ class _RemediationOwnership:
             self.collaborators[key] = result[0] == 204
         return self.collaborators[key]
 
-    def observe_mention(self, pr: dict, item: dict, prose: str, at: datetime | None) -> None:
+    def observe_mention(self, pr: dict, item: dict, at: datetime | None) -> None:
         number = pr.get("number")
         if (not self.me or type(number) is not int or number < 1 or at is None
-                or not re.search(
-                    rf"^[ \t]*{_REQUEST_GREETING}@{re.escape(self.me)}"
-                    rf"(?:[,:][ \t]*|[ \t]+){_CHANGE_REQUEST}",
-                    prose, re.IGNORECASE | re.MULTILINE,
-                )):
+                or at != _parse_utc_datetime(item.get("updated_at") or "")
+                or type(item.get("id")) is not int or item["id"] < 1
+                or not _direct_handoff(item.get("body") or "", self.me)):
             return
         verdict = self._is_collaborator((item.get("user") or {}).get("login"))
         if verdict is True:
             prior = self._mentioned_at(number)
             if prior is None or at < prior:
-                self.mentions[str(number)] = {"login": self.me, "at": at.isoformat()}
+                self.mentions[str(number)] = {"login": self.me, "at": at.isoformat(), "id": item["id"]}
         elif verdict is None and self.budget is not None:
             self.budget.hard_truncated = True
             self.budget.note_truncation("remediation_handoff_trust", 1)
@@ -1390,9 +1288,9 @@ class _RemediationOwnership:
                 if not isinstance(target, dict) or str(target.get("login") or "").casefold() != self.me:
                     continue
                 at = _parse_utc_datetime(str(event.get("created_at") or ""))
-                if at is None:
+                if at is None or type(event.get("id")) is not int or event["id"] < 1 or at == latest_at:
                     return None
-                if latest_at is None or at >= latest_at:
+                if latest_at is None or at > latest_at:
                     latest_at, latest = at, event
             self.assignments[number] = None
             if latest is not None and latest["event"] == "assigned":
@@ -1463,7 +1361,8 @@ def _feedback_can_remediate(
     body = item.get("body") or ""
     prose = _handoff_prose(body)
     at = _parse_utc_datetime(item.get("submitted_at" if kind == "pr_review" else "created_at") or "")
-    ownership.observe_mention(pr, item, prose, at)
+    if kind != "pr_review":
+        ownership.observe_mention(pr, item, at)
     asks_for_change = state == "CHANGES_REQUESTED" or _looks_like_change_request(prose)
     if kind == "pr_review" and not asks_for_change and (state != "COMMENTED" or not body.strip()):
         return False
@@ -1586,7 +1485,6 @@ def _queue_own_feedback(
     item_id = item.get("id")
     if (
         pr.get("state") != "open"
-        or ((pr.get("head") or {}).get("repo") or {}).get("full_name", "").lower() != repo.lower()
         or type(number) is not int or number < 1
         or type(item_id) is not int or item_id < 1
     ):
@@ -1595,14 +1493,14 @@ def _queue_own_feedback(
     entry = pending.setdefault(str(number), {"pr": pr, "feedback": []})
     if key not in seen and all(existing[0] != key for existing in entry["feedback"]):
         entry["feedback"].append((key, text, item.get("html_url", ""),
-                                  (item.get("user") or {}).get("login")))
+                                  (item.get("user") or {}).get("login"), item.get("state")))
 
 
 def _emit_own_feedback(
     repo: str, me: str, pending: dict[str, dict], seen: set[str],
     *, token: str,
 ) -> int:
-    """Emit one remediation per PR, then persist each included feedback id."""
+    """Emit each provider actor independently; the server binds it to the PR."""
     count = 0
     for entry in pending.values():
         feedback = entry["feedback"]
@@ -1614,28 +1512,22 @@ def _emit_own_feedback(
         if scope_fields["base_sha"] is None:
             continue
         title = f": {pr.get('title', '')}" if scope_fields["pr_author_is_trusted"] is True else ""
-        prompt = (
-            f"Trusted feedback on open PR #{number} on {repo}{title}\n"
-            "Goal: resolve actionable feedback. Read reviews, inline and conversation "
-            "comments before deciding whether a change is needed. If it is, make the fix, "
-            f"{_verification_guidance()}, and report the outcome on the PR. "
-            "Acknowledgement or silence is enough for feedback that needs no change.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
-            "Trusted feedback (quoted):\n"
-            + "\n".join(
-                f"@{sanitize_login(author)} {url}: {json.dumps(text, ensure_ascii=False)}"
-                for _, text, url, author in feedback
+        for key, text, url, author, state in feedback:
+            kind = key.split(":", 1)[0]
+            prompt = (
+                f"Trusted feedback on open PR #{number} on {repo}{title}\n"
+                "Read reviews, inline and conversation comments before deciding what is needed. "
+                "Acknowledgement or silence is enough for feedback that needs no change.\n"
+                f"Feedback (quoted): @{sanitize_login(author)} {url}: {json.dumps(text, ensure_ascii=False)}"
             )
-        )
-        first_kind = feedback[0][0].split(":", 1)[0]
-        dispatched = _emit(
-            prompt, remediation=True, event_type=first_kind, repo=repo, number=number,
-            url=feedback[0][2], author=(pr.get("user") or {}).get("login"), actor=feedback[0][3],
-            **({"state": "COMMENTED"} if first_kind == "pr_review" else {}),
-            pr_state="open", **scope_fields,
-        )
-        seen.update(key for key, *_ in feedback)
-        count += int(dispatched is not False)
+            dispatched = _emit(
+                prompt, remediation=True, event_type=kind, repo=repo, number=number,
+                url=url, author=(pr.get("user") or {}).get("login"), actor=author,
+                **({"state": state} if kind == "pr_review" else {}),
+                pr_state="open", pr_remediation_review=True, **scope_fields,
+            )
+            seen.add(key)
+            count += int(dispatched is not False)
     return count
 
 
@@ -2064,6 +1956,8 @@ def _check_issue_comments(
         if not _trusted_pr(
             repo, token, pr, me, trust_cache, tick_budget, "comment_pr_trust",
         ):
+            if _looks_like_change_request(_handoff_prose(comment.get("body") or "")):
+                _queue_own_feedback(pending, seen, repo, pr, comment, "issue_comment", body)
             continue
         if auto_review == "requested-only" and not _requested_only_comment_allowed(
             repo, token, pr, comment, me, tick_budget=tick_budget,
@@ -2158,6 +2052,8 @@ def _check_pr_review_comments(
         if not _trusted_pr(
             repo, token, parent, me, trust_cache, tick_budget, "review_comment_pr_trust",
         ):
+            if _looks_like_change_request(_handoff_prose(comment.get("body") or "")):
+                _queue_own_feedback(pending, seen, repo, parent, comment, "pr_review_comment", body)
             continue
         if auto_review == "requested-only" and not _requested_only_comment_allowed(
             repo, token, parent, comment, me, tick_budget=tick_budget,
@@ -3340,13 +3236,9 @@ def _check_own_changes_requested(
             f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
             f"{title}\n"
             f"{reviewers} requested changes and no commits have landed "
-            f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
-            f"Read the latest review, inline, and PR comments on this PR; make the fix, "
-            f"{_verification_guidance()}, and follow explicit reviewer publication instructions "
-            "such as 'CI is the gate' within the bound scope.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
+            f"since (head {head_sha[:8]}).\nRead the current reviews, inline and PR comments "
+            f"to establish what feedback still needs an answer or a change.\n{url}"
         )
-        prompt += _remediation_logs(repo, pr, token)
         dispatched = _emit(
             prompt,
             remediation=True,
@@ -3980,19 +3872,15 @@ def _deliver_pr_ci(
     if repair:
         prompt = (
             f"CI failed on open PR #{number} on {repo} at immutable head "
-            f"{head_sha}: {names}.\nGoal: repair the failure within the authorized scope. "
+            f"{head_sha}: {names}.\nDetermine whether the failure is related to the PR. "
             "Confirm the live PR is still open and red at this exact head, then inspect "
             "`pr_job_log` and classify with "
             "repo_diff(mode='base', failing_test=<test path>, "
-            "imported_modules=<module paths>, inputs=<test input paths>). Fix only "
-            "when the classifier links the failure to the PR or attests an exact "
-            "repair scope; otherwise report unrelated or insufficient evidence with "
+            "imported_modules=<module paths>, inputs=<test input paths>). "
+            "Report unrelated or insufficient evidence with "
             "`pr_comment` or operator escalation and leave the PR unchanged. "
-            f"For a repair, {_verification_guidance()}.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"
         )
-        prompt += _remediation_logs(repo, pr, token, failures)
         _emit(
             prompt,
             remediation=True,
@@ -4381,16 +4269,7 @@ def _check_own_mergeability(
                 f"PR #{number} on {repo} is {behind_by} commit(s) behind its "
                 f"declared base {base.get('ref')} at {base_sha}: {title}\n"
                 "It has no blocking CHANGES_REQUESTED review and GitHub reports the "
-                "merge as clean. Use the scoped PR checkout and repo_merge to merge "
-                "the lease's declared base commit into the PR branch. Use merge "
-                "commits, never rebase or history rewriting. If the merge conflicts, "
-                "abort with repo_merge_abort and report the conflict on the PR for "
-                "reviewer-facing resolution rather than retrying a behind-base update. "
-                "If it merges cleanly, run the repository tests, then repo_push. The "
-                f"push must retain its lease against starting head {head_sha}; if the "
-                "lease is stale, do not retry or overwrite the concurrent push. Do not "
-                "merge the PR. If validation fails, report the failure and leave the "
-                f"published head unchanged; the unpublished mechanical merge will be archived.\n{url}"
+                f"merge as clean. Confirm the bound PR and report the base drift.\n{url}"
             )
             # Keep the historical wire name and its integrity classification.
             event_type = "pr_mergeability_rebase"
@@ -4412,26 +4291,8 @@ def _check_own_mergeability(
             prompt = (
                 f"PR #{number} on {repo} conflicts with its declared base "
                 f"{base.get('ref')} at {base_sha}: {title}\n"
-                "Use the scoped PR checkout and repo_merge to merge the declared base into "
-                "the PR branch, "
-                "then collect every path with repo_unmerged. Resolve only when you can "
-                "identify the intended property from both the base and head; prefer "
-                "repo_merge_abort and escalation over guessing. Stage the resolved conflict "
-                "paths, then repo_commit listing every staged path, including auto-merged "
-                "files. Supply conflict_evidence for every conflicted path: base property, head property, "
-                "and a verification of each, recorded in the merge commit. Preserve base "
-                "changes: the resulting tree may differ from the merged base only on paths "
-                "already changed by the PR before merging. An outside-path refusal requires "
-                "escalation. Run repo_test with no selectors; every configured leg of the "
-                "default suite must pass at the merge commit. "
-                "Then repo_push with the lease against the observed head "
-                f"{head_sha}. After a successful push, post a PR comment listing every "
-                "conflicted path and how its two-sided intent was resolved and verified, "
-                f"and re-request review from {reviewer_text}. This path only resolves and "
-                "re-requests review: do not merge the PR.\n"
-                "Use merge commits, never rebase or history rewriting. Eligibility was "
-                "verified: bot ownership or explicit handoff, no blocking CHANGES_REQUESTED review, "
-                f"and not in a merge queue. Base: {base_sha}.\n{url}"
+                f"Confirm the bound PR and ask {reviewer_text} about unclear intent. "
+                f"Report the conflict without changing the published head.\n{url}"
             )
             event_type = "pr_mergeability_conflicting"
         if retry_advanced_base:
@@ -4527,9 +4388,16 @@ def _check_pr_reviews(
                 continue
             body = _truncate(review.get("body") or "")
             repair = _feedback_can_remediate(ownership, pr, review, "pr_review", state)
-            if not repair and not trusted_pr:
+            if repair or (not trusted_pr and (
+                state == "CHANGES_REQUESTED" or (
+                    state == "COMMENTED" and _looks_like_change_request(_handoff_prose(review.get("body") or ""))
+                )
+            )):
+                _queue_own_feedback(pending, seen, repo, pr, review, "pr_review", body)
                 continue
-            if not repair and auto_review == "requested-only" and not _requested_only_comment_allowed(
+            if not trusted_pr:
+                continue
+            if auto_review == "requested-only" and not _requested_only_comment_allowed(
                 repo, token, pr, review, me, tick_budget=tick_budget,
                 reply_root_cache=reply_root_cache,
             ):
@@ -4551,30 +4419,13 @@ def _check_pr_reviews(
             if body:
                 prompt += f"\n{body}"
             prompt += f"\n{url}"
-            if repair and state == "COMMENTED":
-                _queue_own_feedback(pending, seen, repo, pr, review,
-                                    "pr_review", body)
-                continue
-            if repair:
-                prompt += (
-                    "\nGoal: address the blocking review. Read the current comments, "
-                    f"make the fix and {_verification_guidance()}.\n"
-                    f"{_REMEDIATION_PUBLICATION_GUIDANCE}"
-                )
-                prompt += _remediation_logs(repo, pr, token)
-            # ``author`` carries the PR's author, not the reviewer, matching
-            # the pr_review_requested pass. The framework reads it as the scope
-            # principal: a CHANGES_REQUESTED review on a PR this agent authored
-            # is what grants remediation authority (write/commit/push), and
-            # naming the reviewer here left the agent able to read the review
-            # but not to act on it.
             scope_fields = _pr_scope_fields(
                 pr, repo, token=token, me=me,
-                trust_cache=trust_cache, tick_budget=tick_budget, remediation=repair,
+                trust_cache=trust_cache, tick_budget=tick_budget,
             )
             if me and (pr.get("user") or {}).get("login") == me and scope_fields["base_sha"] is None:
                 continue
-            dispatched = _emit(prompt, remediation=repair, event_type="pr_review",
+            dispatched = _emit(prompt, event_type="pr_review",
                   repo=repo, number=pr_number, url=url, state=state,
                   author=(pr.get("user") or {}).get("login"),
                   actor=reviewer_login, reviewer=reviewer_login,
