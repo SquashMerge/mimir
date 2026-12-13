@@ -428,8 +428,8 @@ class WorkerClient:
             # A checkpoint in `created` is an identity for cleanup, not a
             # successful create. An explicit timeout is a failed create even
             # if the recovered record shows that dispatch had already begun.
-            if request.kind == "leaf" and (retained_stage == "created" or (timeout and recovered is None)):
-                reason = "OpenCode leaf session never admitted"
+            if request.kind in {"leaf", "epic"} and (retained_stage == "created" or (timeout and recovered is None)):
+                reason = f"OpenCode {request.kind} session never admitted"
                 if timeout:
                     reason += f": {timeout_reason}"
                 raise SessionNotAdmittedError(uncertain=False, generation=str(generation),
