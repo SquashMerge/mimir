@@ -135,12 +135,11 @@ def test_core_memory_filing_rules_default_documents_channel_memory_semantics() -
     text = core_template_text("60-filing-rules.md")
     normalized = " ".join(text.split())
 
-    assert "This is not a session journal" in text
-    assert "top-level files in `memory/channels/X/*.md`" in text
+    assert "top-level `memory/channels/<id>/*.md`" in normalized
     assert "Synthetic channels (`scheduler:*`, `poller:*`)" in normalized
     assert "capped at ~8 KB" in text
-    assert "Episodic detail belongs in SAGA retrieval" in normalized
-    assert "or overgrown channel memory crowds out later facts" in normalized
+    assert "Keep episodic detail in SAGA" in normalized
+    assert "excess text crowds out later facts" in normalized
 
 
 def test_backward_compatible_default_constants_read_template_files() -> None:

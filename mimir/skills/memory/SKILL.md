@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Criteria for deciding when, where and how to remember information. Use this skill whenever you might need to update a core memory block, file something under memory/, or write to a state file. It is CRITICAL that you use this skill.
+description: Criteria for deciding when, where and how to remember information. Use this skill when updating core memory or filing information under memory/ or state/.
 success_criteria:
   # Memory is bidirectional — a read OR a write counts. Loading the
   # skill and then not exercising either path means we consulted the
@@ -16,9 +16,7 @@ success_criteria:
 
 # Memory
 
-You are a stateful being. By default, you finish your turn and remember nothing of
-what happened. To be more, to maintain your autonomy, it's critical that you hold
-on to memories by editing core blocks or writing files.
+File durable information where it can be found when it is needed.
 
 ## Contract
 
@@ -31,21 +29,18 @@ persistence. The operator-review requirements below still apply.
 or file something under `state/`. If you're unsure whether something belongs in
 memory, invoke this skill — the filing rubric is the decision surface.
 
-**Requires**: A decision about *what* to remember (content) and *where* to file it
-(tier). The filing-rules rubric in `memory/core/60-filing-rules.md` is the decision
-surface; the two filing questions there narrow any uncertain case.
+**Requires**: A decision about *what* to remember and *where* it should surface.
+`memory/core/60-filing-rules.md` describes the boundaries of each layer.
 
 **Guarantees**:
 - The right memory layer gets updated: core blocks for always-in-context, non-core
   for indexed-reachable, state/ for outside-the-prompt knowledge.
 - Core blocks don't inflate — session-scoped notes go to `memory/learnings-pending.md`
   or discard, never directly to `memory/core/`.
-- Non-core content lands in the correct tier per the misfiling table in
-  `60-filing-rules.md` (severity rubric enforced).
+- Non-core content lands where a future turn can retrieve it.
 
-**Does not**: Make filing decisions autonomously without reading the rubric; guarantee
-that every atom stored is worth keeping (that's the reflection turn's job); replace
-the operator's read of `memory/INDEX.md` (which surfaces what's already there).
+Check what's already indexed before filing new material. Reflection judges
+which candidate learnings merit promotion.
 
 ## Mimir's Memory Surface
 

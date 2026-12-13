@@ -25,10 +25,12 @@ MAX_SEQUENCE = 9007199254740991
 class DaemonClientError(RuntimeError):
     """Transport/protocol failure, with no remote body or credentials attached."""
 
-    def __init__(self, reason: str, *, status: int | None = None) -> None:
+    def __init__(self, reason: str, *, status: int | None = None, transport_type: str | None = None) -> None:
         self.reason = reason
         self.status = status
-        super().__init__(f"OpenCode daemon {reason}" + (f" (HTTP {status})" if status else ""))
+        self.transport_type = transport_type
+        detail = f" (HTTP {status})" if status else f" ({transport_type})" if transport_type else ""
+        super().__init__(f"OpenCode daemon {reason}{detail}")
 
 
 @dataclass(frozen=True)
@@ -336,8 +338,8 @@ class OpenCodeDaemonClient:
                 if response.content_type != "application/json":
                     raise DaemonClientError("invalid content type")
                 return _decode(body)
-        except (aiohttp.ClientError, TimeoutError):
-            raise DaemonClientError("transport failure") from None
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise DaemonClientError("transport failure", transport_type=type(exc).__name__) from None
 
     async def info(self) -> dict[str, Any]:
         result = _object(await self._request("GET", "/api/info"))
@@ -586,8 +588,8 @@ class OpenCodeDaemonClient:
                 parser = _MessageJSON(response.content, self._bound)
                 result = await parser.read()
                 return _MessagePage(result, parser.size)
-        except (aiohttp.ClientError, TimeoutError):
-            raise DaemonClientError("transport failure") from None
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise DaemonClientError("transport failure", transport_type=type(exc).__name__) from None
 
     async def inbox(self, session_id: str) -> dict[str, Any]:
         result = _object(await self._request("GET", self._path(session_id, "inbox")))
@@ -674,8 +676,8 @@ class OpenCodeDaemonClient:
                 if pending or lines:
                     raise DaemonClientError("truncated stream item")
                 # Clean EOF is transport loss, not a completion signal.
-        except (aiohttp.ClientError, TimeoutError):
-            raise DaemonClientError("transport failure") from None
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise DaemonClientError("transport failure", transport_type=type(exc).__name__) from None
 
     @staticmethod
     def _frame(lines: list[bytes]) -> ServerEvent | None:

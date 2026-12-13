@@ -13,16 +13,13 @@ env:
     - name: MIMIR_GITHUB_SELF_LOGIN
       description: "GitHub login mimir authors as. Events from this login are filtered out."
       example: "your-bot-login"
-    - name: MIMIR_GITHUB_PRELOAD_REVIEW_SKILL
-      description: "Set to true to inline the selected Cultivate review skill from <home>/skills/cultivate-review/SKILL.md into PR-review prompts. No path override is needed after provider defaults seed the home."
-      example: "true"
-    - name: MIMIR_GITHUB_REVIEW_SKILL_PATH
-      description: "Optional absolute-path override for the Cultivate review SKILL.md. Defaults to <home>/skills/cultivate-review/SKILL.md; only set this for a non-standard layout."
-      example: "<absolute path to review SKILL.md on your install>"
-      only_if: "MIMIR_GITHUB_PRELOAD_REVIEW_SKILL=true"
 ---
 
 # Cultivate GitHub Poller — watch GitHub repos for activity
+
+GitHub activity turns carry a brief with the event's goal, completion criteria
+and applicable boundaries. Read this skill on demand for operational details,
+or `<home>/skills/cultivate-review/SKILL.md` for the full review workflow.
 
 ## Review-only turns on others' PRs
 
@@ -41,6 +38,13 @@ If `repo_commit` or `repo_push` refuses a review-only turn, discard local edits
 in the review lease and put the requested changes in the review. Do not retry
 the commit/push or seek a write-grant workaround. The next review-only lease
 acquisition discards uncommitted review edits; they are not a repair to resume.
+
+If checkout reports `unpublished_own_commits` in a review-only turn, use
+`repo_cleanup` only if it is safe to discard the draft, then obtain a new review
+scope for the published head. Otherwise report the blocked checkout. A checkout
+refusal does not permit alternate PR reads through web or direct HTTP.
+If the trusted-service shell tool is available, it executes one argv directly;
+do not use shell operators or expansion. Use the bound PR tools for PR work.
 
 ## Start PR remediation and test continuations
 
@@ -297,8 +301,9 @@ For each repo in `GITHUB_REPOS`:
   and protection is unknown, record `branch_protection_unavailable` without
   starting a turn or charging its retry budget. Repositories that require updates
   but hide their classic rule can explicitly opt in with `base_update: always`.
-  Use the scoped checkout to merge the event's exact declared base with
-  `repo_merge`, run tests, and push with a lease against the observed head.
+  Use the scoped checkout to merge the current verified base with `repo_merge`,
+  run focused tests for the affected PR paths, and push with a lease against the
+  observed head.
   An unpublished mechanical merge is archived as `superseded` and can be
   restored explicitly; ordinary checkout starts at the published head.
   Once a conflict is observed, its routing and retry budget remain latched to
@@ -313,9 +318,9 @@ For each repo in `GITHUB_REPOS`:
   auto-merged files). Supply one `conflict_evidence` entry per conflicted path,
   with `path`, `base_property`, `base_verification`, `head_property`, and
   `head_verification`; the merge commit records these bounded fields.
-  Run `repo_test` without selectors using the configured default suite's full
-  core and `MIMIR_PLUGINS=cultivate` legs after committing. Both must pass at
-  exactly that commit before `repo_push`, which uses a lease against the observed
+  After committing a conflict resolution, run `repo_test` without selectors
+  using the configured default suite. Every configured leg must pass on that
+  resolution before publication. `repo_push` uses a lease against the observed
   head and permits only fast-forward publication. The resulting tree may differ
   from the merged base only on paths changed by the PR before the merge.
   `conflict_resolution_outside_pr_paths` requires escalation, not a workaround.
@@ -460,15 +465,19 @@ Other PR metadata mutations (title, base, state, labels, assignees) remain unsup
 
 ## Updating a PR with its base
 
-Default to `repo_merge` to update a PR branch with its observed base in any
-PR-remediation scope. If it merges cleanly, the merge commit already exists;
-next call `repo_push`. On conflicts: `repo_unmerged`, resolve, `repo_stage`,
-then `repo_commit` listing every staged path (the merge stages auto-merged
-files too), then `repo_push`. Use `repo_rebase` only on history-rewrite turns (`heartbeat_pr_maintenance`,
-`pr_changes_requested_stale`, `pr_ci_failure`)
-where the poller prompt asks for it; `pr_mergeability_rebase` is a historical
-name for merge-only maintenance and never grants rebase authority. Use
-`repo_merge` elsewhere.
+Immediately after `repo_checkout` on a repair turn, call `repo_merge` to
+incorporate the current verified base before addressing reviews or CI. The
+tool accepts advances that descend from the bound base. On conflicts, use
+`repo_unmerged`, resolve, and `repo_commit` listing the paths you resolved or
+edited. Git's automatic merge paths are already included.
+
+`repo_push` checks the base again. On `base_remerged` or `merge_conflict`,
+publication is still pending: resolve and commit any conflicts in the same
+repair, then run focused tests on the new HEAD for the paths this turn changed
+and any conflict-resolved paths. Retry `repo_push` after those pass. A clean
+re-merge needs no local full suite; PR CI supplies full-suite evidence. On
+`base_merge_limit_reached`, report the retained checkout and stop so the
+poller's bounded retry can pick up the work.
 
 ## What it doesn't watch (deliberate)
 

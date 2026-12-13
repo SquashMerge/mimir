@@ -105,7 +105,13 @@ def test_lease_rebind_then_creating_scope_recurs(tmp_path, monkeypatch, advance_
     "repo", "pr", "owner", "origin",
 ])
 def test_lease_rebind_prefix_still_refuses_invalid_identity(tmp_path, monkeypatch, invalid):
-    _, _, scope, lease = _merged_repair(tmp_path)
+    if invalid == "owner":
+        # A retained repair is independently checked for a matching principal.
+        # A published-only checkout exercises the directory-prefix guard itself.
+        _, _, scope, state = _repo_scope_and_state(tmp_path)
+        lease = state.checkout_lease
+    else:
+        _, _, scope, lease = _merged_repair(tmp_path)
     metadata = lease.path / repository._METADATA
     raw = json.loads(metadata.read_text())
     raw["scope_id"] = replace(scope, event_type="pr_ci_failure").scope_id
@@ -132,10 +138,13 @@ def test_lease_rebind_prefix_still_refuses_invalid_identity(tmp_path, monkeypatc
     before = metadata.read_bytes() if metadata.exists() else None
     monkeypatch.setattr(repository, "_observe_current_pr_head",
                         lambda _: scope.observed_head_sha)
-    with pytest.raises(RuntimeError):
+    error = repository.LeaseAttestationRefusal if invalid == "origin" else RuntimeError
+    with pytest.raises(error) as refusal:
         repository.acquire_pr_checkout_lease(
             scope, owner=scope.principal, lease_root=lease.lease_root,
         )
+    if invalid == "origin":
+        assert refusal.value.reason == "scope_lease_mismatch"
     assert (metadata.read_bytes() if metadata.exists() else None) == before
     assert lease.path.is_dir()
 
@@ -332,6 +341,8 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
                 else "_rebind_foreign_candidate")
     original = getattr(repository, function)
     source = inspect.getsource(original)
+    observed_base_bound = "actual_base if interrupted or retained_repair else lease.base_sha.lower()"
+    observed_base_probe = f"(scoped_base, {observed_base_bound}),"
     before, after = {
         "prefix": ("path.name.startswith(prefix) and not same_pr",
                    "path.name.startswith(prefix)"),
@@ -340,20 +351,11 @@ def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
         "live_tip": ("scope_base_sha=scope.observed_base_sha.lower(),",
                      "scope_base_sha=scope.observed_base_sha.lower(),\n"
                      "        base_sha=actual_base, verified_base_sha=actual_base,"),
-        "observed_base": (
-            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
-            "",
-        ),
+        "observed_base": (observed_base_probe, ""),
         "live_base": ("(lease.base_sha.lower(), actual_base),", ""),
-        "interrupted_only": ("actual_base if interrupted else lease.base_sha.lower()", "actual_base"),
-        "interrupted_observed_base": (
-            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
-            "",
-        ),
-        "interrupted_merge_observed_base": (
-            "(scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),",
-            "",
-        ),
+        "interrupted_only": (observed_base_bound, "actual_base"),
+        "interrupted_observed_base": (observed_base_probe, ""),
+        "interrupted_merge_observed_base": (observed_base_probe, ""),
         "merge_target": ("or target not in allowed_targets", ""),
     }[guard]
     assert source.count(before) == 1

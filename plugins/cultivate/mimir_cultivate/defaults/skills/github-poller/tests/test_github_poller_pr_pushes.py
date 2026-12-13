@@ -186,12 +186,7 @@ def test_emit_payload_is_jsonable(monkeypatch):
     import sys as _sys
 
     def fake_print(*args, file=_sys.stdout, **kwargs):
-        # Only stdout-bound JSONL lines are events. ``_eprint`` diagnostics
-        # (e.g. the review-skill-preload warning when
-        # MIMIR_GITHUB_PRELOAD_REVIEW_SKILL=1 but the skill is absent) go to
-        # stderr and must NOT be parsed as JSON — without this filter the
-        # warning string reached json.loads() and the test failed in the
-        # container (chainlink #299 review).
+        # Only stdout-bound JSONL lines are events. Diagnostics go to stderr.
         if file is not _sys.stdout:
             return
         captured_lines.append(args[0])
@@ -213,7 +208,7 @@ def test_emit_payload_is_jsonable(monkeypatch):
     assert sync_events[0]["number"] == 103
 
 
-# ─── Review-needed events: submission rule + expected-tool-call marker ─
+# ─── Review-needed events: brief + expected-tool-call marker ─
 
 
 def _capture_emits(monkeypatch) -> list[dict]:
@@ -236,16 +231,15 @@ def _capture_emits(monkeypatch) -> list[dict]:
     return captured
 
 
-def test_review_needed_event_carries_submission_rule_and_marker(monkeypatch):
+def test_review_needed_event_carries_brief_and_marker(monkeypatch):
     """``pr_opened`` and ``pr_synchronize`` events carry the
-    submission-rule suffix in the prompt AND the
+    review brief in the prompt and the
     ``expected_tool_call`` marker in extras. The marker is the
     framework-side hook (Mimir's PR #234/#235 decoupling) that lets
     agent.py emit ``poller_review_missed_submission`` when the turn
     didn't actually submit.
     """
     captured = _capture_emits(monkeypatch)
-    monkeypatch.delenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", raising=False)
 
     poller._emit(
         "New PR on o/r: #234 Add config.json (by @alice)",
@@ -254,29 +248,24 @@ def test_review_needed_event_carries_submission_rule_and_marker(monkeypatch):
     )
     ev = captured[0]
     assert ev["event_type"] == "pr_opened"
-    assert "REVIEW SUBMISSION RULE" in ev["prompt"]
+    assert "Goal: review the bound PR at its current head" in ev["prompt"]
+    assert "Done when: the findings and verdict are on GitHub" in ev["prompt"]
     assert "Add config.json" in ev["prompt"]  # base prompt preserved
     prompt = ev["prompt"]
     ordered_tools = (
-        "repo_checkout(repository, pull_request)", "pr_metadata", "pr_diff",
+        "repo_checkout", "pr_metadata", "pr_diff",
         "pr_checks", "pr_comments", "pr_submit_review", "repo_cleanup",
     )
     positions = [prompt.index(f"`{tool}`") for tool in ordered_tools]
     assert positions == sorted(positions)
     assert "`pr_reviews`" not in prompt
     assert "gh pr review" not in prompt  # service turns use the typed submission tool
-    assert "trusted-service shell executes one argv with no shell" in prompt
-    assert "one command per shell call" in prompt
-    assert (
-        "never use cd, &&, semicolons, pipes, redirects, heredocs, or command substitution"
-        in prompt
-    )
+    assert "This is a review-only turn" in prompt
     assert "`unpublished_own_commits`" in prompt
-    assert "report the blocked checkout" in prompt
+    assert "discard with `repo_cleanup` only if safe" in prompt
+    assert "obtain a new review scope for the published head; otherwise report the blockage" in prompt
+    assert "Do not bypass checkout refusal with web or direct HTTP reads" in prompt
     assert "`repo_push`" not in prompt
-    assert "use `repo_cleanup` to discard the local draft only if it is safe" in prompt
-    assert "normal review path for the published head before retrying checkout" in prompt
-    assert "Do not bypass a checkout refusal with web or direct HTTP reads of PR data" in prompt
     assert "fetch_url" not in prompt
     marker = ev.get("expected_tool_call")
     assert isinstance(marker, dict)
@@ -301,7 +290,7 @@ def test_review_needed_event_carries_submission_rule_and_marker(monkeypatch):
 
 def test_non_review_events_carry_no_marker(monkeypatch):
     """``issue_opened`` / ``issue_comment`` / ``pr_review_comment`` /
-    ``pr_review`` must NOT carry the submission rule or marker —
+    ``pr_review`` do not carry the standard review brief or marker —
     they're not review-needed."""
     captured = _capture_emits(monkeypatch)
     for non_review_type in (
@@ -310,126 +299,8 @@ def test_non_review_events_carry_no_marker(monkeypatch):
         captured.clear()
         poller._emit("body", event_type=non_review_type)
         ev = captured[0]
-        assert "REVIEW SUBMISSION RULE" not in ev["prompt"]
+        assert "Goal: review the bound PR at its current head" not in ev["prompt"]
         assert "expected_tool_call" not in ev
-
-
-def test_review_skill_preload_inlines_full_body_when_env_set(monkeypatch, tmp_path):
-    """``MIMIR_GITHUB_PRELOAD_REVIEW_SKILL=1`` inlines the
-    ``<MIMIR_HOME>/skills/cultivate-review/SKILL.md`` body alongside the
-    rule. This is the workaround for the reasoning-before-Skill-loads
-    issue — full rule set in context before the model commits its
-    output structure."""
-    mimir_home = tmp_path / "home"
-    skill_path = mimir_home / "skills" / "cultivate-review" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True)
-    skill_path.write_text(
-        "---\nname: cultivate-review\n---\n"
-        "# PR Review\n"
-        "After drafting, **submit via `gh pr review`**.",
-        encoding="utf-8",
-    )
-
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(mimir_home))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-
-    poller._emit("base", event_type="pr_opened")
-    ev = captured[0]
-    assert "REVIEW SUBMISSION RULE" in ev["prompt"]
-    assert "/cultivate-review SKILL.md (pre-loaded)" in ev["prompt"]
-    assert "After drafting, **submit via `gh pr review`**" in ev["prompt"]
-
-
-def test_review_skill_preload_finds_provider_default(monkeypatch, tmp_path):
-    """The selected provider seeds its review skill under its own namespace."""
-    mimir_home = tmp_path / "home"
-    skill_path = mimir_home / "skills" / "cultivate-review" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True)
-    skill_path.write_text(
-        "---\nname: cultivate-review\n---\n# PR Review\nBUNDLED REVIEW BODY.",
-        encoding="utf-8",
-    )
-
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(mimir_home))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-
-    poller._emit("base", event_type="pr_opened")
-    ev = captured[0]
-    assert "/cultivate-review SKILL.md (pre-loaded)" in ev["prompt"]
-    assert "BUNDLED REVIEW BODY." in ev["prompt"]
-
-
-def test_review_skill_preload_ignores_unrelated_core_review(monkeypatch, tmp_path):
-    """A generic review skill cannot replace Cultivate's selected review flow."""
-    mimir_home = tmp_path / "home"
-    other = mimir_home / "skills" / "review" / "SKILL.md"
-    other.parent.mkdir(parents=True)
-    other.write_text("---\nname: review\n---\nUNRELATED REVIEW BODY.", encoding="utf-8")
-    selected = mimir_home / "skills" / "cultivate-review" / "SKILL.md"
-    selected.parent.mkdir(parents=True)
-    selected.write_text("---\nname: cultivate-review\n---\nCULTIVATE REVIEW BODY.", encoding="utf-8")
-
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(mimir_home))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-
-    poller._emit("base", event_type="pr_opened")
-    ev = captured[0]
-    assert "CULTIVATE REVIEW BODY." in ev["prompt"]
-    assert "UNRELATED REVIEW BODY." not in ev["prompt"]
-
-
-def test_review_skill_preload_off_by_default(monkeypatch, tmp_path):
-    """No env var → rule only, no inline body. Default-off keeps the
-    per-event token cost bounded."""
-    mimir_home = tmp_path / "home"
-    skill_path = mimir_home / "skills" / "cultivate-review" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True)
-    skill_path.write_text("SHOULD NOT APPEAR", encoding="utf-8")
-
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(mimir_home))
-    monkeypatch.delenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", raising=False)
-
-    poller._emit("base", event_type="pr_synchronize")
-    ev = captured[0]
-    assert "REVIEW SUBMISSION RULE" in ev["prompt"]
-    assert "SHOULD NOT APPEAR" not in ev["prompt"]
-
-
-def test_review_skill_preload_missing_file_falls_back_to_rule_only(
-    monkeypatch, tmp_path,
-):
-    """Preload requested but skill file missing → rule still appended;
-    no crash, no inline body. Operator gets a stderr warning."""
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-
-    poller._emit("base", event_type="pr_opened")
-    ev = captured[0]
-    assert "REVIEW SUBMISSION RULE" in ev["prompt"]
-    assert "/cultivate-review SKILL.md (pre-loaded)" not in ev["prompt"]
-
-
-def test_review_skill_preload_explicit_path_override(monkeypatch, tmp_path):
-    """``MIMIR_GITHUB_REVIEW_SKILL_PATH`` overrides the default location
-    when the operator stages a custom review skill outside the standard
-    tree."""
-    custom = tmp_path / "elsewhere" / "my-review.md"
-    custom.parent.mkdir(parents=True)
-    custom.write_text("CUSTOM REVIEW SKILL BODY", encoding="utf-8")
-
-    captured = _capture_emits(monkeypatch)
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setenv("MIMIR_GITHUB_PRELOAD_REVIEW_SKILL", "1")
-    monkeypatch.setenv("MIMIR_GITHUB_REVIEW_SKILL_PATH", str(custom))
-
-    poller._emit("base", event_type="pr_opened")
-    ev = captured[0]
-    assert "CUSTOM REVIEW SKILL BODY" in ev["prompt"]
 
 
 # ─── pr_review_requested detection (reviewer added to a PR) ─────────

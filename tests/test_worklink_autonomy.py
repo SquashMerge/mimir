@@ -3683,6 +3683,109 @@ def test_failure_alert_is_not_deduped_until_delivery_is_recorded(tmp_path: Path)
     assert delivered_alerts == []
 
 
+def test_fenced_leaf_reminders_are_receipted_per_occurrence_and_interval(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import dispatch_failures as failures
+    from mimir_cultivate.worklink.poller_hooks import report_live_delivery_receipts
+    import hashlib
+
+    poller = _load_poller_module()
+    emitted = []
+    monkeypatch.setattr(poller, "_emit", emitted.append)
+    budget = poller.TickBudget()
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    started = datetime.now(UTC)
+    clock = [started]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(failures, "datetime", Clock)
+
+    def incident():
+        return record_failure(state_dir, issue_id=201, attempt=1, exit_status=124,
+                              error="Builder timeout", log_path="/run.log", preserved_ref="refs/worklink/201/1")
+
+    def scan():
+        return pending_failure_alerts(state_dir, reminder_issue_ids={201})[1]
+
+    def ack(entry):
+        mark_failure_notified(state_dir, 201, entry["signature"], entry["occurrence_id"])
+
+    entry = incident()
+    ack(entry)
+    clock[0] = started + timedelta(hours=4, seconds=-1)
+    assert scan() == []
+    clock[0] += timedelta(seconds=1)
+    reminder, = scan()
+    assert reminder["reminder_interval"] == 1
+    assert "operator_alert" in reminder["prompt"]
+    assert scan() == [reminder]
+    stale_interval = {**reminder, "reminder_interval": 2}
+
+    def intervention(item):
+        return failures.is_dispatch_failure_intervention(
+            SimpleNamespace(trigger="poller", extra={"poller_name": failures.POLLER_NAME, "items": [item]}),
+        )
+
+    assert intervention(reminder)
+    assert not intervention(stale_interval)
+    invalid_interval = {
+        **reminder, "reminder_interval": True,
+        "delivery_key": reminder["delivery_key"].removesuffix(":1") + ":True",
+    }
+    assert not intervention(invalid_interval)
+    poller._deliver_failure_alerts(state_dir, [stale_interval, reminder], budget)
+    assert emitted == [reminder]
+    key = reminder["delivery_key"]
+    _write_delivery_receipt(state_dir, key)
+    live_receipts = []
+    report_live_delivery_receipts(state_dir, tmp_path, live_receipts.extend)
+    assert live_receipts == [hashlib.sha256(key.encode()).hexdigest()]
+    poller._deliver_failure_alerts(state_dir, scan(), budget)
+    poller._deliver_failure_alerts(state_dir, [reminder], budget)
+    assert scan() == []
+    assert emitted == [reminder]
+
+    clock[0] = started + timedelta(hours=8)
+    second, = scan()
+    assert second["delivery_key"] != key
+    failures.clear_operator_incident(state_dir, 201, reason="resolved")
+    assert scan() == []
+    replacement = incident()
+    assert replacement["occurrence_id"] != entry["occurrence_id"]
+    ack(replacement)
+    clock[0] += timedelta(hours=4)
+    again, = scan()
+    assert again["delivery_key"] not in {key, second["delivery_key"]}
+    poller._deliver_failure_alerts(state_dir, [second], budget)
+    assert emitted == [reminder]
+
+
+def test_stopping_fenced_leaf_suppresses_queued_and_future_reminders(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink.control import stop_worklink
+
+    poller = _load_poller_module()
+    emitted = []
+    monkeypatch.setattr(poller, "_emit", emitted.append)
+    state_dir = dispatch_failure_state_dir(tmp_path)
+    failed_at = datetime.now(UTC) - timedelta(hours=5)
+    entry = record_failure(state_dir, issue_id=201, attempt=1, exit_status=124, error="Builder timeout",
+                           log_path=None, now=failed_at)
+    mark_failure_notified(state_dir, 201, entry["signature"], entry["occurrence_id"], now=failed_at)
+    _, alerts = pending_failure_alerts(state_dir, reminder_issue_ids={201})
+    assert len(alerts) == 1
+
+    def run(args):
+        return subprocess.CompletedProcess(args, 0, '{"status":"open","labels":["worklink:blocked"]}', "")
+
+    assert stop_worklink(tmp_path, 201, runner=run).stopped
+    poller._deliver_failure_alerts(state_dir, alerts, poller.TickBudget())
+    assert emitted == []
+    assert pending_failure_alerts(state_dir, reminder_issue_ids={201}) == ({201}, [])
+
+
 def test_transient_preclaim_git_contention_does_not_enter_backoff(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     entry = record_failure(

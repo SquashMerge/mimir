@@ -15,6 +15,47 @@ from mimir_cultivate import repository
 
 
 _MUTATIONS = [
+    ("acquire_pr_checkout_lease", "path not in retained_repairs and _reclaim_changed_base_candidate(",
+     "_reclaim_changed_base_candidate(", "handoff", None),
+    ("acquire_pr_checkout_lease", 'if published != scope.observed_head_sha.lower():',
+     "if False:", "handoff", "moved_head"),
+    ("acquire_pr_checkout_lease", 'if published != scope.observed_head_sha.lower():',
+     "if False:", "handoff", "missing_publication"),
+    ("acquire_pr_checkout_lease",
+     """if (not all(raw.get(key) == value for key, value in recovery_identity.items())
+                            or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref):""",
+     "if False:", "handoff", "foreign_principal"),
+    ("_same_repair_scope_identity", '"head_repo", ', "", "handoff", "prior_scope_identity"),
+    ("acquire_pr_checkout_lease",
+     """or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref""",
+     "or (prior is not None and (not _same_repair_scope_identity(prior, scope) "
+     "or prior.base_ref != scope.base_ref))", "handoff", "missing_prior_scope"),
+    ("acquire_pr_checkout_lease", "or prior.base_ref != scope.base_ref", "", "handoff", "retargeted_base"),
+    ("_rebind_foreign_candidate", "if retained_repair and attest_resume is None:",
+     "if False:", "handoff", "no_attestation"),
+    ("acquire_pr_checkout_lease", "and lease.path not in retained_repairs", "", "handoff", "forge_moved"),
+    ("acquire_pr_checkout_lease", "if active.intersection(paths) - {current_path}:",
+     "if False:", "handoff", "active_same_scope"),
+    ("_rebind_foreign_candidate", "if remote_head != scope.observed_head_sha.lower():",
+     "if False:", "handoff", "stale_scope"),
+    ("_rebind_foreign_candidate", "and lease.verified_base_sha != lease.base_sha",
+     "and False", "handoff", "unverified_base"),
+    ("_rebind_foreign_candidate", "(lease.base_sha.lower(), actual_base),", "", "handoff", "rewritten_base"),
+    ("_rebind_foreign_candidate",
+     "(scoped_base, actual_base if interrupted or retained_repair else lease.base_sha.lower()),",
+     "", "handoff", "unreachable_scoped_base"),
+    ("_attest_resume_candidate", "attest_resume(lease)", "pass", "handoff", "lineage"),
+    ("_attest_resume_candidate", "attest_resume(lease)", "pass", "handoff", "author"),
+    ("_snapshot_refused_repair", "lease.path in {p.resolve() for p in active_pr_checkout_lease_paths()}",
+     "False", "handoff", "active"),
+    ("_restore_reclaimed_bundles", '"wake_pending": bundle_id is not None,',
+     '"wake_pending": False,', "attestation", None),
+    ("pending_pr_checkout_lease_wakes", "ready = path.is_dir()", "ready = True", "wake_target", "missing"),
+    ("pending_pr_checkout_lease_wakes", " and path.parent == root", "", "wake_target", "outside"),
+    ("pending_pr_checkout_lease_wakes", " and not path.is_symlink()", "", "wake_target", "symlink"),
+    ("pending_pr_checkout_lease_wakes", ' and path.name != ".."', "", "wake_target", "parent"),
     # A consumed composite scope must not revert to a reclaim-time snapshot.
     # Advance publication AFTER reclaim: an unchanged bundle publication can
     # now legitimately use the independently attested ordinary-scope path.
@@ -217,5 +258,9 @@ def test_recovery_guard_mutant_is_killed(
             cases.test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
                 tmp_path, monkeypatch, capsys, boundary,
             )
+        elif regression == "handoff":
+            cases.test_retained_repair_handoff(tmp_path, monkeypatch, boundary)
+        elif regression == "wake_target":
+            cases.test_restored_lease_wake_requires_existing_checkout_in_root(tmp_path, boundary)
         else:
             cases.test_recovery_bundle_identity_boundary(tmp_path, boundary)

@@ -367,7 +367,7 @@ async def test_operator_stop_records_terminal_evidence_without_incident(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_external_sigterm_still_fails_and_rearms(tmp_path, monkeypatch):
+async def test_external_sigterm_still_fails_and_fences_dispatch(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import orchestrator
     from mimir_cultivate.worklink.backends.base import RawResult
     from mimir_cultivate.worklink.checkout import CheckoutLease
@@ -422,8 +422,10 @@ async def test_external_sigterm_still_fails_and_rearms(tmp_path, monkeypatch):
     assert result.status == "failed"
     assert json.loads(result.evidence_path.read_text())["status"] == "failed"
     assert any("WORKLINK_EVIDENCE issue=700 attempt=1 status=failed" in comment for comment in comments)
-    assert labels == {"worklink:ready"}
-    assert load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"]["700"]["failure_kind"] == "operator_required"
+    assert labels == {"worklink:blocked"}
+    entry = load_failure_state(dispatch_failure_state_dir(tmp_path))["issues"]["700"]
+    assert entry["failure_kind"] == "operator_required"
+    assert entry["label_fenced"] is True
 
 
 @pytest.mark.parametrize("prior_used", [0, 2], ids=["first-budget-attempt", "last-budget-attempt"])
@@ -522,7 +524,8 @@ async def test_opencode_quota_hold_resumes_without_charging_and_escalates(tmp_pa
             failure_event = [fields for name, fields in events if name == "worklink_run_failed"][-1]
             assert failure_event["attempt_consumed"] is False
             assert claims.attempts_used(comments) == prior_used
-            assert labels == {"worklink:ready"}
+            assert labels == {"worklink:blocked"}
+            assert entry["label_fenced"] is True
             assert autonomous_dispatch_block_reason(state_dir, 700, now=retry_at - timedelta(seconds=1))
             assert autonomous_dispatch_block_reason(state_dir, 700, now=retry_at) is None
             assert pending_failure_alerts(state_dir)[1] == []
@@ -533,7 +536,7 @@ async def test_opencode_quota_hold_resumes_without_charging_and_escalates(tmp_pa
             assert entry["failure_kind"] == "operator_required"
             assert entry["attempt_consumed"] is True
             assert claims.attempts_used(comments) == prior_used + 1
-            assert labels == ({"worklink:blocked"} if prior_used == 2 else {"worklink:ready"})
+            assert labels == {"worklink:blocked"}
             assert autonomous_dispatch_block_reason(state_dir, 700, now=reset + timedelta(days=1))
             assert len([c for c in comments if c.startswith(QUOTA_HOLD_PREFIX)]) == 4
             assert len(pending_failure_alerts(state_dir)[1]) == 1

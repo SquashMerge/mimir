@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import re
+import subprocess
 from typing import Any, Callable, ClassVar, Iterator, Mapping, Sequence
 
 from mimir._atomic import atomic_write_json
@@ -1098,11 +1099,11 @@ def factory_manifest_candidates(record: FactoryRunRecord) -> tuple[Path, Path]:
 
 
 class FactoryRepairJournalRetired(FactoryRecordError):
-    """A retained 0.14.3 run has a journal with no 0.15.0 publication path."""
+    """A retained 0.14.3 run has a journal with no current publication path."""
 
     def __init__(self) -> None:
         super().__init__(
-            "factory repair journal post-merge-repairs.md is unsupported in 0.15.0; "
+            "factory repair journal post-merge-repairs.md is unsupported since 0.15.0; "
             "finish or discard this run on 0.14.3 first"
         )
 
@@ -1147,27 +1148,167 @@ def require_no_factory_repair_journal(sandbox: Path, run_id: str) -> None:
         raise FactoryRecordError("factory recovery could not inspect the retained repair journal") from exc
 
 
-def _read_stop_evidence(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
-    """Read diagnostic facts only, without following worker-controlled symlinks."""
+def _read_factory_json(sandbox: Path, parts: tuple[str, ...]) -> dict[str, Any]:
+    """Read bounded factory evidence without following worker-controlled symlinks."""
     with _open_evidence_directory(sandbox, parts[:-1]) as directory:
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=directory)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > _STATUS_MAX_BYTES:
-                raise ValueError("unbounded factory stop evidence")
+                raise ValueError("unbounded factory evidence")
             raw = os.read(fd, _STATUS_MAX_BYTES + 1)
         finally:
             os.close(fd)
     if len(raw) > _STATUS_MAX_BYTES or b"\x00" in raw:
-        raise ValueError("unbounded factory stop evidence")
+        raise ValueError("unbounded factory evidence")
     payload = json.loads(raw)
     if not isinstance(payload, dict):
-        raise ValueError("factory stop evidence is not an object")
+        raise ValueError("factory evidence is not an object")
     return payload
 
 
-def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
+def read_test_verifier(sandbox: Path, run_id: str, branch: str) -> dict[str, Any]:
+    """Project the two worker-private files needed to bind test-verifier evidence."""
+    plane = (".factory", run_id)
+    evidence = _read_factory_json(sandbox, (*plane, "evidence", "test-verifier.json"))
+    manifest = _read_factory_json(sandbox, (*plane, "run.json"))
+    if (
+        manifest.get("run_id") != run_id
+        or manifest.get("branch") != branch
+        or manifest.get("worktree") not in (".", str(sandbox))
+        or evidence.get("run_id") != run_id
+        or evidence.get("subject") != "test-verifier"
+        or evidence.get("observed_by") != "orchestrator"
+        or evidence.get("status") != "completed"
+        or type(evidence.get("attempt")) is not int or evidence["attempt"] <= 0
+        or evidence.get("worktree_clean") is not True
+        or evidence.get("diff_observed") is not True
+    ):
+        raise ValueError("factory test-verifier evidence does not match the recorded run")
+    result = {key: evidence.get(key) for key in ("branch", "worktree", "commit", "review_ready")}
+    for name in ("tests", "repository_verify"):
+        row = evidence.get(name)
+        result[name] = ({key: row[key] for key in ("cmd", "exit", "observed", "skipped_reason", "log_path")
+                         if key in row} if isinstance(row, dict) else None)
+    rows = manifest.get("slices")
+    result["at_recorded_merge"] = isinstance(rows, list) and any(
+        isinstance(row, dict) and row.get("status") == "merged" and row.get("merge_commit") == result["commit"]
+        for row in rows
+    )
+    return result
+
+
+def _factory_test_verifier(record: FactoryRunRecord) -> dict[str, Any]:
+    from ..contained_execution import worker_python_argv
+    from .worker_client import factory_checkout_for_path, run_factory_control
+
+    sandbox = Path(record.sandbox)
+    binding = factory_checkout_for_path(sandbox)
+    if binding is None:
+        return read_test_verifier(sandbox, record.run_id, record.branch)
+    checkout, issue, attempt = binding
+    if (issue, attempt) != (record.issue_id, record.attempt) or sandbox != (
+        checkout / ".factory-sandboxes" / record.run_id
+    ):
+        raise ValueError("factory test-verifier evidence is outside the recorded sandbox")
+    argv = worker_python_argv("mimir_cultivate.worklink.factory_control_output",
+                              "test-verifier", record.run_id, record.branch)
+    try:
+        result = run_factory_control(checkout, argv, env={}, output_limit=256 * 1024)
+    except (RuntimeError, subprocess.SubprocessError) as exc:
+        raise ValueError("factory test-verifier observation unavailable") from exc
+    if result.returncode != 0:
+        raise ValueError("factory test-verifier observation unavailable")
+    evidence = json.loads(result.stdout)
+    if not isinstance(evidence, dict):
+        raise ValueError("factory test-verifier evidence is not an object")
+    return evidence
+
+
+def _committed_integration_config(
+    sandbox: Path, head: str, runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> dict[str, Any] | None:
+    git = ["git", "-C", str(sandbox), "--no-replace-objects"]
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) is None:
+        raise ValueError("invalid factory integration head")
+    path = ".factory.json"
+    entry = runner([*git, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--name-only", head, "--", path])
+    if entry.returncode != 0:
+        raise ValueError("cannot list committed factory configuration")
+    if entry.stdout == "":
+        return None
+    if entry.stdout != path + "\0":
+        raise ValueError("invalid committed factory configuration path")
+    blob = runner([*git, "show", f"{head}:{path}"])
+    if blob.returncode != 0 or len(blob.stdout.encode("utf-8")) > _STATUS_MAX_BYTES:
+        raise ValueError("cannot read committed factory configuration")
+    config = json.loads(blob.stdout)
+    if not isinstance(config, dict) or config.get("verify_scope", "slice") not in ("slice", "integration"):
+        raise ValueError("invalid committed factory configuration")
+    if config.get("verify_scope") != "integration":
+        return None
+    if not isinstance(config.get("verify"), str) or not config["verify"].strip():
+        raise ValueError("invalid committed factory verify command")
+    if "verify_unavailable_exit" in config:
+        unavailable = config["verify_unavailable_exit"]
+        if type(unavailable) is not int or not 1 <= unavailable <= 255:
+            raise ValueError("invalid committed factory verify_unavailable_exit")
+    return config
+
+
+def _bound_step5_verify(
+    record: FactoryRunRecord, evidence: Mapping[str, Any], head: str, config: Mapping[str, Any],
+) -> dict[str, Any]:
+    ran = evidence.get("repository_verify")
+    if (
+        evidence.get("commit") != head
+        # Compare the recorded evidence path verbatim. Resolving it now would
+        # check where it points today, rather than where the verify ran.
+        or evidence.get("worktree") != str(Path(record.sandbox).resolve(strict=True))
+        or evidence.get("branch") not in (None, record.branch)
+        or not isinstance(ran, dict)
+        or ran.get("cmd") != config["verify"]
+    ):
+        raise ValueError("factory Step 5 repository_verify is missing or does not match the integration head, worktree, and command")
+    return ran
+
+
+def _step5_unavailable(ran: Mapping[str, Any], config: Mapping[str, Any]) -> str | None:
+    exit_code = ran.get("exit")
+    if type(exit_code) is int and exit_code == config.get("verify_unavailable_exit"):
+        return f"exit {exit_code}, its verify_unavailable_exit"
+    # Skipping the verify after a test or bootstrap refusal also records null,
+    # but only an actual execution without an exit status has a log.
+    if "exit" in ran and exit_code is None and isinstance(ran.get("log_path"), str):
+        return "no exit status"
+    return None
+
+
+def require_factory_integration_verify(
+    record: FactoryRunRecord, head: str, runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Before accepting a factory PR, require Step 5 proof for the committed config."""
+    try:
+        config = _committed_integration_config(Path(record.sandbox), head, runner)
+        if config is None:
+            return
+        evidence = _factory_test_verifier(record)
+        ran = _bound_step5_verify(record, evidence, head, config)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise FactoryRecordError("cannot verify factory Step 5 repository_verify evidence") from exc
+    unavailable = _step5_unavailable(ran, config)
+    if unavailable is not None:
+        raise FactoryRecordError(f"factory Step 5 repository_verify was unavailable ({unavailable})")
+    if ran.get("observed") is not True or type(ran.get("exit")) is not int or ran["exit"] != 0:
+        raise FactoryRecordError("factory Step 5 repository_verify did not pass")
+    if evidence.get("review_ready") is not True:
+        raise FactoryRecordError("factory Step 5 evidence is not review_ready")
+
+
+def factory_driver_stop_reason(
+    record: FactoryRunRecord, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
     """Recover the factory's verify refusal, never the host's final-answer prose.
 
     Missing/old/malformed evidence cannot diagnose verify exhaustion. It does not
@@ -1176,32 +1317,33 @@ def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
     fallback = "factory driver stopped cleanly; recorded factory stop reason unavailable"
     try:
         sandbox = Path(record.sandbox)
-        evidence = _read_stop_evidence(sandbox, (".factory", record.run_id, "evidence", "test-verifier.json"))
-        manifest = _read_stop_evidence(sandbox, (".factory", record.run_id, "run.json"))
-        config = _read_stop_evidence(sandbox, (".factory.json",))
-        tests = evidence.get("tests")
+        evidence = _factory_test_verifier(record)
         commit = evidence.get("commit")
-        rows = manifest.get("slices")
+        if evidence.get("review_ready") is not False:
+            return fallback
+        if evidence.get("repository_verify") is not None:
+            if runner is None:
+                return fallback
+            result = runner(["git", "-C", str(sandbox), "rev-parse", "HEAD"])
+            if result.returncode != 0:
+                return fallback
+            head = result.stdout.strip()
+            config = _committed_integration_config(sandbox, head, runner)
+            if config is None:
+                return fallback
+            unavailable = _step5_unavailable(_bound_step5_verify(record, evidence, head, config), config)
+            if unavailable is not None:
+                return f"factory config entry 'verify' was unavailable at Step 5 on integration head {head} ({unavailable})."
+            return fallback
+
+        # Retained 0.15.0 merge observations, and current repositories with slice scope.
+        config = _read_factory_json(sandbox, (".factory.json",))
+        tests = evidence.get("tests")
         if (
-            evidence.get("run_id") != record.run_id
-            or evidence.get("subject") != "test-verifier"
-            or type(evidence.get("attempt")) is not int or evidence["attempt"] <= 0
-            or evidence.get("branch") != record.branch
+            evidence.get("branch") != record.branch
             or evidence.get("worktree") != record.sandbox
-            or evidence.get("status") != "completed"
-            or evidence.get("observed_by") != "orchestrator"
-            or evidence.get("worktree_clean") is not True
-            or evidence.get("diff_observed") is not True
-            or evidence.get("review_ready") is not False
             or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is None
-            or manifest.get("run_id") != record.run_id
-            or manifest.get("branch") != record.branch
-            # Factory manifests use "." for the sandbox root; verifier
-            # evidence uses its absolute path and is checked separately above.
-            or manifest.get("worktree") not in (".", record.sandbox)
-            or not isinstance(rows, list)
-            or not any(isinstance(row, dict) and row.get("status") == "merged"
-                       and row.get("merge_commit") == commit for row in rows)
+            or evidence.get("at_recorded_merge") is not True
             or not isinstance(tests, dict)
             or not isinstance(config.get("verify"), str) or not config["verify"].strip()
             or tests.get("cmd") != config["verify"]
@@ -1221,7 +1363,7 @@ def factory_driver_stop_reason(record: FactoryRunRecord) -> str:
                 f"factory config entry 'verify' failed after recorded merge {commit}; "
                 "exit status unavailable; merged slice remains recorded; stop before advancing."
             )
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         pass
     return fallback
 

@@ -1,11 +1,6 @@
 """chainlink #31 Phase 4: setup_home seeds memory/core/60-filing-rules.md.
 
-The 60- block codifies where things go in memory/ and state/ — severity
-rubric, layer-by-layer rules, two filing questions (Q1 operator-decision,
-Q2 operational-gotcha), misfiling table. setup_home must seed it
-alongside the other core blocks (00, 20, 30, 40, 50) so fresh agents
-start with the rules instead of accumulating drift then having to
-codify retroactively.
+The 60- block describes the filing boundaries for memory and state.
 """
 
 from __future__ import annotations
@@ -50,19 +45,10 @@ def test_default_filing_rules_starts_with_desc_comment():
     assert DEFAULT_FILING_RULES.startswith("<!-- desc:")
 
 
-def test_default_filing_rules_has_loadbearing_sections():
-    """Guard against accidental edits dropping the load-bearing parts:
-    the severity rubric (cosmetic / drift-amplifier / system-breaking),
-    the two filing questions, and the misfiling table. If any of these
-    headers disappear, future-mimir reading the block won't find the
-    rule that points them at the right layer."""
+def test_default_filing_rules_keep_boundaries_and_fit_core_budget():
     body = DEFAULT_FILING_RULES
-    assert "## Severity rubric" in body
-    assert "**cosmetic**" in body
-    assert "**drift-amplifier**" in body
-    assert "**system-breaking**" in body
-    assert "## Two filing questions" in body
-    # Q1 and Q2 are the binary-question shortcuts; both must be present.
-    assert 'Am I asking the operator to make a decision?' in body
-    assert 'an operational issue I might hit' in body
-    assert "## Misfiling table" in body
+    assert len(body) < 2_000
+    assert "the operator's merge approves" in body
+    assert "reflection owns `memory/learnings-pending.md`" in body
+    assert "direct edits are overwritten" in body
+    assert "`state/raw/` so citations remain stable" in body
