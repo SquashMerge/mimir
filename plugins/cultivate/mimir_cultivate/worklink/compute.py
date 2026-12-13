@@ -29,7 +29,9 @@ from ..contained_execution import (
     execute_contained,
     opencode_worker_environment,
 )
-from .backends.base import LaunchHandle, SessionRequest, SessionOutcome, SessionError, SessionTransportLostError
+from .backends.base import (
+    LaunchHandle, SessionRequest, SessionOutcome, SessionError, SessionHelperTimeoutError, SessionTransportLostError,
+)
 from .execution_policy import ExecutionPolicy, home_projection_documents
 from .lease_wait import BuilderLeaseCompute, BuilderTimeout
 
@@ -193,6 +195,7 @@ async def admit_session(client: WorkerClient, request: SessionRequest, **kwargs:
 
 
 _OBSERVE_INTERVAL_CAP_S = 2.0
+_OBSERVE_HELPER_TIMEOUT_RETRIES = 2
 
 
 class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
@@ -308,6 +311,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
     async def _wait(self, handle: LaunchHandle, timeout_s: int) -> ComputeResult:
         deadline = self._deadlines.get(handle.identifier, float("inf"))
         remaining = deadline - asyncio.get_running_loop().time()
+        helper_timeouts = 0
         try:
             if remaining <= 0:
                 raise TimeoutError
@@ -320,10 +324,21 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
                 while True:
                     try:
                         outcome = await self._observe(handle)
+                    except SessionHelperTimeoutError:
+                        helper_timeouts += 1
+                        if helper_timeouts > _OBSERVE_HELPER_TIMEOUT_RETRIES:
+                            raise
+                        await asyncio.sleep(2 ** (helper_timeouts - 1))
+                        continue
                     except SessionTransportLostError:
                         await asyncio.sleep(interval)
                         interval = min(interval * 2, _OBSERVE_INTERVAL_CAP_S)
                         continue
+                    except TimeoutError as exc:
+                        # A socket timeout is an RPC failure. Only the enclosing
+                        # controller timeout can declare the builder deadline.
+                        raise RuntimeError("session observation RPC failed") from exc
+                    helper_timeouts = 0
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError
                     if outcome.output_overflow:
@@ -333,7 +348,7 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
                             outcome = replace(outcome, cancellation_state="unverified")
                         return ComputeResult(1, outcome.stdout, "", output_overflow=True,
                                              handle=handle, session_outcome=outcome)
-                    if outcome.execution_state in {"succeeded", "failed", "interrupted", "incomplete"}:
+                    if outcome.execution_state in {"succeeded", "failed", "interrupted", "incomplete", "not_admitted"}:
                         timed_out = (outcome.execution_state == "incomplete" and outcome.error is not None
                                      and outcome.error.type == "timeout")
                         return ComputeResult(
@@ -356,13 +371,18 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
             outcome = SessionOutcome(handle.identifier, "incomplete", cancellation, error)
             return ComputeResult(1, "", "", timed_out=True, handle=handle,
                                  session_outcome=outcome, session_error=error, builder_timeout=builder_timeout)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
             cancellation = "verified"
             try:
                 await self.cancel(handle)
             except (OSError, RuntimeError, ValueError):
                 cancellation = "unverified"
-            error = SessionError("backend_error", "OpenCode session observation failed")
+            error = (
+                SessionError("session_observe_helper_timeout",
+                             f"{exc}; observation retries exhausted after {helper_timeouts} timeouts")
+                if isinstance(exc, SessionHelperTimeoutError)
+                else SessionError("backend_error", "OpenCode session observation failed")
+            )
             outcome = SessionOutcome(handle.identifier, "incomplete", cancellation, error)
             return ComputeResult(1, "", "", handle=handle, session_outcome=outcome, session_error=error)
 

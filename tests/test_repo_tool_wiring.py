@@ -1148,9 +1148,19 @@ async def test_poller_precheckout_refused_resume_is_no_work_without_renewal(
 
     events = [json.loads(line) for line in (tmp_path / "home/logs/events.jsonl").read_text().splitlines()]
     terminal = [event for event in events if event.get("type") in {"turn_failed", "turn_completed"}]
-    assert observed_refusals == [({
-        "repository": scope.canonical_repo, "pull_request": scope.pr_number, "reason": reason,
-        **({"details": {
+    (refusal,), = observed_refusals
+    assert refusal["repository"] == scope.canonical_repo
+    assert refusal["pull_request"] == scope.pr_number
+    assert refusal["reason"] == reason
+    details = refusal["details"]
+    notice, = details["retained_leases"]
+    bundle_id = f"{lease.path.name}-{lease.recovery_id}"
+    restore = f"mimir cultivate pr-lease recovery restore {bundle_id}"
+    assert notice["reason"] == "retained_lease_requires_recovery"
+    assert notice["bundle_id"] == bundle_id
+    assert notice["recovery"] == restore and restore in notice["message"]
+    if dirty:
+        assert {key: value for key, value in details.items() if key != "retained_leases"} == {
             "status": "attestation_refused", "reason": "dirty_lease_from_prior_turn",
             "prior_turn_id": "abandoned-turn-2193", "path": str(lease.path),
             "mutation_allowed": False, "disposition": "operator_required",
@@ -1159,19 +1169,7 @@ async def test_poller_precheckout_refused_resume_is_no_work_without_renewal(
                 "operator action required: preserve or discard the draft and clean the lease "
                 "before checkout can be admitted. Report this refusal; leave the PR unchanged."
             ),
-        }} if dirty else {"details": {"retained_leases": [{
-            "reason": "retained_lease_requires_recovery",
-            "message": (
-                f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
-                f"local HEAD {scope.observed_head_sha}, expires {lease.expires_at.isoformat()}, "
-                f"checkout {lease.path}. Operator action required: stop any owning turn/job; "
-                "preserve the checkout and inspect "
-                "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
-                "or rebuild on the live base."
-            ),
-        }]}}),
-    },)]
-    if dirty:
+        }
         assert "abandoned-turn-2193" in seen[0]
         assert "dirty_lease_from_prior_turn" in seen[0]
     assert len(terminal) == 1
@@ -1201,10 +1199,9 @@ async def test_poller_precheckout_refused_resume_is_no_work_without_renewal(
     # Failed resumes now expose host-derived retained-lease recovery guidance,
     # not just the prior-turn dirty-draft path. Adapter diagnostics stay hidden.
     assert str(lease.path) in seen[0]
-    if not dirty:
-        assert scope.observed_head_sha in seen[0]
-        assert lease.expires_at.isoformat() in seen[0]
-        assert "pr-lease recovery list" in seen[0]
+    assert scope.observed_head_sha in seen[0]
+    assert lease.expires_at.isoformat() in seen[0]
+    assert restore in seen[0]
     assert not auth.ifc_state.framework_pr_checkouts
     assert state.checkout_lease is None
     assert json.loads(metadata.read_text())["expires_at"] == before["expires_at"]

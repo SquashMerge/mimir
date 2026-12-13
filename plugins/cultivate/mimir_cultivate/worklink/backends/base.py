@@ -20,15 +20,23 @@ class SessionTransportLostError(RuntimeError):
     """Observation can reconnect to the durable session, without readmission."""
 
 
+class SessionHelperTimeoutError(RuntimeError):
+    """The executor or the session helper reported a typed timeout."""
+
+
 class SessionAdmissionError(RuntimeError):
     def __init__(self, *, uncertain: bool, generation: str | None = None,
-                 handle: LaunchHandle | None = None) -> None:
-        super().__init__("OpenCode admission uncertain; retain recovery state" if uncertain
-                         else "OpenCode daemon admission unavailable")
+                 handle: LaunchHandle | None = None, reason: str | None = None) -> None:
+        super().__init__(reason or ("OpenCode admission uncertain; retain recovery state" if uncertain
+                                   else "OpenCode daemon admission unavailable"))
         self.uncertain = uncertain
         self.launch_generation = generation
         self.handle = handle
         self.quiescent = False
+
+
+class SessionNotAdmittedError(SessionAdmissionError):
+    """Create failed before the leaf could dispatch input."""
 
 
 class SessionAdmissionCancelled(asyncio.CancelledError):
