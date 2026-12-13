@@ -42,12 +42,11 @@ def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkey
     guidance = poller._verification_guidance()
     # ``project_tests`` forwards ``path::node_id`` to whatever runner
     # worklink.yaml configures; only pytest-style runners accept it.
-    assert "`path::node_id` only if the runner supports it" in guidance
+    assert "`path::node_id` if supported" in guidance
     # Selectors are resolved strictly and symlinks are refused.
     assert "existing repo-relative paths" in guidance
-    assert "symlink" in guidance
-    assert "no flags" in guidance
-    assert "focused `repo_test` for changed code" in guidance
+    assert "no symlinks or flags" in guidance
+    assert "focused `repo_test` on changed code" in guidance
     assert "omit selectors" not in guidance
     assert "whole suite" not in guidance
     # No runner is named: this file ships to every deployment.
@@ -86,30 +85,28 @@ def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
     assert count == 1, "expected one reminder to be emitted"
     assert emitted, "no prompt was emitted"
     assert poller._verification_guidance() in emitted[0]
-    assert "Read the latest review, inline, and PR comments on this PR" in emitted[0]
-    assert "follow explicit reviewer publication instructions" in emitted[0]
-    assert "'CI is the gate' within the bound scope" in emitted[0]
+    assert "Read latest reviews and inline/conversation comments" in emitted[0]
+    assert "Follow reviewer publication instructions" in emitted[0]
+    assert "'CI is the gate') within scope" in emitted[0]
     _assert_repair_brief(emitted[0])
 
 
 def _assert_repair_brief(prompt):
     for phrase in (
-        "Configured scoped tests must pass before pushing",
-        "Fix failures caused by your changes and re-run focused tests; then publish",
-        "`repo_commit` and `repo_push`",
-        "Hold only with evidence: unrelated pre-existing (same failure on the unmodified base SHA)",
-        "infrastructure (runner or environment failure), or requirement conflict (decision needed)",
-        "Otherwise keep fixing within tool and turn budgets",
-        "At exhaustion report unfinished work: retained commit or draft, last result, next step",
-        "Commit before yielding to async tests",
-        "checkout archives and resets uncommitted work",
-        "Any failed configured suite blocks publication",
-        "observed counts and nonempty `failed_tests`",
+        "Fix failures your changes caused; rerun focused tests",
+        "Commit with `repo_commit` before async tests",
+        "Hold only with evidence: unrelated (same failure on unmodified base SHA)",
+        "infrastructure (runner/env evidence), or requirement conflict (decision needed)",
+        "Otherwise keep fixing within budget",
+        "on exhaustion report retained work, last result, next step",
+        "Use `repo_push` only after scoped tests pass",
+        "checkout archives/resets drafts",
+        "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)",
         "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
-        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)",
-        "Report incomplete full-suite evidence with no observed failures",
-        "hosted CI on the new head is the full-suite gate",
-        "wait for green CI there before marking ready or re-requesting review",
+        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes)",
+        "Report incomplete full-suite runs with no observed failures",
+        "Hosted CI is the full-suite gate",
+        "wait for green on the new head before marking ready or re-requesting review",
         "`pr_rerequest_review` only if granted",
     ):
         assert phrase in prompt

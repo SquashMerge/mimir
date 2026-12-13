@@ -121,11 +121,11 @@ def test_rendered_remediation_prompt_has_clean_turn_guidance(
     ))
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
-    assert "Fix failures caused by your changes and re-run focused tests; then publish" in prompt
-    assert "Configured scoped tests must pass before pushing" in prompt
-    assert "Any failed configured suite blocks publication" in prompt
+    assert "Fix failures your changes caused; rerun focused tests" in prompt
+    assert "Use `repo_push` only after scoped tests pass" in prompt
+    assert "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)" in prompt
     assert "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold" in prompt
-    assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)" in prompt
+    assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes)" in prompt
 
 
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])

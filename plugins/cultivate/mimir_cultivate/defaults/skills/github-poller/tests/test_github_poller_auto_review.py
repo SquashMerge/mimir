@@ -632,8 +632,8 @@ def test_requested_only_preserves_own_pr_feedback(monkeypatch, tmp_path, capsys)
     assert events[0]["author"] == BOT
     prompt = events[0]["prompt"]
     assert "Goal: resolve actionable feedback" in prompt
-    assert "Fix failures caused by your changes and re-run focused tests" in prompt
-    assert "then publish with `repo_commit` and `repo_push`" in prompt
+    assert "Fix failures your changes caused; rerun focused tests" in prompt
+    assert "Use `repo_push` only after scoped tests pass" in prompt
 
 
 def test_requested_only_preserves_own_pr_ci_remediation(monkeypatch, tmp_path, capsys):

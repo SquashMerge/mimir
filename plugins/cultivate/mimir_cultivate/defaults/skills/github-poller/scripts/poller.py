@@ -897,42 +897,40 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Configured scoped tests must pass before pushing. Fix failures caused by your changes "
-    "and re-run focused tests; then publish with `repo_commit` and `repo_push`. "
-    "Any failed configured suite blocks publication, including completed runs with "
-    "observed counts and nonempty `failed_tests`. Hold only with evidence: unrelated "
-    "pre-existing (same failure on the unmodified base SHA), infrastructure (runner or "
-    "environment failure), or requirement conflict (decision needed). Otherwise keep fixing "
-    "within tool and turn budgets. At exhaustion report unfinished work: retained commit "
-    "or draft, last result, next step. Commit before yielding to async tests; checkout "
-    "archives and resets uncommitted work. If `test_suite_unavailable` is the only gap, "
-    "publish if configured runs passed and guards hold. Post `publication_comment` via "
-    "`pr_comment` (head, local passes, CI-only lanes with no suite). Report incomplete "
-    "full-suite evidence with no observed failures; hosted CI on the new head is the "
-    "full-suite gate. With CI-only lanes, wait for green CI there before marking ready or "
-    "re-requesting review. Use `pr_rerequest_review` only if granted; otherwise report the need."
+    "Fix failures your changes caused; rerun focused tests. Commit with `repo_commit` "
+    "before async tests (checkout archives/resets drafts). Use `repo_push` only after "
+    "scoped tests pass; any failed configured suite blocks publication "
+    "(observed counts and nonempty `failed_tests`). "
+    "Hold only with evidence: unrelated (same failure on unmodified base SHA), infrastructure "
+    "(runner/env evidence), or requirement conflict (decision needed). Otherwise keep fixing "
+    "within budget; on exhaustion report retained work, last result, next step. "
+    "If `test_suite_unavailable` is the only gap, publish if configured runs passed "
+    "and guards hold. Post `publication_comment` via `pr_comment` (head, local passes, "
+    "CI-only lanes). Report incomplete full-suite runs with no observed failures. "
+    "Hosted CI is the full-suite gate; wait for green on the new head before "
+    "marking ready or re-requesting review. `pr_rerequest_review` only if granted; "
+    "else report review needed."
 )
 
 _MERGE_FIRST_GUIDANCE = (
-    "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base before review or CI work. "
-    "Resolve and commit conflicts here. On `base_remerged` or `merge_conflict`, resolve and commit "
-    "any conflicts, re-run focused `repo_test` for changed and conflict-resolved paths at the new HEAD, "
-    "then retry `repo_push`. PR CI covers clean re-merges. "
-    "On `base_merge_limit_reached`, report retained work and stop."
+    "Before review/CI: `repo_checkout`, then `repo_merge` the verified base; commit conflict resolutions. "
+    "On `base_remerged` or `merge_conflict`: resolve/commit conflicts, focused `repo_test` "
+    "on changed/resolved paths at new HEAD, retry `repo_push`. CI covers clean re-merges. "
+    "`base_merge_limit_reached`: report retained work and stop."
 )
 
 _PR_BODY_BRIEF = (
-    "For PR-body corrections, use `pr_edit_body` only with `pr.edit` authority, "
-    "after green hosted CI at the published repair head. Then `pr_mark_ready` and "
-    "`pr_rerequest_review` if authorized. Other metadata edits: `unsupported_operation`."
+    "On green published CI, use `pr_edit_body` only with `pr.edit` authority. "
+    "Then `pr_mark_ready` and `pr_rerequest_review` if authorized. "
+    "Other metadata edits: `unsupported_operation`."
 )
 
 
 def _verification_guidance() -> str:
     """Describe the selected provider's configured repository test runner."""
     return (
-        "run focused `repo_test` for changed code (existing repo-relative paths; no symlinks, no flags); "
-        "use `path::node_id` only if the runner supports it"
+        "run focused `repo_test` on changed code (existing repo-relative paths; no symlinks or flags; "
+        "`path::node_id` if supported)"
     )
 
 
@@ -3346,13 +3344,12 @@ def _check_own_changes_requested(
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
-            f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
+            f"PR #{number} on {repo}: CHANGES_REQUESTED: "
             f"{title}\n"
-            f"{reviewers} requested changes and no commits have landed "
-            f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
-            f"Read the latest review, inline, and PR comments on this PR, make the fix, and "
-            f"{_verification_guidance()}. Then follow explicit reviewer publication instructions "
-            "such as 'CI is the gate' within the bound scope.\n"
+            f"{reviewers}: blocking feedback still applies at {head_sha[:8]}. "
+            "Read latest reviews and inline/conversation comments. Fix and "
+            f"{_verification_guidance()}. Follow reviewer publication instructions "
+            "(e.g. 'CI is the gate') within scope.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )
         prompt += _remediation_logs(repo, pr, token)
@@ -3989,12 +3986,10 @@ def _deliver_pr_ci(
     if repair:
         prompt = (
             f"CI failed on PR #{number} on {repo} at {head_sha}: {names}.\n"
-            "Confirm the PR is open and red at that head. For the incoming CI failure, "
-            "read `pr_job_log` and call "
-            "repo_diff(mode='base', failing_test=<test path>, "
-            "imported_modules=<module paths>, inputs=<test input paths>). Fix only if "
-            "the classifier links the failure to the PR or attests an exact repair scope. "
-            "Otherwise leave the PR unchanged; report via `pr_comment` or escalate. "
+            "Verify open PR, same head, red CI. Read `pr_job_log`; classify with "
+            "`repo_diff(mode='base', failing_test=..., imported_modules=..., inputs=...)`. "
+            "Fix only classifier-confirmed PR failures or exact authorized paths; "
+            "else leave unchanged; `pr_comment` or escalate. "
             f"Then {_verification_guidance()}.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"

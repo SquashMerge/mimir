@@ -29,10 +29,11 @@ def test_ci_remediation_dispatch_classifies_before_editing(monkeypatch, tmp_path
         datetime(2026, 8, 16, 10, 0, tzinfo=timezone.utc),
     )
     prompt, = prompts
-    assert "For the incoming CI failure, read `pr_job_log` and call repo_diff(mode='base', failing_test=" in prompt
-    assert "Fix only if the classifier links the failure to the PR or attests an exact repair scope" in prompt
-    assert "Otherwise leave the PR unchanged; report via `pr_comment` or escalate" in prompt
-    assert "Fix failures caused by your changes and re-run focused tests; then publish" in prompt
+    assert "Verify open PR, same head, red CI. Read `pr_job_log`; classify with" in prompt
+    assert "`repo_diff(mode='base', failing_test=..., imported_modules=..., inputs=...)`" in prompt
+    assert "Fix only classifier-confirmed PR failures or exact authorized paths" in prompt
+    assert "else leave unchanged; `pr_comment` or escalate" in prompt
+    assert "Fix failures your changes caused; rerun focused tests" in prompt
 
 
 @pytest.fixture
