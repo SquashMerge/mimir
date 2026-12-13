@@ -30,6 +30,11 @@ class ForgeResponseTooLarge(ForgeError):
     """A forge response exceeded the closed tool's configured bound."""
 
 
+class _PinnedComparisonIncomplete(ForgeError):
+    def __init__(self) -> None:
+        super().__init__("pinned comparison unavailable or incomplete; use repo_diff mode=base on the verified checkout")
+
+
 class ReviewVerdict(StrEnum):
     APPROVE = "approve"
     COMMENT = "comment"
@@ -239,6 +244,7 @@ _MAX_DIFF_BYTES = 524_288
 _MAX_DIFF_FETCH_BYTES = 8_388_608
 _FILE_TRUNCATION_MARKER = "\n[pr_file_content truncated: file exceeded size limit]\n"
 _MAX_ITEMS = 500
+_GITHUB_COMPARE_FILE_LIMIT = 300
 _MAX_PAGES = 10
 _MAX_BODY_BYTES = 65_536
 # Identity bindings intentionally expire only with the process. Effects never
@@ -987,11 +993,7 @@ class GitHubForgeClient:
     def list_files(self, scope: RepoPRActionScope) -> tuple[FileProjection, ...]:
         repository, number = self._target(scope)
         if scope.pinned_review:
-            comparison = self._request("GET", self._pinned_comparison(scope))
-            files = comparison.get("files") if isinstance(comparison, Mapping) else None
-            if (not isinstance(files, list) or len(files) > _MAX_ITEMS
-                    or not all(isinstance(item, Mapping) for item in files)):
-                raise ForgeError("forge returned invalid pinned file projections")
+            files = self._pinned_comparison_files(scope)
         else:
             files = self._paginate(f"/repos/{repository}/pulls/{number}/files")
         return tuple(
@@ -1015,16 +1017,39 @@ class GitHubForgeClient:
         # fetched PR head from a fork. No mutable pull ref participates.
         return f"/repos/{scope.canonical_repo}/compare/{base}...{head}"
 
+    def _pinned_comparison_files(self, scope: RepoPRActionScope) -> list[Mapping[str, Any]]:
+        try:
+            comparison = self._request("GET", self._pinned_comparison(scope))
+        except (_GitHubRequestError, ForgeResponseTooLarge) as exc:
+            raise _PinnedComparisonIncomplete() from exc
+        files = comparison.get("files") if isinstance(comparison, Mapping) else None
+        # GitHub only includes changed files on the first comparison page and
+        # caps the list at 300, without distinguishing exactly 300 from more.
+        if (not isinstance(files, list) or len(files) >= _GITHUB_COMPARE_FILE_LIMIT
+                or not all(isinstance(item, Mapping) for item in files)):
+            raise _PinnedComparisonIncomplete()
+        return files
+
     def get_diff(self, scope: RepoPRActionScope) -> str:
         repository, number = self._target(scope)
-        data = self._request(
-            "GET",
-            self._pinned_comparison(scope) if scope.pinned_review else f"/repos/{repository}/pulls/{number}",
-            accept="application/vnd.github.diff",
-            max_bytes=_MAX_DIFF_FETCH_BYTES,
-        )
+        files = self._pinned_comparison_files(scope) if scope.pinned_review else None
+        try:
+            data = self._request(
+                "GET",
+                self._pinned_comparison(scope) if scope.pinned_review else f"/repos/{repository}/pulls/{number}",
+                accept="application/vnd.github.diff",
+                max_bytes=_MAX_DIFF_FETCH_BYTES,
+            )
+        except (_GitHubRequestError, ForgeResponseTooLarge) as exc:
+            if scope.pinned_review:
+                raise _PinnedComparisonIncomplete() from exc
+            raise
         if not isinstance(data, str):
+            if scope.pinned_review:
+                raise _PinnedComparisonIncomplete()
             raise ForgeError("forge returned an invalid diff")
+        if files is not None and len(re.findall(r"(?m)^diff --git ", data)) != len(files):
+            raise _PinnedComparisonIncomplete()
         return bound_diff(data)
 
     def get_file_content(self, scope: RepoPRActionScope, path: str) -> str:
@@ -2645,19 +2670,32 @@ def bind_remediation_review(
         raw, at = feedback
         state = raw.get("state") if kind == "pr_review" else None
         body = raw.get("body")
-        if body is None and state in ("APPROVED", "DISMISSED"):
+        if body is None and (state in ("APPROVED", "DISMISSED")
+                             or (state == "CHANGES_REQUESTED" and raw.get("commit_id") == head.head_sha)):
             body = ""
         if not isinstance(body, str):
             return None
+        location = ""
+        if kind == "pr_review_comment" and isinstance(raw.get("path"), str) and raw["path"]:
+            location = " on " + json.dumps(raw["path"][:4096], ensure_ascii=True)
+            line, side = raw.get("line"), raw.get("side")
+            if type(line) is int and 0 < line <= 2**31 - 1:
+                location += f", line {line}"
+                if side in ("LEFT", "RIGHT"):
+                    location += f" ({side.lower()} side)"
         feedback_text = (
-            f"\nGitHub {'review ' + state if state else 'feedback'} from @{actor} (quoted): "
+            f"\nGitHub {'review ' + state if state else 'feedback'} from @{actor}{location} (quoted): "
             + json.dumps(body[:2048], ensure_ascii=True)
         )
+        if state == "CHANGES_REQUESTED" and not body:
+            feedback_text += " No summary was provided; inspect the inline comments."
         feedback_fields = {
             "feedback_id": raw["id"], "feedback_at": at,
             "feedback_state": state,
             "feedback_version": hashlib.sha256(json.dumps(
-                [raw.get(key) for key in ("id", "body", "updated_at", "state", "commit_id")],
+                [raw.get(key) for key in (
+                    "id", "body", "updated_at", "state", "commit_id", "path", "line", "side",
+                )],
                 ensure_ascii=False,
             ).encode()).hexdigest(),
         }
@@ -3124,7 +3162,7 @@ def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
     try:
         return operation()
     except ForgeError as exc:
-        if isinstance(exc, ForgeReadUnavailable):
+        if isinstance(exc, (ForgeReadUnavailable, _PinnedComparisonIncomplete)):
             # A typed, fixed diagnostic contains no third-party content. Do
             # not extend this exemption to arbitrary adapter error strings.
             raise ToolPolicyRefusal(str(exc)) from exc
@@ -3139,26 +3177,29 @@ def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
         raise ToolException(str(exc)) from exc
 
 
-def _author_verdict(context: AuthContext, repo: str | RepoPRActionScope, author: str, client: Any) -> bool | None:
+def _author_verdict(
+    context: AuthContext, repo: str | RepoPRActionScope, author: str, client: Any, *, live: bool = False,
+) -> bool | None:
     from mimir.config import trusted_github_bot_logins
 
     repository = repo.canonical_repo if isinstance(repo, RepoPRActionScope) else repo
     if not isinstance(author, str) or not author or context.ifc_state is None:
         return None
     attest = getattr(client, "author_is_trusted", None)
-    if _BOT_LOGIN.fullmatch(author):
+    bot = _BOT_LOGIN.fullmatch(author) is not None
+    if not bot and not callable(attest):
+        return None
+
+    def verify() -> bool | None:
         # A bot is trusted only by exact operator designation; never ask the
         # collaborator API to upgrade an unlisted app identity.
-        return context.ifc_state.repository_author_trust.resolve(
-            repository, author,
-            lambda: author.casefold() in trusted_github_bot_logins(),
-        )
-    if not callable(attest):
-        return None
-    return context.ifc_state.repository_author_trust.resolve(
-        repository, author,
-        lambda: attest(repository, author),
-    )
+        if bot:
+            return author.casefold() in trusted_github_bot_logins()
+        return attest(repository, author)
+
+    if live:
+        return verify()
+    return context.ifc_state.repository_author_trust.resolve(repository, author, verify)
 
 
 def pr_trust_verdict(
@@ -3263,7 +3304,7 @@ def pr_trust_verdict(
     if not isinstance(contributor, str) or not contributor:
         return unresolved("head_committer_unavailable")
     try:
-        verdict = _author_verdict(context, scope.canonical_repo, contributor, client)
+        verdict = _author_verdict(context, scope.canonical_repo, contributor, client, live=scope.pinned_review)
     except ForgeError as exc:
         return lookup_failed("contributor_trust", exc)
     if verdict is None and github_author_trust_cause() is None:
@@ -3786,6 +3827,8 @@ def pr_spec(
             return {"error": "spec_read_failed"}
         spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
         spec["description"] = strip_external_record(payload["description"])
+        if scope.pinned_review:
+            _confirm_pr_head(scope, _client(scope), "pr_spec", scope.observed_head_sha, context=runtime.context)
         return spec
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return {"error": "spec_read_failed"}
@@ -4071,10 +4114,11 @@ def pr_reviews(
     scope = _scope(runtime, repository, pull_request)
     client = _client(scope)
     if scope.pinned_review:
-        items = _read_pr_content(runtime, scope, client, "pr_reviews",
-                                 lambda: client.list_reviews(scope), publish_head=False)
-    else:
-        items = _call(lambda: client.list_reviews(scope), runtime=runtime, scope=scope)
+        return _read_pr_content(
+            runtime, scope, client, "pr_reviews",
+            lambda: _withhold_thread(runtime, scope, client.list_reviews(scope), "pr_reviews"), publish_head=False,
+        )
+    items = _call(lambda: client.list_reviews(scope), runtime=runtime, scope=scope)
     return _withhold_thread(runtime, scope, items, "pr_reviews")
 
 
@@ -4088,10 +4132,11 @@ def pr_comments(
     scope = _scope(runtime, repository, pull_request)
     client = _client(scope)
     if scope.pinned_review:
-        items = _read_pr_content(runtime, scope, client, "pr_comments",
-                                 lambda: client.list_comments(scope), publish_head=False)
-    else:
-        items = _call(lambda: client.list_comments(scope), runtime=runtime, scope=scope)
+        return _read_pr_content(
+            runtime, scope, client, "pr_comments",
+            lambda: _withhold_thread(runtime, scope, client.list_comments(scope), "pr_comments"), publish_head=False,
+        )
+    items = _call(lambda: client.list_comments(scope), runtime=runtime, scope=scope)
     return _withhold_thread(runtime, scope, items, "pr_comments")
 
 

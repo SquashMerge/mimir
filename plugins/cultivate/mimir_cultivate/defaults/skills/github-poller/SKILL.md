@@ -69,8 +69,11 @@ ask a collaborator for a fresh handoff. Cursor entries are discovery hints
 only. The server quotes the verified provider version of the feedback, not
 text supplied by a cursor. The handoff never vouches for separately authored
 PR text. Patches and file content are read from the pinned commits, not from
-a moving PR head. If that head or its authority changes, the old checkout is
-discarded; resume triage only on a fresh verified turn.
+a moving PR head. If GitHub cannot supply a complete comparison, use
+`repo_diff(mode="base")` on the verified checkout. If the head or its authority
+changes, the old checkout is discarded; resume triage only on a fresh verified
+turn. A background test can report on its frozen snapshot after normal checkout
+disposal, but its completion does not renew checkout authority.
 
 For each triage turn:
 

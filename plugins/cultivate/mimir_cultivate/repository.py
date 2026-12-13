@@ -9327,15 +9327,24 @@ def _publish_attested_lease_result(
     state: RepoReviewState,
     *, tool_name: str | None = None,
 ) -> None:
-    """Publish exact-scope provenance when the checkout remains author-attested."""
+    """Publish provenance; a pinned result must not escape failed attestation."""
     from mimir.access_control import (
         log_pr_checkout_lease_attestation_refused, pr_checkout_lease_attestation,
     )
 
-    context = getattr(runtime, "context", None) if runtime is not None else None
-    if context is None:
-        return
     scope = state.action_scope
+    context = getattr(runtime, "context", None) if runtime is not None else None
+
+    def refuse(reason: str) -> None:
+        log_pr_checkout_lease_attestation_refused(context, scope, reason)
+        if scope.pinned_review:
+            invalidate_pinned_review(context, scope)
+            raise LeaseAttestationRefusal(reason)
+
+    if context is None:
+        if scope.pinned_review:
+            refuse("no_author_trust")
+        return
     from mimir.access_control import _github_repo_from_remote
 
     # The failed command may contain remote server text. Bind that text to our
@@ -9350,8 +9359,11 @@ def _publish_attested_lease_result(
         or scope.destination_ref != f"refs/heads/{scope.head_ref}"
         or scope.checkout_ref not in (None, f"refs/pull/{scope.pr_number}/head")
     ):
+        if scope.pinned_review:
+            refuse("checkout_state_mismatch")
         return
-    if tool_name in {"repo_status", "repo_unmerged"} and state.interrupted_operation is not None:
+    if (not scope.pinned_review and tool_name in {"repo_status", "repo_unmerged"}
+            and state.interrupted_operation is not None):
         from .policy import _live_scoped_pr_lease
 
         grants = getattr(context, "scoped_pr_grants", None)
@@ -9363,7 +9375,7 @@ def _publish_attested_lease_result(
             return
     attestation = pr_checkout_lease_attestation(context, scope, state.checkout_lease)
     if not attestation.ok:
-        log_pr_checkout_lease_attestation_refused(context, scope, attestation.reason)
+        refuse(attestation.reason)
         return
     _publish_attested_scope_result(runtime, scope, scope.observed_head_sha)
 
@@ -9496,6 +9508,8 @@ def _execute(
             ),
         )
         return result
+    except LeaseAttestationRefusal:
+        raise
     except (GitRefusal, ToolException, RuntimeError, ValueError) as exc:
         cause_code = getattr(exc, "code", None)
         execution_started = bool(
@@ -9906,14 +9920,12 @@ def checkout_scoped_pr(
             }
         raise ToolException(f"repository checkout rejected: {detail}") from exc
     resolve_author_trust()
-    if scope.pinned_review and (
-        context.ifc_state.pr_checkout_author_trust.get(scope.scope_id) is not True or not lease.is_active
-    ):
-        invalidate_pinned_review(context, scope)
+    try:
+        _publish_attested_lease_result(runtime, state)
+    except LeaseAttestationRefusal as refusal:
         if getattr(runtime, "pre_turn_checkout", False):
-            return {"status": "attestation_refused", "reason": "no_author_trust"}
-        raise LeaseAttestationRefusal("no_author_trust")
-    _publish_attested_lease_result(runtime, state)
+            return {"status": "attestation_refused", "reason": refusal.reason}
+        raise
     if getattr(lease, "interrupted_operation", None) is not None:
         interrupted = lease.interrupted_operation
         unmerged = asdict(RepoGitTools(state).execute(GitUnmerged()))
@@ -10253,10 +10265,11 @@ async def _queue_repo_test_locked(
     selectors: tuple[str, ...], suite: str | None,
 ) -> dict[str, Any]:
     from mimir._context import get_current_turn, is_same_turn_auth_carrier
-    from .forge import _client, _live_pr_head
+    from .forge import _client, _live_pr_head, pr_trust_verdict
 
     retained = isinstance(state, RetainedFactoryScope)
     scope = state if retained else state.action_scope
+    pinned_review = not retained and scope.pinned_review
     pending = None
     if not retained:
         # Do not rewrite last_turn_id (even on a deduplicated enqueue) while
@@ -10348,10 +10361,30 @@ async def _queue_repo_test_locked(
                     registry.release_binding(binding)
         result.pop("failure_summary", None)
         result["remediation_guidance"] = _project_test_result_guidance(
-            result, scoped=bool(selected), pinned_review=not retained and scope.pinned_review,
+            result, scoped=bool(selected), pinned_review=pinned_review,
         )
         if retained:
             result["evidence"] = False
+            return result
+        if pinned_review:
+            # The run and its snapshot can outlive the disposable review lease.
+            # Evidence describes only that frozen run; it is not a checkout proof.
+            try:
+                metadata = await _checkout_io(prepared.checkout.path.lstat)
+            except OSError:
+                metadata = None
+            if (metadata is None or (metadata.st_dev, metadata.st_ino) != snapshot_identity
+                    or prepared.tested_head != head or head != observed_head):
+                return {"ok": False, "stale": True, "evidence": False, "message": "stale: snapshot unavailable"}
+            client = _client(scope)
+            if await asyncio.to_thread(pr_trust_verdict, auth, scope, client) is not True:
+                invalidate_pinned_review(auth, scope)
+                live_head = await asyncio.to_thread(_live_pr_head, client, scope)
+                reason = ("head moved" if live_head is not None and live_head != observed_head
+                          else "review authority revoked or unavailable")
+                return {"ok": False, "stale": True, "evidence": False,
+                        "message": f"stale: {reason}"}
+            result.update(evidence=True, full_suite_evidence=False)
             return result
         try:
             live_head = await asyncio.to_thread(_live_pr_head, _client(scope), scope)
@@ -10386,11 +10419,25 @@ async def _queue_repo_test_locked(
                 "test_snapshot_unavailable", "project test snapshot is unavailable",
                 execution_started=False, fixed_message=True, detail="head_moved",
             )
-        metadata = await _checkout_io(prepared.checkout.path.stat)
+        metadata = await _checkout_io(prepared.checkout.path.lstat if pinned_review else prepared.checkout.path.stat)
+        snapshot_identity = (metadata.st_dev, metadata.st_ino)
         snapshot = {
             "path": str(prepared.checkout.path), "device": metadata.st_dev,
             "inode": metadata.st_ino, "head_sha": head,
         }
+        if pinned_review:
+            copied_head = await _checkout_io(
+                lambda: hardened_git_command(prepared.checkout.path, ("rev-parse", "--verify", "HEAD")),
+            )
+            capability = prepared.checkout.capability
+            if (copied_head.returncode != 0 or copied_head.stdout.strip() != head
+                    or prepared.tested_head != head or head != observed_head
+                    or snapshot_identity != (capability.device, capability.inode)):
+                raise ProjectTestRefusal(
+                    "test_snapshot_unavailable", "project test snapshot is unavailable",
+                    execution_started=False, fixed_message=True, detail="head_moved",
+                )
+            _publish_attested_lease_result(runtime, state)
         # Preparation yields to IO. Preserve atomic enqueue deduplication without
         # leaking the losing caller's disposable snapshot.
         key = [repository.casefold(), pull_request, head, suite_name, list(selected)]
@@ -10403,9 +10450,14 @@ async def _queue_repo_test_locked(
             raise RepoTestPendingRefusal(pending.job_id)
         for existing in tuple(registry.jobs.values()):
             if existing.record["key"] == key and existing.record["status"] == "queued":
+                prior_scope = getattr(existing.auth, "repo_pr_action_scope", None)
+                if (pinned_review or getattr(prior_scope, "pinned_review", False)) and (
+                    getattr(existing.auth, "scoped_pr_grants", None) is not auth.scoped_pr_grants
+                ):
+                    raise ToolPolicyRefusal("a matching background test is already queued in another turn")
                 return _queued_test_status(registry, existing)
         starting_turn_id = getattr(ctx, "turn_id", None)
-        binding = (None if retained else
+        binding = (None if retained or pinned_review else
                    bind_repo_test_grant(auth, scope, state, starting_turn_id, tested_head=head))
         if binding is not None:
             object.__setattr__(state.checkout_lease, "last_turn_id", starting_turn_id)
@@ -10532,10 +10584,10 @@ async def repo_test(
             queued = await _queue_repo_test(registry, runtime, state, selectors, suite)
         except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
             raise _project_test_refusal(exc, selectors, pinned_review=state.action_scope.pinned_review) from exc
-        # The queued result is a repository result like the synchronous one. Without
-        # published provenance it defaults to untrusted active ingest, and the turn
-        # that queued its tests could no longer commit, push or comment.
-        _publish_attested_lease_result(runtime, state)
+        # Pinned admission already attested before enqueueing; a later refusal
+        # cannot undo a job reservation. Legacy runs keep their result label.
+        if not state.action_scope.pinned_review:
+            _publish_attested_lease_result(runtime, state)
         return queued
     lease = getattr(state, "checkout_lease", None)
     if not isinstance(lease, PRCheckoutLease) or not lease.is_active:
