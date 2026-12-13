@@ -1419,7 +1419,10 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
                 pinned_review=True, review_binding=binding,
             )
             target = (head.repo, head.number)
-            by_target[target] = review_type(scope) if scope is not None and target not in by_target else None
+            by_target[target] = (
+                review_type(scope, dispatch_binding=binding if len(items) == 1 else None)
+                if scope is not None and target not in by_target else None
+            )
             continue
         if item.get("pr_remediation_review") is True:
             # A subprocess flag is a request to verify, never another route

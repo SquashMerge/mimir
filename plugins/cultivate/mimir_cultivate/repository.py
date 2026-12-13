@@ -6313,7 +6313,7 @@ class RepoGitTools:
                 if own_conflict_pr_author(comment.author, acting_login):
                     continue
                 # Do not accept vouched-for text or a payload's trust claim.
-                if _author_verdict(self._auth_context, scope, comment.author, client) is not True:
+                if _author_verdict(self._auth_context, scope, comment.author, client, live=scope.pinned_review) is not True:
                     continue
                 accepted.append((comment, marker))
             # A head change during comment/trust reads invalidates every marker.
@@ -6322,6 +6322,12 @@ class RepoGitTools:
             authorized = {}
             for comment, marker in accepted:
                 identity = {"author": comment.author, "comment_id": comment.id, "head": marker["head"]}
+                if scope.pinned_review:
+                    if not comment.updated_at:
+                        continue
+                    identity["version_digest"] = hashlib.sha256(json.dumps(
+                        (comment.id, comment.author, comment.updated_at, comment.body),
+                    ).encode()).hexdigest()
                 log_event_sync(
                     "repo_ci_remediation_scope_authorized",
                     repository=scope.canonical_repo, pull_request=scope.pr_number,
@@ -6490,6 +6496,8 @@ class RepoGitTools:
             if operation.failing_test is not None:
                 if operation.mode != "base" or self._retained:
                     raise GitRefusal("invalid_shape", "CI failure classification requires a PR base diff")
+                if self._scope.pinned_review:
+                    object.__setattr__(self._state, "ci_remediation_limit", None)
                 evidence = _validated_paths(
                     (operation.failing_test, *operation.imported_modules, *operation.inputs),
                     required=True,
@@ -6507,22 +6515,52 @@ class RepoGitTools:
                 targets = set(paths or (operation.failing_test,))
                 authorized_matches = targets.intersection(authorized)
                 allowed_by_operator = targets.issubset(authorized)
-                related = bool(matched) or allowed_by_operator
                 authorized_by = []
                 if allowed_by_operator:
                     for path in sorted(authorized_matches):
                         if authorized[path] not in authorized_by:
                             authorized_by.append(authorized[path])
+                    if self._scope.pinned_review and len(authorized_by) != 1:
+                        allowed_by_operator = False
+                        authorized_by = []
+                        authorized_matches = set()
+                related = bool(matched) or allowed_by_operator
+                if self._scope.pinned_review and related:
+                    from .worklink.compute import PRRemediationCILimit, PRRemediationCIOverride
+
+                    override = None
+                    if allowed_by_operator:
+                        marker = authorized_by[0]
+                        override = PRRemediationCIOverride(
+                            int(marker["comment_id"]), marker["author"], marker["version_digest"],
+                        )
+                    try:
+                        limit = PRRemediationCILimit(
+                            self._scope.scope_id, self._scope.observed_head_sha, self._scope.observed_base_sha,
+                            operation.failing_test, operation.imported_modules, operation.inputs,
+                            tuple(sorted(matched | authorized_matches)), tuple(sorted(targets)) if override else paths,
+                            override,
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
+                    object.__setattr__(self._state, "ci_remediation_limit", limit)
                 decision = {
                     "action": "remediate" if related else "report",
                     "edit_allowed": related,
                     "matched_paths": sorted(matched | authorized_matches),
-                    "authorized_by": authorized_by,
+                    "authorized_by": [
+                        {k: v for k, v in authority.items() if k != "version_digest"}
+                        for authority in authorized_by
+                    ],
                     "guidance": (
                         (
-                            "Remediate only the exact authorized matched_paths, verify, and push with a lease."
+                            ("Request Worklink remediation only for the exact authorized matched_paths."
+                             if self._scope.pinned_review else
+                             "Remediate only the exact authorized matched_paths, verify, and push with a lease.")
                             if allowed_by_operator else
-                            "Remediate the related failure, verify, and push with a lease."
+                            ("Request Worklink remediation for the related failure."
+                             if self._scope.pinned_review else
+                             "Remediate the related failure, verify, and push with a lease.")
                         )
                         if related else
                         "Report the unrelated failure with pr_comment or operator escalation; leave the PR unchanged."

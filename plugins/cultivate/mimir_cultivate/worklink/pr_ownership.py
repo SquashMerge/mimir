@@ -336,6 +336,8 @@ def _validate_ledger(state: Any) -> None:
         if row["owner_kind"] == "pr":
             source = state["deliveries"].get(row["owner_id"])
             if (not isinstance(source, dict)
+                    or source.get("mode", "code_change") != "code_change"
+                    or source.get("status") == "refused_stale"
                     or (source.get("key"), source.get("order"), source.get("head_repo"), source.get("head_ref"))
                     != (key, row["order"], row["head_repo"], row["head_ref"])
                     or (row["phase"] == "terminal") != (source.get("status") in {"consumed", "stale", "expired"})):
@@ -347,10 +349,30 @@ def _validate_ledger(state: Any) -> None:
             if not isinstance(proof, dict) or proof.get("key") != key or proof.get("status") != "attached":
                 raise PRControlError("invalid attached PR delivery")
     for row in state["deliveries"].values():
-        if (not isinstance(row, dict) or row.get("key") not in state["prs"]
-                or row.get("status") not in {"queued", "attached", "consumed", "stale", "expired"}
+        if (not isinstance(row, dict)
                 or not isinstance(row.get("order"), dict) or not _positive(row.get("expires"))):
             raise PRControlError("invalid PR delivery")
+        key, status = row.get("key"), row.get("status")
+        if not isinstance(key, str):
+            raise PRControlError("invalid PR delivery target")
+        repo, _, number = key.partition("#")
+        if not number.isdecimal() or _pr_key(repo, int(number)) != key:
+            raise PRControlError("invalid PR delivery target")
+        mode = row.get("mode", "code_change")
+        if (status not in {
+                "code_change": {"queued", "attached", "consumed", "stale", "expired", "refused_stale"},
+                "attach_only": {"attached", "consumed", "owner_finished", "expired", "refused_stale"},
+                "no_job": {"no_job", "refused_stale"},
+            }.get(mode, ())
+                or (status not in {"no_job", "refused_stale"} and key not in state["prs"])
+                or (mode != "code_change" and row["order"])
+                or (mode == "code_change" and status == "refused_stale" and row["order"])
+                or ("attachment" in row and (
+                    mode != "attach_only" or not isinstance(row["attachment"], dict)
+                ))
+                or ("reason" in row and (mode != "no_job" or not isinstance(row["reason"], str)))
+                or ("submission" in row and not isinstance(row["submission"], str))):
+            raise PRControlError("invalid PR delivery disposition")
     for owner, binding in state["leaf_bindings"].items():
         if (not re.fullmatch(r"[1-9]\d*/[1-9]\d*", owner) or not isinstance(binding, dict)
                 or binding.get("key") not in state["prs"] or owner in state["pending_leaves"]
@@ -430,6 +452,12 @@ def resolve_pr_owner(
     delivery = state["deliveries"].get(delivery_id)
     return PROwner(row["owner_kind"], row["owner_id"], row["phase"],
                    delivery["status"] if delivery is not None and delivery["key"] == key else None)
+
+
+def pr_delivery_disposition(home: Path, repository: str, number: int, delivery_id: str) -> str | None:
+    """Read a business receipt without requiring or exposing an owner or order."""
+    delivery = read_pr_ledger(home)["deliveries"].get(delivery_id)
+    return delivery["status"] if delivery and delivery["key"] == _pr_key(repository, number) else None
 
 
 def _next_sequence(state: dict[str, Any]) -> int:
@@ -811,6 +839,8 @@ def _advance_owner(
             delivery["status"] = "consumed"
         elif delivery["expires"] <= now:
             delivery["status"] = "expired"
+        elif delivery.get("mode") == "attach_only":
+            delivery["status"] = "owner_finished"
         else:
             remaining.append(delivery_id)
     row.update(phase="terminal", slot=False, ready_sequence=None, attachments=[])
@@ -832,38 +862,58 @@ def _queue_delivery(
 def admit_or_attach(
     home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
     delivery_id: str, order: dict[str, Any], expires: int,
+    mode: str = "code_change", submission: str | None = None, stale: bool = False,
+    attachment: dict[str, Any] | None = None, reason: str | None = None,
 ) -> str:
-    """Persist one already-authenticated delivery, without charging a build slot."""
+    """Settle an authenticated decision atomically, without charging a slot."""
     key = _pr_key(repository, number)
     head_repo = _canonical_repo(head_repo)
     if (not head_ref.startswith("refs/heads/") or not delivery_id or not isinstance(order, dict)
+            or mode not in {"code_change", "attach_only", "no_job"}
+            or ((mode != "code_change" or stale) and (order or not submission))
+            or (attachment is not None and (mode != "attach_only" or not isinstance(attachment, dict)))
+            or (reason is not None and (mode != "no_job" or not isinstance(reason, str)))
             or not _positive(expires) or expires <= time.time()):
         raise ValueError("invalid PR delivery")
     with pr_ledger_transaction(home) as state:
         previous = state["deliveries"].get(delivery_id)
         if previous is not None:
-            if (previous["key"], previous["head_repo"], previous["head_ref"], previous["order"]) != (
-                key, head_repo, head_ref, order,
-            ):
+            if (previous["key"], previous["head_repo"], previous["head_ref"],
+                previous.get("mode", "code_change"), previous.get("submission"),
+                previous.get("attachment"), previous.get("reason")) != (
+                key, head_repo, head_ref, mode, submission, attachment, reason,
+            ) or (submission is None and previous["order"] != order):
                 raise PRControlError("PR delivery identity changed")
             return previous["status"]
         row = state["prs"].get(key)
-        if row is None or row["phase"] == "terminal":
+        if stale or mode == "no_job":
+            status = "refused_stale" if stale else "no_job"
+        elif row is None or row["phase"] == "terminal":
+            if mode == "attach_only":
+                return "deferred"
             if _pending_branch_owner(state, repository.lower(), head_repo, head_ref) is not None:
                 return "deferred"
             if row is None and _legacy_ownership_refusal(home, repository, number, state) is not None:
                 return "deferred"
             row = state["prs"].setdefault(key, {})
             status = "queued"
+        elif (row["head_repo"], row["head_ref"]) != (head_repo, head_ref):
+            return "deferred"
         else:
             status = "attached"
         state["deliveries"][delivery_id] = {
             "key": key, "order": deepcopy(order), "status": status, "expires": expires,
             "head_repo": head_repo, "head_ref": head_ref,
         }
+        if submission is not None:
+            state["deliveries"][delivery_id].update(mode=mode, submission=submission)
+        if attachment is not None:
+            state["deliveries"][delivery_id]["attachment"] = deepcopy(attachment)
+        if reason is not None:
+            state["deliveries"][delivery_id]["reason"] = reason
         if status == "queued":
             _queue_delivery(state, row, delivery_id, [])
-        else:
+        elif status == "attached":
             row["attachments"].append(delivery_id)
         return status
 

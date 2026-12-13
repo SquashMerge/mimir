@@ -872,11 +872,14 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
 @pytest.mark.parametrize("boundary", [
     "ledger-committed", "before-launch-pointer", "before-launch-mark", "after-launch-mark", "launch-mark-interrupted",
     "pre-send-refusal", "launch-reply-lost",
+    "local-validation-refused", "inconclusive-worker-reply",
     "worker-receipt-unverified", "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean",
     "worker-journal-delete-clean", "worker-clean-lock-replaced", "before-worker-pointer", "between-journal-deletes",
     "after-handoff", "terminal-retirement",
 ])
 async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypatch, shared_issue_claims, boundary):
+    from dataclasses import replace
+
     from mimir_cultivate.worklink import compute, daemon_gate, identities, pr_ownership as ownership, worker_client
     from mimir_cultivate.worklink.checkout import CheckoutLease
     from mimir_cultivate.worklink.claims import claim_records_from_comments
@@ -925,22 +928,43 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
     launches = []
     retirement = []
     original_launch = compute.OpenCodeDaemonComputeBackend.launch
-    if boundary == "pre-send-refusal":
+    if boundary in {"pre-send-refusal", "local-validation-refused", "inconclusive-worker-reply"}:
         # The initial controller health check passed, but the backend's own
         # health gate refuses before the worker can send session_create.
         health = iter([{"ok": True}, {"ok": False}])
-        monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda _: next(health))
+        if boundary == "pre-send-refusal":
+            monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda _: next(health))
+        elif boundary == "inconclusive-worker-reply":
+            monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda _: {
+                "ok": True, "launch_generation": "admission-91",
+            })
         monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=123))
         monkeypatch.setattr(compute, "_heavy_lock_environment", lambda: {})
 
-        async def unexpected_rpc(*_):
-            pytest.fail("pre-send refusal must not call the worker")
+        async def worker_rpc(_, operation, payload):
+            if boundary != "inconclusive-worker-reply":
+                pytest.fail("pre-send refusal must not call the worker")
+            if operation == "session_observe":
+                assert payload == {"generation": "admission-91", "opencode_session_id": None}
+                # The backend could not establish absence. Keep the recovery
+                # fence even when the observation transport itself fails.
+                return {"admission_state": "unverified"}
+            assert operation == "session_create"
+            # An inconclusive reply is not a typed proof that nothing ran.
+            assert payload["generation"]
+            raise RuntimeError("reply lost")
 
-        monkeypatch.setattr(worker_client.WorkerClient, "_session_rpc", unexpected_rpc)
+        monkeypatch.setattr(worker_client.WorkerClient, "_session_rpc", worker_rpc)
 
     async def launch(self, spec):
         launches.append(spec)
         if boundary == "pre-send-refusal":
+            return await original_launch(self, spec)
+        if boundary == "local-validation-refused":
+            return await original_launch(self, replace(spec, backend_config={"pass_env": "invalid"}))
+        if boundary == "inconclusive-worker-reply":
+            # The transport path has its own recovery probe. Make that probe
+            # inconclusive without waiting on a real executor.
             return await original_launch(self, spec)
         if boundary == "launch-reply-lost":
             raise compute.ComputeLaunchError("OpenCode daemon admission unavailable") from OSError("reply lost")
@@ -1020,7 +1044,7 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
     cleanup_verified = {
         "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean", "worker-journal-delete-clean",
     }
-    terminal = boundary in cleanup_verified or boundary == "pre-send-refusal"
+    terminal = boundary in cleanup_verified or boundary in {"pre-send-refusal", "local-validation-refused"}
     with monkeypatch.context() as patch:
         patch.setattr(ownership.ProtectedPRFiles, "replace_json", write_journal)
         patch.setattr(ownership.ProtectedPRFiles, "remove_json", remove_journal)
@@ -1036,6 +1060,8 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         elif terminal:
             result = await worker.run(issue, autonomous=True, backend_name="opencode")
             assert result.status == "failed" and result.attempt == 1
+        elif boundary == "inconclusive-worker-reply":
+            await worker.run(issue, autonomous=True, backend_name="opencode")
         else:
             refused = await worker.run(issue, autonomous=True, backend_name="opencode")
             assert refused.status == "refused" and refused.reason == "protected_admission_recovery_required"
@@ -1063,6 +1089,13 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         assert retirement == ([("cancel", handle), ("cleanup", handle)] if boundary in cleanup_verified else [])
         repeated = await worker.run(issue, autonomous=True, backend_name="opencode")
         assert repeated.status == "refused"
+        assert len(launches) == tracker.generation == 1
+        return
+    if boundary == "inconclusive-worker-reply":
+        state = load_run_state(tmp_path, issue)
+        assert state.launch_generation == "admission-91"
+        assert tracker.locks[key]["claimed_at"] == "1"
+        assert (await worker.run(issue, autonomous=True, backend_name="opencode")).status == "refused"
         assert len(launches) == tracker.generation == 1
         return
     assert tracker.lifecycle[issue] == {"worklink:in-progress"}

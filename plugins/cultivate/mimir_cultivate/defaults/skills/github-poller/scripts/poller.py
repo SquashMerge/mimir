@@ -163,6 +163,14 @@ from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInve
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
+_TRIAGE_HINTS_FILE = "pr-triage-hints.json"
+_TRIAGE_HINT_LIFETIME = 24 * 60 * 60
+_TRIAGE_HINT_LIMIT = 256
+_persist_triage_hints = False
+_TRIAGE_HINT_FIELDS = (
+    "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo", "head_remote",
+    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review",
+)
 POLLER_NAME = os.environ.get("POLLER_NAME", "github-activity")
 POLLER_MANIFEST = Path(__file__).resolve().parents[1] / "pollers.json"
 
@@ -515,14 +523,18 @@ def _load_cursor() -> dict:
 
 
 def _save_cursor(cursor: dict) -> None:
+    _write_state_json(CURSOR_FILE, cursor)
+
+
+def _write_state_json(path: Path, value: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_DIR / f"cursor.{os.getpid()}.tmp"
+    tmp = STATE_DIR / f"{path.name}.{os.getpid()}.tmp"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(cursor, handle, indent=2)
+            json.dump(value, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, CURSOR_FILE)
+        os.replace(tmp, path)
         directory_fd = os.open(STATE_DIR, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
@@ -547,6 +559,52 @@ def _delivery_key(repo: str, number: int, head_sha: str, failures: list[dict]) -
 def _delivery_receipt_exists(delivery_key: str) -> bool:
     digest = hashlib.sha256(delivery_key.encode()).hexdigest()
     return (STATE_DIR / _DELIVERY_RECEIPTS_DIR / digest).is_file()
+
+
+def _pending_triage_hints() -> dict:
+    path = STATE_DIR / _TRIAGE_HINTS_FILE
+    try:
+        if path.stat().st_size > 512 * 1024:
+            return {}
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(records, dict):
+        return {}
+    now = time.time()
+    return {
+        key: row for key, row in list(records.items())[:_TRIAGE_HINT_LIMIT]
+        if re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", key)
+        and isinstance(row, dict) and isinstance(row.get("item"), dict)
+        and type(row.get("created")) in {int, float}
+        and now - _TRIAGE_HINT_LIFETIME < row["created"] <= now
+        and not _delivery_receipt_exists(key)
+    }
+
+
+def _remember_triage_hint(event: dict) -> str:
+    # This is only a discovery hint. The server independently binds the
+    # provider version, ownership and exact head before offering dispatch.
+    item = {key: event[key] for key in _TRIAGE_HINT_FIELDS if key in event}
+    digest = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+    key = f"github-pr-triage-hint:{digest}"
+    if _delivery_receipt_exists(key):
+        return key
+    records = _pending_triage_hints()
+    if key not in records:
+        if len(records) >= _TRIAGE_HINT_LIMIT:
+            raise OSError("too many unacknowledged PR triage hints")
+        records[key] = {"item": item, "created": time.time()}
+        _write_state_json(STATE_DIR / _TRIAGE_HINTS_FILE, records)
+    return key
+
+
+def _emit_pending_triage_hints() -> None:
+    for key, row in _pending_triage_hints().items():
+        if time.time() - row["created"] < 300:
+            continue
+        item = {name: row["item"][name] for name in _TRIAGE_HINT_FIELDS if name in row["item"]}
+        print(json.dumps({**item, "delivery_key": key, "prompt": "Revalidate PR triage."}), flush=True)
 
 
 def _claim_delivery(delivery_key: str, now: datetime) -> bool:
@@ -923,6 +981,13 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     ``poller_review_missed_submission`` algedonically.
     """
     event_type = extras.get("event_type")
+    if (remediation and event_type in {"pr_ci_failure", "pr_changes_requested_stale",
+                                      "pr_mergeability_rebase", "pr_mergeability_conflicting"}
+            and isinstance(extras.get("repo"), str) and isinstance(extras.get("head_repo"), str)
+            and extras["repo"].casefold() == extras["head_repo"].casefold()
+            and extras.get("author") == os.environ.get("MIMIR_GITHUB_SELF_LOGIN")
+            and extras.get("head_remote") == "origin"):
+        extras["pr_remediation_review"] = True
     if remediation and extras.get("pr_remediation_review") is not True:
         from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
 
@@ -1006,6 +1071,14 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
         "prompt": prompt,
         **extras,
     }
+    if _persist_triage_hints and event.get("pr_remediation_review") is True:
+        try:
+            hint_key = _remember_triage_hint(event)
+            event.setdefault("delivery_key", hint_key)
+            event["triage_hint_key"] = hint_key
+        except OSError as exc:
+            _eprint(f"Could not persist PR triage hint: {exc}")
+            return False
     print(json.dumps(event), flush=True)
     return True
 
@@ -1354,6 +1427,12 @@ class _RemediationOwnership:
             counts[event_type] = counts.get(event_type, 0) + 1
 
 
+def _can_propose_framework_triage(repo: str, me: str, pr: dict) -> bool:
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    return (isinstance(head_repo, str) and head_repo.casefold() == repo.casefold()
+            and bool(me) and (pr.get("user") or {}).get("login") == me)
+
+
 def _feedback_can_remediate(
     ownership: _RemediationOwnership, pr: dict, item: dict, kind: str, state: str = "",
 ) -> bool:
@@ -1366,7 +1445,7 @@ def _feedback_can_remediate(
     asks_for_change = state == "CHANGES_REQUESTED" or _looks_like_change_request(prose)
     if kind == "pr_review" and not asks_for_change and (state != "COMMENTED" or not body.strip()):
         return False
-    if at is not None and (ownership.allows(pr, at) if asks_for_change else ownership.owns(pr)):
+    if at is not None and ownership.allows(pr, at):
         return True
     if asks_for_change:
         ownership.skipped(kind)
@@ -1526,8 +1605,9 @@ def _emit_own_feedback(
                 **({"state": state} if kind == "pr_review" else {}),
                 pr_state="open", pr_remediation_review=True, **scope_fields,
             )
-            seen.add(key)
-            count += int(dispatched is not False)
+            if dispatched is not False:
+                seen.add(key)
+                count += 1
     return count
 
 
@@ -2988,7 +3068,7 @@ def _check_own_changes_requested(
         }
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
-        if not ownership.allows(pr):
+        if not _can_propose_framework_triage(repo, me, pr):
             ownership.skipped("pr_changes_requested_stale")
             continue
         # The consumed base is the live branch tip, never the PR's lazily
@@ -3739,7 +3819,7 @@ def _deliver_pr_ci(
         if isinstance(check.get("completed_at"), str)
         and (completed := _parse_utc_datetime(check["completed_at"])) is not None
     ), default=None)
-    repair = not attention and completed_at is not None and ownership.allows(pr, completed_at)
+    repair = not attention and completed_at is not None and _can_propose_framework_triage(repo, me, pr)
     if not attention and not repair:
         # An external notice must not acknowledge a later remediation, and an
         # earlier remediation receipt must not hide newly unassigned work.
@@ -3881,7 +3961,7 @@ def _deliver_pr_ci(
             "`pr_comment` or operator escalation and leave the PR unchanged. "
             f"{pr.get('html_url', '')}"
         )
-        _emit(
+        if not _emit(
             prompt,
             remediation=True,
             event_type="pr_ci_failure",
@@ -3891,7 +3971,8 @@ def _deliver_pr_ci(
             base_ref=base.get("ref"),
             base_sha=event_base_sha,
             **common,
-        )
+        ):
+            return 0, entry or {}
     else:
         ownership.skipped("pr_ci_failure")
         _emit_signal("pr_ci_failure_external", **common)
@@ -4053,7 +4134,7 @@ def _check_own_mergeability(
             if key in prior:
                 new[key] = prior[key]
             continue
-        eligible = ownership.allows(pr)
+        eligible = _can_propose_framework_triage(repo, me, pr)
         if eligible:
             # The queue already tests against the current base and rejects
             # pushes. Defer before comparing or setting up remediation.
@@ -4444,6 +4525,7 @@ _STATE_GITIGNORE = """\
 # so this keeps the high-churn cursor out of the home's tracked git history
 # while the home allowlist still tracks anything durable.
 cursor.json
+pr-triage-hints.json
 *.tmp
 .delivery-receipts/
 .delivery-claims/
@@ -4463,6 +4545,7 @@ def _seed_state_gitignore() -> None:
 
 
 def main() -> None:
+    global _persist_triage_hints
     _seed_state_gitignore()
     # Manual and scheduled fires can overlap. Serialize the cursor read,
     # review emission and cursor save so they can't both admit the same head.
@@ -4471,7 +4554,11 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _poll()
+        _persist_triage_hints = True
+        try:
+            _poll()
+        finally:
+            _persist_triage_hints = False
 
 
 def _poll() -> None:
@@ -4512,6 +4599,7 @@ def _poll() -> None:
     inventory = RepositoryInventory.load(Path(home) / "repositories.yaml") if home else RepositoryInventory()
 
     cursor = _load_cursor()
+    _emit_pending_triage_hints()
     new_cursor_ts = _utc_now_iso()
     since = cursor.get("last_checked")
     if not since:

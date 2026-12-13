@@ -883,8 +883,15 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
 
     async def _launch(self, spec: WorkSpec) -> LaunchHandle:
         from .backends.base import SessionAdmissionCancelled, SessionAdmissionError
+
+        def refused(reason: str) -> SessionAdmissionError:
+            error = SessionAdmissionError(uncertain=False)
+            error.quiescent = True
+            error.args = (reason,)
+            return error
+
         if spec.session_request is None:
-            raise ComputeLaunchError("daemon compute requires a typed session request")
+            raise refused("daemon compute requires a typed session request")
         if (checkout := spec.pr_remediation_checkout) is not None:
             from .execution_policy import OPENCODE_LEAF
 
@@ -892,46 +899,52 @@ class OpenCodeDaemonComputeBackend(BuilderLeaseCompute):
                     or spec.execution != OPENCODE_LEAF or spec.factory_credential_settings
                     or (spec.local_checkout, spec.issue_id, spec.attempt, spec.base_ref, spec.branch)
                     != (checkout.path, checkout.issue_id, checkout.attempt, checkout.local_base, checkout.branch)):
-                raise ComputeLaunchError("PR remediation spec does not match its exact leaf checkout")
+                raise refused("PR remediation spec does not match its exact leaf checkout")
             try:
                 await asyncio.to_thread(checkout.verify, projection=spec.pr_remediation_projection)
             except (OSError, RuntimeError, ValueError) as exc:
-                raise ComputeLaunchError(f"PR remediation checkout refused before model launch: {exc}") from exc
+                raise refused(f"PR remediation checkout refused before model launch: {exc}") from exc
         from .worker_client import WorkerClient
         if self._bind_on_launch:
             if spec.local_checkout is None:
-                raise ComputeLaunchError("daemon compute requires a checkout")
+                raise refused("daemon compute requires a checkout")
             from .identities import get_identities
-            self._client = WorkerClient.for_path_checkout(
-                spec.local_checkout, issue_id=spec.issue_id, attempt=spec.attempt,
-                run_uid=get_identities().worklink_uid, report_home=self._report_home)
+            try:
+                self._client = WorkerClient.for_path_checkout(
+                    spec.local_checkout, issue_id=spec.issue_id, attempt=spec.attempt,
+                    run_uid=get_identities().worklink_uid, report_home=self._report_home)
+            except ValueError as exc:
+                raise refused("daemon compute checkout identity refused") from exc
             self._bind_on_launch = False
         if isinstance(self._client, WorkerClient):
             if self._client.path_checkout is not None and (
                 self._client.path_checkout != spec.local_checkout or self._client.issue_id != spec.issue_id
                 or self._client.attempt != spec.attempt
             ):
-                raise ComputeLaunchError("daemon compute checkout binding mismatch")
+                raise refused("daemon compute checkout binding mismatch")
             if self._client.checkout is not None:
                 authorization = self._client.checkout
-                authorization.verify(spec.local_checkout)
+                try:
+                    authorization.verify(spec.local_checkout)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise refused("daemon compute checkout verification refused") from exc
                 if (authorization.issue_id, authorization.attempt) != (spec.issue_id, spec.attempt):
-                    raise ComputeLaunchError("daemon compute attempt binding mismatch")
+                    raise refused("daemon compute attempt binding mismatch")
         requested = spec.backend_config.get("pass_env", ())
         if isinstance(requested, (str, bytes)) or not isinstance(requested, Sequence):
-            raise ComputeLaunchError("session pass_env must be a sequence")
+            raise refused("session pass_env must be a sequence")
         if (any(not isinstance(name, str) for name in requested) or len(set(requested)) != len(requested)
                 or any(name not in spec.env for name in requested)):
-            raise ComputeLaunchError("session pass_env requires unique present environment names")
+            raise refused("session pass_env requires unique present environment names")
         pass_env = {name: spec.env[name] for name in requested}
         if checkout is not None and _pr_admission_size(spec) > _pr_admission_wire_limit():
-            raise ComputeLaunchError("PR remediation admission exceeds the worker envelope")
+            raise refused("PR remediation admission exceeds the worker envelope")
         from .daemon_sessions import session_environment
         try:
             session_environment(pass_env, home=Path("/var/lib/mimir-worklink/session-validation"),
                                 git_settings=spec.factory_credential_settings, credentials={})
         except (ValueError, ComputeLaunchError) as exc:
-            raise ComputeLaunchError("session environment refused") from exc
+            raise refused("session environment refused") from exc
         deadline = asyncio.get_running_loop().time() + spec.timeout_s
         try:
             handle = await admit_session(self._client,

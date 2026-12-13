@@ -329,6 +329,34 @@ def test_pr_remediation_ledger_atomic_abort_and_invalid_identity(tmp_path):
     assert decoy.read_bytes() == before
 
 
+def test_pr_remediation_delivery_settlement_is_exact_and_cannot_create_an_owner(tmp_path):
+    def settle(target=7, **kwargs):
+        return ownership.admit_or_attach(
+            tmp_path, "owner/repo", target, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
+            delivery_id="provider-version", order={}, expires=int(time.time()) + 60, **kwargs,
+        )
+
+    assert settle(mode="attach_only", submission="a") == "deferred"
+    assert ownership.read_pr_ledger(tmp_path)["deliveries"] == {}
+    assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
+    assert settle(mode="no_job", submission="b", reason="clarification") == "no_job"
+    with pytest.raises(ownership.PRControlError, match="identity changed"):
+        settle(target=8, mode="no_job", submission="b", reason="clarification")
+    with pytest.raises(ownership.PRControlError, match="identity changed"):
+        settle(mode="code_change", submission="c")
+    ledger = ownership.read_pr_ledger(tmp_path)
+    assert not ledger["prs"]
+    assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 7, "provider-version") == "no_job"
+    assert ownership.pr_delivery_disposition(tmp_path, "owner/repo", 8, "provider-version") is None
+
+    assert ownership.admit_or_attach(
+        tmp_path, "owner/repo", 7, head_repo="owner/repo", head_ref="refs/heads/worklink/7",
+        delivery_id="stale-version", order={}, expires=int(time.time()) + 60,
+        submission="d", stale=True,
+    ) == "refused_stale"
+    assert ownership.read_pr_ledger(tmp_path)["prs"] == {}
+
+
 def test_pr_remediation_concurrent_sidecar_initialization(tmp_path, monkeypatch):
     directory = ownership.pr_control_directory(tmp_path)
     for path in (directory.parent.parent, directory.parent, directory):

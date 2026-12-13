@@ -66,6 +66,7 @@ from mimir_cultivate.worklink.dispatch_failures import (
     record_failure,
 )
 from mimir_cultivate.worklink.detached_dispatch import launch_detached_worklink
+from mimir_cultivate.worklink.pr_ownership import PRControlError, register_issue_waiter
 from mimir_cultivate.worklink.run_state import local_phase_lock_ids
 
 
@@ -389,6 +390,8 @@ def _dispatch(
 ) -> bool:
     log_path = state_dir / f"{item.command}-{item.issue_id}.log"
     try:
+        if item.mode == "leaf":
+            register_issue_waiter(home, item.issue_id)
         launch_detached_worklink(
             command=item.command,
             issue_id=item.issue_id,
@@ -399,7 +402,7 @@ def _dispatch(
             env_overrides={"STATE_DIR": str(state_dir)},
             popen=subprocess.Popen,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, PRControlError, subprocess.SubprocessError) as exc:
         record_failure(
             state_dir,
             issue_id=item.issue_id,

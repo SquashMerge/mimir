@@ -111,6 +111,27 @@ For each triage turn:
    PR CI remains the validation surface for anything not declared. A test
    result does not grant authority to publish.
 
+When the event supplies a **PR triage candidate ID**, use `worklink_run` with
+only `pr_remediation`. The candidate is valid in this turn and for this exact
+reviewed head; never reconstruct it from history or a cursor.
+
+- For a code change, pass `decision: "code_change"` with concise
+  `requested_changes` (up to 8 KiB). Describe the change, not shell commands
+  or test-suite selections. CI-only changes also require a current failing
+  job and a related `repo_diff(mode="base", failing_test=...)` decision.
+- To add feedback to a Worklink job already owning the PR, use
+  `decision: "attach_only"` and no other decision fields. This cannot start
+  a job. Do not wait on the owning job or try a second launch.
+- For a reply, clarification, unrelated CI, insufficient evidence, or a green
+  rerun, use the usual forge or operator route. Settle with `decision: "no_job"`
+  and `reason` of `no_change`, `clarification`, `unrelated_ci`,
+  `insufficient_evidence`, or `green_rerun`. Do not include requested changes.
+
+An enqueued poller turn is not confirmation of an order. Report only the
+disposition returned by Worklink; an unsettled candidate can be delivered again
+after the server rechecks its original feedback and head. Without a candidate,
+continue read-only triage or ask for fresh feedback; do not guess a target.
+
 Use the repository named in the PR URL or triggering event; for configured
 watches, use the matching entry in `GITHUB_REPOS`. Replace `<owner>/<repo>`
 with that repository (`owner/repo` in examples).

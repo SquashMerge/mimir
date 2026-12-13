@@ -21,6 +21,59 @@ TEST = "tests/test_factory_declaration.py"
 LEDGER = "plugins/cultivate/mimir_cultivate/defaults/skill_releases.json"
 
 
+@pytest.mark.parametrize("case", ["reference_only", "wrong_check", "wrong_run", "wrong_repo",
+                                  "wrong_head", "green_job", "green_run"])
+def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeypatch, case):
+    _, _, scope, _ = _repo_scope_and_state(tmp_path)
+    repo, oid = scope.canonical_repo, scope.observed_head_sha
+    checks = {"check_runs": [{
+        "id": 5, "head_sha": oid, "status": "completed", "conclusion": "failure",
+        "details_url": f"https://github.com/{repo}/actions/runs/2/job/3",
+    }]}
+    job = {
+        "id": 3, "run_id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure",
+        "run_url": f"https://api.github.com/repos/{repo}/actions/runs/2",
+        "check_run_url": f"https://api.github.com/repos/{repo}/check-runs/5",
+    }
+    run = {
+        "id": 2, "repository": {"full_name": repo}, "head_sha": oid,
+        "status": "completed", "conclusion": "failure",
+    }
+    if case == "wrong_check":
+        job["check_run_url"] = f"https://api.github.com/repos/{repo}/check-runs/4"
+    elif case == "wrong_run":
+        job["run_id"] = 7
+    elif case == "wrong_repo":
+        run["repository"] = {"full_name": "other/repo"}
+    elif case == "wrong_head":
+        run["head_sha"] = "c" * 40
+    elif case == "green_job":
+        job["conclusion"] = "success"
+    elif case == "green_run":
+        run["conclusion"] = "success"
+    client = forge.GitHubForgeClient(token="fixture")
+    records = {
+        f"/repos/{repo}/commits/{oid}/check-runs?per_page=100": checks,
+        f"/repos/{repo}/actions/jobs/3": job,
+        f"/repos/{repo}/actions/runs/2": run,
+    }
+    monkeypatch.setattr(client, "_request", lambda _, endpoint, **kwargs: records[endpoint])
+    calls = []
+
+    def capture(repo, job_id, **_):
+        calls.append((repo, job_id))
+        return b"", "log no longer available"
+
+    monkeypatch.setattr(forge, "capture_job_log", capture)
+    [evidence] = client.remediation_ci_evidence(scope)
+    assert (evidence.repo_slug, evidence.head_oid, evidence.check_id, evidence.run_id, evidence.job_id) == (
+        repo, oid, 5, 2, 3,
+    )
+    assert evidence.availability == ("reference_only" if case == "reference_only" else "unavailable")
+    assert evidence.log_text is None and not evidence.excerpt
+    assert calls == ([(repo, 3)] if case == "reference_only" else [])
+
+
 def classify(state, *, paths=(), inputs=(), auth=None):
     with policy_scope(load_plugins(enable="cultivate").policy):
         result = repository.RepoGitTools(state, auth_context=auth).execute(

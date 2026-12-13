@@ -142,7 +142,7 @@ def _skipped(events):
     "pr_ci_failure", "pr_mergeability_conflicting", "pr_mergeability_rebase", "pr_changes_requested_stale",
 ])
 @pytest.mark.parametrize("owner", ["none", "self", "assigned"])
-def test_only_owned_or_handed_prs_get_maintenance_turns(tick, monkeypatch, event, owner):
+def test_pr_remediation_framework_turns_require_same_repo_bot_author(tick, monkeypatch, event, owner):
     if owner == "self":
         tick.pr["user"]["login"] = "bot"
     elif owner == "assigned":
@@ -156,12 +156,13 @@ def test_only_owned_or_handed_prs_get_maintenance_turns(tick, monkeypatch, event
     else:
         tick.feedback("pr_review", "", state="CHANGES_REQUESTED", at=AFTER)
     events = tick.tick(monkeypatch)
-    if owner == "none":
+    if owner != "self":
         assert not _turns(events, event)
         assert _skipped(events)[event] == 1
     else:
-        [prompt] = _turns(events, event)
-        assert "push" in prompt
+        [emitted] = [item for item in events if item.get("event_type") == event and "prompt" in item]
+        assert emitted["pr_remediation_review"] is True
+        assert "exact-head, review-only triage" in emitted["prompt"]
         assert not _skipped(events)
 
 
@@ -173,9 +174,12 @@ def test_assignment_requires_current_bot_assignment_by_a_collaborator(tick, monk
         tick.assignment()
     if case == "removed":
         # Visit once while assigned, then revoke the assignment on the live PR.
+        tick.feedback("issue_comment", "Please fix app.py", at=AFTER)
         tick.red()
-        assert _turns(tick.tick(monkeypatch), "pr_ci_failure")
+        [feedback] = [item for item in tick.tick(monkeypatch) if item.get("event_type") == "issue_comment"]
+        assert feedback["pr_remediation_review"] is True
         tick.now = "2026-12-09T12:00:00Z"
+        tick.items = {}
         tick.red(FOLLOWUP)
         tick.pr["assignees"] = []
     elif case == "unassigned_event":
@@ -272,7 +276,13 @@ def test_handoff_starts_at_request_and_mentions_survive_ticks(tick, monkeypatch,
     tick.now = "2026-12-09T12:00:00Z"
     tick.items = {}
     tick.red(FOLLOWUP)
-    assert _turns(tick.tick(monkeypatch), "pr_ci_failure")
+    tick.feedback("pr_review_comment", "Please fix app.py", at=FOLLOWUP)
+    events = tick.tick(monkeypatch)
+    assert not _turns(events, "pr_ci_failure")
+    [feedback] = [item for item in events if item.get("event_type") == "pr_review_comment"]
+    assert feedback["pr_remediation_review"] is True
+    if handoff == "mention":
+        assert poller._load_cursor()["pr_remediation_handoffs"][REPO]["42"]["login"] == "bot"
 
 
 def test_a_mention_for_another_bot_does_not_authorize_repairs(tick, monkeypatch):
@@ -313,7 +323,8 @@ def test_a_discussion_reply_on_an_assigned_pr_is_still_a_reply(tick, monkeypatch
     tick.assignment()
     tick.feedback("pr_review_comment", "What did you think of this approach?", at=AFTER)
     [prompt] = _turns(tick.tick(monkeypatch), "pr_review_comment")
-    _assert_review_only(prompt)
+    assert "exact-head, review-only triage" in prompt
+    assert "Acknowledgement or silence is enough for feedback that needs no change" in prompt
 
 
 def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_title(tick, monkeypatch):
@@ -326,7 +337,7 @@ def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_tit
     [prompt] = _turns(events, "issue_comment")
     assert "exact-head, review-only triage" in prompt
     assert tick.pr["title"] not in prompt
-    assert _turns(events, "pr_ci_failure")
+    assert not _turns(events, "pr_ci_failure")
     assert not _turns(events, "pr_opened")
 
 
@@ -374,6 +385,7 @@ def test_worklink_ownership_requires_exact_publication(tick, monkeypatch, mismat
     evidence = tick.home / "state/worklink/evidence/100-1.json"
     evidence.parent.mkdir(parents=True)
     evidence.write_text(json.dumps(publication))
+    assert poller._RemediationOwnership(REPO, "bot", "token", None).owns(tick.pr) is (mismatch is None)
     tick.red()
     events = tick.tick(monkeypatch)
-    assert bool(_turns(events, "pr_ci_failure")) is (mismatch is None)
+    assert not _turns(events, "pr_ci_failure")

@@ -28,7 +28,8 @@ from mimir.plugins.registry import TrustedScopeConstructors
 if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
-    from mimir.pollers import GithubPRHandoff
+    from mimir.pollers import GithubPRHandoff, GithubPRReviewBinding
+    from .worklink.compute import PRRemediationCILimit
 
 
 class RepoPRScopeProvenance(StrEnum):
@@ -150,6 +151,8 @@ class RepoReviewState:
     """Immutable PR authority plus typed checkout-lease and execution evidence."""
 
     action_scope: RepoPRActionScope
+    dispatch_binding: GithubPRReviewBinding | None = field(default=None, repr=False, compare=False)
+    ci_remediation_limit: PRRemediationCILimit | None = field(default=None, init=False, repr=False, compare=False)
     checkout_recovery_notices: list[dict[str, str]] = field(
         default_factory=list, init=False, repr=False, compare=False,
     )
@@ -1053,6 +1056,29 @@ def _spawn_target(_name: str, arguments: dict, _context: object) -> tuple[str | 
 def _worklink_target(_name: str, _arguments: dict, _context: object) -> tuple[str | None, ...]:
     target = os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
     return (str(target) if target else None,)
+
+
+def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path) -> RepoReviewState | None:
+    from mimir.access_control import get_trusted_service_from_auth_context, _turn_has_untrusted_active_ingest
+    from mimir.pollers import github_pr_review_issuer
+
+    if (not github_pr_review_issuer(get_trusted_service_from_auth_context(context))
+            or getattr(context, "trigger", None) != "poller"
+            or _turn_has_untrusted_active_ingest(context, None)):
+        return None
+    registry = getattr(context, "repo_pr_scope_registry", None)
+    if not isinstance(registry, RepoPRScopeRegistry):
+        return None
+    (target,) = _worklink_target("worklink_run", {}, context)
+    for state in registry.review_states:
+        binding, scope = state.dispatch_binding, state.action_scope
+        if (binding is not None and binding.candidate_id == candidate_id and binding.delivery_id
+                and binding.expires_at is not None and binding.expires_at > time.time()
+                and scope.pinned_review and not state.pinned_checkout_refused and target
+                and Path(binding.home).resolve() == home.resolve()
+                and Path(target).resolve(strict=True) == Path(scope.canonical_root)):
+            return state
+    return None
 
 
 def _repo_pr_target(tool_name: str, arguments: dict, context: object) -> tuple[str | None, ...]:
