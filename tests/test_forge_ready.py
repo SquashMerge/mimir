@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import fields, replace
 
 import pytest
@@ -11,9 +12,10 @@ from langchain_core.tools import ToolException
 pytest.importorskip("mimir_cultivate")
 
 from mimir_cultivate import forge
-from mimir_cultivate.policy import RepoPRAction, issue_repo_scope
+from mimir_cultivate.policy import RepoPRAction, RepoPRScopeRegistry, issue_repo_scope
 from tests.test_forge_tools import (
-    FakeForge, _configure_live_review, _runtime, _scope, selected_forge_policy,
+    FakeForge, _bind_local_origin, _configure_live_review, _gate_call, _runtime, _scope,
+    selected_forge_policy,
 )
 import mimir.access_control as access_control
 
@@ -54,10 +56,14 @@ def ready_rig(monkeypatch):
     def request(method, endpoint, **kwargs):
         calls.append((method, endpoint, kwargs))
         if method == "POST":
-            return evidence["result"] if endpoint == "/graphql" else {}
+            if endpoint == "/graphql":
+                return evidence["result"]
+            if endpoint.endswith("/comments"):
+                return {"id": 1, "user": live["user"], "body": kwargs["body"]["body"]}
+            return {}
         if "/check-runs" in endpoint:
             return copy.deepcopy(evidence["checks"])
-        if "/status?" in endpoint:
+        if endpoint.endswith("/status") or "/status?" in endpoint:
             return copy.deepcopy(evidence["statuses"])
         if "/reviews?" in endpoint:
             return copy.deepcopy(evidence["reviews"])
@@ -126,6 +132,149 @@ def test_mark_ready_refuses_ci_not_green_at_head(ready_rig, kind):
             evidence["statuses"] = {"total_count": False, "statuses": []}
     with pytest.raises(forge.ForgeError, match="ci_not_green_at_head"):
         client.mark_pull_request_ready(scope)
+    assert not _posts(calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_result", ["ci_refusal", "pr_content_error", "unknown_read"])
+async def test_mark_ready_refusal_provenance_preserves_same_turn_comment(
+    ready_rig, tmp_path, monkeypatch, first_result,
+):
+    from mimir.plugins.core import selected_policy_registry
+    from tests.test_repo_tools import _repo_scope_and_state
+
+    _scope_fixture, client, evidence, calls = ready_rig
+    _, _, scope, state = _repo_scope_and_state(tmp_path, pull_request_author="mimir-bot")
+    _bind_local_origin(monkeypatch, scope)
+    monkeypatch.setenv("GITHUB_REPOS", scope.canonical_repo)
+    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(state.checkout_lease.lease_root))
+    policy = selected_policy_registry()
+
+    context = replace(
+        _runtime(scope).context,
+        principal=scope.principal, canonical_principal=scope.principal,
+        repo_review_state=state, repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+        scoped_pr_grants=access_control.ScopedPRGrants(
+            scope.principal, (scope,), protocols=policy.scoped_actions,
+            _issuer=access_control._SCOPED_PR_ISSUER,
+        ),
+    )
+    token = access_control.consume_scoped_pr_checkout(context, scope, "cultivate")
+    assert access_control.observe_scoped_pr_checkout(
+        context, scope, state, token, "cultivate", policy.scoped_actions["cultivate"],
+    )
+    evidence["live"]["user"]["login"] = scope.principal
+    evidence["live"]["head"]["sha"] = scope.observed_head_sha
+    evidence["checks"]["check_runs"][0].update(
+        name="untrusted CI check name", conclusion="failure",
+    )
+    fixed_error = "pr_mark_ready refused: ci_not_green_at_head; next ordinary PR event retries live CI"
+    error_text = fixed_error
+    first_tool = forge.pr_mark_ready
+    if first_result == "pr_content_error":
+        error_text += "\nUntrusted pull-request description"
+
+        def fail_ready(*args, **kwargs):
+            raise forge.ForgeError(error_text)
+
+        monkeypatch.setattr(client, "mark_pull_request_ready", fail_ready)
+    elif first_result == "unknown_read":
+        first_tool = forge.pr_comments
+        error_text = "Could not read the comment thread: unverified comment text"
+
+        def fail_read(scope):
+            raise forge.ForgeError(error_text)
+
+        monkeypatch.setattr(client, "author_is_trusted", lambda *_: None)
+        monkeypatch.setattr(client, "list_comments", fail_read)
+
+    arguments = {"repository": scope.canonical_repo, "pull_request": scope.pr_number}
+    refusal = await _gate_call(policy, context, first_tool, arguments)
+    assert refusal.status == "error"
+    assert refusal.content == error_text
+    assert not _posts(calls)
+
+    comment = {**arguments, "body": "Remediation summary"}
+    if first_result == "ci_refusal":
+        assert not context.ifc_state.current(context.ifc_labels).sources
+        posted = await _gate_call(policy, context, forge.pr_comment, comment)
+        assert posted.status == "success", posted.content
+        assert json.loads(posted.content)["body"] == comment["body"]
+        post, = _posts(calls)
+        assert post[1] == f"/repos/{scope.canonical_repo}/issues/{scope.pr_number}/comments"
+    else:
+        assert context.ifc_state.has_untrusted_active_ingest()
+        blocked = access_control.ToolRegistry().authorize_tool(
+            "pr_comment", context, arguments=comment, enforce=True, policy=policy,
+        )
+        assert not blocked.allowed
+        assert blocked.reason == "write_blocked_by_untrusted_ingest"
+        assert (await _gate_call(policy, context, forge.pr_comment, comment)).status == "error"
+        assert not _posts(calls)
+
+
+@pytest.mark.parametrize("tool,args,reason", [
+    (forge.pr_mark_ready, {}, "pr_mark_ready refused: pr_not_open"),
+    (forge.pr_comment, {"body": ""}, "body must be non-empty text"),
+    (forge.pr_inline_review_comment, {"body": "Comment", "path": "src//app.py", "line": 1},
+     "invalid repository path"),
+    (forge.pr_submit_review, {"verdict": forge.ReviewVerdict.APPROVE, "body": "LGTM"},
+     "no CI checks or commit statuses exist on this head"),
+    (forge.pr_edit_body, {"body": "Too short"}, "new body is under 50%"),
+    (forge.pr_rerequest_review, {"reviewer": "invalid login"}, "reviewer must be"),
+])
+def test_fixed_forge_write_refusals_publish_exact_text(ready_rig, tool, args, reason):
+    scope, _client, evidence, calls = ready_rig
+    evidence["live"]["body"] = "Existing description" * 10
+    if tool is forge.pr_mark_ready:
+        evidence["live"]["state"] = "closed"
+    if tool is forge.pr_submit_review:
+        evidence["checks"] = {"total_count": 0, "check_runs": []}
+    capture = access_control.begin_protected_result_capture()
+    try:
+        with pytest.raises(ToolException, match=reason) as refusal:
+            tool.func(scope.canonical_repo, scope.pr_number, **args, runtime=_runtime(scope))
+    finally:
+        provenance = access_control.end_protected_result_capture(capture)
+    assert provenance == access_control.ProtectedResultProvenance((), str(refusal.value))
+    assert not _posts(calls)
+
+
+def test_pr_comment_http_refusal_attests_only_the_controller_text(ready_rig, monkeypatch):
+    from tests.test_forge_github import Response, Session
+
+    scope, _client, _evidence, _calls = ready_rig
+    session = Session([Response({"message": "untrusted PR comment from GitHub"}, status=422)])
+    client = forge.GitHubForgeClient(token="fixture-token", session=session)
+    monkeypatch.setattr(client, "_confirm_effect_identity", lambda _: None)
+    monkeypatch.setattr(forge, "_default_client", client)
+    capture = access_control.begin_protected_result_capture()
+    try:
+        with pytest.raises(ToolException) as refusal:
+            forge.pr_comment.func(
+                scope.canonical_repo, scope.pr_number, "Remediation summary", runtime=_runtime(scope),
+            )
+    finally:
+        provenance = access_control.end_protected_result_capture(capture)
+    assert str(refusal.value) == "operation rejected"
+    assert provenance == access_control.ProtectedResultProvenance((), str(refusal.value))
+    assert [method for method, *_ in session.calls] == ["POST"]
+
+
+def test_approval_refusal_with_ci_content_does_not_publish_content_free_provenance(ready_rig):
+    scope, _client, evidence, calls = ready_rig
+    evidence["checks"]["check_runs"][0].update(name="forge-supplied text", conclusion="failure")
+    capture = access_control.begin_protected_result_capture()
+    try:
+        with pytest.raises(ToolException, match="forge-supplied text"):
+            forge.pr_submit_review.func(
+                scope.canonical_repo, scope.pr_number, forge.ReviewVerdict.APPROVE, "LGTM",
+                runtime=_runtime(scope),
+            )
+    finally:
+        provenance = access_control.end_protected_result_capture(capture)
+    assert provenance is None
     assert not _posts(calls)
 
 

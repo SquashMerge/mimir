@@ -1587,6 +1587,52 @@ async def test_author_provenance_cannot_clear_unknown_or_failed_results(monkeypa
         set_forge_client(None)
 
 
+@pytest.mark.parametrize("form", ["raised", "message", "prefixed_message"])
+@pytest.mark.parametrize("case", [
+    "exact", "extra_content", "unpublished", "with_source", "not_failed", "not_error",
+    "empty_attestation",
+])
+def test_forge_content_free_provenance_matches_only_exact_failed_result(form, case):
+    from langchain_core.tools import ToolException
+    from mimir.plugins.core import selected_policy_registry
+
+    scope = _scope(RepoPRAction.PR_COMMENT)
+    context = _runtime(scope).context
+    fixed = "None" if case == "empty_attestation" else "operation forbidden"
+    content = fixed + "\nUntrusted PR content" if case == "extra_content" else fixed
+    if form == "raised":
+        result = RuntimeError(content) if case == "not_error" else ToolException(content)
+    else:
+        result = ToolMessage(
+            content=f"Error: {content}" if form == "prefixed_message" else content,
+            status="success" if case == "not_error" else "error", tool_call_id="comment",
+        )
+    sources = ()
+    if case == "with_source":
+        sources = (access_control.protected_result_source(
+            context, principal="outside", domain="repository", resource_id="different PR",
+            bridge_instance="forge",
+        ),)
+    provenance = (
+        None if case == "unpublished" else access_control.ProtectedResultProvenance(
+            sources, None if case == "empty_attestation" else fixed,
+        )
+    )
+    labels = access_control.classify_protected_result(
+        "pr_comment", {"repository": scope.canonical_repo, "pull_request": scope.pr_number},
+        context, access_control.ToolAuthorization(
+            tool_name="pr_comment", decision="resource_scoped", allowed=True,
+            repo_pr_action_scope=scope, policy=selected_policy_registry(),
+        ),
+        result=result, provenance=provenance, failed=case != "not_failed",
+    )
+    if case == "exact":
+        assert labels is None
+    else:
+        assert labels is not None and labels.has_untrusted_active_ingest
+        assert labels.sources[0].resource_id == f"owner/repo#pull/17@{scope.observed_head_sha}"
+
+
 def test_repository_author_cache_is_repo_scoped_and_concurrent():
     from concurrent.futures import ThreadPoolExecutor
     from mimir.models import RepositoryAuthorTrustCache
