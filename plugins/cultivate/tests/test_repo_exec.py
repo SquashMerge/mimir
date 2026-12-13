@@ -2321,8 +2321,9 @@ async def test_repo_exec_admission_refuses_without_shared_lease_receipt(monkeypa
 
 
 @pytest.mark.parametrize("denied", ["outside", "git_directory"])
+@pytest.mark.parametrize("cache_env", ["SCCACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"])
 def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writes(
-    tmp_path, real_landlock, denied,
+    tmp_path, real_landlock, denied, cache_env,
 ):
     import sys
     root, home, cache = (tmp_path / name for name in ("lease", "home", "cache"))
@@ -2331,16 +2332,21 @@ def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writ
     (root / ".git").mkdir(mode=0o700)
     outside = tmp_path / "outside"
     outside.write_text("unchanged")
+    (cache / "preexisting").write_text("cached")
     code = """
 import ctypes, os, socket, sys
 from pathlib import Path
+from mimir_cultivate.worklink.backends import opencode
 from mimir_cultivate.worklink.format_worker import restrict_pr_execution
 root, home, cache, outside = map(Path, sys.argv[1:5])
+# Relocate the deployment mount for this unprivileged fixture.
+opencode.PLAYWRIGHT_CACHE_DIR = str(cache)
 assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-restrict_pr_execution(fd, home, {"SCCACHE_DIR": str(cache)})
+restrict_pr_execution(fd, home, {sys.argv[6]: str(cache)})
 (root / 'generated').write_text('generated')
 (home / 'cache').write_text('cache')
+assert (cache / 'preexisting').read_text() == 'cached'
 (cache / 'object').write_text('object')
 socket.socket(socket.AF_INET).close()
 socket.socket(socket.AF_UNIX).close()
@@ -2355,7 +2361,7 @@ else:
     raise AssertionError('project execution escaped write confinement')
 """
     result = subprocess.run(
-        [sys.executable, "-c", code, str(root), str(home), str(cache), str(outside), denied],
+        [sys.executable, "-c", code, str(root), str(home), str(cache), str(outside), denied, cache_env],
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
