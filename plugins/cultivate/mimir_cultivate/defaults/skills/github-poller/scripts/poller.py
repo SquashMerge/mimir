@@ -897,12 +897,17 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Done when: the scoped tests pass and the authorized repair is published with "
-    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
-    "Commit before queuing tests: the next checkout archives and resets uncommitted work. A completed "
+    "Publish the authorized repair with `repo_commit` and `repo_push`. "
+    "Commit before queuing tests: the next checkout archives and resets uncommitted work. "
+    "Configured scoped tests must pass before pushing. A completed "
     "run with observed test counts and nonempty `failed_tests` blocks publication. "
-    "Report incomplete full-suite evidence. PR CI is the full-suite gate at the published head "
-    "once scoped tests pass. Use `pr_rerequest_review` if granted, or report the need."
+    "A configured suite that failed at the repair still blocks publication. "
+    "If `test_suite_unavailable` is the only missing evidence, publish when all configured "
+    "runs passed and publication guards hold. Post `repo_push`'s `publication_comment` with "
+    "`pr_comment`: report the head, local passes, and CI-only lanes (not run locally, no suite). "
+    "Report incomplete full-suite evidence. PR CI is the full-suite gate at the published head. "
+    "For CI-only lanes, wait for green hosted CI at that head before marking ready or using "
+    "`pr_rerequest_review` if granted; otherwise report the need."
 )
 
 _MERGE_FIRST_GUIDANCE = (

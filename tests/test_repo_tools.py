@@ -322,7 +322,7 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
         else:
             assert "completed failing full-suite run with counts observed and failed_tests non-empty" in guidance
     elif decision == "eligible":
-        assert "Scoped tests must pass before pushing" in guidance
+        assert "Configured scoped tests must pass before pushing" in guidance
     else:
         assert "does not authorize publication" in guidance
         assert "commit, push" not in guidance
@@ -4240,6 +4240,7 @@ async def test_project_suite_selection_and_snapshot_argv(
     (None, ("test_example.py", "tracked.txt"), False),
     (None, ("tracked.txt",), False),
     ("unknown", (), False),
+    ("not a lane", (), False),
     (None, ("test_example.py",), True),
 ])
 async def test_project_suite_selection_refuses_without_execution(
@@ -4263,7 +4264,9 @@ async def test_project_suite_selection_refuses_without_execution(
 
     with pytest.raises(ProjectTestRefusal) as error:
         await RepoProjectTests(state, checkout_factory=forbidden).execute(selectors, suite=suite)
-    assert error.value.code == "test_suite_selection_refused"
+    assert error.value.code == (
+        "test_suite_unavailable" if suite == "unknown" else "test_suite_selection_refused"
+    )
     assert "python, frontend" in str(error.value)
 
 
