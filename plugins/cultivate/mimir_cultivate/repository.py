@@ -10269,7 +10269,7 @@ async def _queue_repo_test_locked(
     selectors: tuple[str, ...], suite: str | None,
 ) -> dict[str, Any]:
     from mimir._context import get_current_turn, is_same_turn_auth_carrier
-    from .forge import _client, _live_pr_head, pr_trust_verdict
+    from .forge import _client, _live_pr_head, _pinned_review_result_refusal
 
     retained = isinstance(state, RetainedFactoryScope)
     scope = state if retained else state.action_scope
@@ -10384,12 +10384,8 @@ async def _queue_repo_test_locked(
             if (metadata is None or (metadata.st_dev, metadata.st_ino) != snapshot_identity
                     or prepared.tested_head != head or head != observed_head):
                 return {"ok": False, "stale": True, "evidence": False, "message": "stale: snapshot unavailable"}
-            client = _client(scope)
-            if await asyncio.to_thread(pr_trust_verdict, auth, scope, client) is not True:
-                invalidate_pinned_review(auth, scope)
-                live_head = await asyncio.to_thread(_live_pr_head, client, scope)
-                reason = ("head moved" if live_head is not None and live_head != observed_head
-                          else "review authority revoked or unavailable")
+            reason = await asyncio.to_thread(_pinned_review_result_refusal, auth, scope, _client(scope))
+            if reason is not None:
                 return {"ok": False, "stale": True, "evidence": False,
                         "message": f"stale: {reason}"}
             job.labels = job.labels.with_source(source)

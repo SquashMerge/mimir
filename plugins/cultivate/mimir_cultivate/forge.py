@@ -3347,6 +3347,33 @@ def _live_pr_head(client: Any, scope: RepoPRActionScope) -> str | None:
     return head if getattr(identity, "number", None) == scope.pr_number and isinstance(head, str) else None
 
 
+def _pinned_review_result_refusal(
+    context: AuthContext, scope: RepoPRActionScope, client: ForgeClient,
+) -> str | None:
+    """Require an exact open PR observation after the live authority checks."""
+    from .repository import invalidate_pinned_review
+
+    if pr_trust_verdict(context, scope, client) is True:
+        token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
+        observed = _read_live_remediation_pr(scope.canonical_repo, scope.pr_number, token)
+        head = observed[0].head if observed is not None else None
+        if (
+            scope.pull_request_author is not None
+            and head == GithubPRHead(
+                scope.canonical_repo, scope.pr_number, scope.pull_request_author,
+                scope.head_repo, scope.head_ref, scope.observed_head_sha,
+            )
+            and (scope.pr_handoff is None or scope.pr_handoff.expires_at > _clock.time())
+        ):
+            return None
+        live_head = head.head_sha if head is not None else None
+    else:
+        live_head = _live_pr_head(client, scope)
+    invalidate_pinned_review(context, scope)
+    return ("head moved" if live_head is not None and live_head != scope.observed_head_sha
+            else "review authority revoked or unavailable")
+
+
 def _refuse_pr_content(tool: str, verdict: bool | None, who: str = "latest contributor") -> NoReturn:
     """Content-free refusal: nothing was fetched, so the turn stays clean."""
     from mimir.pollers import bounded_github_author_cause, github_author_trust_cause

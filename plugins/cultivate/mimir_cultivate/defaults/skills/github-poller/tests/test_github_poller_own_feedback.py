@@ -628,7 +628,8 @@ def fork_review(monkeypatch, tmp_path):
         pr=pr, now=time.time() - 600,
         head=scope.observed_head_sha, alternate=scope.observed_base_sha,
         records={}, timeline=[], collaborators={"collaborator", "assigner"},
-        sample_latency=0, samples_available=True, after_files=None, after_checks=None, checks=[],
+        sample_latency=0, samples_available=True, pr_available=True,
+        after_collaborator=None, after_files=None, after_checks=None, checks=[],
         unavailable=set(), compare_status=200, compare_file_count=1,
         patch="@@ -1 +1 @@\n-base\n+reviewed exact content\n",
         home=home, persist=home / "state" / "pollers" / "github-activity",
@@ -645,7 +646,7 @@ def fork_review(monkeypatch, tmp_path):
             api.now += api.sample_latency
             return (200, [pr]) if api.samples_available else (503, None)
         if endpoint == f"repos/{REPO}/pulls/372":
-            return 200, pr
+            return (200, pr) if api.pr_available else (503, None)
         if endpoint == f"repos/{REPO}/git/ref/heads/main":
             return 200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": pr["base"]["sha"]}}
         if endpoint.startswith(f"repos/{REPO}/commits/") and "/check-runs?" in endpoint:
@@ -660,7 +661,10 @@ def fork_review(monkeypatch, tmp_path):
             login = endpoint.rsplit("/", 1)[-1]
             if login in api.unavailable:
                 return 503, None
-            return (204, None) if login in api.collaborators else (404, None)
+            status = 204 if login in api.collaborators else 404
+            if api.after_collaborator is not None:
+                api.after_collaborator(login)
+            return status, None
         if endpoint.startswith("orgs/owner/memberships/"):
             return 404, None
         if endpoint == f"repos/{REPO}/compare/{api.alternate}...{api.head}":
@@ -1414,6 +1418,9 @@ async def test_pr_remediation_review_tracker_read_does_not_publish_git_provenanc
     ("repo_test", "moved"),
     ("repo_test", "revoked"),
     ("repo_test", "moved_during_cleanup"),
+    ("repo_test", "moved_during_authority"),
+    ("repo_test", "closed_during_authority"),
+    ("repo_test", "closing_read_unavailable"),
     ("repo_test", "background_failed"),
 ])
 async def test_pr_remediation_review_disposes_execution_snapshot(
@@ -1557,6 +1564,22 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
             api.pr["head"]["sha"] = api.alternate
         elif outcome == "revoked":
             api.collaborators.remove("collaborator")
+        changes_during_authority = outcome in {
+            "moved_during_authority", "closed_during_authority", "closing_read_unavailable",
+        }
+        if changes_during_authority:
+            def change_during_authority(login):
+                assert login == "collaborator" and closed == [snapshot] and not snapshot.exists()
+                assert api.pr["head"]["sha"] == api.head and api.pr["state"] == "open"
+                if outcome == "moved_during_authority":
+                    api.pr["head"]["sha"] = api.alternate
+                elif outcome == "closed_during_authority":
+                    api.pr["state"] = "closed"
+                else:
+                    api.pr_available = False
+                api.after_collaborator = None
+
+            api.after_collaborator = change_during_authority
         start.set()
         await asyncio.wait_for(job.task, timeout=10)
         [completion] = deliver
@@ -1590,9 +1613,12 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
             else:
                 assert observed["stderr"] == ""
         else:
-            reason = "review authority revoked or unavailable" if outcome == "revoked" else "head moved"
+            reason = "head moved" if outcome.startswith("moved") else "review authority revoked or unavailable"
             assert observed == {"ok": False, "stale": True, "evidence": False, "message": f"stale: {reason}"}
             assert completion.ifc_labels == inherited_labels
+            if changes_during_authority:
+                assert api.after_collaborator is None
+                assert api.calls[-2:] == [f"repos/{REPO}/collaborators/collaborator", f"repos/{REPO}/pulls/372"]
         [launched] = launches
         assert launched.path == snapshot and closed == [snapshot] and not snapshot.exists()
         assert len(job.record["workers"]) == 1 and registry.pending_for_scope(REPO, 372) is None
