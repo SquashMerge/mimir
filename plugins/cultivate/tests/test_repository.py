@@ -5335,6 +5335,53 @@ async def test_repo_test_playwright_cache_reaches_browser_leg(tmp_path, monkeypa
     assert seen == [path if configured else None]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [None, "matching", "RUSTUP_HOME", "CARGO_HOME", "unset"])
+async def test_repo_test_verify_uses_deployment_rust_homes(tmp_path, monkeypatch, override):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    project = state.checkout_lease.path
+    verify = project / "tools/verify"
+    verify.parent.mkdir()
+    verify.write_text('#!/bin/sh\nprintf "%s|%s\\n" "$RUSTUP_HOME" "$CARGO_HOME"\n')
+    verify.chmod(0o755)
+    leg = {"name": "verify", "command": "./tools/verify"}
+    if override == "unset":
+        leg["command"] = "env -u RUSTUP_HOME ./tools/verify"
+    elif override == "matching":
+        leg["env"] = {"RUSTUP_HOME": "/opt/rustup", "CARGO_HOME": "/var/cache/mimir-cargo"}
+    elif override:
+        leg["env"] = {override: "/alternate-toolchain"}
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=[
+        {"name": "rust", "default": True, "legs": [leg]},
+    ])
+    (home / "worklink.yaml").write_text(
+        "backends:\n  opencode:\n    test_env:\n"
+        "      RUSTUP_HOME: /opt/rustup\n      CARGO_HOME: /var/cache/mimir-cargo\n",
+    )
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    seen = []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        seen.append(dict(environment))
+        process = subprocess.run(argv, cwd=capability.path, env=environment, capture_output=True, check=False)
+        return CollectedExecutionResult(process.returncode, process.stdout, process.stderr,
+                                        False, False, 0, 0)
+
+    tests = repository.RepoProjectTests(state, runner=runner, checkout_factory=_test_checkout_factory)
+    if override in {"RUSTUP_HOME", "CARGO_HOME", "unset"}:
+        with pytest.raises(repository.ProjectTestRefusal, match=r"cannot (override|unset) deployment"):
+            await tests.execute()
+        assert not seen
+    else:
+        result = await tests.execute()
+        assert result.ok and result.stdout == "/opt/rustup|/var/cache/mimir-cargo\n"
+        assert len(seen) == 1 and "HOME" not in seen[0]  # Assigned by the executor.
+
+
 @pytest.mark.parametrize("name,path", [
     ("PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright"),
     ("PLAYWRIGHT_BROWSERS_PATH", "/another/cache"),

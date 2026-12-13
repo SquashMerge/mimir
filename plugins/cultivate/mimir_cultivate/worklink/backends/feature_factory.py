@@ -16,6 +16,7 @@ import unicodedata
 from typing import Any, Callable, ClassVar, Mapping, Sequence
 
 from ..compute import ComputeResult, WorkSpec
+from ..rust_environment import deployment_rust_homes
 from .base import Caps, CheckoutShape, RawResult, SessionRequest, WorkOrder
 
 
@@ -835,6 +836,7 @@ class FeatureFactoryBackend:
     runner: Runner = field(default=subprocess.run, compare=False, repr=False)
     host: str = "opencode"
     model: str | None = None
+    test_env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or self.host not in {"opencode", "claude_code"}:
@@ -903,7 +905,9 @@ class FeatureFactoryBackend:
                 raise FactoryContractError("factory work item JSON is malformed") from exc
             if not isinstance(work_item, dict) or work_item.get("run_id") != run_id:
                 raise FactoryContractError("factory work item run_id does not match the launch run_id")
-        environment = {"MIMIR_WORK_ITEM_JSON": work_item_json} if work_item_json is not None else {}
+        environment = deployment_rust_homes(self.test_env)
+        if work_item_json is not None:
+            environment["MIMIR_WORK_ITEM_JSON"] = work_item_json
         return WorkSpec(
             issue_id=order.issue_id,
             attempt=attempt,
