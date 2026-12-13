@@ -1393,13 +1393,12 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
     if not (pinned_issuer and event.source == "poller" and type(bindings) is tuple
             and all(type(binding) is GithubPRReviewBinding for binding in bindings)):
         bindings = ()
-    recipient = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
 
     by_target: dict[tuple[str, int], Any] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
-        if pinned_issuer and github_pr_review_candidate(item, recipient):
+        if pinned_issuer and github_pr_review_candidate(item):
             matched = [
                 binding for binding in bindings
                 if binding.head.repo == str(item.get("repo")).lower()
@@ -1426,6 +1425,10 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
             # A subprocess flag is a request to verify, never another route
             # into the legacy write resolver (including for other issuers).
             continue
+        if pinned_issuer and item.get("event_type") not in (
+            "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
+        ):
+            continue  # This issuer has no route to legacy write scopes.
         if item.get("event_type") in {
             "pr_changes_requested_stale", "pr_ci_failure",
             "pr_mergeability_rebase", "pr_mergeability_conflicting",
@@ -15085,20 +15088,23 @@ def create_auth_context(
         cross_platform_pull=cross_platform_pull,
         _plugin_slot_policy=policy if policy is not None else selected_policy_registry(),
     )
-    from .pollers import github_pr_review_candidate, github_pr_review_issuer
+    from .pollers import github_feedback_locator, github_pr_review_candidate, github_pr_review_issuer
 
     if event.trigger == "poller" and github_pr_review_issuer(registered_service):
         items = extra.get("items")
         cache = auth.server_discovered_pr_states
-        recipient = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
         for item in items if cache is not None and isinstance(items, list) else ():
-            if not isinstance(item, dict) or not github_pr_review_candidate(item, recipient):
+            if not isinstance(item, dict) or not github_pr_review_candidate(item):
                 continue
             repo, number = item.get("repo"), item.get("number")
-            if (isinstance(repo, str) and type(number) is int and (
-                repo_pr_scope_registry is None or repo_pr_scope_registry.resolve(repo, number) is None
-            )):
-                cache.remember_refusal(repo, number, "exact PR review refused; fresh feedback or collaborator handoff required")
+            targets = [github_feedback_locator(item)]
+            if isinstance(repo, str) and type(number) is int:
+                targets.append((repo, number))
+            for target in targets:
+                if target is not None and (
+                    repo_pr_scope_registry is None or repo_pr_scope_registry.resolve(*target) is None
+                ):
+                    cache.remember_refusal(*target, "exact PR review refused; fresh feedback or collaborator handoff required")
     return auth
 
 

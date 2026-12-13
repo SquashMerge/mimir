@@ -671,6 +671,7 @@ class GithubPRReviewBinding:
     feedback_id: int | None = None
     feedback_version: str | None = None
     feedback_at: float | None = None
+    feedback_state: str | None = None
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -682,21 +683,30 @@ def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
     )
 
 
-def github_pr_review_candidate(item: dict, recipient: str) -> bool:
+def github_pr_review_candidate(item: dict) -> bool:
     kind = item.get("event_type")
     return (
         isinstance(kind, str)
-        and (kind in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES or (
-            kind in GITHUB_PR_FEEDBACK_TYPES
-            and (item.get("pr_remediation_review") is True
-                 or (bool(recipient) and (item.get("pr_author") or item.get("author")) == recipient
-                     and (
-                         item.get("state") in ("COMMENTED", "CHANGES_REQUESTED") if kind == "pr_review"
-                         else item.get("pr_state") == "open"
-                     )))
-        ))
+        and (kind in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES or kind in GITHUB_PR_FEEDBACK_TYPES)
     )
 
+
+def github_feedback_locator(item: dict) -> tuple[str, int] | None:
+    """Parse a provider locator, not the PR identity or an authorization decision."""
+    url = item.get("url")
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    match = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/([1-9][0-9]{0,18})/?",
+        parsed.path,
+    )
+    if parsed.scheme == "https" and parsed.netloc in {"github.com", "www.github.com"} and match:
+        return match[1].lower(), int(match[2])
+    return None
 
 GITHUB_AUTHOR_FAILURE_CLASSES = frozenset({
     "budget", "timeout", "transport", "malformed_payload", "unexpected_status",
@@ -895,7 +905,10 @@ def _github_content_author(
     if not isinstance(event_type, str) or not isinstance(url, str):
         return None
     parts = repo.split("/")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
     path = [urllib.parse.unquote(value) for value in parsed.path.split("/") if value]
     if len(parts) != 2 or parsed.hostname not in {"github.com", "www.github.com"}:
         return None
@@ -4029,6 +4042,7 @@ async def run_poller(
         item_labels = InformationFlowLabels()
         attestation_deferred = False
         review_bindings: list[GithubPRReviewBinding] = []
+        review_presentations: list[str] = []
         review_refused = False
         for item in batch:
             item_extras = item["extras"]
@@ -4105,21 +4119,45 @@ async def run_poller(
                     item_extras["actor"] = author
                     item_extras["author_is_trusted"] = trusted is True
                 recipient = env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
-                if pr_review_backend is not None and github_pr_review_candidate(item_extras, recipient):
-                    item_extras["pr_remediation_review"] = True
-                    item_extras.pop("pr_author_is_trusted", None)
-                    item_extras.pop("pr_author_trust_cause", None)
-                    binding = None
+                if pr_review_backend is not None and github_pr_review_candidate(item_extras):
+                    verified = None
                     if trusted is True:
-                        binding = await run_in_pool(
+                        verified = await run_in_pool(
                             _ATTESTATION_POOL, attest_in_fire,
                             pr_review_backend.bind_remediation_review,
                             Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
                             env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
                         )
-                    if binding is not None:
+                    # Keep transport receipts, but do not forward subprocess
+                    # prose, context, or presentation fields for this route.
+                    safe_item = {key: item_extras[key] for key in (
+                        "repo", "number", "event_type", "actor", "author_is_trusted", "delivery_key",
+                    ) if key in item_extras}
+                    locator = github_feedback_locator(item_extras)
+                    if locator is not None:
+                        safe_item["url"] = f"https://github.com/{locator[0]}/pull/{locator[1]}"
+                    item_extras.clear()
+                    item_extras.update(safe_item, pr_remediation_review=True)
+                    if verified is not None:
+                        binding, presentation = verified
                         review_bindings.append(binding)
-                    elif trusted is not None:
+                        review_presentations.append(presentation)
+                        item_extras.update(
+                            repo=binding.head.repo, number=binding.head.number,
+                            head_sha=binding.head.head_sha, head_repo=binding.head.head_repo,
+                            head_ref=binding.head.head_ref, base_sha=binding.base_sha,
+                            base_ref=binding.base_ref,
+                        )
+                        if binding.feedback_id is not None:
+                            fragment = {
+                                "issue_comment": "issuecomment-",
+                                "pr_review_comment": "discussion_r",
+                                "pr_review": "pullrequestreview-",
+                            }[binding.event_type]
+                            item_extras["url"] += f"#{fragment}{binding.feedback_id}"
+                        if binding.feedback_state is not None:
+                            item_extras["state"] = binding.feedback_state
+                    else:
                         review_refused = True
                         await log_event(
                             "pr_remediation_fresh_handoff_required", poller=poller.name,
@@ -4144,7 +4182,10 @@ async def run_poller(
             content=(
                 "PR triage deferred: current feedback and the exact pull request head "
                 "could not be bound. Ask a collaborator for a fresh handoff."
-                if review_refused else content
+                if review_refused else
+                _redact_poller_env_values("\n\n".join(review_presentations), env, explicit_env_redact_keys)[
+                    :poller.prompt_chars
+                ] if review_presentations else content
             ),
             source="poller",
             source_id=f"{POLLER_CHANNEL_PREFIX}{poller.name}:{fire_ts_ms}:batch:{batch_idx}",
@@ -4152,7 +4193,7 @@ async def run_poller(
                 {**extra, "items": [
                     {key: value for key, value in item["extras"].items() if key in {
                         "repo", "number", "event_type", "pr_remediation_review", "actor",
-                        "author_is_trusted", "delivery_key",
+                        "author_is_trusted", "delivery_key", "url",
                     }} for item in batch
                 ]} if review_refused else extra,
                 env, explicit_env_redact_keys,

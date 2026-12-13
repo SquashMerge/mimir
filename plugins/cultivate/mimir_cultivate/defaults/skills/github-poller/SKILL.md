@@ -66,7 +66,11 @@ away and returns. A different SHA does not inherit the handoff. Relevant
 edits, deletion, unassignment, supersession or loss of collaborator trust
 invalidate it. Without fresh authority the turn does not read the checkout;
 ask a collaborator for a fresh handoff. Cursor entries are discovery hints
-only. The handoff never vouches for separately authored PR text.
+only. The server quotes the verified provider version of the feedback, not
+text supplied by a cursor. The handoff never vouches for separately authored
+PR text. Patches and file content are read from the pinned commits, not from
+a moving PR head. If that head or its authority changes, the old checkout is
+discarded; resume triage only on a fresh verified turn.
 
 For each triage turn:
 

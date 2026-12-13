@@ -4269,7 +4269,7 @@ def _check_own_mergeability(
                 f"PR #{number} on {repo} is {behind_by} commit(s) behind its "
                 f"declared base {base.get('ref')} at {base_sha}: {title}\n"
                 "It has no blocking CHANGES_REQUESTED review and GitHub reports the "
-                f"merge as clean. Confirm the bound PR and report the base drift.\n{url}"
+                f"merge as clean. Inspect exact head {head_sha} and report the base drift.\n{url}"
             )
             # Keep the historical wire name and its integrity classification.
             event_type = "pr_mergeability_rebase"
@@ -4291,16 +4291,14 @@ def _check_own_mergeability(
             prompt = (
                 f"PR #{number} on {repo} conflicts with its declared base "
                 f"{base.get('ref')} at {base_sha}: {title}\n"
-                f"Confirm the bound PR and ask {reviewer_text} about unclear intent. "
+                f"Inspect exact head {head_sha} and ask {reviewer_text} about unclear intent. "
                 f"Report the conflict without changing the published head.\n{url}"
             )
             event_type = "pr_mergeability_conflicting"
         if retry_advanced_base:
             prompt += (
-                "\nThe previous turn's bound base advanced. Resume the normal scoped "
-                "checkout, including any retained unpublished merge candidate. Merge "
-                "this turn's bound base into that candidate without restarting from "
-                "the published head."
+                "\nThe previous turn's bound base advanced. Inspect the published head "
+                "against this turn's bound base and update the report."
             )
         dispatched = _emit(
             prompt,

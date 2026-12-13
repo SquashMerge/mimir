@@ -157,6 +157,7 @@ class RepoReviewState:
     checkout_lease: object = field(default=None, init=False, repr=False, compare=False)
     checkout_cleanup_deferred: bool = field(default=False, init=False, repr=False, compare=False)
     pinned_checkout_refused: bool = field(default=False, init=False, repr=False, compare=False)
+    detached_review_lease: object = field(default=None, init=False, repr=False, compare=False)
     git_expected_head: str | None = field(default=None, init=False, repr=False, compare=False)
     full_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
     conflict_evidence_head: str | None = field(default=None, init=False, repr=False, compare=False)
@@ -264,6 +265,8 @@ class RepoReviewState:
         object.__setattr__(self, field_name, normalized)
 
     def revoke_checkout_lease(self, lease: object) -> None:
+        if self.detached_review_lease is lease:
+            object.__setattr__(self, "detached_review_lease", None)
         if self.checkout_lease is lease:
             object.__setattr__(self, "checkout_cleanup_deferred", False)
             object.__setattr__(self, "checkout_lease", None)
@@ -281,6 +284,11 @@ class RepoReviewState:
 
     def refuse_pinned_checkout(self) -> None:
         object.__setattr__(self, "pinned_checkout_refused", True)
+        lease = self.checkout_lease
+        if lease is not None:
+            lease.revoke()
+            self.revoke_checkout_lease(lease)
+            object.__setattr__(self, "detached_review_lease", lease)
 
 
 @dataclass(frozen=True)

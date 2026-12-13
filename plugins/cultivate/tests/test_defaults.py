@@ -83,6 +83,7 @@ def test_review_skill_own_pr_findings_use_conversation_comment():
     "tests/test_github_poller_withhold.py", "tests/test_github_poller_issue_notices.py",
     "tests/test_github_poller_ci_failures.py",
     "tests/test_github_poller_own_feedback.py", "tests/test_github_poller_remediation_scope.py",
+    "tests/test_github_poller_mergeability.py",
 ])
 def test_current_github_poller_release_hash(relative):
     import hashlib

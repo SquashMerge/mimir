@@ -152,6 +152,41 @@ def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
     assert not (home / "state/pr-lease-drafts").exists()
 
 
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+def test_pr_remediation_review_typed_fetch_checks_the_published_ref(tmp_path):
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import issue_repo_scope
+
+    _, seed = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    remote = Path(seed.canonical_origin)
+    ref = f"refs/pull/{seed.pr_number}/head"
+    _git(remote, "update-ref", ref, seed.observed_head_sha)
+    scope = issue_repo_scope(
+        is_remediation=False, pinned_review=True, provenance=seed.provenance,
+        canonical_repo=seed.canonical_repo, canonical_root=seed.canonical_root,
+        canonical_origin=seed.canonical_origin, principal=seed.principal,
+        event_type="pr_review", pr_number=seed.pr_number, head_repo="fork/repo",
+        head_remote="origin", destination_ref=seed.destination_ref,
+        observed_head_sha=seed.observed_head_sha, base_ref=seed.base_ref,
+        observed_base_sha=seed.observed_base_sha, checkout_ref=ref, pull_request_author="contributor",
+    )
+    state = RepoReviewState(scope)
+    lease, _ = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state, review_validator=lambda: True,
+    )
+    git = repository.RepoGitTools(state)
+    assert git.execute(repository.GitFetch()).ok
+    _git(remote, "update-ref", ref, seed.observed_base_sha)
+    with pytest.raises(repository.GitRefusal, match="PR head advanced"):
+        git.execute(repository.GitFetch())
+    assert lease.revoked and state.checkout_lease is None
+    assert _git(lease.path, "rev-parse", "HEAD") == seed.observed_head_sha
+    assert cleanup_pr_checkout_lease(lease, review_state=state)
+    assert state.detached_review_lease is None
+
+
 @pytest.fixture
 def pr_remediation_admission(tmp_path, monkeypatch):
     from mimir_cultivate.worklink import pr_ownership as ownership
