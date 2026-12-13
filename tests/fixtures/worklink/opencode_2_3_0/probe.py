@@ -30,7 +30,7 @@ def write(name, value):
 
 
 @contextmanager
-def server(binary, *, factory=None):
+def server(binary, *, factory=None, configuration=None):
     with tempfile.TemporaryDirectory(prefix="opencode-probe-", dir=SCRATCH_ROOT) as directory:
         scratch = Path(directory)
         for name in ("home", "data", "config", "state", "cache", "checkout"):
@@ -55,11 +55,17 @@ def server(binary, *, factory=None):
             "PATH": os.environ["PATH"], "HOME": str(scratch / "home"),
             **{f"XDG_{kind}_HOME": str(scratch / kind.lower()) for kind in ("DATA", "CONFIG", "STATE", "CACHE")},
             "OPENCODE_SERVER_PASSWORD": secrets.token_urlsafe(24),
-            "OPENCODE_CONFIG_CONTENT": json.dumps({"plugins": plugins}),
             **{f"OPENCODE_DISABLE_{key}": "1" for key in (
                 "AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "CLAUDE_CODE",
                 "CLAUDE_CODE_SKILLS", "PROJECT_CONFIG", "FILEWATCHER")},
         }
+        if configuration is None:
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"plugins": plugins})
+        else:
+            config_path = scratch / "config/opencode/opencode.json"
+            config_path.parent.mkdir()
+            config_path.write_text(json.dumps(configuration))
+            env["OPENCODE_CONFIG"] = str(config_path)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -118,7 +124,7 @@ def server(binary, *, factory=None):
                 result["server_awaited"] = child.poll() is not None
 
 
-def capture(binary, factory):
+def capture_api(binary):
     with server(binary) as (request, cli, result, scratch):
         responses = result["responses"]
         write("openapi.json", json.loads(request("/openapi.json")["body"]))
@@ -171,6 +177,9 @@ def capture(binary, factory):
         write("auth-export.json", exported)
     write("probe-result.json", result)
 
+
+def capture(binary, factory):
+    capture_api(binary)
     with server(binary, factory=factory) as (request, cli, result, scratch):
         for _ in range(150):
             plugins = json.loads(request("/api/plugin")["body"])["data"]

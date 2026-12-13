@@ -31,7 +31,7 @@ WORKLINK_CHECKOUT_ROOT = Path("/workspace/.worklink")
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_PROJECTION_BYTES = 1024 * 1024
 CANCEL_SOCKET_TIMEOUT_S = 20.0
-# A base sync includes factory's repository bootstrap/verify, not just a daemon RPC.
+# A base sync can include repository bootstrap/verify under slice scope.
 SESSION_BASE_SYNC_TIMEOUT_S = 3600
 # Keep this literal independent from worker_exec. The executor runs its image-owned
 # copy, so changing either side of the launch contract requires an image rebuild.
@@ -385,8 +385,8 @@ class WorkerClient:
                              git_settings: Sequence[tuple[str, str]] = ()) -> LaunchHandle:
         """Admit via the executor, not the CLI's shell timeout contract.
 
-        Rechecked on OpenCode 2.4.3: IDs, environment replacement and queued
-        admission are unchanged (opencode_2_4_3/PROVENANCE.md). Since 2.3.1 a
+        Rechecked on OpenCode 2.5.1: IDs, environment replacement and queued
+        admission are unchanged (opencode_2_5_1/PROVENANCE.md). Since 2.3.1 a
         shell tool timeout may background work; it is NOT session completion.
         Observation/cancellation must still prove history/inbox quiescence.
         """

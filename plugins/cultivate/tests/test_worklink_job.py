@@ -574,8 +574,8 @@ async def test_worklink_job_host_closing_recovery_fence_and_mutation_killed(tmp_
 
 
 @pytest.mark.parametrize("before,after", [
-    ("if job_error is not None:", "if False:"),
-    ("return self._failed_cancellation(job_error)", "return True"),
+    ("if error is not None:", "if False:"),
+    ("return self._failed_cancellation(error)", "return True"),
 ])
 async def test_worklink_job_unverified_cancellation_mutations_killed(tmp_path, monkeypatch, before, after):
     from mimir_cultivate.worklink.session_diagnostics import SessionOperationError
