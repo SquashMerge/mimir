@@ -2458,6 +2458,20 @@
       "tests/test_worklink_draft.py": "23db1719e128a7886d320d5af5125c23e1ca35a95a7d5ec089902cbacf33af44"
     }
   },
+  "2425-ci-watch-comparisons": {
+    "github-ci-watch": {
+      "SKILL.md": "bc9d2a6b8c5bc160013cf1bde0ba614cd412a40e8bfa57aae5f315405b1b5e4b",
+      "pollers.json": "672fa39a89b13a0614ad6badd90fdc98d4774f5fdb397229776d28ba6c59500f",
+      "scripts/ci_logs.py": "897902c578741b17b8987da7bd4126a9f918198df05148f4f981c6b012f68c87",
+      "scripts/poller.py": "2cd3b3da98bcc3692cb5ce76a85c24f0352bf5fe88456f760ff05c0c9bdb74fe",
+      "tests/conftest.py": "5c8080582e85466ee4f6b896c5708d63afe66d2e1fb5f4fda74502beef6c6545",
+      "tests/github_ci_test_support.py": "02b3334cfeb6a73641cdeeb8ad413fdbc5716fda63b94122cff2b0d6b356cf87",
+      "tests/test_ci_logs.py": "ea1b6bd17544651441d4b1aff24716d479aed0e1057298a8bf4832fe39320a77",
+      "tests/test_ci_state.py": "19967b370dacfe8a65829637e3c9d6ba0b4991cd6b538aec5a6d6f17b85b3964",
+      "tests/test_ci_watch_attention.py": "9aa4ab7ee9c9ee64be26913555bc26d2020441d4b9befb3b46eea77ec40fc04d",
+      "tests/test_github_ci_watch.py": "aa1d9cba4f82e4c72c84a511c94bb51d031a348b77057624f7390856f366e43d"
+    }
+  },
   "2410-tracker-filing-refusals": {
     "tracker-poller": {
       "SKILL.md": "b67d5207e33b94fbc67c3731df4cf6cb36bc3584539bbc2189ebac0e7b87b3cc",
