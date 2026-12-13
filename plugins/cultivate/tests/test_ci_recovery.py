@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+import errno
+import importlib
 import json
+import logging
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from mimir_cultivate.worklink import ci_budget, ci_gate, ci_recovery, control, orchestrator
+from mimir_cultivate.worklink import ci_budget, ci_gate, ci_recovery, control, factory_state, orchestrator
 from mimir_cultivate.worklink.claims import ClaimRecord
 from mimir_cultivate.worklink.evidence import TestResult, WorklinkEvidence
 from mimir_cultivate.worklink.run_state import WorklinkRunState
-from mimir_cultivate.worklink.factory_state import factory_issue_resource_lock
+from mimir_cultivate.worklink.factory_state import (
+    FactoryIssueResourceLockStatus, factory_issue_resource_lock,
+)
 from test_worklink_ci_gate import (
     A, B, PR, Forge, StarvationForge, changes_requested, check, fast_budget, is_pr_query, rate_clock, rate_response,
 )
@@ -893,15 +901,128 @@ async def test_private_publication_missing_at_effect_mutant(tmp_path, monkeypatc
         await private_publication_cycle(tmp_path, monkeypatch, "late_missing")
 
 
+@pytest.fixture(params=["parked", "restart"])
+def ci_resource_lock_recovery(recovery_rig, monkeypatch, request):
+    from mimir_cultivate.worklink.run_state import save_run_state
+
+    home, claim, state, _, forge, _ = recovery_rig
+    if request.param == "restart":
+        save_run_state(home, replace(state, handle_identifier="dead-controller",
+                                     ci_deadline_at=(datetime.now(UTC) + timedelta(minutes=1)).isoformat()))
+
+        async def reattach(worker, issue_id, *, autonomous):
+            assert worker.home == home and issue_id == claim.issue_id and autonomous
+            with factory_issue_resource_lock(home, issue_id) as acquired:
+                assert not acquired  # Reattach still runs under the issue lease.
+            return orchestrator.WorklinkRunResult(issue_id, claim.attempt, "ci_waiting")
+
+        monkeypatch.setattr(orchestrator.WorklinkRunner, "_reattach_under_issue_lock", reattach)
+
+    events = []
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return forge(args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *a: run)
+    monkeypatch.setattr(orchestrator, "_log_event", lambda name, **fields: events.append((name, fields)))
+    operator_alert = importlib.import_module("mimir.tools.operator_alert")
+    send = AsyncMock(return_value=SimpleNamespace(sent=True))
+    monkeypatch.setattr(operator_alert, "_config", SimpleNamespace(operator_alert_channel="slack-operator"))
+    monkeypatch.setattr(operator_alert, "_channel_registry", SimpleNamespace(send=send))
+    return home, claim, calls, events, send, request.param
+
+
 @pytest.mark.asyncio
-async def test_resource_lock_busy_then_next_tick_succeeds(recovery_rig):
-    home, claim, _, _, _, worker = recovery_rig
+async def test_resource_lock_busy_then_next_tick_succeeds(ci_resource_lock_recovery, caplog):
+    home, claim, calls, events, send, entry = ci_resource_lock_recovery
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    lock = path.parent.parent / f"factory-issue-{claim.issue_id}.lock"
     with factory_issue_resource_lock(home, claim.issue_id) as acquired:
         assert acquired
-        result = await worker.resume_starved_ci(claim.issue_id)
-        assert result.status == "refused" and "next reaper tick" in result.reason
-    result = await worker.resume_starved_ci(claim.issue_id)
-    assert result.status == "ci_runner_starved" and "next reaper tick" in result.reason
+    holder = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import fcntl, sys\n"
+        "with open(sys.argv[1], 'r+b') as lock:\n"
+        "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    print('locked', flush=True)\n"
+        "    sys.stdin.read()\n",
+        str(lock), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert await asyncio.wait_for(holder.stdout.readline(), timeout=10) == b"locked\n"
+        with caplog.at_level(logging.INFO, logger=ci_recovery.__name__):
+            result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+        assert result.status == "ci_waiting" and "next reaper tick" in result.reason
+        assert "operator action required" not in result.reason
+        assert events == [
+            ("worklink_ci_resume_deferred", {"issue_id": claim.issue_id, "reason": "continuation_owned"}),
+        ]
+        assert any(record.levelno == logging.INFO and "CI continuation already owned" in record.message
+                   for record in caplog.records)
+        assert not calls and path.read_bytes() == checkpoint
+        send.assert_not_awaited()
+    finally:
+        holder.stdin.close()
+        await asyncio.wait_for(holder.wait(), timeout=10)
+
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == ("ci_runner_starved" if entry == "parked" else "ci_waiting")
+    assert result.resource_lock_status is None
+
+
+@pytest.mark.asyncio
+async def test_resource_lock_contention_classification_mutant(ci_resource_lock_recovery, monkeypatch, caplog):
+    _mutate_resource_lock(monkeypatch, "status = FactoryIssueResourceLockStatus.HELD",
+                          "status = FactoryIssueResourceLockStatus.UNSAFE")
+    with pytest.raises(AssertionError):
+        await test_resource_lock_busy_then_next_tick_succeeds(ci_resource_lock_recovery, caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["mode", "owner", "symlink", "directory-chain", "flock-error"])
+async def test_ci_resume_unsafe_resource_lock_notifies(ci_resource_lock_recovery, monkeypatch, kind):
+    home, claim, calls, events, send, _ = ci_resource_lock_recovery
+    path = ci_recovery.checkpoint_path(home, claim.issue_id)
+    checkpoint = path.read_bytes()
+    _unsafe_resource_lock(home, claim.issue_id, monkeypatch, kind)
+
+    result = await ci_recovery.reconcile_checkpoint(home, claim.issue_id)
+    assert result.status == "refused"
+    assert result.resource_lock_status is FactoryIssueResourceLockStatus.UNSAFE
+    assert "operator action required" in result.reason
+    send.assert_awaited_once_with("slack-operator", f"Worklink #{claim.issue_id}: {result.reason}", final=True)
+    await ci_recovery.resume_for_home(home)
+    assert send.await_count == 1  # Each reaper tick does not send another alert.
+    assert [name for name, _ in events] == ["worklink_ci_resume_refused"]
+    assert events[0][1]["reason"] == result.reason
+    assert not calls and path.read_bytes() == checkpoint
+    assert not (home / "state/worklink/ci-resume-refusals").exists()
+
+
+@pytest.mark.asyncio
+async def test_ci_resume_resource_lock_admission_mutant(ci_resource_lock_recovery, monkeypatch):
+    method = "resume_starved_ci" if ci_resource_lock_recovery[-1] == "parked" else "reattach"
+    mutate(monkeypatch, orchestrator.WorklinkRunner, method,
+           "if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:", "if False:")
+    with pytest.raises(AssertionError):
+        await test_ci_resume_unsafe_resource_lock_notifies(ci_resource_lock_recovery, monkeypatch, "mode")
+
+
+@pytest.mark.asyncio
+async def test_ci_resume_retries_undelivered_resource_lock_notice(ci_resource_lock_recovery, caplog):
+    home, claim, _, _, send, _ = ci_resource_lock_recovery
+    lock = home / "state/worklink" / f"factory-issue-{claim.issue_id}.lock"
+    lock.touch(mode=0o644)
+    lock.chmod(0o644)
+    send.side_effect = [SimpleNamespace(sent=False), SimpleNamespace(sent=True)]
+
+    await ci_recovery.resume_for_home(home)
+    assert "operator action required" in caplog.text
+    await ci_recovery.resume_for_home(home)
+    assert send.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1367,8 +1488,8 @@ def test_ci_resource_lock_refuses_symlink_components(tmp_path, monkeypatch, comp
     else:
         link.symlink_to(target, target_is_directory=True)
 
-    with factory_issue_resource_lock(home, 2050) as acquired:
-        assert acquired is False
+    with factory_state.factory_issue_resource_lock_status(home, 2050) as status:
+        assert status is FactoryIssueResourceLockStatus.UNSAFE
     assert link.is_symlink()
     assert list(target.iterdir()) == []
     assert mkdir_races == ([link.name] if during_mkdir else [])
@@ -1391,13 +1512,18 @@ def test_ci_resource_lock_creates_missing_components_beside_symlink(tmp_path):
         assert acquired is True
 
 
-@pytest.mark.parametrize("kind", ["mode", "hardlink", "owner", "symlink"])
-def test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind):
-    from types import SimpleNamespace
-    from mimir_cultivate.worklink import factory_state
-    home, claim, _, _, _, _ = recovery_rig
-    lock = home / "state/worklink" / f"factory-issue-{claim.issue_id}.lock"
-    lock.write_text("")
+def _unsafe_resource_lock(home, issue_id, monkeypatch, kind):
+    lock = home / "state/worklink" / f"factory-issue-{issue_id}.lock"
+    if kind == "directory-chain":
+        target = lock.parent.with_name("worklink-target")
+        lock.parent.rename(target)
+        lock.parent.symlink_to(target, target_is_directory=True)
+        return
+    if kind == "type":
+        os.mkfifo(lock, 0o600)
+        lock.chmod(0o600)
+        return
+    lock.touch(mode=0o600)
     lock.chmod(0o600)
     if kind == "mode":
         lock.chmod(0o644)
@@ -1407,9 +1533,20 @@ def test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind):
         target = lock.with_suffix(".target")
         lock.rename(target)
         lock.symlink_to(target)
-    else:
+    elif kind == "flock-error":
+        real = factory_state.fcntl.flock
+        lock_inode = lock.stat().st_ino
+
+        def flock(fd, operation):
+            if os.fstat(fd).st_ino == lock_inode:
+                raise OSError(errno.EIO, "cannot lock")
+            return real(fd, operation)
+
+        monkeypatch.setattr(factory_state.fcntl, "flock", flock)
+    elif kind == "owner":
         real = factory_state.os.fstat
         lock_inode = lock.stat().st_ino
+
         def fstat(fd):
             value = real(fd)
             if value.st_ino != lock_inode:
@@ -1419,23 +1556,49 @@ def test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind):
                 "st_uid": value.st_uid + 1,
             })
         monkeypatch.setattr(factory_state.os, "fstat", fstat)
-    with factory_state.factory_issue_resource_lock(home, claim.issue_id) as acquired:
-        assert not acquired
 
 
-@pytest.mark.parametrize("kind", ["mode", "hardlink", "owner"])
-def test_ci_resource_lock_integrity_mutants(recovery_rig, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["mode", "hardlink", "owner", "type", "symlink", "flock-error"])
+def test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind):
+    home, claim, _, _, _, _ = recovery_rig
+    _unsafe_resource_lock(home, claim.issue_id, monkeypatch, kind)
+    with factory_state.factory_issue_resource_lock_status(home, claim.issue_id) as status:
+        assert status is FactoryIssueResourceLockStatus.UNSAFE
+    with factory_issue_resource_lock(home, claim.issue_id) as acquired:
+        assert acquired is False
+
+
+def _mutate_resource_lock(monkeypatch, guard, permissive):
     import inspect
-    from mimir_cultivate.worklink import factory_state
-    source = inspect.getsource(factory_state.factory_issue_resource_lock)
-    start = source.index("            if (\n")
-    end = source.index("            ):", start) + len("            ):")
-    source = source[:start] + "            if True:" + source[end:]
+
+    name = "factory_issue_resource_lock_status"
+    source = inspect.getsource(getattr(factory_state, name))
+    assert guard in source
     namespace = dict(vars(factory_state))
-    exec(compile(source, "<unsafe-ci-resource-lock>", "exec"), namespace)
-    monkeypatch.setattr(factory_state, "factory_issue_resource_lock", namespace["factory_issue_resource_lock"])
+    exec(compile(source.replace(guard, permissive, 1), "<ci-resource-lock-mutant>", "exec"), namespace)
+    monkeypatch.setattr(factory_state, name, namespace[name])
+    monkeypatch.setattr(orchestrator, name, namespace[name])
+
+
+@pytest.mark.parametrize("kind,guard,permissive", [
+    ("mode", "status = FactoryIssueResourceLockStatus.UNSAFE", "status = FactoryIssueResourceLockStatus.ACQUIRED"),
+    ("mode", "and stat.S_IMODE(value.st_mode) == 0o600", ""),
+    ("hardlink", "and value.st_nlink == 1", ""),
+    ("owner", "and value.st_uid == os.geteuid()", ""),
+    ("type", "stat.S_ISREG(value.st_mode)", "True"),
+    ("symlink", "os.O_CREAT | os.O_NOFOLLOW", "os.O_CREAT"),
+    ("flock-error", "exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}", "True"),
+])
+def test_ci_resource_lock_integrity_mutants(recovery_rig, monkeypatch, kind, guard, permissive):
+    _mutate_resource_lock(monkeypatch, guard, permissive)
     with pytest.raises(AssertionError):
         test_ci_resource_lock_integrity(recovery_rig, monkeypatch, kind)
+
+
+def test_ci_resource_lock_directory_nofollow_mutant(tmp_path, monkeypatch):
+    _mutate_resource_lock(monkeypatch, "os.O_DIRECTORY | os.O_NOFOLLOW", "os.O_DIRECTORY")
+    with pytest.raises(AssertionError):
+        test_ci_resource_lock_refuses_symlink_components(tmp_path, monkeypatch, "worklink", True)
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

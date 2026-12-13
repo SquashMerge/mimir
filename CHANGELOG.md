@@ -8,6 +8,22 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc31] — 2026-12-13
+
+- Keep budget-gate tool refusals and permission refusals in parity across sync and async tool calls under LangChain Core 1.9: refusals carry the tool name and error status, and default message IDs are cleared consistently (#2408).
+
+- Give selector-free `repo_test` legs independent deadlines and reuse passed legs when retrying a deadline-only conflict test at the same commit.
+
+- PR repair merges the verified live base (an exact-ref, canonical-origin tip that descends from the previously verified base) before remediating, and re-merges a base that moved again at publication, up to 3 times, with focused tests at the new head. Conflicts become remediation work; rewritten history or an unverified base still fails closed (#2414).
+
+- Retry Worklink leaf sessions that never admit a prompt without charging the builder budget, and retry transient OpenCode observation-helper timeouts. Give job-service startup a loose, session-bounded readiness guard and report elapsed time and scrubbed stderr on timeout. Deploy with a matching controller and root executor image (protocol v33).
+
+- Resume attested PR repairs across remediation scopes when the published head is unchanged, and wake remediation after an operator restores a recovery bundle (#2417).
+
+- Rust deployments use private per-UID sccache directories and sockets for `worklink` and `mimir`, so `repo_test` runs keep a warm compile cache. Re-run `mimir cultivate setup --sccache` on an existing deployment to apply it. Legs that fall back to uncached compiles report `cache: fallback` with a redacted cause (#2418).
+
+- Use the deployment's heavy-run lease helper for non-focused `repo_test` runs, including repositories without a wrapper, and alert the operator if a configured lease cannot be used because the helper is missing (#2422).
+
 ## [1.0.0rc30] — 2026-12-12
 
 - Worklink `stop` and `release-session` report and log typed OpenCode cleanup failures. Operators can release a retained leaf after confirming quiescence when Worklink also verifies that its job relay exited and its jobs channel closed.

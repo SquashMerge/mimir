@@ -17,8 +17,12 @@ class ForgeError(RuntimeError):
     """A normalized forge operation failure safe to expose to a tool caller."""
 
 
-class ForgeReadUnavailable(ForgeError):
-    """A fixed server diagnostic raised without exposing forge content."""
+class _ContentFreeForgeError(ForgeError):
+    """A controller diagnostic that does not incorporate forge response content."""
+
+
+class ForgeReadUnavailable(_ContentFreeForgeError):
+    """A fixed server diagnostic for a job that has not completed."""
 
     def __init__(self) -> None:
         super().__init__("job is still running; retry after it completes")
@@ -26,6 +30,10 @@ class ForgeReadUnavailable(ForgeError):
 
 class ForgeResponseTooLarge(ForgeError):
     """A forge response exceeded the closed tool's configured bound."""
+
+
+class _ContentFreeResponseTooLarge(ForgeResponseTooLarge, _ContentFreeForgeError):
+    """An adapter-enforced bound reported without returning the response."""
 
 
 class ReviewVerdict(StrEnum):
@@ -344,6 +352,23 @@ class _GitHubRequestError(ForgeError):
         self.status_code = status_code
 
 
+class _ContentFreeGitHubRequestError(_GitHubRequestError, _ContentFreeForgeError):
+    """A request failure reported without returning the response body."""
+
+
+# approval_blocker also returns detailed diagnostics containing CI-supplied text.
+# Only these exact controller diagnostics may be attested as content-free.
+_CONTENT_FREE_APPROVAL_BLOCKERS = frozenset({
+    "CI checks could not be read",
+    "CI status head does not match the authorized head",
+    "CI checks could not be read completely",
+    "no CI checks or commit statuses exist on this head",
+    "CI check head does not match the authorized head",
+    "CI check response is malformed",
+    "CI status response is malformed",
+})
+
+
 class GitHubIdentityVerificationError(ForgeError, _core_identity.GitHubIdentityVerificationError):
     """Core's identity failure, also a ``ForgeError`` for provider callers."""
 
@@ -429,7 +454,7 @@ class GitHubForgeClient:
             or isinstance(number, bool)
             or number < 1
         ):
-            raise ForgeError("invalid immutable pull-request scope")
+            raise _ContentFreeForgeError("invalid immutable pull-request scope")
         return repository, number
 
     def _request(
@@ -455,7 +480,7 @@ class GitHubForgeClient:
         if body is not None and len(
             json.dumps(dict(body), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ) > _MAX_BODY_BYTES:
-            raise ForgeError("forge request body exceeded size limit")
+            raise _ContentFreeForgeError("forge request body exceeded size limit")
         response = None
         try:
             response = self._session.request(
@@ -480,7 +505,7 @@ class GitHubForgeClient:
                 "before retrying"
                 if method.upper() != "GET" else ""
             )
-            raise _GitHubRequestError(
+            raise _ContentFreeGitHubRequestError(
                 f"forge transport failed: {type(exc).__name__}{warning}", retryable=True,
             ) from exc
         finally:
@@ -489,7 +514,7 @@ class GitHubForgeClient:
         raw = bytes(collected)
         if len(raw) > max_bytes:
             if not truncate_text or response.status_code >= 400:
-                raise ForgeResponseTooLarge("forge response exceeded size limit")
+                raise _ContentFreeResponseTooLarge("forge response exceeded size limit")
             try:
                 codecs.getincrementaldecoder("utf-8")("strict").decode(raw, final=False)
             except UnicodeDecodeError as exc:
@@ -511,7 +536,7 @@ class GitHubForgeClient:
                 422: "operation rejected",
                 429: "rate limited",
             }
-            raise _GitHubRequestError(
+            raise _ContentFreeGitHubRequestError(
                 reasons.get(
                     response.status_code,
                     f"forge request failed (HTTP {response.status_code}, {retryability})",
@@ -530,11 +555,11 @@ class GitHubForgeClient:
             try:
                 return raw.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise ForgeError("forge returned invalid text") from exc
+                raise _ContentFreeForgeError("forge returned invalid text") from exc
         try:
             return json.loads(raw)
         except ValueError as exc:
-            raise ForgeError("forge returned invalid JSON") from exc
+            raise _ContentFreeForgeError("forge returned invalid JSON") from exc
 
     def _paginate(
         self, endpoint: str, *, collection_key: str | None = None,
@@ -571,7 +596,7 @@ class GitHubForgeClient:
             if collection_key is not None:
                 payload = payload.get(collection_key) if isinstance(payload, Mapping) else None
             if not isinstance(payload, list):
-                raise ForgeError("forge returned an invalid collection")
+                raise _ContentFreeForgeError("forge returned an invalid collection")
             page_rows = payload[offset % page_size:]
             offset += len(page_rows)
             page_items = [
@@ -584,12 +609,12 @@ class GitHubForgeClient:
             if limit is not None and len(items) >= limit:
                 return items[:limit]
             if len(items) > _MAX_ITEMS:
-                raise ForgeResponseTooLarge("forge collection exceeded item limit")
+                raise _ContentFreeResponseTooLarge("forge collection exceeded item limit")
             if len(payload) < page_size:
                 return items
         if limit is not None:
             return items
-        raise ForgeResponseTooLarge("forge collection exceeded page limit")
+        raise _ContentFreeResponseTooLarge("forge collection exceeded page limit")
 
     @staticmethod
     def _text(value: Any, limit: int = 65_536) -> str:
@@ -603,7 +628,7 @@ class GitHubForgeClient:
             or "\x00" in value
             or len(value.encode("utf-8")) > _MAX_BODY_BYTES
         ):
-            raise ForgeError("invalid or oversized body")
+            raise _ContentFreeForgeError("invalid or oversized body")
         return value
 
     @staticmethod
@@ -616,7 +641,7 @@ class GitHubForgeClient:
             or any(ord(character) < 32 for character in value)
             or len(value.encode("utf-8")) > 4_096
         ):
-            raise ForgeError("invalid repository path")
+            raise _ContentFreeForgeError("invalid repository path")
         return value
 
     @staticmethod
@@ -634,17 +659,17 @@ class GitHubForgeClient:
             or isinstance(number, bool)
             or number < 1
         ):
-            raise ForgeError("invalid pull-request selector")
+            raise _ContentFreeForgeError("invalid pull-request selector")
         data = self._request("GET", f"/repos/{repository}/pulls/{number}")
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid pull-request metadata")
+            raise _ContentFreeForgeError("forge returned invalid pull-request metadata")
         observed_number = data.get("number")
         if (
             not isinstance(observed_number, int)
             or isinstance(observed_number, bool)
             or observed_number != number
         ):
-            raise ForgeError("forge returned invalid pull-request metadata")
+            raise _ContentFreeForgeError("forge returned invalid pull-request metadata")
         base = data.get("base") if isinstance(data.get("base"), Mapping) else {}
         head = data.get("head") if isinstance(data.get("head"), Mapping) else {}
         base_repo = base.get("repo") if isinstance(base.get("repo"), Mapping) else {}
@@ -845,7 +870,7 @@ class GitHubForgeClient:
         repository, number = self._target(scope)
         data = self._request("GET", f"/repos/{repository}/pulls/{number}")
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid pull-request metadata")
+            raise _ContentFreeForgeError("forge returned invalid pull-request metadata")
         base = data.get("base") if isinstance(data.get("base"), Mapping) else {}
         head = data.get("head") if isinstance(data.get("head"), Mapping) else {}
         return PullRequestProjection(
@@ -1316,9 +1341,9 @@ class GitHubForgeClient:
             try:
                 live = self._request("GET", f"/repos/{repository}/pulls/{number}")
             except ForgeError as exc:
-                raise ForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
+                raise _ContentFreeForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
             if not isinstance(live, Mapping) or not isinstance(live.get("head"), Mapping) or live["head"].get("sha") != scope.observed_head_sha:
-                raise ForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
+                raise _ContentFreeForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
             try:
                 checks = self._request(
                     "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/check-runs?per_page=100",
@@ -1328,22 +1353,25 @@ class GitHubForgeClient:
                 )
                 blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
             except (ForgeError, requests.RequestException) as exc:
-                raise ForgeError("approval refused: CI checks could not be read; next ordinary review event retries live CI") from exc
+                raise _ContentFreeForgeError("approval refused: CI checks could not be read; next ordinary review event retries live CI") from exc
             if blocker:
-                raise ForgeError(f"approval refused: {blocker}; next ordinary review event retries live CI")
+                message = f"approval refused: {blocker}; next ordinary review event retries live CI"
+                if blocker in _CONTENT_FREE_APPROVAL_BLOCKERS:
+                    raise _ContentFreeForgeError(message)
+                raise ForgeError(message)
             try:
                 live = self._request("GET", f"/repos/{repository}/pulls/{number}")
             except (ForgeError, requests.RequestException) as exc:
-                raise ForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
+                raise _ContentFreeForgeError("approval refused: reviewed PR head could not be read; next ordinary review event retries") from exc
             if not isinstance(live, Mapping) or not isinstance(live.get("head"), Mapping) or live["head"].get("sha") != scope.observed_head_sha:
-                raise ForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
+                raise _ContentFreeForgeError("approval refused: reviewed PR head is no longer current; operator action required: review the current head")
         data = self._request(
             "POST",
             f"/repos/{repository}/pulls/{number}/reviews",
             body={"commit_id": scope.observed_head_sha, "event": events[verdict], "body": body},
         )
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid review result")
+            raise _ContentFreeForgeError("forge returned invalid review result")
         return self._review(data)
 
     def add_inline_review_comment(
@@ -1353,7 +1381,7 @@ class GitHubForgeClient:
         path = self._path(path)
         body = self._body(body)
         if isinstance(line, bool) or not isinstance(line, int) or not 1 <= line <= 10_000_000:
-            raise ForgeError("invalid line")
+            raise _ContentFreeForgeError("invalid line")
         self._confirm_effect_identity(scope)
         data = self._request(
             "POST",
@@ -1367,7 +1395,7 @@ class GitHubForgeClient:
             },
         )
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid comment result")
+            raise _ContentFreeForgeError("forge returned invalid comment result")
         return self._comment(data)
 
     def add_pull_request_comment(
@@ -1380,7 +1408,7 @@ class GitHubForgeClient:
             "POST", f"/repos/{repository}/issues/{number}/comments", body={"body": body},
         )
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid comment result")
+            raise _ContentFreeForgeError("forge returned invalid comment result")
         return self._comment(data)
 
     def edit_pull_request_body(self, scope: RepoPRActionScope, body: str) -> None:
@@ -1404,12 +1432,12 @@ class GitHubForgeClient:
         def live_pr() -> Mapping[str, Any]:
             live = self._request("GET", endpoint)
             if not isinstance(live, Mapping) or self._user(live) != scope.principal:
-                raise ForgeError("pr_mark_ready refused: other_pr_author")
+                raise _ContentFreeForgeError("pr_mark_ready refused: other_pr_author")
             if live.get("state") != "open":
-                raise ForgeError("pr_mark_ready refused: pr_not_open")
+                raise _ContentFreeForgeError("pr_mark_ready refused: pr_not_open")
             head = live.get("head")
             if not isinstance(head, Mapping) or head.get("sha") != scope.observed_head_sha:
-                raise ForgeError("pr_mark_ready refused: head_moved")
+                raise _ContentFreeForgeError("pr_mark_ready refused: head_moved")
             return live
 
         def live_ci() -> None:
@@ -1421,12 +1449,12 @@ class GitHubForgeClient:
                     "GET", f"/repos/{repository}/commits/{scope.observed_head_sha}/status?per_page=100",
                 )
             except (ForgeError, requests.RequestException) as exc:
-                raise ForgeError("pr_mark_ready refused: ci_unavailable; next ordinary PR event retries live CI") from exc
+                raise _ContentFreeForgeError("pr_mark_ready refused: ci_unavailable; next ordinary PR event retries live CI") from exc
             blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)
             if (blocker or not isinstance(statuses, Mapping)
                     or type(statuses.get("total_count")) is not int
                     or statuses["total_count"] != len(statuses["statuses"])):
-                raise ForgeError("pr_mark_ready refused: ci_not_green_at_head; next ordinary PR event retries live CI")
+                raise _ContentFreeForgeError("pr_mark_ready refused: ci_not_green_at_head; next ordinary PR event retries live CI")
 
         live_pr()
         live_ci()
@@ -1439,15 +1467,15 @@ class GitHubForgeClient:
                     raise ValueError("commit mismatch")
                 committed_at = _forge_timestamp(commit["commit"]["committer"]["date"])
             except (KeyError, TypeError, ValueError) as exc:
-                raise ForgeError("pr_mark_ready refused: review_head_unverified") from exc
+                raise _ContentFreeForgeError("pr_mark_ready refused: review_head_unverified") from exc
             for review in blocking:
                 try:
                     newer = (review.commit_sha == scope.observed_head_sha
                              or _forge_timestamp(review.submitted_at) >= committed_at)
                 except ValueError as exc:
-                    raise ForgeError("pr_mark_ready refused: review_head_unverified") from exc
+                    raise _ContentFreeForgeError("pr_mark_ready refused: review_head_unverified") from exc
                 if newer and review.id not in rerequested_reviews:
-                    raise ForgeError("pr_mark_ready refused: changes_requested_after_head")
+                    raise _ContentFreeForgeError("pr_mark_ready refused: changes_requested_after_head")
 
         # Re-read after CI/reviews, immediately before the mutation. GitHub's
         # ready mutation has no expectedHeadOid argument.
@@ -1455,7 +1483,7 @@ class GitHubForgeClient:
         live = live_pr()
         node_id = live.get("node_id")
         if not isinstance(node_id, str) or not node_id:
-            raise ForgeError("pr_mark_ready refused: pr_identity_unavailable")
+            raise _ContentFreeForgeError("pr_mark_ready refused: pr_identity_unavailable")
         result = self._request("POST", "/graphql", body={
             "query": (
                 "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id})"
@@ -1469,7 +1497,7 @@ class GitHubForgeClient:
         except (KeyError, TypeError):
             valid = False
         if not valid:
-            raise ForgeError("pr_mark_ready refused: ready_not_confirmed")
+            raise _ContentFreeForgeError("pr_mark_ready refused: ready_not_confirmed")
 
     def get_open_issue_target(self, repository: str, issue: int) -> IssueTarget:
         """Resolve an exact open issue from server-returned identity fields."""
@@ -1479,16 +1507,16 @@ class GitHubForgeClient:
             or isinstance(issue, bool)
             or issue < 1
         ):
-            raise ForgeError("invalid issue selector")
+            raise _ContentFreeForgeError("invalid issue selector")
         target = self._request(
             "GET", f"/repos/{repository}/issues/{issue}", not_found="issue not found",
         )
         if not isinstance(target, Mapping):
-            raise ForgeError("forge returned invalid issue result")
+            raise _ContentFreeForgeError("forge returned invalid issue result")
         if target.get("pull_request") is not None:
-            raise ForgeError("target is a pull request; use the pull-request comment path")
+            raise _ContentFreeForgeError("target is a pull request; use the pull-request comment path")
         if target.get("state") != "open":
-            raise ForgeError("issue is not open")
+            raise _ContentFreeForgeError("issue is not open")
         observed_number = target.get("number")
         repository_url = target.get("repository_url")
         prefix = "https://api.github.com/repos/"
@@ -1504,7 +1532,7 @@ class GitHubForgeClient:
             or _REPOSITORY.fullmatch(observed_repo) is None
             or observed_repo.casefold() != repository.casefold()
         ):
-            raise ForgeError("forge returned mismatched issue identity")
+            raise _ContentFreeForgeError("forge returned mismatched issue identity")
         return IssueTarget(observed_repo, observed_number)
 
     def add_issue_comment(
@@ -1519,13 +1547,13 @@ class GitHubForgeClient:
             body={"body": body},
         )
         if not isinstance(data, Mapping):
-            raise ForgeError("forge returned invalid comment result")
+            raise _ContentFreeForgeError("forge returned invalid comment result")
         return self._comment(data)
 
     def rerequest_review(self, scope: RepoPRActionScope, reviewer: str) -> None:
         repository, number = self._target(scope)
         if _REVIEWER.fullmatch(reviewer) is None:
-            raise ForgeError("invalid reviewer")
+            raise _ContentFreeForgeError("invalid reviewer")
         self._confirm_effect_identity(scope)
         self._request(
             "POST",
@@ -1782,9 +1810,10 @@ def resolve_review_state_for_context(
         or isinstance(pull_request, bool)
         or pull_request < 1
     ):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "pull-request operation rejected: repository must be text and pull_request "
-            "must be a positive integer; for example, repository='owner/repo', pull_request=17"
+            "must be a positive integer; for example, repository='owner/repo', pull_request=17",
+            ToolPolicyRefusal,
         )
     from mimir.access_control import (
         can_resolve_forge_review_scope,
@@ -1794,8 +1823,9 @@ def resolve_review_state_for_context(
     )
 
     if not is_configured_github_repo(repository):
-        raise ToolPolicyRefusal(
-            "pull-request operation rejected: repository is not configured in GITHUB_REPOS"
+        raise _publish_content_free_error(
+            "pull-request operation rejected: repository is not configured in GITHUB_REPOS",
+            ToolPolicyRefusal,
         )
     refusal = cache.refusal(repository, pull_request) if isinstance(
         cache, ServerDiscoveredPRStates,
@@ -1811,12 +1841,10 @@ def resolve_review_state_for_context(
     snapshot = None
     if stored_scope is not None:
         client = _client_for_repository(repository)
-        try:
-            snapshot = client.get_pull_request_snapshot(
-                stored_scope.canonical_repo, stored_scope.pr_number,
-            )
-        except ForgeError as exc:
-            raise ToolException(f"pull-request operation rejected: {exc}") from exc
+        snapshot = _call(
+            lambda: client.get_pull_request_snapshot(stored_scope.canonical_repo, stored_scope.pr_number),
+            error_prefix="pull-request operation rejected: ",
+        )
         if (
             snapshot.state == "open"
             and isinstance(snapshot.repo, str)
@@ -1884,10 +1912,10 @@ def resolve_review_state_for_context(
         return cached
     if snapshot is None:
         client = _client_for_repository(repository)
-        try:
-            snapshot = client.get_pull_request_snapshot(repository.lower(), pull_request)
-        except ForgeError as exc:
-            raise ToolException(f"pull-request operation rejected: {exc}") from exc
+        snapshot = _call(
+            lambda: client.get_pull_request_snapshot(repository.lower(), pull_request),
+            error_prefix="pull-request operation rejected: ",
+        )
     self_login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
     if (
         not can_resolve_forge_review_scope(
@@ -1914,10 +1942,10 @@ def resolve_review_state_for_context(
     if snapshot.state == "open" and snapshot.author == self_login:
         discovery_scope = create_server_discovered_review_scope(repository, snapshot)
         if discovery_scope is not None:
-            try:
-                reviews = client.list_reviews(discovery_scope)
-            except ForgeError as exc:
-                raise ToolException(f"pull-request operation rejected: {exc}") from exc
+            reviews = _call(
+                lambda: client.list_reviews(discovery_scope),
+                error_prefix="pull-request operation rejected: ",
+            )
             latest: dict[str, str] = {}
             for review in reviews:
                 state = review.state.upper()
@@ -1940,9 +1968,11 @@ def resolve_review_state_for_context(
         or scope.canonical_repo != repository.lower()
         or scope.pr_number != pull_request
     ):
-        raise ToolException(resolution.refusal_reason or (
+        if resolution.refusal_reason:
+            raise ToolException(resolution.refusal_reason)
+        raise _publish_content_free_error(
             "pull-request operation rejected: live pull request is closed or invalid"
-        ))
+        )
     state = RepoReviewState(scope)
     if snapshot.author != self_login:
         from mimir.access_control import get_trusted_service_from_auth_context
@@ -1981,25 +2011,25 @@ def _resolve_heartbeat_git_state(
     )
 
     if not is_configured_github_repo(repository):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_repository_denied: repository is not configured; "
-            "operator action required: configure the repository"
+            "operator action required: configure the repository", ToolPolicyRefusal,
         )
     if type(pull_request) is not int or pull_request < 1:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_pr_invalid: pull_request must be a positive integer; "
-            "operator action required: select a valid pull request"
+            "operator action required: select a valid pull request", ToolPolicyRefusal,
         )
     login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
     if not login:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_identity_missing: MIMIR_GITHUB_SELF_LOGIN is empty; "
-            "operator action required: configure the verified GitHub identity"
+            "operator action required: configure the verified GitHub identity", ToolPolicyRefusal,
         )
     if not can_resolve_forge_review_scope(context, stage="fetch"):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_authority_denied: trusted pr_metadata capability required; "
-            "operator action required: configure trusted heartbeat authority"
+            "operator action required: configure trusted heartbeat authority", ToolPolicyRefusal,
         )
     cache = context.server_discovered_pr_states
     registry = context.repo_pr_scope_registry
@@ -2010,18 +2040,17 @@ def _resolve_heartbeat_git_state(
         existing.action_scope.pull_request_author != login
         or existing.action_scope.principal != login
     ):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_other_author: cached scope is not authored by the configured identity; "
-            "operator action required: select the configured identity's own PR"
+            "operator action required: select the configured identity's own PR", ToolPolicyRefusal,
         )
-    try:
-        snapshot = _client_for_repository(repository).get_pull_request_snapshot(
+    snapshot = _call(
+        lambda: _client_for_repository(repository).get_pull_request_snapshot(
             repository.lower(), pull_request,
-        )
-    except ForgeError as exc:
-        raise ToolException(
-            f"heartbeat_pr_unverified: {exc}; retry on the next heartbeat with a live provider snapshot"
-        ) from exc
+        ),
+        error_prefix="heartbeat_pr_unverified: ",
+        error_suffix="; retry on the next heartbeat with a live provider snapshot",
+    )
     from mimir.models import NormalizedPullRequestSnapshot
 
     if (
@@ -2032,22 +2061,23 @@ def _resolve_heartbeat_git_state(
         or snapshot.number != pull_request
         or snapshot.state != "open"
     ):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_pr_invalid: provider must report the requested open PR; "
-            "operator action required: select a valid open pull request"
+            "operator action required: select a valid open pull request", ToolPolicyRefusal,
         )
     if snapshot.author != login:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_other_author: PR is not authored by the configured identity; "
-            "operator action required: select the configured identity's own PR"
+            "operator action required: select the configured identity's own PR", ToolPolicyRefusal,
         )
     scope = create_server_discovered_heartbeat_scope(
         repository, snapshot, event_type="heartbeat_pr_maintenance",
     )
     if scope is None:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "heartbeat_pr_invalid: provider refs or configured repository binding are invalid; "
-            "operator action required: repair the repository binding or select valid PR refs"
+            "operator action required: repair the repository binding or select valid PR refs",
+            ToolPolicyRefusal,
         )
     if existing is not None:
         # Never re-pin a live checkout after the provider advances. Git publication
@@ -2076,13 +2106,10 @@ def revalidate_review_head_for_context(
     state = resolve_review_state_for_context(context, repository, pull_request)
     scope = state.action_scope
     client = _client_for_repository(scope.canonical_repo)
-    try:
-        snapshot = client.get_pull_request_snapshot(
-            scope.canonical_repo, scope.pr_number,
-        )
-    except ForgeError as exc:
-        _publish_scoped_error(SimpleNamespace(context=context), scope)
-        raise ToolException(f"pull-request operation rejected: {exc}") from exc
+    snapshot = _call(
+        lambda: client.get_pull_request_snapshot(scope.canonical_repo, scope.pr_number),
+        error_prefix="pull-request operation rejected: ",
+    )
     if (
         not isinstance(snapshot.repo, str)
         or snapshot.repo.lower() != scope.canonical_repo
@@ -2090,7 +2117,7 @@ def revalidate_review_head_for_context(
         or snapshot.state != "open"
         or snapshot.head_sha.lower() != scope.observed_head_sha
     ):
-        raise ToolException(
+        raise _publish_content_free_error(
             "pull-request operation rejected: pull request head advanced after scope issuance"
         )
 
@@ -2258,9 +2285,9 @@ def _require_own_pr_edit(scope: RepoPRActionScope) -> None:
     from .policy import RepoPRAction
 
     if RepoPRAction.PR_EDIT.value not in scope.allowed_operations:
-        raise ForgeError("pr_mark_ready refused: scope_missing_pr_edit")
+        raise _ContentFreeForgeError("pr_mark_ready refused: scope_missing_pr_edit")
     if not scope.pull_request_author or scope.pull_request_author != scope.principal:
-        raise ForgeError("pr_mark_ready refused: other_pr_author")
+        raise _ContentFreeForgeError("pr_mark_ready refused: other_pr_author")
 
 
 def _forge_timestamp(value: object) -> datetime:
@@ -2316,23 +2343,27 @@ def _client_for_repository(repository: str) -> ForgeClient:
 
 def _body(value: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ToolPolicyRefusal("body must be non-empty text; for example, body='Looks good'")
+        raise _publish_content_free_error(
+            "body must be non-empty text; for example, body='Looks good'", ToolPolicyRefusal,
+        )
     if len(value.encode("utf-8")) > _BODY_MAX_BYTES:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "body must be non-empty text within the 65536-byte UTF-8 limit; "
-            "for example, body='Looks good'"
+            "for example, body='Looks good'", ToolPolicyRefusal,
         )
     if "\x00" in value:
-        raise ToolPolicyRefusal(
-            "body must contain text without null bytes; for example, body='Looks good'"
+        raise _publish_content_free_error(
+            "body must contain text without null bytes; for example, body='Looks good'",
+            ToolPolicyRefusal,
         )
     return value
 
 
 def _repository(value: str) -> str:
     if not isinstance(value, str) or _REPOSITORY.fullmatch(value) is None:
-        raise ToolPolicyRefusal(
-            "repository must be text shaped 'owner/repo'; for example, repository='octocat/hello'"
+        raise _publish_content_free_error(
+            "repository must be text shaped 'owner/repo'; for example, repository='octocat/hello'",
+            ToolPolicyRefusal,
         )
     return value
 
@@ -2403,7 +2434,9 @@ def _pr_search(value: str) -> str:
 
 def _issue_number(value: int) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ToolPolicyRefusal("issue must be a positive integer; for example, issue=220")
+        raise _publish_content_free_error(
+            "issue must be a positive integer; for example, issue=220", ToolPolicyRefusal,
+        )
     return value
 
 
@@ -2414,8 +2447,9 @@ def resolve_issue_comment_target(repository: str, issue: int) -> IssueTarget:
     from mimir.access_control import is_configured_github_repo
 
     if not is_configured_github_repo(repo):
-        raise ToolPolicyRefusal(
-            "issue comment rejected: repository is not configured in GITHUB_REPOS"
+        raise _publish_content_free_error(
+            "issue comment rejected: repository is not configured in GITHUB_REPOS",
+            ToolPolicyRefusal,
         )
     return _call(lambda: _client_for_repository(repo).get_open_issue_target(repo, number))
 
@@ -2429,9 +2463,9 @@ def _path(value: str) -> str:
         or ".." in path.parts
         or any(ord(character) < 32 for character in value)
     ):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "path must be a relative repository path without '..' or control characters, "
-            "at most 4096 UTF-8 bytes; for example, path='src/app.py'"
+            "at most 4096 UTF-8 bytes; for example, path='src/app.py'", ToolPolicyRefusal,
         )
     return value
 
@@ -2459,15 +2493,26 @@ def _publish_scoped_error(runtime: ToolRuntime[AuthContext] | None, scope: RepoP
         return
 
 
+def _publish_content_free_error(
+    message: str, exception_type: type[ToolException] = ToolException,
+) -> ToolException:
+    """Attest only a controller diagnostic at the model-facing error boundary."""
+    from mimir.access_control import publish_protected_result
+
+    publish_protected_result((), content_free_error=message)
+    return exception_type(message)
+
+
 def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
-          scope: RepoPRActionScope | None = None) -> Any:
+          scope: RepoPRActionScope | None = None,
+          error_prefix: str = "", error_suffix: str = "") -> Any:
     try:
         return operation()
     except ForgeError as exc:
-        if isinstance(exc, ForgeReadUnavailable):
-            # A typed, fixed diagnostic contains no third-party content. Do
-            # not extend this exemption to arbitrary adapter error strings.
-            raise ToolPolicyRefusal(str(exc)) from exc
+        message = f"{error_prefix}{exc}{error_suffix}"
+        if isinstance(exc, _ContentFreeForgeError):
+            exception_type = ToolPolicyRefusal if isinstance(exc, ForgeReadUnavailable) else ToolException
+            raise _publish_content_free_error(message, exception_type) from exc
         if isinstance(exc, GitHubIdentityVerificationError):
             _latch_github_identity_degraded(exc)
             raise ToolException(
@@ -2476,7 +2521,7 @@ def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
         # The adapter may have contacted the forge before failing, so this is a
         # fault rather than a proven pre-execution policy refusal.
         _publish_scoped_error(runtime, scope)
-        raise ToolException(str(exc)) from exc
+        raise ToolException(message) from exc
 
 
 def _author_verdict(context: AuthContext, repo: str | RepoPRActionScope, author: str, client: Any) -> bool | None:
@@ -2776,8 +2821,7 @@ def _withhold_thread(runtime: ToolRuntime[AuthContext], scope: RepoPRActionScope
 def _publish_write_projection(runtime: ToolRuntime[AuthContext] | None, scope: RepoPRActionScope) -> None:
     """Attest our own completed write's result echo at the scoped head.
 
-    Call only after the adapter write returned: a failed write keeps result
-    classification's default untrusted label. The echo is server-authored, so
+    Call only after the adapter write returned. The echo is server-authored, so
     no author verdict applies and nothing PR-owned is fetched. A misbound scope
     publishes nothing, likewise keeping the untrusted default.
     """
@@ -3410,8 +3454,9 @@ def pr_inline_review_comment(
     """Add one inline review comment to a right-side line on the bound PR head."""
     scope = _scope(runtime, repository, pull_request)
     if isinstance(line, bool) or not isinstance(line, int) or line < 1 or line > 10_000_000:
-        raise ToolPolicyRefusal(
-            "line must be an integer from 1 through 10000000; for example, line=42"
+        raise _publish_content_free_error(
+            "line must be an integer from 1 through 10000000; for example, line=42",
+            ToolPolicyRefusal,
         )
     safe_path = _path(path)
     safe_body = _body(body)
@@ -3454,10 +3499,10 @@ def pr_edit_body(
     client = _client(scope)
     current = _call(lambda: client.get_pull_request(scope))
     if not allow_shrink and len(safe_body.encode("utf-8")) * 2 < len(current.body.encode("utf-8")):
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "pr_edit_body refused: new body is under 50% of the current description; "
             "read pr_metadata and pass the full body, or set allow_shrink=true "
-            "for a deliberate full rewrite"
+            "for a deliberate full rewrite", ToolPolicyRefusal,
         )
     _call(lambda: client.edit_pull_request_body(scope, safe_body))
     _publish_write_projection(runtime, scope)
@@ -3510,9 +3555,9 @@ def pr_rerequest_review(
     """Re-request one reviewer on the pull request bound to this turn."""
     scope = _scope(runtime, repository, pull_request)
     if _REVIEWER.fullmatch(reviewer) is None:
-        raise ToolPolicyRefusal(
+        raise _publish_content_free_error(
             "reviewer must be a 1-39 character GitHub login containing letters, digits, "
-            "or hyphens; for example, reviewer='octocat'"
+            "or hyphens; for example, reviewer='octocat'", ToolPolicyRefusal,
         )
     client = _client(scope)
     # Capture exact review IDs, not a model-supplied promise to request review.
