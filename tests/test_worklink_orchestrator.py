@@ -3699,6 +3699,126 @@ def test_builder_lease_timeout_classification_and_release_closure(
         assert ["chainlink", "issue", "label", "441", "worklink:ready"] not in calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    "never-admitted", "create-timeout", "unverified-create", "observe-timeout", "unverified-observe", "provider-error",
+])
+async def test_leaf_session_admission_retry_budget(tmp_path, monkeypatch, failure):
+    from mimir_cultivate.worklink import compute, orchestrator as orch
+    from mimir_cultivate.worklink.backends.base import SessionError, SessionNotAdmittedError, SessionOutcome
+    from mimir_cultivate.worklink.claims import SESSION_NOT_ADMITTED_PREFIX
+    from mimir_cultivate.worklink.dispatch_failures import (
+        autonomous_dispatch_block_reason, dispatch_failure_state_dir, failure_state_transaction,
+        load_failure_state, pending_failure_alerts,
+    )
+
+    repo, checkout = tmp_path / "repo", tmp_path / "checkout"
+    checkout.mkdir()
+    calls, runner = _orchestrator_runner(repo, checkout, files_stdout="", track_claims=True)
+    (tmp_path / "worklink.yaml").write_text(
+        "defaults:\n  max_claim_attempts: 1\n  allow_autonomous_local_subprocess: true\n")
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
+    monkeypatch.setattr(orch, "_cultivate_selected", lambda: False)
+    monkeypatch.setattr(orch, "_create_backend_checkout", lambda *args, attempt, **kwargs:
+                        CheckoutLease(441, attempt, repo, checkout, f"issue/441-a{attempt}", "main",
+                                      isolated_checkout=True))
+    monkeypatch.setattr(orch.WorklinkRunner, "_preserve_unpublished_attempt", lambda *args: None)
+    monkeypatch.setattr(orch, "_sweep_retained_attempts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(compute, "_heavy_lock_environment", lambda: {})
+    monkeypatch.setattr(orch, "_request_tracker_transition", lambda *args, **kwargs: None)
+    events = []
+    monkeypatch.setattr(orch, "_log_event", lambda event, **fields: events.append((event, fields)))
+
+    launches, observations = [], []
+    message = ("OpenCode leaf session never admitted after 180.000s "
+               "(admission_state=created, execution_state=pending, last_seq=0, input_id=None)")
+    if failure in {"create-timeout", "unverified-create"}:
+        message = "OpenCode leaf session never admitted: OpenCode session helper timed out under load"
+    if failure in {"observe-timeout", "unverified-observe"}:
+        message = "OpenCode session helper timed out under load; observation retries exhausted after 3 timeouts"
+
+    class Client:
+        async def session_create(self, request, **kwargs):
+            assert request.kind == "leaf"
+            sid = f"ses_fixture_{len(launches) + 1}"
+            handle = LaunchHandle("opencode_daemon", sid, opencode_session_id=sid, launch_generation="generation")
+            launches.append(handle)
+            if failure in {"create-timeout", "unverified-create"}:
+                raise SessionNotAdmittedError(uncertain=False, handle=handle, reason=message)
+            return handle
+
+        async def session_observe(self, handle):
+            observations.append(handle)
+            # A provider's error type alone cannot grant admission credit.
+            error = SessionError("session_not_admitted", message)
+            state = "not_admitted" if failure == "never-admitted" else "failed"
+            if failure in {"observe-timeout", "unverified-observe"}:
+                return SessionOutcome(handle.identifier, "incomplete", error=SessionError(
+                    "session_observe_helper_timeout", message))
+            return SessionOutcome(handle.identifier, state, error=error)
+
+        async def session_cancel(self, handle):
+            if failure in {"unverified-create", "unverified-observe"}:
+                raise RuntimeError("no cancellation witness")
+
+        async def session_release(self, handle):
+            assert failure not in {"unverified-create", "unverified-observe"}
+
+    daemon_compute = compute.OpenCodeDaemonComputeBackend(client=Client())
+    monkeypatch.setattr(compute, "OpenCodeDaemonComputeBackend", lambda **kwargs: daemon_compute)
+    claims = ChainlinkClaims(chainlink_bin="chainlink", agent_id="agent", runner=runner, home_path=tmp_path,
+                             max_attempts=1)
+    state_dir = dispatch_failure_state_dir(tmp_path)
+
+    async def run():
+        return await WorklinkRunner(home=tmp_path, repo=repo, runner=runner, agent_id="agent").run(
+            441, backend_name="opencode", test_command="echo ok", autonomous=True)
+
+    expected_retries = 2 if failure in {"never-admitted", "create-timeout"} else 0
+    for index in range(expected_retries + 1):
+        result = await run()
+        attempt = index + 1
+        deferred = index < expected_retries
+        assert result.status == ("refused" if deferred else "failed"), result.reason
+        assert result.attempt == len(launches) == attempt
+        assert message in json.loads(result.evidence_path.read_text())["failure_reason"]
+        ledger = load_failure_state(state_dir)["issues"]["441"]
+        assert message in ledger["terminal_error"]
+        assert ledger["failure_kind"] == ("session_not_admitted" if deferred else "operator_required")
+        assert ledger["attempt_consumed"] == (not deferred)
+        failure_event = [fields for event, fields in events if event == "worklink_run_failed"][-1]
+        assert failure_event["attempt_consumed"] == (not deferred)
+        comments = claims._issue_comments(441, strict=True)
+        assert claims.attempts_used(comments) == (0 if deferred else 1)
+        assert sum(comment.startswith(SESSION_NOT_ADMITTED_PREFIX) for comment in comments) == min(
+            attempt, expected_retries)
+        assert (load_run_state(tmp_path, 441) is not None) == (failure in {"unverified-create", "unverified-observe"})
+        if deferred:
+            assert ["chainlink", "issue", "label", "441", "worklink:ready"] in calls
+            retry_at = datetime.fromisoformat(ledger["retry_after"])
+            assert 441 in pending_failure_alerts(state_dir, now=retry_at - timedelta(seconds=1))[0]
+            assert pending_failure_alerts(state_dir, now=retry_at - timedelta(seconds=1))[1] == []
+            assert autonomous_dispatch_block_reason(state_dir, 441, now=retry_at) is None
+            assert (await run()).attempt is None
+            with failure_state_transaction(state_dir) as state:
+                state["issues"]["441"]["retry_after"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        else:
+            assert ["chainlink", "issue", "label", "441", "worklink:blocked"] in calls
+    assert observations == ([] if failure in {"create-timeout", "unverified-create"} else launches)
+
+
+def test_session_admission_retry_refuses_ambiguous_claim(tmp_path):
+    from mimir_cultivate.worklink.orchestrator import _session_admission_retry_marker
+
+    first = ClaimRecord(441, 1, "first", datetime.now(UTC))
+    other = replace(first, agent_id="other")
+    payload = json.loads(ISSUE_JSON)
+    payload["comments"] = [first.to_comment(), other.to_comment()]
+    _, runner = _orchestrator_runner(tmp_path, tmp_path, issue_json=json.dumps(payload))
+    claims = ChainlinkClaims(chainlink_bin="chainlink", agent_id="first", runner=runner)
+    assert _session_admission_retry_marker(claims, 441, 1) is None
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux factory executor uses SOCK_SEQPACKET")
 @pytest.mark.parametrize("worker_state,deadline,exit_code", [
     pytest.param("exited", True, 0, id="exited-timeout"),
