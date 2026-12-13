@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import runpy
 import shlex
-import stat
 import subprocess
 import sys
 
@@ -30,7 +29,8 @@ def executable(path: Path, body: str) -> Path:
 
 
 @pytest.fixture
-def launcher(tmp_path, short_socket_dir):
+def launcher(tmp_path, short_socket_dir, request):
+    mimir = getattr(request, "param", "worklink") == "mimir"
     layer = installer.render_layer("rust", "1.99.1", "root:sha")
     command = next(line for line in layer.splitlines() if " | base64 -d > /usr/local/bin/sccache" in line)
     encoded = shlex.split(command.split("printf %s ", 1)[1])[0]
@@ -39,6 +39,7 @@ def launcher(tmp_path, short_socket_dir):
     assert "mv /usr/local/bin/sccache /usr/local/libexec/sccache && " in command
     assert "chown root:root /usr/local/bin/sccache && chmod 0755 /usr/local/bin/sccache" in command
     assert "install -d -o worklink -g worklink -m 0700 /var/tmp/mimir-sccache\n" in layer
+    assert "install -d -o mimir -g mimir -m 0700 /var/tmp/mimir-sccache-mimir\n" in layer
     uncached = installer.render_layer("rust", "1.99.1", "root:sha", sccache=False)
     assert "/var/tmp/mimir-sccache" not in uncached
     assert "/usr/local/libexec/sccache" not in uncached
@@ -52,20 +53,39 @@ if sys.argv[1:] == ['--version']:
 # hand-written length check. tempfile uses the launcher's actual environment.
 with tempfile.TemporaryDirectory(prefix='sccache') as directory:
     path = str(pathlib.Path(directory) / 'sock')
-    with socket.socket(socket.AF_UNIX) as listener:
+    server_socket = pathlib.Path(os.environ['SCCACHE_SERVER_UDS'])
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as server:
         listener.bind(path)
+        server.bind(str(server_socket))
         scratch = pathlib.Path(os.environ['TMPDIR'])
         cache = pathlib.Path(os.environ['SCCACHE_DIR'])
         (cache / 'launch.json').write_text(json.dumps({
-            'socket': path, 'tmp': str(scratch),
+            'socket': path, 'server_socket': str(server_socket), 'tmp': str(scratch),
             'mode': scratch.stat().st_mode & 0o777,
             'uid': scratch.stat().st_uid,
         }))
-        sys.exit(subprocess.call(sys.argv[1:]))
+        status = subprocess.call(sys.argv[1:])
+        server_socket.unlink()
+        sys.exit(status)
 """)
-    wrapper = executable(tmp_path / "sccache", source.split("\n", 1)[1].replace(
-        'SCCACHE = "/usr/local/libexec/sccache"', f"SCCACHE = {str(raw)!r}").replace(
-        'SCCACHE_TMPDIR = "/var/tmp/mimir-sccache"', f"SCCACHE_TMPDIR = {str(short_socket_dir)!r}"))
+    # The test process owns its fixture paths; remap the image euid and paths.
+    # Both cases export the same default cache path, just like the image.
+    scratch_base = short_socket_dir / "startup"
+    cache_base = tmp_path / "cache"
+    suffix = "-mimir" if mimir else ""
+    fixture_mimir_uid = os.geteuid() if mimir else os.geteuid() + 1
+    scratch = scratch_base.with_name(scratch_base.name + suffix)
+    cache = cache_base.with_name(cache_base.name + suffix)
+    scratch.mkdir(mode=0o700)
+    cache.mkdir(mode=0o700)
+    wrapper = executable(
+        tmp_path / "sccache",
+        source.split("\n", 1)[1]
+        .replace('SCCACHE = "/usr/local/libexec/sccache"', f"SCCACHE = {str(raw)!r}")
+        .replace('SCCACHE_TMPDIR = "/var/tmp/mimir-sccache"', f"SCCACHE_TMPDIR = {str(scratch_base)!r}")
+        .replace(f"SCCACHE_DIR = {json.dumps(installer.SCCACHE_DIR)}", f"SCCACHE_DIR = {str(cache_base)!r}")
+        .replace("MIMIR_UID = 1001", f"MIMIR_UID = {fixture_mimir_uid}"),
+    )
     compiler = executable(tmp_path / "rustc", """
 import json, os, pathlib, sys
 with (pathlib.Path(os.environ['SCCACHE_DIR']) / 'compiler-calls').open('a') as calls:
@@ -78,10 +98,8 @@ target.write_text(json.dumps({'argv': sys.argv[1:], 'tmp': os.environ['TMPDIR']}
 """)
     home = tmp_path / ("session-" + "x" * 120) / "home"
     (home / "tmp").mkdir(parents=True, mode=0o700)
-    cache = tmp_path / "cache"
-    cache.mkdir(mode=0o700)
     env = session_environment(
-        {**installer.toolchain_test_env("rust"), "SCCACHE_DIR": str(cache)},
+        {**installer.toolchain_test_env("rust"), "SCCACHE_DIR": str(cache_base)},
         home=home, git_settings=(), credentials={},
     )
     assert len(os.fsencode(env["TMPDIR"])) > 108
@@ -89,7 +107,8 @@ target.write_text(json.dumps({'argv': sys.argv[1:], 'tmp': os.environ['TMPDIR']}
     # runtime environment continue to use /usr/local/bin/sccache in production.
     assert env["RUSTC_WRAPPER"] == "/usr/local/bin/sccache"
     env["RUSTC_WRAPPER"] = str(wrapper)
-    return wrapper, raw, compiler, env, cache, short_socket_dir
+    env["SCCACHE_SERVER_UDS"] = str(short_socket_dir / "untrusted.sock")
+    return wrapper, raw, compiler, env, cache, scratch
 
 
 def compile_command(launcher, tmp_path):
@@ -105,13 +124,14 @@ def assert_cached_compile(launcher, result, artifact):
     assert "worklink_sccache_fallback" not in result.stderr
     launch = json.loads((cache / "launch.json").read_text())
     assert len(os.fsencode(launch["socket"])) < 108
-    assert launch["tmp"] != env["TMPDIR"]
+    assert Path(launch["tmp"]) == scratch
+    assert Path(launch["server_socket"]).parent == scratch
     assert launch["mode"] == 0o700
     assert launch["uid"] == os.geteuid()
     # The server inherits TMPDIR, so its root must survive client exit.
     assert scratch.is_dir()
     assert cache.stat().st_uid == os.geteuid()
-    assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+    assert cache.stat().st_mode & 0o777 == 0o700
     # An unrelated tool launched in the same session still sees the private tmp.
     other = subprocess.run(
         [sys.executable, "-c", "import os; print(os.environ['TMPDIR'])"],
@@ -120,10 +140,24 @@ def assert_cached_compile(launcher, result, artifact):
     assert other.stdout.strip() == env["TMPDIR"]
 
 
-def test_sccache_long_session_tmpdir_socket_bound(launcher, tmp_path):
+@pytest.mark.parametrize("launcher", ["worklink", "mimir"], indirect=True)
+def test_sccache_uses_euid_private_cache_and_socket_dirs(launcher, tmp_path):
     command, artifact = compile_command(launcher, tmp_path)
     result = subprocess.run(command, env=launcher[3], capture_output=True, text=True)
     assert_cached_compile(launcher, result, artifact)
+    if launcher[4].name == "cache-mimir":
+        assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("launcher", ["worklink", "mimir"], indirect=True)
+def test_sccache_respects_an_owned_cache_override(launcher, tmp_path):
+    wrapper, raw, compiler, env, _, scratch = launcher
+    cache = tmp_path / "custom-cache"
+    cache.mkdir(mode=0o700)
+    env["SCCACHE_DIR"] = str(cache)
+    command, artifact = compile_command(launcher, tmp_path)
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert_cached_compile((wrapper, raw, compiler, env, cache, scratch), result, artifact)
 
 
 @pytest.mark.parametrize("diagnostic", [False, True], ids=["rust-gate", "focused-evidence"])
@@ -178,7 +212,9 @@ sys.exit(2)
     compiled = json.loads(artifact.read_text())
     assert compiled["tmp"] == env["TMPDIR"]
     assert compiled["argv"] == command[2:]
-    warning = next(json.loads(line) for line in result.stderr.splitlines() if line.startswith("{"))
+    # Cargo forwards plain stderr, but can suppress lines starting with "{"
+    # as dependency diagnostics (also in nextest's JSON message mode).
+    warning = next(json.loads(line) for line in result.stderr.splitlines() if line.startswith(" {"))
     assert warning["event"] == "worklink_sccache_fallback"
     assert warning["level"] == "warning"
     assert expected in warning["cause"]
@@ -269,7 +305,7 @@ def test_sccache_unsafe_tmp_directory_falls_back_without_using_cache(launcher, t
     warning = json.loads(result.stderr)
     assert warning["event"] == "worklink_sccache_fallback"
     assert "private and worker-owned" in warning["cause"]
-    assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+    assert cache.stat().st_mode & 0o777 == 0o700
 
 
 def test_sccache_admin_version_uses_pinned_binary(launcher):
@@ -290,28 +326,44 @@ def test_sccache_admin_failure_never_falls_through(launcher, args):
     assert "FileNotFoundError" in result.stderr
 
 
+@pytest.mark.parametrize("purpose", ["temporary", "cache"])
 @pytest.mark.parametrize("failure", ["symlink", "owner", "group", "other", "file"])
-def test_sccache_tmp_directory_guard_fails_closed(tmp_path, monkeypatch, failure):
+def test_sccache_directory_guard_fails_closed(tmp_path, monkeypatch, purpose, failure):
     namespace = runpy.run_path(str(SOURCE))
+    uid = os.geteuid()
     scratch = tmp_path / "scratch"
+    cache = tmp_path / "cache"
     scratch.mkdir(mode=0o700)
+    cache.mkdir(mode=0o700)
+    directory = scratch if purpose == "temporary" else cache
     if failure == "symlink":
         link = tmp_path / "link"
-        link.symlink_to(scratch, target_is_directory=True)
-        scratch = link
+        link.symlink_to(directory, target_is_directory=True)
+        directory = link
     elif failure == "owner":
-        uid = os.geteuid()
-        monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+        real_lstat = os.lstat
+
+        def foreign_owner(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if path == str(directory):
+                fields = list(info)
+                fields[4] = uid + 1
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(os, "lstat", foreign_owner)
     elif failure == "file":
-        scratch.rmdir()
-        scratch.write_text("")
-        scratch.chmod(0o700)
+        directory.rmdir()
+        directory.write_text("")
+        directory.chmod(0o700)
     else:
-        scratch.chmod(0o770 if failure == "group" else 0o707)
+        directory.chmod(0o770 if failure == "group" else 0o707)
     run_cache = namespace["run_cache"]
-    run_cache.__globals__["SCCACHE_TMPDIR"] = str(scratch)
+    run_cache.__globals__["MIMIR_UID"] = uid + 1
+    run_cache.__globals__["SCCACHE_TMPDIR"] = str(directory if purpose == "temporary" else scratch)
+    monkeypatch.setenv("SCCACHE_DIR", str(directory if purpose == "cache" else cache))
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: calls.append(a) or subprocess.CompletedProcess(a, 0))
-    with pytest.raises(PermissionError, match="private and worker-owned"):
+    with pytest.raises(PermissionError, match=f"{purpose} directory must be private and worker-owned"):
         run_cache(["rustc"])
     assert not calls

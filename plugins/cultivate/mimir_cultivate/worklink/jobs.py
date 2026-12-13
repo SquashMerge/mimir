@@ -742,23 +742,52 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
             HOST_ENV: reference["host_socket"]}
 
 
-async def session_jobs(controller: Path, session: str, *, close: bool = False,
-                       require_live: bool = False) -> bool:
+def _job_reference(controller: Path, session: str) -> dict:
+    from .daemon_service import read_json
+
+    reference = read_json(reference_path(controller, session), uid=os.geteuid(), mode=0o600)
+    if (not isinstance(reference, dict)
+            or type(reference.get("pid")) is not int or reference["pid"] <= 1
+            or type(reference.get("ticks")) is not int or reference["ticks"] <= 0
+            or not isinstance(reference.get("finished"), str) or not Path(reference["finished"]).is_absolute()):
+        raise RuntimeError("invalid session job relay witness")
+    return reference
+
+
+def _require_closed_marker(reference: dict) -> None:
     from .daemon_service import read_json
 
     try:
-        reference = read_json(reference_path(controller, session), uid=os.geteuid(), mode=0o600)
+        ended = read_json(Path(reference["finished"]), uid=os.geteuid(), mode=0o600)
+    except FileNotFoundError:
+        raise RuntimeError("session job cleanup unverified: jobs channel has no closed marker") from None
+    if not isinstance(ended, dict) or set(ended) != {"closed"} or ended["closed"] is not True:
+        raise RuntimeError("session job cleanup unverified: jobs channel closed marker is invalid")
+
+
+def require_jobs_closed(controller: Path, session: str, *, require_reference: bool = True) -> None:
+    """Local-only proof. Do not contact or restart the listener during attestation."""
+    try:
+        reference = _job_reference(controller, session)
+    except FileNotFoundError:
+        if require_reference:
+            raise RuntimeError("session job cleanup unverified: missing job relay witness") from None
+        return
+    if _alive([reference["pid"], reference["ticks"]]):
+        raise RuntimeError("session job cleanup unverified: job relay is still alive")
+    _require_closed_marker(reference)
+
+
+async def session_jobs(controller: Path, session: str, *, close: bool = False,
+                       require_live: bool = False) -> bool:
+    try:
+        reference = _job_reference(controller, session)
     except FileNotFoundError:
         return False
     witness = [reference["pid"], reference["ticks"]]
     if not _alive(witness):
         # A vanished server alone is not proof that its children were reaped.
-        try:
-            ended = read_json(Path(reference["finished"]), uid=os.geteuid(), mode=0o600)
-        except FileNotFoundError:
-            raise RuntimeError("session job cleanup unverified") from None
-        if ended != {"closed": True}:
-            raise RuntimeError("session job cleanup unverified")
+        _require_closed_marker(reference)
         if require_live:
             raise JobServiceUnavailable(
                 "JobServiceUnavailable: lifetime host exited with clean shutdown; "
@@ -789,11 +818,20 @@ async def session_jobs(controller: Path, session: str, *, close: bool = False,
                     "JobServiceUnavailable: host health probe timed out; "
                     "bounded listener recovery/probe failed; retain work") from None
             raise
-    await rpc(reference, "close")
-    # Acknowledgment alone isn't quiescence. Verify the exact service exited.
-    async with asyncio.timeout(5):
-        while _alive(witness):
-            await asyncio.sleep(0.02)
+    # At the builder deadline the lifetime host can close its socket before it
+    # replies to "close". Allow that in-flight shutdown to finish, and use only
+    # the local exit + closed marker as proof. Never restart a closing listener.
+    try:
+        async with asyncio.timeout(5):
+            try:
+                await _rpc({**reference, "socket": reference.get("host_socket", reference["socket"])}, "close")
+            except (OSError, ValueError, RuntimeError):
+                pass
+            while _alive(witness):
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        pass
+    require_jobs_closed(controller, session)
     return False
 
 

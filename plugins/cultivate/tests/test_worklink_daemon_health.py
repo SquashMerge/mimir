@@ -62,8 +62,8 @@ def test_native_health_accepts_only_supported_codex_methods(method):
 
 
 @pytest.mark.parametrize(("value_method", "column", "expected"), [
-    # OpenCode 2.4.3 POST /api/credential (the controller's import) leaves
-    # method_id NULL; see opencode_2_4_3/auth-import-result.json.
+    # OpenCode 2.5.1 POST /api/credential (the controller's import) leaves
+    # method_id NULL; see opencode_2_5_1/auth-import-result.json.
     ("chatgpt-browser", None, "locally_unexpired"),
     ("chatgpt-headless", None, "locally_unexpired"),
     ("unknown", None, "malformed"), (None, None, "malformed"),
@@ -120,7 +120,7 @@ def test_native_missing_table_unavailable_and_no_follow(tmp_path):
 
 def status(**updates):
     return {"version": 1, "launch_generation": str(uuid4()), "checked_at_ms": NOW,
-            "daemon_state": "ready", "daemon_version": "2.4.3", "login_state": "locally_unexpired",
+            "daemon_state": "ready", "daemon_version": "2.5.1", "login_state": "locally_unexpired",
             "login_expires_at_ms": NOW + 60000, "telemetry_state": "off", **updates}
 
 
@@ -141,7 +141,7 @@ def test_status_freshness_edges(age):
     assert health.parse_status(payload, now=NOW) == payload
 
 
-@pytest.mark.parametrize("version", ["2.2.7", "2.3.0"])
+@pytest.mark.parametrize("version", ["2.2.7", "2.3.0", "2.4.3"])
 def test_status_rejects_ready_old_opencode(version):
     with pytest.raises(ValueError, match="invalid daemon status"):
         health.parse_status(status(daemon_version=version), now=NOW)
@@ -236,7 +236,7 @@ async def test_workloads_refuse_with_real_daemon_health(tmp_path, monkeypatch, s
     paths, ids, env = fixture_status(tmp_path, monkeypatch, login=login)
     bind_gate_fixture(paths, ids, env, monkeypatch)
     payload = json.loads(paths.status.read_text())
-    payload.update(daemon_state=state, daemon_version="2.4.3" if state == "ready" else None)
+    payload.update(daemon_state=state, daemon_version="2.5.1" if state == "ready" else None)
     paths.status.write_text(json.dumps(payload))
     monkeypatch.setattr(health, "daemon_health", partial(health.daemon_health, paths=paths, identities=ids))
     observed = health.daemon_health(dict(os.environ))
@@ -373,7 +373,8 @@ async def test_health_hook_preserves_executor_and_sanitizes_errors(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("version", "expected"), [("2.4.3", "ready"),
+@pytest.mark.parametrize(("version", "expected"), [("2.5.1", "ready"),
+                                                     ("2.4.3", "version_mismatch"),
                                                      ("2.3.0", "version_mismatch"),
                                                     pytest.param("2.2.7", "version_mismatch", id="reject_opencode_2_2_7"),
                                                     ("2.2.6", "version_mismatch"), ("2.3.1", "version_mismatch"),
@@ -421,7 +422,9 @@ async def test_authenticated_info_status_publication(tmp_path, monkeypatch, caps
         assert result["zombie_count"] == 101
         assert result["zombie_parents"] == [sample[0].public()]
         assert result["daemon_state"] == expected
-        assert result["daemon_version"] == (version if version in {"2.4.3", "2.3.0", "2.2.7", "2.2.6", "2.3.1"} else None)
+        assert result["daemon_version"] == (
+            version if version in {"2.5.1", "2.4.3", "2.3.0", "2.2.7", "2.2.6", "2.3.1"} else None
+        )
         assert result["login_state"] == "missing"
         assert fake.password not in paths.status.read_text()
         assert "not-a-version-private" not in paths.status.read_text()

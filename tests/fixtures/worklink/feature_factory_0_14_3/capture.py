@@ -12,7 +12,7 @@ import tempfile
 from mimir_cultivate.worklink.backends.feature_factory import FeatureFactoryBackend
 
 
-def capture(root: Path, old_cli: Path, new_cli: Path) -> dict:
+def capture(root: Path, old_cli: Path, new_cli: Path, *, old_version: str = "0.14.3") -> dict:
     repo, home = root / "repo", root / "home"
     repo.mkdir()
     home.mkdir()
@@ -35,7 +35,7 @@ def capture(root: Path, old_cli: Path, new_cli: Path) -> dict:
     (repo / "README.md").write_text("Upgrade fixture\n")
     run(["git", "add", "."])
     run(["git", "commit", "-m", "Seed offline factory fixture"])
-    assert json.loads((old_cli.parent.parent / "package.json").read_text())["version"] == "0.14.3"
+    assert json.loads((old_cli.parent.parent / "package.json").read_text())["version"] == old_version
 
     # Use the controller's real launcher admission, argv and status parser, with
     # only subprocess environment replaced by the isolated scratch environment.

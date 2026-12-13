@@ -628,7 +628,7 @@ def _recover_session(args: argparse.Namespace) -> int:
     from mimir.event_logger import init_logger
     from .worklink.autonomy import chainlink_bin
     from .worklink.claims import ChainlinkClaims, _CLAIM_CRITICAL_SECTION, worklink_lock_claimant
-    from .worklink.control import _claim_mutex, _runner, release_worklink_leaf_session
+    from .worklink.control import _claim_mutex, _runner, release_worklink_leaf_session, report_session_refusal
     from .worklink.dispatch_failures import (
         clear_operator_incident, current_failure_record, dispatch_failure_state_dir,
     )
@@ -642,15 +642,21 @@ def _recover_session(args: argparse.Namespace) -> int:
 
     home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
     run, binary = _runner(home), chainlink_bin()
+    operation_name = "session_release"
     try:
         if not args.confirm_quiescent:
             raise ValueError("operator_confirmation_required")
         claimant = worklink_lock_claimant(home)
-        if args.worklink_action == "release-session" and release_worklink_leaf_session(
-            home, args.issue_id, args.attempt, runner=run, chainlink_bin=binary,
-        ):
-            print(f"worklink #{args.issue_id}: release-session succeeded")
-            return 0
+        if args.worklink_action == "release-session":
+            released = release_worklink_leaf_session(
+                home, args.issue_id, args.attempt, confirm_quiescent=args.confirm_quiescent,
+                runner=run, chainlink_bin=binary,
+            )
+            if released is not None:
+                method = " on operator attestation" if released else ""
+                print(f"worklink #{args.issue_id}: release-session succeeded{method}")
+                return 0
+            operation_name = "session_release_quiescent"
         recovering = args.worklink_action in {"resume-session", "rearm-session"}
         # Lease first, then claim mutex: fence both a surviving controller and
         # replacement dispatch through session recovery and label publication.
@@ -750,7 +756,10 @@ def _recover_session(args: argparse.Namespace) -> int:
                 if run([binary, "issue", "label", str(args.issue_id), "worklink:ready"]).returncode:
                     raise RuntimeError("session_resumed_but_rearm_failed")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        print(f"{args.worklink_action} refused: {exc}", file=sys.stderr)
+        detail = (report_session_refusal(home, args.issue_id, args.attempt, command=args.worklink_action,
+                                         operation=operation_name, exc=exc)
+                  if args.worklink_action == "release-session" else str(exc))
+        print(f"{args.worklink_action} refused: {detail}", file=sys.stderr)
         return 1
     print(f"worklink #{args.issue_id}: {args.worklink_action} succeeded")
     return 0

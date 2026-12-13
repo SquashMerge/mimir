@@ -30,8 +30,8 @@ class DaemonConfigError(ValueError):
     """Invalid policy input, with a fixed credential-free diagnostic."""
 
 
-# Closed inventory from opencode2-feature-factory@0.15.0/plugin/agents.js and
-# feature-factory@0.15.0/agents/*.md. Review alongside the adapter pin.
+# Closed inventory from opencode2-feature-factory@0.15.1/plugin/agents.js and
+# feature-factory@0.15.1/agents/*.md. Review alongside the adapter pin.
 FACTORY_PROFILE_KEYS = frozenset({
     "feature-factory", "run-orchestrator", "story-writer",
     "codebase-researcher", "design-interpreter", "spec-writer", "work-decomposer",
@@ -333,7 +333,9 @@ def daemon_configuration(
             "disabledTraces": [] if capture else ["session", "llm", "tool"],
             "capturePromptInLogs": capture, "captureModelContext": capture,
         }
-    factory: dict[str, object] = {"package": "opencode2-feature-factory@0.15.0"}
+    # Project config discovery is disabled in daemon_environment. We declare no
+    # MCP servers here, so there is no remote connection to opt out of pooling.
+    factory: dict[str, object] = {"package": "opencode2-feature-factory@0.15.1"}
     config: dict[str, object] = {"plugins": [
         factory, {"package": "@devtheops/opencode-plugin-otel@2.1.0", "options": options},
     ]}

@@ -28,6 +28,7 @@ class RepositoryTestLeg:
     command: str
     env: tuple[tuple[str, str], ...] = ()
     default_paths: tuple[str, ...] = ()
+    timeout_s: int | None = None
 
 
 _TEST_LEG_ENV_NAMES = frozenset({"MIMIR_PLUGINS", "MIMIR_ACCESS_CONTROL_ENFORCED"})
@@ -289,7 +290,7 @@ def _parse_test_suites(
                 leg_label = f"{suite_label}.{field}[{leg_index}]"
                 allowed = {"name", "command", "env"}
                 if field == "legs":
-                    allowed.add("default_paths")
+                    allowed.update({"default_paths", "timeout_s"})
                 if not isinstance(entry, dict) or set(entry) - allowed:
                     raise ValueError(f"{leg_label} must be a mapping with known fields")
                 leg_name = entry.get("name")
@@ -310,8 +311,13 @@ def _parse_test_suites(
                 paths = entry.get("default_paths", [])
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError(f"{leg_label}.default_paths must be a list of paths")
+                leg_timeout = entry.get("timeout_s")
+                if "timeout_s" in entry and (
+                    type(leg_timeout) is not int or not 60 <= leg_timeout <= 10800
+                ):
+                    raise ValueError(f"{leg_label}.timeout_s must be an integer between 60 and 10800")
                 leg_names.add(leg_name)
-                legs.append(RepositoryTestLeg(leg_name, leg_command, leg_env, tuple(paths)))
+                legs.append(RepositoryTestLeg(leg_name, leg_command, leg_env, tuple(paths), leg_timeout))
             steps[field] = tuple(legs)
         default = item.get("default", False)
         if not isinstance(default, bool):
@@ -1068,6 +1074,7 @@ def _discard_review_edits(
 def _dispose_prior_turn_draft(
     lease: PRCheckoutLease, scope: RepoPRActionScope, runner: Runner,
     notices: list[dict[str, str]] | None = None,
+    *, retained_head: str | None = None,
 ) -> None:
     current = _lease_turn_id()
     if current is not None and lease.last_turn_id == current:
@@ -1133,7 +1140,10 @@ def _dispose_prior_turn_draft(
     # Event delivery is mandatory here, unlike best-effort diagnostic logging.
     log_event_sync("pr_checkout_prior_turn_draft_archived", repository=scope.canonical_repo,
                    pull_request=scope.pr_number, **notice)
-    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard", scope.observed_head_sha],
+    # A recorded repair still needs attestation, but archiving its uncommitted
+    # draft must not reset the committed candidate to the published head.
+    _run(runner, ["git", "-C", str(lease.path), "reset", "--hard",
+                  retained_head or scope.observed_head_sha],
          "archived prior-turn draft reset failed")
     _run(runner, ["git", "-C", str(lease.path), "clean", "-fd"], "archived prior-turn draft clean failed")
     if _run(runner, ["git", "-C", str(lease.path), "status", "--porcelain=v1", "--untracked-files=all"],
@@ -2288,9 +2298,17 @@ def pending_pr_checkout_lease_wakes(root: Path) -> list[tuple[Path, dict[str, An
     for bundle in sorted((root / _RECOVERY_DIRECTORY).glob("*.bundle")):
         try:
             record = _read_recovery_record(bundle, root)
-            path = Path(record["lease"]["path"])
-            if (record.get("wake_pending") is True and path.parent == root
-                    and not path.exists()):
+            if record.get("wake_pending") is not True:
+                continue
+            if record["consumed"]:
+                # An operator restore wakes a surviving target checkout.
+                path = Path(record["restored_into"])
+                ready = path.is_dir()
+            else:
+                # A reclamation wakes only after the source checkout is gone.
+                path = Path(record["lease"]["path"])
+                ready = not path.exists()
+            if ready and path.parent == root and path.name != ".." and not path.is_symlink():
                 pending.append((bundle, record))
         except (OSError, RuntimeError, KeyError, TypeError, ValueError):
             continue
@@ -2451,6 +2469,13 @@ def _recovery_scope_matches(raw: dict[str, Any], scope: RepoPRActionScope) -> bo
     )
 
 
+def _same_repair_scope_identity(prior: RepoPRActionScope, scope: RepoPRActionScope) -> bool:
+    return all(getattr(prior, key) == getattr(scope, key) for key in (
+        "principal", "canonical_repo", "canonical_origin", "canonical_root",
+        "pr_number", "destination_ref", "head_repo", "head_remote",
+    ))
+
+
 def _recovery_identity(scope: RepoPRActionScope) -> dict[str, Any]:
     return {
         "canonical_repo": scope.canonical_repo,
@@ -2493,15 +2518,16 @@ def _restore_reclaimed_bundles(
     def stranded(
         bundle: Path, record: dict[str, Any], detail: str, *, current_published: str | None = None,
     ) -> None:
+        restore = f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
         notice = {
             "reason": "recovery_bundle_stranded", "bundle_id": bundle.stem,
             "head": record["head"], "published_head": current_published or published,
             "bundle_published_head": record.get("published_head") or "<missing>",
             "detail": detail,
             "recovery": (
-                "re-scope on the next ordinary PR event" if detail == "scoped_head_stale" else
-                "operator action required: inspect with `mimir cultivate pr-lease recovery list`; "
-                f"select with `mimir cultivate pr-lease recovery restore {bundle.stem}` or rebuild"
+                f"re-scope on the next ordinary PR event, or run {restore} with a current matching lease"
+                if detail == "scoped_head_stale" else
+                f"operator action required: obtain a current matching lease, then run {restore} or rebuild"
             ),
         }
         if review_state is not None:
@@ -2552,10 +2578,7 @@ def _restore_reclaimed_bundles(
             attest_resume is not None
             and record.get("published_head") == published
             and prior is not None
-            and all(getattr(prior, key) == getattr(scope, key) for key in (
-                "principal", "canonical_repo", "canonical_origin", "canonical_root",
-                "pr_number", "destination_ref", "head_repo", "head_remote",
-            ))
+            and _same_repair_scope_identity(prior, scope)
         )
         scope_matches = scope_matches or attested_restore
         if not scope_matches and record.get("published_head") == published:
@@ -2599,7 +2622,9 @@ def _restore_reclaimed_bundles(
                 stranded(bundle, record, "lease_head_not_ancestor")
             elif not scope_matches:
                 stranded(bundle, record, "scope_mismatch")
-            elif record["head"] != current:
+            elif record["head"] != current or bundle_id is not None:
+                # An operator can select a refusal snapshot of the current
+                # checkout to re-attest it and request a wake without a reset.
                 eligible.append((bundle, record))
         finally:
             for ref in ("work", "published"):
@@ -2648,7 +2673,7 @@ def _restore_reclaimed_bundles(
         lease, head_sha=record["head"], recovered=True,
         lineage=_recorded_lineage(record["lease"]),
         explicit_restore_head=(
-            record["head"] if bundle_id is not None and record.get("superseded_by")
+            record["head"] if bundle_id is not None
             else _recorded_explicit_restore_head(record["lease"])
         ),
     )
@@ -2673,6 +2698,7 @@ def _restore_reclaimed_bundles(
                                  attest_resume, prior=candidate)
         _write_recovery_record(bundle.with_suffix(".json"), {
             **record, "consumed": True, "restored_into": str(lease.path),
+            "wake_pending": bundle_id is not None,
             "commit_range": f"{published}..{record['head']}",
         })
     except BaseException as exc:
@@ -2869,6 +2895,7 @@ def restore_pr_lease_recovery(
         _assert_unverified_recovery_operator()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", bundle_id):
         raise ValueError("invalid recovery bundle id")
+    restore_command = f"mimir cultivate pr-lease recovery restore {'--unverified ' if unverified else ''}{bundle_id}"
     if lease_root is not None and lease_root.is_symlink():
         raise RuntimeError("PR checkout lease root may not be a symlink")
     root = (lease_root.resolve(strict=True) if lease_root is not None
@@ -2934,17 +2961,16 @@ def restore_pr_lease_recovery(
                        "recovery_bundle_stranded" if state.checkout_recovery_notices else "not_eligible"),
             "bundle_id": bundle_id, "path": str(restored.path),
             "candidate_commits": candidates, "notices": state.checkout_recovery_notices,
-            **({"recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list` "
-                           "and restore under the correct PR authority, or rebuild"}
+            "wake_pending": bool(candidates),
+            **({"recovery": "operator action required: obtain a current matching lease, then run "
+                            f"`{restore_command}` or rebuild"}
                if not candidates else {}),
         }
-    except RuntimeError as exc:
-        if "operator action required:" in str(exc):
-            raise
-        raise RuntimeError(
-            f"{exc}; operator action required: inspect `mimir cultivate pr-lease recovery list`, "
-            "repair the reported condition and restore explicitly, or rebuild"
-        ) from exc
+    except (RuntimeError, LeaseAttestationRefusal, RepoTestPendingRefusal) as exc:
+        if "operator action required:" not in str(exc):
+            exc.args = (f"{exc}; operator action required: repair the reported condition "
+                        f"and run `{restore_command}`, or rebuild",)
+        raise
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -3560,6 +3586,7 @@ def _foreign_candidate_head(
 
 def interrupted_pr_checkout(
     lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner = _default_runner,
+    verified_merge_target: str | None = None,
 ) -> InterruptedGitOperation | None:
     """Prove an interrupted operation belongs to this exact PR, not any detached HEAD."""
     git_dir = lease.path / ".git"
@@ -3613,6 +3640,7 @@ def interrupted_pr_checkout(
         admitted = lease.interrupted_operation
         allowed_targets = {
             scope.observed_base_sha.lower(), lease.base_sha.lower(), lease.scope_base_sha.lower(),
+            verified_merge_target,
         }
         if admitted is not None and admitted.kind == "merge":
             allowed_targets.add(admitted.target)
@@ -3850,9 +3878,8 @@ def _reclaim_changed_base_candidate(
     lease.revoke()
     notice = {
         "reason": "retained_lease_base_changed", "head": head,
-        "bundle": str(bundle), "expires_at": lease.expires_at.isoformat(),
-        "recovery": "operator action required: inspect `mimir cultivate pr-lease recovery list`; "
-                    "review the preserved work or rebuild on the fresh base",
+        "bundle": str(bundle), "bundle_id": bundle.stem, "expires_at": lease.expires_at.isoformat(),
+        "recovery": f"operator action required: `mimir cultivate pr-lease recovery restore {bundle.stem}`",
     }
     notice["message"] = (
         f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: local HEAD {head}, "
@@ -3875,8 +3902,11 @@ def _rebind_foreign_candidate(
     review_state: RepoReviewState | None,
     runner: Runner,
     attest_resume: Callable[[PRCheckoutLease], None] | None = None,
+    retained_repair: bool = False,
 ) -> PRCheckoutLease:
     """Move a proven same-PR lease onto the current immutable turn scope."""
+    if retained_repair and attest_resume is None:
+        raise RuntimeError("retained PR repair requires fresh checkout attestation")
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     _dispose_prior_turn_draft(
         lease, scope, runner,
@@ -3914,13 +3944,15 @@ def _rebind_foreign_candidate(
         ["git", "-C", str(lease.path), "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
         "fetched PR base is missing during lease recovery",
     ).lower()
-    # The recorded base bounds the attested local history, not the latest
-    # remote tip. Keep it only while both the event and live base bracket it.
-    # An admitted interruption may name the newer base that caused the conflict.
-    # Keep the observed-to-live check without replacing the lineage base until
-    # the merge is actually committed.
+    # Keep the producing turn's exclusion boundary. For an attested repair,
+    # the new scope and the recorded base must both be reachable from the live
+    # base; attestation also checks their relation before excluding old history.
+    scoped_base = scope.observed_base_sha.lower()
+    if (retained_repair and lease.base_sha.lower() != scoped_base
+            and lease.verified_base_sha != lease.base_sha):
+        raise LeaseAttestationRefusal("lineage_metadata_mismatch", existing=True)
     for older, newer in (
-        (scope.observed_base_sha.lower(), actual_base if interrupted else lease.base_sha.lower()),
+        (scoped_base, actual_base if interrupted or retained_repair else lease.base_sha.lower()),
         (lease.base_sha.lower(), actual_base),
     ):
         base_ancestry = runner([
@@ -4161,6 +4193,8 @@ def _discard_divergent_candidate(
         notice = {
             "head": head, "ref": ref, "source_root": str(lease.source_root),
             "patch": str(patch), "bundle": str(bundle), "archive": str(archive),
+            "bundle_id": bundle.stem,
+            "recovery": f"mimir cultivate pr-lease recovery restore --unverified {bundle.stem}",
         }
         _report_retained_candidates(
             "pr_checkout_lease_preserved_divergent", scope, [(patch, head)], **notice,
@@ -4179,6 +4213,43 @@ def _discard_divergent_candidate(
     return True
 
 
+def _retained_repair_publication(
+    lease: PRCheckoutLease, scope: RepoPRActionScope, *, runner: Runner,
+) -> str | None:
+    """Return its publication SHA, empty for missing proof, or None for no recorded repair."""
+    if lease.head_sha.lower() == scope.observed_head_sha.lower():
+        return None
+    git = ["git", "-C", str(lease.path)]
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    if head.lower() != lease.head_sha.lower():
+        return None
+    proof = runner([*git, "rev-parse", "--verify", f"{PUBLISHED_HEAD_REF}^{{commit}}"])
+    published = proof.stdout.strip().lower() if proof.returncode == 0 else ""
+    return None if published == head.lower() else published
+
+
+def _snapshot_refused_repair(lease: PRCheckoutLease, *, runner: Runner) -> Path:
+    """Give the operator a restorable copy without changing the live lease."""
+    from .scheduler import active_pr_checkout_lease_paths
+
+    if not re.fullmatch(r"[0-9a-f]{32}", lease.recovery_id):
+        raise RuntimeError("invalid retained checkout recovery id")
+    if (lease.path in {p.resolve() for p in active_pr_checkout_lease_paths()}
+            or _pending_pr_checkout_job(lease)):
+        raise RuntimeError("checkout is still in use")
+    _assert_self_contained_checkout(lease.path, runner=runner)
+    git = ["git", "-C", str(lease.path)]
+    if (_retained_branch(lease.path, runner) != lease.destination_ref.removeprefix("refs/heads/")
+            or _run(runner, [*git, "config", "--get", "remote.origin.url"],
+                    "retained checkout origin unavailable") != lease.canonical_origin):
+        raise RuntimeError("retained checkout Git identity does not match its lease")
+    head = _run(runner, [*git, "rev-parse", "--verify", "HEAD"], "retained checkout HEAD unavailable")
+    # Drafts remain in the checkout for the normal worktree archival path.
+    bundle = _preserve_checkout_head(lease, head, runner)
+    _record_reclaimed_bundle(lease, bundle, runner)
+    return bundle
+
+
 def acquire_pr_checkout_lease(
     scope: RepoPRActionScope,
     *,
@@ -4192,6 +4263,8 @@ def acquire_pr_checkout_lease(
     attached: PRCheckoutLease | None = None,
 ) -> tuple[PRCheckoutLease, tuple[str, ...]]:
     """Resume an ancestral lease or replace divergent work after recovery."""
+    from .scheduler import active_pr_checkout_lease_paths
+
     _assert_pr_checkout_unreserved(scope.canonical_repo, scope.pr_number)
     if RepoPRAction.CHECKOUT.value not in scope.allowed_operations:
         raise RuntimeError("scope does not grant PR checkout")
@@ -4207,6 +4280,7 @@ def acquire_pr_checkout_lease(
 
     directory_fd = os.open(root, os.O_RDONLY)
     borrowed = borrowed_pr_checkout_lock(root)
+    retained_repairs: dict[Path, PRCheckoutLease] = {}
     try:
         if not borrowed:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
@@ -4218,6 +4292,7 @@ def acquire_pr_checkout_lease(
             return lease, ()
         prefix = f"{scope.scope_id[:16]}-"
         recovery_identity = _recovery_identity(scope)
+        remediation = RepoPRAction.WRITE.value in scope.allowed_operations
         paths: list[Path] = []
         foreign_leases: list[PRCheckoutLease] = []
         retained_pr_paths: list[Path] = []
@@ -4278,15 +4353,34 @@ def acquire_pr_checkout_lease(
                             review_state.checkout_recovery_notices.append(notice)
                         retained_pr_paths.remove(path)
                         continue
+            if remediation and same_pr_identity and raw.get("scope_id") != scope.scope_id:
+                retained = _lease_from_recorded_metadata(path, root)
+                published = _retained_repair_publication(retained, scope, runner=runner)
+                if published is not None:
+                    retained_repairs[path] = retained
+                    prior = retained.action_scope
+                    if (not all(raw.get(key) == value for key, value in recovery_identity.items())
+                            or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref):
+                        raise LeaseAttestationRefusal("scope_lease_mismatch", existing=True)
+                    if published != scope.observed_head_sha.lower():
+                        raise RuntimeError("retained PR repair publication does not match the scoped head")
             if raw.get("scope_id") == scope.scope_id:
                 paths.append(path)
                 continue
             if same_pr:
                 foreign_leases.append(_lease_from_recorded_metadata(path, root))
+        # A recovery wake can repeat an existing scope. Do not rotate its lease
+        # identity out from under another active turn's follow-on tools.
+        if remediation and paths:
+            current_path = getattr(getattr(review_state, "checkout_lease", None), "path", None)
+            active = {path.resolve() for path in active_pr_checkout_lease_paths()}
+            if active.intersection(paths) - {current_path}:
+                raise RuntimeError("live PR checkout lease is attached to another turn")
         # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
         # before draft disposition or rebind can change the evidence.
         if (
-            len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
+            not retained_repairs and len(retained_pr_paths) == 1 and not paths and len(foreign_leases) == 1
             and _reclaim_clean_retained_candidate(
                 foreign_leases[0], scope, runner=runner, review_state=review_state,
                 attest_resume=attest_resume, ttl=ttl,
@@ -4297,6 +4391,7 @@ def acquire_pr_checkout_lease(
             _dispose_prior_turn_draft(
                 _lease_from_recorded_metadata(path, root), scope, runner,
                 review_state.checkout_recovery_notices if review_state else None,
+                retained_head=retained_repairs[path].head_sha if path in retained_repairs else None,
             )
         candidates = [
             (path, _retained_candidate_head(
@@ -4308,8 +4403,6 @@ def acquire_pr_checkout_lease(
         foreign_by_path = {lease.path: lease for lease in foreign_leases}
         rebound_candidates: dict[Path, PRCheckoutLease] = {}
         if foreign_leases:
-            from .scheduler import active_pr_checkout_lease_paths
-
             active_paths = {
                 path.resolve(strict=False) for path in active_pr_checkout_lease_paths()
             }
@@ -4343,6 +4436,7 @@ def acquire_pr_checkout_lease(
             stale = [
                 lease for lease in foreign_leases
                 if observed_head is not None and lease.head_sha.lower() != observed_head
+                and lease.path not in retained_repairs
                 and not classified.get(lease.path, ("", False))[1]
             ]
             retained: list[tuple[Path, str]] = []
@@ -4414,16 +4508,16 @@ def acquire_pr_checkout_lease(
                 else:
                     foreign_candidates.append((lease.path, head))
 
-        # Classify before _recover or _rebind writes a new expiry. A checkout
-        # on a different base cannot attest even if its recorded lineage is clean.
+        # Classify before _recover or _rebind writes a new expiry. Recorded
+        # handoffs keep their verified lineage base and are tested at rebind.
         for path, _head in tuple(candidates):
             existing = _lease_from_recorded_metadata(path, root)
             if interrupted_pr_checkout(existing, scope, runner=runner) is not None:
                 continue
-            if _reclaim_changed_base_candidate(
+            if (path not in retained_repairs and _reclaim_changed_base_candidate(
                 existing, scope, _head, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
-            ) or _discard_divergent_candidate(
+            )) or _discard_divergent_candidate(
                 existing, scope, runner=runner,
                 notices=review_state.checkout_recovery_notices if review_state else None,
             ):
@@ -4491,6 +4585,7 @@ def acquire_pr_checkout_lease(
                     review_state=review_state,
                     runner=runner,
                     attest_resume=attest_resume,
+                    retained_repair=chosen_path in retained_repairs,
                 )
             else:
                 lease = _recover_pr_checkout_lease_unlocked(
@@ -4526,7 +4621,15 @@ def acquire_pr_checkout_lease(
         )
         _report_lease_acquired(lease, acquisition="recovery" if restored else "fresh", runner=runner)
         return lease, restored
-    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal):
+    except (OSError, RuntimeError, ValueError, LeaseAttestationRefusal) as exc:
+        repair_bundles = {}
+        for path, retained in retained_repairs.items():
+            if path.is_dir():
+                try:
+                    repair_bundles[path] = _snapshot_refused_repair(retained, runner=runner)
+                except (OSError, RuntimeError, ValueError):
+                    # A live checkout or failed snapshot still retains its work.
+                    continue
         if review_state is not None:
             # Keep a host-derived diagnosis even when pre-turn checkout consumed
             # its one-shot grant and tentative attachment has been revoked.
@@ -4545,19 +4648,30 @@ def acquire_pr_checkout_lease(
                                     "retained checkout head unavailable")
                     except (OSError, RuntimeError):
                         head += " (recorded; inspection unavailable)"
+                    bundle = repair_bundles.get(path)
+                    bundle_id = f"{path.name}-{retained.recovery_id}"
+                    recovery = f"mimir cultivate pr-lease recovery restore {bundle_id}"
                     review_state.checkout_recovery_notices.append({
                         "reason": "retained_lease_requires_recovery",
+                        "bundle_id": bundle_id,
+                        "recovery": recovery,
                         "message": (
                             f"Retained PR lease {scope.canonical_repo}#{scope.pr_number}: "
                             f"local HEAD {head}, expires {retained.expires_at.isoformat()}, "
-                            f"checkout {path}. Operator action required: stop any owning turn/job; "
-                            "preserve the checkout and inspect "
-                            "`mimir cultivate pr-lease recovery list`; restore a reviewed bundle "
-                            "or rebuild on the live base."
+                            f"checkout {path}. Operator action required: "
+                            + (f"bundle {bundle_id} is available; run `{recovery}` under matching PR authority."
+                               if bundle else f"keep the checkout until bundle {bundle_id} is reclaimed; "
+                               f"then run `{recovery}` under matching PR authority.")
                         ),
                     })
                 except (OSError, RuntimeError, ValueError):
                     continue
+        elif repair_bundles:
+            commands = ", ".join(
+                f"`mimir cultivate pr-lease recovery restore {bundle.stem}`"
+                for bundle in repair_bundles.values()
+            )
+            exc.args = (f"{exc}; operator action required: {commands}",)
         raise
     finally:
         if not borrowed:
@@ -4886,6 +5000,13 @@ class GitRefusal(RuntimeError):
 
 
 BASE_ADVANCED_SINCE_EVENT = "base_advanced_since_event"
+BASE_MERGE_LIMIT_EVENT = "repo_merge_base_limit"
+_MAX_BASE_MERGE_ADVANCES = 3
+_REMERGE_TEST_GUIDANCE = (
+    "Run focused repo_test checks for the paths changed by this turn, including any "
+    "conflict-resolved paths, at the new HEAD before retrying repo_push. "
+    "PR CI supplies full-suite evidence for a clean re-merge."
+)
 
 
 def _redact_git_output(text: str) -> str:
@@ -4988,6 +5109,7 @@ class _ConflictMerge:
     base: str
     pr_paths: frozenset[str]
     conflicted_paths: frozenset[str]
+    full_test_required: bool = True
 
 
 @dataclass(frozen=True)
@@ -6057,13 +6179,13 @@ class RepoGitTools:
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
             return {}
 
-    def _fetch_bound_base(self, *, for_merge: bool = False) -> str:
-        """Fetch immutable authority, refusing a branch that moved since the event."""
-        bound = self._scope.observed_base_sha.lower()
+    def _fetch_base_commit(
+        self, bound: str, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> None:
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, bound,
-        ), network=True)
+        ), network=True, env=env, sensitive_values=sensitive_values)
         fetched = self._command((
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
@@ -6073,6 +6195,11 @@ class RepoGitTools:
                 f"expected bound base {bound}; fetched {fetched}; "
                 "operator action required: repair Git transport/repository integrity",
             )
+
+    def _fetch_bound_base(self) -> str:
+        """Fetch immutable authority for an exact-bound rebase."""
+        bound = self._scope.observed_base_sha.lower()
+        self._fetch_base_commit(bound)
         self._command((
             "fetch", "--no-tags", "--no-recurse-submodules",
             self._scope.canonical_origin, f"refs/heads/{self._scope.base_ref}",
@@ -6081,16 +6208,6 @@ class RepoGitTools:
             "rev-parse", "--verify", "FETCH_HEAD^{commit}",
         )).stdout.strip().lower()
         if current != bound:
-            if for_merge:
-                ancestry = self._raw(("merge-base", "--is-ancestor", bound, current))
-                if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
-                    raise GitRefusal("unverified_base", "could not verify the base advance")
-                if ancestry.returncode == 1:
-                    raise GitRefusal(
-                        "base_history_rewritten",
-                        f"declared base history was rewritten: bound base {bound}; current base {current}",
-                    )
-                self._record_base_advanced_merge_refusal(bound)
             raise GitRefusal(
                 BASE_ADVANCED_SINCE_EVENT,
                 f"declared base changed since event: bound base {bound}; current base {current}; "
@@ -6099,12 +6216,46 @@ class RepoGitTools:
         # Never return FETCH_HEAD or a mutable remote-tracking ref.
         return bound
 
-    def _record_base_advanced_merge_refusal(self, bound: str) -> None:
+    def _base_is_ancestor(self, older: str, newer: str) -> bool:
+        ancestry = self._raw(("merge-base", "--is-ancestor", older, newer))
+        if ancestry.timed_out or ancestry.output_limited or ancestry.returncode not in (0, 1):
+            raise GitRefusal("unverified_base", f"could not verify base ancestry: {older} -> {newer}")
+        return ancestry.returncode == 0
+
+    def _fetch_merge_base(
+        self, *, env: dict[str, str] | None = None, sensitive_values: tuple[str, ...] = (),
+    ) -> str:
+        """Resolve the exact canonical ref and verify immutable objects before merging."""
+        bound = self._scope.observed_base_sha.lower()
+        previous = self._state.verified_merge_base or bound
+        origin = self._scope.canonical_origin
+        ref = f"refs/heads/{self._scope.base_ref}"
+        try:
+            self._fetch_base_commit(bound, env=env, sensitive_values=sensitive_values)
+            tip = self._command(
+                ("ls-remote", "--refs", origin, ref), network=True, env=env, sensitive_values=sensitive_values,
+            ).stdout
+            current, _, advertised_ref = tip.rstrip("\n").partition("\t")
+            if not _SHA_RE.fullmatch(current) or advertised_ref != ref:
+                raise GitRefusal("unverified_base", f"canonical origin did not advertise an exact tip for {ref}")
+            current = current.lower()
+            if current != bound:
+                self._fetch_base_commit(current, env=env, sensitive_values=sensitive_values)
+            if current != previous and not self._base_is_ancestor(previous, current):
+                raise GitRefusal(
+                    "base_history_rewritten",
+                    f"declared base history was rewritten: bound base {previous}; current base {current}",
+                )
+        except GitRefusal as exc:
+            if exc.code in {"unverified_base", "base_history_rewritten"}:
+                raise
+            raise GitRefusal("unverified_base", f"could not verify {ref} from canonical origin: {exc}") from exc
+        object.__setattr__(self._state, "verified_merge_base", current)
+        return current
+
+    def _record_base_merge_limit(self, current: str) -> None:
         from mimir._context import get_current_turn
 
-        turn = get_current_turn()
-        if turn is None or turn.trigger != "poller" or turn.channel_id != "poller:github-activity":
-            return
         scope = self._scope
         lease = self._state.checkout_lease
         if lease.head_sha == self._expected_head != scope.observed_head_sha and (
@@ -6120,9 +6271,17 @@ class RepoGitTools:
                     "candidate_retention_failed", "could not retain the unpublished merge candidate",
                 ) from exc
             object.__setattr__(lease, "explicit_restore_head", retained.explicit_restore_head)
+        log.warning(
+            "Base re-merge limit reached for %s#%s at %s; %s",
+            scope.canonical_repo, scope.pr_number, current, self._stranded_work_message(),
+        )
+        turn = get_current_turn()
+        if (turn is None or turn.trigger not in {"poller", "repo_test_complete"}
+                or turn.channel_id != "poller:github-activity"):
+            return
         # The framework includes these server-side records in the terminal
         # outcome even if the turn posted a comment and was charged.
-        turn.hard_boundary_denials.append({
+        refusal = {
             "tool": "repo_merge",
             "boundary": "repo_merge_base_binding",
             "reason": BASE_ADVANCED_SINCE_EVENT,
@@ -6130,9 +6289,110 @@ class RepoGitTools:
             "number": str(scope.pr_number),
             "head_sha": scope.observed_head_sha,
             "base_ref": scope.base_ref,
-            "base_sha": bound,
+            "base_sha": scope.observed_base_sha.lower(),
             "author": scope.pull_request_author or scope.principal,
-        })
+        }
+        if refusal in turn.hard_boundary_denials:
+            return
+        turn.hard_boundary_denials.append(refusal)
+        if turn.trigger == "repo_test_complete":
+            # Completion turns have no poller item in their terminal outcome.
+            # The cap has already made this repair ineligible to publish.
+            from mimir.event_logger import log_event_sync
+
+            ifc = getattr(self._auth_context, "ifc_state", None)
+            item = {
+                "repo": refusal["repo"], "number": scope.pr_number, "head_sha": refusal["head_sha"],
+                "base_ref": refusal["base_ref"], "base_sha": refusal["base_sha"], "author": refusal["author"],
+            }
+            trust = getattr(ifc, "pr_checkout_author_trust", {}).get(scope.scope_id)
+            if type(trust) is bool:
+                item["pr_author_is_trusted"] = trust
+            log_event_sync(
+                BASE_MERGE_LIMIT_EVENT, turn_id=turn.turn_id, channel_id=turn.channel_id,
+                items=[item], hard_refusals=[refusal], current_base=current,
+            )
+
+    def _merge_verified_base(self, base: str, *, for_publish: bool = False) -> GitProcessResult:
+        if self._has_in_progress_merge_or_rebase():
+            raise GitRefusal("merge_in_progress", "finish the in-progress operation before merging the base")
+        previous = self._expected_head
+        contains_base = self._base_is_ancestor(base, previous)
+        advanced = base != self._scope.observed_base_sha.lower()
+        if advanced and not contains_base:
+            if self._state.base_merge_advances >= _MAX_BASE_MERGE_ADVANCES:
+                self._record_base_merge_limit(base)
+                raise GitRefusal(
+                    "base_merge_limit_reached",
+                    f"base moved to {base} after {_MAX_BASE_MERGE_ADVANCES} advance attempts; "
+                    f"{self._stranded_work_message()}; resume on the next eligible turn",
+                )
+            object.__setattr__(self._state, "base_merge_advances", self._state.base_merge_advances + 1)
+        _refresh_lease_index(self)
+        conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
+        prior_proof = self._state.conflict_merge
+        untested_conflict = (
+            isinstance(prior_proof, _ConflictMerge) and prior_proof.full_test_required
+            and self._state.full_tested_head != previous
+        )
+        pr_paths = frozenset()
+        if conflict_resolution:
+            merge_base = self._command((
+                "merge-base", self._scope.observed_head_sha, base,
+            )).stdout.strip()
+            pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
+        receipt = self._interruption_receipt("merge", base)
+        if not contains_base and (advanced or for_publish):
+            object.__setattr__(self._state, "remerge_needs_test", True)
+        try:
+            result = self._command(("merge", "--no-ff", "--no-edit", "--", base), identity=True)
+        except GitRefusal as exc:
+            if receipt is not None and self._has_in_progress_merge_or_rebase():
+                object.__setattr__(self._state, "interrupted_operation", receipt)
+            unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
+            if unmerged:
+                if self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != base:
+                    raise GitRefusal("unverified_base", "conflict target differs from the verified base") from exc
+                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                    previous, base, pr_paths, frozenset(unmerged),
+                ))
+            if self._state.interrupted_operation is not None or unmerged:
+                self._persist_interruption()
+            if not unmerged:
+                raise
+            paths = ", ".join(repr(path) for path in sorted(unmerged))
+            raise GitRefusal(
+                "merge_conflict",
+                f"merge conflict in unmerged path(s): {paths}; inspect with repo_unmerged, "
+                "resolve and commit in this turn, or use repo_merge_abort if resolution "
+                "is unsafe. "
+                + ("Run the configured full suite for the conflict resolution. " if conflict_resolution else "")
+                + f"{_REMERGE_TEST_GUIDANCE} Git output: {exc}",
+            ) from exc
+
+        if not contains_base:
+            self._refresh_expected_head()
+        self._record_local_head(previous, verified_base=base)
+        # A recovered or rebased candidate may contain base but not the scoped
+        # published head. Incorporate it to keep the new merge publishable.
+        previous = self._expected_head
+        missing_published_head = not self._base_is_ancestor(self._scope.observed_head_sha, previous)
+        if missing_published_head:
+            publication_merge = self._command(
+                ("merge", "--no-edit", "--", self._scope.observed_head_sha), identity=True,
+            )
+            self._refresh_expected_head()
+            self._record_local_head(previous)
+            result = GitProcessResult(
+                0, result.stdout + publication_merge.stdout, result.stderr + publication_merge.stderr,
+            )
+        if conflict_resolution and (not contains_base or missing_published_head or prior_proof is None):
+            object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
+                self._scope.observed_head_sha, base, pr_paths, frozenset(),
+                full_test_required=untested_conflict or not (advanced or for_publish),
+            ))
+            self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+        return result
 
     def execute(self, operation: GitOperation) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
@@ -6296,6 +6556,17 @@ class RepoGitTools:
                 not self._retained and self._scope.event_type == "pr_mergeability_conflicting"
             )
             message = self._merge_evidence_message(operation) if conflict_resolution else operation.message
+            receipt = self._state.interrupted_operation if self._state is not None else None
+            # Only an admitted base merge (same-turn or recovered) can advance
+            # the lineage exemption, after its resolution commits successfully.
+            verified_base = (
+                recovery.target if recovery is not None and recovery.kind == "merge"
+                else receipt.target if receipt is not None and receipt.kind == "merge" else None
+            )
+            if verified_base is not None and (
+                self._command(("rev-parse", "--verify", "MERGE_HEAD")).stdout.strip() != verified_base
+            ):
+                raise GitRefusal("unverified_base", "merge target differs from the verified base")
             allowed_paths = set(paths) | self._merge_commit_paths()
             staged_before = set(filter(None, self._command((
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
@@ -6313,7 +6584,10 @@ class RepoGitTools:
                 "diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
                 "--no-renames",
             )).stdout.split("\x00")))
-            if (not staged_after and not conflict_resolution) or not staged_after.issubset(allowed_paths):
+            if (
+                (not staged_after and not conflict_resolution and verified_base is None)
+                or not staged_after.issubset(allowed_paths)
+            ):
                 raise GitRefusal(
                     "dirty_out_of_scope",
                     "staged paths do not match the explicit commit scope: "
@@ -6321,13 +6595,6 @@ class RepoGitTools:
                     "include them in `paths`, or unstage them",
                 )
             previous = self._expected_head
-            receipt = self._state.interrupted_operation if self._state is not None else None
-            # Only an admitted base merge (same-turn or recovered) can advance
-            # the lineage exemption, after its resolution commits successfully.
-            verified_base = (
-                recovery.target if recovery is not None and recovery.kind == "merge"
-                else receipt.target if receipt is not None and receipt.kind == "merge" else None
-            )
             result = self._command(("commit", "-m", message), identity=True)
             self._refresh_expected_head()
             self._record_local_head(previous, verified_base=verified_base)
@@ -6340,75 +6607,7 @@ class RepoGitTools:
                     self._persist_interruption()
         elif isinstance(operation, GitMerge):
             self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
-            _refresh_lease_index(self)
-            bound_base = self._fetch_bound_base(for_merge=True)
-            previous = self._expected_head
-            conflict_resolution = self._scope.event_type == "pr_mergeability_conflicting"
-            object.__setattr__(self._state, "conflict_merge", None)
-            pr_paths = frozenset()
-            if conflict_resolution:
-                merge_base = self._command((
-                    "merge-base", self._scope.observed_head_sha, bound_base,
-                )).stdout.strip()
-                pr_paths = self._changed_paths(merge_base, self._scope.observed_head_sha)
-            receipt = self._interruption_receipt("merge", bound_base)
-            try:
-                result = self._command(
-                    ("merge", "--no-edit", "--", bound_base),
-                    identity=True,
-                )
-                # A recovered candidate may already contain base but not the
-                # published PR head. Merge that immutable head too: recovery
-                # must offer a fast-forward path without granting rewrite authority.
-                self._refresh_expected_head()
-                # Bound-base verification is independent of rewrite authority:
-                # merge-only events must refresh stale resumed lease metadata too.
-                self._record_local_head(previous, verified_base=bound_base)
-                previous = self._expected_head
-                # This second merge is not onto the scoped base; it cannot
-                # receive interrupted-base recovery authority.
-                receipt = None
-                publication_merge = self._command(
-                    ("merge", "--no-edit", "--", self._scope.observed_head_sha),
-                    identity=True,
-                )
-                result = GitProcessResult(
-                    0, result.stdout + publication_merge.stdout,
-                    result.stderr + publication_merge.stderr,
-                )
-            except GitRefusal as exc:
-                if receipt is not None and self._has_in_progress_merge_or_rebase():
-                    object.__setattr__(self._state, "interrupted_operation", receipt)
-                unmerged = self._unmerged_paths() if exc.code == "git_failed" else ()
-                if unmerged and self._command((
-                    "rev-parse", "--verify", "MERGE_HEAD",
-                )).stdout.strip() == bound_base:
-                    object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                        previous, bound_base, pr_paths, frozenset(unmerged),
-                    ))
-                if self._state.interrupted_operation is not None or self._state.conflict_merge is not None:
-                    # Persist the exact receipt and conflict paths before the
-                    # conflict result can be observed by the next tool call.
-                    self._persist_interruption()
-                if not unmerged:
-                    raise
-                paths = ", ".join(repr(path) for path in sorted(unmerged))
-                raise GitRefusal(
-                    "merge_conflict",
-                    f"merge conflict in unmerged path(s): {paths}; inspect the unmerged "
-                    f"index with repo_unmerged, or abort the merge with repo_merge_abort; "
-                    f"Git output: {exc}",
-                ) from exc
-            self._refresh_expected_head()
-            self._record_local_head(previous)
-            if conflict_resolution:
-                # No per-path entries are needed for a clean merge, but retain
-                # the typed path boundary and the exact-head full-suite gate.
-                object.__setattr__(self._state, "conflict_merge", _ConflictMerge(
-                    self._scope.observed_head_sha, bound_base,
-                    pr_paths, frozenset(),
-                ))
-                self._state.record_conflict_evidence(self._scope.scope_id, self._expected_head)
+            result = self._merge_verified_base(self._fetch_merge_base())
         elif isinstance(operation, GitMergeAbort):
             self._require("repo_merge_abort", RepoPRAction.WRITE)
             _refresh_lease_index(self)
@@ -6505,14 +6704,14 @@ class RepoGitTools:
                         "conflict push refused until the resulting commit names the preserved "
                         "base/head properties and verification for each",
                     )
-                if self._state.full_tested_head != self._expected_head:
+                proof = self._state.conflict_merge
+                if not isinstance(proof, _ConflictMerge):
+                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
+                if proof.full_test_required and self._state.full_tested_head != self._expected_head:
                     raise GitRefusal(
                         "full_test_required",
                         "conflict push requires every configured full suite leg at clean HEAD",
                     )
-                proof = self._state.conflict_merge
-                if not isinstance(proof, _ConflictMerge):
-                    raise GitRefusal("conflict_evidence_required", "typed merge proof is missing")
                 outside = self._changed_paths(proof.base, self._expected_head) - proof.pr_paths
                 if outside:
                     raise GitRefusal(
@@ -6551,6 +6750,22 @@ class RepoGitTools:
                     raise GitRefusal(
                         "stale_scope", self._stranded_work_message(),
                     )
+                current_base = self._fetch_merge_base(env=auth_env, sensitive_values=sensitive_values)
+                if not self._base_is_ancestor(current_base, self._expected_head):
+                    self._require("repo_merge", RepoPRAction.WRITE, RepoPRAction.COMMIT)
+                    merged = self._merge_verified_base(current_base, for_publish=True)
+                    return GitOperationResult(
+                        False, "base_remerged", merged.stdout,
+                        f"Merged verified base {current_base} at local HEAD {self._expected_head}; "
+                        f"the PR head was not pushed. {_REMERGE_TEST_GUIDANCE}",
+                    )
+                if (
+                    self._state.remerge_needs_test
+                    and self._expected_head not in {
+                        self._state.remerge_tested_head, self._state.full_tested_head,
+                    }
+                ):
+                    return GitOperationResult(False, "base_remerge_tests_required", stderr=_REMERGE_TEST_GUIDANCE)
                 push_args = ["push", "--porcelain"]
                 if rewritten_history or self._scope.event_type == "pr_mergeability_conflicting":
                     push_args.append(
@@ -6615,6 +6830,7 @@ class RepoGitTools:
                 # stay fixed; do not cache these objects as immutable head snapshots.
                 object.__setattr__(lease, "head_sha", self._expected_head)
                 object.__setattr__(self._scope, "observed_head_sha", self._expected_head)
+                object.__setattr__(self._state, "remerge_needs_test", False)
                 _record_verified_push(
                     self._scope, previous_head, self._expected_head,
                     fast_forward=not rewritten_history,
@@ -6703,6 +6919,8 @@ from .worklink.worker_client import StaleWorkerExecutorError
 #: through nine review rounds on #1594.
 # Operator-declared suites may override this default with validated timeout_s.
 _TIMEOUT_SECONDS = 1800.0
+# The loaded #431 run needed about 32 minutes for core and 45 for Cultivate.
+_FULL_SUITE_LEG_TIMEOUTS = {"core": 3000, "cultivate": 4200}
 _LEASE_TIMEOUT_SECONDS = 14400
 _LEASE_KILL_GRACE_SECONDS = 10
 # Executed inside the run-only timeout, after the lease has been acquired.
@@ -6982,6 +7200,7 @@ class ProjectTestResult:
     failed_leg: str | None = None
     legs: tuple[dict[str, object], ...] = ()
     full_suite_evidence: bool = False
+    remerge_test_evidence: bool = False
     setup: tuple[dict[str, object], ...] = ()
     failed_setup: str | None = None
     signal: str | None = None
@@ -6989,6 +7208,8 @@ class ProjectTestResult:
     timeout_phase: str | None = None
     timeout_s: float = _TIMEOUT_SECONDS
     ci_gated: bool = False
+    progress_percent: int | None = field(default=None, kw_only=True)
+    deadline_only: bool = field(default=False, kw_only=True)
     oom_killed: int | None = field(default=None, kw_only=True)
 
 
@@ -7048,7 +7269,38 @@ def _deployment_sccache_env() -> dict[str, str]:
     except ValueError:
         _report_sccache_ignored("invalid_cache_dir")
         return {}
-    return {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    # The image's cache path is a default; the wrapper selects and validates
+    # the cache for the runner's euid after launch.
+    env = {"RUSTC_WRAPPER": wrapper, "SCCACHE_DIR": directory}
+    size = os.environ.get("SCCACHE_CACHE_SIZE")
+    if size is not None:
+        try:
+            validate_test_env({"SCCACHE_CACHE_SIZE": size})
+        except ValueError:
+            _report_sccache_ignored("invalid_cache_size")
+        else:
+            env["SCCACHE_CACHE_SIZE"] = size
+    return env
+
+
+def _sccache_fallback_cause(stderr: bytes, scrubber: SensitiveMaterialScrubber) -> str | None:
+    event = b"worklink_sccache_fallback"
+    if event not in stderr:
+        return None
+    # Read the first complete launcher warning before the returned stderr
+    # excerpt is trimmed. This is advisory output, not test evidence.
+    for match in re.finditer(rb"(?m)^[ \t]*\{[^\r\n]{1,8192}\}\r?$", stderr):
+        line = match[0]
+        if event not in line:
+            continue
+        try:
+            warning = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        cause = warning.get("cause")
+        if warning.get("event") == event.decode() and isinstance(cause, str) and cause.strip():
+            return _safe_output(cause.encode("utf-8", errors="replace"), scrubber, _RETURN_LINE_CHARS)[0]
+    return None
 
 
 def _test_runner_started(result: CollectedExecutionResult) -> bool:
@@ -7065,6 +7317,26 @@ def _test_runner_started(result: CollectedExecutionResult) -> bool:
         rb"|^\s*\S+\.py(?:::\S+)?\s+[.FsxXE]+(?:\s|$)"
         rb"|\[\s*\d+%\]|\b\d+\s+(?:passed|failed|skipped|errors?)\b", output,
     ))
+
+
+def _test_deadline_observations(result: CollectedExecutionResult) -> tuple[int | None, bool]:
+    """Extract the last pytest percentage and visible failures from captured output."""
+    progress = None
+    failed = False
+    # Most runners write progress on stdout; use stderr only as a fallback.
+    for stream in (result.stderr, result.stdout):
+        output = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", stream)
+        for match in re.finditer(rb"\[[ \t]*(100|[0-9]{1,2})%\]", output):
+            progress = int(match[1])
+        marks = re.finditer(
+            rb"(?m)^[ \t]*(?:\S+\.py[ \t]+)?([.FsxXE]+)(?=[ \t\r\n\[]|$)", output,
+        )
+        failed |= any(b"F" in match[1] or b"E" in match[1] for match in marks) or bool(re.search(
+            rb"(?m)\b(?:FAILED|FAIL|ERROR)\b|\b[1-9][0-9]* (?:failed|errors?)\b"
+            rb"|^[ \t]*(?:not ok\b|error:)",
+            output,
+        ))
+    return progress, failed
 
 
 def _rust_compile_timeout(
@@ -7243,11 +7515,17 @@ def _configured_command(
         "GIT_TERMINAL_PROMPT": "0",
     }
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
+    independent_deadlines = not selectors and len(configured_legs) > 1
     resolved_legs = tuple(
         replace(
             _resolve_test_leg(leg, root, env, selectors, legacy, source,
                               project_tool_env=project_tool_env),
-            tier=chosen.tier, timeout_s=chosen.timeout_s, ci_gated=chosen.ci_gated,
+            tier=chosen.tier,
+            timeout_s=(
+                leg.timeout_s or max(chosen.timeout_s, _FULL_SUITE_LEG_TIMEOUTS.get(leg.name, 0))
+                if independent_deadlines else chosen.timeout_s
+            ),
+            ci_gated=chosen.ci_gated,
         )
         for leg in configured_legs
     )
@@ -8068,6 +8346,28 @@ class _PreparedProjectTest:
     local_slot: Any = None
 
 
+def _test_step_passed(summary: Mapping[str, object]) -> bool:
+    return summary["returncode"] == 0 and not (summary["timed_out"] or summary["output_limited"])
+
+
+def _conflict_test_snapshot_matches(
+    prepared: _PreparedProjectTest, state: RepoReviewState, *, strict: bool = False,
+) -> bool:
+    git = prepared.git_tools
+    try:
+        return (
+            prepared.clean_snapshot
+            and state.git_expected_head == prepared.tested_head
+            and git._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == prepared.tested_head
+            and not git._command(("status", "--porcelain", "--untracked-files=all")).stdout
+        )
+    except (GitRefusal, OSError, RuntimeError, ValueError):
+        if strict:
+            raise
+        # A frozen job still has a result if its live checkout was reclaimed.
+        return False
+
+
 def _repo_test_failure_detail(exc: BaseException, *, snapshot: bool = False) -> str:
     """Only host-owned categories, never exception messages or paths."""
     from mimir.contained_snapshot import SnapshotSourceChanged, SnapshotUnreadableEntry
@@ -8257,7 +8557,7 @@ class RepoProjectTests:
         conflict_resolution = not retained and scope.event_type == "pr_mergeability_conflicting"
         tested_head = self._state.git_expected_head if not retained else None
         clean_snapshot = (
-            not conflict_resolution
+            (retained or not (conflict_resolution or self._state.remerge_needs_test))
             or (
                 git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
                 and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
@@ -8381,6 +8681,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool = True,
         job_checkpoint: Callable[..., None] | None = None,
         close_checkout: bool = True,
+        reused_legs: frozenset[str] = frozenset(),
     ) -> ProjectTestResult:
         closed = False
 
@@ -8393,7 +8694,7 @@ class RepoProjectTests:
         try:
             result = await self._execute_prepared(
                 prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
-                close=close,
+                close=close, reused_legs=reused_legs,
             )
         finally:
             # Also covers configuration failures before the first worker.
@@ -8407,6 +8708,8 @@ class RepoProjectTests:
                     execution_started=True, fixed_message=True,
                 )
             self._state.record_full_test(prepared.scope.scope_id, head)
+        if record_evidence and result.remerge_test_evidence:
+            self._state.record_remerge_test(prepared.scope.scope_id, prepared.tested_head)
         return result
 
     async def close_prepared(
@@ -8432,6 +8735,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool,
         job_checkpoint: Callable[..., None] | None,
         close: Callable[[], Awaitable[None]],
+        reused_legs: frozenset[str],
     ) -> ProjectTestResult:
         checkout, root, scope = prepared.checkout, prepared.root, prepared.scope
         repository, issue = prepared.repository, prepared.issue
@@ -8439,9 +8743,6 @@ class RepoProjectTests:
         legs, paths_by_leg = prepared.legs, prepared.paths_by_leg
         nextest_legs, lease_environment = prepared.nextest_legs, prepared.lease_environment
         command_source, suite_name = prepared.command_source, prepared.suite_name
-        is_default, git_tools = prepared.is_default, prepared.git_tools
-        tested_head, clean_snapshot = prepared.tested_head, prepared.clean_snapshot
-        conflict_resolution = prepared.conflict_resolution
         node_inventory, scrubber = prepared.node_inventory, prepared.scrubber
         retained = isinstance(scope, RetainedFactoryScope)
         scrubber.add_path(checkout.path)
@@ -8505,14 +8806,17 @@ class RepoProjectTests:
         reported_command: tuple[str, ...] = ()
         command_args_omitted = 0
         deadline: float | None = None
+        independent_deadlines = not selectors and sum(not leg.is_setup for leg in legs) > 1
         try:
             if focused_rust:
                 # Admission precedes the first leg and its timeout budget. Hold
                 # the slot across all legs, until contained cleanup completes.
                 await prepared.local_slot.acquire(job_checkpoint)
-            for leg, paths, widened_files, prepared_leg in zip(
+            for leg_index, (leg, paths, widened_files, prepared_leg) in enumerate(zip(
                 legs, paths_by_leg, prepared.widened_files_by_leg, prepared_legs,
-            ):
+            )):
+                if not leg.is_setup and leg.name in reused_legs:
+                    continue
                 (command, environment, identifier, stdout_path, stderr_path,
                  stdout_relative, stderr_relative, selections) = prepared_leg
                 executed_argv: tuple[str, ...] = ()
@@ -8520,10 +8824,10 @@ class RepoProjectTests:
                 leg_oom_killed = 0
                 try:
                     try:
-                        # Each setup step has its own bound. Test legs share the
-                        # suite budget; lease queueing extends only that deadline.
+                        # Setup and selector-free multi-leg runs get fresh
+                        # budgets. Focused legs share a run-only deadline.
                         limit = self._timeout if self._timeout is not None else leg.timeout_s
-                        if leg.is_setup:
+                        if leg.is_setup or independent_deadlines:
                             remaining = limit
                         elif deadline is None:
                             remaining = limit
@@ -8561,7 +8865,7 @@ class RepoProjectTests:
                                 result, queued = _lease_test_result(
                                     result, identifier, launched, time.monotonic(),
                                 )
-                                if not leg.is_setup:
+                                if not leg.is_setup and deadline is not None:
                                     deadline += queued
                     except ProjectTestRefusal:
                         raise
@@ -8648,6 +8952,8 @@ class RepoProjectTests:
                         if result.exit_code != 0 or result.timed_out or result.output_overflow else ""
                     )
                     summaries = setup_summaries if leg.is_setup else leg_summaries
+                    cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
+                    cache_cause = _sccache_fallback_cause(result.stderr, scrubber) if cache_active else None
                     summaries.append({
                         "name": leg.name, "returncode": result.exit_code,
                         "timed_out": result.timed_out, "output_limited": result.output_overflow,
@@ -8665,6 +8971,8 @@ class RepoProjectTests:
                         "stderr_path": stderr_relative if keep_output else "",
                         **oom_report(leg_oom_killed, diagnostics=diagnostics),
                     })
+                    if cache_cause is not None:
+                        summaries[-1].update(cache="fallback", cache_cause=cache_cause)
                     if not leg.is_setup:
                         leg_command, omitted = _reported_test_argv(executed_argv, len(command), scrubber)
                         summaries[-1].update(command=leg_command, command_args_omitted=omitted)
@@ -8750,8 +9058,23 @@ class RepoProjectTests:
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
+            if independent_deadlines:
+                progress, observed_failure = _test_deadline_observations(result)
+                deadline_only = (
+                    result.exit_code in {None, 124, 137, 143, -signal.SIGKILL, -signal.SIGTERM}
+                    and not observed_failure
+                    and not total_oom_killed
+                    and not (result.output_overflow or result.stdout_dropped_bytes or result.stderr_dropped_bytes)
+                )
+                progress_text = f"last reported progress: {progress}%" if progress is not None else "progress unknown"
+                return ProjectTestResult(
+                    False, "leg_deadline_exceeded", None, stdout, stderr,
+                    **result_fields, **parsed, **leg_report,
+                    git_context=_git_execution_context(), progress_percent=progress,
+                    deadline_only=deadline_only,
+                    hint=f"{leg.name} exceeded its {limit:g}s deadline ({progress_text}).",
+                )
             compile_timeout = _rust_compile_timeout(selected, leg, result)
-            cache_active = environment.get("RUSTC_WRAPPER") == _SCCACHE_WRAPPER
             tests_started = _test_runner_started(result)
             hint = (
                 f"tests started or test progress is unknown and did not finish within {limit:g}s; "
@@ -8763,7 +9086,7 @@ class RepoProjectTests:
             )
             if compile_timeout:
                 cache_status = "active (wrapper enabled)" if cache_active else "inactive"
-                if b"worklink_sccache_fallback" in result.stderr:
+                if cache_cause is not None:
                     cache_status = "inactive (wrapper reported compiler fallback)"
                 hint = (
                     f"Rust compile phase timed out before any test output within {limit:g}s; sccache {cache_status}. "
@@ -8795,7 +9118,7 @@ class RepoProjectTests:
                 hint=redact_text(scrubber.scrub_text(selector_failure)), git_context=_git_execution_context(),
             )
         if result.exit_code != 0 or result.output_overflow:
-            if nextest_legs[len(setup_summaries) + len(leg_summaries) - 1] and result.exit_code == 4:
+            if nextest_legs[leg_index] and result.exit_code == 4:
                 stderr = "No tests matched the selectors (cargo nextest exit 4).\n" + stderr
             code = "tests_failed"
             if result.output_overflow:
@@ -8812,37 +9135,30 @@ class RepoProjectTests:
         # This controller-computed qualification is shared by synchronous and
         # asynchronous publication. Plugin names are not part of the contract:
         # every configured default-suite leg must actually complete successfully.
+        summaries = (*setup_summaries, *leg_summaries)
         all_legs_passed = (
-            len(leg_summaries) + len(setup_summaries) == len(legs)
-            and all(
-                summary["name"] == leg.name
-                and summary["returncode"] == 0
-                and not summary["timed_out"]
-                and not summary["output_limited"]
-                for leg, summary in zip(legs, (*setup_summaries, *leg_summaries))
+            tuple(summary["name"] for summary in summaries) == tuple(
+                leg.name for leg in legs if leg.is_setup or leg.name not in reused_legs
             )
+            and all(_test_step_passed(summary) for summary in summaries)
         )
-        try:
-            conflict_snapshot_matches = (
-                clean_snapshot
-                and self._state.git_expected_head == tested_head
-                and git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
-                and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
-            ) if conflict_resolution else True
-        except (GitRefusal, OSError, RuntimeError, ValueError):
-            if record_evidence:
-                raise
-            # The frozen run still has a result after cleanup/reclamation, but
-            # cannot authorize publication of a missing or rebound live tree.
-            conflict_snapshot_matches = False
+        remerge_needs_test = not retained and self._state.remerge_needs_test
+        snapshot_matches = (
+            not (prepared.conflict_resolution or remerge_needs_test)
+            or _conflict_test_snapshot_matches(prepared, self._state, strict=record_evidence)
+        )
         full_suite_evidence = (
-            not retained and not selectors and is_default
-            and all_legs_passed and conflict_snapshot_matches
+            not retained and not selectors and prepared.is_default
+            and all_legs_passed and snapshot_matches
         )
         return ProjectTestResult(
             True, "tests_passed", 0, stdout, stderr,
             **result_fields, **parsed, **leg_report, git_context=_git_execution_context(),
             full_suite_evidence=full_suite_evidence,
+            remerge_test_evidence=(
+                remerge_needs_test and (bool(selectors) or not prepared.is_default)
+                and all_legs_passed and snapshot_matches
+            ),
         )
 
 # Model-facing repository tools
@@ -9465,7 +9781,11 @@ def checkout_scoped_pr(
             # The host consumes the existing generic admission reason; opaque
             # provider details carry the structured draft signal to the model.
             "reason": "checkout_state_mismatch",
-            "details": exc.signal,
+            "details": {
+                **exc.signal,
+                **({"retained_leases": state.checkout_recovery_notices}
+                   if state.checkout_recovery_notices else {}),
+            },
         }
     except LeaseAttestationRefusal as exc:
         from mimir.access_control import log_pr_checkout_lease_attestation_refused
@@ -9715,7 +10035,7 @@ async def _repo_test_unlocked(
         _publish_attested_lease_result(runtime, state)
         if (
             result["code"] == "tests_failed" and not include_output
-            # Compact summaries omit per-leg diagnostics and optional metadata.
+            # Compact summaries omit output and most per-leg diagnostics.
             # Keep the complete result when container-wide OOM evidence exists.
             and not result.get("oom_killed")
             and failure_summary is not None
@@ -9726,6 +10046,10 @@ async def _repo_test_unlocked(
             and len(selectors) <= 32
             and all(isinstance(item, str) and _SUMMARY_SELECTOR.fullmatch(item) for item in selectors)
         ):
+            setup_fallbacks = tuple(
+                {name: step[name] for name in ("name", "cache", "cache_cause")}
+                for step in result["setup"] if step.get("cache") == "fallback"
+            )
             return {
                 "ok": False, "code": "tests_failed", "exit_code": result["returncode"],
                 "suite": result["suite"], "selectors": list(selectors),
@@ -9735,8 +10059,10 @@ async def _repo_test_unlocked(
                 "legs": tuple({
                     name: leg[name] for name in (
                         "name", "command", "command_args_omitted", "stdout_path", "stderr_path",
-                    )
+                        "cache", "cache_cause",
+                    ) if name in leg
                 } for leg in result["legs"]),
+                **({"setup": setup_fallbacks} if setup_fallbacks else {}),
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
@@ -9786,6 +10112,43 @@ def _repo_test_head_matches(
         and snapshot_head == head
         and not was_superseded_by_own_push(scope.canonical_repo, scope.pr_number, observed_head)
     )
+
+
+@dataclass(frozen=True)
+class _RepoTestRetry:
+    """Scoped, in-memory proof. Job records are an audit trail, not authority."""
+
+    job_id: str
+    lease: PRCheckoutLease
+    head: str
+    suite: str
+    plan: tuple[_ResolvedTestLeg, ...]
+    passed: dict[str, str]  # Leg name -> ID of the job that ran and passed it.
+
+
+def _repo_test_retry_plan(prepared: _PreparedProjectTest) -> tuple[_ResolvedTestLeg, ...]:
+    # Adjusting deadlines does not change which checks a leg performs.
+    return tuple(replace(leg, timeout_s=0) for leg in prepared.legs)
+
+
+def _reusable_repo_test_legs(
+    retry: _RepoTestRetry | None, prepared: _PreparedProjectTest, lease: PRCheckoutLease,
+    head: str, registry: Any,
+) -> dict[str, str]:
+    if (
+        retry is not None
+        and retry.head == head
+        and retry.lease is lease
+        and prepared.clean_snapshot
+        and retry.suite == prepared.suite_name
+        and retry.plan == _repo_test_retry_plan(prepared)
+        and all(
+            source in registry.jobs and registry.jobs[source].record["status"] == "completed"
+            for source in {retry.job_id, *retry.passed.values()}
+        )
+    ):
+        return retry.passed.copy()
+    return {}
 
 
 async def _queue_repo_test(
@@ -9922,8 +10285,11 @@ async def _queue_repo_test_locked(
         try:
             result = _project_test_payload(await executor.execute_prepared(
                 prepared, record_evidence=False, job_checkpoint=checkpoint,
-                close_checkout=False,
+                close_checkout=False, reused_legs=frozenset(reused_legs),
             ))
+            if retry_scope and (reused_legs or result["deadline_only"]):
+                # Both parts of combined evidence must survive snapshot cleanup.
+                await registry._cleanup(job)
         finally:
             if binding is not None:
                 # A removed/reclaimed checkout cannot invalidate execution on
@@ -9936,6 +10302,8 @@ async def _queue_repo_test_locked(
                 except (OSError, RuntimeError, ValueError):
                     registry.release_binding(binding)
         result.pop("failure_summary", None)
+        if reused_legs:
+            result["reused_legs"] = reused_legs
         result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selected))
         if retained:
             result["evidence"] = False
@@ -9949,9 +10317,39 @@ async def _queue_repo_test_locked(
             result.update(stale=True, evidence=False, message="stale: head moved")
         else:
             result["evidence"] = True
-            if result["ok"] and result["full_suite_evidence"]:
+            retry = None
+            if retry_scope and (reused_legs or result["deadline_only"]):
+                if (
+                    state.checkout_lease is not checkout_lease
+                    or not checkout_lease.is_active
+                    or not _conflict_test_snapshot_matches(prepared, state)
+                ):
+                    result["full_suite_evidence"] = False
+                elif result["deadline_only"]:
+                    passed = {
+                        **reused_legs,
+                        **{leg["name"]: job.job_id for leg in result["legs"] if _test_step_passed(leg)},
+                    }
+                    if passed:
+                        retry = _RepoTestRetry(
+                            job.job_id, checkout_lease, head, suite_name, _repo_test_retry_plan(prepared), passed,
+                        )
+                        result["remediation_guidance"] += (
+                            " Retry the same selector-free suite at this commit to reuse passed legs."
+                        )
+            publishable = result["ok"] and result["full_suite_evidence"]
+            if retry is not None or (reused_legs and publishable):
+                # Record the audit before making either a reusable pass or a
+                # combined push proof available. The registry finalizes status.
+                registry.save(job, result=result)
+            if retry is not None:
+                object.__setattr__(state, "_repo_test_retry", retry)
+            if publishable or (result["ok"] and result["remerge_test_evidence"]):
                 try:
-                    state.record_full_test(scope.scope_id, head)
+                    if publishable:
+                        state.record_full_test(scope.scope_id, head)
+                    if result["remerge_test_evidence"]:
+                        state.record_remerge_test(scope.scope_id, head)
                 except ValueError:
                     # Test completion is still useful after a checkout grant
                     # expires, but cannot renew that grant or satisfy its gate.
@@ -9999,6 +10397,11 @@ async def _queue_repo_test_locked(
             (state.checkout_lease.path / _METADATA).write_text(
                 json.dumps(_metadata(state.checkout_lease), sort_keys=True) + "\n", encoding="utf-8",
             )
+        retry_scope = not retained and prepared.conflict_resolution and not selected and prepared.is_default
+        reused_legs = (
+            _reusable_repo_test_legs(state._repo_test_retry, prepared, checkout_lease, head, registry)
+            if retry_scope else {}
+        )
         queued = registry.enqueue(
             repository=repository, pull_request=pull_request,
             head_sha=head, suite=suite_name, selectors=selected,
@@ -10008,6 +10411,10 @@ async def _queue_repo_test_locked(
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
         )
         handed_off = True
+        if retry_scope:
+            # Any new attempt consumes the receipt, even if cancelled before
+            # starting. Only a new deadline-only result can replace it.
+            object.__setattr__(state, "_repo_test_retry", None)
         if prepared.local_slot is not None:
             prepared.local_slot.poll()
             registry.save(
@@ -10076,8 +10483,11 @@ async def repo_test(
     The top-level ``command`` shows the last test leg run, or the failed setup
     command if setup failed. ``command_args_omitted`` counts trailing arguments
     left out of a long command report.
-    Each setup step has its own 1800s bound; legs share the suite's timeout_s
-    (default 1800s). Operator-set ci_gated suites are locally advisory: hosted
+    Each setup step has its own 1800s bound. Selector-free multi-leg runs give
+    each leg its own timeout; focused legs share the suite timeout. For a
+    deadline-only conflict-scope background job, retry the same selector-free
+    default suite at the same commit to reuse eligible passed legs.
+    Operator-set ci_gated suites are locally advisory: hosted
     CI covers the same lane. This is guidance, not permission to bypass policy.
     With a heavy-run lease and an agent channel, tests run in the background.
     A ``repo_test_complete`` turn delivers the bounded result (or folds it into
@@ -10154,6 +10564,10 @@ def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> st
         guidance = result["hint"]
         if scoped:
             guidance += " Hold publication: scoped tests must pass before pushing."
+    elif result["code"] == "leg_deadline_exceeded":
+        guidance = result["hint"] + " The suite did not complete."
+        if not result["deadline_only"]:
+            guidance += " Inspect the results for other failures before retrying."
     else:
         guidance = _remediation_test_guidance(result["code"], scoped=scoped)
     return guidance + _advisory_test_guidance(result)
@@ -11276,19 +11690,19 @@ def repo_merge(
 ) -> dict[str, Any]:
     """The default way to update a PR branch with its base in every PR-remediation scope.
 
-    Merge the immutable observed base into the bound checkout. If it merges
-    cleanly, the merge commit already exists; next call repo_push.
+    Call immediately after repo_checkout, before working on reviews or CI.
+    Merges the current tip from canonical origin after verifying descent from
+    the scoped base. If clean, the merge commit already exists.
     On conflicts: repo_unmerged, resolve, repo_stage, then repo_commit listing
     only paths you resolved or edited (Git's merge-staged paths are included
-    by the server), then repo_push.
-    A pr_mergeability_conflicting scope additionally requires per-path
-    repo_commit conflict_evidence. Run repo_test with no selectors; every configured
-    leg of the default suite must pass at the merge commit before pushing.
-    After push, comment on each resolution
-    and re-request review. Never rebase a conflicting scope.
-    If the base advanced since the event, base_advanced_since_event names both
-    SHAs. Leave the checkout for the next fresh scope; do not merge an unbound
-    revision or restart from the published head.
+    by the server). Run focused tests for changed and conflict-resolved paths
+    before repo_push.
+    In pr_mergeability_conflicting, provide per-path repo_commit conflict_evidence
+    for conflicts. Run repo_test with no selectors after resolving them; every
+    configured leg of the default suite must pass at the merge commit.
+    After push, comment on each resolution and re-request review. Never rebase
+    a conflicting scope.
+    base_merge_limit_reached means local work is retained for a later turn.
     """
     return _execute(runtime, repository, pull_request, GitMerge())
 
@@ -11319,8 +11733,7 @@ def repo_rebase(
     _HISTORY_REWRITE_EVENT_TYPES (mimir_cultivate/repository.py):
     `heartbeat_pr_maintenance`, `pr_changes_requested_stale`, `pr_ci_failure`.
     In other PR-remediation scopes, use repo_merge to update the branch with its base.
-    Merge-only maintenance verifies the event's exact base independently of
-    history-rewrite authority; a moved base requires a fresh event.
+    Exact-bound maintenance rebases still require a fresh event if the base moves.
     """
     return _execute(runtime, repository, pull_request, GitRebase())
 
@@ -11359,7 +11772,13 @@ def repo_push(
     repository: str, pull_request: int,
     runtime: ToolRuntime[AuthContext] = None,  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Push HEAD to the one destination ref in the immutable PR scope."""
+    """Publish HEAD to the scope's one PR branch after checking the verified live base.
+
+    On base_remerged, nothing was pushed: run focused tests for this turn's changed
+    paths and any conflict-resolved paths, then retry repo_push in the same repair.
+    On merge_conflict, resolve and commit it in the active checkout before testing
+    and retrying. A clean re-merge does not require a local full suite.
+    """
     return _execute(runtime, repository, pull_request, GitPush())
 
 

@@ -95,8 +95,8 @@ value in argv. Setup stores only `CLAUDE_CODE_OAUTH_TOKEN` in mode-0600
 model is `claude-code:sonnet:low`; local embeddings need no API key.
 
 This route installs the official Claude CLI **2.1.326** and
-`claude-code-feature-factory` **0.15.0** under `/opt/mimir-claude`, using that
-plugin's vendored factory **0.15.0** for every epic control. Worklink YAML selects
+`claude-code-feature-factory` **0.15.1** under `/opt/mimir-claude`, using that
+plugin's vendored factory **0.15.1** for every epic control. Worklink YAML selects
 `claude_code` and `feature_factory.host: claude_code`. Leaves use restricted,
 contained subprocesses; factory drivers use the plugin's upstream tool policy
 in a contained foreground subprocess. There is no OpenCode daemon, telemetry
@@ -143,7 +143,7 @@ tokens are single-use, and sharing one login across deployments can revoke
 the entire token family. Log in separately for **each** deployment. This is the
 agent's login: the controller also seeds the Worklink daemon's credential store.
 
-On legacy routes, Worklink uses a separate OpenCode 2.4.3 daemon, supervised by the
+On legacy routes, Worklink uses a separate OpenCode 2.5.1 daemon, supervised by the
 `worklink-opencode` s6 longrun as `worklink` (uid 1002). Setup starts the container
 and waits at most 60 seconds for local daemon readiness. The Mimir workload is
 gated, but the daemon remains available when login is missing. As `mimir`, the
@@ -225,17 +225,22 @@ Python uv is explicitly pinned. For additional repository-declared tools, see
 limits, worker image checks (including `--no-start`) and read-only drift inspection.
 Installing tools does not add bash permissions.
 Rust setup enables checksum-pinned `sccache` by default (`--sccache`;
-`--no-sccache` opts out), with a persistent compiler-cache volume and a default
-20G cap configurable via `--sccache-cache-size`. Rust `repo_test` legs and setup
-steps inherit deployment `RUSTC_WRAPPER` and `SCCACHE_DIR` without copying them
-into `repositories.yaml`; explicit step/leg values take precedence. A step is
+`--no-sccache` opts out). The `worklink` and `mimir` users have separate
+persistent cache volumes and private socket directories. The wrapper selects
+them by effective UID. Each cache defaults to a 20G cap configurable via
+`--sccache-cache-size`. Rerun setup with the updated release to provision the
+volumes on an existing deployment. Rust `repo_test` legs and setup steps inherit
+deployment `RUSTC_WRAPPER`, `SCCACHE_DIR`, and the configured cache size.
+Explicit step/leg values take precedence. A step is
 Rust when its command is `cargo …` (including an absolute cargo path), or its
 declared env contains `CARGO_HOME` or `RUSTUP_HOME`. Only the executable,
 non-symlink setup path `/usr/local/bin/sccache` is inherited as the wrapper;
 invalid deployment values are ignored with a `repo_test_sccache_ignored` event.
 These defaults come from the deployment environment, not repository files or
 PATH discovery. Snapshot target directories remain separate; only compiler
-artifacts are cached. See [repair lane guidance](internal/WORKLINK.md#repair-validation-declare-builder-equivalent-suites).
+artifacts are cached. If the wrapper falls back to compiling without sccache,
+the affected step or leg reports `cache: fallback` and `cache_cause`.
+See [repair lane guidance](internal/WORKLINK.md#repair-validation-declare-builder-equivalent-suites).
 The target working checkout is `/workspace/<repo-name>`. Setup also clones the
 same origin and base branch into the persistent Worklink volume at
 `/workspace/worklink/base/<repo-name>` and sets `WORKLINK_REPO` to that dedicated

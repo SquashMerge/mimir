@@ -117,7 +117,8 @@ def test_unqueued_pr_still_authorizes_remediation(monkeypatch, poller, mergeable
     assert count == 1
     assert cursor["42"]["attempts"] == 1
     assert poller._emit.call_args.kwargs["event_type"] == event
-    assert "scoped PR checkout" in poller._emit.call_args.args[0]
+    # _emit adds the shared checkout/merge-first instructions to remediation.
+    assert poller._emit.call_args.kwargs["remediation"] is True
     assert "repo_push" in poller._emit.call_args.args[0]
 
 
