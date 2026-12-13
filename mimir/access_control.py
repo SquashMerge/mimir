@@ -14930,9 +14930,29 @@ def create_auth_context(
                 and isinstance(item.get("branch"), str)
                 and bool(item["branch"])
             ]
-            ci_run_targets = frozenset(
-                (item["repo"].lower(), item["run_id"]) for item in valid_items
-            )
+            run_targets = {(item["repo"].lower(), item["run_id"]) for item in valid_items}
+            for item in valid_items:
+                # The CI watcher can name two comparison runs from its own
+                # branch listing. A comparison must match this event's exact
+                # scope, even when the turn carries multiple events.
+                repo = item["repo"].lower()
+                workflow = item.get("workflow_id")
+                if type(workflow) is not int or workflow <= 0:
+                    continue
+                for key in ("replacement_run", "oldest_queued_run"):
+                    related = item.get(key)
+                    if (
+                        isinstance(related, dict)
+                        and isinstance(related.get("repo"), str)
+                        and related["repo"].lower() == repo
+                        and related.get("branch") == item["branch"]
+                        and type(related.get("workflow_id")) is int
+                        and related["workflow_id"] == workflow
+                        and type(related.get("run_id")) is int
+                        and related["run_id"] > 0
+                    ):
+                        run_targets.add((repo, related["run_id"]))
+            ci_run_targets = frozenset(run_targets)
             ci_branch_targets = frozenset(
                 (
                     item["repo"].lower(), item["branch"],
