@@ -42,12 +42,12 @@ def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkey
     guidance = poller._verification_guidance()
     # ``project_tests`` forwards ``path::node_id`` to whatever runner
     # worklink.yaml configures; only pytest-style runners accept it.
-    assert "only when the configured runner accepts" in guidance
+    assert "`path::node_id` only if the runner supports it" in guidance
     # Selectors are resolved strictly and symlinks are refused.
-    assert "already exist" in guidance
+    assert "existing repo-relative paths" in guidance
     assert "symlink" in guidance
     assert "no flags" in guidance
-    assert "focused tests for the changed code with repo_test selectors" in guidance
+    assert "focused `repo_test` for changed code" in guidance
     assert "omit selectors" not in guidance
     assert "whole suite" not in guidance
     # No runner is named: this file ships to every deployment.
@@ -94,13 +94,17 @@ def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
 
 def _assert_repair_brief(prompt):
     for phrase in (
-        "scoped tests pass and the authorized repair is published",
+        "Publish the authorized repair",
         "`repo_commit` and `repo_push`",
-        "next checkout archives and resets uncommitted work",
-        "observed test counts and nonempty `failed_tests` blocks publication",
+        "checkout archives and resets uncommitted work",
+        "Any failed configured suite blocks publication",
+        "observed counts and nonempty `failed_tests`",
+        "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
+        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)",
         "Report incomplete full-suite evidence",
-        "full-suite gate at the published head once scoped tests pass",
-        "`pr_rerequest_review` if granted",
+        "hosted CI on the new head is the full-suite gate",
+        "wait for green CI there before marking ready or re-requesting review",
+        "`pr_rerequest_review` only if granted",
     ):
         assert phrase in prompt
 
@@ -109,13 +113,11 @@ def _assert_remediation_publication_policy(guidance):
     text = " ".join(guidance.replace("`", "").split())
     for phrase in (
         "focused tests for the changed code with repo_test selectors",
-        "Scoped tests must pass before pushing",
         "Commit before the turn ends",
         "turn might end before tests finish, commit locally first",
         "Never leave a repair uncommitted across a turn boundary",
         "uncommitted lease work is archived and reset at the next turn's checkout",
-        "After focused tests pass, commit, push to the PR branch, and re-request review",
-        "only when the scope grants pr.rerequest",
+        "when the scope grants pr.rerequest",
         "otherwise report the need via pr_comment or operator escalation",
         "Do not queue a default-suite repo_test before pushing for remediation",
         "Do not produce mutation evidence; reviewers run mutation checks",
@@ -133,6 +135,14 @@ def _assert_remediation_publication_policy(guidance):
 def test_remediation_skill_guidance(skill):
     guidance = (_POLLER.parents[2] / skill / "SKILL.md").read_text()
     _assert_remediation_publication_policy(guidance)
+    text = " ".join(guidance.replace("`", "").split())
+    if skill == "github-poller":
+        assert "refused as test_suite_unavailable, publish once every configured suite run" in text
+        assert "post the returned publication_comment with pr_comment" in text
+        assert "wait for green hosted CI at that head before marking ready or re-requesting review" in text
+    else:
+        assert "Scoped tests must pass before pushing" in text
+        assert "After focused tests pass, commit, push to the PR branch, and re-request review" in text
 
 
 def test_rendered_test_completion_keeps_publication_policy():
@@ -152,6 +162,8 @@ def test_rendered_test_completion_keeps_publication_policy():
     assert "leave remediation and publication to Worklink" in prompt
     assert "nonempty `failed_tests` blocks publication" in prompt
     assert "A timeout or infrastructure refusal is incomplete evidence" in prompt
+    assert "`test_suite_unavailable` and that is the only gap, publish" in prompt
+    assert "lanes not run locally (no suite)" in prompt
     assert "test legs must pass at the exact merge commit before pushing" in prompt
     assert "## Installation" not in prompt
 
@@ -167,7 +179,7 @@ def test_own_feedback_prompt_embeds_publication_policy(poller, monkeypatch):
         },
     }, set(), token="token")
     [prompt] = emitted
-    assert "Done when: the scoped tests pass" in prompt
+    _assert_repair_brief(prompt)
 
 
 def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_path):
@@ -189,7 +201,7 @@ def test_ci_failure_prompt_embeds_publication_policy(poller, monkeypatch, tmp_pa
         datetime(2026, 11, 26, tzinfo=timezone.utc),
     )
     [prompt] = emitted
-    assert "Done when: the scoped tests pass" in prompt
+    _assert_repair_brief(prompt)
 
 
 def test_conflict_skill_still_requires_the_default_suite_at_the_resolution_commit():

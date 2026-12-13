@@ -663,7 +663,13 @@ def build_turn_prompt(
                 "and nonempty `failed_tests` blocks publication. A timeout or "
                 "infrastructure refusal is incomplete evidence; for ordinary "
                 "repairs with passing scoped tests, report the "
-                "gap and use hosted PR CI. For a conflict resolution, all configured "
+                "gap and use hosted PR CI. If a named lane is refused as "
+                "`test_suite_unavailable` and that is the only gap, publish the committed "
+                "repair if configured runs passed and publication guards hold. "
+                "Post the returned `publication_comment` with `pr_comment`, naming "
+                "the head, local passes, and lanes not run locally (no suite). "
+                "Wait for green hosted CI at that head before marking ready or "
+                "re-requesting review. For a conflict resolution, all configured "
                 "test legs must pass at the exact merge commit before pushing."
             )
         _add_labeled("GitHub activity brief", brief, stable=True)

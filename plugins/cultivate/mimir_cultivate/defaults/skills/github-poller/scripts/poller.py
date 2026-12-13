@@ -897,36 +897,37 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Done when: the scoped tests pass and the authorized repair is published with "
-    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
-    "Commit before queuing tests: the next checkout archives and resets uncommitted work. A completed "
-    "run with observed test counts and nonempty `failed_tests` blocks publication. "
-    "Report incomplete full-suite evidence. PR CI is the full-suite gate at the published head "
-    "once scoped tests pass. Use `pr_rerequest_review` if granted, or report the need."
+    "Publish the authorized repair with `repo_commit` and `repo_push`. "
+    "Commit before queuing tests: checkout archives and resets uncommitted work. "
+    "Configured scoped tests must pass. Any failed configured suite blocks publication, "
+    "including a completed run with observed counts and nonempty `failed_tests`. "
+    "If `test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold. "
+    "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite). "
+    "Report incomplete full-suite evidence; hosted CI on the new head is the full-suite gate. "
+    "With CI-only lanes, wait for green CI there before marking ready or re-requesting review. "
+    "Use `pr_rerequest_review` only if granted; otherwise report the need."
 )
 
 _MERGE_FIRST_GUIDANCE = (
     "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base before review or CI work. "
-    "Resolve and commit merge conflicts in this checkout. On `base_remerged` or `merge_conflict` "
-    "from `repo_push`, resolve any conflicts, re-run focused `repo_test` for changed and "
-    "conflict-resolved paths at the new HEAD, then retry. PR CI covers clean re-merges. "
-    "On `base_merge_limit_reached`, report retained work and end the turn."
+    "Resolve and commit merge conflicts in this checkout. On `base_remerged` or `merge_conflict`, "
+    "resolve conflicts, run focused `repo_test` for changed and conflict-resolved paths at the new HEAD, "
+    "then retry the push. PR CI covers clean re-merges. "
+    "On `base_merge_limit_reached`, report retained work and stop."
 )
 
 _PR_BODY_BRIEF = (
-    "For a requested PR-body correction, use `pr_edit_body` only with `pr.edit` "
-    "authority. After publishing review fixes and confirming hosted CI is green "
-    "at that head, apply the requested edit, then use `pr_mark_ready` and "
-    "`pr_rerequest_review` if authorized. Other metadata changes are outside this "
-    "grant; report them with `unsupported_operation`."
+    "After publishing fixes and green CI at that head, use `pr_edit_body` only with `pr.edit` "
+    "authority for a requested correction. Then use `pr_mark_ready` and `pr_rerequest_review` "
+    "if authorized. Report other metadata requests with `unsupported_operation`."
 )
 
 
 def _verification_guidance() -> str:
     """Describe the selected provider's configured repository test runner."""
     return (
-        "run focused tests for the changed code with repo_test selectors. Use repo-relative paths "
-        "that already exist (no symlinks, no flags); use `path::node_id` only when the configured runner accepts it"
+        "run focused `repo_test` for changed code (existing repo-relative paths; no symlinks, no flags); "
+        "use `path::node_id` only if the runner supports it"
     )
 
 
@@ -3344,8 +3345,8 @@ def _check_own_changes_requested(
             f"{title}\n"
             f"{reviewers} requested changes and no commits have landed "
             f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
-            f"Read the latest review, inline, and PR comments on this PR; make the fix, "
-            f"{_verification_guidance()}, and follow explicit reviewer publication instructions "
+            f"Read the latest review, inline, and PR comments on this PR, make the fix, and "
+            f"{_verification_guidance()}. Then follow explicit reviewer publication instructions "
             "such as 'CI is the gate' within the bound scope.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )
@@ -3983,8 +3984,7 @@ def _deliver_pr_ci(
     if repair:
         prompt = (
             f"CI failed on PR #{number} on {repo} at head {head_sha}: {names}.\n"
-            "Confirm the PR is open and still red at that head. Inspect "
-            "`pr_job_log` and classify with "
+            "Confirm the PR is open and red at that head. Read `pr_job_log` and classify with "
             "repo_diff(mode='base', failing_test=<test path>, "
             "imported_modules=<module paths>, inputs=<test input paths>). Fix only "
             "when the classifier links the failure to the PR or attests an exact repair scope. "
