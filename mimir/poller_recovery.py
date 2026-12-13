@@ -472,10 +472,11 @@ def _gc_expired_inflight(
 
 
 def _read_outcomes_since(
-    events_path: Path, channel_id: str, since_iso: str,
+    events_path: Path, channel_id: str, since_iso: str, *, additional_types: tuple[str, ...] = (),
 ) -> list[dict]:
     """Turn-outcome records (``turn_completed`` / ``turn_failed``) for
     ``channel_id`` strictly newer than ``since_iso``, returned oldest-first.
+    Consumers can opt into other host-authored event types in the same window.
 
     ``tail_jsonl_records`` yields newest-first; we stop once we cross the
     cutoff *by more than the disorder grace window* so this stays O(new
@@ -509,7 +510,7 @@ def _read_outcomes_since(
                     break  # older than the cutoff by > the disorder window
             if since_iso and ts <= since_iso:
                 continue  # at/under cutoff but within grace: not new, skip it
-            if rec.get("type") not in _TURN_OUTCOME_TYPES:
+            if rec.get("type") not in (*_TURN_OUTCOME_TYPES, *additional_types):
                 continue
             if rec.get("channel_id") != channel_id:
                 continue

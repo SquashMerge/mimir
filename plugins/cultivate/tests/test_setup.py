@@ -4129,10 +4129,15 @@ def test_sccache_compose_persists_private_worker_cache_and_opt_out():
     for service in ('agent', 'init'):
         assert 'cargo:/var/cache/mimir-cargo' in plain['services'][service]['volumes']
         mounts = cached['services'][service]['volumes']
-        assert mounts == [*plain['services'][service]['volumes'], 'sccache:/var/cache/mimir-sccache']
-    assert cached['volumes'] == {**plain['volumes'], 'sccache': None}
+        assert mounts == [
+            *plain['services'][service]['volumes'],
+            'sccache:/var/cache/mimir-sccache', 'sccache-mimir:/var/cache/mimir-sccache-mimir',
+        ]
+    assert cached['volumes'] == {**plain['volumes'], 'sccache': None, 'sccache-mimir': None}
     command = cached['services']['init']['command'][0]
-    assert command.endswith(' && install -d -o worklink -g worklink -m 0700 /var/cache/mimir-sccache')
+    assert command.endswith(
+        ' && install -d -o worklink -g worklink -m 0700 /var/cache/mimir-sccache'
+        ' && install -d -o mimir -g mimir -m 0700 /var/cache/mimir-sccache-mimir')
     assert cached['services']['agent']['environment']['MIMIR_SHELL_PASS_ENV'].endswith(
         ',RUSTC_WRAPPER,SCCACHE_DIR,SCCACHE_CACHE_SIZE,PLAYWRIGHT_BROWSERS_PATH')
     for kind in ('node', 'python'):
@@ -4167,28 +4172,33 @@ def test_rust_cache_volume_init_repairs_owner_mode_and_preserves_contents(tmp_pa
         template, 'image:sha', 'rust', 'repo', sccache=sccache))['services']['init']
     assert init['user'] == 'root'
     command = init['command'][0]
-    # The composed init now creates both caches; remap and verify both so this
-    # real-utility regression never tries to install the browser cache on host.
-    caches = ['/var/cache/mimir-playwright', '/var/cache/mimir-cargo']
+    caches = {'/var/cache/mimir-playwright': 'worklink', '/var/cache/mimir-cargo': 'worklink'}
     if sccache:
-        caches.append(installer.SCCACHE_DIR)
+        caches.update({installer.SCCACHE_DIR: 'worklink', installer.SCCACHE_MIMIR_DIR: 'mimir'})
     # Run the rendered init without Docker or host accounts. Only paths and
     # account resolution are mapped; install/chown/chmod are the real utilities.
-    worker_uid = 1002 if os.geteuid() == 0 else os.geteuid()
-    worker_gid = 1002 if os.geteuid() == 0 else os.getegid()
+    owners = {
+        'worklink': (1002, 1002) if os.geteuid() == 0 else (os.geteuid(), os.getegid()),
+        'mimir': (1001, 1001) if os.geteuid() == 0 else (os.geteuid(), os.getegid()),
+    }
+    for cache, user in caches.items():
+        assert f'install -d -o {user} -g {user} -m 0700 {cache}' in init['command'][0].split(' && ')
     command = command.replace('1001:1001', f'{os.geteuid()}:{os.getegid()}')
-    command = command.replace('-o worklink -g worklink', f'-o {worker_uid} -g {worker_gid}')
-    for path in ['/workspace', '/home/mimir', *caches]:
+    for user, (uid, gid) in owners.items():
+        command = command.replace(f'-o {user} -g {user}', f'-o {uid} -g {gid}')
+    for path in ('/workspace', '/home/mimir'):
         command = command.replace(path, str(tmp_path / path.lstrip('/')))
+    command += ' '
     for cache in caches:
+        command = command.replace(f' {cache} ', f' {tmp_path / cache.lstrip("/")} ')
         (tmp_path / cache.lstrip('/')).mkdir(parents=True, mode=0o755)
     for attempt in range(2):  # Fresh volume, then an upgrade/re-run with contents.
         result = subprocess.run([*init['entrypoint'], command], capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
-        for cache in caches:
+        for cache, user in caches.items():
             directory = tmp_path / cache.lstrip('/')
             info = directory.stat()
-            assert (info.st_uid, info.st_gid, info.st_mode & 0o777) == (worker_uid, worker_gid, 0o700)
+            assert (info.st_uid, info.st_gid, info.st_mode & 0o777) == (*owners[user], 0o700)
             marker = directory / 'persisted-crate'
             if attempt:
                 assert marker.read_bytes() == b'cached data'
@@ -4198,11 +4208,9 @@ def test_rust_cache_volume_init_repairs_owner_mode_and_preserves_contents(tmp_pa
                 directory.chmod(0o755)
                 if os.geteuid() == 0:
                     os.chown(directory, 0, 0)
-    for cache in caches:
-        assert f'install -d -o worklink -g worklink -m 0700 {cache}' in init['command'][0]
 
 
-@pytest.mark.parametrize('cache', ['/var/cache/mimir-cargo', installer.SCCACHE_DIR])
+@pytest.mark.parametrize('cache', ['/var/cache/mimir-cargo', installer.SCCACHE_DIR, installer.SCCACHE_MIMIR_DIR])
 def test_rust_cache_volume_init_fails_closed_on_permission_error(cache):
     from mimir.scaffold_docker import render_compose_yml
 
@@ -4210,7 +4218,7 @@ def test_rust_cache_volume_init_fails_closed_on_permission_error(cache):
     init = yaml.safe_load(installer.render_compose(template, 'image:sha', 'rust', 'repo'))['services']['init']
     # Inject an install failure without touching host paths or needing root.
     functions = ('mkdir() { :; }; find() { :; }; chown() { :; }; chmod() { :; }; '
-                 'install() { echo "$*"; case "$*" in *' + cache + ') return 23;; esac; }; ')
+                 f'install() {{ echo "$*"; case "$*" in *" {cache}") return 23;; esac; }}; ')
     result = subprocess.run([*init['entrypoint'], functions + init['command'][0]],
                             capture_output=True, text=True)
     assert result.returncode == 23
@@ -4229,14 +4237,18 @@ def test_rust_cache_volume_upgrade_from_previous_rendering(setup_environment, mo
     def previous_rendering(*a, **kw):
         # Model a release with cache directories only in the image layer.
         doc = yaml.safe_load(render(*a, **kw))
-        for name, path in [('cargo', '/var/cache/mimir-cargo'), ('sccache', installer.SCCACHE_DIR)]:
+        for name, path, user in [
+            ('cargo', '/var/cache/mimir-cargo', 'worklink'),
+            ('sccache', installer.SCCACHE_DIR, 'worklink'),
+            ('sccache-mimir', installer.SCCACHE_MIMIR_DIR, 'mimir'),
+        ]:
             doc['volumes'].pop(name, None)
             for service in ('agent', 'init'):
                 mounts = doc['services'][service]['volumes']
                 if f'{name}:{path}' in mounts:
                     mounts.remove(f'{name}:{path}')
             doc['services']['init']['command'][0] = doc['services']['init']['command'][0].replace(
-                f' && install -d -o worklink -g worklink -m 0700 {path}', '')
+                f' && install -d -o {user} -g {user} -m 0700 {path}', '', 1)
         return yaml.safe_dump(doc, sort_keys=False)
 
     with monkeypatch.context() as old:
@@ -4256,6 +4268,7 @@ def test_rust_cache_volume_upgrade_from_previous_rendering(setup_environment, mo
         for service in ('agent', 'init'):
             assert 'cargo:/var/cache/mimir-cargo' in doc['services'][service]['volumes']
             assert ('sccache:' + installer.SCCACHE_DIR in doc['services'][service]['volumes']) is sccache
+            assert ('sccache-mimir:' + installer.SCCACHE_MIMIR_DIR in doc['services'][service]['volumes']) is sccache
         assert ['docker', 'compose', 'run', '--rm', 'init'] in calls
         assert not any('down' in argv or 'volume' in argv or '-v' in argv for argv in calls)
         assert (['docker', 'compose', 'up', '-d', 'agent'] in calls) is not no_start
@@ -4270,6 +4283,7 @@ def test_sccache_layer_pins_both_architectures_and_root_owned_binary():
     assert 'arm64) triple=aarch64-unknown-linux-musl; sha256=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230' in layer
     assert 'install -o root -g root -m 0755 "/tmp/sccache-install/$archive/sccache" /usr/local/bin/sccache' in layer
     assert 'RUN set -eu; install -d -o worklink -g worklink -m 0700 /var/cache/mimir-sccache\n' in layer
+    assert 'RUN set -eu; install -d -o mimir -g mimir -m 0700 /var/cache/mimir-sccache-mimir\n' in layer
     assert 'ENV RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/var/cache/mimir-sccache SCCACHE_CACHE_SIZE=20G\n' in layer
 
 
