@@ -3598,8 +3598,9 @@ def test_core_unknown_repo_status_error_cannot_claim_content_free_trust() -> Non
 
 
 @pytest.mark.usefixtures("selected_repository_policy")
-def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("output", ["", "; remote says: denied"], ids=["fixed", "git_output"])
+def test_repo_provenance_distinguishes_fixed_pre_execution_refusal_from_git_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str,
 ) -> None:
     from mimir_cultivate.repository import GitRefusal, GitStatus
     from mimir_cultivate import repository as repo
@@ -3615,18 +3616,17 @@ def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
 
         def execute(self, _operation):
             raise GitRefusal(
-                "inactive_checkout", "an active matching checkout lease is required; "
-                "remote says: denied", execution_started=False,
+                "inactive_checkout", "an active matching checkout lease is required" + output,
+                execution_started=False,
             )
 
     monkeypatch.setattr(repo, "RepoGitTools", FailingGit)
     capture = begin_protected_result_capture()
     try:
-        with pytest.raises(Exception, match="remote says: denied") as refusal:
+        with pytest.raises(Exception, match="inactive_checkout") as refusal:
             repo._execute(SimpleNamespace(context=auth), "owner/repo", 7, GitStatus())
     finally:
         provenance = end_protected_result_capture(capture)
-    assert provenance is None
     labels = classify_protected_result(
         "repo_status", {"repository": "owner/repo", "pull_request": 7}, auth,
         ToolAuthorization(tool_name="repo_status", decision=OperationDecision.RESOURCE_SCOPED,
@@ -3634,7 +3634,13 @@ def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
         result=ToolMessage(content=f"Error: {refusal.value}", tool_call_id="git", status="error"),
         provenance=provenance, failed=True,
     )
-    assert labels is not None and labels.has_untrusted_active_ingest
+    if output:
+        assert "remote says: denied" in str(refusal.value)
+        assert provenance is None
+        assert labels is not None and labels.has_untrusted_active_ingest
+    else:
+        assert provenance == ProtectedResultProvenance((), str(refusal.value))
+        assert labels is None
 
 
 @pytest.mark.usefixtures("selected_repository_policy")

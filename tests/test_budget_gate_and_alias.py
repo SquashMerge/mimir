@@ -3117,31 +3117,37 @@ async def test_forked_task_uses_auth_context_ifc_labels_when_contextvar_is_unset
 
 @pytest.mark.asyncio
 async def test_forked_task_blocks_incompatible_egress_from_auth_context_labels():
-    mw = BudgetGateMiddleware()
-    auth = AuthContext(
-        principal="slack-U1",
-        canonical_principal="user-1",
-        roles=(),
-        event_ingress=None,
-        trigger="user_message",
-        channel_id="ch-1",
-        interactivity=None,
-        enforcement_enabled=True,
-        ifc_labels=_ifc_labels(sources=frozenset({"ch-private"})),
-    )
-    handler_calls: list[ToolCallRequest] = []
+    def request() -> ToolCallRequest:
+        # Each path gets fresh IFC state and no active turn context.
+        auth = AuthContext(
+            principal="slack-U1",
+            canonical_principal="user-1",
+            roles=(),
+            event_ingress=None,
+            trigger="user_message",
+            channel_id="ch-1",
+            interactivity=None,
+            enforcement_enabled=True,
+            ifc_labels=_ifc_labels(sources=frozenset({"ch-private"})),
+        )
+        return _make_request("send_message", "ifc-block", auth)
 
-    async def handler(req: ToolCallRequest) -> ToolMessage:
-        handler_calls.append(req)
-        return ToolMessage(content="should not run", tool_call_id=req.tool_call["id"])
+    def handler(_request: ToolCallRequest) -> ToolMessage:
+        pytest.fail("IFC policy refusal dispatched the tool")
 
-    out = await mw.awrap_tool_call(
-        _make_request("send_message", "ifc-block", auth), handler,
-    )
+    async def async_handler(tool_request: ToolCallRequest) -> ToolMessage:
+        return handler(tool_request)
 
-    assert out.status == "error"
-    assert "ifc_label_blocked:same_channel" in str(out.content)
-    assert handler_calls == []
+    sync_result = BudgetGateMiddleware().wrap_tool_call(request(), handler)
+    async_result = await BudgetGateMiddleware().awrap_tool_call(request(), async_handler)
+
+    for result in (sync_result, async_result):
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.id is None
+        assert result.tool_call_id == "ifc-block"
+        assert "ifc_label_blocked:same_channel" in str(result.content)
+    assert async_result.model_dump(mode="json") == sync_result.model_dump(mode="json")
 
 
 @pytest.mark.asyncio
@@ -3289,6 +3295,130 @@ def test_middleware_sync_wrap_passes_through_under_budget():
     assert out.content == "ok"
     assert len(handler_calls) == 1
     assert ctx.tool_call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("message_id", [None, "explicit-result-id"], ids=["default-id", "explicit-id"])
+async def test_tool_gate_preserves_only_explicit_result_ids(asynchronous, message_id):
+    request = _make_request("write_todos", "todo-call", _untainted_ifc_auth())
+    artifact = {"items_written": 1}
+    handler_result = ToolMessage(
+        content="saved", name="write_todos", tool_call_id="todo-call", artifact=artifact,
+        **({"id": message_id} if message_id is not None else {}),
+    )
+
+    def handler(_request):
+        return handler_result
+
+    async def async_handler(tool_request):
+        return handler(tool_request)
+
+    gate = BudgetGateMiddleware()
+    result = (
+        await gate.awrap_tool_call(request, async_handler)
+        if asynchronous else gate.wrap_tool_call(request, handler)
+    )
+
+    assert result is handler_result
+    assert result.id == message_id
+    assert result.tool_call_id == "todo-call"
+    assert result.status == "success"
+    assert result.content == "saved"
+    assert result.artifact == artifact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_tool_gate_denial_has_no_auto_message_id(asynchronous):
+    turn = _make_ctx(budget=1)
+    turn.tool_call_count = 1
+
+    def handler(_request):
+        pytest.fail("budget denial dispatched the tool")
+
+    async def async_handler(request):
+        handler(request)
+
+    gate = BudgetGateMiddleware()
+    token = set_current_turn(turn)
+    try:
+        request = _make_request("write_todos", "over-budget")
+        result = (
+            await gate.awrap_tool_call(request, async_handler)
+            if asynchronous else gate.wrap_tool_call(request, handler)
+        )
+    finally:
+        reset_current_turn(token)
+
+    assert isinstance(result, ToolMessage)
+    assert result.id is None
+    assert result.tool_call_id == "over-budget"
+    assert result.status == "error"
+    assert "Tool-call budget exhausted" in result.content
+
+
+@pytest.mark.asyncio
+async def test_tool_gate_permission_denial_has_no_auto_message_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mimir.tools import budget_gate
+
+    call_id = "permission-denied"
+    denial = "operator denied the tool call"
+
+    def deny_permission(request: ToolCallRequest, *_args: Any) -> str:
+        assert request.tool_call["id"] == call_id
+        return denial
+
+    async def deny_permission_async(request: ToolCallRequest, *args: Any) -> str:
+        return deny_permission(request, *args)
+
+    monkeypatch.setattr(budget_gate, "_request_permission_sync", deny_permission)
+    monkeypatch.setattr(budget_gate, "_request_permission_async", deny_permission_async)
+
+    finish = budget_gate._finish_tool_result
+    refusals: list[str] = []
+
+    def observe_refusal(call, capture, result, **kwargs):
+        # Shared result normalization can also clear a generated ID. Assert
+        # that the permission refusal was constructed without one in the first place.
+        assert isinstance(result, ToolMessage)
+        assert result.id is None
+        assert "id" in result.model_fields_set
+        refusals.append(result.tool_call_id)
+        return finish(call, capture, result, **kwargs)
+
+    monkeypatch.setattr(budget_gate, "_finish_tool_result", observe_refusal)
+
+    def handler(_request: ToolCallRequest) -> ToolMessage:
+        pytest.fail("permission denial dispatched the tool")
+
+    async def async_handler(request: ToolCallRequest) -> ToolMessage:
+        return handler(request)
+
+    gate = BudgetGateMiddleware()
+    results = []
+    for asynchronous in (False, True):
+        auth = _untainted_ifc_auth()
+        turn_token = set_current_turn(_ifc_turn(auth))
+        try:
+            request = _make_request("write_todos", call_id, auth)
+            result = (
+                await gate.awrap_tool_call(request, async_handler)
+                if asynchronous else gate.wrap_tool_call(request, handler)
+            )
+        finally:
+            reset_current_turn(turn_token)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.id is None
+        assert result.tool_call_id == call_id
+        assert result.content == denial
+        results.append(result.model_dump(mode="json"))
+
+    assert refusals == [call_id, call_id]
+    assert results[0] == results[1]
 
 
 @pytest.mark.asyncio
