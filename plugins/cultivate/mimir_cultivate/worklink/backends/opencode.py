@@ -252,7 +252,9 @@ class OpenCodeBackend:
         elif outcome is None:
             status, error = "backend_error", "OpenCode session outcome unavailable"
         elif typed_error is not None:
-            status = ("backend_error" if outcome.execution_state == "incomplete" and typed_error.type == "backend_error"
+            status = ("backend_error" if outcome.execution_state == "incomplete"
+                      and typed_error.type in {"backend_error", "session_observe_helper_timeout"}
+                      else "session_not_admitted" if outcome.execution_state == "not_admitted"
                       else session_error_status(typed_error.type))
             error = ": ".join((redact_daemon_output(typed_error.type).encode()[:128].decode("utf-8", "ignore"),
                                redact_daemon_output(typed_error.message).encode()[:2048].decode("utf-8", "ignore")))
