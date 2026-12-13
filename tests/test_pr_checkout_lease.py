@@ -493,6 +493,50 @@ def test_exact_recovery_metadata_boundary(tmp_path: Path, entry: str) -> None:
     assert metadata_path.read_bytes() == original_metadata
 
 
+@pytest.mark.parametrize("publication", ["HEAD~1", 123])
+def test_recovery_refuses_malformed_repair_publication(tmp_path: Path, publication: object) -> None:
+    _repo, scope = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    metadata_path = lease.path / ".git/mimir-pr-checkout-lease.json"
+    metadata = json.loads(metadata_path.read_text())
+    metadata["repair_publication_sha"] = publication
+    metadata_path.write_text(json.dumps(metadata))
+    before = metadata_path.read_bytes()
+
+    with pytest.raises(RuntimeError, match="PR checkout lease recovery metadata is invalid") as refusal:
+        recover_pr_checkout_lease(lease.path, scope, owner=scope.principal, lease_root=root)
+    assert isinstance(refusal.value.__cause__, ValueError)
+    assert str(refusal.value.__cause__) == "invalid retained PR repair publication"
+    assert metadata_path.read_bytes() == before
+
+
+def test_live_scoped_lease_refuses_repair_publication_metadata_drift(tmp_path: Path, monkeypatch) -> None:
+    from mimir_cultivate.policy import _live_scoped_pr_lease
+
+    _repo, scope = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    state = RepoReviewState(scope)
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    lease = replace(lease, repair_publication_sha=scope.observed_head_sha)
+    state.attach_checkout_lease(lease)
+    metadata_path = lease.path / ".git/mimir-pr-checkout-lease.json"
+    metadata = json.loads(metadata_path.read_text())
+    metadata["repair_publication_sha"] = scope.observed_head_sha
+    metadata_path.write_text(json.dumps(metadata))
+    assert _live_scoped_pr_lease(scope, state) is lease
+
+    metadata["repair_publication_sha"] = scope.observed_base_sha
+    assert metadata["repair_publication_sha"] != lease.repair_publication_sha
+    metadata_path.write_text(json.dumps(metadata))
+    diagnostics = []
+    assert _live_scoped_pr_lease(scope, state, diagnostics=diagnostics) is None
+    assert diagnostics == ["lease metadata identity differs from attached lease"]
+
+
 @pytest.mark.parametrize(
     "control", [None, "equivalent", "edited_patch", "forge_stale", "remote_stale", "origin", "branch", "destination"],
 )

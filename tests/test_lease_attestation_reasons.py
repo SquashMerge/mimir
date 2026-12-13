@@ -218,6 +218,7 @@ def test_lease_verdict_branch(attested, monkeypatch, case, reason):
 @pytest.mark.parametrize("case,reason", [
     ("head", "lineage_head_mismatch"),
     ("metadata", "lineage_metadata_mismatch"),
+    ("repair_publication_metadata", "lineage_metadata_mismatch"),
     ("missing", "lineage_record_missing"),
     ("commit", "lineage_commit_mismatch"),
     ("read", "lineage_read_error"),
@@ -240,6 +241,10 @@ def test_lineage_refusal_branch(attested, monkeypatch, case, reason):
         lease.head_sha = "e" * 40
     elif case == "metadata":
         record["scope_id"] = "different"
+    elif case == "repair_publication_metadata":
+        lease.repair_publication_sha = scope.observed_head_sha
+        record["repair_publication_sha"] = scope.observed_base_sha
+        assert record["repair_publication_sha"] != lease.repair_publication_sha
     elif case == "missing":
         record["lineage"] = None
     elif case == "commit":
@@ -274,6 +279,9 @@ def test_lineage_refusal_branch(attested, monkeypatch, case, reason):
     ("identity", "commit_identity_mismatch"),
     ("merge_identity", "merge_identity_mismatch"),
     ("merge_parent", "merge_parent_mismatch"),
+    ("repair_publication_not_ancestor", "ancestry_failure"),
+    ("repair_local_parent_not_ancestor", "merge_parent_mismatch"),
+    ("repair_valid_merge", "ok"),
     ("patch_budget", "patch_budget_exceeded"),
     ("patch_id", "patch_id_mismatch"),
 ])
@@ -281,16 +289,28 @@ def test_advanced_head_refusal_branch(attested, monkeypatch, case, reason):
     auth, scope, lease = attested
     head = _ahead(attested, monkeypatch)
     base = scope.observed_base_sha
-    if case in {"merge_identity", "merge_parent", "patch_budget", "patch_id"}:
+    repair_case = case.startswith("repair_")
+    if repair_case or case in {"merge_identity", "merge_parent", "patch_budget", "patch_id"}:
         object.__setattr__(scope, "destination_ref", "refs/heads/main")
         # Keep the observed branch aligned after the scope mutation.
         monkeypatch.setattr(ac, "_observed_checkout_state", lambda _: (scope.head_ref, head))
         lease.base_sha = base
+    if repair_case:
+        lease.repair_publication_sha = "c" * 40
+    local = "d" * 40
+    target = scope.observed_head_sha
 
     def git(_path, args, **_kwargs):
         if args[0] == "merge-base" and "--is-ancestor" in args:
-            if case == "ancestry" or case == "merge_parent" and "e" * 40 in args[-2:]:
+            relation = tuple(args[-2:])
+            if case == "ancestry" or case == "merge_parent" and "e" * 40 in relation:
                 return GitProcessResult(1)
+            # These cases differ from the passing control only in the Git
+            # ancestry answers for the specific guard under test.
+            if repair_case and relation == (lease.repair_publication_sha, target):
+                return GitProcessResult(int(case == "repair_publication_not_ancestor"))
+            if repair_case and relation in {(lease.repair_publication_sha, local), (base, local)}:
+                return GitProcessResult(int(case == "repair_local_parent_not_ancestor"))
             return GitProcessResult(0)
         if args[0] == "merge-base":
             return GitProcessResult(0, base + "\n")
@@ -298,6 +318,8 @@ def test_advanced_head_refusal_branch(attested, monkeypatch, case, reason):
             author = "human" if case in {"patch_budget", "patch_id"} else DEFAULT_USER_NAME
             committer = "foreign" if case == "identity" else DEFAULT_USER_NAME
             parents = f"{base} {'e' * 40}" if case in {"merge_identity", "merge_parent"} else base
+            if repair_case:
+                parents = f"{local} {target}"
             if case == "merge_identity":
                 author = "human"
             return GitProcessResult(0, "\x00".join((head, parents, author, DEFAULT_USER_EMAIL, committer,
@@ -313,7 +335,7 @@ def test_advanced_head_refusal_branch(attested, monkeypatch, case, reason):
         returncode=0, stdout=f"{('c' if kwargs.get('input') == 'replay' else 'a') * 40} {'b' * 40}\n",
     ))
     result = ac.pr_checkout_lease_attestation(auth, scope, lease)
-    assert result == ac.LeaseAttestation(False, reason)
+    assert result == ac.LeaseAttestation(reason == "ok", reason)
 
 
 def test_cached_false_preserves_reason_without_git_reverification(attested, monkeypatch):
