@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
 from mimir.poller_tracker import FILING_EXHAUSTED, FILING_REFUSED, safe_delivery_key, safe_event_id
+from mimir_cultivate.tracker import filing
 from mimir_cultivate.tracker.adapters.base import ActionResult
 from mimir_cultivate.tracker.evidence import read_evidence
 from mimir_cultivate.tracker.filing import record_filing_refusal
 from mimir_cultivate.tracker.record import ExternalRecord
-from mimir_cultivate.tracker.thread import Activity, parse_timestamp
+from mimir_cultivate.tracker.thread import Activity, Comment, parse_timestamp
 
 from tracker_poller_test_support import (
     ENTRY, REF, T0, URL, Rig, event, external_description, issue, items, poller, signals,
@@ -177,13 +178,14 @@ def test_retry_key_differs_from_the_item_key(rig: Rig) -> None:
     assert retry["delivery_key"] != first["delivery_key"]
 
 
-def refuse(rig: Rig, item: dict):
+def refuse(rig: Rig, item: dict, *, complete: bool = True):
     key = item["delivery_key"]
     rig.receipt(key)
     record_filing_refusal(
         rig.home, key, ExternalRecord("github_issues", REF, URL), "template_incomplete",
     )
-    rig.receipt(poller.tracker_turn_receipt_key(key))
+    if complete:
+        rig.receipt(poller.tracker_turn_receipt_key(key))
     return parse_timestamp(read_evidence(rig.home)["filing_refusals"][key]["recorded_at"])
 
 
@@ -227,6 +229,110 @@ def test_refusal_holds_cursor_and_escalates_after_three_attempts(rig: Rig) -> No
     [new] = rig.fire(now=when + timedelta(days=3))
     assert new["attested_event_id"] != third["attested_event_id"]
     assert rig.entry()["pending"]["attempt"] == 1
+
+
+def test_withhold_preserves_the_refused_attempt_and_cursor(rig: Rig) -> None:
+    seeded(rig)
+    when = refuse(rig, first_item(rig))
+    [second] = items(rig.fire(now=when + timedelta(minutes=15)))
+    when = refuse(rig, second)
+    pending_before = rig.entry()["pending"]
+    assert pending_before["attempt"] == 2
+
+    base = rig.adapter.full[REF]
+    activity = Activity("comment", event("IC_2"), COMMENT_AT, "mallory")
+    rig.adapter.put(replace(base, activities=(*base.activities, activity), updated_at=COMMENT_AT.isoformat()))
+    output = rig.fire(now=when + timedelta(minutes=1))
+    assert items(output) == []
+    [withheld] = [record for record in signals(output) if record["signal"] == "tracker_issue_withheld"]
+    assert withheld["reason"] == "untrusted_latest_activity"
+    rig.receipt(withheld["delivery_key"])
+
+    # The withholding signal receipt must not settle the refused filing either.
+    assert items(rig.fire(now=when + timedelta(minutes=2))) == []
+    entry = rig.entry()
+    assert entry["pending"] == pending_before
+    assert entry["last_delivered_event_id"] is None
+    assert entry["updated_at"] is None
+
+
+def test_bot_deferral_comment_keeps_triage_pending(rig: Rig) -> None:
+    seeded(rig)
+    first = deliver(rig)
+    assert items(rig.fire()) == []
+    triage_before = rig.entry()["triage"]
+    assert triage_before["state"] == "pending"
+
+    base = rig.adapter.full[REF]
+    note = Comment(event("BOT_1"), "bot", COMMENT_AT, "Filing deferred: template_incomplete; will retry")
+    activity = Activity("comment", note.id, note.at, note.author_id)
+    rig.adapter.put(replace(
+        base, activities=(*base.activities, activity), comments=(note,), updated_at=COMMENT_AT.isoformat(),
+    ))
+    assert items(rig.fire(now=rig.later(hours=1))) == []
+    assert rig.entry()["triage"] == triage_before
+    assert rig.entry()["last_delivered_event_id"] == first["attested_event_id"]
+
+    [retry] = items(rig.fire(now=rig.later(hours=25)))
+    assert retry["attested_event_id"] == first["attested_event_id"]
+    assert rig.entry()["pending"]["retry"] is True
+
+
+def test_refusal_from_another_adapter_does_not_hold_the_receipt(rig: Rig) -> None:
+    seeded(rig)
+    first = deliver(rig)
+    delivery_key = first["delivery_key"]
+    record_filing_refusal(
+        rig.home, delivery_key, ExternalRecord("linear", "ENG-1", "https://linear.app/a/issue/ENG-1"),
+        "template_incomplete",
+    )
+    output = rig.fire()
+    assert items(output) == []
+    [alert] = signals(output)
+    assert (alert["signal"], alert["adapter"], alert["ref"]) == (FILING_REFUSED, "linear", "ENG-1")
+    entry = rig.entry()
+    assert entry["pending"] is None
+    assert entry["triage"]["state"] == "pending"
+    assert entry["last_delivered_event_id"] == first["attested_event_id"]
+    assert entry["updated_at"] == rig.adapter.full[REF].updated_at
+
+
+@pytest.mark.parametrize("completion", ["receipt", "timeout"])
+def test_filing_refusal_waits_for_turn_receipt_or_handoff_timeout(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, completion: str,
+) -> None:
+    # Put the persisted refusal and the handoff on the same fixed timeline.
+    class FilingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return rig.now.astimezone(tz)
+
+    monkeypatch.setattr(filing, "datetime", FilingClock)
+    seeded(rig)
+    first = first_item(rig)
+    when = refuse(rig, first, complete=False)
+    pending_before = rig.entry()["pending"]
+    deadline = parse_timestamp(pending_before["emitted_at"]) + poller.HANDOFF_TIMEOUT
+    backoff_elapsed = when + timedelta(minutes=15)
+    assert backoff_elapsed < deadline
+
+    output = rig.fire(now=backoff_elapsed)
+    assert [record["signal"] for record in signals(output)] == [FILING_REFUSED]
+    assert items(output) == []
+    assert rig.entry()["pending"] == pending_before
+    assert rig.entry()["last_delivered_event_id"] is None
+
+    if completion == "receipt":
+        rig.receipt(poller.tracker_turn_receipt_key(first["delivery_key"]))
+        retry_at = backoff_elapsed
+    else:
+        assert items(rig.fire(now=deadline - timedelta(microseconds=1))) == []
+        assert rig.entry()["pending"] == pending_before
+        retry_at = deadline
+    [retry] = items(rig.fire(now=retry_at))
+    assert retry["delivery_key"] != first["delivery_key"]
+    assert retry["attested_event_id"] == first["attested_event_id"]
+    assert rig.entry()["pending"]["attempt"] == 2
 
 
 @pytest.mark.parametrize("enabled", [False, True])
