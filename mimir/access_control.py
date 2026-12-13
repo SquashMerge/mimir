@@ -12285,7 +12285,7 @@ def _lease_head_is_author_attested(
 
 @dataclass(frozen=True)
 class ProtectedResultProvenance:
-    """Non-model-visible provenance for the exact resources a native read returned."""
+    """Non-model-visible provenance for exact sources or a content-free error."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
@@ -13689,17 +13689,21 @@ def classify_protected_result(
     descriptor = get_tool_descriptor(tool_name)
     if descriptor and descriptor.result_origin & ResultOriginKind.REPOSITORY:
         if (
-            tool_name.startswith("repo_")
-            and failed
-            and isinstance(result, ToolMessage)
-            and result.status == "error"
+            failed
             and provenance is not None
             and not provenance.sources
             and provenance.content_free_error is not None
-            and result.content in {
-                provenance.content_free_error,
-                f"Error: {provenance.content_free_error}",
-            }
+            and (
+                isinstance(result, ToolMessage)
+                and result.status == "error"
+                and result.content in (
+                    provenance.content_free_error,
+                    f"Error: {provenance.content_free_error}",
+                )
+                # The gate classifies raised tool errors before returning str(exc).
+                or isinstance(result, ToolException)
+                and str(result) == provenance.content_free_error
+            )
         ):
             return None
         scope = authorization.repo_pr_action_scope
@@ -14951,9 +14955,29 @@ def create_auth_context(
                 and isinstance(item.get("branch"), str)
                 and bool(item["branch"])
             ]
-            ci_run_targets = frozenset(
-                (item["repo"].lower(), item["run_id"]) for item in valid_items
-            )
+            run_targets = {(item["repo"].lower(), item["run_id"]) for item in valid_items}
+            for item in valid_items:
+                # The CI watcher can name two comparison runs from its own
+                # branch listing. A comparison must match this event's exact
+                # scope, even when the turn carries multiple events.
+                repo = item["repo"].lower()
+                workflow = item.get("workflow_id")
+                if type(workflow) is not int or workflow <= 0:
+                    continue
+                for key in ("replacement_run", "oldest_queued_run"):
+                    related = item.get(key)
+                    if (
+                        isinstance(related, dict)
+                        and isinstance(related.get("repo"), str)
+                        and related["repo"].lower() == repo
+                        and related.get("branch") == item["branch"]
+                        and type(related.get("workflow_id")) is int
+                        and related["workflow_id"] == workflow
+                        and type(related.get("run_id")) is int
+                        and related["run_id"] > 0
+                    ):
+                        run_targets.add((repo, related["run_id"]))
+            ci_run_targets = frozenset(run_targets)
             ci_branch_targets = frozenset(
                 (
                     item["repo"].lower(), item["branch"],

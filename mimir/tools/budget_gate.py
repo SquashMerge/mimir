@@ -1343,7 +1343,7 @@ def _operator_shell_recorded_refusal(
     )
     return ToolMessage(
         content=content, tool_call_id=_tool_call_id(request),
-        name="shell_exec", status="error",
+        name="shell_exec", status="error", id=None,
     )
 
 
@@ -1429,6 +1429,7 @@ def _operator_shell_hard_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1471,6 +1472,7 @@ def _operator_shell_chainlink_mutation_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1511,6 +1513,7 @@ def _operator_shell_soft_live_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1809,6 +1812,7 @@ def _duplicate_review_result(request: ToolCallRequest, claim: Any) -> ToolMessag
             f"{claim.head} already satisfies this submission."
         ),
         tool_call_id=_tool_call_id(request),
+        id=None,
         name=_tool_name_from_request(request),
         status="success",
     )
@@ -2957,6 +2961,7 @@ def _execute_declassification_action(
         tool_call_id=_tool_call_id(request),
         name="approve_declassification",
         status="success" if approved else "error",
+        id=None,
     )
 
 
@@ -3037,6 +3042,7 @@ def _tool_refusal_message(request: ToolCallRequest, exc: ToolException) -> ToolM
         tool_call_id=_tool_call_id(request),
         name=_tool_call_name(request),
         status="error",
+        id=None,
     )
 
 
@@ -3161,6 +3167,7 @@ def _malformed_arguments_refusal(
         tool_call_id=_tool_call_id(request),
         name=tool_name,
         status="error",
+        id=None,
     )
 
 
@@ -3183,6 +3190,7 @@ def _acp_send_message_refusal(
         tool_call_id=_tool_call_id(request),
         name=tool_name,
         status="error",
+        id=None,
     )
 
 
@@ -3654,7 +3662,7 @@ def _tool_call_refusal(
         refusal = "shell_exec (async mode) " + refusal.removeprefix("bash_async ")
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=name, status="error",
+        name=name, status="error", id=None,
     )
 
 
@@ -4141,7 +4149,7 @@ def _permission_refusal(
     )
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=_tool_call_name(call.request), status="error",
+        name=_tool_call_name(call.request), status="error", id=None,
     )
 
 
@@ -4300,6 +4308,15 @@ def _finish_tool_result(
     if lease_refusal is not None:
         _taint_expired_pr_result(call)
         return lease_refusal
+    # langchain-core 1.9 gives omitted ToolMessage IDs a random default.
+    # Like gate-created messages, leave those IDs for LangGraph's reducer
+    # to assign. Preserve explicit message IDs and the separate tool_call_id.
+    if (
+        isinstance(result, ToolMessage)
+        and result.id is not None
+        and "id" not in result.model_fields_set
+    ):
+        result.id = None
     return result
 
 
@@ -4672,6 +4689,7 @@ def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage
         tool_call_id=_tool_call_id(call.request),
         name="task",
         status="error",
+        id=None,
     )
 
 
