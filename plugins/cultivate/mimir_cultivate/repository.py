@@ -9198,8 +9198,9 @@ class RepoProjectTests:
                 False, "test_killed", result.exit_code, stdout, stderr,
                 **result_fields, **leg_report,
                 signal=killed_signal,
-                hint="Likely memory pressure, not a test failure. Check the shared per-home "
-                     "compile concurrency bound (medium: one of two slots; large: both slots).",
+                hint="Check if memory pressure killed the runner or this repair caused the signal. "
+                     "Check the shared per-home compile concurrency bound (medium: one of two "
+                     "slots; large: both slots) if memory pressure is suspected.",
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
@@ -10212,9 +10213,10 @@ async def _repo_test_unlocked(
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
-                    "The summary lists failing node ids. Prefer reading the lease's test source "
-                    "and rerunning selected ids. include_output=true reveals bounded raw output."
-                ) + _advisory_test_guidance(result),
+                    "The summary lists failing node ids. Read the lease's test source and "
+                    "the returned logs; include_output=true reveals bounded raw output. "
+                    + _project_test_result_guidance(result, scoped=bool(selectors))
+                ),
             }
         result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
         return result
@@ -10711,20 +10713,21 @@ def _advisory_test_guidance(result: dict[str, Any]) -> str:
 
 
 def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> str:
-    if result.get("oom_killed"):
-        guidance = OOM_REMEDIATION
-        if scoped and not result["ok"]:
-            guidance += " Hold publication: scoped tests must pass before pushing."
-    elif result["code"] == "test_timeout" and result.get("timeout_phase"):
+    code = result["code"]
+    if code == "test_timeout" and result.get("timeout_phase"):
         guidance = result["hint"]
         if scoped:
-            guidance += " Hold publication: scoped tests must pass before pushing."
-    elif result["code"] == "leg_deadline_exceeded":
+            guidance += " " + _remediation_test_guidance(code, scoped=True)
+    elif code == "leg_deadline_exceeded":
         guidance = result["hint"] + " The suite did not complete."
         if not result["deadline_only"]:
-            guidance += " Inspect the results for other failures before retrying."
+            guidance += " Inspect for failures before retrying. " + _TEST_REPAIR_GUIDANCE
+    elif code == "test_killed":
+        guidance = result["hint"] + " " + _TEST_REPAIR_GUIDANCE
     else:
-        guidance = _remediation_test_guidance(result["code"], scoped=scoped)
+        guidance = _remediation_test_guidance(code, scoped=scoped)
+    if result.get("oom_killed"):
+        guidance = OOM_REMEDIATION + " " + guidance
     return guidance + _advisory_test_guidance(result)
 
 
@@ -10735,13 +10738,32 @@ def _project_test_payload(result: ProjectTestResult) -> dict[str, Any]:
     return payload
 
 
-def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool = False) -> str:
+_TEST_REPAIR_GUIDANCE = (
+    "If your changed code or tests caused the failure, fix it, re-run the same focused "
+    "tests, and continue to authorized publication once the required tests pass. "
+    "Hold only with a class and evidence: unrelated pre-existing (show the same failure "
+    "on the unmodified base SHA with comparable setup and why it is unrelated to the "
+    "repair), infrastructure (cite the runner or environment failure), or requirement "
+    "conflict (name the conflicting requirements and the decision needed). "
+    "Without a supported class, keep diagnosing and fixing within the tool and turn "
+    "budgets. At budget exhaustion, retain the repair and report unfinished work: "
+    "the retained commit or draft, last test result, and next step."
+)
+
+_TEST_INFRASTRUCTURE_REFUSALS = {
+    "test_scheduler_unavailable": "The test scheduler is unavailable.",
+    "test_containment_unavailable": "The contained test runner is unavailable.",
+}
+
+
+def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
     """Publication advice, not authorization or a replacement for CI checks."""
     if code == "test_suite_unavailable":
         return (
             "Not run locally (no suite). For ordinary PR remediation, publish the committed "
-            "repair if all configured tests run passed and the publication guards hold. "
-            "Post the published head, local test results, and this CI-only lane with pr_comment. "
+            "repair if this is the only gap, all configured tests run passed, and publication guards hold. "
+            "Post the returned publication_comment with pr_comment: it names the published head, "
+            "local test results, and CI-only lanes. "
             "Wait for green hosted CI at that head before marking ready or re-requesting review."
         )
     if code == "test_suite_selection_refused":
@@ -10749,49 +10771,83 @@ def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool
     if code == "test_setup_failed":
         return (
             "No test leg ran: suite setup failed, not tests passed. Report the setup "
-            "command, exit code and bounded output; fix the dependency/setup problem "
-            "and retry the declared suite."
+            "command, exit code and bounded output; fix setup problems introduced by your repair and "
+            "retry the declared suite. " + _TEST_REPAIR_GUIDANCE
         )
+    if code == "test_selector_matched_nothing":
+        return "No tests matched. Correct the selectors and re-run the focused tests."
     if code == "repo_test_lease_wait_timeout":
-        return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
-    if code == "repo_test_lease_helper_missing":
-        return "No tests ran: the operator must restore the deployment lease helper before retrying."
-    if code == "test_timeout" and compile_timeout:
         return (
-            "The Rust compile phase timed out before tests ran, not a test failure. "
-            "Re-run the same focused repo_test: completed compilations warm the persistent "
-            "cache when sccache is active (see hint). If inactive, ask the operator to check "
-            "the deployment sccache configuration. Hold publication until scoped tests pass."
+            "No tests ran: the shared heavy-run lease wait expired. Retry within the turn's budget "
+            "when the lease is available. If it prevents required validation, report infrastructure "
+            "with the lease-wait refusal as evidence."
+        )
+    if code == "repo_test_lease_helper_missing":
+        return (
+            "Hold publication — infrastructure: no tests ran because the deployment lease helper "
+            "is unavailable. Cite the helper refusal; the operator must restore the deployment "
+            "lease helper before retrying."
         )
     publish = (
-        "After scoped tests pass, commit, push the fix to the PR branch, and "
-        "re-request review. In the PR comment state that the in-runner full suite "
-        "did not complete (not failed) and CI is the validation surface. "
+        "For ordinary remediation, after scoped tests pass, commit, push the fix to the "
+        "PR branch, and re-request review if granted. In the PR comment state that the "
+        "in-runner full suite did not complete (not failed) and CI is the validation surface. "
         "Do not wait for another contained full-suite run."
     )
-    if scoped and code != "tests_passed":
-        return "Hold publication: scoped tests must pass before pushing; this scoped run did not pass."
-    # Overflow stops execution, so even a nonzero exit is incomplete evidence,
-    # not an observed completed failing suite. Scoped runs remain blocked above.
+    if code == "test_snapshot_unavailable":
+        # Snapshot refusal can also mean the checkout changed during preparation.
+        reason = "The test snapshot is unavailable. Check the bound head and checkout. "
+        if scoped:
+            return (
+                reason + "Retry on the current authorized checkout. Hold as infrastructure "
+                "only if a runner or environment failure prevents required tests; cite "
+                "the snapshot refusal and its cause."
+            )
+        return reason + "If only infrastructure failed: " + publish
+    if code in _TEST_INFRASTRUCTURE_REFUSALS:
+        reason = _TEST_INFRASTRUCTURE_REFUSALS[code]
+        if scoped:
+            return (
+                f"Hold publication — infrastructure: {reason} Required focused validation "
+                "did not complete. Report the refusal and retry when available within "
+                "the turn's budget."
+            )
+        return f"Infrastructure: {reason} " + publish
     if code in {"test_timeout", "test_output_overflow", "tests_failed_output_overflow"}:
+        if scoped:
+            return (
+                "The focused run did not complete. Diagnose what interrupted it and re-run "
+                "it; scoped tests must pass before pushing. " + _TEST_REPAIR_GUIDANCE
+            )
+        # Overflow stops execution, so even a nonzero exit is incomplete evidence.
         return (
-            "the contained runner did not complete the suite; this is not test evidence "
-            "either way — push and rely on CI. " + publish
+            "The contained runner did not complete the suite. If there is an observed "
+            "test failure, repair or classify it. " + _TEST_REPAIR_GUIDANCE + " "
+            "If no failure was observed: " + publish
         )
-    if code in {"test_snapshot_unavailable", "test_containment_unavailable"}:
-        return "Infrastructure unavailable, not a failed suite. " + publish
-    if code == "tests_failed":
+    if code == "test_oom":
         return (
-            "Hold publication for a completed failing full-suite run with counts observed "
-            "and failed_tests non-empty or a configured suite that failed at the repair."
+            "If memory exhaustion prevented required tests, hold as infrastructure and cite "
+            "the resource evidence. Investigate any error reported by this run before "
+            "attributing it to host memory pressure."
+        )
+    if code == "tests_failed":
+        if scoped:
+            return "Scoped tests must pass before pushing. " + _TEST_REPAIR_GUIDANCE
+        return (
+            "Resolve observed full-suite test failures before pushing. " + _TEST_REPAIR_GUIDANCE
+            + " If only the runner failed without test evidence, report the infrastructure "
+            "failure rather than a failed suite. " + publish
         )
     if code == "tests_passed":
         return (
             "Configured scoped tests must pass before pushing. A completed failing run "
-            "blocks publication; a full-suite timeout or unavailable snapshot/runner "
+            "blocks publication until resolved; a full-suite timeout or unavailable snapshot/runner "
             "does not by itself. An undeclared lane (test_suite_unavailable) is not a "
             "local pass or a blocker when the other required validation passed. "
-            "Use hosted CI at the published head for that lane before requesting review."
+            "For CI-only lanes, post the returned publication_comment with pr_comment and "
+            "wait for green hosted CI at the published head before marking ready or "
+            "re-requesting review. Otherwise re-request review if granted."
         )
     return "Resolve this refusal; it does not authorize publication or bypass repository policy."
 

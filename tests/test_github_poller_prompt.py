@@ -42,12 +42,11 @@ def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkey
     guidance = poller._verification_guidance()
     # ``project_tests`` forwards ``path::node_id`` to whatever runner
     # worklink.yaml configures; only pytest-style runners accept it.
-    assert "`path::node_id` only if the runner supports it" in guidance
+    assert "`path::node_id` if supported" in guidance
     # Selectors are resolved strictly and symlinks are refused.
     assert "existing repo-relative paths" in guidance
-    assert "symlink" in guidance
-    assert "no flags" in guidance
-    assert "focused `repo_test` for changed code" in guidance
+    assert "no symlinks or flags" in guidance
+    assert "focused `repo_test` on changed code" in guidance
     assert "omit selectors" not in guidance
     assert "whole suite" not in guidance
     # No runner is named: this file ships to every deployment.
@@ -86,24 +85,28 @@ def test_changes_requested_prompt_embeds_the_guidance(poller, monkeypatch):
     assert count == 1, "expected one reminder to be emitted"
     assert emitted, "no prompt was emitted"
     assert poller._verification_guidance() in emitted[0]
-    assert "Read the latest review, inline, and PR comments on this PR" in emitted[0]
-    assert "follow explicit reviewer publication instructions" in emitted[0]
-    assert "'CI is the gate' within the bound scope" in emitted[0]
+    assert "Read latest reviews and inline/conversation comments" in emitted[0]
+    assert "Follow reviewer publication instructions" in emitted[0]
+    assert "'CI is the gate') within scope" in emitted[0]
     _assert_repair_brief(emitted[0])
 
 
 def _assert_repair_brief(prompt):
     for phrase in (
-        "Publish the authorized repair",
-        "`repo_commit` and `repo_push`",
-        "checkout archives and resets uncommitted work",
-        "Any failed configured suite blocks publication",
-        "observed counts and nonempty `failed_tests`",
+        "Fix failures your changes caused; rerun focused tests",
+        "Commit with `repo_commit` before async tests",
+        "Hold only with evidence: unrelated (same failure on unmodified base SHA)",
+        "infrastructure (runner/env evidence), or requirement conflict (decision needed)",
+        "Otherwise keep fixing within budget",
+        "on exhaustion report retained work, last result, next step",
+        "Use `repo_push` only after scoped tests pass",
+        "checkout archives/resets drafts",
+        "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)",
         "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
-        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)",
-        "Report incomplete full-suite evidence",
-        "hosted CI on the new head is the full-suite gate",
-        "wait for green CI there before marking ready or re-requesting review",
+        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes)",
+        "Report incomplete full-suite runs with no observed failures",
+        "Hosted CI is the full-suite gate",
+        "wait for green on the new head before marking ready or re-requesting review",
         "`pr_rerequest_review` only if granted",
     ):
         assert phrase in prompt
@@ -123,7 +126,6 @@ def _assert_remediation_publication_policy(guidance):
         "Do not produce mutation evidence; reviewers run mutation checks",
         "PR CI is the full-suite gate: all required checks, both core and MIMIR_PLUGINS=cultivate legs",
         "must pass at the published head",
-        "A completed failing run with counts observed and failed_tests non-empty blocks publication",
         "not authorization, branch protection, required checks, or required review",
     ):
         assert phrase in text
@@ -137,6 +139,11 @@ def test_remediation_skill_guidance(skill):
     _assert_remediation_publication_policy(guidance)
     text = " ".join(guidance.replace("`", "").split())
     if skill == "github-poller":
+        assert "Use repo_push only after scoped tests pass" in text
+        assert "Compare the same test and failure at the exact, unmodified base SHA" in text
+        assert "Cite the runner or environment failure that prevents required validation" in text
+        assert "Cite the conflicting requirements and the specific decision needed" in text
+        assert "Without a supported class, continue diagnosing and fixing" in text
         assert "refused as test_suite_unavailable, publish once every configured suite run" in text
         assert "post the returned publication_comment with pr_comment" in text
         assert "wait for green hosted CI at that head before marking ready or re-requesting review" in text
@@ -152,7 +159,7 @@ def test_rendered_test_completion_keeps_publication_policy():
 
     event = AgentEvent(
         trigger="repo_test_complete", channel_id="poller:github-activity",
-        content='{"job_id":"rt_fix","status":"completed","result":{"ok":true}}',
+        content='{"job_id":"rt_fix","status":"completed","result":{"ok":false,"code":"tests_failed"}}',
     )
     skill = find_skill_for_channel(event.channel_id, [_POLLER.parents[2]])
     assert skill is not None
@@ -160,8 +167,14 @@ def test_rendered_test_completion_keeps_publication_policy():
     assert "## GitHub activity brief" in prompt
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
+    assert "fix the code or test, re-run the focused tests, and continue when they pass" in prompt
+    assert "unrelated pre-existing (same failure on the unmodified base SHA)" in prompt
+    assert "infrastructure (runner or environment evidence)" in prompt
+    assert "requirement conflict (decision needed)" in prompt
+    assert "Without a supported class, keep fixing within the tool and turn budgets" in prompt
+    assert "unfinished work: retained commit or draft, last test result, and next action" in prompt
+    assert "report incomplete full-suite runs with no observed test failure and use hosted PR CI" in prompt
     assert "nonempty `failed_tests` blocks publication" in prompt
-    assert "A timeout or infrastructure refusal is incomplete evidence" in prompt
     assert "`test_suite_unavailable` and that is the only gap, publish" in prompt
     assert "lanes not run locally (no suite)" in prompt
     assert "test legs must pass at the exact merge commit before pushing" in prompt

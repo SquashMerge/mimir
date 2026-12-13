@@ -115,6 +115,35 @@ merge queue until the run releases the PR.
    rule below and leave that lane to hosted CI. Other selection refusals
    (such as ambiguous selectors) still need to be resolved.
 
+### When tests of your repair fail
+
+Treat a failure caused by your changed code, tests, or fixtures as part of
+the remediation. Use the result and the returned logs to diagnose it, fix the
+code or test, then re-run the same focused tests. Continue to authorized
+publication once the required tests pass. A test outside the edited files can
+still be failing because it exercises your change.
+
+Only hold publication when you can name a class and cite the evidence:
+
+- **Unrelated pre-existing:** Compare the same test and failure at the exact,
+  unmodified base SHA (`main` when it is the PR base), with comparable commands
+  and setup. Cite the base SHA and matching failure, and explain why it is
+  unrelated to the repair. Use matching hosted CI evidence or an authorized
+  isolated base run; do not switch or reset the live PR lease for the comparison.
+- **Infrastructure:** Cite the runner or environment failure that prevents
+  required validation, such as a snapshot refusal. Retry a recoverable failure
+  within the turn's budget. A timeout alone does not show an infrastructure
+  failure: diagnose a test hang or slow build introduced by your repair.
+- **Requirement conflict:** Cite the conflicting requirements and the specific
+  decision needed from the operator or reviewer.
+
+Without a supported class, continue diagnosing and fixing. Use the existing
+tool and turn budgets. Commit locally before yielding to asynchronous tests
+so the next turn can resume the repair. If the budget runs out, retain the
+work through the existing lease mechanism and report it as unfinished:
+identify the retained commit or draft, the last test command or selectors and
+result, and the next action. State that the repair was not published.
+
 Use the repository named in the PR URL or triggering event; for configured
 watches, use the matching entry in `GITHUB_REPOS`. Replace `<owner>/<repo>`
 with that repository (`owner/repo` in examples).
@@ -271,8 +300,8 @@ For each repo in `GITHUB_REPOS`:
   Without selectors, omit the suite to run the configured default (`./tools/verify`
   when configured); do not pass selectors to that full-verification script.
   Run focused tests for the changed code with `repo_test` selectors.
-  Configured scoped tests must pass before pushing. Commit before the turn ends; if the
-  turn might end before tests finish, commit locally first. Never leave a repair
+  Use `repo_push` only after scoped tests pass. Commit before the turn ends; if
+  the turn might end before tests finish, commit locally first. Never leave a repair
   uncommitted across a turn boundary: uncommitted lease work is archived and
   reset at the next turn's checkout.
   Publish the committed repair with `repo_push` when the required local tests
@@ -282,17 +311,18 @@ For each repo in `GITHUB_REPOS`:
   post the returned `publication_comment` with `pr_comment`: it names the
   published head, the lanes that passed locally, and the lanes not run locally
   (no suite) that are left to hosted CI. A configured suite that fails still
-  blocks publication. Do not queue a default-suite `repo_test` before pushing
+  blocks publication until resolved. Do not queue a default-suite `repo_test` before pushing
   for remediation. Do not produce mutation evidence; reviewers run mutation
   checks. PR CI is the full-suite gate: all required checks, both core and
   `MIMIR_PLUGINS=cultivate` legs, must pass at the published head.
   For a repair with CI-only lanes, wait for green hosted CI at that head before
   marking ready or re-requesting review. Only re-request when the scope grants
   `pr.rerequest`; otherwise report the need via `pr_comment` or operator escalation.
-  A completed failing run with counts observed and `failed_tests` non-empty
-  blocks publication. An incomplete full-suite run (`test_timeout` or
-  infrastructure refusal) is NOT a publication blocker after scoped tests pass;
-  report that it **did not complete**, not "failed", and rely on PR CI.
+  Apply [When tests of your repair fail](#when-tests-of-your-repair-fail) to any
+  observed test failure, including from a completed full-suite run. For an
+  incomplete full-suite run (`test_timeout` or infrastructure refusal) with
+  no observed test failure, report that it **did not complete** and rely on PR CI
+  once scoped tests pass.
   This takes precedence over agent-local green-full-suite pre-push guidance,
   not authorization, branch protection, required checks, or required review on
   main. It does not apply to `pr_mergeability_conflicting`, whose full-suite
@@ -378,7 +408,8 @@ For each repo in `GITHUB_REPOS`:
 
 ### CI remediation scope
 
-Classify before editing: call `repo_diff(mode='base', failing_test=<test path>,
+For the incoming CI failure, classify before editing:
+call `repo_diff(mode='base', failing_test=<test path>,
 imported_modules=<repo-relative module paths imported by that test>,
 inputs=<repo-relative data/config/fixture/resource files read by that test>)` against
 the published PR diff. Remediate when the failing test or an imported module is
