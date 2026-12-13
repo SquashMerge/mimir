@@ -46,6 +46,7 @@ from .project_tools import (
     render_project_tools_layer, resolve_project_tools, resolve_repository_snapshot,
     stage_project_tool_assets,
 )
+from .worklink.browser_environment import PLAYWRIGHT_CACHE_DIR, PLAYWRIGHT_ENV, browser_environment
 
 
 # Saved deployments use this stdlib-only program, never the operator's current
@@ -1000,8 +1001,6 @@ def render_compose(template: str, layer_tag: str, kind: str, repo_name: str, *, 
                    heavy_lock_dir: str | None = None, heavy_lock_timeout: str | None = "14400",
                    worklink_host: str = "opencode", sccache: bool = True) -> str:
     """Modify the scaffold structurally; fail closed on incompatible shapes."""
-    from .worklink.browser_environment import PLAYWRIGHT_CACHE_DIR, PLAYWRIGHT_ENV
-
     if worklink_host not in {"opencode", "claude_code"}:
         raise SetupError("Worklink host must be opencode or claude_code.")
     try:
@@ -1466,8 +1465,14 @@ def _provision_worklink(home: Path, entry: dict, *, base: Path, checkout: Path,
     elif script_arguments:
         allowlist.append(entry['test_command'] + ' *')
 
+    # Compose runs init before this one-shot provisioner. Check the cache from
+    # inside the container; the image alone does not provide the private volume.
+    browser_env = (browser_environment({})
+                   if os.environ.get(PLAYWRIGHT_ENV) == PLAYWRIGHT_CACHE_DIR else {})
+
     def render(section: dict | None, *, legacy_exact_script: bool = False,
-               legacy_toolchain_allowlist: bool = False, legacy_job_helper: bool = False) -> str:
+               legacy_toolchain_allowlist: bool = False, legacy_job_helper: bool = False,
+               include_browser_cache: bool = True) -> str:
         rendered = dict(config)
         if legacy_exact_script and script_arguments:
             rendered['backends'] = {'opencode': {
@@ -1480,6 +1485,12 @@ def _provision_worklink(home: Path, entry: dict, *, base: Path, checkout: Path,
             settings = backends[backend]
             backends[backend] = {**settings, 'bash_allowlist': [
                 *settings['bash_allowlist'], 'cargo nextest run *', 'cargo test *']}
+            rendered['backends'] = backends
+        if browser_env and include_browser_cache:
+            backends = dict(rendered['backends'])
+            settings = backends.get('opencode', {})
+            # repo_test reads this deployment test_env even on Claude hosts.
+            backends['opencode'] = {**settings, 'test_env': {**settings.get('test_env', {}), **browser_env}}
             rendered['backends'] = backends
         if section:
             rendered['tracker'] = section
@@ -1506,16 +1517,19 @@ def _provision_worklink(home: Path, entry: dict, *, base: Path, checkout: Path,
         # exactly the rendering of the previously saved tracker selection, or
         # the tracker-less rendering that setup wrote before trackers existed.
         # Also recognize the old exact-only custom-script allowance and the
-        # pre-toolchain allowlist, byte for byte; other digest-less edits are
-        # not generated configuration.
+        # pre-toolchain allowlist and the rendering before the browser cache
+        # was exported, byte for byte; other digest-less edits are not generated
+        # configuration.
         unedited = (hashlib.sha256(current).hexdigest() == recorded if recorded
                     else current in tuple(
                         render(section, legacy_exact_script=legacy,
                                legacy_toolchain_allowlist=old_toolchain,
-                               legacy_job_helper=old_job).encode()
-                        for section in (previous_tracker, None)
-                        for old_job in (False, True)
-                        for legacy, old_toolchain in ((False, False), (False, True), (True, True))))
+                               legacy_job_helper=old_job,
+                               include_browser_cache=include_browser_cache).encode()
+                         for section in (previous_tracker, None)
+                         for old_job in (False, True)
+                         for include_browser_cache in (False, True)
+                         for legacy, old_toolchain in ((False, False), (False, True), (True, True))))
         if not unedited:
             print(_WORKLINK_EDITED, flush=True)
             raise RuntimeError(f"Worklink config {path} differs; preserve operator edits or rerun with --force")
@@ -2762,7 +2776,17 @@ def _setup(args: argparse.Namespace, *, stack: ExitStack, request, run, verify) 
     print('Arm it: docker compose exec -w /home/mimir/agent agent chainlink issue label <issue-id> worklink:ready')
 
 
-_PROVISION_COMPOSE = "services:\n  agent:\n    volumes:\n      - ./provision.py:/opt/cultivate-provision.py:ro\n      - ./manifest.json:/opt/cultivate-manifest.json:ro\n"
+# The browser path is used by the one-shot provisioner to write test_env. The
+# running agent does not need an ambient override for its worklink-only volume.
+_PROVISION_COMPOSE = f"""\
+services:
+  agent:
+    volumes:
+      - ./provision.py:/opt/cultivate-provision.py:ro
+      - ./manifest.json:/opt/cultivate-manifest.json:ro
+    environment:
+      {PLAYWRIGHT_ENV}: {PLAYWRIGHT_CACHE_DIR}
+"""
 
 
 _PROVISION = '''from pathlib import Path

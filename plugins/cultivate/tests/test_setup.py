@@ -186,6 +186,12 @@ def test_legacy_setup_renderer_bytes_and_modes(setup_environment, monkeypatch, p
     items.insert(auto_review_index, ("factory_epics", True))
     manifest = dict(items)
     manifest["generated_sha256"]["provision.py"] = hashlib.sha256(provision.encode()).hexdigest()
+    # Only the one-shot provisioning service receives the cache export.
+    expected["compose.provision.yml"]["text"] += (
+        "    environment:\n      PLAYWRIGHT_BROWSERS_PATH: /var/cache/mimir-playwright\n"
+    )
+    manifest["generated_sha256"]["compose.provision.yml"] = hashlib.sha256(
+        expected["compose.provision.yml"]["text"].encode()).hexdigest()
     expected["manifest.json"]["text"] = json.dumps(manifest, indent=2) + "\n"
     # Factory publication now defaults to the bot login; no other env changes.
     anchor = "MIMIR_GITHUB_SELF_LOGIN=bot\n"
@@ -5130,6 +5136,49 @@ def worklink_script_config(tmp_path, monkeypatch):
             git_auth=['git', '-c', 'credential.helper=fixture'], **options)
 
     return home, provision
+
+
+@pytest.mark.parametrize("reconcile,model_spec", [
+    ("recorded", None),
+    ("digestless", None),
+    ("force", None),
+    ("recorded", "claude-code:sonnet"),
+])
+def test_playwright_setup_persists_cache_only_with_provisioned_volume(
+    tmp_path, monkeypatch, worklink_script_config, reconcile, model_spec,
+):
+    from mimir_cultivate.worklink import browser_environment
+
+    name, path = "PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright"
+    home, provision = worklink_script_config
+    config_path = home / "worklink.yaml"
+    cache = tmp_path / "playwright"
+    monkeypatch.setattr(browser_environment, "Path", lambda value: cache if value == path else Path(value))
+    monkeypatch.setattr(browser_environment, "get_identities",
+                        lambda: SimpleNamespace(worklink_uid=os.getuid()))
+    overlay = yaml.safe_load(installer._PROVISION_COMPOSE)
+    assert overlay["services"]["agent"]["environment"] == {name: path}
+    monkeypatch.setenv(name, path)
+    options = {"command": "npm test", "toolchain": "node", "model_spec": model_spec}
+
+    def test_env():
+        config = yaml.safe_load(config_path.read_text())
+        return config["backends"].get("opencode", {}).get("test_env", {})
+
+    assert provision(**options)
+    assert test_env() == {}
+    cache.mkdir(mode=0o700)
+    monkeypatch.setenv(name, "/unrelated-cache")
+    assert not provision(**options)
+    assert test_env() == {}
+    monkeypatch.setenv(name, path)
+    if reconcile == "digestless":
+        (home / ".mimir/worklink-setup.sha256").unlink()
+    if reconcile == "force":
+        config_path.write_text("# operator edit\n" + config_path.read_text())
+    assert provision(force=reconcile == "force", **options)
+    assert test_env() == {name: path}
+    assert not provision(**options)
 
 
 @pytest.mark.parametrize('has_digest', [False, True])
