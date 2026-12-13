@@ -20,6 +20,7 @@ from mimir._paths import live_loader_path_allowed
 from mimir._provider_errors import TransientTransportError
 from .oom import OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
 from .project_tools import is_project_tool_export, read_project_tool_env
+from .worklink.browser_environment import PLAYWRIGHT_ENV
 
 
 @dataclass(frozen=True)
@@ -7485,6 +7486,7 @@ def _configured_command(
             )
         chosen = matches[0]
         project_tool_env = read_project_tool_env(repo_slug)
+        deployment_test_env = config.backend_settings.get("opencode", {}).get("test_env", {})
         if not legacy and chosen in record.test_suites:
             source = "repository"
     except ProjectTestRefusal:
@@ -7514,6 +7516,10 @@ def _configured_command(
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    # WorklinkConfig validates the deployment path. Repository suite env has a
+    # separate allowlist and cannot supply or redirect this cache.
+    if PLAYWRIGHT_ENV in deployment_test_env:
+        env[PLAYWRIGHT_ENV] = deployment_test_env[PLAYWRIGHT_ENV]
     configured_legs = chosen.legs or (RepositoryTestLeg(chosen.name, chosen.command),)
     independent_deadlines = not selectors and len(configured_legs) > 1
     resolved_legs = tuple(

@@ -5294,6 +5294,65 @@ async def test_repo_test_deployment_sccache_leg_env(tmp_path, monkeypatch, rust_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
+async def test_repo_test_playwright_cache_reaches_browser_leg(tmp_path, monkeypatch, configured):
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    _, _, _, state = _repo_scope_and_state(tmp_path)
+    home = tmp_path / "home"
+    name, path = "PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright"
+    _configure_test_suites(home, state, test_suites=[{
+        "name": "browser", "default": True,
+        "legs": [{"name": "chromium", "command": "/usr/bin/true"}],
+    }])
+    if configured:
+        (home / "worklink.yaml").write_text(
+            f"backends:\n  opencode:\n    test_env:\n      {name}: {path}\n",
+        )
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    monkeypatch.setenv(name, "/unrelated-ambient-cache")
+    seen = []
+
+    async def runner(argv, capability, environment, projections, **kwargs):
+        seen.append(environment.get(name))
+        return CollectedExecutionResult(0, b"", b"", False, False, 0, 0)
+
+    result = await repository.RepoProjectTests(
+        state, runner=runner, checkout_factory=_test_checkout_factory,
+    ).execute((), suite="browser")
+    assert result.ok, result
+    assert seen == [path if configured else None]
+
+
+@pytest.mark.parametrize("name,path", [
+    ("PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright"),
+    ("PLAYWRIGHT_BROWSERS_PATH", "/another/cache"),
+    ("TRELLIS_RUN_CACHE", "/var/cache/mimir-playwright"),
+])
+def test_repo_test_suite_cannot_set_playwright_cache(tmp_path, monkeypatch, name, path):
+    monkeypatch.setattr(repository, "read_project_tool_env", lambda repo: {})
+    inventory = tmp_path / "repositories.yaml"
+    inventory.write_text(
+        "repositories:\n"
+        "  - slug: org/repo\n"
+        f"    root: {tmp_path / 'repo'}\n"
+        "    origin: https://github.com/org/repo.git\n"
+        "    base_branch: main\n"
+        "    mode: rw\n"
+        "    test_suites:\n"
+        "      - name: browser\n"
+        "        legs:\n"
+        "          - name: chromium\n"
+        "            command: /usr/bin/true\n"
+        "            env:\n"
+        f"              {name}: {path}\n",
+    )
+    with pytest.raises(ValueError, match=r"\.env contains a disallowed name or value"):
+        repository.RepositoryInventory.load(inventory)
+
+
+@pytest.mark.asyncio
 async def test_repo_test_project_tool_export_reaches_every_leg_env(tmp_path, monkeypatch):
     from mimir_cultivate import project_tools
     from mimir_cultivate.contained_execution import CollectedExecutionResult

@@ -25,6 +25,7 @@ from mimir_cultivate.opencode import (
 from mimir.redaction import redact_text
 from mimir.otel_credentials import filter_otlp_env
 from ...project_tools import is_project_tool_export
+from ..browser_environment import PLAYWRIGHT_CACHE_DIR, PLAYWRIGHT_ENV, browser_environment
 from ..compute import ComputeResult, WorkSpec
 from .base import (
     Caps,
@@ -155,9 +156,7 @@ class OpenCodeBackend:
         model_home = order.env.get("MIMIR_HOME") or os.environ.get("MIMIR_HOME")
         configured = model_spec_at_call_time(Path(model_home) if model_home else None)
         values = {**os.environ, **order.env}
-        from ..browser_environment import browser_environment
-
-        test_env = {**browser_environment(values), **self.test_env}
+        test_env = {**browser_environment({**values, **self.test_env}), **self.test_env}
         if self.project_tool_env:
             from mimir.access_control import _github_repo_from_remote
 
@@ -343,12 +342,16 @@ def validate_test_env(value: object, project_tool_env: Mapping[str, str] | None 
     if not isinstance(value, Mapping):
         raise ValueError(f"{label} must be a mapping")
     for key, text in value.items():
+        if key == PLAYWRIGHT_ENV:
+            if text != PLAYWRIGHT_CACHE_DIR:
+                raise ValueError(f"{label}.{key} must be {PLAYWRIGHT_CACHE_DIR}")
+            continue
         if project_tool_env is not None and key in project_tool_env:
             if not is_project_tool_export(key, text, project_tool_env):
                 raise ValueError(f"{label}.{key} must match the installed project tool path")
             continue
         if key not in {"PYTEST_ADDOPTS", "RUSTUP_HOME", "CARGO_HOME", "UV_PYTHON_INSTALL_DIR",
-                       "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "PLAYWRIGHT_BROWSERS_PATH"}:
+                       "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE"}:
             raise ValueError(f"{label} key {key!r} is not allowed")
         if not isinstance(text, str) or any(not char.isprintable() for char in text):
             raise ValueError(f"{label}.{key} must be plain text without newlines or control characters")
