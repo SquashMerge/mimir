@@ -8693,6 +8693,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool = True,
         job_checkpoint: Callable[..., None] | None = None,
         close_checkout: bool = True,
+        retain_failure_logs: bool = True,
     ) -> ProjectTestResult:
         closed = False
 
@@ -8705,7 +8706,7 @@ class RepoProjectTests:
         try:
             result = await self._execute_prepared(
                 prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
-                close=close,
+                close=close, retain_failure_logs=retain_failure_logs,
             )
         finally:
             # Also covers configuration failures before the first worker.
@@ -8744,6 +8745,7 @@ class RepoProjectTests:
         self, prepared: _PreparedProjectTest, *, record_evidence: bool,
         job_checkpoint: Callable[..., None] | None,
         close: Callable[[], Awaitable[None]],
+        retain_failure_logs: bool,
     ) -> ProjectTestResult:
         checkout, root, scope = prepared.checkout, prepared.root, prepared.scope
         repository, issue = prepared.repository, prepared.issue
@@ -8865,7 +8867,9 @@ class RepoProjectTests:
                                 argv, checkout.capability, environment, (),
                                 identifier=identifier, timeout_s=wait_timeout,
                                 stdout_limit=self._output_limit, stderr_limit=self._output_limit,
-                                scrubber=scrubber, stdout_path=stdout_path, stderr_path=stderr_path,
+                                scrubber=scrubber,
+                                stdout_path=stdout_path if retain_failure_logs else None,
+                                stderr_path=stderr_path if retain_failure_logs else None,
                             )
                             leg_oom_killed = oom_kill_delta(oom_before)
                             total_oom_killed += leg_oom_killed
@@ -8941,7 +8945,7 @@ class RepoProjectTests:
                             result = replace(result, stderr=selector_failure.encode() + b"\n" + result.stderr)
                     killed_signal = _test_killed_signal(result)
                     failed = bool(selector_failure) or result.exit_code != 0 or result.timed_out or result.output_overflow
-                    if failed:
+                    if failed and retain_failure_logs:
                         capture_limit = min(self._output_limit, _CAPTURE_BYTES)
                         _retain_live_output(
                             stdout_path, result.stdout, scrubber, capture_limit,
@@ -8989,7 +8993,7 @@ class RepoProjectTests:
                     if failed:
                         break
                 finally:
-                    if not keep_output:
+                    if retain_failure_logs and not keep_output:
                         _remove_live_output(stdout_path, stderr_path)
         finally:
             # Preserve the synchronous path's cleanup-before-evidence ordering.
@@ -10311,13 +10315,12 @@ async def _queue_repo_test_locked(
     if is_same_turn_auth_carrier(ctx, auth):
         auth = ctx.auth_with_plugin_state()
     observed_head = None if retained else scope.observed_head_sha
-    # Publish the same attested repository provenance as the synchronous tool.
-    # Inherited labels are monotonic; the result source is joined below rather
-    # than attempting to reuse the spawning tool call's output collector.
+    # Preserve inherited turn labels. Pinned review results only acquire their
+    # own repository provenance at completion, not from the queue-time lease.
     from mimir.access_control import pr_checkout_lease_attestation
 
     labels = auth.ifc_state.current(auth.ifc_labels)
-    attestation = (None if retained else
+    attestation = (None if retained or pinned_review else
                    pr_checkout_lease_attestation(auth, scope, state.checkout_lease))
     principal = auth.canonical_principal
     if auth.is_service and principal:
@@ -10328,11 +10331,12 @@ async def _queue_repo_test_locked(
                      f"{repository}#pull/{pull_request}@{head}"),
         bridge_instance="worklink" if retained else "forge", sensitivity="internal",
         authorized_principals=frozenset({principal}) if principal else frozenset(),
-        source_kind="protected_tool",
-        integrity="trusted" if retained or attestation.ok else "untrusted",
+        source_kind="service" if pinned_review else "protected_tool",
+        integrity="trusted" if retained or pinned_review or (attestation is not None and attestation.ok) else "untrusted",
         integrity_effect="active_ingest",
     )
-    labels = labels.with_source(source)
+    if not pinned_review:
+        labels = labels.with_source(source)
 
     async def run(job: Any) -> dict[str, Any]:
         def checkpoint(**updates: Any) -> None:
@@ -10346,7 +10350,7 @@ async def _queue_repo_test_locked(
         try:
             result = _project_test_payload(await executor.execute_prepared(
                 prepared, record_evidence=False, job_checkpoint=checkpoint,
-                close_checkout=False,
+                close_checkout=False, retain_failure_logs=not pinned_review,
             ))
         finally:
             if binding is not None:
@@ -10368,11 +10372,15 @@ async def _queue_repo_test_locked(
             return result
         if pinned_review:
             # The run and its snapshot can outlive the disposable review lease.
-            # Evidence describes only that frozen run; it is not a checkout proof.
+            # Check the frozen identity before disposal; validate live authority
+            # after disposal, since cleanup itself yields to other activity.
             try:
                 metadata = await _checkout_io(prepared.checkout.path.lstat)
             except OSError:
                 metadata = None
+            # Consume the registry's callback; it still handles error and
+            # cancellation paths that exit before reaching this gate.
+            await registry._cleanup(job)
             if (metadata is None or (metadata.st_dev, metadata.st_ino) != snapshot_identity
                     or prepared.tested_head != head or head != observed_head):
                 return {"ok": False, "stale": True, "evidence": False, "message": "stale: snapshot unavailable"}
@@ -10384,6 +10392,7 @@ async def _queue_repo_test_locked(
                           else "review authority revoked or unavailable")
                 return {"ok": False, "stale": True, "evidence": False,
                         "message": f"stale: {reason}"}
+            job.labels = job.labels.with_source(source)
             result.update(evidence=True, full_suite_evidence=False)
             return result
         try:
@@ -10553,6 +10562,7 @@ async def repo_test(
     /state/repo-test-logs/<filename>; include_output is not required. Only
     unchanged controller-published files for the active scoped PR lease are
     authorized for remediation reads, not the directory or builder transcripts.
+    Background pinned reviews report bounded inline diagnostics instead.
     Passing logs are deleted. Logs are removed on job pruning or owning PR
     lease cleanup, and a 24h age sweep runs at registry startup/pruning and
     before each test run.

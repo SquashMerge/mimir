@@ -1413,17 +1413,48 @@ async def test_pr_remediation_review_tracker_read_does_not_publish_git_provenanc
     ("repo_test", "unchanged"),
     ("repo_test", "moved"),
     ("repo_test", "revoked"),
+    ("repo_test", "moved_during_cleanup"),
+    ("repo_test", "background_failed"),
 ])
-async def test_pr_remediation_review_disposes_execution_snapshot(fork_review, tmp_path, monkeypatch, name, outcome):
+async def test_pr_remediation_review_disposes_execution_snapshot(
+    fork_review, tmp_path, monkeypatch, request, name, outcome,
+):
     import asyncio
-    import shutil
+    import os
+    import tempfile
+    import time
     from mimir import repo_test_jobs
     from mimir.readonly_backend import WriteGuardBackend
-    from mimir_cultivate import repository
+    from mimir_cultivate import contained_checkout, repository
+    from mimir_cultivate.worklink import checkout as worker_checkout
+    from mimir_cultivate.worklink.identities import WorklinkIdentities
+    from mimir_cultivate.worklink.worker_client import WorkerClient
     from tests.test_pr_checkout_lease import _git
     from tests.test_repo_tools import _configure_test_suites
 
     api = fork_review
+    background = outcome not in {"passed", "failed"}
+    if background:
+        # Pytest's base temp may be under the runner's HOME. The host lease
+        # configuration must not send that path across the worker boundary.
+        lease_dir = tempfile.TemporaryDirectory(prefix="mimir-review-heavy-", dir="/tmp")
+        request.addfinalizer(lease_dir.cleanup)
+        lock = Path(lease_dir.name).resolve() / "heavy.lock"
+        monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(lock))
+        monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "120")
+        monkeypatch.setenv("MIMIR_HEAVY_TIER", "medium")
+        monkeypatch.setenv("MIMIR_HEAVY_TIMEOUT_TOOL", "timeout")
+        source = tmp_path / "source"
+        wrapper = source / "scripts/heavy_run.sh"
+        wrapper.parent.mkdir()
+        wrapper.write_bytes((Path(repository.__file__).resolve().parents[3] / "scripts/heavy_run.sh").read_bytes())
+        _git(source, "add", "scripts/heavy_run.sh")
+        _git(source, "commit", "-qm", "Include the configured lease wrapper")
+        _git(source, "push", "-q", str(tmp_path / "origin.git"), "HEAD:refs/pull/372/head")
+        api.head = api.pr["head"]["sha"] = _git(source, "rev-parse", "HEAD")
+    else:
+        monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+
     await api.fire()
     api.now += 10
     _, auth = await api.fire(api.feedback(tag=True)[0])
@@ -1433,9 +1464,17 @@ async def test_pr_remediation_review_disposes_execution_snapshot(fork_review, tm
     state = auth.repo_review_state
     lease = state.checkout_lease
     _configure_test_suites(api.home, state, review_tests="full")
-    background = outcome in {"unchanged", "moved", "revoked"}
     deliver = []
     start = asyncio.Event()
+    launches = []
+    closed = []
+    snapshot_root = tmp_path / "review-snapshots"
+    snapshot_root.mkdir()
+    monkeypatch.setattr(contained_checkout, "REPO_TEST_CHECKOUT_ROOT", snapshot_root)
+    monkeypatch.setattr(worker_checkout, "_REPO_TEST_CHECKOUT_ROOT", snapshot_root)
+    monkeypatch.setattr(contained_checkout, "get_identities", lambda: WorklinkIdentities(
+        mimir_uid=os.getuid(), worklink_uid=os.getuid(), worklink_gid=os.getgid(),
+    ))
 
     if background:
         async def complete(event):
@@ -1443,47 +1482,58 @@ async def test_pr_remediation_review_disposes_execution_snapshot(fork_review, tm
 
         registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", complete)
         monkeypatch.setattr(repo_test_jobs, "get_registry", lambda: registry)
-        monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy"))
-    else:
-        monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
-    snapshots = []
-    launches = []
 
-    def copy_checkout(source, *, scope_id, pr_number, **_):
-        assert Path(source) == lease.path and pr_number == 372
-        assert scope_id.split(":")[0] == state.action_scope.scope_id
-        path = tmp_path / f"review-snapshot-{len(snapshots)}"
-        shutil.copytree(source, path)
-        snapshots.append(path)
-        stat = path.stat()
-        capability = SimpleNamespace(
-            path=path, issue_id=pr_number, attempt=1, device=stat.st_dev, inode=stat.st_ino,
-        )
-        return SimpleNamespace(path=path, capability=capability, close=lambda: shutil.rmtree(path))
+    def close_repo_test(_client, fd, *, issue, attempt):
+        [capability] = launches
+        assert (issue, attempt) == (372, capability.attempt)
+        assert os.path.samestat(os.fstat(fd), capability.path.stat())
+        closed.append(capability.path)
+        if outcome == "moved_during_cleanup":
+            assert api.pr["head"]["sha"] == api.head
+            api.pr["head"]["sha"] = api.alternate
 
-    async def execute(argv, capability, env, projections, **_):
+    async def execute(argv, capability, env, projections, *, identifier,
+                      stdout_path=None, stderr_path=None, **_):
+        capability.verify(capability.path)
         if background:
             await start.wait()
             assert not lease.path.exists()
         path = capability.path
-        launches.append(path)
-        assert path == snapshots[-1] and path != lease.path
+        launches.append(capability)
+        assert path.is_relative_to(snapshot_root) and path != lease.path and capability.issue_id == 372
         assert _git(path, "rev-parse", "HEAD") == api.head
-        assert tuple(argv) == (("/usr/bin/true", "-q") if name == "repo_test" else ("/usr/bin/true",))
-        assert not projections and "GITHUB_TOKEN" not in env
+        command = ("/usr/bin/true", "-q") if name == "repo_test" else ("/usr/bin/true",)
+        stderr = b""
+        if background:
+            assert env["MIMIR_HEAVY_LOCK_FILE"] == str(lock)
+            assert (path / "scripts/heavy_run.sh").is_file()
+            assert argv[:5] == ("sh", "./scripts/heavy_run.sh", "timeout", "-k", "10s")
+            assert argv[6:8] == ("python3", "-c")
+            assert argv[9] == f"\x1erepo-test-{identifier}:"
+            assert argv[10:] == command
+            stderr = f"{argv[9]}{time.monotonic()}\n".encode()
+        else:
+            assert argv == command
+        assert not projections and not {"HOME", "GITHUB_TOKEN", "MIMIR_HOME"}.intersection(env)
         (path / "file.txt").write_text("fixture execution changed only the disposable copy\n")
+        stdout = b"fixture execution\n"
+        if outcome == "background_failed":
+            stderr += f"error: fixture failure at {api.home}/private\n".encode() * 600
+        if stdout_path is not None:
+            stdout_path.parent.mkdir(mode=0o700, exist_ok=True)
+            stdout_path.write_bytes(stdout)
+            stderr_path.write_bytes(stderr)
         return repository.CollectedExecutionResult(
-            int(outcome == "failed"), b"fixture execution\n", b"", False, False, 0, 0,
+            int(outcome in {"failed", "background_failed"}), stdout, stderr, False, False, 0, 0,
         )
 
     project_tests = repository.RepoProjectTests
-    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: project_tests(
-        state, runner=execute, checkout_factory=copy_checkout,
-    ))
-    monkeypatch.setattr(repository, "create_repo_test_checkout", copy_checkout)
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda state: project_tests(state, runner=execute))
     monkeypatch.setattr(repository, "execute_contained", execute)
+    monkeypatch.setattr(WorkerClient, "close_repo_test", close_repo_test)
     operation = {**args, **({"suite": "python", "include_output": True} if name == "repo_test"
                             else {"argv": ("/usr/bin/true",)})}
+    inherited_labels = auth.ifc_state.current(auth.ifc_labels)
     result, executed = await _review_tool(api, auth, name, operation)
     assert result.status == "success" and executed, result.content
     payload = json.loads(result.content)
@@ -1491,7 +1541,11 @@ async def test_pr_remediation_review_disposes_execution_snapshot(fork_review, tm
     if background:
         assert payload["status"] == "queued" and payload["head_sha"] == api.head
         job = registry.jobs[payload["job_id"]]
-        assert job.grant_binding is None and snapshots[0].exists()
+        snapshot = Path(job.record["snapshot"]["path"])
+        assert job.grant_binding is None and snapshot.is_dir()
+        assert job.labels == inherited_labels
+        assert registry.pending_for_scope(REPO, 372) is None
+        assert not registry.has_pending_checkout(lease)
         with policy_scope(api.policy):
             repository.cleanup_deferred_pr_checkouts(auth)
         assert not lease.path.exists() and state.git_expected_head is None
@@ -1507,26 +1561,51 @@ async def test_pr_remediation_review_disposes_execution_snapshot(fork_review, tm
         await asyncio.wait_for(job.task, timeout=10)
         [completion] = deliver
         completed = json.loads(completion.content)
-        assert completed["status"] == "completed" and completed["snapshot"]["head_sha"] == api.head
+        assert completed["status"] == "completed", completed["result"]
+        assert completed["head_sha"] == completed["snapshot"]["head_sha"] == api.head
         assert "path" not in completed["snapshot"]
         assert completion.extra["_repo_test_completion"].binding is None
         assert access_control.remint_repo_test_grants(completion, auth) is None
         observed = completed["result"]
-        assert observed["evidence"] is (outcome == "unchanged")
-        if outcome == "unchanged":
+        current = outcome in {"unchanged", "background_failed"}
+        assert observed["evidence"] is current
+        assert completion.extra["_repo_test_completion"].evidence is current
+        if current:
+            assert observed["ok"] is (outcome == "unchanged")
+            assert observed["code"] == ("tests_passed" if observed["ok"] else "tests_failed")
             assert observed["stdout"] == "fixture execution\n"
             assert not observed.get("stale") and not observed["full_suite_evidence"]
+            [source] = set(completion.ifc_labels.sources) - set(inherited_labels.sources)
+            assert source.domain == "repository" and source.source_kind == "service"
+            assert source.resource_id == f"{REPO}#pull/372@{api.head}" and source.integrity == "trusted"
+            assert completion.ifc_labels == inherited_labels.with_source(source)
+            if outcome == "background_failed":
+                assert observed["returncode"] == 1
+                assert "error: fixture failure at <redacted>/private" in observed["diagnostics"]
+                assert len(observed["diagnostics"].encode()) <= 8192
+                assert len(observed["stderr"]) <= 4000 and observed["stderr_return_dropped_bytes"] > 0
+                assert str(api.home) not in completion.content
+                for report in (observed, *observed["legs"]):
+                    assert not report.get("stdout_path") and not report.get("stderr_path")
+            else:
+                assert observed["stderr"] == ""
         else:
-            assert observed["stale"] and "stdout" not in observed
-            assert observed["message"] == ("stale: head moved" if outcome == "moved"
-                                           else "stale: review authority revoked or unavailable")
-        assert launches == snapshots and len(snapshots) == 1 and not snapshots[0].exists()
+            reason = "review authority revoked or unavailable" if outcome == "revoked" else "head moved"
+            assert observed == {"ok": False, "stale": True, "evidence": False, "message": f"stale: {reason}"}
+            assert completion.ifc_labels == inherited_labels
+        [launched] = launches
+        assert launched.path == snapshot and closed == [snapshot] and not snapshot.exists()
+        assert len(job.record["workers"]) == 1 and registry.pending_for_scope(REPO, 372) is None
+        assert not list((api.home / repo_test_jobs.LIVE_OUTPUT_ROOT).glob("*.log"))
+        assert not (api.home / "state/pr-lease-drafts").exists()
         assert state.full_tested_head is None and state.checkout_lease is None
         return
     assert payload["ok"] is (outcome != "failed"), result.content
     if name == "repo_test":
         assert "do not change the review checkout or publish" in result.content
-    assert launches == snapshots and len(snapshots) == 1 and not snapshots[0].exists()
+    [launched] = launches
+    assert not launched.path.exists()
+    assert closed == ([launched.path] if name == "repo_test" else [])
     assert (lease.path / "file.txt").read_text() == "pull request\n"
     assert lease.is_active
     assert not auth.ifc_state.has_untrusted_active_ingest()
