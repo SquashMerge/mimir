@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import errno
 import fcntl
 import json
 import os
@@ -36,7 +37,7 @@ from tests.test_repo_tools import (
     _git, _history_runtime, _lineage_turn, _repo_scope_and_state, _test_checkout_factory,
 )
 from tests.lease_attestation_helper import assert_lease_attested
-from tests.timing import HANG_GUARD_SECONDS, SUBPROCESS_HANG_GUARD_SECONDS
+from tests.timing import HANG_GUARD_SECONDS
 
 
 @pytest.mark.parametrize("args, stderr, transport", [
@@ -3580,6 +3581,7 @@ async def test_repo_test_node_setup_once_before_mapped_nextest_legs(tmp_path, mo
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from tests.test_repo_tools import _snapshot_checkout_factory
 
+    _fake_compile_scheduler(monkeypatch)
     _, _, _, state = _repo_scope_and_state(tmp_path)
     root = state.checkout_lease.path
     _nextest_fixture(root)
@@ -4208,52 +4210,46 @@ def _focused_compile_fixture(tmp_path, monkeypatch, *, tier="medium"):
     return state
 
 
-@pytest.fixture
-async def ready_compile_scheduler(tmp_path):
-    """Serve the real scheduler protocol for this test's private lease key."""
-    from mimir_cultivate.worklink.jobs import local_job_key
+def _fake_compile_scheduler(monkeypatch):
+    """Replace the socket transport and record admissions for this test only."""
+    from mimir_cultivate.worklink import jobs
 
-    key = local_job_key({"MIMIR_HEAVY_LOCK_FILE": _repo_test_lock_file(tmp_path)})
-    # A separate loop can serve the synchronous LocalJobSlot client. Keep the
-    # listener alive through fixture teardown so it cannot retire between slots.
-    code = """
-import asyncio
-import sys
-from mimir_cultivate.worklink.jobs import LocalScheduler
+    real_slot = jobs.LocalJobSlot
+    scheduler = jobs.LocalScheduler()
+    key = "test-compile"
+    slots = []
 
-async def serve():
-    endpoint = "\\0wl-local-jobs-" + sys.argv[1]
-    async with await asyncio.start_unix_server(LocalScheduler().accept, endpoint) as server:
-        print("ready", flush=True)
-        await server.serve_forever()
+    def refuse_connection(_slot, _key):
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
 
-asyncio.run(serve())
-"""
-    started = time.monotonic()
-    broker = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-c", code, key,
-        cwd="/", env={"PATH": "/usr/bin:/bin"}, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    ready = b""
-    try:
-        with suppress(TimeoutError):
-            ready = await asyncio.wait_for(broker.stdout.readline(), SUBPROCESS_HANG_GUARD_SECONDS)
-        if ready == b"ready\n":
-            yield
-            return
-    finally:
-        with suppress(ProcessLookupError):
-            broker.kill()
-        stdout, stderr = await broker.communicate()
-    pytest.fail(
-        f"compile scheduler did not signal readiness after {time.monotonic() - started:.2f}s "
-        f"(hang guard: {SUBPROCESS_HANG_GUARD_SECONDS}s, pid={broker.pid}, "
-        f"returncode={broker.returncode})\n"
-        f"stdout:\n{(ready + stdout).decode(errors='replace')}\n"
-        f"stderr:\n{stderr.decode(errors='replace')}",
-        pytrace=False,
-    )
+    class Slot:
+        def __init__(self, requested_key, tier="medium"):
+            assert requested_key == key
+            self.tier = tier
+            self.position = 0
+            self.acquisitions = 0
+            self.closed = False
+            scheduler.entries[self] = {"weight": 2 if tier == "large" else 1, "running": False}
+            slots.append(self)
+
+        def poll(self):
+            status = scheduler.status(self)
+            self.position = status["queue_position"]
+            return status["state"] == "running"
+
+        async def acquire(self, checkpoint=None):
+            await real_slot.acquire(self, checkpoint)
+            self.acquisitions += 1
+
+        def close(self):
+            scheduler.entries.pop(self, None)
+            self.closed = True
+
+    # An accidental use of the real client must fail even if a broker is reachable.
+    monkeypatch.setattr(real_slot, "_connect", refuse_connection)
+    monkeypatch.setattr(jobs, "LocalJobSlot", Slot)
+    monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: key)
+    return slots
 
 
 @pytest.mark.asyncio
@@ -4264,6 +4260,7 @@ async def test_repo_test_scheduler_refusal_has_redacted_cause_and_event(
     from unittest.mock import AsyncMock, Mock
     from mimir_cultivate.worklink import jobs
 
+    _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(repository, "_COMPILE_SCHEDULER_FAILURES", 0)
     event = AsyncMock()
@@ -4324,21 +4321,28 @@ async def test_repo_test_scheduler_persistent_failure_escalates_and_success_rese
         notice.side_effect = delivered
     monkeypatch.setattr(repository, "safe_log_event", event)
     monkeypatch.setattr(operator_alert, "send_operator_notice", notice)
-    original_slot = jobs.LocalJobSlot
+    _fake_compile_scheduler(monkeypatch)
+    available_slot = jobs.LocalJobSlot
+    cause = ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused token=private-token")
+
     def fail(*args):
-        raise OSError(24, "Too many open files token=private-token")
+        raise cause
+
     monkeypatch.setattr(jobs, "LocalJobSlot", fail)
     executor = repository.RepoProjectTests(state, checkout_factory=_test_checkout_factory)
     for attempt in range(1, 4):
-        with pytest.raises(repository.ProjectTestRefusal):
+        with pytest.raises(repository.ProjectTestRefusal) as raised:
             await executor.prepare(("tests/core.rs",))
+        assert raised.value.code == "test_scheduler_unavailable"
+        assert raised.value.__cause__ is cause
         assert notice.await_count == (1 if attempt == 3 else 0)
-    assert "after 3 attempts: OSError: [Errno 24] Too many open files" in notice.call_args.args[0]
-    assert "private-token" not in notice.call_args.args[0]
+    message = notice.call_args.args[0]
+    assert f"after 3 attempts: ConnectionRefusedError: [Errno {errno.ECONNREFUSED}] Connection refused" in message
+    assert "private-token" not in message
     assert event.call_args.args == ("repo_test_scheduler_operator_alert",)
     assert event.call_args.kwargs["delivered"] is (delivered is True)
 
-    monkeypatch.setattr(jobs, "LocalJobSlot", original_slot)
+    monkeypatch.setattr(jobs, "LocalJobSlot", available_slot)
     prepared = await executor.prepare(("tests/core.rs",))
     try:
         assert prepared.local_slot.poll()
@@ -4374,10 +4378,11 @@ async def test_repo_test_scheduler_diagnostic_redaction_mutations_killed(
 async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occupied):
     """Prove overlap/admission, not timing; one slot spans both suite legs."""
     from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from mimir_cultivate.worklink import jobs
 
+    _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch, tier=tier)
-    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
-    occupying = LocalJobSlot(local_job_key()) if occupied else None
+    occupying = jobs.LocalJobSlot(jobs.local_job_key()) if occupied else None
     if occupying is not None:
         assert occupying.poll()
     release = asyncio.Event()
@@ -4440,28 +4445,31 @@ async def test_repo_test_focused_compile_bound(tmp_path, monkeypatch, tier, occu
 
 @pytest.mark.asyncio
 async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypatch):
-    import sys
-    import time
+    from unittest.mock import AsyncMock
     from mimir_cultivate.worklink import jobs
-    from mimir_cultivate.worklink.lease_wait import LeaseRelay
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
+    slots = _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch, tier="large")
-    private_home = tmp_path / "builder-home"
-    private_home.mkdir()
-    controller = tmp_path / "controller.json"
-    lease_env = {"MIMIR_HEAVY_LOCK_FILE": os.environ["MIMIR_HEAVY_LOCK_FILE"],
-                 "MIMIR_HEAVY_LOCK_TIMEOUT": "10"}
-    relay = LeaseRelay(lease_env)
-    await relay.start()
-    values = await jobs.start_service(
-        controller, "ses_compile", policy=[f"{sys.executable} *"], checkout=tmp_path,
-        environment={"HOME": str(private_home), "PATH": os.environ["PATH"], **lease_env, **relay.env},
-        deadline_ms=int((time.time() + 60) * 1000),
+    # Run the builder's real admission and retirement in-process, with an
+    # owned process stand-in instead of a host listener, lease, or child process.
+    service = jobs.JobService(
+        policy=[sys.executable], checkout=tmp_path, logs=tmp_path, environment={}, token="test",
     )
-    reference = {"socket": values[jobs.SOCKET_ENV], "auth": values[jobs.AUTH_ENV]}
-    task = None
-    queued = asyncio.Event()
+    builder_started = asyncio.Event()
+    output = asyncio.StreamReader()
+    output.feed_eof()
+    process = SimpleNamespace(pid=123, returncode=None, stdout=output, wait=AsyncMock())
+
+    async def spawn(*args, **kwargs):
+        builder_started.set()
+        return process
+
+    monkeypatch.setattr(jobs.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(service, "reap_adopted_children", AsyncMock())
+    monkeypatch.setattr(service, "command_descendants", lambda: [])
+    monkeypatch.setattr(jobs, "terminate_descendants", AsyncMock(return_value=[]))
+    admission_observed = asyncio.Event()
     entered = asyncio.Event()
 
     async def run(*args, **kwargs):
@@ -4472,42 +4480,46 @@ async def test_repo_test_focused_builder_shares_compile_bound(tmp_path, monkeypa
 
     def checkpoint(**updates):
         if updates.get("state") == "queued":
-            assert updates["queue_position"] == 1
-            queued.set()
+            assert updates == {"state": "queued", "queue_position": 1, "tier": "large"}
+            admission_observed.set()
 
+    task = None
+    builder = service.start([sys.executable], str(tmp_path), "medium")
     try:
-        builder = await jobs.rpc(reference, "start", argv=[
-            sys.executable, "-c", "import time; print('compiling', flush=True); time.sleep(60)",
-        ], cwd=str(tmp_path), tier="medium")
-        async with asyncio.timeout(5):
-            while True:
-                status = await jobs.rpc(reference, "wait", id=builder["id"], timeout=0.01)
-                if status["state"] == "running":
-                    break
+        await asyncio.wait_for(builder_started.wait(), HANG_GUARD_SECONDS)
         executor = repository.RepoProjectTests(
             state, runner=run, checkout_factory=_test_checkout_factory,
         )
         task = asyncio.create_task(executor.execute(("tests/core.rs",), job_checkpoint=checkpoint))
-        await asyncio.wait_for(queued.wait(), 5)
+        task.add_done_callback(lambda _: admission_observed.set())
+        await asyncio.wait_for(admission_observed.wait(), HANG_GUARD_SECONDS)
+        if task.done():
+            task.result()
+        assert builder.state == "running"
         assert not entered.is_set()
-        await jobs.rpc(reference, "cancel", id=builder["id"])
-        assert (await asyncio.wait_for(task, 5)).ok
+        builder.task.cancel()
+        await asyncio.wait_for(builder.task, HANG_GUARD_SECONDS)
+        assert builder.exit_code == 130
+        assert (await asyncio.wait_for(task, HANG_GUARD_SECONDS)).ok
         assert entered.is_set()
+        assert [(slot.tier, slot.acquisitions, slot.closed) for slot in slots] == [
+            ("medium", 1, True), ("large", 1, True),
+        ]
     finally:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        await jobs.session_jobs(controller, "ses_compile", close=True)
-        await relay.close()
+        await service.close_jobs()
 
 
 @pytest.mark.asyncio
 async def test_repo_test_local_queue_excluded_from_suite_timeout(tmp_path, monkeypatch):
-    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
     from mimir_cultivate.contained_execution import CollectedExecutionResult
+    from mimir_cultivate.worklink import jobs
 
+    _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch)
-    occupying = LocalJobSlot(local_job_key(), "large")
+    occupying = jobs.LocalJobSlot(jobs.local_job_key(), "large")
     assert occupying.poll()
     now = [100.0]
     timeouts = []
@@ -5236,16 +5248,8 @@ def _deployment_sccache_fixture(tmp_path, monkeypatch):
 
 
 def _sccache_compile_fixture(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
-    from mimir_cultivate.worklink import jobs
-
-    state = _focused_compile_fixture(tmp_path, monkeypatch)
-    # These tests exercise env/diagnostics, not the separately tested scheduler.
-    # Avoid spawning a broker (with a host-load-dependent startup deadline).
-    monkeypatch.setattr(jobs, "LocalJobSlot", lambda _key, tier: SimpleNamespace(
-        tier=tier, position=0, poll=lambda: True, acquire=AsyncMock(), close=lambda: None,
-    ))
-    return state
+    _fake_compile_scheduler(monkeypatch)
+    return _focused_compile_fixture(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -5738,10 +5742,11 @@ async def test_repo_test_compile_and_kill_mutations_killed(tmp_path, monkeypatch
     )
     monkeypatch.setattr(repository.RepoProjectTests, "_execute_prepared",
                         _compile_repo_test_mutant(method, before, after))
-    with pytest.raises(AssertionError):
-        if mutation == "bypass_bound":
-            await test_repo_test_focused_compile_bound(tmp_path, monkeypatch, "large", False)
-        else:
+    if mutation == "bypass_bound":
+        with pytest.raises(AssertionError, match="acquire the medium slot before execution"):
+            await test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeypatch, "paths", False)
+    else:
+        with pytest.raises(AssertionError):
             await test_repo_test_killed_leg(tmp_path, monkeypatch, -9, b"", False, "test_killed", "SIGKILL")
 
 
@@ -5761,6 +5766,11 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from mimir_cultivate.setup import rust_focused_test_suites, toolchain_test_env
 
+    slots = _fake_compile_scheduler(monkeypatch)
+    # Keep the synthetic worker paths outside the controller home, and exercise
+    # the suite's own sccache setting without a deployment wrapper to inherit.
+    monkeypatch.setenv('HOME', str(tmp_path / 'controller-home'))
+    monkeypatch.delenv('RUSTC_WRAPPER', raising=False)
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     installed_wrapper = _copy_lease_helpers(Path(repository.PYTEST_GUARD_ROOT))
     root = state.checkout_lease.path
@@ -5793,6 +5803,10 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
     calls = []
 
     async def runner(argv, capability, env, projections, **kwargs):
+        if selectors:
+            assert [(slot.tier, slot.acquisitions, slot.closed) for slot in slots] == [('medium', 1, False)], (
+                'focused Rust must acquire the medium slot before execution'
+            )
         calls.append((argv, env))
         leased = argv[0] == 'sh'
         stderr = (
@@ -5817,7 +5831,9 @@ async def test_repo_test_rust_focused_selectors_argv_and_lease(tmp_path, monkeyp
         assert argv == (str(cargo), 'nextest', 'run', '--locked', '-p', 'fixture', '-E', expected_filter)
         assert not any(key.startswith('MIMIR_HEAVY_') for key in env)
         assert env['NEXTEST_STATUS_LEVEL'] == 'pass'
+        assert slots[0].closed
     else:
+        assert not slots
         assert argv[:2] == ('sh', str(installed_wrapper))
         expected = ('./tools/verify',) if selection == 'default' else (
             str(cargo), 'nextest', 'run', '--locked')
@@ -6098,11 +6114,12 @@ def test_nextest_target_root_must_be_conventional_file(tmp_path, target, selecto
 @pytest.mark.parametrize('outcome', ['pass', 'fail', 'timeout', 'missing'])
 @pytest.mark.parametrize('same_package', [False, True])
 async def test_nextest_widening_executes_and_lists_files(
-    tmp_path, monkeypatch, outcome, same_package, ready_compile_scheduler,
+    tmp_path, monkeypatch, outcome, same_package,
 ):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from mimir_cultivate.setup import rust_focused_test_suites
 
+    _fake_compile_scheduler(monkeypatch)
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     root = state.checkout_lease.path
     _nextest_fixture(root)
@@ -6211,6 +6228,7 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch, selector, de
     from mimir_cultivate.contained_execution import CollectedExecutionResult
     from mimir_cultivate.setup import rust_focused_test_suites
 
+    _fake_compile_scheduler(monkeypatch)
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     root = state.checkout_lease.path
     (root / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
@@ -6253,6 +6271,7 @@ async def test_nextest_zero_match_diagnostic(tmp_path, monkeypatch, selector, de
 async def test_nextest_checks_each_selector_in_the_union(tmp_path, monkeypatch, integration_node, runs):
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
+    _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch)
     library = 'src/lib.rs::architecture_view::works'
     integration = 'tests/core/architecture_view.rs::' + integration_node
@@ -6293,15 +6312,8 @@ async def test_nextest_checks_each_selector_in_the_union(tmp_path, monkeypatch, 
 
 @pytest.fixture
 def nextest_match_state(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
-    from mimir_cultivate.worklink import jobs
-
-    state = _focused_compile_fixture(tmp_path, monkeypatch)
-    # These tests exercise selector attribution, not the scheduler daemon.
-    monkeypatch.setattr(jobs, 'LocalJobSlot', lambda _key, _tier: SimpleNamespace(
-        acquire=AsyncMock(), close=lambda: None,
-    ))
-    return state
+    _fake_compile_scheduler(monkeypatch)
+    return _focused_compile_fixture(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -6384,6 +6396,7 @@ async def test_nextest_real_selection_and_zero_match(tmp_path, monkeypatch):
     await asyncio.wait_for(probe.communicate(), 20)
     if probe.returncode != 0:
         pytest.skip('cargo nextest is not installed')
+    _fake_compile_scheduler(monkeypatch)
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     root = state.checkout_lease.path
     (root / 'Cargo.toml').write_text(
@@ -7116,13 +7129,14 @@ async def test_repo_test_background_failure_detail_reaches_event_and_record(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_repo_test_focused_background_queue_position_and_retirement(
-    tmp_path, monkeypatch, cancel, ready_compile_scheduler,
+    tmp_path, monkeypatch, cancel,
 ):
     from unittest.mock import AsyncMock
     from mimir import repo_test_jobs
-    from mimir_cultivate.worklink.jobs import LocalJobSlot, local_job_key
+    from mimir_cultivate.worklink import jobs
     from mimir_cultivate.contained_execution import CollectedExecutionResult
 
+    _fake_compile_scheduler(monkeypatch)
     state = _focused_compile_fixture(tmp_path, monkeypatch)
     entered = []
 
@@ -7144,7 +7158,7 @@ async def test_repo_test_focused_background_queue_position_and_retirement(
     occupying = queued = job = None
     step = "occupying the scheduler"
     try:
-        occupying = LocalJobSlot(local_job_key(), "large")
+        occupying = jobs.LocalJobSlot(jobs.local_job_key(), "large")
         assert occupying.poll()
         step = "queuing the background job"
         queued = await repository._queue_repo_test(
@@ -7172,7 +7186,7 @@ async def test_repo_test_focused_background_queue_position_and_retirement(
             assert "memory pressure" in registry.on_complete.call_args.args[0].content
         occupying.close()
         step = "reacquiring both slots after retirement"
-        probe = LocalJobSlot(local_job_key(), "large")
+        probe = jobs.LocalJobSlot(jobs.local_job_key(), "large")
         try:
             await asyncio.wait_for(probe.acquire(), HANG_GUARD_SECONDS)
         finally:
