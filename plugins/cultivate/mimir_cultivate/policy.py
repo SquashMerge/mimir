@@ -717,7 +717,7 @@ def _live_scoped_pr_lease(
         if any(raw.get(field) != getattr(attached, field) for field in (
             "recovery_id", "scope_id", "owner", "head_sha", "canonical_origin",
             "canonical_repo", "pr_number", "destination_ref",
-        )):
+        )) or raw.get("repair_publication_sha") != getattr(attached, "repair_publication_sha", None):
             return refuse("lease metadata identity differs from attached lease")
         expires = datetime.fromisoformat(raw["expires_at"])
         if expires.tzinfo is None or expires <= datetime.now(UTC) or expires != attached.expires_at:
@@ -768,6 +768,13 @@ def _live_scoped_pr_lease(
             timeout=10,
         )
         head_bound = ancestry.returncode == 0 and not ancestry.timed_out and not ancestry.output_limited
+        if (ancestry.returncode == 1 and not ancestry.timed_out and not ancestry.output_limited
+                and getattr(attached, "repair_publication_sha", None) is not None):
+            # Before this repair incorporates the new publication, only admit
+            # checkout and the operations needed to start/finish that merge.
+            head_bound = tool_name in {None, "repo_checkout", "repo_merge", "repo_status", "repo_unmerged"}
+            if recovered is not None:
+                head_bound = head_bound or tool_name in {"repo_commit", "repo_merge_abort"}
         if not head_bound:
             proof = getattr(review_state, "_scoped_rebase", None)
             if (proof is not None and proof[0] == _scoped_rebase_binding(scope, attached)
@@ -871,7 +878,10 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
             return ancestor.returncode == 0 and not ancestor.timed_out and not ancestor.output_limited
         # The target may be the verified descendant fetched by this turn's
         # typed merge. Checkout metadata alone cannot authorize that target.
-        if evidence.target not in {evidence.observed_base, state.verified_merge_base}:
+        targets = {evidence.observed_base, state.verified_merge_base}
+        if interrupted.pr_head_merge:
+            targets.add(evidence.observed_head)
+        if evidence.target not in targets:
             return False
         if any((git_dir / marker).exists() for marker in ("rebase-merge", "rebase-apply")):
             return False

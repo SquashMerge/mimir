@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import subprocess
@@ -1748,7 +1749,8 @@ def test_recovery_bundle_ordinary_scope_restore_shapes(
 @pytest.mark.usefixtures("selected_tracked_file_policy")
 @pytest.mark.parametrize("boundary", [
     None, "draft", "moved_head", "stale_scope", "forge_moved", "foreign_principal", "another_branch",
-    "prior_scope_identity", "missing_prior_scope", "retargeted_base", "no_attestation", "lineage", "author",
+    "prior_scope_identity", "prior_head_remote", "missing_prior_scope", "retargeted_base",
+    "no_attestation", "lineage", "author",
     "missing_publication", "unverified_base", "rewritten_base", "unreachable_scoped_base",
     "active", "active_same_scope",
 ])
@@ -1766,8 +1768,8 @@ def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
     if boundary == "active_same_scope":
         scope = prior
     elif boundary in {"moved_head", "stale_scope", "forge_moved"}:
-        # The new publication is contained in the candidate. An ancestry check
-        # against the new head alone would wrongly admit the remaining repair.
+        # The new publication is already contained in the candidate; no
+        # extra merge commit is needed, but the repair still has to re-attest.
         published = _git(retained.path, "rev-parse", f"{head}^")
         _git(retained.path, "push", "origin", f"{published}:{prior.destination_ref}")
         if boundary == "moved_head":
@@ -1777,8 +1779,9 @@ def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
     elif boundary == "another_branch":
         scope = replace(scope, destination_ref="refs/heads/other")
         _git(repo, "push", "origin", f"{prior.observed_head_sha}:{scope.destination_ref}")
-    elif boundary == "prior_scope_identity":
-        recorded_scope = replace(prior, head_repo="another/repo")
+    elif boundary in {"prior_scope_identity", "prior_head_remote"}:
+        recorded_scope = (replace(prior, head_remote="other") if boundary == "prior_head_remote"
+                          else replace(prior, head_repo="another/repo"))
         retained = replace(retained, action_scope=recorded_scope, scope_id=recorded_scope.scope_id)
     elif boundary == "missing_prior_scope":
         retained = replace(retained, action_scope=None)
@@ -1831,7 +1834,7 @@ def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
             attest_resume=None if boundary == "no_attestation" else attest,
         )
 
-    if boundary in {None, "draft"}:
+    if boundary in {None, "draft", "moved_head"}:
         lease, candidates = acquire()
         assert lease.path == retained.path and candidates == (head,)
         assert lease.head_sha == state.git_expected_head == head
@@ -1841,6 +1844,8 @@ def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
         assert lease.base_sha == lease.verified_base_sha == retained.base_sha
         repository.assert_live_pr_checkout_lease(lease)
         assert pr_checkout_lease_attestation(auth, scope, lease).ok
+        if boundary == "moved_head":
+            assert state.remerge_needs_test
         if boundary == "draft":
             [notice] = state.checkout_recovery_notices
             assert notice["reason"] == "prior_turn_draft_archived"
@@ -1878,6 +1883,222 @@ def test_retained_repair_handoff(tmp_path, monkeypatch, boundary):
         assert restored["status"] == "restored"
         assert restored["candidate_commits"] == (head,)
         assert _git(clean.path, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("case", [
+    "clean", "main_merge", "conflict", "conflict_retry", "conflict_target_rewritten", "conditional", "rewrite",
+    "fetch", "fetch_mismatch", "publication_changed", "untrusted", "foreign_repair", "side_merge",
+])
+def test_retained_repair_after_pr_head_moves(tmp_path, monkeypatch, case):
+    from mimir.access_control import (
+        ScopedPRGrants, _SCOPED_PR_ISSUER, observe_scoped_pr_checkout,
+        pr_checkout_lease_attestation,
+    )
+    from mimir.event_logger import EventLogger
+    from mimir.plugins.core import selected_policy_registry
+    from mimir_cultivate import forge, repository
+    from mimir_cultivate.policy import RepoPRScopeRegistry, _live_scoped_pr_lease
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setattr("mimir.event_logger._logger", EventLogger(tmp_path / "events.jsonl", session_id="lease"))
+    repo, prior, root, retained, repair = _reclaimed_repair(
+        tmp_path, reclaim=False, base_merge=True, foreign_repair=case == "foreign_repair",
+        side_merge=case == "side_merge",
+    )
+    monkeypatch.setenv("GITHUB_REPOS", prior.canonical_repo)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    prior = replace(prior, head_repo="contributor/fork", pull_request_author="contributor")
+    retained = replace(retained, scope_id=prior.scope_id, action_scope=prior)
+    metadata = retained.path / repository._METADATA
+    repository._write_recovery_record(metadata, repository._metadata(retained))
+    before = metadata.read_bytes()
+    anchor = prior.observed_head_sha
+    _git(repo, "checkout", "-B", "author-update", prior.observed_base_sha if case == "rewrite" else anchor)
+    (repo / "author.txt").write_text("author change\n")
+    conflict = case in {"conflict", "conflict_retry", "conflict_target_rewritten"}
+    if conflict:
+        (repo / "repair.txt").write_text("different author change\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "update pull request")
+    if case == "main_merge":
+        _git(repo, "merge", "--no-ff", "--no-edit", "main")
+    head = _git(repo, "rev-parse", "HEAD")
+    if case != "fetch_mismatch":
+        _git(repo, "push", "--force", "origin", f"HEAD:{prior.destination_ref}")
+    scope = replace(prior, observed_head_sha=head, event_type="issue_comment")
+    protocols = selected_policy_registry().scoped_actions
+    target = scope.canonical_repo, scope.pr_number
+
+    def checkout_turn():
+        state = RepoReviewState(scope)
+        grants = ScopedPRGrants(scope.principal, (scope,), protocols=protocols, _issuer=_SCOPED_PR_ISSUER)
+        auth = replace(
+            _recovery_auth(scope, state), scoped_pr_grants=grants,
+            repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+            ifc_labels=InformationFlowLabels(),
+        )
+        runtime = SimpleNamespace(context=auth, pre_turn_checkout=True)
+        monkeypatch.setattr(forge, "remediation_checkout_preflight", lambda *_: (state, None))
+        token = grants.consume_checkout(scope.owner, scope)
+        checkout = repository.checkout_scoped_pr(*target, runtime)
+        return state, grants, auth, runtime, token, checkout
+
+    reviews = []
+    trust_checks = []
+
+    def author_is_trusted(repo, login):
+        trust_checks.append((repo, login))
+        return case != "untrusted"
+
+    client = SimpleNamespace(
+        get_pull_request_identity=lambda repo, number: SimpleNamespace(
+            number=number, head_sha=head, repo=repo, head_repo=scope.head_repo, author="contributor",
+        ),
+        get_head_commit_identity=lambda _: (True, "latest-committer"),
+        author_is_trusted=author_is_trusted,
+        rerequest_review=lambda current, reviewer: reviews.append((current.observed_head_sha, reviewer)),
+    )
+    monkeypatch.setattr(forge, "_client", lambda _: client)
+    monkeypatch.setattr(repository, "_observe_current_pr_head", lambda _: head)
+    if case in {"fetch", "publication_changed"}:
+        original = repository.acquire_pr_checkout_lease
+        publication_reads = 0
+
+        def runner(argv):
+            nonlocal publication_reads
+            if case == "fetch" and "fetch" in argv and argv[-1] == scope.destination_ref:
+                return subprocess.CompletedProcess(argv, 1, "", "PR head fetch failed")
+            if case == "publication_changed" and argv[-1] == f"{repository.PUBLISHED_HEAD_REF}^{{commit}}":
+                publication_reads += 1
+                if publication_reads == 2:
+                    return subprocess.CompletedProcess(argv, 0, head + "\n", "")
+            return repository._default_runner(argv)
+
+        monkeypatch.setattr(repository, "acquire_pr_checkout_lease", lambda *a, **kw: original(
+            *a, **kw, runner=runner,
+        ))
+
+    state, grants, auth, runtime, token, checkout = checkout_turn()
+    failure_reasons = {
+        "rewrite": "checkout_state_mismatch",
+        "fetch": "checkout_state_mismatch",
+        "fetch_mismatch": "checkout_state_mismatch",
+        "publication_changed": "checkout_state_mismatch",
+        "untrusted": "no_author_trust",
+        "foreign_repair": "commit_identity_mismatch",
+        "side_merge": "merge_parent_mismatch",
+    }
+    if case in failure_reasons:
+        assert checkout["status"] == "attestation_refused"
+        assert checkout["reason"] == failure_reasons[case]
+        if case == "rewrite":
+            assert "PR head history was rewritten" in checkout["message"]
+        assert state.checkout_lease is None and metadata.read_bytes() == before
+        assert _git(retained.path, "rev-parse", "HEAD") == repair
+        [notice] = checkout["details"]["retained_leases"]
+        bundle = root / ".recovery" / f"{notice['bundle_id']}.bundle"
+        assert f"`mimir cultivate pr-lease recovery restore {bundle.stem}`" in notice["message"]
+        assert repository._read_recovery_record(bundle, root)["head"] == repair
+        if case == "untrusted":
+            assert trust_checks == [(scope.canonical_repo, "latest-committer")]
+        return
+
+    assert checkout["status"] == "resumed", checkout
+    assert checkout["candidate_commits"] == (repair,)
+    [notice] = checkout["preserved_prior_work"]
+    assert notice["reason"] == "retained_repair_head_advanced" and "repo_merge" in notice["message"]
+    lease = state.checkout_lease
+    assert lease.path == retained.path and lease.scope_id == scope.scope_id
+    assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocols[scope.owner])
+    assert _live_scoped_pr_lease(scope, state, tool_name="repo_push", turn_nonce=grants.nonce) is None
+    assert _live_scoped_pr_lease(scope, state, tool_name="repo_merge", turn_nonce=grants.nonce) is lease
+
+    if conflict:
+        with pytest.raises(repository.ToolException, match=r"\[merge_conflict\].*repair\.txt"):
+            repository.repo_merge.func(*target, runtime)
+        assert "repair.txt" in repository.repo_unmerged.func(*target, runtime)["stdout"]
+        assert _live_scoped_pr_lease(scope, state, tool_name="edit_file", turn_nonce=grants.nonce) is lease
+        assert _live_scoped_pr_lease(scope, state, tool_name="repo_push", turn_nonce=grants.nonce) is None
+        assert _git(lease.path, "rev-parse", "MERGE_HEAD") == head
+        (lease.path / "repair.txt").write_text("both intents preserved\n")
+        assert repository.repo_stage.func(*target, ("repair.txt",), runtime)["ok"]
+        receipt = state.interrupted_operation
+        object.__setattr__(state, "interrupted_operation", None)
+        try:
+            with pytest.raises(repository.ToolException, match="missing matching PR head merge authority"):
+                repository.repo_commit.func(*target, ("repair.txt",), "Resolve PR head merge", runtime)
+        finally:
+            object.__setattr__(state, "interrupted_operation", receipt)
+        if case == "conflict_target_rewritten":
+            old_target = head
+            _git(repo, "checkout", "-B", "rewrite", anchor)
+            _git(repo, "commit", "--allow-empty", "-qm", "new sibling of interrupted target")
+            _git(repo, "push", "--force", "origin", f"HEAD:{scope.destination_ref}")
+            head = _git(repo, "rev-parse", "HEAD")
+            scope = replace(scope, observed_head_sha=head)
+            state, _, _, _, _, checkout = checkout_turn()
+            assert checkout["status"] == "attestation_refused", checkout
+            assert "interrupted merge target is not part of the verified PR head" in checkout["message"]
+            assert state.checkout_lease is None
+            assert _git(lease.path, "rev-parse", "MERGE_HEAD") == old_target
+            assert (lease.path / "repair.txt").read_text() == "both intents preserved\n"
+            return
+        if case == "conflict_retry":
+            with pytest.raises(RuntimeError, match="fresh checkout attestation"):
+                recover_pr_checkout_lease(lease.path, scope, owner=scope.principal, lease_root=root)
+            state, grants, auth, runtime, token, checkout = checkout_turn()
+            assert checkout["status"] == "recovery", checkout
+            assert state.checkout_lease.recovery_id != lease.recovery_id
+            lease = state.checkout_lease
+            assert observe_scoped_pr_checkout(auth, scope, state, token, scope.owner, protocols[scope.owner])
+            assert _live_scoped_pr_lease(scope, state, tool_name="repo_commit", turn_nonce=grants.nonce) is lease
+        assert repository.repo_commit.func(*target, ("repair.txt",), "Resolve PR head merge", runtime)["ok"]
+    else:
+        assert repository.repo_merge.func(*target, runtime)["ok"]
+
+    merged = _git(lease.path, "rev-parse", "HEAD")
+    assert _git(lease.path, "show", "-s", "--format=%P", merged).split() == [repair, head]
+    assert (lease.path / "author.txt").read_text() == "author change\n"
+    assert (lease.path / "repair.txt").read_text() == (
+        "both intents preserved\n" if conflict else "finished repair\n"
+    )
+    assert lease.base_sha == retained.base_sha
+    assert head not in lease.lineage and lease.lineage[merged] is True
+    assert pr_checkout_lease_attestation(auth, scope, lease).ok
+    assert _live_scoped_pr_lease(scope, state, tool_name="repo_push", turn_nonce=grants.nonce) is lease
+    assert repository.repo_push.func(*target, runtime)["code"] == "base_remerge_tests_required"
+    from tests.test_repo_tools import _configure_test_suites, _local_contained_runner, _test_checkout_factory
+
+    _configure_test_suites(tmp_path, state, test_suites=[{
+        "name": "focused", "default": True, "command": "/usr/bin/grep -qE 'repair|preserved'",
+        "selector_suffixes": [".txt"],
+    }])
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    tested = asyncio.run(repository.RepoProjectTests(
+        state, runner=_local_contained_runner, checkout_factory=_test_checkout_factory,
+    ).execute(("repair.txt",)))
+    assert tested.ok and tested.remerge_test_evidence and not tested.full_suite_evidence
+    assert state.remerge_tested_head == merged
+    if case == "conditional":
+        original = repository.RepoGitTools._command
+
+        def race(self, argv, **kwargs):
+            # A rewind after the ls-remote precheck would still let a plain
+            # fast-forward push succeed; only the exact lease can reject it.
+            if argv[0] == "push":
+                _git(repo, "push", "--force", "origin", f"{anchor}:{scope.destination_ref}")
+            return original(self, argv, **kwargs)
+
+        monkeypatch.setattr(repository.RepoGitTools, "_command", race)
+        with pytest.raises(repository.ToolException, match="stale info"):
+            repository.repo_push.func(*target, runtime)
+        assert _git(repo, "ls-remote", "origin", scope.destination_ref).split()[0] == anchor
+        return
+    assert repository.repo_push.func(*target, runtime)["ok"]
+    assert _git(repo, "ls-remote", "origin", scope.destination_ref).split()[0] == merged
+    assert forge.pr_rerequest_review.func(*target, "reviewer", runtime)["status"] == "review_rerequested"
+    assert reviews == [(merged, "reviewer")]
 
 
 @pytest.mark.usefixtures("selected_tracked_file_policy")
