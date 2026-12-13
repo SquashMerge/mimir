@@ -748,7 +748,7 @@ async def test_spawn_factory_crosses_executor_and_retires_before_checkout_cleanu
     assert not scope.exists()
 
 
-async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(session_boundary, tmp_path, monkeypatch, request):
+async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(session_boundary, monkeypatch, request):
     import tempfile
     from dataclasses import replace
     from mimir_cultivate.worklink import daemon_health, daemon_service
@@ -765,13 +765,48 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     monkeypatch.setenv("GH_TOKEN", "wrong-ambient-token")
     monkeypatch.setenv("FACTORY_PUBLISHING_IDENTITY", "wrong-ambient-identity")
     errors = []
+    active_operations = {}
+    trace_lock = threading.Lock()
     operation = worker_exec._handle_session
-    def observed(*args, **kwargs):
+
+    def observed(connection, payload, fds):
+        operation_key = threading.get_ident()
+        call = (payload["op"], payload["path"])
+        with trace_lock:
+            active_operations[operation_key] = call
         try:
-            return operation(*args, **kwargs)
+            return operation(connection, payload, fds)
         except Exception as exc:
-            errors.append(str(exc))
+            with trace_lock:
+                errors.append((*call, str(exc)))
             raise
+        finally:
+            with trace_lock:
+                del active_operations[operation_key]
+
+    def lifecycle_diagnostics():
+        with trace_lock:
+            running = sorted(active_operations.values())
+            executor_errors = list(errors)
+        records = {}
+        for path in boundary.records.glob("*.json"):
+            try:
+                record = json.loads(path.read_text())
+                records[str(path)] = {key: record.get(key) for key in (
+                    "execution_state", "cancellation_state", "deadline_at_ms", "cleanup_processes", "cleanup_error",
+                )}
+            except (OSError, ValueError) as exc:
+                records[str(path)] = str(exc)
+        sessions = {
+            sid: {"active": state.active, "outcome": state.info.get("outcome"),
+                  "inbox": [item["id"] for item in state.inbox]}
+            for sid, state in boundary.daemon.sessions.items()
+        }
+        shells = [sid for sid, shell in boundary.daemon.shells.items() if shell["status"] == "running"]
+        return (f"controller evidence at {boundary.records}: {records}; "
+                f"daemon sessions={sessions}, running shells={shells}; "
+                f"executor operations still running={running}, errors={executor_errors}")
+
     monkeypatch.setattr(worker_exec, "_handle_session", observed)
     temporary = tempfile.TemporaryDirectory(prefix="epic-executor-", dir="/tmp")
     request.addfinalizer(temporary.cleanup)
@@ -787,8 +822,10 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     monkeypatch.setattr(daemon_health, "daemon_health", lambda env: {"ok": True, "launch_generation": boundary.generation})
     client = WorkerClient.for_path_checkout(outer, issue_id=41, attempt=2, run_uid=boundary.identities.worklink_uid)
     monkeypatch.setattr(client, "_connect", boundary.connect)
-    # Launch and each executor boundary check import a fresh helper subprocess.
-    spec = FeatureFactoryBackend().work_spec(WorkOrder(41, outer, "ignored", None, 180,
+    # Launch, the three denied RPCs, and final observation start fresh helpers.
+    # This is a hang guard; keep main's 180-second floor for their shared budget.
+    session_budget_s = max(180, SUBPROCESS_HANG_GUARD_SECONDS)
+    spec = FeatureFactoryBackend().work_spec(WorkOrder(41, outer, "ignored", None, session_budget_s,
         {"MIMIR_MODEL_SPEC": "codex-plus:gpt-test#high", "MIMIR_WORK_ITEM_JSON":
          json.dumps({"run_id": "chainlink-41", "title": "epic", "body": "build"})}),
         attempt=2, repo_url="repo", base_ref="main", branch="feature/chainlink-41", test_command="pytest")
@@ -799,7 +836,7 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     try:
         handle = await backend.launch(spec)
     except RuntimeError as exc:
-        pytest.fail(f"synthetic executor refused epic: {errors[:3]} ({exc})")
+        pytest.fail(f"synthetic executor refused epic: {exc}; {lifecycle_diagnostics()}")
     create = next(body for method, path, _, body in boundary.daemon.requests if method == "POST" and path == "/api/session")
     assert create["location"] == {"directory": str(outer)}
     assert create["model"] == {"providerID": "openai", "id": "gpt-test", "variant": "high"}
@@ -818,8 +855,9 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
     unrecorded = WorkerClient.for_path_checkout(sandbox, issue_id=41, attempt=2,
                                                run_uid=boundary.identities.worklink_uid)
     monkeypatch.setattr(unrecorded, "_connect", boundary.connect)
+    # The sandbox exists, but it has no controller record for this handle.
     requests = len(boundary.daemon.requests)
-    with pytest.raises(RuntimeError, match="session executor"):
+    with pytest.raises(RuntimeError, match=r"^session executor operation failed: session operation failed \(FileNotFoundError\)"):
         await unrecorded.session_observe(handle)
     for unrecorded_operation in (unrecorded.session_cancel, unrecorded.session_release):
         with pytest.raises(SessionOperationError) as refusal:
@@ -829,8 +867,12 @@ async def test_epic_operator_checkout_lifecycle_refuses_unrecorded_locations(ses
         assert refusal.value.message
     assert len(boundary.daemon.requests) == requests
     boundary.daemon.finish(handle.identifier)
-    result = await backend.wait(handle, 30)
-    assert result.session_outcome.execution_state == "succeeded", result.session_outcome
+    result = await backend.wait(handle, spec.timeout_s)
+    outcome = result.session_outcome
+    assert outcome.execution_state == "succeeded", (
+        f"epic {handle.identifier}: execution={outcome.execution_state}, cancellation={outcome.cancellation_state}, "
+        f"timed_out={result.timed_out}, error={outcome.error}; {lifecycle_diagnostics()}"
+    )
     assert result.handle.opencode_session_id == handle.identifier
     await backend.cancel(handle)
     await backend.cleanup(handle)

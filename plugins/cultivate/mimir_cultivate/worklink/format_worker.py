@@ -12,6 +12,7 @@ import re
 import stat
 from typing import Any
 
+from .browser_environment import PLAYWRIGHT_ENV
 from .checkout import _normalize_directory_fd, _preflight_directory_fd
 from .identities import get_identities
 
@@ -305,7 +306,7 @@ def _restrict_live_checkout(
 
             writable = {key: environment[key] for key in (
                 "CARGO_HOME", "RUSTUP_HOME", "SCCACHE_DIR", "UV_PYTHON_INSTALL_DIR",
-                "PLAYWRIGHT_BROWSERS_PATH",
+                PLAYWRIGHT_ENV,
             ) if key in environment}
             validate_test_env(writable)
             for path in writable.values():

@@ -14,12 +14,16 @@ PLAYWRIGHT_ENV = "PLAYWRIGHT_BROWSERS_PATH"
 
 def browser_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """Use the operator's cache override, or the setup-provisioned private volume."""
-    from .backends.opencode import validate_test_env
     from .compute import _validate_worker_value
 
     environ = os.environ if environ is None else environ
     if PLAYWRIGHT_ENV in environ:
         value = environ[PLAYWRIGHT_ENV]
+        # Keep legacy process-environment overrides for builder/gate sessions.
+        # Deployment test_env and the Landlock write grant use the fixed path.
+        if (not isinstance(value, str) or not value.isprintable()
+                or not value.startswith("/") or ".." in Path(value).parts):
+            raise ValueError(f"{PLAYWRIGHT_ENV} must be a printable absolute path without traversal")
     else:
         # The controller may run as a different uid from the worker. Check the
         # provisioned worker identity, not the caller's uid or os.access().
@@ -34,7 +38,4 @@ def browser_environment(environ: Mapping[str, str] | None = None) -> dict[str, s
                 or mode & 0o077 or mode & 0o700 != 0o700):
             return {}
         value = PLAYWRIGHT_CACHE_DIR
-    result = {PLAYWRIGHT_ENV: value}
-    validate_test_env(result)
-    _validate_worker_value(PLAYWRIGHT_ENV, result[PLAYWRIGHT_ENV])
-    return result
+    return {PLAYWRIGHT_ENV: _validate_worker_value(PLAYWRIGHT_ENV, value)}
