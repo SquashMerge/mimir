@@ -6,6 +6,8 @@ import json
 import subprocess
 import textwrap
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
@@ -2182,6 +2184,123 @@ async def test_ci_run_jobs_binds_named_run_and_configured_repo(monkeypatch):
         with pytest.raises(ToolException):
             await ci_run_jobs.coroutine(repo, run, runtime=runtime)
     assert client.calls == [("run", "owner/repo", 42), ("run_jobs", "owner/repo", 42)]
+
+
+def _ci_comparison_run(run_id, **fields):
+    return {"repo": "owner/repo", "branch": "main", "workflow_id": 7, "run_id": run_id, **fields}
+
+
+@pytest.mark.asyncio
+async def test_ci_run_reads_event_and_poller_comparisons(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo,other/repo")
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    poller = import_module("mimir_cultivate.defaults.skills.github-ci-watch.scripts.poller")
+    now = datetime.now(timezone.utc)
+    head = "a" * 40
+    runs = [
+        {
+            "databaseId": run_id, "status": status,
+            "conclusion": "cancelled" if status == "completed" else "",
+            "headSha": head if run_id == 42 else "b" * 40, "headBranch": "main",
+            "workflowDatabaseId": 7, "event": "push",
+            "createdAt": (now - timedelta(hours=hours)).isoformat(),
+            "startedAt": now.isoformat() if status == "in_progress" else None,
+            "url": f"https://github.com/OWNER/REPO/actions/runs/{run_id}",
+        }
+        for run_id, status, hours in [(43, "in_progress", 0), (42, "completed", 1), (40, "queued", 10)]
+    ]
+
+    def gh(*args):
+        if args[:2] == ("run", "list"):
+            return runs
+        if args == ("api", "repos/owner/repo/actions/runs/42"):
+            return {
+                "id": 42, "status": "completed", "conclusion": "cancelled", "head_sha": head,
+                "repository": {"full_name": "owner/repo"}, "updated_at": now.isoformat(),
+            }
+        assert args[1] == "repos/owner/repo/actions/runs/42/jobs?per_page=100"
+        return [{"jobs": []}]
+
+    emitted = []
+    monkeypatch.setattr(poller, "_gh", gh)
+    monkeypatch.setattr(poller, "_emit", emitted.append)
+    monkeypatch.setattr(poller, "_ENRICHMENT_DEADLINE", None)
+    poller._check_repo("owner/repo", {"owner/repo": {"watermark": 39, "alerted": set()}})
+    assert len(emitted) == 1
+    assert "Likely superseded by run 43 (in_progress)" in emitted[0]["prompt"]
+    # The turn carries only the actual emitted record.
+    context = _ci_watch_context(items=emitted)
+    client = FakeForge()
+    set_forge_client(client)
+    registry = access_control.get_tool_registry()
+    runtime = _ci_runtime(context)
+    assert context.ci_run_targets == frozenset({("owner/repo", 40), ("owner/repo", 42), ("owner/repo", 43)})
+    assert context.ci_branch_targets == frozenset({("owner/repo", "main", 7)})
+    for tool in (ci_run, ci_run_jobs):
+        for run_id in (42, 43, 40):
+            args = {"repository": "owner/repo", "run_id": run_id}
+            assert registry.authorize_tool(tool.name, context, enforce=True, arguments=args).allowed
+            result = await tool.coroutine(**args, runtime=runtime)
+            assert result == (
+                {"id": run_id, "name": "CI"} if tool is ci_run else
+                [{"id": 1, "name": "test", "failed_steps": []}]
+            )
+        calls = list(client.calls)
+        for refused_context, repo, run_id in (
+            (context, "owner/repo", 44),  # guessed
+            (context, "other/repo", 43),  # configured, but not this event's repo
+            (context, "unconfigured/repo", 43),
+            (_ci_watch_context(), "owner/repo", 43),  # another turn
+        ):
+            args = {"repository": repo, "run_id": run_id}
+            auth = registry.authorize_tool(tool.name, refused_context, enforce=True, arguments=args)
+            assert not auth.allowed and auth.reason == "ci_run_scope_denied"
+            with pytest.raises(ToolException):
+                await tool.coroutine(**args, runtime=_ci_runtime(refused_context))
+        assert client.calls == calls
+
+
+@pytest.mark.parametrize("field,value", [
+    pytest.param("repo", "other/repo", id="configured-other-repo"),
+    pytest.param("repo", "unconfigured/repo", id="unconfigured-repo"),
+    pytest.param("repo", None, id="missing-repo"),
+    pytest.param("branch", "other", id="other-branch"),
+    pytest.param("workflow_id", 8, id="other-workflow"),
+    pytest.param("workflow_id", 7.0, id="noninteger-workflow"),
+    pytest.param("run_id", True, id="boolean-id"),
+    pytest.param("run_id", 43.0, id="float-id"),
+    pytest.param("run_id", 0, id="nonpositive-id"),
+])
+def test_ci_run_comparison_scope_rejects_mismatched_binding(monkeypatch, field, value):
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo,other/repo")
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    context = _ci_watch_context(items=[{
+        **_ci_comparison_run(42), "event_type": "ci_attention", "conclusion": "cancelled",
+        "replacement_run": {**_ci_comparison_run(43), field: value},
+        "oldest_queued_run": _ci_comparison_run(40),
+    }])
+    assert context.ci_run_targets == frozenset({("owner/repo", 42), ("owner/repo", 40)})
+
+
+@pytest.mark.parametrize("workflow", [None, 0, -1, 7.0, "7"])
+def test_ci_run_comparison_scope_requires_valid_event_workflow(monkeypatch, workflow):
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    context = _ci_watch_context(items=[{
+        **_ci_comparison_run(42, workflow_id=workflow), "event_type": "ci_attention",
+        "replacement_run": _ci_comparison_run(43, workflow_id=workflow if type(workflow) is int else 7),
+        "oldest_queued_run": ["malformed"],
+    }])
+    assert context.ci_run_targets == frozenset({("owner/repo", 42)})
+
+
+def test_ci_run_comparison_scope_ignores_malformed_record(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    monkeypatch.delenv("MIMIR_HOME", raising=False)
+    context = _ci_watch_context(items=[{
+        **_ci_comparison_run(42), "event_type": "ci_attention", "replacement_run": 43,
+    }])
+    assert context.ci_run_targets == frozenset({("owner/repo", 42)})
 
 
 @pytest.mark.asyncio
