@@ -155,14 +155,31 @@ def test_session_environment_and_shell_gate_browser_defaults(
         assert env["XDG_CACHE_HOME"] == str(Path(env["HOME"]) / ".cache")
 
 
-@pytest.mark.parametrize("state", ["private", "missing", "wrong-owner", "mode-755", "symlink"])
-def test_browser_cache_explicit_test_env_override(tmp_path, monkeypatch, owned_environment, state):
+@pytest.mark.parametrize("state", ["private", "missing"])
+def test_playwright_cache_deployment_test_env_reaches_builder_command(
+    tmp_path, monkeypatch, owned_environment, state,
+):
     configure_cache(owned_environment, state, monkeypatch)
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/worker/ambient")
-    spec = leaf_spec(tmp_path, monkeypatch, {"PLAYWRIGHT_BROWSERS_PATH": "/worker/configured"})
+    name, path = "PLAYWRIGHT_BROWSERS_PATH", "/var/cache/mimir-playwright"
+    monkeypatch.setenv(name, "/worker/ambient")
+    spec = leaf_spec(tmp_path, monkeypatch, {name: path})
     builder = session_environment(dict(spec.env), home=tmp_path, git_settings=(), credentials={})
     gate = _enabled_child_env(spec, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-    assert builder["PLAYWRIGHT_BROWSERS_PATH"] == gate["PLAYWRIGHT_BROWSERS_PATH"] == "/worker/configured"
+    result = subprocess.run(
+        [sys.executable, "-c", f"import os; print(os.environ[{name!r}])"],
+        env=builder, capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == gate[name] == path
+
+
+@pytest.mark.parametrize("path", [
+    "/another/cache",
+    "/var/cache/mimir-playwright/",
+    "/var/cache/mimir-playwright/../mimir-playwright",
+])
+def test_playwright_deployment_test_env_refuses_noncanonical_path(path):
+    with pytest.raises(ValueError, match="PLAYWRIGHT_BROWSERS_PATH must be /var/cache/mimir-playwright"):
+        opencode.validate_test_env({"PLAYWRIGHT_BROWSERS_PATH": path})
 
 
 def test_browser_cache_survives_new_session_home(tmp_path, monkeypatch):
