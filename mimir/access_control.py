@@ -12260,7 +12260,7 @@ def _lease_head_is_author_attested(
 
 @dataclass(frozen=True)
 class ProtectedResultProvenance:
-    """Non-model-visible provenance for the exact resources a native read returned."""
+    """Non-model-visible provenance for exact sources or a content-free error."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
@@ -13664,17 +13664,21 @@ def classify_protected_result(
     descriptor = get_tool_descriptor(tool_name)
     if descriptor and descriptor.result_origin & ResultOriginKind.REPOSITORY:
         if (
-            tool_name.startswith("repo_")
-            and failed
-            and isinstance(result, ToolMessage)
-            and result.status == "error"
+            failed
             and provenance is not None
             and not provenance.sources
             and provenance.content_free_error is not None
-            and result.content in {
-                provenance.content_free_error,
-                f"Error: {provenance.content_free_error}",
-            }
+            and (
+                isinstance(result, ToolMessage)
+                and result.status == "error"
+                and result.content in (
+                    provenance.content_free_error,
+                    f"Error: {provenance.content_free_error}",
+                )
+                # The gate classifies raised tool errors before returning str(exc).
+                or isinstance(result, ToolException)
+                and str(result) == provenance.content_free_error
+            )
         ):
             return None
         scope = authorization.repo_pr_action_scope

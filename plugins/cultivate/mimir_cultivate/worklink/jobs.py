@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import errno
@@ -38,6 +38,8 @@ LOG_BYTES = 256 * 1024
 TAIL_BYTES = 16 * 1024
 MAX_JOBS = 32  # A lifetime bound, including completed jobs and their logs.
 RECOVERY_TIMEOUT_S = 10
+JOB_SERVICE_READY_HANG_GUARD_S = 60.0
+_JOB_SERVICE_STARTUP_STDERR_BYTES = 16 * 1024
 _LOCAL_BROKERS: list[tuple[subprocess.Popen, list[int]]] = []
 
 
@@ -697,6 +699,32 @@ def reference_path(controller: Path, session: str) -> Path:
     return controller.with_name(f"{controller.stem}.{session}.jobs.json")
 
 
+class JobServiceReadyTimeout(TimeoutError):
+    """Readiness expired before the session could be admitted."""
+
+
+async def _capture_startup_stderr(reader: asyncio.StreamReader, captured: bytearray) -> None:
+    while chunk := await reader.read(4096):
+        # Drain even after filling the buffer so log output cannot stall startup.
+        remaining = _JOB_SERVICE_STARTUP_STDERR_BYTES + 1 - len(captured)
+        captured.extend(chunk[:remaining])
+
+
+def _startup_stderr(captured: bytearray, sensitive: list[str]) -> str:
+    from mimir.redaction import redact_text, redact_url_userinfo
+
+    if len(captured) > _JOB_SERVICE_STARTUP_STDERR_BYTES:
+        # Do not publish a prefix that could end inside a sensitive value.
+        return "<startup stderr exceeded capture limit>"
+    text = captured.decode(errors="replace")
+    materials = {form for value in sensitive if value for form in (value, json.dumps(value)[1:-1])}
+    for value in sorted(materials, key=len, reverse=True):
+        text = text.replace(value, "<redacted>")
+    text = redact_text(redact_url_userinfo(text))
+    text = " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
+    return text[:768] or "<empty>"
+
+
 async def start_service(controller: Path, session: str, *, policy: list[str], checkout: Path,
                         environment: dict[str, str], deadline_ms: int) -> dict[str, str]:
     from .daemon_service import atomic_json
@@ -709,35 +737,67 @@ async def start_service(controller: Path, session: str, *, policy: list[str], ch
     config = {"policy": policy, "checkout": str(checkout), "logs": str(logs),
               "environment": environment, "reference": reference, "deadline_ms": deadline_ms,
               "local_key": local_job_key(environment)}
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-c",
-        "from mimir_cultivate.worklink.jobs import service_main; service_main()",
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
-        # Never import from checkout/PYTHONPATH, or inherit builder secrets here.
-        env={"PATH": "/usr/bin:/bin"}, cwd="/",
-    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    remaining = deadline_ms / 1000 - time.time()
+    if remaining <= 0:
+        raise JobServiceReadyTimeout("session job service readiness timed out after 0.0s; stderr: <empty>")
+    ready_by = started + min(JOB_SERVICE_READY_HANG_GUARD_S, remaining)
+    guard = asyncio.timeout_at(ready_by)
+    process = None
+    capture = None
+    captured = bytearray()
     try:
-        from .daemon_processes import _process
-        identity = _process(process.pid)
-        reference.update(pid=process.pid, ticks=identity[1])
-        # Persist the process witness BEFORE sending configuration/admitting jobs.
-        atomic_json(reference_path(controller, session), reference,
-                    uid=os.geteuid(), gid=os.getegid(), mode=0o600)
-        process.stdin.write(json.dumps(config).encode() + b"\n")
-        await process.stdin.drain()
-        process.stdin.close()
-        if await asyncio.wait_for(process.stdout.readline(), 10) != b"ready\n":
-            raise RuntimeError("session job service unavailable")
-    except BaseException:
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        # Credentials have not been handed to the session, so no command could
-        # be admitted during this failed startup.
-        atomic_json(Path(reference["finished"]), {"closed": True},
-                    uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+        async with guard:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", "-c",
+                "from mimir_cultivate.worklink.jobs import service_main; service_main()",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                # Never import from checkout/PYTHONPATH, or inherit builder secrets here.
+                env={"PATH": "/usr/bin:/bin"}, cwd="/",
+            )
+            capture = asyncio.create_task(_capture_startup_stderr(process.stderr, captured))
+            identity = _process(process.pid)
+            if identity is None:
+                raise RuntimeError("session job service exited during startup")
+            reference.update(pid=process.pid, ticks=identity[1])
+            # Persist the process witness BEFORE sending configuration/admitting jobs.
+            atomic_json(reference_path(controller, session), reference,
+                        uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+            process.stdin.write(json.dumps(config).encode() + b"\n")
+            await process.stdin.drain()
+            process.stdin.close()
+            if await process.stdout.readline() != b"ready\n":
+                raise RuntimeError("session job service unavailable")
+            if loop.time() >= ready_by or time.time() * 1000 >= deadline_ms:
+                raise JobServiceReadyTimeout
+    except BaseException as exc:
+        readiness_expired = isinstance(exc, JobServiceReadyTimeout) or (
+            isinstance(exc, TimeoutError) and guard.expired()
+        )
+        elapsed = loop.time() - started
+        if process is not None:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            if capture is not None:
+                await capture
+            # No credentials reached the session, so no command could be admitted.
+            atomic_json(Path(reference["finished"]), {"closed": True},
+                        uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+        if readiness_expired:
+            sensitive = [reference["auth"], *(environment.get(key, "") for key in
+                         ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY"))]
+            raise JobServiceReadyTimeout(
+                f"session job service readiness timed out after {elapsed:.1f}s; "
+                f"stderr: {_startup_stderr(captured, sensitive)}"
+            ) from None
         raise
+    finally:
+        if capture is not None and not capture.done():
+            capture.cancel()
+            await asyncio.gather(capture, return_exceptions=True)
     return {SOCKET_ENV: reference["socket"], AUTH_ENV: reference["auth"],
             HOST_ENV: reference["host_socket"]}
 
@@ -835,7 +895,7 @@ async def session_jobs(controller: Path, session: str, *, close: bool = False,
     return False
 
 
-async def serve(config: dict) -> None:
+async def serve(config: dict, *, on_ready: Callable[[], None] | None = None) -> None:
     import ctypes
 
     # Reparent double forks here rather than to PID 1, preserving cleanup scope.
@@ -859,6 +919,10 @@ async def serve(config: dict) -> None:
     try:
         if "host_socket" in config["reference"]:
             await listener.recover()
+        # The helper captures stderr only through startup. Do not retain its
+        # pipe (or block/break on writes) after the helper has returned.
+        if on_ready is not None:
+            on_ready()
         print("ready", flush=True)
         await asyncio.wait_for(service.stop.wait(), max(0, config["deadline_ms"] / 1000 - time.time()))
     except TimeoutError:
@@ -923,7 +987,11 @@ def main() -> int:
 
 def service_main() -> None:
     """Private installed Python entry point, deliberately absent from the CLI."""
-    asyncio.run(serve(json.loads(sys.stdin.buffer.readline(262144))))
+    def close_startup_stderr() -> None:
+        with open(os.devnull, "wb") as discard:
+            os.dup2(discard.fileno(), sys.stderr.fileno())
+
+    asyncio.run(serve(json.loads(sys.stdin.buffer.readline(262144)), on_ready=close_startup_stderr))
 
 
 if __name__ == "__main__":
