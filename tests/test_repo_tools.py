@@ -263,6 +263,7 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
     ("test_timeout", True, "retry"),
     ("test_snapshot_unavailable", True, "snapshot_retry"),
     ("test_containment_unavailable", True, "infrastructure_hold"),
+    ("repo_test_lease_helper_missing", True, "restore_lease_helper"),
     ("tests_passed", True, "eligible"),
     ("tests_passed", False, "eligible"),
     ("scope_action_denied", False, "refuse"),
@@ -322,6 +323,11 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
         assert "The contained test runner is unavailable" in guidance
         assert "Required focused validation did not complete" in guidance
         assert "retry when available within the turn's budget" in guidance
+        assert "commit, push" not in guidance
+    elif decision == "restore_lease_helper":
+        assert guidance.startswith("Hold publication — infrastructure: no tests ran")
+        assert "Cite the helper refusal" in guidance
+        assert "the operator must restore the deployment lease helper before retrying" in guidance
         assert "commit, push" not in guidance
     elif decision == "snapshot_retry":
         assert guidance.startswith("The test snapshot is unavailable. Check the bound head and checkout.")
@@ -5022,6 +5028,8 @@ def _execute_project_tests(state: RepoReviewState):
 async def test_project_tests_use_snapshot_collected_result_and_worker_environment(
     repo_tools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from mimir_cultivate import repository
+
     state = repo_tools[-2]
     home = tmp_path / "home"
     _configure_worklink_test(home)
@@ -5029,6 +5037,12 @@ async def test_project_tests_use_snapshot_collected_result_and_worker_environmen
     monkeypatch.setenv("GITHUB_TOKEN", "never-forwarded")
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", "/mimir-heavy-locks/heavy.lock")
     monkeypatch.setenv("MIMIR_HEAVY_LOCK_TIMEOUT", "14400")
+    guard_root = tmp_path.resolve() / "pytest-guard"
+    guard_root.mkdir()
+    wrapper = guard_root / "heavy_run.sh"
+    wrapper.touch()
+    (guard_root / "heavy_run.py").touch()
+    monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(guard_root))
     calls = []
 
     def factory(source, **kwargs):
@@ -5037,14 +5051,20 @@ async def test_project_tests_use_snapshot_collected_result_and_worker_environmen
 
     async def runner(argv, directory, env, projections, **kwargs):
         calls.append((argv, directory, env, projections, kwargs))
-        return CollectedExecutionResult(0, b"ok", b"", False, False, 0, 0)
+        stderr = f"\x1erepo-test-{kwargs['identifier']}:{time.monotonic()}\n".encode()
+        return CollectedExecutionResult(0, b"ok", stderr, False, False, 0, 0)
 
     result = await RepoProjectTests(state, runner=runner, checkout_factory=factory).execute(
         ("tracked.txt::case",)
     )
     assert result.ok is True
+    assert result.stdout == "ok"
+    assert result.stderr == ""
     argv, directory, env, projections, kwargs = calls[0]
-    assert argv == ("/usr/bin/true", "-q", "tracked.txt::case")
+    assert argv[:2] == ("sh", str(wrapper))
+    assert argv[3:5] == ("-k", "10s")
+    assert float(argv[5].removesuffix("s")) == _TIMEOUT_SECONDS
+    assert argv[10:] == ("/usr/bin/true", "-q", "tracked.txt::case")
     assert directory.path == tmp_path / "snapshot"
     assert projections == ()
     assert "HOME" not in env
@@ -5057,9 +5077,8 @@ async def test_project_tests_use_snapshot_collected_result_and_worker_environmen
     assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
     assert env["GIT_CONFIG_VALUE_0"] == "*"
     assert kwargs["stdout_limit"] == kwargs["stderr_limit"] == 16 * 1024 * 1024
-    # Assert propagation, not the magnitude: the value is pinned as a floor
-    # by test_project_test_timeout_can_actually_run_this_repository_suite.
-    assert kwargs["timeout_s"] == _TIMEOUT_SECONDS
+    # The worker deadline includes the lease wait and both timeout grace periods.
+    assert kwargs["timeout_s"] == _TIMEOUT_SECONDS + 14400 + 20
     assert result.git_context == (
         "contained Git context: runner=worklink uid=42002 gid=42003; "
         "checkout_owner=worklink uid=42002 gid=42003; global_config=/dev/null; "
