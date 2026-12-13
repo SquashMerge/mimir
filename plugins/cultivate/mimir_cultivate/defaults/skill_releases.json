@@ -2478,7 +2478,7 @@
       "pollers.json": "fc747f39c867e857901e000c85239d255d8280e33ffcd3ec12a0b8fa16838ac8",
       "scripts/poller.py": "092b3e4dacce665c0c8f5ca9ba8beefeb62c824980674a2b9444e9262d057395",
       "tests/conftest.py": "5963113dc49b4b9df59427b3bf845254ed7275a8a10cb6bb77da1842aa23d6a4",
-      "tests/test_tracker_poller_cursor.py": "593b9a339732b93d626c6b6e04c82b0ed389624f2e87c43fb7aef758471cc229",
+      "tests/test_tracker_poller_cursor.py": "f82341a56bd89eac38a09da159cf2a4c1d3d8d8133201a14f17b9191a5523fa1",
       "tests/test_tracker_poller_gates.py": "0b54a07732d19c59ed7a0a2e91d0054f6dce2219e670c99b7267689e02e265a2",
       "tests/tracker_poller_test_support.py": "e610fe1ef4ab2836d3487de44f759da361b4c87231f3ad02085af94714224de0"
     }

@@ -237,6 +237,8 @@ def test_withhold_preserves_the_refused_attempt_and_cursor(rig: Rig) -> None:
     [second] = items(rig.fire(now=when + timedelta(minutes=15)))
     when = refuse(rig, second)
     pending_before = rig.entry()["pending"]
+    # Reloading a fresh pending record backfills this optional field.
+    pending_before.setdefault("exhausted_seen_at", None)
     assert pending_before["attempt"] == 2
 
     base = rig.adapter.full[REF]
@@ -312,6 +314,8 @@ def test_filing_refusal_waits_for_turn_receipt_or_handoff_timeout(
     first = first_item(rig)
     when = refuse(rig, first, complete=False)
     pending_before = rig.entry()["pending"]
+    # Reloading a fresh pending record backfills this optional field.
+    pending_before.setdefault("exhausted_seen_at", None)
     deadline = parse_timestamp(pending_before["emitted_at"]) + poller.HANDOFF_TIMEOUT
     backoff_elapsed = when + timedelta(minutes=15)
     assert backoff_elapsed < deadline
