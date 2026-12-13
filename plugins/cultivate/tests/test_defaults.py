@@ -27,7 +27,7 @@ NAMES = {
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2414-live-base-remediation"
-CI_WATCH_RELEASE = "2331-lease-shell"
+CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
 TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
 ORCHESTRATOR_RELEASE = "2401-builder-timeouts"
 REVIEW_RELEASE = "2389-auto-review-per-head"
