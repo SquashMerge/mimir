@@ -913,7 +913,8 @@ _REMEDIATION_PUBLICATION_GUIDANCE = (
 )
 
 _MERGE_FIRST_GUIDANCE = (
-    "Before review/CI: `repo_checkout`, then `repo_merge` the verified base; commit conflict resolutions. "
+    "Before review/CI, start with `repo_checkout`, then `repo_merge` the verified base; "
+    "commit conflict resolutions. "
     "On `base_remerged` or `merge_conflict`: resolve/commit conflicts, focused `repo_test` "
     "on changed/resolved paths at new HEAD, retry `repo_push`. CI covers clean re-merges. "
     "`base_merge_limit_reached`: report retained work and stop."
