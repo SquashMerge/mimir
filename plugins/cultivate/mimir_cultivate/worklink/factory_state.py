@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
+from enum import Enum
+import errno
 import fcntl
 import hashlib
 import json
@@ -659,14 +661,20 @@ def factory_checkout_interlock(home: Path, *, pruning: bool = False) -> Iterator
             os.close(directory_fd)
 
 
+class FactoryIssueResourceLockStatus(Enum):
+    ACQUIRED = "acquired"
+    HELD = "held"
+    UNSAFE = "unsafe"
+
+
 @contextmanager
-def factory_issue_resource_lock(home: Path, issue_id: int) -> Iterator[bool]:
-    """Try the stable per-issue factory resource lock without waiting."""
+def factory_issue_resource_lock_status(home: Path, issue_id: int) -> Iterator[FactoryIssueResourceLockStatus]:
+    """Try the stable per-issue lock, distinguishing flock contention from other failures."""
     if not isinstance(issue_id, int) or isinstance(issue_id, bool) or issue_id < 1:
         raise ValueError("factory resource lock issue id must be positive")
     directory_fd: int | None = None
     lock_fd: int | None = None
-    acquired = False
+    status = FactoryIssueResourceLockStatus.UNSAFE
     # Search-only ancestors need not be readable by the controller. O_PATH
     # retains the same no-follow/directory binding without listing authority.
     directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -704,16 +712,28 @@ def factory_issue_resource_lock(home: Path, issue_id: int) -> Iterator[bool]:
                 and value.st_uid == os.geteuid()
                 and stat.S_IMODE(value.st_mode) == 0o600
             ):
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                        status = FactoryIssueResourceLockStatus.HELD
+                else:
+                    status = FactoryIssueResourceLockStatus.ACQUIRED
         except OSError:
             pass
-        yield acquired
+        yield status
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
         if directory_fd is not None:
             os.close(directory_fd)
+
+
+@contextmanager
+def factory_issue_resource_lock(home: Path, issue_id: int) -> Iterator[bool]:
+    """Try the per-issue lock for callers that only need to know if it was acquired."""
+    with factory_issue_resource_lock_status(home, issue_id) as status:
+        yield status is FactoryIssueResourceLockStatus.ACQUIRED
 
 
 def factory_record_run_ids(issue_id: int) -> tuple[str, str]:

@@ -119,10 +119,12 @@ from .backends.opencode import transcript_path, write_transcript
 from .factory_ownership import FactorySandboxOwnershipError
 from .factory_state import (
     FACTORY_ADMISSION_DEFERRED,
+    FactoryIssueResourceLockStatus,
     FactoryRecordError,
     FactoryRunRecord,
     factory_checkout_interlock,
     factory_issue_resource_lock,
+    factory_issue_resource_lock_status,
     factory_driver_stop_reason,
     factory_process_is_alive,
     factory_process_is_verified_dead,
@@ -581,6 +583,7 @@ class WorklinkRunResult:
     preservation_error: str | None = None
     next: str | None = None
     incident_recorded: bool = False
+    resource_lock_status: FactoryIssueResourceLockStatus | None = None
 
 
 @dataclass
@@ -3219,6 +3222,7 @@ class WorklinkRunner:
     ) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
         from .ci_recovery import (
+            _report_ci_resume_lock_failure,
             checkpoint_path, latest_ci_claim, load_checkpoint, load_starved_reruns, merged_checkpoint_commit,
             reattach_publication, same_ci_claim, save_starved_reruns,
         )
@@ -3229,13 +3233,10 @@ class WorklinkRunner:
             return WorklinkRunResult(issue_id, None, "refused", reason=reason)
 
         # The private restart entry is called by reattach under this same lease.
-        with (nullcontext(True) if _restart_state is not None
-              else factory_issue_resource_lock(self.home, issue_id)) as acquired:
-            if not acquired:
-                return refused(
-                    "CI continuation already owned or resource lock unsafe; next reaper tick retries contention; "
-                    "operator action required: reconcile invalid lock ownership, type or permissions"
-                )
+        with (nullcontext(FactoryIssueResourceLockStatus.ACQUIRED) if _restart_state is not None
+              else factory_issue_resource_lock_status(self.home, issue_id)) as lock_status:
+            if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:
+                return await _report_ci_resume_lock_failure(self.home, issue_id, lock_status)
             path = checkpoint_path(self.home, issue_id)
             state, claim, evidence = load_checkpoint(path)
             evidence_path = self.home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
@@ -3469,9 +3470,12 @@ class WorklinkRunner:
     async def reattach(
         self, issue_id: int, *, autonomous: bool = False
     ) -> WorklinkRunResult:
-        with factory_issue_resource_lock(self.home, issue_id) as acquired:
-            if not acquired:
-                return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
+        with factory_issue_resource_lock_status(self.home, issue_id) as lock_status:
+            if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:
+                return WorklinkRunResult(
+                    issue_id, None, "refused", reason="issue resource lock unavailable",
+                    resource_lock_status=lock_status,
+                )
             return await self._reattach_under_issue_lock(issue_id, autonomous=autonomous)
 
     async def _reattach_under_issue_lock(
