@@ -42,6 +42,101 @@ async def create(client, tmp_path, kind="leaf"):
     )
 
 
+@pytest.mark.parametrize("timeout_s, startup_s, admitted", [
+    (120, 11, True),    # Crosses the former 10-second cutoff.
+    (32, 33, False),    # Session deadline is earlier than the readiness guard.
+    (120, 61, False),   # Readiness guard is earlier than the session deadline.
+])
+async def test_leaf_admission_uses_bounded_job_service_readiness(tmp_path, monkeypatch, timeout_s, startup_s, admitted):
+    from mimir_cultivate.worklink import daemon_sessions, jobs
+
+    assert jobs.JOB_SERVICE_READY_HANG_GUARD_S >= 60
+    home = tmp_path / "home"
+    home.mkdir()
+    synthetic_secret = "fixture-private-startup-material"
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    wall = time.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+    for module in (jobs, daemon_sessions):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: wall() + elapsed))
+
+    async def delayed_ready():
+        nonlocal elapsed
+        elapsed = startup_s
+        # Let the actual event loop run due timeout callbacks before readiness.
+        # The tiny pause is just a scheduling boundary, not the time under test.
+        await asyncio.sleep(0.001)
+        return b"ready\n"
+
+    class ServiceProcess:
+        pid = 23456
+        returncode = None
+
+        def __init__(self):
+            self.stdin = SimpleNamespace(write=self.configure, drain=self.drain,
+                                         close=lambda: None)
+            self.stdout = SimpleNamespace(readline=delayed_ready)
+            self.stderr = asyncio.StreamReader()
+            self.waited = False
+
+        def configure(self, data):
+            auth = json.loads(data)["reference"]["auth"]
+            self.stderr.feed_data(f"fixture import still running {synthetic_secret} {auth}\n".encode())
+
+        async def drain(self):
+            pass
+
+        def kill(self):
+            self.returncode = -9
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            assert self.returncode is not None
+            self.waited = True
+            return self.returncode
+
+    process = ServiceProcess()
+
+    async def spawn(*argv, **kwargs):
+        assert kwargs["stderr"] == asyncio.subprocess.PIPE
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin"}
+        return process
+
+    monkeypatch.setattr(jobs.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(jobs, "_process", lambda pid: (1, 777, "S") if pid == process.pid else None)
+    path = tmp_path / "controller.json"
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        launch = SessionController.create(
+            client, path, request=SessionRequest("leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",)),
+            issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+            environment={"HOME": str(home), "GH_TOKEN": synthetic_secret}, timeout_s=timeout_s,
+        )
+        if admitted:
+            controller = await launch
+            assert controller.record.admission_state == "admitted"
+            assert controller.record.input_id is not None
+            state = daemon.sessions[controller.record.opencode_session_id]
+            assert state.environment[jobs.SOCKET_ENV].startswith("@wl-job-")
+            assert process.returncode is None and not process.waited
+        else:
+            with pytest.raises(jobs.JobServiceReadyTimeout, match="readiness timed out") as raised:
+                await launch
+            detail = str(raised.value)
+            seconds = float(re.search(r"after ([0-9.]+)s;", detail)[1])
+            assert seconds >= startup_s
+            assert "stderr: fixture import still running <redacted> <redacted>" in detail
+            assert synthetic_secret not in detail
+            checkpoint = json.loads(path.read_text())
+            assert (checkpoint["admission_state"], checkpoint["input_id"]) == ("created", None)
+            state = daemon.sessions[checkpoint["opencode_session_id"]]
+            assert not state.environment
+            assert process.returncode == -9 and process.waited
+            assert json.loads((home / f"{checkpoint['opencode_session_id']}.jobs/closed.json").read_text()) == {"closed": True}
+        assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == int(admitted)
+
+
 def test_session_helper_preserves_factory_ownership_refusal(monkeypatch, capsys):
     from mimir_cultivate.worklink import daemon_sessions, worker_exec
     from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
@@ -788,6 +883,85 @@ async def test_setup_http_401_keeps_created_identity_and_is_not_provider_auth(tm
         assert outcome.error.type == "backend_error"
         assert not any(r[1].endswith("/prompt") for r in daemon.requests)
         assert await controller.cancel(timeout_s=5)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_observe_never_admitted_leaf_after_grace(tmp_path, monkeypatch, cleanup_clock, legacy):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        async def timeout(*args):
+            raise TimeoutError("startup exceeded its deadline")
+
+        path = tmp_path / "controller.json"
+        monkeypatch.setattr(client, "set_environment", timeout)
+        with pytest.raises(TimeoutError, match="startup"):
+            await SessionController.create(
+                client, path, request=SessionRequest(
+                    "leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",),
+                ), issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+                environment={}, timeout_s=5400,
+            )
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        assert controller.record.admission_state == "created"
+        if legacy:
+            payload = json.loads(path.read_text())
+            del payload["created_at_ms"]
+            path.write_text(json.dumps(payload))
+            controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - 1 if not legacy else 0)
+        assert (await controller.observe()).execution_state == "pending"
+        cleanup_clock.jump(1 if not legacy else SESSION_ADMISSION_GRACE_MS / 1000)
+        # Each observation helper reopens the checkpoint.
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        requests_before = len(daemon.requests)
+        outcome = await controller.observe()
+        assert outcome.execution_state == "not_admitted"
+        assert outcome.error.type == "session_not_admitted"
+        assert "never admitted after 180.000s" in outcome.error.message
+        assert all(witness in outcome.error.message for witness in (
+            "admission_state=created", "execution_state=pending", "last_seq=0", "input_id=None",
+        ))
+        assert len(daemon.requests) == requests_before
+        assert not any(route.endswith("/prompt") for _, route, _, _ in daemon.requests)
+
+
+@pytest.mark.parametrize("case", ["admitted", "dispatching", "spawn", "stopped", "incomplete"])
+async def test_observe_grace_only_applies_to_fresh_pending_leaves(tmp_path, case):
+    import uuid
+
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        session = await client.create_session(directory=str(tmp_path), model={"providerID": "openai", "id": "fixture"},
+                                              permissions=[])
+        sid = session["data"]["id"]
+        now = int(time.time() * 1000)
+        controller = SessionController(client, tmp_path / "controller.json", ControllerRecord(
+            1, str(uuid.uuid4()), 2125, 1, "spawn" if case == "spawn" else "leaf", sid, "generation",
+            str(tmp_path), tmp_path.stat().st_dev, tmp_path.stat().st_ino, 0, 0, [],
+            "msg_queued" if case == "admitted" else None,
+            case if case in {"admitted", "dispatching"} else "created",
+            "incomplete" if case == "incomplete" else "pending",
+            case == "stopped", "verified" if case == "stopped" else "none", now + 60_000,
+            created_at_ms=now - SESSION_ADMISSION_GRACE_MS,
+        ))
+        assert (await controller.observe()).execution_state != "not_admitted"
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"created_at_ms": True}, "creation time"),
+    ({"created_at_ms": 0}, "creation time"),
+    ({"admission_state": "created"}, "inconsistent session controller state"),
+])
+async def test_invalid_admission_checkpoint_refuses_observation(tmp_path, changes, reason):
+    from dataclasses import replace
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        with pytest.raises(ValueError, match=reason):
+            replace(controller.record, **changes).validate()
 
 
 async def test_generation_and_inode_binding(tmp_path):
@@ -1565,8 +1739,14 @@ async def test_setup_cannot_post_after_persisted_deadline(tmp_path, monkeypatch)
         clock[0] += 61
         release.set()
         # Hang guard, not a latency budget; the owned clock enforces the deadline.
-        controller = await asyncio.wait_for(task, 60)
+        with pytest.raises(TimeoutError, match="session deadline exceeded"):
+            await asyncio.wait_for(task, 60)
         assert not any(r[1].endswith(("/prompt", "/command")) for r in daemon.requests)
+        controller = SessionController.recover(
+            client, tmp_path / "controller.json", generation="generation-1", checkout=tmp_path,
+        )
+        assert controller.record.admission_state == "created"
+        assert controller.record.input_id is None
         assert (await controller.observe()).error.type == "timeout"
 
 

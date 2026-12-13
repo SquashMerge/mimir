@@ -406,8 +406,9 @@ async def test_configured_request_timeout(fake_opencode_daemon, monkeypatch):
     monkeypatch.setattr(daemon, "_dispatch", stalled)
     try:
         async with OpenCodeDaemonClient(**daemon.connection, timeout=0.05) as client:
-            with pytest.raises(DaemonClientError, match="transport failure"):
+            with pytest.raises(DaemonClientError, match="transport failure") as failure:
                 await asyncio.wait_for(client.info(), 2)
+            assert failure.value.transport_timeout
         assert entered.is_set()
     finally:
         release.set()

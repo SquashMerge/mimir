@@ -29,23 +29,28 @@ _CAUSAL_FAILURE = re.compile(
 
 
 def classify_cancelled_run(run: dict, runs: list[dict]) -> str:
-    """Classify replacement metadata, not the unknowable cause of cancellation."""
+    """Classify a cancellation using same-head replacement metadata."""
+    return cancellation_replacement(run, runs)[0]
+
+
+def cancellation_replacement(run: dict, runs: list[dict]) -> tuple[str, dict | None]:
+    """Return the existing same-head classification and the row supporting it."""
     run_id = run.get("id", run.get("databaseId"))
     head = run.get("head_sha", run.get("headSha"))
     workflow = run.get("workflow_id", run.get("workflowDatabaseId"))
     if type(run_id) is not int or run_id <= 0 or not head:
-        return "UNKNOWN"
-    overtaken = False
+        return "UNKNOWN", None
+    overtaken = None
     for other in runs:
         other_id = other.get("id", other.get("databaseId"))
         if (type(other_id) is not int or other_id <= run_id
                 or other.get("head_sha", other.get("headSha")) != head):
             continue
         if workflow and other.get("workflow_id", other.get("workflowDatabaseId")) == workflow:
-            return "SUPERSEDED"
+            return "SUPERSEDED", other
         if other.get("status") == "completed" and other.get("conclusion") == "success":
-            overtaken = True
-    return "OVERTAKEN_BY_SUCCESS" if overtaken else "UNKNOWN"
+            overtaken = other
+    return ("OVERTAKEN_BY_SUCCESS", overtaken) if overtaken is not None else ("UNKNOWN", None)
 
 
 def _clean_chunks(output, *, offset: int = 0):
