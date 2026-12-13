@@ -258,6 +258,8 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
     ("test_containment_unavailable", False, "publish"),
     ("tests_failed", False, "repair"),
     ("tests_failed", True, "repair"),
+    ("test_killed", True, "diagnose_signal"),
+    ("test_selector_matched_nothing", True, "correct_selectors"),
     ("test_timeout", True, "retry"),
     ("test_snapshot_unavailable", True, "snapshot_retry"),
     ("test_containment_unavailable", True, "infrastructure_hold"),
@@ -269,28 +271,33 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
 async def test_remediation_publication_decision_table(monkeypatch, code, scoped, decision):
     from mimir_cultivate import repository as repo_module
 
-    result_codes = {
-        "tests_passed", "tests_failed", "test_timeout",
-        "test_output_overflow", "tests_failed_output_overflow",
+    result_exit_codes = {
+        "tests_passed": 0,
+        "tests_failed": 1,
+        "test_timeout": None,
+        "test_output_overflow": 0,
+        "tests_failed_output_overflow": 1,
+        "test_killed": -signal.SIGKILL,
+        "test_selector_matched_nothing": 5,
     }
+    killed_hint = "Check if memory pressure killed the runner or this repair caused the signal."
 
     async def execute(self, selectors, *, suite):
         assert bool(selectors) is scoped
-        if code not in result_codes:
+        if code not in result_exit_codes:
             raise ProjectTestRefusal(code, "unavailable", execution_started=False)
         return ProjectTestResult(
-            code == "tests_passed", code,
-            None if code == "test_timeout" else (
-                0 if code in {"tests_passed", "test_output_overflow"} else 1
-            ),
+            code == "tests_passed", code, result_exit_codes[code],
             stdout="1 failed, 2 passed\nFAILED tests/test_fix.py::test_fix"
             if code == "tests_failed" else "",
+            signal="SIGKILL" if code == "test_killed" else None,
+            hint=killed_hint if code == "test_killed" else "",
         )
 
     monkeypatch.setattr(repo_module, "_state", lambda *args: object())
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", execute)
     selectors = ("tests/test_fix.py",) if scoped else ()
-    if code not in result_codes:
+    if code not in result_exit_codes:
         with pytest.raises(ToolException) as error:
             await repo_module.repo_test.coroutine("owner/repo", 42, selectors)
         guidance = str(error.value).split("\n", 1)[1]
@@ -339,6 +346,14 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
             assert "retain the repair and report unfinished work: the retained commit or draft" in guidance
             if not scoped:
                 assert "Resolve observed full-suite test failures before pushing" in guidance
+    elif decision == "diagnose_signal":
+        assert guidance.startswith(killed_hint)
+        assert (
+            "If your changed code or tests caused the failure, fix it, re-run the same focused tests, "
+            "and continue to authorized publication once the required tests pass"
+        ) in guidance
+    elif decision == "correct_selectors":
+        assert guidance == "No tests matched. Correct the selectors and re-run the focused tests."
     elif decision == "eligible":
         assert "Scoped tests must pass before pushing" in guidance
     else:
