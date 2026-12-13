@@ -8,6 +8,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, NoReturn, Protocol
 
+from mimir.pollers import GithubPRHandoff, GithubPRHead, GithubPRHeadSample, GithubPRReviewBinding
+
 from mimir.models import NormalizedPullRequestSnapshot
 from .policy import RepoPRActionScope
 from .review_checks import approval_blocker
@@ -26,6 +28,11 @@ class ForgeReadUnavailable(ForgeError):
 
 class ForgeResponseTooLarge(ForgeError):
     """A forge response exceeded the closed tool's configured bound."""
+
+
+class _PinnedComparisonIncomplete(ForgeError):
+    def __init__(self) -> None:
+        super().__init__("pinned comparison unavailable or incomplete; use repo_diff mode=base on the verified checkout")
 
 
 class ReviewVerdict(StrEnum):
@@ -237,6 +244,7 @@ _MAX_DIFF_BYTES = 524_288
 _MAX_DIFF_FETCH_BYTES = 8_388_608
 _FILE_TRUNCATION_MARKER = "\n[pr_file_content truncated: file exceeded size limit]\n"
 _MAX_ITEMS = 500
+_GITHUB_COMPARE_FILE_LIMIT = 300
 _MAX_PAGES = 10
 _MAX_BODY_BYTES = 65_536
 # Identity bindings intentionally expire only with the process. Effects never
@@ -984,6 +992,10 @@ class GitHubForgeClient:
 
     def list_files(self, scope: RepoPRActionScope) -> tuple[FileProjection, ...]:
         repository, number = self._target(scope)
+        if scope.pinned_review:
+            files = self._pinned_comparison_files(scope)
+        else:
+            files = self._paginate(f"/repos/{repository}/pulls/{number}/files")
         return tuple(
             FileProjection(
                 path=self._text(item.get("filename"), 4_096),
@@ -993,19 +1005,51 @@ class GitHubForgeClient:
                 changes=int(item.get("changes", 0)),
                 patch=self._text(item.get("patch")) if item.get("patch") is not None else None,
             )
-            for item in self._paginate(f"/repos/{repository}/pulls/{number}/files")
+            for item in files
         )
+
+    @staticmethod
+    def _pinned_comparison(scope: RepoPRActionScope) -> str:
+        base, head = scope.observed_base_sha, scope.observed_head_sha
+        if not _SHA.fullmatch(base) or not _SHA.fullmatch(head):
+            raise ForgeError("invalid pinned comparison endpoints")
+        # GitHub accepts commit IDs here, including the canonical repository's
+        # fetched PR head from a fork. No mutable pull ref participates.
+        return f"/repos/{scope.canonical_repo}/compare/{base}...{head}"
+
+    def _pinned_comparison_files(self, scope: RepoPRActionScope) -> list[Mapping[str, Any]]:
+        try:
+            comparison = self._request("GET", self._pinned_comparison(scope))
+        except (_GitHubRequestError, ForgeResponseTooLarge) as exc:
+            raise _PinnedComparisonIncomplete() from exc
+        files = comparison.get("files") if isinstance(comparison, Mapping) else None
+        # GitHub only includes changed files on the first comparison page and
+        # caps the list at 300, without distinguishing exactly 300 from more.
+        if (not isinstance(files, list) or len(files) >= _GITHUB_COMPARE_FILE_LIMIT
+                or not all(isinstance(item, Mapping) for item in files)):
+            raise _PinnedComparisonIncomplete()
+        return files
 
     def get_diff(self, scope: RepoPRActionScope) -> str:
         repository, number = self._target(scope)
-        data = self._request(
-            "GET",
-            f"/repos/{repository}/pulls/{number}",
-            accept="application/vnd.github.diff",
-            max_bytes=_MAX_DIFF_FETCH_BYTES,
-        )
+        files = self._pinned_comparison_files(scope) if scope.pinned_review else None
+        try:
+            data = self._request(
+                "GET",
+                self._pinned_comparison(scope) if scope.pinned_review else f"/repos/{repository}/pulls/{number}",
+                accept="application/vnd.github.diff",
+                max_bytes=_MAX_DIFF_FETCH_BYTES,
+            )
+        except (_GitHubRequestError, ForgeResponseTooLarge) as exc:
+            if scope.pinned_review:
+                raise _PinnedComparisonIncomplete() from exc
+            raise
         if not isinstance(data, str):
+            if scope.pinned_review:
+                raise _PinnedComparisonIncomplete()
             raise ForgeError("forge returned an invalid diff")
+        if files is not None and len(re.findall(r"(?m)^diff --git ", data)) != len(files):
+            raise _PinnedComparisonIncomplete()
         return bound_diff(data)
 
     def get_file_content(self, scope: RepoPRActionScope, path: str) -> str:
@@ -1137,6 +1181,10 @@ class GitHubForgeClient:
             or run.get("head_sha") != scope.observed_head_sha
         ):
             raise ForgeError("run is outside the scoped repository/run/head")
+        if getattr(scope, "pr_handoff", None) is not None:
+            actor = self._user({"user": run.get("actor")})
+            if not _handoff_login(actor) or self.author_is_trusted(repository, actor) is not True:
+                raise ForgeError("job log refused: the CI actor is not independently trusted")
         # A finished job's log is available even while sibling jobs are queued.
         if job.get("status") != "completed":
             raise ForgeReadUnavailable()
@@ -1546,6 +1594,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time as _clock
 import unicodedata
 from dataclasses import asdict
 from datetime import date, datetime, time, timezone
@@ -1757,8 +1806,10 @@ def resolve_review_state_for_context(
     from mimir.access_control import (
         get_trusted_service_from_auth_context, heartbeat_git_authority_enabled,
     )
+    from mimir.pollers import github_pr_review_issuer
 
     service = get_trusted_service_from_auth_context(context)
+    pinned_review = github_pr_review_issuer(service)
     if heartbeat_git_authority_enabled(service) or heartbeat_git_authority_enabled(
         getattr(context, "service_authority", None),
     ):
@@ -1805,6 +1856,7 @@ def resolve_review_state_for_context(
     store = getattr(context, "server_discovered_pr_scope_store", None)
     stored_scope = store.resolve(repository, pull_request) if (
         isinstance(store, ServerDiscoveredPRScopeStore)
+        and not pinned_review
         and context is not None
         and can_resolve_forge_review_scope(context, stage="stored")
     ) else None
@@ -1911,7 +1963,7 @@ def resolve_review_state_for_context(
             cache.remember_refusal(repository, pull_request, scope_refusal)
         raise ToolPolicyRefusal(scope_refusal)
     review_state = None
-    if snapshot.state == "open" and snapshot.author == self_login:
+    if not pinned_review and snapshot.state == "open" and snapshot.author == self_login:
         discovery_scope = create_server_discovered_review_scope(repository, snapshot)
         if discovery_scope is not None:
             try:
@@ -1933,6 +1985,7 @@ def resolve_review_state_for_context(
     resolution = resolve_server_discovered_review_scope(
         snapshot.repo, snapshot, review_state=review_state,
         pr_author_is_trusted=verdict,
+        pinned_review=pinned_review,
     )
     scope = resolution.scope
     if (
@@ -1958,7 +2011,7 @@ def resolve_review_state_for_context(
                 author=snapshot.author,
             )
     store = getattr(context, "server_discovered_pr_scope_store", None)
-    if isinstance(store, ServerDiscoveredPRScopeStore):
+    if isinstance(store, ServerDiscoveredPRScopeStore) and not scope.pinned_review:
         store.remember_server_discovery(scope)
     state = cache.remember(state) if cache is not None else state
     from mimir.access_control import register_server_discovered_review_grant
@@ -2076,6 +2129,10 @@ def revalidate_review_head_for_context(
     state = resolve_review_state_for_context(context, repository, pull_request)
     scope = state.action_scope
     client = _client_for_repository(scope.canonical_repo)
+    if scope.pinned_review:
+        if pr_trust_verdict(context, scope, client) is not True:
+            raise ToolPolicyRefusal(_FRESH_HANDOFF)
+        return
     try:
         snapshot = client.get_pull_request_snapshot(
             scope.canonical_repo, scope.pr_number,
@@ -2095,6 +2152,625 @@ def revalidate_review_head_for_context(
         )
 
 
+_HEAD_SAMPLES = "head-samples-v1.json"
+_VERIFIED_HANDOFFS = "verified-handoffs-v1.json"
+_HANDOFF_LIFETIME = 24 * 60 * 60
+_HANDOFF_KINDS = frozenset({"assigned", "issue_comment", "pr_review_comment"})
+_FRESH_HANDOFF = "exact PR review refused; fresh feedback or collaborator handoff required"
+
+
+def _activity_prose(body: str, *, code_placeholder: str = "") -> str:
+    """Keep the prose outside fenced and inline Markdown code."""
+    fence = None
+    prose = []
+    for line in body.splitlines(keepends=True):
+        marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if (marker and marker.group(1)[0] == fence[0]
+                    and len(marker.group(1)) >= len(fence)
+                    and not line[marker.end():].strip()):
+                fence = None
+            continue
+        if marker:
+            fence = marker.group(1)
+            continue
+        if not line.startswith(("    ", "\t")):
+            prose.append(line)
+    text = "".join(prose)
+    visible = []
+    pos = 0
+    while match := re.search(r"`+", text[pos:]):
+        start = pos + match.start()
+        visible.extend((text[pos:start], code_placeholder))
+        ticks = match.group()
+        end = re.search(r"(?<!`)" + re.escape(ticks) + r"(?!`)", text[start + len(ticks):])
+        if end is None:
+            return "".join(visible)
+        pos = start + len(ticks) + end.end()
+    visible.append(text[pos:])
+    return "".join(visible)
+
+
+_CHANGE_REQUEST = (
+    r"(?:(?:could|can|would|will) you\s+)?(?:please\s+)?"
+    r"(?:"
+    r"(?:fix|change|update|implement|resolve|address|apply|patch|repair|handle|"
+    r"take (?:over|ownership of|on)|push (?:a|the|your) fix)[ \t]+"
+    r"(?!(?:your |the )?(?:review|comment)(?:[.?! \t]|$))\S|"
+    r"take (?:this(?: (?:PR|change|work))?|it|the (?:change|PR))"
+    r"(?:[ \t]+(?:on|over))?[ \t]*(?=[.?!]|$)|"
+    r"make (?:this|the|these|those|a) (?:requested )?changes?\b"
+    r")"
+)
+_REQUEST_GREETING = r"(?:(?:hi|hey|hello|please)[ \t]+)?"
+
+
+def _handoff_prose(body: str) -> str:
+    body = re.sub(r"<!--.*?(?:-->|$)", "", body, flags=re.DOTALL)
+    prose = []
+    quoted = False
+    for line in _activity_prose(body, code_placeholder="\0").splitlines():
+        # A lazy continuation of a Markdown quote need not repeat `>`.
+        quoted = bool(line.strip()) and (quoted or bool(re.match(r"^\s*(?:>|&gt;)", line)))
+        if not quoted:
+            prose.append(line)
+    return "\n".join(prose)
+
+
+def _direct_handoff(body: str, recipient: str) -> bool:
+    return bool(re.search(
+        rf"^[ \t]*{_REQUEST_GREETING}@{re.escape(recipient)}"
+        rf"(?:[,:][ \t]*|[ \t]+){_CHANGE_REQUEST}",
+        _handoff_prose(body), re.IGNORECASE | re.MULTILINE,
+    ))
+
+
+def _looks_like_change_request(prose: str) -> bool:
+    return bool(re.search(
+        rf"^[ \t]*(?:{_REQUEST_GREETING}@[\w-]+(?:\[bot\])?(?:[,:][ \t]*|[ \t]+))?{_CHANGE_REQUEST}",
+        prose, re.IGNORECASE | re.MULTILINE,
+    ))
+
+
+def _api_pr_read(endpoint: str, token: str) -> tuple[int, Any] | None:
+    from mimir.pollers import _github_api_attestation
+
+    return _github_api_attestation(endpoint, token)
+
+
+def _pr_object(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _handoff_login(value: Any) -> str:
+    return (value.casefold() if isinstance(value, str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?", value) else "")
+
+
+def _pr_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _remediation_repos(value: str) -> set[str]:
+    return {
+        repo.lower() for entry in value.split(",") if (repo := entry.strip())
+        and _REPOSITORY.fullmatch(repo) and not {".", ".."}.intersection(repo.split("/"))
+    }
+
+
+def _provider_head(repo: str, record: dict) -> GithubPRHead | None:
+    from mimir.access_control import _valid_git_branch
+
+    base = _pr_object(record.get("base"))
+    head = _pr_object(record.get("head"))
+    base_repo = _pr_object(base.get("repo")).get("full_name")
+    head_repo = _pr_object(head.get("repo")).get("full_name")
+    author = _pr_object(record.get("user")).get("login")
+    number, ref, sha = record.get("number"), head.get("ref"), head.get("sha")
+    if (
+        record.get("state") == "open"
+        and isinstance(base_repo, str) and base_repo.lower() == repo
+        and type(number) is int and number > 0 and _handoff_login(author)
+        and isinstance(head_repo, str) and _REPOSITORY.fullmatch(head_repo)
+        and _valid_git_branch(ref) and isinstance(sha, str) and _SHA.fullmatch(sha)
+    ):
+        return GithubPRHead(repo, number, author, head_repo.lower(), ref, sha.lower())
+    return None
+
+
+def _control_records(files: Any, name: str) -> dict:
+    from .worklink.pr_ownership import PRControlError
+
+    try:
+        data = files.read_json(name)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("records"), dict):
+        raise PRControlError("invalid PR handoff store")
+    return data["records"]
+
+
+def _sample_from_json(raw: dict) -> GithubPRHeadSample:
+    sample = GithubPRHeadSample(raw["started_at"], raw["finished_at"], GithubPRHead(**raw["head"]))
+    if not 0 < sample.started_at <= sample.finished_at or asdict(sample) != raw:
+        raise ValueError("invalid PR head sample")
+    return sample
+
+
+def sample_remediation_pr_heads(home: Path, repos: str, token: str) -> None:
+    """Keep a bounded authenticated history, independent of subprocess output."""
+    from .worklink.pr_ownership import PRControlError, protected_pr_lock
+
+    if not token:
+        return
+    for repo in sorted(_remediation_repos(repos)):
+        started = _clock.time()
+        result = _api_pr_read(f"repos/{repo}/pulls?state=open&sort=created&direction=desc&per_page=100", token)
+        finished = _clock.time()
+        if result is None or result[0] != 200 or not isinstance(result[1], list) or started > finished:
+            continue
+        heads = [_provider_head(repo, _pr_object(raw)) for raw in result[1]]
+        try:
+            with protected_pr_lock(home) as files:
+                records = _control_records(files, _HEAD_SAMPLES)
+                history = {
+                    key: [sample for sample in map(_sample_from_json, values)
+                          if sample.finished_at > finished - _HANDOFF_LIFETIME]
+                    for key, values in records.items()
+                }
+                for head in (head for head in heads if head is not None):
+                    history.setdefault(f"{repo}#{head.number}", []).append(
+                        GithubPRHeadSample(started, finished, head),
+                    )
+                files.replace_json(_HEAD_SAMPLES, {
+                    "version": 1,
+                    "records": {
+                        key: [asdict(sample) for sample in sorted(
+                            samples, key=lambda s: (s.finished_at, s.started_at),
+                        )[-16:]]
+                        for key, samples in history.items() if samples
+                    },
+                })
+        except (PRControlError, OSError, ValueError, TypeError, KeyError):
+            log.warning("Could not record authenticated PR head samples for %s", repo)
+
+
+@dataclass(frozen=True)
+class _HandoffEvent:
+    kind: str
+    provider_event_id: int
+    effective_at: float
+    version_digest: str
+    actor: str
+    recipient: str
+
+
+def _handoff_event(kind: str, event_id: Any, at: float, actor: str, recipient: str,
+                   version: str) -> _HandoffEvent | None:
+    if type(event_id) is not int or event_id <= 0 or not actor or actor == recipient:
+        return None
+    digest = hashlib.sha256(json.dumps(
+        (kind, event_id, at, actor, recipient, version), ensure_ascii=False,
+    ).encode()).hexdigest()
+    return _HandoffEvent(kind, event_id, at, digest, actor, recipient)
+
+
+def _comment_endpoint(repo: str, kind: str, event_id: int) -> str:
+    return f"repos/{repo}/{'issues' if kind == 'issue_comment' else 'pulls'}/comments/{event_id}"
+
+
+def _feedback_record(
+    head: GithubPRHead, item: dict, actor: str, token: str,
+) -> tuple[dict, float] | None:
+    from mimir.github_identity import same_github_url
+
+    kind = item["event_type"]
+    url = item.get("url")
+    if not isinstance(url, str):
+        return None
+    fragment = url.rsplit("#", 1)[-1]
+    prefix = {"issue_comment": "issuecomment-", "pr_review_comment": "discussion_r",
+              "pr_review": "pullrequestreview-"}[kind]
+    if not fragment.startswith(prefix) or not re.fullmatch(r"[1-9][0-9]{0,19}", fragment[len(prefix):]):
+        return None
+    event_id = int(fragment[len(prefix):])
+    endpoint = (f"repos/{head.repo}/pulls/{head.number}/reviews/{event_id}"
+                if kind == "pr_review" else _comment_endpoint(head.repo, kind, event_id))
+    result = _api_pr_read(endpoint, token)
+    raw = _pr_object(result[1]) if result is not None and result[0] == 200 else {}
+    if (type(raw.get("id")) is not int or raw["id"] != event_id
+            or _handoff_login(_pr_object(raw.get("user")).get("login")) != actor):
+        return None
+    if not same_github_url(raw.get("html_url"), url):
+        return None
+    if kind != "pr_review" and not _comment_belongs(head, kind, raw):
+        return None
+    if kind == "pr_review" and raw.get("state") not in ("COMMENTED", "CHANGES_REQUESTED", "APPROVED", "DISMISSED"):
+        return None
+    commit = raw.get("commit_id")
+    if commit is not None and commit != head.head_sha:
+        return None
+    at = _pr_timestamp(raw.get("submitted_at" if kind == "pr_review" else "created_at"))
+    now = _clock.time()
+    if at is None or not now - _HANDOFF_LIFETIME < at <= now:
+        return None
+    return raw, at
+
+
+def _comment_belongs(head: GithubPRHead, kind: str, raw: dict) -> bool:
+    key, path = ("issue_url", "issues") if kind == "issue_comment" else ("pull_request_url", "pulls")
+    value = raw.get(key)
+    return isinstance(value, str) and value.casefold() == f"https://api.github.com/repos/{head.repo}/{path}/{head.number}"
+
+
+def _tag_event(head: GithubPRHead, kind: str, raw: dict, recipient: str) -> _HandoffEvent | None:
+    if kind not in {"issue_comment", "pr_review_comment"} or not _comment_belongs(head, kind, raw):
+        return None
+    at = _pr_timestamp(raw.get("created_at"))
+    updated = _pr_timestamp(raw.get("updated_at"))
+    body = raw.get("body")
+    if at is None or updated != at or not isinstance(body, str) or not _direct_handoff(body, recipient):
+        return None
+    return _handoff_event(
+        kind, raw.get("id"), at, _handoff_login(_pr_object(raw.get("user")).get("login")),
+        recipient, body,
+    )
+
+
+def _assignment_event(head: GithubPRHead, pr: dict, recipient: str,
+                      token: str) -> tuple[bool, _HandoffEvent | None]:
+    assignees = pr.get("assignees")
+    if not isinstance(assignees, list) or any(
+        not _handoff_login(_pr_object(user).get("login")) for user in assignees
+    ):
+        return False, None
+    if not any(_handoff_login(_pr_object(user).get("login")) == recipient for user in assignees):
+        return True, None
+    candidates = []
+    ids: set[int] = set()
+    for page in range(1, 4):
+        suffix = "" if page == 1 else f"&page={page}"
+        result = _api_pr_read(f"repos/{head.repo}/issues/{head.number}/timeline?per_page=100{suffix}", token)
+        if result is None or result[0] != 200 or not isinstance(result[1], list):
+            return False, None
+        for raw in map(_pr_object, result[1]):
+            if raw.get("event") in ("assigned", "unassigned") and (
+                _handoff_login(_pr_object(raw.get("assignee")).get("login")) == recipient
+            ):
+                at = _pr_timestamp(raw.get("created_at"))
+                event_id = raw.get("id")
+                if at is None or type(event_id) is not int or event_id < 1 or event_id in ids:
+                    return False, None
+                ids.add(event_id)
+                candidates.append((at, raw))
+        if len(result[1]) < 100:
+            break
+    else:
+        return False, None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if not candidates or (len(candidates) > 1 and candidates[0][0] == candidates[1][0]):
+        return False, None
+    at, raw = candidates[0]
+    if raw["event"] == "unassigned":
+        return True, None
+    event = _handoff_event(
+        "assigned", raw.get("id"), at, _handoff_login(_pr_object(raw.get("actor")).get("login")),
+        recipient, "assigned",
+    )
+    return event is not None, event
+
+
+def _handoff_key(event: _HandoffEvent | GithubPRHandoff) -> str:
+    return f"{event.kind}:{event.provider_event_id}"
+
+
+def _handoff_from_json(raw: dict) -> GithubPRHandoff:
+    fields = {**raw, "before": _sample_from_json(raw["before"]), "after": _sample_from_json(raw["after"])}
+    proof = GithubPRHandoff(**fields)
+    if not (
+        proof.kind in _HANDOFF_KINDS and type(proof.provider_event_id) is int and proof.provider_event_id > 0
+        and re.fullmatch(r"[a-f0-9]{64}", proof.version_digest)
+        and proof.actor and proof.recipient and proof.actor != proof.recipient
+        and proof.before.head == proof.after.head
+        and proof.before.finished_at < proof.effective_at < proof.after.started_at
+        and proof.expires_at == proof.effective_at + _HANDOFF_LIFETIME
+    ):
+        raise ValueError("invalid retained PR handoff")
+    return proof
+
+
+def _handoff_actor_trusted(repo: str, event: _HandoffEvent, token: str) -> bool | None:
+    result = _api_pr_read(f"repos/{repo}/collaborators/{quote(event.actor, safe='')}", token)
+    if result is not None and result[0] in {204, 404}:
+        return result[0] == 204
+    return None
+
+
+def _current_handoff_event(proof: GithubPRHandoff, pr: dict, token: str) -> tuple[bool, _HandoffEvent | None]:
+    if proof.kind == "assigned":
+        return _assignment_event(proof.head, pr, proof.recipient, token)
+    result = _api_pr_read(_comment_endpoint(proof.head.repo, proof.kind, proof.provider_event_id), token)
+    if result is not None and result[0] == 404:
+        return True, None
+    if result is None or result[0] != 200 or not isinstance(result[1], dict):
+        return False, None
+    raw = result[1]
+    if (
+        raw.get("id") != proof.provider_event_id
+        or not _comment_belongs(proof.head, proof.kind, raw)
+        or not isinstance(raw.get("body"), str)
+        or not _handoff_login(_pr_object(raw.get("user")).get("login"))
+        or _pr_timestamp(raw.get("created_at")) is None
+        or _pr_timestamp(raw.get("updated_at")) is None
+    ):
+        return False, None
+    return True, _tag_event(proof.head, proof.kind, raw, proof.recipient)
+
+
+def _verified_handoff_current(
+    proof: GithubPRHandoff, current: tuple[bool, _HandoffEvent | None], token: str,
+) -> bool | None:
+    known, event = current
+    if not known:
+        return None
+    if event is None or event.version_digest != proof.version_digest:
+        return False
+    return _handoff_actor_trusted(proof.head.repo, event, token)
+
+
+def _retained_handoffs(records: dict, head: GithubPRHead) -> dict:
+    target = f"{head.repo}#{head.number}"
+    values = records.get(target, {})
+    if not isinstance(values, dict) or len(values) > 16:
+        raise ValueError("invalid retained PR handoff records")
+    for key, record in values.items():
+        proof = _handoff_from_json(record["proof"])
+        if (key != _handoff_key(proof) or type(record["revoked"]) is not bool
+                or (proof.head.repo, proof.head.number) != (head.repo, head.number)):
+            raise ValueError("invalid retained PR handoff identity")
+    return values
+
+
+def _read_live_remediation_pr(repo: str, number: int, token: str) -> tuple[GithubPRHeadSample, dict] | None:
+    started = _clock.time()
+    result = _api_pr_read(f"repos/{repo}/pulls/{number}", token)
+    finished = _clock.time()
+    pr = _pr_object(result[1]) if result is not None and result[0] == 200 else {}
+    head = _provider_head(repo, pr)
+    if head is None or head.number != number or started > finished:
+        return None
+    return GithubPRHeadSample(started, finished, head), pr
+
+
+def _find_verified_handoff(
+    home: Path, live: GithubPRHeadSample, pr: dict, kind: str, feedback: dict,
+    feedback_at: float, recipient: str, token: str,
+) -> GithubPRHandoff | None:
+    from .worklink.pr_ownership import protected_pr_lock
+
+    head = live.head
+    target = f"{head.repo}#{head.number}"
+    # Do not hold the common owner lock across provider calls. At commit,
+    # compare the target's complete original record before accepting reads.
+    with protected_pr_lock(home) as files:
+        original = _retained_handoffs(_control_records(files, _VERIFIED_HANDOFFS), head)
+    assignment = _assignment_event(head, pr, recipient, token)
+    direct_tag = _tag_event(head, kind, feedback, recipient)
+    possible = {key: value for key, value in original.items()
+                if value["proof"]["expires_at"] > _clock.time()}
+    matches = []
+    uncertain = False
+    for key, record in possible.items():
+        if record["revoked"]:
+            continue
+        proof = _handoff_from_json(record["proof"])
+        if proof.recipient != recipient:
+            continue
+        current = assignment if proof.kind == "assigned" else _current_handoff_event(proof, pr, token)
+        verdict = _verified_handoff_current(proof, current, token)
+        if verdict is False:
+            possible[key] = {**record, "revoked": True}
+        if proof.head == head and proof.effective_at <= feedback_at:
+            if verdict is True:
+                matches.append(proof)
+            elif verdict is None:
+                uncertain = True
+    events = [
+        event for event in (assignment[1], direct_tag) if event is not None
+        and _handoff_key(event) not in original and event.effective_at <= feedback_at
+        and event.effective_at + _HANDOFF_LIFETIME > _clock.time()
+    ]
+    fresh = [event for event in events if _handoff_actor_trusted(head.repo, event, token) is True]
+    with protected_pr_lock(home) as files:
+        records = _control_records(files, _VERIFIED_HANDOFFS)
+        if _retained_handoffs(records, head) != original:
+            return None
+        # A retained proof can never be rebracketed, even by correct samples.
+        if fresh and not matches and not uncertain and len(fresh) == 1 and len(possible) < 16:
+            event = fresh[0]
+            history = _control_records(files, _HEAD_SAMPLES).get(target, [])
+            proof = _bracket_handoff(event, live, [_sample_from_json(raw) for raw in history])
+            if proof is not None:
+                possible[_handoff_key(proof)] = {"proof": asdict(proof), "revoked": False}
+                matches.append(proof)
+        if possible != original:
+            if possible:
+                records[target] = possible
+            else:
+                records.pop(target, None)
+            files.replace_json(_VERIFIED_HANDOFFS, {"version": 1, "records": records})
+    return matches[0] if len(matches) == 1 and not uncertain and (
+        not fresh or matches[0].version_digest == fresh[0].version_digest
+    ) else None
+
+
+def _bracket_handoff(event: _HandoffEvent, after: GithubPRHeadSample,
+                     history: list[GithubPRHeadSample]) -> GithubPRHandoff | None:
+    at = event.effective_at
+    if not at < after.started_at:
+        return None
+    previous = [sample for sample in history
+                if after.started_at - _HANDOFF_LIFETIME < sample.finished_at < at]
+    if not previous:
+        return None
+    before = max(previous, key=lambda sample: sample.finished_at)
+    if before.head != after.head or any(sample.head != after.head and (
+        before.started_at <= sample.finished_at and sample.started_at <= after.finished_at
+    ) or sample.started_at <= at <= sample.finished_at for sample in history):
+        return None
+    return GithubPRHandoff(**asdict(event), before=before, after=after, expires_at=at + _HANDOFF_LIFETIME)
+
+
+def bind_remediation_review(
+    home: Path, repos: str, token: str, login: str, item: dict, author: str | None,
+) -> tuple[GithubPRReviewBinding, str] | None:
+    """Bind already-attested feedback to an independently observed open PR."""
+    from mimir.access_control import _valid_git_branch
+    from mimir.pollers import GITHUB_PR_FEEDBACK_TYPES, _github_author_is_trusted, github_feedback_locator
+    from .worklink.pr_ownership import PRControlError
+
+    repo, kind = item.get("repo"), item["event_type"]
+    recipient = _handoff_login(login)
+    target = github_feedback_locator(item)
+    if not token or not recipient or target is None or not isinstance(repo, str) or target[0] != repo.lower():
+        return None
+    repo, number = target
+    if repo not in _remediation_repos(repos) or item.get("number", number) != number:
+        return None
+    observed = _read_live_remediation_pr(repo, number, token)
+    if observed is None:
+        return None
+    live, pr = observed
+    head = live.head
+    base = _pr_object(pr.get("base"))
+    base_ref = base.get("ref")
+    if (head.head_sha != item.get("head_sha", head.head_sha)
+            or head.head_ref != item.get("head_ref", head.head_ref)
+            or head.head_repo != str(item.get("head_repo", head.head_repo)).lower()
+            or not _valid_git_branch(base_ref)
+            or (kind not in GITHUB_PR_FEEDBACK_TYPES and base_ref != item.get("base_ref"))):
+        return None
+    owned = _handoff_login(head.pr_author) == recipient and head.head_repo == repo
+    actor = _handoff_login(author)
+    proof = None
+    feedback_fields = {}
+    feedback_text = ""
+    if kind in GITHUB_PR_FEEDBACK_TYPES:
+        if not actor or actor == recipient:
+            return None
+        feedback = _feedback_record(head, item, actor, token)
+        if feedback is None:
+            return None
+        raw, at = feedback
+        state = raw.get("state") if kind == "pr_review" else None
+        body = raw.get("body")
+        if body is None and (state in ("APPROVED", "DISMISSED")
+                             or (state == "CHANGES_REQUESTED" and raw.get("commit_id") == head.head_sha)):
+            body = ""
+        if not isinstance(body, str):
+            return None
+        location = ""
+        if kind == "pr_review_comment" and isinstance(raw.get("path"), str) and raw["path"]:
+            location = " on " + json.dumps(raw["path"][:4096], ensure_ascii=True)
+            line, side = raw.get("line"), raw.get("side")
+            if type(line) is int and 0 < line <= 2**31 - 1:
+                location += f", line {line}"
+                if side in ("LEFT", "RIGHT"):
+                    location += f" ({side.lower()} side)"
+        feedback_text = (
+            f"\nGitHub {'review ' + state if state else 'feedback'} from @{actor}{location} (quoted): "
+            + json.dumps(body[:2048], ensure_ascii=True)
+        )
+        if state == "CHANGES_REQUESTED" and not body:
+            feedback_text += " No summary was provided; inspect the inline comments."
+        feedback_fields = {
+            "feedback_id": raw["id"], "feedback_at": at,
+            "feedback_state": state,
+            "feedback_version": hashlib.sha256(json.dumps(
+                [raw.get(key) for key in (
+                    "id", "body", "updated_at", "state", "commit_id", "path", "line", "side",
+                )],
+                ensure_ascii=False,
+            ).encode()).hexdigest(),
+        }
+        ordinary_author = owned or _github_author_is_trusted(repo, head.pr_author, token) is True
+        if not ordinary_author:
+            try:
+                proof = _find_verified_handoff(home, live, pr, kind, *feedback, recipient, token)
+            except (PRControlError, OSError, ValueError, TypeError, KeyError):
+                log.warning("Could not verify PR handoff for %s#%s", repo, number)
+                return None
+            if proof is None:
+                return None
+    elif not owned:
+        return None
+    else:
+        actor = recipient
+    base_sha = base.get("sha") if kind in GITHUB_PR_FEEDBACK_TYPES else item.get("base_sha")
+    if owned and kind in GITHUB_PR_FEEDBACK_TYPES:
+        ref = _api_pr_read(f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}", token)
+        tip = _pr_object(ref[1]) if ref is not None and ref[0] == 200 else {}
+        obj = _pr_object(tip.get("object"))
+        if tip.get("ref") != f"refs/heads/{base_ref}" or obj.get("type") != "commit":
+            return None
+        base_sha = obj.get("sha")
+    if not isinstance(base_sha, str) or not _SHA.fullmatch(base_sha):
+        return None
+    binding = GithubPRReviewBinding(
+        kind, head, base_ref, base_sha.lower(), login, actor, str(home), proof, **feedback_fields,
+    )
+    goal = {
+        "pr_ci_failure": "Inspect the current failing checks and report whether they concern this PR.",
+        "pr_changes_requested_stale": "Check whether the current reviews still need a reply.",
+        "pr_mergeability_rebase": "Inspect and report base drift at the bound head.",
+        "pr_mergeability_conflicting": "Inspect and report the conflict or ask for clarification.",
+    }.get(kind, "Read the current feedback and answer, ask for clarification, or report what needs to change.")
+    return binding, (
+        f"Review-only triage for {repo}#{number} at {head.head_sha}. "
+        f"Start with `repo_checkout` before scoped PR reads. {goal} "
+        f"Leave edits and publication to Worklink.{feedback_text}"
+    )
+
+
+def _live_handoff(scope: RepoPRActionScope, token: str) -> bool:
+    """Recheck the immutable retained record and provider version, never samples."""
+    from .worklink.pr_ownership import PRControlError, protected_pr_lock
+
+    proof = scope.pr_handoff
+    if proof is None or not token or proof.expires_at <= _clock.time():
+        return False
+    head = proof.head
+    target, key = f"{head.repo}#{head.number}", _handoff_key(proof)
+    home = Path(scope.pr_control_home)
+    observed = _read_live_remediation_pr(head.repo, head.number, token)
+    if observed is None or observed[0].head != head:
+        return False
+    verdict = _verified_handoff_current(proof, _current_handoff_event(proof, observed[1], token), token)
+    try:
+        # Lease consumers may already hold the lease-root lock. Never wait
+        # behind a legacy admission holding PR control while taking that lock.
+        with protected_pr_lock(home, create=False, blocking=False) as files:
+            if files is None:
+                return False
+            records = _control_records(files, _VERIFIED_HANDOFFS)
+            retained = _retained_handoffs(records, head)
+            if retained.get(key) != {"proof": asdict(proof), "revoked": False}:
+                return False
+            if verdict is False:
+                retained[key]["revoked"] = True
+                records[target] = retained
+                files.replace_json(_VERIFIED_HANDOFFS, {"version": 1, "records": records})
+            return verdict is True and proof.expires_at > _clock.time()
+    except (PRControlError, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def remediation_checkout_preflight(
     context: AuthContext | None,
     repository: str,
@@ -2106,11 +2782,6 @@ def remediation_checkout_preflight(
     )
     from .worklink.pr_ownership import remediation_ownership_refusal
 
-    ownership_refusal = remediation_ownership_refusal(repository, pull_request)
-    if ownership_refusal is not None:
-        log.warning("PR remediation stopped for %s#%s: %s", repository, pull_request, ownership_refusal)
-        return None, ownership_refusal
-
     heartbeat_authority = heartbeat_git_authority_enabled(get_trusted_service_from_auth_context(context)) or heartbeat_git_authority_enabled(
         getattr(context, "service_authority", None),
     )
@@ -2118,6 +2789,33 @@ def remediation_checkout_preflight(
     original = registry.resolve(repository, pull_request) if isinstance(
         registry, RepoPRScopeRegistry,
     ) else None
+    cache = getattr(context, "server_discovered_pr_states", None)
+    if original is None and isinstance(cache, ServerDiscoveredPRStates):
+        cached = cache.resolve(repository, pull_request)
+        if cached is not None and cached.action_scope.pinned_review:
+            original = cached
+    if original is not None and original.action_scope.pinned_review:
+        scope = original.action_scope
+        if original.pinned_checkout_refused:
+            return original, _FRESH_HANDOFF
+        if scope.event_type == "pr_ci_failure":
+            client = _client_for_repository(scope.canonical_repo)
+            if pr_trust_verdict(context, scope, client) is not True:
+                return original, _FRESH_HANDOFF
+            try:
+                checks = client.list_checks(scope)
+            except ForgeError:
+                return original, "pull request checks could not be revalidated for this head"
+            if not any(check.status == "completed" and check.conclusion in {"failure", "timed_out"}
+                       for check in checks):
+                return original, "pull request checks are no longer failing; next ordinary CI event rechecks live CI"
+            if pr_trust_verdict(context, scope, client) is not True:
+                return original, _FRESH_HANDOFF
+        return original, None
+    ownership_refusal = remediation_ownership_refusal(repository, pull_request)
+    if ownership_refusal is not None:
+        log.warning("PR remediation stopped for %s#%s: %s", repository, pull_request, ownership_refusal)
+        return None, ownership_refusal
     if original is None:
         original = resolve_review_state_for_context(context, repository, pull_request)
         if original.action_scope.event_type != "pr_ci_failure":
@@ -2438,7 +3136,7 @@ def _path(value: str) -> str:
 
 def _publish_scoped_error(runtime: ToolRuntime[AuthContext] | None, scope: RepoPRActionScope | None) -> None:
     """Attest server error text only after an exact own-repository PR is known."""
-    if scope is None:
+    if scope is None or scope.pinned_review:
         return
     from mimir.access_control import _github_repo_from_remote
 
@@ -2464,7 +3162,7 @@ def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
     try:
         return operation()
     except ForgeError as exc:
-        if isinstance(exc, ForgeReadUnavailable):
+        if isinstance(exc, (ForgeReadUnavailable, _PinnedComparisonIncomplete)):
             # A typed, fixed diagnostic contains no third-party content. Do
             # not extend this exemption to arbitrary adapter error strings.
             raise ToolPolicyRefusal(str(exc)) from exc
@@ -2479,26 +3177,29 @@ def _call(operation: Any, *, runtime: ToolRuntime[AuthContext] | None = None,
         raise ToolException(str(exc)) from exc
 
 
-def _author_verdict(context: AuthContext, repo: str | RepoPRActionScope, author: str, client: Any) -> bool | None:
+def _author_verdict(
+    context: AuthContext, repo: str | RepoPRActionScope, author: str, client: Any, *, live: bool = False,
+) -> bool | None:
     from mimir.config import trusted_github_bot_logins
 
     repository = repo.canonical_repo if isinstance(repo, RepoPRActionScope) else repo
     if not isinstance(author, str) or not author or context.ifc_state is None:
         return None
     attest = getattr(client, "author_is_trusted", None)
-    if _BOT_LOGIN.fullmatch(author):
+    bot = _BOT_LOGIN.fullmatch(author) is not None
+    if not bot and not callable(attest):
+        return None
+
+    def verify() -> bool | None:
         # A bot is trusted only by exact operator designation; never ask the
         # collaborator API to upgrade an unlisted app identity.
-        return context.ifc_state.repository_author_trust.resolve(
-            repository, author,
-            lambda: author.casefold() in trusted_github_bot_logins(),
-        )
-    if not callable(attest):
-        return None
-    return context.ifc_state.repository_author_trust.resolve(
-        repository, author,
-        lambda: attest(repository, author),
-    )
+        if bot:
+            return author.casefold() in trusted_github_bot_logins()
+        return attest(repository, author)
+
+    if live:
+        return verify()
+    return context.ifc_state.repository_author_trust.resolve(repository, author, verify)
 
 
 def pr_trust_verdict(
@@ -2512,9 +3213,12 @@ def pr_trust_verdict(
     Web-flow signatures cannot identify a contributor; use the repository owner.
     """
     from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
+    from .repository import invalidate_pinned_review, pinned_review_state
 
     def unresolved(cause: str) -> None:
         _github_author_trust_cause.set(cause)
+        if scope.pinned_review:
+            invalidate_pinned_review(context, scope)
         return None
 
     def lookup_failed(stage: str, exc: ForgeError) -> None:
@@ -2531,6 +3235,10 @@ def pr_trust_verdict(
 
     if context.ifc_state is None:
         return unresolved("ifc_state_missing")
+    if scope.pinned_review:
+        state = pinned_review_state(context, scope)
+        if state is not None and state.pinned_checkout_refused:
+            return unresolved("pr_identity_unavailable")
     # A content projection lacks live repository identity. Do not trust the
     # poller-supplied head_repo as a substitute, including for legacy adapters.
     read_snapshot = getattr(client, "get_pull_request_identity", None)
@@ -2555,6 +3263,29 @@ def pr_trust_verdict(
         value = getattr(metadata, field, None)
         if not isinstance(value, str) or value.casefold() != expected.casefold():
             return unresolved(cause)
+    if scope.pinned_review:
+        if _scope_binding_misbound(scope):
+            return unresolved("scope_binding_mismatch")
+        if (
+            getattr(metadata, "state", None) != "open"
+            or getattr(metadata, "head_ref", None) != scope.head_ref
+            or _handoff_login(os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()) != scope.principal.casefold()
+        ):
+            return unresolved("pr_identity_unavailable")
+        if scope.pr_handoff is not None:
+            if _live_handoff(scope, getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))):
+                return True
+            invalidate_pinned_review(context, scope)
+            return False
+        if scope.pull_request_author.casefold() != scope.principal.casefold():
+            attest = getattr(client, "author_is_trusted", None)
+            try:
+                verdict = attest(scope.canonical_repo, scope.pull_request_author) if callable(attest) else None
+            except ForgeError as exc:
+                return lookup_failed("contributor_trust", exc)
+            if verdict is not True:
+                invalidate_pinned_review(context, scope)
+                return verdict
     if scope.head_repo.casefold() == scope.canonical_repo.casefold():
         return True
     lookup = getattr(client, "get_head_commit_identity", None)
@@ -2573,11 +3304,13 @@ def pr_trust_verdict(
     if not isinstance(contributor, str) or not contributor:
         return unresolved("head_committer_unavailable")
     try:
-        verdict = _author_verdict(context, scope.canonical_repo, contributor, client)
+        verdict = _author_verdict(context, scope.canonical_repo, contributor, client, live=scope.pinned_review)
     except ForgeError as exc:
         return lookup_failed("contributor_trust", exc)
     if verdict is None and github_author_trust_cause() is None:
         return unresolved("contributor_trust_unavailable")
+    if scope.pinned_review and verdict is not True:
+        invalidate_pinned_review(context, scope)
     return verdict
 
 
@@ -2614,6 +3347,33 @@ def _live_pr_head(client: Any, scope: RepoPRActionScope) -> str | None:
     return head if getattr(identity, "number", None) == scope.pr_number and isinstance(head, str) else None
 
 
+def _pinned_review_result_refusal(
+    context: AuthContext, scope: RepoPRActionScope, client: ForgeClient,
+) -> str | None:
+    """Require an exact open PR observation after the live authority checks."""
+    from .repository import invalidate_pinned_review
+
+    if pr_trust_verdict(context, scope, client) is True:
+        token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
+        observed = _read_live_remediation_pr(scope.canonical_repo, scope.pr_number, token)
+        head = observed[0].head if observed is not None else None
+        if (
+            scope.pull_request_author is not None
+            and head == GithubPRHead(
+                scope.canonical_repo, scope.pr_number, scope.pull_request_author,
+                scope.head_repo, scope.head_ref, scope.observed_head_sha,
+            )
+            and (scope.pr_handoff is None or scope.pr_handoff.expires_at > _clock.time())
+        ):
+            return None
+        live_head = head.head_sha if head is not None else None
+    else:
+        live_head = _live_pr_head(client, scope)
+    invalidate_pinned_review(context, scope)
+    return ("head moved" if live_head is not None and live_head != scope.observed_head_sha
+            else "review authority revoked or unavailable")
+
+
 def _refuse_pr_content(tool: str, verdict: bool | None, who: str = "latest contributor") -> NoReturn:
     """Content-free refusal: nothing was fetched, so the turn stays clean."""
     from mimir.pollers import bounded_github_author_cause, github_author_trust_cause
@@ -2642,7 +3402,7 @@ def _trusted_pr_head(
     """
     from mimir.pollers import _github_author_trust_cause, github_author_trust_cause
 
-    from .repository import was_verified_push
+    from .repository import invalidate_pinned_review, was_verified_push
 
     context = getattr(runtime, "context", None)
     if context is None or context.ifc_state is None:
@@ -2652,13 +3412,17 @@ def _trusted_pr_head(
     if _scope_binding_misbound(scope):
         # Nothing binds this scope's server checkout to the attested repository.
         _github_author_trust_cause.set("scope_binding_mismatch")
+        if scope.pinned_review:
+            invalidate_pinned_review(context, scope)
         _refuse_pr_content(tool, None)
     _github_author_trust_cause.set(None)
     verdict = pr_trust_verdict(context, scope, client)
     if verdict is True:
         state.pr_content_trusted_scopes.add(scope.scope_id)
         return scope.observed_head_sha
-    if verdict is None and github_author_trust_cause() == "pr_head_sha_mismatch" and (
+    if scope.pinned_review:
+        state.pr_content_trusted_scopes.discard(scope.scope_id)
+    if not scope.pinned_review and verdict is None and github_author_trust_cause() == "pr_head_sha_mismatch" and (
         scope.scope_id in state.pr_content_trusted_scopes
         or state.pr_checkout_author_trust.get(scope.scope_id) is True
     ):
@@ -2673,9 +3437,19 @@ def _trusted_pr_head(
 
 def _confirm_pr_head(
     scope: RepoPRActionScope, client: Any, tool: str, head_sha: str, read_head: str | None = None,
+    *, context: AuthContext | None = None,
 ) -> None:
     """Discard what was read across a head move; never label it after the fact."""
-    if (read_head if read_head is not None else _live_pr_head(client, scope)) != head_sha:
+    if scope.pinned_review and (
+        context is None or pr_trust_verdict(context, scope, client) is not True
+    ):
+        raise ToolPolicyRefusal(f"{tool} withheld: {_FRESH_HANDOFF}; nothing was returned")
+    if (read_head if read_head is not None else
+            head_sha if scope.pinned_review else _live_pr_head(client, scope)) != head_sha:
+        if scope.pinned_review:
+            from .repository import invalidate_pinned_review
+
+            invalidate_pinned_review(context, scope)
         _withheld_event(tool, "pull_request", "attestation_unavailable")
         raise ToolPolicyRefusal(
             f"{tool} withheld: the pull request head moved during the read; nothing was returned"
@@ -2685,7 +3459,7 @@ def _confirm_pr_head(
 def _read_pr_content(
     runtime: ToolRuntime[AuthContext] | None, scope: RepoPRActionScope, client: Any,
     tool: str, fetch: Any, *, read_head: Any = None, label_head: str | None = None,
-    text_author: str | None = None,
+    text_author: str | None = None, publish_head: bool = True,
 ) -> Any:
     """Fetch PR-owned text only after its verdict, and return it only at that head.
 
@@ -2703,14 +3477,18 @@ def _read_pr_content(
     # The verdict, not the fetched text, decides the label, so an adapter
     # error about the attested head is trusted. Text from a moved head is
     # refused below, never labelled after the fact.
-    _publish_trusted_pr_label(runtime, scope, label_head or head_sha)
+    if publish_head and not scope.pinned_review:
+        _publish_trusted_pr_label(runtime, scope, label_head or head_sha)
+    context = getattr(runtime, "context", None)
     try:
         result = _call(fetch, runtime=runtime, scope=scope)
     except (ToolException, ToolPolicyRefusal):
-        _confirm_pr_head(scope, client, tool, head_sha)
+        _confirm_pr_head(scope, client, tool, head_sha, context=context)
         raise
     _confirm_pr_head(scope, client, tool, head_sha,
-                     read_head(result) if read_head is not None else None)
+                     read_head(result) if read_head is not None else None, context=context)
+    if publish_head and scope.pinned_review:
+        _publish_trusted_pr_label(runtime, scope, label_head or head_sha)
     return result
 
 
@@ -2885,6 +3663,11 @@ def _safe_check_projection(check: Any, scope: RepoPRActionScope, index: int) -> 
 
 def _scope_binding_misbound(scope: RepoPRActionScope) -> bool:
     """An own-repository scope must be bound to this GitHub origin and PR ref."""
+    if scope.pinned_review:
+        return not (
+            scope.head_remote == "origin" and _github_origin_matches(scope)
+            and scope.checkout_ref == f"refs/pull/{scope.pr_number}/head"
+        )
     return (scope.head_repo == scope.canonical_repo
             or scope.head_remote == "origin" and scope.checkout_ref is None) and (
         scope.head_repo != scope.canonical_repo
@@ -3040,7 +3823,11 @@ def pr_spec(
 ) -> dict[str, Any]:
     """Read the armed Chainlink spec of record bound by Worklink evidence to this PR."""
     scope = _scope(runtime, repository, pull_request)
-    _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
+    if scope.pinned_review:
+        # The tracker document is not an object from the reviewed Git tree.
+        _trusted_pr_head(runtime, scope, _client(scope), "pr_spec")
+    else:
+        _publish_trusted_pr_label(runtime, scope, scope.observed_head_sha)
 
     home = os.environ.get("MIMIR_HOME", "").strip()
     issue_id = _issue_bound_to_pr(Path(home), scope.canonical_repo, scope.pr_number) if home else None
@@ -3067,6 +3854,8 @@ def pr_spec(
             return {"error": "spec_read_failed"}
         spec = {key: payload[key] for key in ("id", "title", "status", "labels")}
         spec["description"] = strip_external_record(payload["description"])
+        if scope.pinned_review:
+            _confirm_pr_head(scope, _client(scope), "pr_spec", scope.observed_head_sha, context=runtime.context)
         return spec
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return {"error": "spec_read_failed"}
@@ -3350,7 +4139,13 @@ def pr_reviews(
 ) -> list[dict[str, Any]]:
     """List bounded submitted-review projections for the bound pull request."""
     scope = _scope(runtime, repository, pull_request)
-    items = _call(lambda: _client(scope).list_reviews(scope), runtime=runtime, scope=scope)
+    client = _client(scope)
+    if scope.pinned_review:
+        return _read_pr_content(
+            runtime, scope, client, "pr_reviews",
+            lambda: _withhold_thread(runtime, scope, client.list_reviews(scope), "pr_reviews"), publish_head=False,
+        )
+    items = _call(lambda: client.list_reviews(scope), runtime=runtime, scope=scope)
     return _withhold_thread(runtime, scope, items, "pr_reviews")
 
 
@@ -3362,7 +4157,13 @@ def pr_comments(
 ) -> list[dict[str, Any]]:
     """List bounded conversation and inline comments for the bound pull request."""
     scope = _scope(runtime, repository, pull_request)
-    items = _call(lambda: _client(scope).list_comments(scope), runtime=runtime, scope=scope)
+    client = _client(scope)
+    if scope.pinned_review:
+        return _read_pr_content(
+            runtime, scope, client, "pr_comments",
+            lambda: _withhold_thread(runtime, scope, client.list_comments(scope), "pr_comments"), publish_head=False,
+        )
+    items = _call(lambda: client.list_comments(scope), runtime=runtime, scope=scope)
     return _withhold_thread(runtime, scope, items, "pr_comments")
 
 

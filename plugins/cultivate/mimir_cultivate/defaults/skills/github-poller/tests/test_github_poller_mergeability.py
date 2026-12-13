@@ -116,7 +116,7 @@ def events(monkeypatch):
 
 @pytest.mark.parametrize("base_ref", ["main", "feature/integration"])
 @pytest.mark.parametrize("protection", ["classic", "ruleset"])
-def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, events, base_ref, protection):
+def test_behind_clean_emits_exact_head_review(monkeypatch, events, base_ref, protection):
     _patch_api(monkeypatch, mergeable=True, behind=12, base_ref=base_ref, protection=protection)
 
     count, cursor = poller._check_own_mergeability(
@@ -136,17 +136,16 @@ def test_behind_clean_emits_scoped_merge_and_leased_push_work(monkeypatch, event
     assert event["base_ref"] == base_ref
     assert event["base_sha"] == BASE
     assert event["head_sha"] == HEAD
-    assert "repo_merge to merge the lease's declared base commit into the PR branch" in event["prompt"]
-    assert "never rebase or history rewriting" in event["prompt"]
-    assert "rebase onto" not in event["prompt"]
-    assert "repo_merge_abort" in event["prompt"]
-    assert "report the conflict on the PR" in event["prompt"]
-    assert "run the repository tests" in event["prompt"]
-    assert "then repo_push" in event["prompt"]
-    assert "retain its lease" in event["prompt"]
-    assert f"starting head {HEAD}" in event["prompt"]
-    assert "if the lease is stale, do not retry or overwrite the concurrent push" in event["prompt"]
-    assert "Do not merge the PR" in event["prompt"]
+    assert f"Inspect exact head {HEAD} and report the base drift" in event["prompt"]
+    _assert_review_prompt(event)
+
+
+def _assert_review_prompt(event):
+    prompt = event["prompt"]
+    assert f"Inspect exact head {event['head_sha']}" in prompt
+    for instruction in ("repo_merge", "repo_rebase", "repo_commit", "repo_push",
+                        "conflict_evidence", "retained unpublished", "merge the PR"):
+        assert instruction not in prompt
 
 
 @pytest.mark.parametrize("protection", [
@@ -244,7 +243,7 @@ def test_base_update_opt_in_from_repository_yaml(monkeypatch, tmp_path, events):
     assert event["event_type"] == "pr_mergeability_rebase"
 
 
-def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypatch, events):
+def test_conflict_emits_exact_head_report_or_ask(monkeypatch, events):
     _patch_api(monkeypatch, mergeable=False, behind=3)
 
     count, cursor = poller._check_own_mergeability(
@@ -256,20 +255,9 @@ def test_conflict_authorizes_resolution_suite_push_and_review_rerequest(monkeypa
     [event] = events
     assert event["event_type"] == "pr_mergeability_conflicting"
     assert BASE in event["prompt"]
-    assert "collect every path with repo_unmerged" in event["prompt"]
-    assert "base property, head property" in event["prompt"]
-    assert "repo_test with no selectors" in event["prompt"]
-    assert "repo_push" in event["prompt"]
-    assert "repo_merge" in event["prompt"]
-    assert "repo_commit" in event["prompt"]
-    assert "every configured leg of the default suite must pass at the merge commit" in event["prompt"]
-    assert "both full legs" not in event["prompt"]
-    assert "MIMIR_PLUGINS" not in event["prompt"]
-    assert "post a PR comment listing every" in event["prompt"]
-    assert "conflict_evidence" in event["prompt"]
-    assert "repo_rebase" not in event["prompt"]
-    assert "re-request review" in event["prompt"]
-    assert "do not merge" in event["prompt"]
+    assert f"Inspect exact head {HEAD} and ask" in event["prompt"]
+    assert "Report the conflict without changing the published head" in event["prompt"]
+    _assert_review_prompt(event)
 
 
 def _completed_turn(item, now, *, refusals=None):
@@ -332,7 +320,8 @@ def test_base_advance_reemits_one_fresh_bound_turn_on_next_tick(mergeability_tic
     assert retry["base_sha"] == NEXT_BASE
     for key in ("repo", "number", "event_type", "head_sha", "base_ref", "head_repo", "author"):
         assert retry[key] == original[key]
-    assert "retained unpublished merge candidate" in retry["prompt"]
+    assert "Inspect the published head against this turn's bound base" in retry["prompt"]
+    _assert_review_prompt(retry)
     # Neither the same tip nor a subsequent movement without a new refusal
     # consumes the same outcome again.
     assert tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, mergeable=mergeable) == []

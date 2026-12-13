@@ -1076,6 +1076,8 @@ def _repo_pr_scope_resolution(
     pr_state: object = None,
     pr_author_is_trusted: object = None,
     pr_author_trust_cause: object = None,
+    pinned_review: bool = False,
+    review_binding: Any = None,
 ) -> RepoPRScopeResolution:
     """Validate a PR snapshot, preserving whether state or configuration refused it."""
     self_login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
@@ -1112,6 +1114,24 @@ def _repo_pr_scope_resolution(
             "pr_mergeability_conflicting",
         }
     )
+    if pinned_review:
+        is_remediation = False
+    if review_binding is not None:
+        from .pollers import GithubPRHead, GithubPRReviewBinding
+
+        if (
+            type(review_binding) is not GithubPRReviewBinding or not pinned_review
+            or review_binding.recipient != self_login
+            or review_binding.event_type != event_type
+            or review_binding.head != GithubPRHead(repo, number, principal, head_repo, head_ref, head_sha)
+            or (review_binding.base_ref, review_binding.base_sha) != (base_ref, base_sha)
+            or (review_binding.handoff is not None and (
+                review_binding.handoff.head != review_binding.head
+                or review_binding.handoff.recipient != self_login.casefold()
+                or review_binding.handoff.expires_at <= time.time()
+            ))
+        ):
+            return RepoPRScopeResolution(refusal_reason="exact PR review binding is invalid or expired")
     if (
         not self_login
         or not isinstance(repo, str)
@@ -1146,7 +1166,8 @@ def _repo_pr_scope_resolution(
             )
         )
     root, origin = binding_resolution.binding
-    if principal != self_login and not own_conflict and pr_author_is_trusted is not True:
+    if (principal != self_login and not own_conflict and pr_author_is_trusted is not True
+            and review_binding is None):
         from .event_logger import log_event_sync
 
         reason = (
@@ -1207,6 +1228,11 @@ def _repo_pr_scope_resolution(
         checkout_ref=None if is_remediation else f"refs/pull/{number}/head",
         pull_request_author=pull_request_author if pull_request_author is not None else principal,
     )
+    if pinned_review:
+        scope_fields["pinned_review"] = True
+        if review_binding is not None:
+            scope_fields["pr_handoff"] = review_binding.handoff
+            scope_fields["pr_control_home"] = review_binding.home
     issued = scope_type(is_remediation=is_remediation, **scope_fields)
     if isinstance(issued, RepoPRScopeResolution):
         return issued
@@ -1310,6 +1336,7 @@ def resolve_server_discovered_review_scope(
     *,
     review_state: object = None,
     pr_author_is_trusted: object = None,
+    pinned_review: bool = False,
 ) -> RepoPRScopeResolution:
     """Resolve standing review or fresh-remediation authority with a refusal."""
     if (
@@ -1333,6 +1360,7 @@ def resolve_server_discovered_review_scope(
         base_ref=pull_request.base_ref,
         base_sha=pull_request.base_sha,
         pr_author_is_trusted=pr_author_is_trusted,
+        pinned_review=pinned_review,
     )
 
 
@@ -1358,11 +1386,49 @@ def _repo_review_state_from_event(event: "AgentEvent", service: ServicePrincipal
         return None
     review_type = constructors.review
     registry_type = constructors.registry
+    from .pollers import GithubPRReviewBinding, github_pr_review_candidate, github_pr_review_issuer
+
+    pinned_issuer = github_pr_review_issuer(service)
+    bindings = event.repo_pr_action_scope
+    if not (pinned_issuer and event.source == "poller" and type(bindings) is tuple
+            and all(type(binding) is GithubPRReviewBinding for binding in bindings)):
+        bindings = ()
 
     by_target: dict[tuple[str, int], Any] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
+        if pinned_issuer and github_pr_review_candidate(item):
+            matched = [
+                binding for binding in bindings
+                if binding.head.repo == str(item.get("repo")).lower()
+                and binding.head.number == item.get("number")
+                and binding.event_type == item.get("event_type")
+            ]
+            if len(matched) != 1:
+                continue
+            binding = matched[0]
+            head = binding.head
+            scope = _repo_pr_scope(
+                policy=policy, provenance="poller_payload", repo=head.repo,
+                principal=head.pr_author, event_type=binding.event_type,
+                number=head.number, head_repo=head.head_repo,
+                head_remote="origin" if head.head_repo == head.repo else "source",
+                head_ref=head.head_ref, head_sha=head.head_sha,
+                base_ref=binding.base_ref, base_sha=binding.base_sha,
+                pinned_review=True, review_binding=binding,
+            )
+            target = (head.repo, head.number)
+            by_target[target] = review_type(scope) if scope is not None and target not in by_target else None
+            continue
+        if item.get("pr_remediation_review") is True:
+            # A subprocess flag is a request to verify, never another route
+            # into the legacy write resolver (including for other issuers).
+            continue
+        if pinned_issuer and item.get("event_type") not in (
+            "pr_opened", "pr_synchronize", "pr_review_requested", "pr_checks_completed",
+        ):
+            continue  # This issuer has no route to legacy write scopes.
         if item.get("event_type") in {
             "pr_changes_requested_stale", "pr_ci_failure",
             "pr_mergeability_rebase", "pr_mergeability_conflicting",
@@ -11927,6 +11993,12 @@ def _pr_checkout_lease_attestation(
             else getattr(auth_context, "repo_review_state", None)
         )
     attached = getattr(review_state, "checkout_lease", None)
+    if getattr(scope, "pinned_review", False) and (
+        attached is not lease or getattr(review_state, "action_scope", None) is not scope
+        or getattr(lease, "head_sha", "").lower() != expected_head
+        or getattr(review_state, "git_expected_head", None) != expected_head
+    ):
+        return verdict(False, LeaseAttestationReason.REVIEW_STATE_MISMATCH)
     if (
         attached is not lease
         and getattr(review_state, "git_expected_head", None) == expected_head
@@ -12405,8 +12477,13 @@ def protected_result_source(
             if scope is None:
                 review_state = getattr(auth_context, "repo_review_state", None)
                 scope = getattr(review_state, "action_scope", None)
-        # Acquired from head-bound native PR metadata and the same turn-local
-        # author verdict cache as forge reads. No network lookup on file reads.
+        # Ordinary PR leases reuse the turn-local author verdict. Pinned
+        # review leases also require their live validator.
+        attached = getattr(review_state, "checkout_lease", None)
+        if getattr(scope, "pinned_review", False):
+            # Metadata is only a cleanup record for a pinned review. The
+            # request's exact attached lease is the sole read authority.
+            lease = attached
         trusted_lease = False
         if scope is not None or lease is not None:
             lease_attestation = pr_checkout_lease_attestation(auth_context, scope, lease)
@@ -14959,7 +15036,7 @@ def create_auth_context(
             ):
                 tracker_issue_targets = frozenset({(adapter, ref, url)})
 
-    return AuthContext(
+    auth = AuthContext(
         principal=author,
         canonical_principal=canonical,
         roles=roles,
@@ -15011,6 +15088,24 @@ def create_auth_context(
         cross_platform_pull=cross_platform_pull,
         _plugin_slot_policy=policy if policy is not None else selected_policy_registry(),
     )
+    from .pollers import github_feedback_locator, github_pr_review_candidate, github_pr_review_issuer
+
+    if event.trigger == "poller" and github_pr_review_issuer(registered_service):
+        items = extra.get("items")
+        cache = auth.server_discovered_pr_states
+        for item in items if cache is not None and isinstance(items, list) else ():
+            if not isinstance(item, dict) or not github_pr_review_candidate(item):
+                continue
+            repo, number = item.get("repo"), item.get("number")
+            targets = [github_feedback_locator(item)]
+            if isinstance(repo, str) and type(number) is int:
+                targets.append((repo, number))
+            for target in targets:
+                if target is not None and (
+                    repo_pr_scope_registry is None or repo_pr_scope_registry.resolve(*target) is None
+                ):
+                    cache.remember_refusal(*target, "exact PR review refused; fresh feedback or collaborator handoff required")
+    return auth
 
 
 @dataclass(frozen=True)

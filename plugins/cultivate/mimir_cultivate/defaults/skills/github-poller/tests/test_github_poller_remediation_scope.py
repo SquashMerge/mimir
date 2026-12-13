@@ -93,7 +93,7 @@ class Poll:
         return (204 if login in self.collaborators else 404), None
 
     def feedback(self, kind, body, *, author="maintainer", state="COMMENTED", at=HANDOFF):
-        item = {"id": 19, "body": body, "user": {"login": author}, "created_at": at}
+        item = {"id": 19, "body": body, "user": {"login": author}, "created_at": at, "updated_at": at}
         if kind == "issue_comment":
             item.update(html_url=f"{PR_URL}#issuecomment-19",
                         issue_url=f"https://api.github.com/repos/{REPO}/issues/42")
@@ -110,7 +110,7 @@ class Poll:
 
     def assignment(self, *, actor="maintainer", target="bot", event="assigned", at=HANDOFF):
         self.pr["assignees"] = [{"login": "BOT"}]
-        self.timeline.append({"event": event, "assignee": {"login": target},
+        self.timeline.append({"id": len(self.timeline) + 1, "event": event, "assignee": {"login": target},
                               "actor": {"login": actor}, "created_at": at})
 
     def tick(self, monkeypatch):
@@ -201,13 +201,16 @@ def test_assignment_requires_current_bot_assignment_by_a_collaborator(tick, monk
     ("pr_review", "CHANGES_REQUESTED"),
 ])
 @pytest.mark.parametrize("body", ["Fix app.py", "@BoT, please fix app.py"])
-def test_feedback_routes_based_on_an_explicit_handoff(tick, monkeypatch, kind, state, body):
+def test_pr_remediation_feedback_marks_only_direct_versioned_tag_hints(tick, monkeypatch, kind, state, body):
     tick.pr["created_at"] = SINCE  # Exercise a standalone conversation turn.
     tick.feedback(kind, body, state=state)
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, kind)
-    if body.startswith("@"):
-        assert "Scoped tests must pass before pushing" in prompt
+    if body.startswith("@") and kind != "pr_review":
+        assert "exact-head, review-only triage" in prompt
+        assert "repo_push" not in prompt
+        [emitted] = [item for item in events if item.get("event_type") == kind]
+        assert emitted["pr_remediation_review"] is True
         assert not _skipped(events)
     else:
         _assert_review_only(prompt)
@@ -321,7 +324,7 @@ def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_tit
     tick.red()
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, "issue_comment")
-    assert "Scoped tests must pass before pushing" in prompt
+    assert "exact-head, review-only triage" in prompt
     assert tick.pr["title"] not in prompt
     assert _turns(events, "pr_ci_failure")
     assert not _turns(events, "pr_opened")
