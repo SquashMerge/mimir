@@ -42,12 +42,12 @@ def test_enabled_guidance_is_runner_neutral_and_selector_accurate(poller, monkey
     guidance = poller._verification_guidance()
     # ``project_tests`` forwards ``path::node_id`` to whatever runner
     # worklink.yaml configures; only pytest-style runners accept it.
-    assert "only when the configured runner accepts" in guidance
+    assert "`path::node_id` only if the runner supports it" in guidance
     # Selectors are resolved strictly and symlinks are refused.
-    assert "already exist" in guidance
+    assert "existing repo-relative paths" in guidance
     assert "symlink" in guidance
     assert "no flags" in guidance
-    assert "focused tests for the changed code with repo_test selectors" in guidance
+    assert "focused `repo_test` for changed code" in guidance
     assert "omit selectors" not in guidance
     assert "whole suite" not in guidance
     # No runner is named: this file ships to every deployment.
@@ -96,13 +96,15 @@ def _assert_repair_brief(prompt):
     for phrase in (
         "Publish the authorized repair",
         "`repo_commit` and `repo_push`",
-        "next checkout archives and resets uncommitted work",
-        "observed test counts and nonempty `failed_tests` blocks publication",
-        "`test_suite_unavailable` is the only missing evidence, publish",
-        "CI-only lanes (not run locally, no suite)",
+        "checkout archives and resets uncommitted work",
+        "Any failed configured suite blocks publication",
+        "observed counts and nonempty `failed_tests`",
+        "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
+        "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)",
         "Report incomplete full-suite evidence",
-        "full-suite gate at the published head",
-        "`pr_rerequest_review` if granted",
+        "hosted CI on the new head is the full-suite gate",
+        "wait for green CI there before marking ready or re-requesting review",
+        "`pr_rerequest_review` only if granted",
     ):
         assert phrase in prompt
 

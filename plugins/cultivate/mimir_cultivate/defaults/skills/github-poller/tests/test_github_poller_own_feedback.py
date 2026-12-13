@@ -121,9 +121,9 @@ def test_rendered_remediation_prompt_has_clean_turn_guidance(
     ))
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
-    assert "observed test counts and nonempty `failed_tests` blocks publication" in prompt
-    assert "`test_suite_unavailable` is the only missing evidence, publish" in prompt
-    assert "CI-only lanes (not run locally, no suite)" in prompt
+    assert "Any failed configured suite blocks publication" in prompt
+    assert "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold" in prompt
+    assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)" in prompt
 
 
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
