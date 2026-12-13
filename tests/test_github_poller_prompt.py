@@ -99,7 +99,7 @@ def _assert_repair_brief(prompt):
         "infrastructure (runner/env evidence), or requirement conflict (decision needed)",
         "Otherwise keep fixing within budget",
         "on exhaustion report retained work, last result, next step",
-        "Configured scoped tests must pass before `repo_push`",
+        "Use `repo_push` only after scoped tests pass",
         "checkout archives/resets drafts",
         "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)",
         "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold",
@@ -139,6 +139,7 @@ def test_remediation_skill_guidance(skill):
     _assert_remediation_publication_policy(guidance)
     text = " ".join(guidance.replace("`", "").split())
     if skill == "github-poller":
+        assert "Use repo_push only after scoped tests pass" in text
         assert "Compare the same test and failure at the exact, unmodified base SHA" in text
         assert "Cite the runner or environment failure that prevents required validation" in text
         assert "Cite the conflicting requirements and the specific decision needed" in text

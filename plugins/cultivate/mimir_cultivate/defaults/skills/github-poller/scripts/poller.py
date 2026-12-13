@@ -898,8 +898,8 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
     "Fix failures your changes caused; rerun focused tests. Commit with `repo_commit` "
-    "before async tests (checkout archives/resets drafts). Configured scoped tests must pass "
-    "before `repo_push`; any failed configured suite blocks publication "
+    "before async tests (checkout archives/resets drafts). Use `repo_push` only after "
+    "scoped tests pass; any failed configured suite blocks publication "
     "(observed counts and nonempty `failed_tests`). "
     "Hold only with evidence: unrelated (same failure on unmodified base SHA), infrastructure "
     "(runner/env evidence), or requirement conflict (decision needed). Otherwise keep fixing "
@@ -3345,7 +3345,7 @@ def _check_own_changes_requested(
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
-            f"PR #{number} on {repo} stuck at CHANGES_REQUESTED: "
+            f"PR #{number} on {repo}: CHANGES_REQUESTED: "
             f"{title}\n"
             f"{reviewers}: blocking feedback still applies at {head_sha[:8]}. "
             "Read latest reviews and inline/conversation comments. Fix and "

@@ -633,7 +633,7 @@ def test_requested_only_preserves_own_pr_feedback(monkeypatch, tmp_path, capsys)
     prompt = events[0]["prompt"]
     assert "Goal: resolve actionable feedback" in prompt
     assert "Fix failures your changes caused; rerun focused tests" in prompt
-    assert "Configured scoped tests must pass before `repo_push`" in prompt
+    assert "Use `repo_push` only after scoped tests pass" in prompt
 
 
 def test_requested_only_preserves_own_pr_ci_remediation(monkeypatch, tmp_path, capsys):

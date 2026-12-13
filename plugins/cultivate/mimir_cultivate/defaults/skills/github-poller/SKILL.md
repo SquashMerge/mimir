@@ -300,8 +300,8 @@ For each repo in `GITHUB_REPOS`:
   Without selectors, omit the suite to run the configured default (`./tools/verify`
   when configured); do not pass selectors to that full-verification script.
   Run focused tests for the changed code with `repo_test` selectors.
-  Configured scoped tests must pass before pushing. Commit before the turn ends; if the
-  turn might end before tests finish, commit locally first. Never leave a repair
+  Use `repo_push` only after scoped tests pass. Commit before the turn ends; if
+  the turn might end before tests finish, commit locally first. Never leave a repair
   uncommitted across a turn boundary: uncommitted lease work is archived and
   reset at the next turn's checkout.
   Publish the committed repair with `repo_push` when the required local tests
