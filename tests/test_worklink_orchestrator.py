@@ -6986,13 +6986,14 @@ def _stub_factory_launch_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     "timeout", "created", "created-initial", "budget", "admitted-failure", "timeout-after-dispatch",
     "unverified-cancel", "unverified-recovery", "missing-record", "unverified-record", "occupied-lock",
     "unexpected-sandbox", "outside-boundary", "symlinked-sandbox-parent",
+    "hold-at-claim", "manual-deferral",
 ])
 async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
     from mimir_cultivate.worklink import daemon_gate, identities, orchestrator as orch
     from mimir_cultivate.worklink.claims import MAX_SESSION_ADMISSION_DEFERRALS, SESSION_NOT_ADMITTED_PREFIX
     from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
     from mimir_cultivate.worklink.dispatch_failures import (
-        INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES, dispatch_failure_state_dir,
+        INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES, current_failure_record, dispatch_failure_state_dir,
         failure_state_transaction, load_failure_state, pending_failure_alerts,
     )
     from mimir_cultivate.worklink.factory_state import (
@@ -7165,16 +7166,20 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
     claims = ChainlinkClaims(agent_id="agent", runner=runner, home_path=tmp_path, max_attempts=budget)
     state_dir = dispatch_failure_state_dir(tmp_path)
 
-    async def run():
+    async def run(*, autonomous=True):
         controller = WorklinkRunner(home=tmp_path, repo=repo, runner=runner, agent_id="agent")
-        return await controller.run_epic(issue_id, autonomous=True)
+        return await controller.run_epic(issue_id, autonomous=autonomous)
+
+    def set_retry_after(when):
+        with failure_state_transaction(state_dir) as state:
+            state["issues"][str(issue_id)]["retry_after"] = when.isoformat()
 
     fails_initially = start_fails or scenario in {
         "timeout-after-dispatch", "unverified-cancel", "unverified-recovery", "missing-record",
     }
     retries = 0 if fails_initially else MAX_SESSION_ADMISSION_DEFERRALS if scenario == "budget" else 1
     for index in range(retries + 1):
-        result = await run()
+        result = await run(autonomous=not (scenario == "manual-deferral" and index == 0))
         if index == 1 and scenario in resume_refusals:
             assert result.status in {"blocked", "failed"}, result.reason
             assert resume_refusals[scenario] in result.reason
@@ -7226,6 +7231,11 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
             continue
         assert ledger["failure_kind"] == "session_not_admitted"
         assert failed["failure_kind"] == "session_not_admitted"
+        if scenario == "manual-deferral":
+            # Manual admission failures still report the persisted dispatch hold,
+            # but must not create an active operator incident.
+            assert result.incident_recorded
+            assert current_failure_record(state_dir, issue_id) is None
         assert ["chainlink", "issue", "label", "441", "worklink:ready"] in calls
         assert retained.controller_phase == FACTORY_ADMISSION_DEFERRED
         assert retained.status == (park_status if parked else None)
@@ -7239,10 +7249,37 @@ async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
         retry_at = datetime.fromisoformat(ledger["retry_after"])
         assert retry_at - datetime.fromisoformat(ledger["failed_at"]) == timedelta(minutes=INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES)
         assert pending_failure_alerts(state_dir, now=retry_at - timedelta(seconds=1)) == ({issue_id}, [])
+        operations_before_retry = list(operations)
         held = await run()
         assert held.status == "refused" and held.attempt is None and "session admission backoff" in held.reason
-        with failure_state_transaction(state_dir) as state:
-            state["issues"]["441"]["retry_after"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        assert operations == operations_before_retry
+        assert claims._issue_comments(issue_id, strict=True) == comments
+        set_retry_after(datetime.now(UTC) - timedelta(seconds=1))
+        if scenario == "hold-at-claim":
+            # Preflight sees an expired hold; a concurrent update reopens it
+            # just before the real callback under the claim lock.
+            claim_issue = ChainlinkClaims.claim_issue
+
+            def claim_with_new_hold(self, *args, before_claim, **kwargs):
+                def before_claim_with_hold():
+                    set_retry_after(retry_at)
+                    with pytest.raises(orch._AutonomousAdmissionRefused, match="session admission backoff") as refused:
+                        before_claim()
+                    raise refused.value
+
+                return claim_issue(self, *args, before_claim=before_claim_with_hold, **kwargs)
+
+            claim_count = calls.count(["chainlink", "locks", "claim", str(issue_id)])
+            with monkeypatch.context() as patch:
+                patch.setattr(ChainlinkClaims, "claim_issue", claim_with_new_hold)
+                held_at_claim = await run()
+            assert held_at_claim.status == "refused" and held_at_claim.attempt is None
+            assert "session admission backoff" in held_at_claim.reason
+            assert calls.count(["chainlink", "locks", "claim", str(issue_id)]) == claim_count
+            assert operations == operations_before_retry
+            assert claims._issue_comments(issue_id, strict=True) == comments
+            assert load_factory_record(tmp_path, run_id) == retained
+            set_retry_after(datetime.now(UTC) - timedelta(seconds=1))
         if scenario == "unverified-record":
             save_factory_record(tmp_path, replace(retained, children_reaped=False))
         elif scenario == "occupied-lock":
