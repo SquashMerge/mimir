@@ -897,15 +897,20 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Scoped tests must pass before pushing. Fix failures caused by your changes "
+    "Configured scoped tests must pass before pushing. Fix failures caused by your changes "
     "and re-run focused tests; then publish with `repo_commit` and `repo_push`. "
-    "Hold only with evidence: unrelated pre-existing (same failure on the unmodified "
-    "base SHA), infrastructure (runner or environment failure), or requirement conflict "
-    "(decision needed). Otherwise keep fixing within tool and turn budgets. "
-    "At exhaustion report unfinished work: retained commit or draft, last result, next step. "
-    "Commit before yielding to async tests; checkout archives and resets drafts. "
-    "After scoped tests pass, report incomplete full-suite runs with no observed failures; use PR CI. "
-    "Use `pr_rerequest_review` if granted, or report the need."
+    "Any failed configured suite blocks publication, including completed runs with "
+    "observed counts and nonempty `failed_tests`. Hold only with evidence: unrelated "
+    "pre-existing (same failure on the unmodified base SHA), infrastructure (runner or "
+    "environment failure), or requirement conflict (decision needed). Otherwise keep fixing "
+    "within tool and turn budgets. At exhaustion report unfinished work: retained commit "
+    "or draft, last result, next step. Commit before yielding to async tests; checkout "
+    "archives and resets uncommitted work. If `test_suite_unavailable` is the only gap, "
+    "publish if configured runs passed and guards hold. Post `publication_comment` via "
+    "`pr_comment` (head, local passes, CI-only lanes with no suite). Report incomplete "
+    "full-suite evidence with no observed failures; hosted CI on the new head is the "
+    "full-suite gate. With CI-only lanes, wait for green CI there before marking ready or "
+    "re-requesting review. Use `pr_rerequest_review` only if granted; otherwise report the need."
 )
 
 _MERGE_FIRST_GUIDANCE = (
@@ -926,8 +931,8 @@ _PR_BODY_BRIEF = (
 def _verification_guidance() -> str:
     """Describe the selected provider's configured repository test runner."""
     return (
-        "run focused tests for the changed code with repo_test selectors. Use repo-relative paths "
-        "that already exist (no symlinks, no flags); use `path::node_id` only when the configured runner accepts it"
+        "run focused `repo_test` for changed code (existing repo-relative paths; no symlinks, no flags); "
+        "use `path::node_id` only if the runner supports it"
     )
 
 
@@ -3345,8 +3350,8 @@ def _check_own_changes_requested(
             f"{title}\n"
             f"{reviewers} requested changes and no commits have landed "
             f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
-            f"Read the latest review, inline, and PR comments on this PR; make the fix, "
-            f"{_verification_guidance()}, and follow explicit reviewer publication instructions "
+            f"Read the latest review, inline, and PR comments on this PR, make the fix, and "
+            f"{_verification_guidance()}. Then follow explicit reviewer publication instructions "
             "such as 'CI is the gate' within the bound scope.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )

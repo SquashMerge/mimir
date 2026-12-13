@@ -659,8 +659,9 @@ def build_turn_prompt(
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
-                "its publication policy. If your repair caused the failure, fix the "
-                "code or test, re-run the focused tests, and continue when they pass. "
+                "its publication policy. A completed run with observed counts and "
+                "nonempty `failed_tests` blocks publication. If your repair caused the failure, "
+                "fix the code or test, re-run the focused tests, and continue when they pass. "
                 "Hold only with a class and evidence: unrelated pre-existing (same "
                 "failure on the unmodified base SHA), infrastructure (runner or "
                 "environment evidence), or requirement conflict (decision needed). "
@@ -668,7 +669,14 @@ def build_turn_prompt(
                 "If the budget runs out, report unfinished work: retained commit or draft, "
                 "last test result, and next action. For ordinary repairs with passing "
                 "scoped tests, report incomplete full-suite runs with no observed test "
-                "failure and use hosted PR CI. For a conflict resolution, all configured "
+                "failure and use hosted PR CI. "
+                "For ordinary repairs, if a named lane is refused as "
+                "`test_suite_unavailable` and that is the only gap, publish the committed "
+                "repair if configured runs passed and publication guards hold. "
+                "Post the returned `publication_comment` with `pr_comment`, naming "
+                "the head, local passes, and lanes not run locally (no suite). "
+                "Wait for green hosted CI at that head before marking ready or "
+                "re-requesting review. For a conflict resolution, all configured "
                 "test legs must pass at the exact merge commit before pushing."
             )
         _add_labeled("GitHub activity brief", brief, stable=True)

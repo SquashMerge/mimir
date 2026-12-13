@@ -883,6 +883,154 @@ def repository_git_policy():
 
 
 @pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background,configured_run", [
+    (False, "passed"), (True, "passed"),
+    (False, "failed"), (True, "failed"),
+    (False, "incomplete"), (True, "incomplete"),
+    (False, None), (True, None),
+    (False, "dirty_pass"), (False, "stale_failure"), (False, "failed_without_missing"),
+])
+async def test_remediation_publish_with_unavailable_lane(
+    tmp_path, monkeypatch, background, configured_run,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from mimir import event_logger, repo_test_jobs
+    from mimir_cultivate import forge
+    from mimir_cultivate.contained_execution import CollectedExecutionResult
+
+    origin, _, scope, state = _repo_scope_and_state(tmp_path, event_type="pr_ci_failure")
+    original = scope.observed_head_sha
+    auth = replace(
+        _untainted_ifc_auth(), principal=scope.principal,
+        channel_id="repo-test-missing-lane", enforcement_enabled=False,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+    )
+    runtime = SimpleNamespace(context=auth)
+    target = (scope.canonical_repo, scope.pr_number)
+    (state.checkout_lease.path / "tracked.txt").write_text("repair browser fixture\n")
+    assert repository.repo_commit.func(*target, ("tracked.txt",), "repair", runtime=runtime)["ok"]
+    repair = state.git_expected_head
+    assert repair != original
+    home = tmp_path / "home"
+    _configure_test_suites(home, state, test_suites=_suite_declarations("unit", default=True))
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    if background:
+        monkeypatch.setenv("MIMIR_HEAVY_LOCK_FILE", str(tmp_path / "heavy.lock"))
+        # Exercise lease handling without depending on the host's installed helper.
+        guard = tmp_path.resolve() / "pytest-guard"
+        installed_wrapper = _copy_lease_helpers(guard)
+        monkeypatch.setattr(repository, "PYTEST_GUARD_ROOT", str(guard))
+        for name in ("MIMIR_HEAVY_LOCK_TIMEOUT", "MIMIR_HEAVY_TIER",
+                     "MIMIR_HEAVY_TIMEOUT_TOOL", "MIMIR_HEAVY_GTIMEOUT"):
+            monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setattr(repository, "heavy_lock_environment", lambda: None)
+    registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", AsyncMock(return_value=True))
+    monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
+    monkeypatch.setattr(repository, "_ancestral_verified_pushes", type(repository._ancestral_verified_pushes)())
+    monkeypatch.setattr(forge, "_live_pr_head", lambda *_: original)
+    comment = Mock(side_effect=lambda scope, body: forge.CommentProjection(
+        "1", scope.principal, body, "now", "now",
+    ))
+    monkeypatch.setattr(forge, "_client", lambda _: SimpleNamespace(add_pull_request_comment=comment))
+    monkeypatch.setattr(forge, "_publish_write_projection", lambda *_: None)
+    audit = Mock()
+    monkeypatch.setattr(event_logger, "log_event_sync", audit)
+    checkout_file = state.checkout_lease.path / "tracked.txt"
+
+    async def run_configured_suite(argv, *args, **kwargs):
+        if background:
+            assert argv[:2] == ("sh", str(installed_wrapper))
+            stderr = _lease_start(kwargs["identifier"], time.monotonic())
+        else:
+            stderr = b""
+        if configured_run == "stale_failure":
+            checkout_file.write_text("repair supersedes the test snapshot\n")
+            assert repository.repo_commit.func(
+                *target, ("tracked.txt",), "supersede repair", runtime=runtime,
+            )["ok"]
+        failed = configured_run in {"failed", "stale_failure", "failed_without_missing"}
+        return CollectedExecutionResult(
+            int(failed), b"", stderr, configured_run == "incomplete", False, 0, 0,
+        )
+
+    runner = AsyncMock(side_effect=run_configured_suite)
+    real_tests = repository.RepoProjectTests
+    monkeypatch.setattr(repository, "RepoProjectTests", lambda review: real_tests(
+        review, runner=runner, checkout_factory=_test_checkout_factory,
+    ))
+
+    async def request_browser_lane():
+        with pytest.raises(repository.ToolPolicyRefusal, match="test_suite_unavailable") as unavailable:
+            await repository.repo_test.coroutine(*target, suite="browser", runtime=runtime)
+        assert "missing suite for requested lane 'browser'" in str(unavailable.value)
+        assert "Not run locally (no suite)" in str(unavailable.value)
+
+    if configured_run != "failed_without_missing":
+        await request_browser_lane()
+    runner.assert_not_called()
+    assert not registry.jobs
+    assert state.full_tested_head is None
+
+    if configured_run is not None:
+        if configured_run == "dirty_pass":
+            checkout_file.write_text("not part of the committed repair\n")
+        tested = await repository.repo_test.coroutine(
+            *target, selectors=("tracked.txt",), suite="unit", runtime=runtime,
+        )
+        if background:
+            job = registry.jobs[tested["job_id"]]
+            pending = repository.repo_push.func(*target, runtime=runtime)
+            assert pending["code"] == "remediation_tests_not_passed"
+            try:
+                await job.task
+            finally:
+                registry.release_binding(job.grant_binding)
+            tested = job.record["result"]
+        assert tested["ok"] is (configured_run in {"passed", "dirty_pass"}), tested
+        runner.assert_awaited_once()
+
+    if configured_run == "stale_failure":
+        assert state.git_expected_head != repair
+        repair = state.git_expected_head
+        await request_browser_lane()
+
+    publication = repository.repo_push.func(*target, runtime=runtime)
+    if configured_run in {"failed", "incomplete", "dirty_pass", "failed_without_missing"}:
+        assert publication["code"] == "remediation_tests_not_passed", "configured run must block publication"
+        assert "unit" in publication["stderr"]
+        assert "publication_comment" not in publication
+        assert _git(origin, "rev-parse", scope.destination_ref) == original
+        assert not any(call.args == ("pr_remediation_published_ci_only",) for call in audit.call_args_list)
+        comment.assert_not_called()
+        return
+
+    assert publication["ok"] is True, "committed repair with only a missing lane should publish"
+    assert _git(origin, "rev-parse", scope.destination_ref) == repair
+    evidence = {
+        "head_sha": repair,
+        "passed_locally": ["unit"] if configured_run == "passed" else [],
+        "not_run_locally_no_suite": ["browser"],
+    }
+    assert publication["test_evidence"] == evidence
+    audit.assert_any_call(
+        "pr_remediation_published_ci_only",
+        repository=target[0], pull_request=target[1], **evidence,
+    )
+    assert state.full_tested_head is None
+    forge.pr_comment.func(*target, publication["publication_comment"], runtime=runtime)
+    comment.assert_called_once()
+    body = comment.call_args.args[1]
+    assert f"Published repair `{repair}`" in body
+    assert f"Passed locally: {'`unit`' if configured_run == 'passed' else 'none'}" in body
+    assert "Not run locally (no suite); hosted CI only: `browser`" in body
+    assert "Review readiness waits for green hosted CI at this head" in body
+
+
+@pytest.mark.usefixtures("repository_git_policy")
 @pytest.mark.parametrize("already_staged", [False, True])
 @pytest.mark.parametrize("name", ["deleted.txt", "literal[1]*\nfile.txt"])
 def test_stage_and_commit_deletion(tmp_path: Path, already_staged: bool, name: str) -> None:
@@ -4604,6 +4752,46 @@ def _compile_repo_test_mutant(function, before, after):
     return namespace[function.__name__]
 
 
+@pytest.mark.usefixtures("repository_git_policy")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner,name,before,after,configured_run,assertion", [
+    pytest.param(
+        repository, "_record_unavailable_suite",
+        "state._remediation_unavailable_lanes.add(suite)",
+        "state._remediation_test_results[suite, ()] = 'failed'",
+        None, "only a missing lane should publish", id="missing-as-red",
+    ),
+    pytest.param(
+        repository.RepoGitTools, "execute", "if blockers:", "if False:",
+        "failed", "configured run must block publication", id="allow-red",
+    ),
+    pytest.param(
+        repository.RepoGitTools, "execute",
+        '\n                or (status != "passed" and self._state._remediation_unavailable_lanes)',
+        "",
+        "incomplete", "configured run must block publication", id="ignore-incomplete-run",
+    ),
+    pytest.param(
+        repository, "_record_remediation_test", "prepared.clean_snapshot and ", "",
+        "dirty_pass", "configured run must block publication", id="trust-dirty-snapshot",
+    ),
+    pytest.param(
+        repository, "_record_remediation_test",
+        "\n        or state.git_expected_head != prepared.tested_head", "",
+        "stale_failure", "only a missing lane should publish", id="trust-old-head",
+    ),
+])
+async def test_remediation_publish_lane_mutations(
+    tmp_path, monkeypatch, owner, name, before, after, configured_run, assertion,
+):
+    mutant = _compile_repo_test_mutant(getattr(owner, name), before, after)
+    monkeypatch.setattr(owner, name, mutant)
+    with pytest.raises(AssertionError, match=assertion):
+        await test_remediation_publish_with_unavailable_lane(
+            tmp_path, monkeypatch, background=False, configured_run=configured_run,
+        )
+
+
 @pytest.mark.parametrize("timeout_s", [59, 10801, 0, -1, True, False, 60.0, "5400", None, []])
 def test_repo_test_suite_timeout_fails_closed(timeout_s):
     with pytest.raises(ValueError, match="timeout_s"):
@@ -6733,7 +6921,7 @@ async def test_repo_test_reservation_released_on_checkout_reclamation(tmp_path, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retained", [False, True], ids=["pr", "retained"])
 @pytest.mark.parametrize("refusal", [
-    "unknown_selector", "invalid_suite", "ambiguous_suite", "missing_configuration",
+    "unknown_selector", "unavailable_suite", "ambiguous_suite", "missing_configuration",
 ])
 async def test_repo_test_async_admission_refusal_continues_turn(
     tmp_path, monkeypatch, retained, refusal,
@@ -6775,11 +6963,11 @@ async def test_repo_test_async_admission_refusal_continues_turn(
     registry = repo_test_jobs.RepoTestJobRegistry(tmp_path / "jobs", delivered)
     monkeypatch.setattr(repo_test_jobs, "_REGISTRY", registry)
     selectors = ("tests/test_missing.py",) if refusal == "unknown_selector" else ()
-    suite = "missing" if refusal == "invalid_suite" else "python"
+    suite = "missing" if refusal == "unavailable_suite" else "python"
     code = "test_selector_not_found"
     detail = "test selector was not found in checkout: tests/test_missing.py"
-    if refusal in {"invalid_suite", "ambiguous_suite"}:
-        code = "test_suite_selection_refused"
+    if refusal in {"unavailable_suite", "ambiguous_suite"}:
+        code = "test_suite_unavailable" if refusal == "unavailable_suite" else "test_suite_selection_refused"
         detail = "select exactly one declared test suite: python, unit"
         if refusal == "ambiguous_suite":
             suite = None
@@ -6823,10 +7011,10 @@ async def test_repo_test_async_admission_refusal_continues_turn(
         + repository._remediation_test_guidance(code, scoped=bool(selectors))
     )
     assert message.status == "error"
-    if refusal == "invalid_suite":
+    if refusal == "unavailable_suite":
         assert message.content.startswith(f"project test rejected ({code}): {detail};")
         assert "missing suite for requested lane 'missing'" in message.content
-        assert "operator configuration gap" in message.content
+        assert "Not run locally (no suite)" in message.content
         assert "PR CI remains the validation surface" in message.content
         assert "repositories.yaml" in message.content
         assert "python, unit" in message.content
@@ -7677,6 +7865,11 @@ async def test_repo_test_completion_followup_push_gate(tmp_path, monkeypatch, ca
         state, runner=runner, checkout_factory=_test_checkout_factory,
     ))
     # This is a gate test, not a passing-tests-with-stale-marker test.
+    with pytest.raises(repository.ToolPolicyRefusal, match="test_suite_unavailable"):
+        await repository.repo_test.coroutine(
+            scope.canonical_repo, scope.pr_number, suite="browser",
+            runtime=SimpleNamespace(context=auth),
+        )
     if remerged:
         assert repository.repo_push.func(
             scope.canonical_repo, scope.pr_number, runtime=SimpleNamespace(context=auth),
@@ -8556,7 +8749,7 @@ async def test_repo_test_completion_bound_grants(tmp_path, monkeypatch, case):
 async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
     tmp_path, monkeypatch, other_prs,
 ):
-    """Queue A, finish same-channel B turns, then resume A from its content only."""
+    """Queue A, finish same-channel B turns, then resume A's CI-only repair."""
     from unittest.mock import AsyncMock
 
     from mimir import access_control as ac, agent as agent_module, repo_test_jobs
@@ -8568,6 +8761,7 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
 
     state = _repo_test_lease_fixture(tmp_path, monkeypatch)
     scope, lease = state.action_scope, state.checkout_lease
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease.lease_root))
     policy = selected_policy_registry()
     protocol = policy.scoped_actions["cultivate"]
@@ -8597,7 +8791,10 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
     assert ac.observe_scoped_pr_checkout(auth, scope, state, token, "cultivate", protocol)
     (lease.path / "tracked.txt").write_text("tested local fix for A\n")
     repository.RepoGitTools(state, auth_context=auth).execute(
-        repository.GitCommit(("tracked.txt",), "fix A"),
+        repository.GitCommit(
+            ("tracked.txt", "tests/test_changed.py", "scripts/heavy_run.sh", "scripts/heavy_run.py"),
+            "fix A",
+        ),
     )
     tested_head = state.git_expected_head
     assert tested_head != scope.observed_head_sha
@@ -8644,13 +8841,23 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
     queue_turn.turn_id = "queue-A"
     turn_token = set_current_turn(queue_turn)
     try:
+        with pytest.raises(repository.ToolPolicyRefusal, match="test_suite_unavailable"):
+            await repository.repo_test.coroutine(
+                scope.canonical_repo, scope.pr_number,
+                suite="browser", runtime=SimpleNamespace(context=auth),
+            )
         queued = await repository.repo_test.coroutine(
             scope.canonical_repo, scope.pr_number, runtime=SimpleNamespace(context=auth),
         )
     finally:
         reset_current_turn(turn_token)
     job = registry.jobs[queued["job_id"]]
-    await started.wait()
+    start_waiter = asyncio.create_task(started.wait())
+    await asyncio.wait((start_waiter, job.task), return_when=asyncio.FIRST_COMPLETED)
+    if not started.is_set():
+        start_waiter.cancel()
+        await asyncio.gather(start_waiter, return_exceptions=True)
+        pytest.fail(f"queued test failed to start: {job.record['result']}")
     try:
         for number in range(other_prs):
             pr = 20 + number
@@ -8724,7 +8931,13 @@ async def test_repo_test_completion_resumes_named_pr_after_other_pr_turns(
                 tool_name, followup, enforce=True, arguments=arguments, policy=policy,
             )
             assert decision.allowed, decision.as_log_fields()
-        assert repository.repo_push.func(**arguments, runtime=SimpleNamespace(context=followup))["ok"]
+        pushed = repository.repo_push.func(**arguments, runtime=SimpleNamespace(context=followup))
+        assert pushed["ok"]
+        assert pushed["test_evidence"] == {
+            "head_sha": tested_head,
+            "passed_locally": [queued["suite"]],
+            "not_run_locally_no_suite": ["browser"],
+        }
         assert _git(Path(scope.canonical_origin), "rev-parse", scope.destination_ref) == tested_head
     finally:
         reset_current_turn(turn_token)

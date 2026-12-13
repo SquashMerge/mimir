@@ -255,6 +255,7 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
     ("test_output_overflow", True, "retry"),
     ("tests_failed_output_overflow", True, "retry"),
     ("test_snapshot_unavailable", False, "publish"),
+    ("test_suite_unavailable", False, "ci_only"),
     ("test_containment_unavailable", False, "publish"),
     ("tests_failed", False, "repair"),
     ("tests_failed", True, "repair"),
@@ -295,7 +296,7 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
             hint=killed_hint if code == "test_killed" else "",
         )
 
-    monkeypatch.setattr(repo_module, "_state", lambda *args: object())
+    monkeypatch.setattr(repo_module, "_state", lambda *args: SimpleNamespace(git_expected_head=None))
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", execute)
     selectors = ("tests/test_fix.py",) if scoped else ()
     if code not in result_exit_codes:
@@ -360,8 +361,15 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
         ) in guidance
     elif decision == "correct_selectors":
         assert guidance == "No tests matched. Correct the selectors and re-run the focused tests."
+    elif decision == "ci_only":
+        assert guidance.startswith("Not run locally (no suite). For ordinary PR remediation")
+        assert "if this is the only gap, all configured tests run passed, and publication guards hold" in guidance
+        assert "Post the returned publication_comment with pr_comment" in guidance
+        assert "Wait for green hosted CI at that head before marking ready or re-requesting review" in guidance
     elif decision == "eligible":
-        assert "Scoped tests must pass before pushing" in guidance
+        assert "Configured scoped tests must pass before pushing" in guidance
+        assert "A completed failing run blocks publication until resolved" in guidance
+        assert "post the returned publication_comment with pr_comment" in guidance
     else:
         assert "does not authorize publication" in guidance
         assert "commit, push" not in guidance
@@ -4279,6 +4287,7 @@ async def test_project_suite_selection_and_snapshot_argv(
     (None, ("test_example.py", "tracked.txt"), False),
     (None, ("tracked.txt",), False),
     ("unknown", (), False),
+    ("not a lane", (), False),
     (None, ("test_example.py",), True),
 ])
 async def test_project_suite_selection_refuses_without_execution(
@@ -4302,7 +4311,9 @@ async def test_project_suite_selection_refuses_without_execution(
 
     with pytest.raises(ProjectTestRefusal) as error:
         await RepoProjectTests(state, checkout_factory=forbidden).execute(selectors, suite=suite)
-    assert error.value.code == "test_suite_selection_refused"
+    assert error.value.code == (
+        "test_suite_unavailable" if suite == "unknown" else "test_suite_selection_refused"
+    )
     assert "python, frontend" in str(error.value)
 
 

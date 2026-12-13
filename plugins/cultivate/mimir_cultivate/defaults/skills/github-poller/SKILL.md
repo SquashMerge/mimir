@@ -110,12 +110,10 @@ merge queue until the run releases the PR.
    Suite `setup` commands run automatically before test legs, without selectors.
    Do not append flags or selectors to a selector-free verify lane.
    If no declared suite provides the requested lane/command, call `repo_test`
-   with that lane's suite name to get `test_suite_selection_refused`, then report
-   the precise operator configuration gap: **missing suite `<requested lane>`**
-   in `$MIMIR_HOME/repositories.yaml`, including needed CI setup. Do not escalate
-   this as a generic `unsupported_operation` or silently park the repair.
-   PR CI remains the validation surface for anything not declared; this does
-   not waive passing scoped tests or reviewer publication instructions.
+   with that lane's suite name. `test_suite_unavailable` means **not run locally
+   (no suite)**. For ordinary review or CI remediation, follow the publication
+   rule below and leave that lane to hosted CI. Other selection refusals
+   (such as ambiguous selectors) still need to be resolved.
 
 ### When tests of your repair fail
 
@@ -276,7 +274,7 @@ For each repo in `GITHUB_REPOS`:
   For changes-requested and CI-failure remediation (including feedback and
   `repo_test_complete` continuations), read the latest review, inline, and PR
   comments on the bound PR. Honour explicit reviewer publication instructions
-  ("push", "CI is the gate") on the next turn, subject to passing scoped tests.
+  ("push", "CI is the gate") on the next turn, subject to the publication rule below.
   For setup-managed Rust repositories, use `repo_test` with `suite="focused"`
   and diff-related Rust selectors (for example `tests/native_records.rs` or
   `tests/native_records.rs::test_name`). This runs `cargo nextest run --locked`
@@ -302,16 +300,24 @@ For each repo in `GITHUB_REPOS`:
   Without selectors, omit the suite to run the configured default (`./tools/verify`
   when configured); do not pass selectors to that full-verification script.
   Run focused tests for the changed code with `repo_test` selectors.
-  Scoped tests must pass before pushing. Commit before the turn ends; if the
+  Configured scoped tests must pass before pushing. Commit before the turn ends; if the
   turn might end before tests finish, commit locally first. Never leave a repair
   uncommitted across a turn boundary: uncommitted lease work is archived and
   reset at the next turn's checkout.
-  After focused tests pass, commit, push to the PR branch, and re-request review
-  only when the scope grants `pr.rerequest`; otherwise report the need via
-  `pr_comment` or operator escalation. Do not queue a default-suite `repo_test`
-  before pushing for remediation. Do not produce mutation evidence; reviewers
-  run mutation checks. PR CI is the full-suite gate: all required checks, both
-  core and `MIMIR_PLUGINS=cultivate` legs, must pass at the published head.
+  Publish the committed repair with `repo_push` when the required local tests
+  pass and publication guards hold. If the only missing evidence is a lane
+  explicitly refused as `test_suite_unavailable`, publish once every configured
+  suite run on the repair has passed and the guards hold. On successful push,
+  post the returned `publication_comment` with `pr_comment`: it names the
+  published head, the lanes that passed locally, and the lanes not run locally
+  (no suite) that are left to hosted CI. A configured suite that fails still
+  blocks publication until resolved. Do not queue a default-suite `repo_test` before pushing
+  for remediation. Do not produce mutation evidence; reviewers run mutation
+  checks. PR CI is the full-suite gate: all required checks, both core and
+  `MIMIR_PLUGINS=cultivate` legs, must pass at the published head.
+  For a repair with CI-only lanes, wait for green hosted CI at that head before
+  marking ready or re-requesting review. Only re-request when the scope grants
+  `pr.rerequest`; otherwise report the need via `pr_comment` or operator escalation.
   Apply [When tests of your repair fail](#when-tests-of-your-repair-fail) to any
   observed test failure, including from a completed full-suite run. For an
   incomplete full-suite run (`test_timeout` or infrastructure refusal) with

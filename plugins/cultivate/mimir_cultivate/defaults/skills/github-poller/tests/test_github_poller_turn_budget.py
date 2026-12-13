@@ -155,6 +155,10 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
         assert "Pending, absent or unavailable CI cannot establish that this commit passed" in prompt
     elif event_type in {"pr_changes_requested_stale", "pr_ci_failure"}:
         assert "Fix failures caused by your changes and re-run focused tests; then publish" in prompt
+        assert "Any failed configured suite blocks publication" in prompt
+        assert "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold" in prompt
+        assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes with no suite)" in prompt
+        assert "wait for green CI there before marking ready or re-requesting review" in prompt
         assert "use `pr_edit_body` only with `pr.edit` authority" in prompt
     elif event_type == "pr_mergeability_conflicting":
         assert "every configured leg of the default suite must pass at the conflict-resolution commit" in prompt
