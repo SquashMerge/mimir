@@ -6981,6 +6981,283 @@ def _stub_factory_launch_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(orchestrator, "GitHubForgeClient", Forge)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "timeout", "created", "created-initial", "budget", "admitted-failure", "timeout-after-dispatch",
+    "unverified-cancel", "unverified-recovery", "missing-record", "unverified-record", "occupied-lock",
+    "unexpected-sandbox", "outside-boundary", "symlinked-sandbox-parent",
+])
+async def test_epic_session_admission_retry(tmp_path, monkeypatch, scenario):
+    from mimir_cultivate.worklink import daemon_gate, identities, orchestrator as orch
+    from mimir_cultivate.worklink.claims import MAX_SESSION_ADMISSION_DEFERRALS, SESSION_NOT_ADMITTED_PREFIX
+    from mimir_cultivate.worklink.compute import OpenCodeDaemonComputeBackend
+    from mimir_cultivate.worklink.dispatch_failures import (
+        INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES, dispatch_failure_state_dir,
+        failure_state_transaction, load_failure_state, pending_failure_alerts,
+    )
+    from mimir_cultivate.worklink.factory_state import (
+        FACTORY_ADMISSION_DEFERRED, factory_record_path, retained_factory_record_for_attempt,
+    )
+    from mimir_cultivate.worklink.worker_client import WorkerClient
+
+    issue_id, run_id, repository = 441, "chainlink-441", "jasoncarreira/mimir"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".factory.json").write_text(json.dumps({"resolve": 'echo "$MIMIR_WORK_ITEM_JSON"'}))
+    checkout = tmp_path / ".worklink" / "repo" / "441-1" / "checkout"
+    checkout.mkdir(parents=True)
+    sandbox, branch = checkout / ".factory-sandboxes" / run_id, f"feature/{run_id}"
+    old_sid, generation = "ses_parked", "fixture-generation"
+    parked = scenario in {"created", "occupied-lock", "unverified-record"}
+    retained_created = parked or scenario in {"created-initial", "unverified-cancel"}
+    resume_refusals = {
+        "unverified-record": "requires verified OpenCode quiescence",
+        "occupied-lock": "occupied run lock",
+        "unexpected-sandbox": "sandbox appeared after deferred admission",
+        "outside-boundary": "no private checkout boundary",
+        "symlinked-sandbox-parent": "no private checkout boundary",
+    }
+    prior = ClaimRecord(issue_id, 1, "agent", datetime.now(UTC) - timedelta(hours=1))
+    budget = 2 if parked else 1
+    (tmp_path / "worklink.yaml").write_text(
+        f"defaults:\n  max_claim_attempts: {budget}\n  allow_autonomous_local_subprocess: true\n"
+    )
+    issue = json.loads(ISSUE_JSON)
+    issue["labels"].append("worklink:epic")
+    if parked:
+        issue["comments"].append(prior.to_comment())
+    calls, tracker = _orchestrator_runner(repo, checkout, issue_json=json.dumps(issue), track_claims=True)
+
+    def runner(args, **kwargs):
+        if isinstance(args, list) and args[:2] == ["git", "-C"] and args[2] != str(repo):
+            path = Path(args[2])
+            values = {
+                ("rev-parse", "--show-toplevel"): str(path),
+                ("rev-parse", "--absolute-git-dir"): str(path / ".git"),
+                ("rev-parse", "--verify", "main"): "a" * 40,
+                ("rev-parse", "HEAD"): "a" * 40,
+                ("branch", "--show-current"): branch if path == sandbox else "main",
+                ("config", "--get", "remote.origin.url"): f"https://github.com/{repository}.git",
+            }
+            if tuple(args[3:]) in values:
+                return cp(args, stdout=values[tuple(args[3:])] + "\n")
+        return tracker(args, **kwargs)
+
+    checkout_attempts = []
+
+    def create_checkout(*args, attempt, **kwargs):
+        checkout_attempts.append(attempt)
+        return CheckoutLease(issue_id, attempt, repo, checkout, "main", "main", isolated_checkout=True)
+
+    monkeypatch.setattr(orch, "_create_backend_checkout", create_checkout)
+    monkeypatch.setattr(orch, "_factory_git_runner", lambda runner: runner)
+    monkeypatch.setattr(orch, "_git_credential_settings", lambda *_: ())
+    monkeypatch.setattr(orch, "assert_base_repo_not_worker_writable", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_sweep_retained_attempts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_request_tracker_transition", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orch, "_preserve_failed_factory_run", lambda **kwargs: (None, None))
+    monkeypatch.setattr(WorklinkRunner, "_preserve_factory_attempt", lambda *args: None)
+    if scenario == "missing-record":
+        write_evidence = orch._write_factory_host_evidence
+
+        def lose_record(home, record, status, error):
+            write_evidence(home, record, status, error)
+            factory_record_path(home, record.run_id).unlink()
+
+        monkeypatch.setattr(orch, "_write_factory_host_evidence", lose_record)
+    monkeypatch.setattr(FeatureFactoryBackend, "admit", lambda self: Path(self.entrypoint))
+    monkeypatch.setattr(WorkerClient, "ensure_factory_sandbox_owner", lambda *args, **kwargs: None)
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.getuid()))
+    monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda env: {"ok": True, "launch_generation": generation})
+    _stub_factory_launch_identity(monkeypatch)
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "codex-plus:gpt-test")
+    monkeypatch.setattr(BackendRegistry, "select_compute", lambda *args, **kwargs: OpenCodeDaemonComputeBackend())
+    events = []
+    monkeypatch.setattr(orch, "_log_event", lambda event, **fields: events.append((event, fields)))
+
+    park_status = FactoryStatus(
+        run_id, True, str(sandbox), status="needs-human", mode="autonomous", branch=branch,
+        pr_base="main", pr_draft=False, lock="absent", dead_lock=False, next="gate:pre_pr", next_present=True,
+        park_snapshot=str(tmp_path / "park"), terminal_result={"status": "needs-human", "reason": "prior park"},
+    )
+    live_status = park_status if parked else None
+
+    def status(self, *args, **kwargs):
+        assert kwargs["sandbox"] == sandbox
+        assert live_status is not None, "the next driver must initialize an absent sandbox"
+        return live_status
+
+    def factory_lock(self, *args, **kwargs):
+        pytest.fail("a deferred driver cannot release or steal a factory lock")
+
+    monkeypatch.setattr(FeatureFactoryBackend, "status", status)
+    monkeypatch.setattr(FeatureFactoryBackend, "lock", factory_lock)
+    monkeypatch.setattr(FeatureFactoryBackend, "heartbeat", lambda *args, **kwargs: None)
+    if parked:
+        sandbox.mkdir(parents=True)
+        saved_work = sandbox / "retained-work"
+        saved_work.write_text("retained")
+        save_factory_record(tmp_path, FactoryRunRecord(
+            run_id, issue_id, 1, repository, "main", branch, str(BackendRegistry().get("feature_factory").entrypoint),
+            str(sandbox), old_sid, LaunchHandle("opencode_daemon", old_sid, opencode_session_id=old_sid,
+                                               launch_generation=generation),
+            park_status, prior.claimed_at.isoformat(), "parked", children_reaped=True,
+            session_checkout=str(checkout), opencode_session_id=old_sid,
+        ))
+
+    operations = []
+    creates = 0
+    start_fails = scenario == "admitted-failure"
+
+    class Executor:
+        def sendmsg(self, buffers, ancillary):
+            self.request = json.loads(buffers[0])
+
+        def recv(self, limit):
+            nonlocal creates, live_status
+            request = self.request
+            assert (request["path"], request["issue"], request["attempt"]) == (str(checkout), issue_id, 1)
+            assert request["generation"] == generation
+            operation, sid = request["op"], request.get("opencode_session_id")
+            operations.append((operation, sid))
+            if operation == "session_create":
+                assert request["request"]["kind"] == "epic"
+                assert json.loads(request["pass_env"]["MIMIR_WORK_ITEM_JSON"])["run_id"] == run_id
+                creates += 1
+                if scenario == "budget" or (creates == 1 and not start_fails):
+                    response = ({"error": "lost create response"} if retained_created and scenario != "unverified-cancel"
+                                else {"session_timeout": "create"})
+                else:
+                    sandbox.mkdir(parents=True, exist_ok=True)
+                    live_status = replace(park_status, status="running" if start_fails else "blocked",
+                                          lock="fresh" if start_fails else "absent",
+                                          lock_session="ses_admitted" if start_fails else None)
+                    response = {"opencode_session_id": "ses_admitted"}
+            elif operation == "session_observe" and sid is None:
+                if retained_created or scenario == "timeout-after-dispatch":
+                    response = {"admission_state": "retained", "opencode_session_id": "ses_checkpoint",
+                                "retained_admission_state": "dispatching" if scenario == "timeout-after-dispatch" else "created"}
+                elif scenario == "unverified-recovery":
+                    response = {"admission_state": "absent", "unexpected_field": True}
+                else:
+                    response = {"admission_state": "absent"}
+            elif operation == "session_rearm":
+                assert sid == old_sid
+                response = {"recovery": "fresh"}
+            elif operation == "session_observe":
+                assert sid == "ses_admitted"
+                response = {"opencode_session_id": sid, "cancellation_state": "none",
+                            "execution_state": "failed" if start_fails else "succeeded"}
+                if start_fails:
+                    # An admitted provider can use the same error name, but has no admission credit.
+                    response["error_detail"] = {"type": "session_not_admitted", "message": "provider failed after admission"}
+            elif operation == "session_cancel":
+                response = {"cancellation_state": "unverified" if scenario == "unverified-cancel" else "verified"}
+            else:
+                assert operation == "session_release"
+                response = {"released": True}
+            return json.dumps(response).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(WorkerClient, "_connect", lambda *args: Executor())
+    claims = ChainlinkClaims(agent_id="agent", runner=runner, home_path=tmp_path, max_attempts=budget)
+    state_dir = dispatch_failure_state_dir(tmp_path)
+
+    async def run():
+        controller = WorklinkRunner(home=tmp_path, repo=repo, runner=runner, agent_id="agent")
+        return await controller.run_epic(issue_id, autonomous=True)
+
+    fails_initially = start_fails or scenario in {
+        "timeout-after-dispatch", "unverified-cancel", "unverified-recovery", "missing-record",
+    }
+    retries = 0 if fails_initially else MAX_SESSION_ADMISSION_DEFERRALS if scenario == "budget" else 1
+    for index in range(retries + 1):
+        result = await run()
+        if index == 1 and scenario in resume_refusals:
+            assert result.status in {"blocked", "failed"}, result.reason
+            assert resume_refusals[scenario] in result.reason
+            assert creates == 1
+            break
+        deferred = index < retries
+        expected = "refused" if deferred else "failed" if fails_initially or scenario == "budget" else "blocked"
+        assert result.status == expected, result.reason
+        retained = load_factory_record(tmp_path, run_id)
+        if scenario == "missing-record":
+            assert retained is None
+        else:
+            assert (retained.attempt, retained.sandbox, retained.session_checkout) == (1, str(sandbox), str(checkout))
+        comments = claims._issue_comments(issue_id, strict=True)
+        assert claims.next_attempt(comments) == index + (3 if parked else 2)
+        assert sum(comment.startswith(SESSION_NOT_ADMITTED_PREFIX) for comment in comments) == min(index + 1, retries)
+        assert claims.attempts_used(comments) == int(parked) + int(not deferred)
+        assert checkout_attempts == ([] if parked else [1])
+        assert not any(call[:3] == ["chainlink", "locks", "steal"] for call in calls)
+        if scenario in {"unverified-cancel", "unverified-recovery"}:
+            assert not retained.children_reaped
+            assert retained.opencode_session_id == ("ses_checkpoint" if scenario == "unverified-cancel" else None)
+            assert ["chainlink", "locks", "release", "441"] not in calls
+        else:
+            assert retained is None or retained.children_reaped
+            assert ["chainlink", "locks", "release", "441"] in calls
+        if not deferred and not fails_initially and scenario != "budget":
+            assert result.attempt == retained.attempt
+            assert retained.opencode_session_id == "ses_admitted"
+            assert retained.controller_error is None
+            assert pending_failure_alerts(state_dir)[1] == []
+            assert [op for op, _ in operations].count("session_rearm") == int(parked)
+            break
+        assert result.attempt == index + (2 if parked else 1), result.reason
+        ledger = load_failure_state(state_dir)["issues"]["441"]
+        assert ledger["active"] is ledger["attempt_consumed"] is (not deferred)
+        failed = [fields for event, fields in events if event == "worklink_run_failed"][-1]
+        assert failed["attempt_consumed"] is (not deferred)
+        detail = "OpenCode session creation timed out inside the helper"
+        if start_fails:
+            detail = "provider failed after admission"
+        elif retained_created and scenario != "unverified-cancel":
+            detail = "OpenCode epic session never admitted"
+        assert detail in ledger["terminal_error"]
+        if not deferred:
+            assert ledger["failure_kind"] == "operator_required"
+            assert retained is None or retained.controller_phase == "failed"
+            assert pending_failure_alerts(state_dir)[1]
+            continue
+        assert ledger["failure_kind"] == "session_not_admitted"
+        assert failed["failure_kind"] == "session_not_admitted"
+        assert ["chainlink", "issue", "label", "441", "worklink:ready"] in calls
+        assert retained.controller_phase == FACTORY_ADMISSION_DEFERRED
+        assert retained.status == (park_status if parked else None)
+        assert retained_factory_record_for_attempt(checkout.parent, [retained]) == retained
+        if retained_created:
+            assert retained.opencode_session_id == "ses_checkpoint"
+            assert operations[-2:] == [("session_cancel", "ses_checkpoint"), ("session_release", "ses_checkpoint")]
+        if parked:
+            assert retained.observed_at == prior.claimed_at.isoformat()
+            assert saved_work.read_text() == "retained"
+        retry_at = datetime.fromisoformat(ledger["retry_after"])
+        assert retry_at - datetime.fromisoformat(ledger["failed_at"]) == timedelta(minutes=INFRASTRUCTURE_DEFERRAL_BACKOFF_MINUTES)
+        assert pending_failure_alerts(state_dir, now=retry_at - timedelta(seconds=1)) == ({issue_id}, [])
+        held = await run()
+        assert held.status == "refused" and held.attempt is None and "session admission backoff" in held.reason
+        with failure_state_transaction(state_dir) as state:
+            state["issues"]["441"]["retry_after"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        if scenario == "unverified-record":
+            save_factory_record(tmp_path, replace(retained, children_reaped=False))
+        elif scenario == "occupied-lock":
+            live_status = replace(park_status, lock="fresh", lock_session=retained.session)
+        elif scenario == "unexpected-sandbox":
+            sandbox.mkdir(parents=True)
+        elif scenario == "outside-boundary":
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            save_factory_record(tmp_path, replace(retained, session_checkout=str(outside),
+                                                  sandbox=str(outside / ".factory-sandboxes" / run_id)))
+        elif scenario == "symlinked-sandbox-parent":
+            sandbox.parent.symlink_to(tmp_path, target_is_directory=True)
+
+
 def _assert_fresh_driver_launch(spec: WorkSpec, operator_checkout: Path, run_id: str) -> None:
     """A fresh-session relaunch must look like the initial launch to /feature intake."""
     from mimir_cultivate.worklink.backends.feature_factory import FACTORY_PUBLISHING_IDENTITY_ENV

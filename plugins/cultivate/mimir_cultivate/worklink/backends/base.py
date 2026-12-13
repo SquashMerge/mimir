@@ -36,7 +36,7 @@ class SessionAdmissionError(RuntimeError):
 
 
 class SessionNotAdmittedError(SessionAdmissionError):
-    """Create failed before the leaf could dispatch input."""
+    """Create failed before the session could dispatch input."""
 
 
 class SessionAdmissionCancelled(asyncio.CancelledError):
