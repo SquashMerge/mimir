@@ -190,4 +190,13 @@ def test_macos_job_runs_on_self_hosted_runner_and_never_for_forks() -> None:
         "github.event_name != 'pull_request' || "
         "github.event.pull_request.head.repo.full_name == github.repository"
     )
+    # A shared machine: the core suite takes the host's heavy-run lease (an absolute
+    # path, since the runner user's HOME differs) and xdist is capped below one worker
+    # per logical CPU.
+    env = job["env"]
+    assert env["MIMIR_HEAVY_LOCK_FILE"] == "/Users/Shared/mimir-heavy-locks/heavy.lock"
+    assert env["MIMIR_HEAVY_TIER"] == "medium"
+    assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 8
+    suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
+    assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
 
