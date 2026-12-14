@@ -111,6 +111,7 @@ def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) 
     if sys.platform == "darwin" or Path("/proc/sys/kernel/random/boot_id").is_file():
         assert owner["boot_id"]
     assert owner["heartbeat_interval"] == 0.03
+    assert "label" not in owner  # unlabelled holders keep the original record shape
     other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
     assert other_owner["token"] != owner["token"] and other_owner["boot_id"] == owner["boot_id"]
     release.touch()
@@ -1747,3 +1748,23 @@ def test_metrics_never_write_to_a_fifo(tmp_path: Path, with_reader: bool) -> Non
     finally:
         if reader is not None:
             os.close(reader)
+
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("gh:SquashMerge/trellis rust/tests #1234 py3.13", "gh:SquashMerge/trellis rust/tests #1234 py3.13"),
+    # Untrusted CI text: control and shell/terminal metacharacters are neutralised, never stored raw.
+    ("ci\n\x1b[31mred$(id);`x`", "ci???31mred?(id)??x?"),
+    ("x" * 300, "x" * 120),
+    ("   ", None),
+])
+def test_owner_label_is_sanitised_display_metadata(tmp_path: Path, start, raw: str, expected) -> None:
+    release = tmp_path / "release"
+    child = start(sys.executable, "-c", "print(1, flush=True)\n" + _blocking_payload(release),
+                  MIMIR_HEAVY_LABEL=raw)
+    assert child.stdout.readline().strip() == "1"
+    owner = json.loads((_lease(tmp_path) / "owner").read_text())
+    assert owner.get("label") == expected
+    assert owner["role"] and owner["token"]  # the label adds a key; it replaces nothing
+    release.touch()
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0

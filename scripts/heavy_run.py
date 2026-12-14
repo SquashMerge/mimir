@@ -355,14 +355,38 @@ def _boot_id() -> str | None:
         return None
 
 
+_LABEL_SAFE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._:/#@+=,()-"
+)
+_LABEL_MAX = 120
+
+
+def _owner_label() -> str | None:
+    """An optional, display-only owner label from MIMIR_HEAVY_LABEL.
+
+    Every participant reads the queue (operators list it to see who holds or waits),
+    but several share one host and uid (e.g. one runner user serving several
+    repositories), so host and pid alone cannot say which project a ticket is for.
+    The value may come from CI, so it is reduced to a safe character set and capped;
+    it never influences ordering, staleness or ownership.
+    """
+    raw = os.environ.get("MIMIR_HEAVY_LABEL", "")
+    label = "".join(ch if ch in _LABEL_SAFE else "?" for ch in raw)[:_LABEL_MAX].strip()
+    return label or None
+
+
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
-    _write(fd, "owner", json.dumps({
+    owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
         "tier": tier, "role": role, "heartbeat_interval": interval,
-    }) + "\n")
+    }
+    label = _owner_label()
+    if label is not None:
+        owner["label"] = label
+    _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
 
 
