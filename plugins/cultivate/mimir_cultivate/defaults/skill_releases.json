@@ -2478,7 +2478,7 @@
       "tests/test_github_poller_event_coalescing.py": "7084f7b365393939aa0439935341d2e9bcd40f7ee8cb359594910d80cdf89569",
       "tests/test_github_poller_issue_notices.py": "9f8c68ea1085ea17b0759f32cb10c23e9bf9ce91c07853666f7d3f05b3a38819",
       "tests/test_github_poller_mergeability.py": "00a42c72fab8af2b5b6a47e0044fdb9ac02936281dd2e5eaa8a17ba79b7e3acd",
-      "tests/test_github_poller_own_feedback.py": "7f3e3262f5bbb14581b208b2e93041d7bca586ca31fa07ceb1cea760e6b107e7",
+      "tests/test_github_poller_own_feedback.py": "11d2aa83acdbff1c214949e7fb5c1fe9a864b4df641cb8ae94b7a65dcc1cc4f9",
       "tests/test_github_poller_pr_pushes.py": "32800354728f69dd5fb18a0937b91ddec06430a92c30713210bd82f98569b547",
       "tests/test_github_poller_pr_scope_snapshot.py": "748f7e9657cd979a2b2418bf6cf04622abd841eab99878a1d204dd8114880364",
       "tests/test_github_poller_pr_trust.py": "6f355b079ff51fffc327989433964c0e25c4e8a8129b1882ceb16ddc5f67787f",

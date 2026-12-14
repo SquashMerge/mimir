@@ -8,6 +8,7 @@ import shlex
 import sys
 from dataclasses import replace
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -644,7 +645,7 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
         records={}, timeline=[], collaborators={"collaborator", "assigner"},
         sample_latency=0, samples_available=True, pr_available=True,
         after_collaborator=None, after_files=None, after_checks=None, checks=[], total_checks=None,
-        unavailable=set(), compare_status=200, compare_file_count=1, workflows=[],
+        unavailable=set(), compare_status=200, compare_file_count=1, workflows=[], total_workflows=None,
         patch="@@ -1 +1 @@\n-base\n+reviewed exact content\n",
         home=home, persist=(tmp_path / "poller" if cold else home / "state" / "pollers" / "github-activity"),
         calls=[], posted=[],
@@ -674,7 +675,9 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
                 len(api.checks) if api.total_checks is None else api.total_checks
             )}
         if endpoint.startswith(f"repos/{REPO}/actions/runs?head_sha="):
-            return 200, {"workflow_runs": api.workflows, "total_count": len(api.workflows)}
+            return 200, {"workflow_runs": api.workflows, "total_count": (
+                len(api.workflows) if api.total_workflows is None else api.total_workflows
+            )}
         if endpoint == f"repos/{REPO}/issues/372/timeline?per_page=100":
             return 200, api.timeline
         if endpoint in api.records:
@@ -2187,7 +2190,9 @@ def _pytest_job_log(test, *, name="test_input", frames=(), missing=None, second=
 @pytest.mark.parametrize("case", ["related", "unrelated", "uncorroborated", "split_diagnostics", "green",
                                   "green_report", "replaced", "partial", "override", "edited_override",
                                   "mixed_evidence", "multiple_jobs", "changed_diagnostic", "import_only",
-                                  "input_only", "mixed_paths", "wrong_role", "split_jobs", "frozen_limit"])
+                                  "input_only", "mixed_paths", "wrong_role", "split_jobs", "frozen_limit",
+                                  "partial_marker", "omitted_support", "omitted_direct", "omitted_causal",
+                                  "unusable_support", "partial_runs", "closing_checks", "closing_runs"])
 async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatch, case):
     from mimir import github_identity
     from mimir_cultivate import ci, forge
@@ -2197,8 +2202,11 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     api = fork_review
     path_cases = {
         "import_only", "input_only", "mixed_paths", "wrong_role", "split_diagnostics",
-        "changed_diagnostic", "split_jobs", "frozen_limit",
+        "changed_diagnostic", "split_jobs", "frozen_limit", "partial_marker", "omitted_causal",
+        "omitted_support", "unusable_support",
     }
+    omitted_cases = {"omitted_support", "omitted_direct", "omitted_causal"}
+    incomplete_reads = {"partial", "partial_runs", "closing_checks", "closing_runs"}
     failing_test = "tests/test_input.py"
     module, data = "transform.py", "fixture.json"
     changed = ()
@@ -2243,6 +2251,15 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         log = _pytest_job_log(failing_test, frames=imports, second="tests/test_other.py")
     if case == "wrong_role":
         log = _pytest_job_log(failing_test, missing=module, captured=(f"{module}:12: in fake_frame",))
+    if case == "unusable_support":
+        log = _pytest_job_log(failing_test, frames=(f"../{module}",))
+    if case in omitted_cases:
+        omitted_line = {
+            "omitted_support": f"{module}:4: in check_value".encode(),
+            "omitted_direct": b"    check_value()",
+            "omitted_causal": b"    load_value()",
+        }[case]
+        log = log.replace(omitted_line + b"\n", omitted_line + b"x" * ci.LOG_EXCERPT_BYTES + b"\n", 1)
     captures = []
     if case in {"mixed_evidence", "multiple_jobs", "split_jobs"}:
         for check_id, job_id in ([(10, 20), (11, 21)] if case == "mixed_evidence" else [(10, 20)]):
@@ -2274,6 +2291,14 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
                                    missing=data if job == 20 else None), ""
         if job == 20 and case == "mixed_evidence":
             return b"", "log expired"
+        if case in omitted_cases:
+            excerpt = ci._select_excerpt(BytesIO(log), kwargs["limit"], kwargs["token"])
+            assert b"[omitted " in excerpt and f"FAILED {failing_test}::test_input".encode() in excerpt
+            if case == "omitted_support":
+                assert f"{module}:4:".encode() not in excerpt
+            if case == "omitted_causal":
+                assert f"{module}:4:".encode() in excerpt
+            return excerpt, ""
         return log + forge.TRUNCATION_MARKER, ""
 
     monkeypatch.setattr(ci, "capture_job_log", capture)
@@ -2282,7 +2307,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         f"    origin: https://github.com/{REPO}.git\n    base_branch: main\n    test_suites:\n"
         "      - name: focused\n        default: true\n        command: /usr/bin/true\n",
     )
-    if case in {"override", "edited_override"}:
+    if case in {"override", "edited_override", "partial_marker"}:
         marker = "WORKLINK_REMEDIATION_SCOPE " + json.dumps({
             "head": api.head, "paths": ["docs/literal.md"], "reason": "operator-approved exact repair",
         })
@@ -2302,24 +2327,37 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     arguments = {
         "repository": REPO, "pull_request": 372, "mode": "base",
         "failing_test": "tests/unrelated.py" if case in {"unrelated", "override", "edited_override"} else failing_test,
-        "imported_modules": () if case == "import_only" else imports,
+        "imported_modules": () if case in {
+            "import_only", "partial_marker", "omitted_support", "omitted_causal", "unusable_support",
+        } else imports,
         "inputs": () if case == "input_only" else inputs,
     }
     if case in {"override", "edited_override"}:
         arguments["paths"] = ("docs/literal.md",)
+    if case == "partial_marker":
+        arguments["paths"] = ("docs/literal.md", module)
     diff, _ = await _review_tool(api, auth, "repo_diff", arguments)
     if case == "unrelated":
         assert "ci_failure_unrelated" in diff.content
-    elif case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role"}:
+    elif case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role",
+                  "omitted_support", "unusable_support"}:
         assert "ci_failure_inconclusive" in diff.content
+        assert auth.repo_review_state.ci_remediation_limit is None
     else:
         assert "ci_failure_related" in diff.content, diff.content
     if case in {"green", "green_report"}:
         api.checks[0]["conclusion"] = "success"
     if case == "replaced":
         api.checks[0]["id"] += 1
-    if case == "partial":
-        api.total_checks = len(api.checks) + 1
+    if case in incomplete_reads:
+        def omit_live_page():
+            if len(captures) == (2 if case.startswith("closing_") else 1):
+                if case in {"partial", "closing_checks"}:
+                    api.total_checks = len(api.checks) + 1
+                else:
+                    api.total_workflows = len(api.workflows) + 1
+
+        api.after_checks = omit_live_page
     if case in {"green_report", "unrelated"}:
         monkeypatch.setattr(github_identity, "_verified_identity", (
             BOT, github_identity.credential_fingerprint(api.config.env["GITHUB_TOKEN"]),
@@ -2343,15 +2381,26 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     result, calls = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix the test failure")
     assert calls
     ledger = ownership.read_pr_ledger(api.home)
-    if case not in {"related", "override", "mixed_evidence", "multiple_jobs", "import_only", "input_only", "mixed_paths"}:
+    if case not in {"related", "override", "mixed_evidence", "multiple_jobs", "import_only", "input_only",
+                    "mixed_paths", "partial_marker", "omitted_direct", "omitted_causal"}:
         assert result.status == "error", result.content
         assert ledger == before and not api.posted
-        assert len(captures) == (3 if case in {"changed_diagnostic", "frozen_limit"} else 2 if case == "split_jobs" else 1)
+        expected_captures = (
+            3 if case in {"changed_diagnostic", "frozen_limit"}
+            else 2 if case in {"split_jobs", "closing_checks", "closing_runs"}
+            else 1
+        )
+        assert len(captures) == expected_captures
         if case in {"changed_diagnostic", "frozen_limit"}:
             assert api.calls.count("capture:19") == 2
         if case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role",
-                    "changed_diagnostic", "frozen_limit", "edited_override"}:
+                    "changed_diagnostic", "frozen_limit", "edited_override", "omitted_support",
+                    "unusable_support"} | incomplete_reads:
             assert "worklink_run deferred" in result.content
+        if case in incomplete_reads:
+            assert "current CI checks or workflow runs could not be verified" in result.content
+        if case in {"green", "replaced"}:
+            assert "worklink_run refused" in result.content
         return
     assert result.status == "success", result.content
     [row] = ledger["deliveries"].values()
@@ -2365,11 +2414,16 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         assert order["ci_limit"]["override"]["comment_id"] == 901
     elif case in path_cases:
         assert order["ci_limit"]["matched_paths"] == sorted(imports + inputs)
+        assert order["ci_limit"]["override"] is None
+        if case == "partial_marker":
+            assert order["ci_limit"]["requested_edit_paths"] == list(arguments["paths"])
         assert order["ci_limit"]["failure_diagnostic"] == hashlib.sha256(
             json.dumps((f"{failing_test}::test_input", imports, inputs)).encode(),
         ).hexdigest()
         after_capture = api.calls[api.calls.index("capture:19") + 1:]
         assert f"repos/{REPO}/pulls/372" in after_capture[after_capture.index("capture:19") + 1:]
+    elif case == "omitted_direct":
+        assert order["ci_limit"]["matched_paths"] == [failing_test]
     expected_jobs = [19, 20] if case in {"mixed_evidence", "multiple_jobs"} else [19]
     assert captures == [(REPO, job, ci.LOG_EXCERPT_BYTES) for job in expected_jobs * (1 if case == "override" else 3)]
     log = order["ci"][0]

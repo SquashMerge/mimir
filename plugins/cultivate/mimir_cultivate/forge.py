@@ -2896,6 +2896,15 @@ def _feedback_record(
     return raw, at
 
 
+def _has_remediation_status(row: dict) -> bool:
+    status, conclusion = row.get("status"), row.get("conclusion")
+    if not isinstance(status, str) or not status:
+        return False
+    if conclusion is None:
+        return status != "completed"
+    return isinstance(conclusion, str) and bool(conclusion)
+
+
 def _complete_check_rows(payload: object, head_oid: str) -> list[dict]:
     data = _pr_object(payload)
     rows = data.get("check_runs")
@@ -2903,8 +2912,9 @@ def _complete_check_rows(payload: object, head_oid: str) -> list[dict]:
     if (not isinstance(rows, list) or type(count) is not int or count != len(rows) or count > 100
             or any(not isinstance(row, dict) or row.get("head_sha") != head_oid
                    or type(row.get("id")) is not int or row["id"] < 1
+                   or not _has_remediation_status(row)
                    or not all(row.get(key) is None or isinstance(row[key], str)
-                              for key in ("status", "conclusion", "completed_at", "details_url"))
+                              for key in ("completed_at", "details_url"))
                    for row in rows)
             or len({row["id"] for row in rows}) != count):
         raise ForgeError("incomplete remediation checks")
@@ -2912,9 +2922,12 @@ def _complete_check_rows(payload: object, head_oid: str) -> list[dict]:
 
 
 def _ci_failure_version(head: GithubPRHead, token: str) -> str:
-    checks = _api_pr_read(f"repos/{head.repo}/commits/{head.head_sha}/check-runs?per_page=100", token)
-    rows = _complete_check_rows(checks[1] if checks and checks[0] == 200 else None, head.head_sha)
-    rows = _live_eligible_checks(head.repo, head.head_sha, rows, token)
+    try:
+        checks = _api_pr_read(f"repos/{head.repo}/commits/{head.head_sha}/check-runs?per_page=100", token)
+        rows = _complete_check_rows(checks[1] if checks and checks[0] == 200 else None, head.head_sha)
+        rows = _live_eligible_checks(head.repo, head.head_sha, rows, token)
+    except ForgeError as exc:
+        raise PRRemediationCIDeferred("current CI checks or workflow runs could not be verified") from exc
     if not rows:
         raise _StaleRemediationSource("no current failed checks")
     return remediation_check_version(rows)
@@ -2932,7 +2945,8 @@ def _eligible_checks_from_runs(repository: str, head: str, rows: list[dict], pay
     runs, count = data.get("workflow_runs"), data.get("total_count")
     if (not isinstance(runs, list) or type(count) is not int or count != len(runs) or count > 100
             or any(not isinstance(run, dict) or run.get("head_sha") != head
-                   or type(run.get("id")) is not int or run["id"] < 1 for run in runs)
+                   or type(run.get("id")) is not int or run["id"] < 1
+                   or not _has_remediation_status(run) for run in runs)
             or len({run["id"] for run in runs}) != count):
         raise ForgeError("incomplete remediation workflows")
     return remediation_eligible_checks(repository, head, rows, runs)
@@ -3568,10 +3582,16 @@ _PYTEST_FAILED = re.compile(
 _PYTEST_COUNTS = re.compile(
     r"(?:=+ )?(?P<counts>\d+ \w+(?:, \d+ \w+)*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?"
 )
-_PYTEST_FRAME = re.compile(r"(?P<path>[\w./-]+\.py):[1-9]\d*:(?: (?P<location>in \S+|[A-Za-z_]\w*))?")
+_PYTEST_FRAME = re.compile(r"(?P<path>\S.*?\.py):[1-9]\d*:(?: (?P<location>in \S+|[A-Za-z_]\w*))?")
 _PYTEST_MISSING_INPUT = re.compile(
     r"E +FileNotFoundError: \[Errno 2\] No such file or directory: '(?P<path>[\w./-]+)'"
 )
+_PYTEST_OMISSION = re.compile(r"\[omitted \d+ bytes\]|\[truncated\]")
+
+
+def _remediation_trace_path(path: str) -> bool:
+    return (re.fullmatch(r"[\w./-]+", path) is not None and len(path.encode("utf-8")) <= 1024
+            and not path.startswith("-") and not {"", ".", ".."}.intersection(path.split("/")))
 
 
 def _remediation_test_failure(log: str) -> PRRemediationFailure | None:
@@ -3601,6 +3621,7 @@ def _remediation_test_failure(log: str) -> PRRemediationFailure | None:
     test = failed[0]
     modules: set[str] = set()
     inputs: set[str] = set()
+    supporting_paths_complete = False
     failures = [i for i, name in sections if name == "FAILURES" and i < summary]
     if len(failures) == 1:
         start = failures[0]
@@ -3610,27 +3631,41 @@ def _remediation_test_failure(log: str) -> PRRemediationFailure | None:
         trace = trace[:captured]
         headers = [(i, m[1]) for i, line in enumerate(trace) if (m := re.fullmatch(r"_+ (.+) _+", line))]
         test_name = test["node"].split("[", 1)[0].split("::")[-1]
-        if (len(headers) == 1 and headers[0][1].split("[", 1)[0].rsplit(".", 1)[-1] == test_name
-                and not any(re.fullmatch(r"\[omitted \d+ bytes\]|\[truncated\]", line) for line in trace)):
-            trace = trace[headers[0][0] + 1:]
+        if len(headers) == 1 and headers[0][1].split("[", 1)[0].rsplit(".", 1)[-1] == test_name:
+            # Only the contiguous prefix can identify causal paths when the
+            # excerpt leaves a gap in the traceback.
+            end = next((i for i, line in enumerate(trace) if _PYTEST_OMISSION.fullmatch(line)), len(trace))
+            omitted = end < len(trace)
+            trace = trace[headers[0][0] + 1:end]
             frames = [match for line in trace if (match := _PYTEST_FRAME.fullmatch(line))]
             if frames and frames[0]["path"] == test["path"]:
-                modules = {frame["path"] for frame in frames if frame["path"] != test["path"]
-                           and not {"", ".", ".."}.intersection(frame["path"].split("/"))}
+                frame_paths = {frame["path"] for frame in frames if frame["path"] != test["path"]}
+                modules = {path for path in frame_paths if _remediation_trace_path(path)}
                 # Short tracebacks end with the exception; long tracebacks
                 # append its source location after the exception line.
-                tail = [line for line in trace if line]
-                footer = frames[-1]["location"] or ""
-                if footer == "FileNotFoundError" and tail[-1].endswith(": FileNotFoundError"):
+                tail = [line for line in trace if line.strip()]
+                footer = _PYTEST_FRAME.fullmatch(tail[-1])
+                location = frames[-1]["location"] or ""
+                if footer and location and not location.startswith("in "):
                     tail.pop()
-                elif not footer.startswith("in "):
-                    tail = []
-                if tail and (match := _PYTEST_MISSING_INPUT.fullmatch(tail[-1])):
-                    inputs.add(match["path"])
+                terminal = tail[-1] if tail else ""
+                supporting_paths_complete = (
+                    not omitted and frame_paths == modules and re.match(r"E +\S", terminal) is not None
+                )
+                if not omitted and re.match(r"E +FileNotFoundError:", terminal):
+                    match = _PYTEST_MISSING_INPUT.fullmatch(terminal)
+                    if (match and _remediation_trace_path(match["path"])
+                            and (location.startswith("in ") or footer and location == "FileNotFoundError")):
+                        inputs.add(match["path"])
+                    else:
+                        supporting_paths_complete = False
+    if len(modules) > 64:
+        modules = set(sorted(modules)[:64])
+        supporting_paths_complete = False
     try:
         facts = (tuple(sorted(modules)), tuple(sorted(inputs)))
         version = hashlib.sha256(json.dumps((test["node"], *facts)).encode()).hexdigest()
-        return PRRemediationFailure(test["path"], *facts, version)
+        return PRRemediationFailure(test["path"], *facts, version, supporting_paths_complete)
     except ValueError:
         return None
 

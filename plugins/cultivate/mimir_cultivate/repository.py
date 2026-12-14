@@ -6513,17 +6513,16 @@ class RepoGitTools:
                 # For out-of-diff repairs, paths are exact requested edit targets;
                 # without paths only the failing test itself is being authorized.
                 targets = set(paths or (operation.failing_test,))
-                authorized_matches = targets.intersection(authorized)
                 allowed_by_operator = targets.issubset(authorized)
                 authorized_by = []
                 if allowed_by_operator:
-                    for path in sorted(authorized_matches):
+                    for path in sorted(targets):
                         if authorized[path] not in authorized_by:
                             authorized_by.append(authorized[path])
                     if self._scope.pinned_review and len(authorized_by) != 1:
                         allowed_by_operator = False
                         authorized_by = []
-                        authorized_matches = set()
+                authorized_matches = targets if allowed_by_operator else set()
                 related = bool(matched) or allowed_by_operator
                 inconclusive = False
                 binding = self._state.dispatch_binding if self._state is not None else None
@@ -6552,6 +6551,7 @@ class RepoGitTools:
                         observed = ()
                     selected = None
                     imported_modules, inputs = (), ()
+                    supporting_paths_complete = True
                     if override is None:
                         matched = set()
                         for job, failure in remediation_ci_failures(
@@ -6562,6 +6562,7 @@ class RepoGitTools:
                             selected = job, failure.version
                             if matched:
                                 break
+                            supporting_paths_complete &= failure.supporting_paths_complete
                     try:
                         limit = PRRemediationCILimit(
                             self._scope.scope_id, self._scope.observed_head_sha, self._scope.observed_base_sha,
@@ -6573,7 +6574,7 @@ class RepoGitTools:
                         raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
                     if override is not None:
                         selected = remediation_ci_job(observed, limit)
-                    inconclusive = selected is None
+                    inconclusive = selected is None or (not matched and not supporting_paths_complete)
                     related = bool(matched or allowed_by_operator) and not inconclusive
                     if related and selected is not None:
                         job, diagnostic = selected

@@ -101,8 +101,11 @@ class PRRemediationFailure:
     imported_modules: tuple[str, ...]
     inputs: tuple[str, ...]
     version: str
+    supporting_paths_complete: bool
 
     def __post_init__(self) -> None:
+        if type(self.supporting_paths_complete) is not bool:
+            raise ValueError("invalid CI supporting-path completeness")
         for name in ("imported_modules", "inputs"):
             object.__setattr__(self, name, _pr_items(getattr(self, name), 64, str))
         for path in (self.test_path, *self.imported_modules, *self.inputs):
