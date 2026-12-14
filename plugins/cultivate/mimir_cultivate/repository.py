@@ -6286,45 +6286,53 @@ class RepoGitTools:
         status = self._command(("status", "--porcelain=v2", "-z", "--untracked-files=all"))
         return GitDeleteResult(True, "ok", result.stdout, result.stderr, paths, status.stdout)
 
-    def _ci_remediation_authorizations(self) -> dict[str, dict[str, Any]]:
+    def _ci_remediation_authorizations(self) -> dict[str, dict[str, Any]] | None:
         """Read authority only from forge comments and existing author attestation."""
-        from .forge import _author_verdict, _client, _live_pr_head
+        from .forge import _author_verdict, _client, _handoff_login, _live_pr_head, _pr_timestamp
         from mimir.event_logger import log_event_sync
         from mimir.github_identity import confirm_github_identity, own_conflict_pr_author
 
         if self._auth_context is None:
-            return {}
+            return None
         scope = self._scope
         try:
-            # Collaborator attestation does not make the agent an operator.
-            # Confirm the actual credential identity; missing or mismatched
-            # process identity must not silently disable the self-exclusion.
-            acting_login = confirm_github_identity(
+            acting_login = None if scope.pinned_review else confirm_github_identity(
                 os.environ.get("MIMIR_GITHUB_SELF_LOGIN", ""),
             )
             client = _client(scope)
             if _live_pr_head(client, scope) != scope.observed_head_sha:
-                return {}
+                return None
+            comments = (client.list_comments(scope, require_complete=True) if scope.pinned_review
+                        else client.list_comments(scope))
             accepted = []
-            for comment in client.list_comments(scope):
+            for comment in comments:
                 marker = _remediation_scope_marker(comment.body, scope.observed_head_sha)
                 if marker is None:
                     continue
+                # Collaborator attestation does not make the agent an operator.
+                if acting_login is None:
+                    acting_login = confirm_github_identity(os.environ.get("MIMIR_GITHUB_SELF_LOGIN", ""))
+                if scope.pinned_review and not _handoff_login(comment.author):
+                    return None
                 if own_conflict_pr_author(comment.author, acting_login):
                     continue
                 # Do not accept vouched-for text or a payload's trust claim.
-                if _author_verdict(self._auth_context, scope, comment.author, client, live=scope.pinned_review) is not True:
+                trusted = _author_verdict(self._auth_context, scope, comment.author, client, live=scope.pinned_review)
+                if scope.pinned_review and trusted is None:
+                    return None
+                if trusted is not True:
                     continue
                 accepted.append((comment, marker))
             # A head change during comment/trust reads invalidates every marker.
             if _live_pr_head(client, scope) != scope.observed_head_sha:
-                return {}
+                return None
             authorized = {}
             for comment, marker in accepted:
                 identity = {"author": comment.author, "comment_id": comment.id, "head": marker["head"]}
                 if scope.pinned_review:
-                    if not comment.updated_at:
-                        continue
+                    created, updated = _pr_timestamp(comment.created_at), _pr_timestamp(comment.updated_at)
+                    if created is None or updated is None or updated < created:
+                        return None
                     identity["version_digest"] = hashlib.sha256(json.dumps(
                         (comment.id, comment.author, comment.updated_at, comment.body),
                     ).encode()).hexdigest()
@@ -6337,7 +6345,7 @@ class RepoGitTools:
                     authorized[path] = identity
             return authorized
         except Exception:  # Forge/trust/logging unavailability must never widen scope.
-            return {}
+            return None
 
     def _fetch_bound_base(self, *, for_merge: bool = False) -> str:
         """Fetch immutable authority, refusing a branch that moved since the event."""
@@ -6510,7 +6518,10 @@ class RepoGitTools:
                     f"{self._scope.observed_base_sha}...{self._scope.observed_head_sha}", "--",
                 )).stdout.rstrip("\0").split("\0"))
                 matched = set(evidence).intersection(changed)
-                authorized = self._ci_remediation_authorizations() if not matched else {}
+                binding = self._state.dispatch_binding if self._state is not None else None
+                pinned_ci = self._scope.pinned_review and binding and binding.event_type == "pr_ci_failure"
+                marker_proof = self._ci_remediation_authorizations() if pinned_ci or not matched else {}
+                authorized = (marker_proof or {}) if not matched else {}
                 # For out-of-diff repairs, paths are exact requested edit targets;
                 # without paths only the failing test itself is being authorized.
                 targets = set(paths or (operation.failing_test,))
@@ -6526,8 +6537,7 @@ class RepoGitTools:
                 authorized_matches = targets if allowed_by_operator else set()
                 related = bool(matched) or allowed_by_operator
                 inconclusive = False
-                binding = self._state.dispatch_binding if self._state is not None else None
-                if self._scope.pinned_review and binding and binding.event_type == "pr_ci_failure":
+                if pinned_ci:
                     from .forge import (
                         ForgeError, _client, _remediation_proof, pr_trust_verdict, remediation_ci_failures, remediation_ci_job,
                     )
@@ -6580,7 +6590,7 @@ class RepoGitTools:
                         selected = remediation_ci_job(jobs, limit)
                     # A verified intersection proves relevance. An unrelated
                     # verdict must also rule out intersections in sibling jobs.
-                    inconclusive = selected is None or (override is None and not matched and (
+                    inconclusive = marker_proof is None or selected is None or (override is None and not matched and (
                         not observed.all_jobs_sampled or any(
                             item.availability != "available" or len(item.failure_diagnostics) != 1
                             or not item.failure_diagnostics[0].supporting_paths_complete for item in jobs
@@ -6605,7 +6615,7 @@ class RepoGitTools:
                     "authorized_by": [
                         {k: v for k, v in authority.items() if k != "version_digest"}
                         for authority in authorized_by
-                    ],
+                    ] if not inconclusive else [],
                     "guidance": (
                         (
                             ("Request Worklink remediation only for the exact authorized matched_paths."

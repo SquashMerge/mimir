@@ -657,6 +657,23 @@ class GithubPRHandoff:
 
 
 @dataclass(frozen=True)
+class GithubCIFailureJob:
+    """Provider-bound identity and ordering of a failing Actions job."""
+
+    app_id: int
+    workflow_id: int
+    event: str
+    branch: str
+    name: str
+    run_number: int
+    run_id: int
+    attempt: int
+    check_id: int
+    job_id: int
+    digest: str
+
+
+@dataclass(frozen=True)
 class GithubPRReviewBinding:
     """Live server carrier, never constructed from poller JSON or a replay."""
 
@@ -680,7 +697,7 @@ class GithubPRReviewBinding:
     ordinary_author: bool = False
     discovery_complete: bool = False
     source_proof: str | None = None
-    ci_jobs: tuple[tuple[int, int, str], ...] = ()
+    ci_jobs: tuple[GithubCIFailureJob, ...] = ()
     source_stale: bool = False
 
 

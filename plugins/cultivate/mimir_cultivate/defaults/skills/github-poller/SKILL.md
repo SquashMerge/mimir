@@ -121,8 +121,9 @@ reviewed head; never reconstruct it from history or a cursor.
   job and a related `repo_diff(mode="base", failing_test=...)` decision.
   Free-form job logs and bare annotation locations are for triage, not
   path authorization. The changed test, imports, or inputs must match one
-  structured test failure on the verified job, or a current literal-path
-  override must apply. Report insufficient evidence rather than guessing.
+  complete test failure on the verified job, or a verified, current
+  literal-path override must apply. Report insufficient evidence rather than
+  guessing from part of a traceback or an unverified override.
 - To add feedback to a Worklink job already owning the PR, use
   `decision: "attach_only"` and no other decision fields. This cannot start
   a job. Do not wait on the owning job or try a second launch.
@@ -130,9 +131,10 @@ reviewed head; never reconstruct it from history or a cursor.
   `decision: "no_job"` and `reason` of `no_change` or `clarification`. For CI,
   report an unrelated failure only after a verified `repo_diff` decision, then
   settle it with `no_job` and `unrelated_ci`. Check listings alone do not prove
-  a green rerun; report only what was observed unless `no_job` with
-  `green_rerun` confirms it. If verification defers or the logs are incomplete,
-  report the limitation without settling or requesting edits.
+  a green rerun or that the original failing jobs were replaced. Describe
+  observations without claiming a final disposition unless Worklink confirms
+  it. If verification defers, report the limitation without settling or
+  requesting edits.
 
 An enqueued poller turn is not confirmation of an order. Report only the
 disposition returned by Worklink; an unsettled candidate can be delivered again

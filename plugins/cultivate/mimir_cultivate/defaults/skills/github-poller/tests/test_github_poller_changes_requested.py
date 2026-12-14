@@ -22,13 +22,15 @@ from mimir.models import AgentEvent
 
 
 NOW = datetime(2026, 7, 19, 12, 0, tzinfo=timezone.utc)
+BASE_SHA = "b" * 40
+FRESH_BASE = "c" * 40
 
 
 def _entry(
     sha: str,
     reminded_at: str = "2026-07-19T12:00:00Z",
     attempts: int = 1,
-    base_sha: str = "base-sha",
+    base_sha: str = BASE_SHA,
 ) -> dict:
     return {
         "head_sha": sha,
@@ -43,15 +45,15 @@ def _pr(
     sha: str,
     login: str = "mimir-bot",
     title: str = "My PR",
-    base_sha: str = "base-sha",
+    base_sha: str = BASE_SHA,
 ) -> dict:
     return {
         "number": number,
         "title": title,
         "html_url": f"https://github.com/o/r/pull/{number}",
         "user": {"login": login},
-        "head": {"sha": sha, "ref": f"worklink/{number}"},
-        "base": {"sha": base_sha},
+        "head": {"sha": sha, "ref": f"worklink/{number}", "repo": {"full_name": "o/r"}},
+        "base": {"sha": base_sha, "ref": "main", "repo": {"full_name": "o/r"}},
     }
 
 
@@ -113,14 +115,13 @@ def _patch_api(
         return prs
 
     monkeypatch.setattr(poller, "_gh_api", fake_api)
-    # The reminder series is keyed on the live base tip (#2301 + #2306). These
-    # fixtures model it as each ref-less ``_pr()``'s recorded base, read live
-    # so a test can advance it; PRs with a ref keep the package-wide stub.
-    ref_less = [pr for pr in prs if not (pr.get("base") or {}).get("ref")]
-    if ref_less:
+    # Read the simulated live ref afresh on each poll so a test can move it.
+    if prs:
         monkeypatch.setattr(
             poller, "_base_branch_tip",
-            lambda repo, ref, token: "b" * 40 if ref else ref_less[0]["base"]["sha"],
+            lambda repo, ref, token: next(
+                (pr["base"]["sha"] for pr in prs if pr.get("base", {}).get("ref") == ref and ref), None,
+            ),
         )
 
 
@@ -136,7 +137,7 @@ def _recovery_entry(
             "repo": "o/r",
             "number": 638,
             "head_sha": "aaa111",
-            "base_sha": "base-sha",
+            "base_sha": BASE_SHA,
         }]}},
     }
     if outcome_at:
@@ -227,37 +228,14 @@ def test_reminder_interval_is_configurable(monkeypatch, captured_emits):
     }
 
 
-def test_commits_after_review_are_not_stale(monkeypatch, captured_emits):
-    """Fixes pushed after the blocking review (decision still
-    CHANGES_REQUESTED until re-review) must NOT nag — and nothing is
-    recorded, so a NEWER blocking review re-arms the reminder."""
+@pytest.mark.parametrize("commit_date", ["2026-06-11T13:00:00Z", "2026-06-11T13:00:00+02:00", None])
+def test_commit_date_cannot_settle_a_blocking_review(monkeypatch, captured_emits, commit_date):
+    review = _review("jasoncarreira", "CHANGES_REQUESTED", "2026-06-11T12:00:00Z", "d" * 40)
     _patch_api(
         monkeypatch,
-        prs=[_pr(639, "bbb222")],
-        reviews_by_pr={639: [
-            _review("jasoncarreira", "CHANGES_REQUESTED", "2026-06-11T12:00:00Z"),
-        ]},
-        commit_dates={"bbb222": "2026-06-11T13:00:00Z"},  # head AFTER review
-    )
-    count, cursor = poller._check_own_changes_requested(
-        "o/r", "tok", "mimir-bot", {}, now=NOW,
-    )
-    assert count == 0
-    assert cursor == {}
-    assert captured_emits == []
-
-
-def test_offset_commit_date_is_compared_as_an_instant(
-    monkeypatch, captured_emits,
-):
-    """13:00 +02:00 predates 12:00 UTC despite sorting after it."""
-    _patch_api(
-        monkeypatch,
-        prs=[_pr(644, "offset-head")],
-        reviews_by_pr={644: [
-            _review("jasoncarreira", "CHANGES_REQUESTED", "2026-06-11T12:00:00Z"),
-        ]},
-        commit_dates={"offset-head": "2026-06-11T13:00:00+02:00"},
+        prs=[_pr(644, "a" * 40)],
+        reviews_by_pr={644: [review]},
+        commit_dates={"a" * 40: commit_date},
     )
 
     count, cursor = poller._check_own_changes_requested(
@@ -265,24 +243,19 @@ def test_offset_commit_date_is_compared_as_an_instant(
     )
 
     assert count == 1
-    assert cursor == {"644": _entry("offset-head")}
-    assert len(captured_emits) == 1
+    assert cursor == {"644": _entry("a" * 40)}
+    [proposal] = captured_emits
+    assert proposal["source_version"] == poller.remediation_review_version([review])
+    assert proposal["head_repo"] == "o/r" and proposal["base_ref"] == "main"
 
 
 def test_content_free_rebase_resets_attempt_budget(
     monkeypatch, captured_emits,
 ):
-    """A content-free rebase can make committer-date newer than the
-    blocking review without addressing feedback.
-
-    The first compare fixture intentionally has non-empty ``files`` —
-    the real GitHub three-dot shape for a rebased PR is merge-base →
-    current head, not reviewed-head → current-head tree equality.
-    """
-    unchanged_patch = "@@ -1 +1 @@\n-old\n+new"
+    """A head/base advance starts a new reminder series, not a diff verdict."""
     _patch_api(
         monkeypatch,
-        prs=[_pr(642, "rebased-head", base_sha="new-base")],
+        prs=[_pr(642, "rebased-head", base_sha=FRESH_BASE)],
         reviews_by_pr={642: [
             _review(
                 "jasoncarreira",
@@ -292,29 +265,6 @@ def test_content_free_rebase_resets_attempt_budget(
             ),
         ]},
         commit_dates={"rebased-head": "2026-06-11T13:00:00Z"},
-        compares={
-            "reviewed-head...rebased-head": {
-                "status": "diverged",
-                "ahead_by": 1,
-                "behind_by": 1,
-                "merge_base_commit": {"sha": "old-base"},
-                "files": [{"filename": "poller.py", "patch": unchanged_patch}],
-            },
-            "old-base...reviewed-head": {
-                "files": [{
-                    "filename": "poller.py",
-                    "status": "modified",
-                    "patch": unchanged_patch,
-                }],
-            },
-            "new-base...rebased-head": {
-                "files": [{
-                    "filename": "poller.py",
-                    "status": "modified",
-                    "patch": unchanged_patch,
-                }],
-            },
-        },
     )
     prior = {"642": _entry("reviewed-head")}
     count, cursor = poller._check_own_changes_requested(
@@ -323,7 +273,7 @@ def test_content_free_rebase_resets_attempt_budget(
     )
     assert count == 1
     assert cursor == {
-        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha="new-base"),
+        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha=FRESH_BASE),
     }
     assert captured_emits[0]["attempt"] == 1
 
@@ -333,17 +283,16 @@ def test_content_free_rebase_resets_attempt_budget(
     )
     assert count == 0
     assert cursor == {
-        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha="new-base"),
+        "642": _entry("rebased-head", "2026-07-19T12:59:59Z", base_sha=FRESH_BASE),
     }
     [ev] = captured_emits
     assert ev["event_type"] == "pr_changes_requested_stale"
 
 
-def test_real_fix_commit_after_review_suppresses_stale_reminder(
+def test_head_only_delta_does_not_suppress_proof_request(
     monkeypatch, captured_emits,
 ):
-    """A newer head with a non-empty diff from the reviewed commit is
-    treated as fixes-pushed/awaiting re-review, so no stale reminder."""
+    """A head-only compare is not proof of a changed published PR diff."""
     _patch_api(
         monkeypatch,
         prs=[_pr(643, "fixed-head")],
@@ -370,9 +319,11 @@ def test_real_fix_commit_after_review_suppresses_stale_reminder(
         "o/r", "tok", "mimir-bot", {"643": _entry("reviewed-head")},
         now=NOW + timedelta(minutes=60),
     )
-    assert count == 0
-    assert cursor == {}
-    assert captured_emits == []
+    assert count == 1
+    assert cursor == {"643": _entry("fixed-head", "2026-07-19T13:00:00Z")}
+    [proposal] = captured_emits
+    assert proposal["event_type"] == "pr_changes_requested_stale"
+    assert proposal["head_sha"] == "fixed-head" and proposal["base_sha"] == BASE_SHA
 
 def test_later_approval_clears_blocking_state(monkeypatch, captured_emits):
     """A reviewer's later APPROVED supersedes their earlier
@@ -425,23 +376,6 @@ def test_unresolved_new_head_reminds_again_after_interval(
     )
     assert count == 1
     assert cursor == {"638": _entry("ddd444", "2026-07-19T13:00:00Z")}
-
-
-def test_unknown_head_date_counts_as_stale_once(monkeypatch, captured_emits):
-    """Commit-date lookup failure remains conservatively stale."""
-    _patch_api(
-        monkeypatch,
-        prs=[_pr(641, "eee555")],
-        reviews_by_pr={641: [
-            _review("jasoncarreira", "CHANGES_REQUESTED", "2026-06-11T12:00:00Z"),
-        ]},
-        commit_dates={},  # /commits/<sha> returns None
-    )
-    count, cursor = poller._check_own_changes_requested(
-        "o/r", "tok", "mimir-bot", {}, now=NOW,
-    )
-    assert count == 1
-    assert cursor == {"641": _entry("eee555")}
 
 
 def test_legacy_cursor_migrates_quietly(
@@ -687,19 +621,19 @@ def test_consumed_base_change_starts_fresh_reminder_series(
     )
     # Refusal, exhausted delivered budget, or still-pending old work.
     assert not any(e.get("event_type") for e in captured_emits)
-    pr["base"]["sha"] = "fresh-live-base"
+    pr["base"]["sha"] = FRESH_BASE
     count, cursor = poller._check_own_changes_requested(
         "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2, minutes=1),
     )
     assert count == 1
     event = captured_emits[-1]
     assert event["event_type"] == "pr_changes_requested_stale"
-    assert event["base_sha"] == "fresh-live-base"
+    assert event["base_sha"] == FRESH_BASE
     assert event["attempt"] == 1
     assert event["prior_refusal_reasons"] == []
     assert event["prior_self_clearing_refusals"] == 0
     assert cursor["638"]["attempts"] == 0
-    assert cursor["638"]["base_sha"] == "fresh-live-base"
+    assert cursor["638"]["base_sha"] == FRESH_BASE
     # The new series still debounces; base freshness does not mean emit storms.
     count, later = poller._check_own_changes_requested(
         "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(hours=2, minutes=2),
@@ -897,7 +831,7 @@ def test_fact_advance_after_self_clearing_refusal_parking_emits_immediately(
     assert captured_emits == []
 
     if changed_fact == "base":
-        pr["base"]["sha"] = "fresh-live-base"
+        pr["base"]["sha"] = FRESH_BASE
     else:
         pr["head"]["sha"] = "new-head"
     count, cursor = poller._check_own_changes_requested(
@@ -919,7 +853,7 @@ def test_old_base_refusals_do_not_count_against_current_refusal_series(
 ):
     _patch_api(
         monkeypatch,
-        prs=[_pr(638, "aaa111", base_sha="fresh-live-base")],
+        prs=[_pr(638, "aaa111", base_sha=FRESH_BASE)],
         reviews_by_pr={638: [_review(
             "reviewer", "CHANGES_REQUESTED", "2026-07-19T11:00:00Z",
         )]},
@@ -934,12 +868,12 @@ def test_old_base_refusals_do_not_count_against_current_refusal_series(
         )
         refused["outcome_reason"] = "base_advanced_since_event"
         if attempt == poller.REVIEW_REQUEST_MAX_ATTEMPTS - 1:
-            refused["event"]["extra"]["items"][0]["base_sha"] = "fresh-live-base"
+            refused["event"]["extra"]["items"][0]["base_sha"] = FRESH_BASE
         entries[str(attempt)] = refused
     _write_recovery(tmp_path, entries)
     # Already on the new base: cursor reset alone cannot make this pass.
     prior = {"638": _entry(
-        "aaa111", "2026-07-19T14:00:00Z", attempts=0, base_sha="fresh-live-base",
+        "aaa111", "2026-07-19T14:00:00Z", attempts=0, base_sha=FRESH_BASE,
     )}
     count, cursor = poller._check_own_changes_requested(
         "o/r", "tok", "mimir-bot", prior, now=NOW + timedelta(hours=3),
@@ -973,7 +907,7 @@ async def test_repeated_refused_turns_never_exhaust_remediation_budget(
         "repo": "o/r",
         "number": 638,
         "head_sha": "aaa111",
-        "base_sha": "base-sha",
+        "base_sha": BASE_SHA,
     }
     for attempt in range(poller.REVIEW_REQUEST_MAX_ATTEMPTS + 1):
         source_id = f"refused-{attempt}"
@@ -1173,6 +1107,27 @@ def test_other_authors_and_no_me_are_skipped(monkeypatch, captured_emits):
     count, cursor = poller._check_own_changes_requested("o/r", "tok", "", {})
     assert count == 0 and cursor == {}
     assert captured_emits == []
+
+
+def test_partial_ownership_then_valid_listing_preserves_reminder_budget(monkeypatch, captured_emits):
+    pr = _pr(638, "a" * 40)
+    head_repo = pr["head"].pop("repo")
+    prior = {"638": _entry(pr["head"]["sha"], attempts=2)}
+    _patch_api(monkeypatch, prs=[pr], reviews_by_pr={638: [
+        _review("reviewer", "CHANGES_REQUESTED", "2026-07-19T11:00:00Z"),
+    ]})
+
+    count, cursor = poller._check_own_changes_requested("o/r", "tok", "mimir-bot", prior, now=NOW)
+    assert count == 0 and cursor == prior
+    [notice] = captured_emits
+    assert notice["signal"] == "pr_remediation_discovery_deferred"
+    assert notice["operator_visible"] is True
+
+    pr["head"]["repo"] = head_repo
+    count, cursor = poller._check_own_changes_requested(
+        "o/r", "tok", "mimir-bot", cursor, now=NOW + timedelta(minutes=1),
+    )
+    assert count == 0 and cursor == prior and captured_emits == [notice]
 
 
 def test_pr_list_api_failure_preserves_prior_cursor(

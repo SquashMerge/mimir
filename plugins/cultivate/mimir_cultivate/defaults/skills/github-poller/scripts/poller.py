@@ -1468,10 +1468,22 @@ class _RemediationOwnership:
             counts[event_type] = counts.get(event_type, 0) + 1
 
 
+def _framework_triage_ownership(repo: str, me: str, pr: dict) -> bool | None:
+    head, author = pr.get("head"), pr.get("user")
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    login = author.get("login") if isinstance(author, dict) else None
+    if not me:
+        return False
+    if (not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9-]+(?:\[bot\])?", login)
+            or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
+            or {".", ".."}.intersection(name.split("/"))):
+        return None
+    return name.casefold() == repo.casefold() and login == me
+
+
 def _can_propose_framework_triage(repo: str, me: str, pr: dict) -> bool:
-    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
-    return (isinstance(head_repo, str) and head_repo.casefold() == repo.casefold()
-            and bool(me) and (pr.get("user") or {}).get("login") == me)
+    return _framework_triage_ownership(repo, me, pr) is True
 
 
 def _feedback_can_remediate(
@@ -2925,12 +2937,12 @@ def _check_own_changes_requested(
     Cleanup remains rebuild-on-every-poll: closed, merged, fixed, and
     no-longer-blocked PRs are not copied into the returned dict.
 
-    Empty ``me`` → skipped entirely (no self identity to match).
+    Empty ``me`` → skip proposals without resetting the prior cursor.
     On the PR-list API failing, ``prior`` is preserved unchanged so a
     transient failure doesn't re-fire already-reminded states.
     """
     if not me:
-        return 0, {}
+        return 0, dict(prior)
     ownership = ownership or _RemediationOwnership(repo, me, token, tick_budget)
     from mimir_cultivate.worklink.pr_ownership import review_handoff_at
 
@@ -2953,8 +2965,7 @@ def _check_own_changes_requested(
     reconciled = 0
     for pr in data:
         number = pr.get("number")
-        head_sha = (pr.get("head") or {}).get("sha") or ""
-        if not number or not head_sha:
+        if not number:
             continue
         key = str(number)
         # Record the consumed input even on debounce/refusal paths. Legacy
@@ -2969,6 +2980,14 @@ def _check_own_changes_requested(
                 new[key] = prior[key]
             continue
         reconciled += 1
+        owned = _framework_triage_ownership(repo, me, pr)
+        head = pr.get("head")
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if owned is None or not isinstance(head_sha, str) or not head_sha:
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
+            continue
         reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token)
         if not isinstance(reviews, list):
             # Cannot determine review state — preserve the dedupe entry
@@ -2987,7 +3006,7 @@ def _check_own_changes_requested(
         blocking = remediation_blocking_reviews(reviews, me)
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
-        if not _can_propose_framework_triage(repo, me, pr):
+        if not owned:
             ownership.skipped("pr_changes_requested_stale")
             continue
         # The consumed base is the live branch tip, never the PR's lazily
@@ -3833,11 +3852,13 @@ def _deliver_pr_ci(
             "`pr_job_log` and classify with "
             "repo_diff(mode='base', failing_test=<test path>, "
             "imported_modules=<module paths>, inputs=<test input paths>). "
-            "Report unrelated or insufficient evidence with "
+            "Only request Worklink changes with a current candidate ID and when the classifier "
+            "links the failure to the PR or attests an exact repair scope. "
+            "Otherwise report unrelated or insufficient evidence with "
             "`pr_comment` or operator escalation and leave the PR unchanged. "
             f"{pr.get('html_url', '')}"
         )
-        if not _emit(
+        if _emit(
             prompt,
             remediation=True,
             event_type="pr_ci_failure",
@@ -3848,7 +3869,7 @@ def _deliver_pr_ci(
             base_sha=event_base_sha,
             source_version=generation,
             **common,
-        ):
+        ) is False:
             return 0, entry or {}
     else:
         ownership.skipped("pr_ci_failure")

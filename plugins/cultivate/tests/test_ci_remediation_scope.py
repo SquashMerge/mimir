@@ -42,8 +42,9 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         "id": 2, "repository": {"full_name": repo}, "head_sha": oid,
         "status": "completed", "conclusion": "failure",
         "workflow_id": 10, "check_suite_id": 42, "run_attempt": 1, "run_number": 12,
+        "event": "pull_request", "head_branch": "worklink/7",
     }
-    listed = dict(run)
+    listed, listed_job = dict(run), dict(job)
     if case == "wrong_check":
         job["check_run_url"] = f"https://api.github.com/repos/{repo}/check-runs/4"
     elif case == "wrong_run":
@@ -58,12 +59,13 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         run["conclusion"] = "success"
     client = forge.GitHubForgeClient(token="fixture")
     records = {
-        f"/repos/{repo}/commits/{oid}/check-runs?per_page=100": checks,
+        f"/repos/{repo}/commits/{oid}/check-runs?filter=all&per_page=100": checks,
         f"/repos/{repo}/actions/runs?head_sha={oid}&per_page=100": {
             "total_count": 1, "workflow_runs": [listed],
         },
         f"/repos/{repo}/actions/jobs/3": job,
         f"/repos/{repo}/actions/runs/2": run,
+        f"/repos/{repo}/actions/runs/2/attempts/1/jobs?per_page=100": {"total_count": 1, "jobs": [listed_job]},
     }
     monkeypatch.setattr(client, "_request", lambda _, endpoint, **kwargs: records[endpoint])
     calls = []
@@ -73,13 +75,18 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         return b"", "log no longer available"
 
     monkeypatch.setattr(ci, "capture_job_log", capture)
+    if case != "reference_only":
+        with pytest.raises(forge.PRRemediationDeferred):
+            client.remediation_ci_evidence(scope)
+        assert not calls
+        return
     [evidence] = client.remediation_ci_evidence(scope).jobs
     assert (evidence.repo_slug, evidence.head_oid, evidence.check_id, evidence.run_id, evidence.job_id) == (
         repo, oid, 5, 2, 3,
     )
-    assert evidence.availability == ("reference_only" if case == "reference_only" else "unavailable")
+    assert evidence.availability == "reference_only"
     assert evidence.log_text is None and not evidence.excerpt
-    assert calls == ([(repo, 3)] if case == "reference_only" else [])
+    assert calls == [(repo, 3)]
 
 
 def classify(state, *, paths=(), inputs=(), auth=None):

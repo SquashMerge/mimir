@@ -138,14 +138,14 @@ def _submit_pr_remediation(
             order=asdict(order) if order else {}, mode=decision.decision, submission=submission,
             attachment=attachment, reason=decision.reason, allow_new_arm=allow_new_arm,
         )
-    except (PRRemediationDeferred, _StaleRemediationSource) as exc:
+    except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
         if state is not None:
             object.__setattr__(state, "ci_remediation_limit", None)
             object.__setattr__(state, "ci_unrelated_probe", None)
-        disposition = "deferred" if isinstance(exc, PRRemediationDeferred) else "refused"
-        raise ToolException(f"worklink_run {disposition}: {exc}") from exc
-    except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
-        raise ToolException("worklink_run refused: PR admission evidence or protected state could not be verified") from exc
+        if isinstance(exc, (PRRemediationDeferred, _StaleRemediationSource)):
+            disposition = "deferred" if isinstance(exc, PRRemediationDeferred) else "refused"
+            raise ToolException(f"worklink_run {disposition}: {exc}") from exc
+        raise ToolException("worklink_run deferred: PR admission evidence or protected state could not be verified") from exc
     if status == "deferred":
         raise ToolException("worklink_run deferred: no eligible owner or an existing producer is still binding this PR")
     if status == "pressure_check":
