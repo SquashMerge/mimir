@@ -1208,6 +1208,7 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
                                            user={"login": "assigner"}, commit_id=api.alternate)]
             api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {
                 "ahead_by": 1, "behind_by": 0, "merge_base_commit": {"sha": api.alternate},
+                "files": [dict(filename="file.txt", status="modified", patch=api.patch)],
             }
         elif kind == "pr_mergeability_rebase":
             api.queued = True
@@ -1253,6 +1254,67 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
                    and len(row["excerpt"].encode()) == 4096 for row in excerpts)
     with policy_scope(api.policy):
         repository.cleanup_deferred_pr_checkouts(auth)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["code_change", "attach_only", "missing_reverse", "unchanged_rebase"])
+async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review, monkeypatch, case):
+    from mimir_cultivate import forge
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    api = fork_review
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    reviewed = "f" * 40
+    review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
+                  submitted_at=api.stamp(api.now - 86400), commit_id=reviewed, body="Please address my review")
+    api.review_rows = [review]
+    forward = f"repos/{REPO}/compare/{reviewed}...{api.head}"
+    reverse = f"repos/{REPO}/compare/{api.head}...{reviewed}"
+    api.records[forward] = dict(status="behind", ahead_by=0, behind_by=1, merge_base_commit={"sha": api.head},
+                                files=[])
+    api.records[reverse] = dict(status="ahead", ahead_by=1, behind_by=0, merge_base_commit={"sha": api.head},
+                                files=[])
+    changed_file = dict(filename="file.txt", status="modified", patch=api.patch)
+    if case == "unchanged_rebase":
+        old_base = "e" * 40
+        api.records[forward] = dict(status="diverged", ahead_by=1, behind_by=1, merge_base_commit={"sha": old_base})
+        api.records[f"repos/{REPO}/compare/{old_base}...{reviewed}"] = {"files": [changed_file]}
+        api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {"files": [changed_file.copy()]}
+    if case == "attach_only":
+        ownership.begin_leaf_publication(api.home, REPO, api.pr["head"]["ref"], 38, 1, head_repo=REPO)
+        ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
+    version = forge.remediation_review_version(api.review_rows)
+    _, auth = await api.fire(dict(
+        event_type="pr_changes_requested_stale", repo=REPO, number=372, url=PR_URL, author=BOT,
+        prompt="A review is still blocking", head_sha=api.head, head_repo=REPO,
+        head_ref=api.pr["head"]["ref"], head_remote="origin", base_ref="main", base_sha=api.alternate,
+        source_version=version,
+    ))
+    assert auth.repo_review_state.dispatch_binding.derived_version == version
+    before = ownership.read_pr_ledger(api.home)
+    api.calls.clear()
+    # Correct the earlier provider snapshot, without changing the review
+    # generation or the scoped PR identity. The forward compare stays empty.
+    if case == "missing_reverse":
+        api.records[reverse] = None
+    elif case != "unchanged_rebase":
+        api.records[reverse]["files"] = [changed_file]
+    decision = "attach_only" if case == "attach_only" else "code_change"
+    fields = {"requested_changes": "Apply the review feedback"} if decision == "code_change" else {}
+    result, calls = await _dispatch_tool(api, auth, decision, **fields)
+    assert calls and forward in api.calls
+    ledger = ownership.read_pr_ledger(api.home)
+    if case == "unchanged_rebase":
+        assert result.status == "success", result.content
+        [delivery] = ledger["deliveries"].values()
+        assert delivery["status"] == "queued"
+        assert delivery["order"]["reviews"][0]["provider_id"] == review["id"]
+        return
+    assert ledger == before
+    assert result.status == "error", result.content
+    assert reverse in api.calls and not api.posted
 
 
 @pytest.mark.asyncio
@@ -1835,7 +1897,7 @@ async def test_pr_remediation_dispatch_locked_producer_keeps_undurable_feedback(
                 check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/9",
             ),
             f"repos/{REPO}/check-runs/9/annotations?per_page=100": [
-                dict(path="file.txt", start_line=1, end_line=1, annotation_level="failure"),
+                _test_failure_annotation("file.txt"),
             ],
         })
 
@@ -2044,16 +2106,33 @@ async def test_pr_remediation_dispatch_exact_return_still_requires_live_policy(f
     )
 
 
+def _test_failure_annotation(test_path, *, name="test_input", imports=(), inputs=()):
+    return dict(path=test_path, start_line=1, end_line=1, annotation_level="failure", message="Mismatch",
+                raw_details=json.dumps(dict(schema="worklink.test-failure/v1", test_path=test_path,
+                                            test_name=name, imported_modules=imports, inputs=inputs)))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["related", "unrelated", "uncorroborated", "split_diagnostics", "green",
                                   "green_report", "replaced", "partial", "override", "edited_override",
-                                  "mixed_evidence", "multiple_jobs", "changed_diagnostic"])
+                                  "mixed_evidence", "multiple_jobs", "changed_diagnostic", "import_only",
+                                  "input_only", "mixed_paths", "wrong_role"])
 async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatch, case):
     from mimir import github_identity
     from mimir_cultivate import forge
-    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+    from mimir_cultivate.worklink import pr_ownership as ownership
+    from tests.test_pr_checkout_lease import _git
 
     api = fork_review
+    path_cases = {"import_only", "input_only", "mixed_paths", "wrong_role", "split_diagnostics", "changed_diagnostic"}
+    module, data = "transform.py", "fixture.json"
+    if case in path_cases:
+        (api.source / module).write_text("VALUE = 3\n")
+        (api.source / data).write_text('{"value": 3}\n')
+        _git(api.source, "add", module, data)
+        _git(api.source, "commit", "-qm", "Change module and input")
+        api.head = api.pr["head"]["sha"] = _git(api.source, "rev-parse", "HEAD")
+        _git(api.source, "push", "-q", "origin", "HEAD:refs/pull/372/head")
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
     monkeypatch.setenv("WORKLINK_REPO", str(api.source))
@@ -2072,13 +2151,24 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         "status": "completed", "conclusion": "failure",
     }
     api.workflows = [api.records[f"repos/{REPO}/actions/runs/28"]]
-    annotation = dict(path="file.txt", start_line=1, end_line=1, annotation_level="failure", message="Mismatch")
+    failing_test = "tests/test_input.py" if case in path_cases else "file.txt"
+    imports = (module,) if case in path_cases - {"input_only"} else ()
+    inputs = (data,) if case in {"input_only", "mixed_paths", "split_diagnostics"} else ()
+    annotation = _test_failure_annotation(failing_test, imports=imports, inputs=inputs)
     annotations_url = f"repos/{REPO}/check-runs/9/annotations?per_page=100"
-    api.records[annotations_url] = [
-        (dict(annotation, path="tests/other.py") if case in {"uncorroborated", "split_diagnostics"} else annotation),
-    ]
+    api.records[annotations_url] = [annotation]
+    if case == "uncorroborated":
+        api.records[annotations_url] = [
+            _test_failure_annotation("tests/other.py"),
+            dict(annotation, raw_details=None, title="Unrelated lint failure"),
+        ]
     if case == "split_diagnostics":
-        api.records[annotations_url].append(dict(annotation, annotation_level="notice"))
+        api.records[annotations_url] = [
+            _test_failure_annotation(failing_test, name="test_import", imports=imports),
+            _test_failure_annotation(failing_test, name="test_data", inputs=inputs),
+        ]
+    if case == "wrong_role":
+        api.records[annotations_url] = [_test_failure_annotation(failing_test, inputs=imports)]
     captures = []
     if case in {"mixed_evidence", "multiple_jobs"}:
         for check_id, job_id in ([(10, 20), (11, 21)] if case == "mixed_evidence" else [(10, 20)]):
@@ -2093,8 +2183,11 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
 
     def capture(repo, job, **kwargs):
         captures.append((repo, job, kwargs["limit"]))
+        api.calls.append(f"capture:{job}")
         if case == "edited_override" and len(captures) == 2:
             api.comment_rows[0]["updated_at"] = api.stamp(api.now)
+        if case == "changed_diagnostic" and len(captures) == 2:
+            annotation.update(_test_failure_annotation(failing_test, name="test_different_failure", imports=imports))
         if job == 20 and case == "mixed_evidence":
             return b"", "log expired"
         path = b"tests/other.py" if case == "uncorroborated" else b"file.txt"
@@ -2128,12 +2221,13 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     assert checkout.status == "success" and api.head in checkout.content, checkout.content
     arguments = {
         "repository": REPO, "pull_request": 372, "mode": "base",
-        "failing_test": "tests/unrelated.py" if case in {"unrelated", "override", "edited_override"} else "file.txt",
+        "failing_test": "tests/unrelated.py" if case in {"unrelated", "override", "edited_override"} else failing_test,
+        "imported_modules": imports, "inputs": inputs,
     }
     if case in {"override", "edited_override"}:
         arguments["paths"] = ("docs/literal.md",)
     diff, _ = await _review_tool(api, auth, "repo_diff", arguments)
-    if case in {"unrelated", "uncorroborated", "split_diagnostics"}:
+    if case in {"unrelated", "uncorroborated", "split_diagnostics", "wrong_role"}:
         assert "ci_failure_unrelated" in diff.content
     else:
         assert "ci_failure_related" in diff.content, diff.content
@@ -2143,8 +2237,6 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         api.checks[0]["id"] += 1
     if case == "partial":
         api.total_checks = len(api.checks) + 1
-    if case == "changed_diagnostic":
-        annotation["message"] = "The failure location describes different evidence"
     if case in {"green_report", "unrelated"}:
         monkeypatch.setattr(github_identity, "_verified_identity", (
             BOT, github_identity.credential_fingerprint(api.config.env["GITHUB_TOKEN"]),
@@ -2159,26 +2251,40 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
             api, auth, "no_job", reason="green_rerun" if case == "green_report" else "unrelated_ci",
         )
         assert settled.status == "success", settled.content
-        ledger = read_pr_ledger(api.home)
+        ledger = ownership.read_pr_ledger(api.home)
         [delivery] = ledger["deliveries"].values()
         assert api.posted == [reply] and not ledger["prs"] and delivery["status"] == "no_job"
         return
-    result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix the test failure")
-    ledger = read_pr_ledger(api.home)
-    if case not in {"related", "override", "mixed_evidence", "multiple_jobs"}:
+    before = ownership.read_pr_ledger(api.home)
+    api.calls.clear()
+    result, calls = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix the test failure")
+    assert calls
+    ledger = ownership.read_pr_ledger(api.home)
+    if case not in {"related", "override", "mixed_evidence", "multiple_jobs", "import_only", "input_only", "mixed_paths"}:
         assert result.status == "error", result.content
-        assert not ledger["deliveries"]
+        assert ledger == before and not api.posted
         assert len(captures) == (2 if case in {"edited_override", "changed_diagnostic"} else 1)
+        if case == "changed_diagnostic":
+            assert annotations_url in api.calls[api.calls.index("capture:19") + 1:]
         return
     assert result.status == "success", result.content
     [row] = ledger["deliveries"].values()
     order = row["order"]
+    assert row["status"] == "queued" and ledger["prs"][f"{REPO}#372"]["order"] == order
     assert order["suite_ids"] == ["focused"]
     assert order["ci_limit"]["head_oid"] == api.head
     assert order["ci_limit"]["failure_job"] == [9, 28, 19]
     if case == "override":
         assert order["ci_limit"]["requested_edit_paths"] == ["docs/literal.md"]
         assert order["ci_limit"]["override"]["comment_id"] == 901
+    elif case in path_cases:
+        assert order["ci_limit"]["matched_paths"] == sorted(imports + inputs)
+        assert order["ci_limit"]["failure_diagnostic"] == hashlib.sha256(
+            json.dumps(annotation, sort_keys=True).encode(),
+        ).hexdigest()
+        after_capture = api.calls[api.calls.index("capture:19") + 1:]
+        assert annotations_url in after_capture
+        assert f"repos/{REPO}/pulls/372" in after_capture[after_capture.index(annotations_url) + 1:]
     expected_jobs = [19, 20] if case in {"mixed_evidence", "multiple_jobs"} else [19]
     assert captures == [(REPO, job, 4096) for job in expected_jobs * 2]
     log = order["ci"][0]

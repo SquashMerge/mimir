@@ -96,6 +96,25 @@ class PRRemediationReview:
 
 
 @dataclass(frozen=True)
+class PRRemediationFailure:
+    test_path: str
+    imported_modules: tuple[str, ...]
+    inputs: tuple[str, ...]
+    version: str
+
+    def __post_init__(self) -> None:
+        for name in ("imported_modules", "inputs"):
+            object.__setattr__(self, name, _pr_items(getattr(self, name), 64, str))
+        for path in (self.test_path, *self.imported_modules, *self.inputs):
+            _pr_text(path, 1024)
+            if (any(part in {"", ".", ".."} for part in path.split("/"))
+                    or re.search(r"[\x00-\x1f\x7f*?\[\]\\]", path)):
+                raise ValueError("invalid CI failure path")
+        if not isinstance(self.version, str) or re.fullmatch(r"[0-9a-f]{64}", self.version) is None:
+            raise ValueError("invalid CI failure diagnostic version")
+
+
+@dataclass(frozen=True)
 class PRRemediationCI:
     repo_slug: str
     head_oid: str
@@ -106,7 +125,7 @@ class PRRemediationCI:
     excerpt: str = ""
     log_text: str | None = field(default=None, repr=False)
     truncated: bool = False
-    failure_diagnostics: tuple[tuple[str, str], ...] = ()
+    failure_diagnostics: tuple[PRRemediationFailure, ...] = ()
 
     def __post_init__(self) -> None:
         from .checkout import canonical_pr_repository
@@ -125,19 +144,10 @@ class PRRemediationCI:
             raise ValueError("CI evidence without available verified bytes cannot carry text")
         if type(self.truncated) is not bool:
             raise ValueError("invalid CI truncation flag")
-        if (not isinstance(self.failure_diagnostics, (list, tuple)) or len(self.failure_diagnostics) > 16
-                or (self.availability == "unavailable" and self.failure_diagnostics)):
+        diagnostics = _pr_items(self.failure_diagnostics, 16, PRRemediationFailure)
+        if self.availability == "unavailable" and diagnostics:
             raise ValueError("invalid CI failure diagnostics")
-        diagnostics = []
-        for entry in self.failure_diagnostics:
-            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-                raise ValueError("invalid CI failure diagnostic")
-            path, version = entry
-            _pr_text(path, 1024)
-            if not isinstance(version, str) or re.fullmatch(r"[0-9a-f]{64}", version) is None:
-                raise ValueError("invalid CI failure diagnostic version")
-            diagnostics.append((path, version))
-        object.__setattr__(self, "failure_diagnostics", tuple(diagnostics))
+        object.__setattr__(self, "failure_diagnostics", diagnostics)
 
     def _material(self) -> bytes | None:
         if self.availability == "available":

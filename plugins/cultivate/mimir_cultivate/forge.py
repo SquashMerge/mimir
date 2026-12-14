@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
@@ -16,7 +16,9 @@ from .review_checks import approval_blocker
 
 if TYPE_CHECKING:
     from .policy import RepoReviewState
-    from .worklink.compute import PRRemediationCI, PRRemediationCILimit, PRRemediationOrder, PRRemediationReview
+    from .worklink.compute import (
+        PRRemediationCI, PRRemediationCILimit, PRRemediationFailure, PRRemediationOrder, PRRemediationReview,
+    )
 
 
 class ForgeError(RuntimeError):
@@ -1229,7 +1231,7 @@ class GitHubForgeClient:
             raise ForgeError("run is not a completed failing run")
 
     def remediation_ci_evidence(
-        self, scope: RepoPRActionScope, *, expected_version: str | None = None,
+        self, scope: RepoPRActionScope, *, expected_version: str | None = None, capture_logs: bool = True,
     ) -> tuple[PRRemediationCI, ...]:
         from .worklink.compute import PRRemediationCI
 
@@ -1269,9 +1271,11 @@ class GitHubForgeClient:
                 evidence.append(PRRemediationCI(*identifiers, availability="unavailable"))
             else:
                 diagnostics = self._remediation_diagnostics(repository, check_id) if expected_version else ()
-                text, error = capture_job_log(
-                    repository, job_id, token=self._token, limit=4096, timeout=self._timeout,
-                )
+                text, error = b"", ""
+                if capture_logs:
+                    text, error = capture_job_log(
+                        repository, job_id, token=self._token, limit=4096, timeout=self._timeout,
+                    )
                 excerpt, truncated = _bounded_remediation_excerpt(text.decode("utf-8", errors="replace"))
                 evidence.append(PRRemediationCI(
                     *identifiers, availability="available" if excerpt and not error else "reference_only",
@@ -1283,30 +1287,19 @@ class GitHubForgeClient:
                 break
         return tuple(evidence)
 
-    def _remediation_diagnostics(self, repository: str, check_id: int) -> tuple[tuple[str, str], ...]:
-        """Use bounded GitHub failure locations, never prose in a job log, as path evidence."""
+    def _remediation_diagnostics(self, repository: str, check_id: int) -> tuple[PRRemediationFailure, ...]:
+        """Read correlated test facts only from the verified job's check."""
         try:
             rows = self._request("GET", f"/repos/{repository}/check-runs/{check_id}/annotations?per_page=100")
         except ForgeError:
             return ()
         if not isinstance(rows, list) or len(rows) >= 100:
             return ()  # No complete annotation set within the bound.
-        diagnostics = set()
+        diagnostics = {}
         for row in rows:
-            if not isinstance(row, dict) or row.get("annotation_level") != "failure":
-                continue
-            path, start, end = (row.get(key) for key in ("path", "start_line", "end_line"))
-            if (not isinstance(path, str) or not 0 < len(path.encode("utf-8")) <= 1024
-                    or any(part in {"", ".", ".."} for part in path.split("/"))
-                    or re.search(r"[\x00-\x1f\x7f\\]", path)
-                    or type(start) is not int or type(end) is not int or not 0 < start <= end):
-                continue
-            version = hashlib.sha256(json.dumps(
-                [row.get(key) for key in ("path", "start_line", "end_line", "start_column", "end_column",
-                                         "annotation_level", "title", "message", "raw_details")],
-            ).encode()).hexdigest()
-            diagnostics.add((path, version))
-        return tuple(sorted(diagnostics)[:16])
+            if (diagnostic := _remediation_test_failure(row)) is not None:
+                diagnostics[diagnostic.version] = diagnostic
+        return tuple(diagnostics[key] for key in sorted(diagnostics)[:16])
 
     def list_run_jobs(self, repository: str, run_id: int) -> list[dict[str, Any]]:
         """Return only bounded job and failed-step metadata for a named run."""
@@ -2353,10 +2346,11 @@ def _remediation_patch_signature(data: dict) -> tuple | None:
         # GitHub omits patches for binary or oversized files. When that
         # happens require the resulting blob identity, not just line counts.
         patch = file.get("patch")
-        if not isinstance(patch, str):
-            if not file.get("sha"):
+        if not isinstance(patch, str) or not patch:
+            blob = file.get("sha")
+            if not isinstance(blob, str) or not _SHA.fullmatch(blob):
                 return None
-            patch = (file["sha"], file.get("additions"), file.get("deletions"), file.get("changes"))
+            patch = (blob, file.get("additions"), file.get("deletions"), file.get("changes"))
         signatures[path] = (file.get("previous_filename"), file.get("status"), patch)
     return tuple(sorted(signatures.items()))
 
@@ -2371,11 +2365,14 @@ def remediation_review_diff_changed(
     if comparison is None:
         return None
     ancestor = _pr_object(comparison.get("merge_base_commit")).get("sha")
-    ahead, behind = comparison.get("ahead_by"), comparison.get("behind_by")
-    if comparison.get("status") == "identical" or (type(ahead) is int and ahead == 0):
-        return False
-    if ancestor == reviewed and type(behind) is int and behind == 0:
-        return True
+    if ancestor in (reviewed, head):
+        # Three-dot compares list changes from the merge base to the right
+        # commit. For a rewind, read in reverse to see what was removed.
+        delta = comparison if ancestor == reviewed else compare(head, reviewed)
+        if delta is None or _pr_object(delta.get("merge_base_commit")).get("sha") != ancestor:
+            return None
+        files = delta.get("files")
+        return bool(files) if isinstance(files, list) else None
     if not isinstance(ancestor, str) or not ancestor or not base:
         return None
     old, new = compare(ancestor, reviewed), compare(base, head)
@@ -3484,6 +3481,44 @@ def _remediation_reviews(
     return tuple(excerpts)
 
 
+def _remediation_test_failure(row: object) -> PRRemediationFailure | None:
+    from .worklink.compute import PRRemediationFailure
+
+    if not isinstance(row, dict) or row.get("annotation_level") != "failure":
+        return None
+    raw = row.get("raw_details")
+    if not isinstance(raw, str) or len(raw) > 8192:
+        return None
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate CI diagnostic fields")
+        return fields
+
+    try:
+        if len(raw.encode("utf-8")) > 8192:
+            return None
+        facts = json.loads(raw, object_pairs_hook=unique_fields)
+        if not isinstance(facts, dict) or facts.keys() != {
+            "schema", "test_path", "test_name", "imported_modules", "inputs",
+        } or facts["schema"] != "worklink.test-failure/v1":
+            return None
+        name = facts["test_name"]
+        if (not isinstance(name, str) or not name.strip() or len(name.encode("utf-8")) > 1024
+                or re.search(r"[\x00-\x1f\x7f]", name)):
+            return None
+        version = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+        diagnostic = PRRemediationFailure(facts["test_path"], facts["imported_modules"], facts["inputs"], version)
+    except (ValueError, RecursionError):
+        return None
+    start, end = row.get("start_line"), row.get("end_line")
+    if (type(start) is not int or type(end) is not int or not 0 < start <= end
+            or row.get("path") not in (diagnostic.test_path, *diagnostic.imported_modules, *diagnostic.inputs)):
+        return None
+    return diagnostic
+
+
 def remediation_ci_job(
     ci: tuple[PRRemediationCI, ...], limit: PRRemediationCILimit,
 ) -> tuple[tuple[int, int, int], str | None] | None:
@@ -3496,10 +3531,14 @@ def remediation_ci_job(
         if limit.override is not None:
             matches.append((job, None))
             continue
-        # A location describes one failure. Neither logs nor separate
-        # annotations can prove a relationship to an import or input.
-        if limit.matched_paths == (limit.failing_test,):
-            matches.extend((job, version) for path, version in item.failure_diagnostics if path == limit.failing_test)
+        for failure in item.failure_diagnostics:
+            if failure.test_path != limit.failing_test:
+                continue
+            corroborated = {failure.test_path}
+            corroborated.update(set(limit.imported_modules).intersection(failure.imported_modules))
+            corroborated.update(set(limit.inputs).intersection(failure.inputs))
+            if limit.matched_paths and corroborated.issuperset(limit.matched_paths):
+                matches.append((job, failure.version))
     return min(matches) if matches else None
 
 
@@ -3545,14 +3584,25 @@ def prepare_pr_remediation_delivery(
         binding.delivery_id, state.repo, state.pr_number, binding.head.pr_author,
         scope.head_repo, scope.destination_ref, scope.observed_head_sha, state.repo,
         f"refs/heads/{scope.base_ref}", scope.observed_base_sha, basis, requested_changes,
-        reviews=reviews, ci=ci, suite_ids=suites, ci_limit=limit,
+        reviews=reviews, ci=tuple(replace(item, failure_diagnostics=()) for item in ci),
+        suite_ids=suites, ci_limit=limit,
         handoff=PRRemediationHandoff(
             "assignment" if proof.kind == "assigned" else "tag", proof.provider_event_id, proof.version_digest,
         ) if proof else None,
     )
     resolve_pr_remediation_suites(order, root=Path(scope.canonical_root))
+
+    def recheck_ci() -> None:
+        assert limit is not None
+        selected = (limit.failure_job, limit.failure_diagnostic)
+        if remediation_ci_job(ci, limit) != selected:
+            raise ForgeError("the scoped CI evidence changed")
+        # Logs and review excerpts have already been captured. Read the
+        # actual job and diagnostics again before the closing identity read.
+        revalidate_ci(read_ci(scope, expected_version=binding.derived_version, capture_logs=False))
+
     _dispatch_live_review(context, state, client, actionable=True,
-                          before_close=(lambda: revalidate_ci(ci)) if limit is not None else None)
+                          before_close=recheck_ci if limit is not None else None)
     return order
 
 
