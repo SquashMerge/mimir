@@ -868,6 +868,8 @@ jobs:
       MIMIR_HEAVY_TIER: medium
       MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
       PYTEST_XDIST_AUTO_NUM_WORKERS: "6"
+      # Display-only: lets operators see which project/job holds or waits for the lease.
+      MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }} py${{ matrix.python-version }} #${{ github.run_number }}"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
