@@ -6919,6 +6919,18 @@ class RepoGitTools:
                     }
                 ):
                     return GitOperationResult(False, "base_remerge_tests_required", stderr=_REMERGE_TEST_GUIDANCE)
+                # A missing lane cannot excuse a failed or unresolved configured run.
+                blockers = {
+                    suite for (suite, _), status in self._state._remediation_test_results.items()
+                    if status == "failed"
+                    or (status != "passed" and self._state._remediation_unavailable_lanes)
+                }
+                if blockers:
+                    return GitOperationResult(
+                        False, "remediation_tests_not_passed",
+                        stderr="Configured test suites did not pass at this repair: "
+                        + ", ".join(sorted(blockers)),
+                    )
                 push_args = ["push", "--porcelain"]
                 if handoff or rewritten_history or self._scope.event_type == "pr_mergeability_conflicting":
                     push_args.append(
@@ -7617,13 +7629,13 @@ def _configured_command(
             matches = [default] if default is not None else []
         if len(matches) != 1:
             message = "select exactly one declared test suite: " + ", ".join(s.name for s in suites)
-            if suite is not None and not matches:
-                message += (
-                    f"; missing suite for requested lane {suite!r}: operator must declare "
-                    "a matching test_suites entry in $MIMIR_HOME/repositories.yaml "
-                    "(including any CI setup). PR CI remains the validation surface "
-                    "for anything not declared; this is an operator configuration gap, "
-                    "not an unsupported operation"
+            if isinstance(suite, str) and _TEST_SUITE_NAME.fullmatch(suite) and not matches:
+                raise ProjectTestRefusal(
+                    "test_suite_unavailable",
+                    message + f"; missing suite for requested lane {suite!r}: no "
+                    "matching test_suites entry in $MIMIR_HOME/repositories.yaml "
+                    "(including any CI setup). PR CI remains the validation surface for this lane",
+                    execution_started=False,
                 )
             if not matches and selectors and not legacy and suite is None:
                 unmatched = [
@@ -8500,6 +8512,7 @@ class _PreparedProjectTest:
     is_default: bool
     git_tools: RepoGitTools
     tested_head: str | None
+    source_lease: PRCheckoutLease | None
     clean_snapshot: bool
     conflict_resolution: bool
     node_inventory: frozenset[str]
@@ -8509,6 +8522,85 @@ class _PreparedProjectTest:
 
 def _test_step_passed(summary: Mapping[str, object]) -> bool:
     return summary["returncode"] == 0 and not (summary["timed_out"] or summary["output_limited"])
+
+
+def _is_remediation_candidate(state: RepoReviewState | None) -> bool:
+    if state is None or state.git_expected_head is None:
+        return False
+    scope = state.action_scope
+    return (
+        scope.event_type not in {"pr_mergeability_conflicting", "pr_mergeability_rebase"}
+        and RepoPRAction.PUSH.value in scope.allowed_operations
+        and state.git_expected_head != scope.observed_head_sha.lower()
+    )
+
+
+def _record_unavailable_suite(
+    state: RepoReviewState | None, exc: ProjectTestRefusal, suite: str | None,
+) -> None:
+    if exc.code == "test_suite_unavailable" and _is_remediation_candidate(state):
+        assert state is not None and suite is not None
+        state._remediation_unavailable_lanes.add(suite)
+
+
+def _report_ci_only_publication(state: RepoReviewState, result: dict[str, Any]) -> None:
+    """Report the verification split only after the repaired head was published."""
+    passed = sorted({
+        suite for (suite, _), status in state._remediation_test_results.items()
+        if status == "passed"
+    })
+    ci_only = sorted(state._remediation_unavailable_lanes.difference(passed))
+    if not ci_only:
+        return
+    scope = state.action_scope
+    evidence = {
+        "head_sha": scope.observed_head_sha,
+        "passed_locally": passed,
+        "not_run_locally_no_suite": ci_only,
+    }
+    passed_text = ", ".join(f"`{suite}`" for suite in passed) or "none"
+    ci_only_text = ", ".join(f"`{suite}`" for suite in ci_only)
+    result["test_evidence"] = evidence
+    result["publication_comment"] = (
+        f"Published repair `{scope.observed_head_sha}`.\n\n"
+        f"- Passed locally: {passed_text}\n"
+        f"- Not run locally (no suite); hosted CI only: {ci_only_text}\n\n"
+        "Review readiness waits for green hosted CI at this head."
+    )
+    from mimir.event_logger import log_event_sync
+
+    try:
+        log_event_sync(
+            "pr_remediation_published_ci_only",
+            repository=scope.canonical_repo, pull_request=scope.pr_number, **evidence,
+        )
+    except RuntimeError:
+        # Standalone tool callers may not have a process event logger.
+        pass
+
+
+def _record_remediation_test(
+    state: RepoReviewState | None, prepared: _PreparedProjectTest, result: ProjectTestResult | None,
+) -> None:
+    if not _is_remediation_candidate(state):
+        return
+    assert state is not None
+    lease = prepared.source_lease
+    if (
+        lease is None or state.checkout_lease is not lease or not lease.is_active
+        or state.git_expected_head != prepared.tested_head
+    ):
+        return
+    key = (prepared.suite_name, tuple(sorted(prepared.selected)))
+    if prepared.clean_snapshot and result is not None:
+        if result.ok:
+            state._remediation_test_results[key] = "passed"
+            return
+        if result.code == "tests_failed":
+            state._remediation_test_results[key] = "failed"
+            return
+    if state._remediation_test_results.get(key) != "failed":
+        state._remediation_test_results[key] = "incomplete"
 
 
 def _conflict_test_snapshot_matches(
@@ -8628,6 +8720,7 @@ class RepoProjectTests:
         )
         assert scope is not None
         retained = isinstance(scope, RetainedFactoryScope)
+        source_lease = self._state.checkout_lease if not retained else None
         if not retained and RepoPRAction.TEST.value not in scope.allowed_operations:
             raise ProjectTestRefusal("scope_action_denied", "scope does not grant repo.test", execution_started=False)
         if (not retained and RepoPRAction.PR_REVIEW.value in scope.allowed_operations
@@ -8718,7 +8811,10 @@ class RepoProjectTests:
         conflict_resolution = not retained and scope.event_type == "pr_mergeability_conflicting"
         tested_head = self._state.git_expected_head if not retained else None
         clean_snapshot = (
-            (retained or not (conflict_resolution or self._state.remerge_needs_test))
+            (retained or not (
+                conflict_resolution or self._state.remerge_needs_test
+                or _is_remediation_candidate(self._state)
+            ))
             or (
                 git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip() == tested_head
                 and not git_tools._command(("status", "--porcelain", "--untracked-files=all")).stdout
@@ -8834,8 +8930,8 @@ class RepoProjectTests:
             checkout, root, scope, repository, issue, selectors, selected, legs,
             paths_by_leg, tuple(widened_files_by_leg), tuple(nextest_selections_by_leg),
             nextest_legs, lease_environment,
-            command_source, suite_name, is_default, git_tools, tested_head, clean_snapshot, conflict_resolution,
-            node_inventory, scrubber, local_slot,
+            command_source, suite_name, is_default, git_tools, tested_head, source_lease,
+            clean_snapshot, conflict_resolution, node_inventory, scrubber, local_slot,
         )
 
     async def execute_prepared(
@@ -8852,6 +8948,8 @@ class RepoProjectTests:
                 closed = True
                 await self.close_prepared(prepared)
 
+        if record_evidence:
+            _record_remediation_test(self._state, prepared, None)
         try:
             result = await self._execute_prepared(
                 prepared, record_evidence=record_evidence, job_checkpoint=job_checkpoint,
@@ -8860,6 +8958,8 @@ class RepoProjectTests:
         finally:
             # Also covers configuration failures before the first worker.
             await close()
+        if record_evidence:
+            _record_remediation_test(self._state, prepared, result)
         if record_evidence and result.full_suite_evidence:
             assert self._state is not None
             head = self._state.git_expected_head
@@ -9251,8 +9351,9 @@ class RepoProjectTests:
                 False, "test_killed", result.exit_code, stdout, stderr,
                 **result_fields, **leg_report,
                 signal=killed_signal,
-                hint="Likely memory pressure, not a test failure. Check the shared per-home "
-                     "compile concurrency bound (medium: one of two slots; large: both slots).",
+                hint="Check if memory pressure killed the runner or this repair caused the signal. "
+                     "Check the shared per-home compile concurrency bound (medium: one of two "
+                     "slots; large: both slots) if memory pressure is suspected.",
                 git_context=_git_execution_context(),
             )
         if result.timed_out:
@@ -9688,6 +9789,7 @@ def _execute(
                     state.action_scope.canonical_repo, state.action_scope.pr_number,
                     previous_head,
                 )
+            _report_ci_only_publication(state, result)
         _publish_attested_lease_result(
             runtime, state, tool_name=(
                 "repo_status" if isinstance(operation, GitStatus) else
@@ -10283,13 +10385,16 @@ async def _repo_test_unlocked(
                 "diagnostics": result["diagnostics"],
                 "summary": {**failure_summary, "head": state.action_scope.observed_head_sha},
                 "remediation_guidance": (
-                    "The summary lists failing node ids. Prefer reading the lease's test source "
-                    "and rerunning selected ids. include_output=true reveals bounded raw output."
-                ) + _advisory_test_guidance(result),
+                    "The summary lists failing node ids. Read the lease's test source and "
+                    "the returned logs; include_output=true reveals bounded raw output. "
+                    + _project_test_result_guidance(result, scoped=bool(selectors))
+                ),
             }
         result["remediation_guidance"] = _project_test_result_guidance(result, scoped=bool(selectors))
         return result
     except (ProjectTestRefusal, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ProjectTestRefusal):
+            _record_unavailable_suite(state, exc, suite)
         if state is not None and (
             not isinstance(exc, ProjectTestRefusal) or exc.execution_started
         ) and not (
@@ -10452,9 +10557,11 @@ async def _queue_repo_test_locked(
     root = git_tools.validated_checkout_root()
     repository = scope.repository if retained else scope.canonical_repo
     pull_request = scope.issue_id if retained else scope.pr_number
-    _, _, _, suite_name, is_default = _configured_command(
-        repository, selectors, suite, root,
-    )
+    try:
+        _, _, _, suite_name, is_default = _configured_command(repository, selectors, suite, root)
+    except ProjectTestRefusal as exc:
+        _record_unavailable_suite(None if retained else state, exc, suite)
+        raise
     selected = _validated_selectors(root, selectors, suite=suite_name)
     head = git_tools._command(("rev-parse", "--verify", "HEAD")).stdout.strip()
     if pending is not None:
@@ -10500,10 +10607,11 @@ async def _queue_repo_test_locked(
         # Use the frozen scoped carrier, not whatever channel is currently active.
         # Registry cleanup owns the frozen snapshot even for pre-start cancellation.
         try:
-            result = _project_test_payload(await executor.execute_prepared(
+            executed = await executor.execute_prepared(
                 prepared, record_evidence=False, job_checkpoint=checkpoint,
                 close_checkout=False, reused_legs=frozenset(reused_legs),
-            ))
+            )
+            result = _project_test_payload(executed)
             if retry_scope and (reused_legs or result["deadline_only"]):
                 # Both parts of combined evidence must survive snapshot cleanup.
                 await registry._cleanup(job)
@@ -10534,6 +10642,7 @@ async def _queue_repo_test_locked(
             result.update(stale=True, evidence=False, message="stale: head moved")
         else:
             result["evidence"] = True
+            _record_remediation_test(state, prepared, executed)
             retry = None
             if retry_scope and (reused_legs or result["deadline_only"]):
                 if (
@@ -10628,6 +10737,8 @@ async def _queue_repo_test_locked(
             snapshot=snapshot, cleanup=lambda: executor.close_prepared(prepared),
         )
         handed_off = True
+        if not retained:
+            _record_remediation_test(state, prepared, None)
         if retry_scope:
             # Any new attempt consumes the receipt, even if cancelled before
             # starting. Only a new deadline-only result can replace it.
@@ -10687,8 +10798,9 @@ async def repo_test(
     needs no ``suite``; legacy selector-based inference remains supported.
     For a review requesting a named lane/command, run its matching declared
     suite (e.g. ``suite="checks"`` or ``suite="lint"``). An undeclared name
-    returns ``test_suite_selection_refused`` with the missing lane and the
-    operator configuration gap; PR CI validates anything not declared.
+    returns ``test_suite_unavailable``: no tests ran for that named lane.
+    For ordinary remediation, publish the committed repair if the configured
+    tests run passed and publication guards hold; leave that lane to hosted CI.
     For Rust nextest, use ``path.rs::full::test::name``, where the node id is the
     full test path within its library, binary, or integration-test target as
     reported by nextest and CI. A name relative to the file's conventional
@@ -10773,20 +10885,21 @@ def _advisory_test_guidance(result: dict[str, Any]) -> str:
 
 
 def _project_test_result_guidance(result: dict[str, Any], *, scoped: bool) -> str:
-    if result.get("oom_killed"):
-        guidance = OOM_REMEDIATION
-        if scoped and not result["ok"]:
-            guidance += " Hold publication: scoped tests must pass before pushing."
-    elif result["code"] == "test_timeout" and result.get("timeout_phase"):
+    code = result["code"]
+    if code == "test_timeout" and result.get("timeout_phase"):
         guidance = result["hint"]
         if scoped:
-            guidance += " Hold publication: scoped tests must pass before pushing."
-    elif result["code"] == "leg_deadline_exceeded":
+            guidance += " " + _remediation_test_guidance(code, scoped=True)
+    elif code == "leg_deadline_exceeded":
         guidance = result["hint"] + " The suite did not complete."
         if not result["deadline_only"]:
-            guidance += " Inspect the results for other failures before retrying."
+            guidance += " Inspect for failures before retrying. " + _TEST_REPAIR_GUIDANCE
+    elif code == "test_killed":
+        guidance = result["hint"] + " " + _TEST_REPAIR_GUIDANCE
     else:
-        guidance = _remediation_test_guidance(result["code"], scoped=scoped)
+        guidance = _remediation_test_guidance(code, scoped=scoped)
+    if result.get("oom_killed"):
+        guidance = OOM_REMEDIATION + " " + guidance
     return guidance + _advisory_test_guidance(result)
 
 
@@ -10797,61 +10910,116 @@ def _project_test_payload(result: ProjectTestResult) -> dict[str, Any]:
     return payload
 
 
-def _remediation_test_guidance(code: str, *, scoped: bool, compile_timeout: bool = False) -> str:
+_TEST_REPAIR_GUIDANCE = (
+    "If your changed code or tests caused the failure, fix it, re-run the same focused "
+    "tests, and continue to authorized publication once the required tests pass. "
+    "Hold only with a class and evidence: unrelated pre-existing (show the same failure "
+    "on the unmodified base SHA with comparable setup and why it is unrelated to the "
+    "repair), infrastructure (cite the runner or environment failure), or requirement "
+    "conflict (name the conflicting requirements and the decision needed). "
+    "Without a supported class, keep diagnosing and fixing within the tool and turn "
+    "budgets. At budget exhaustion, retain the repair and report unfinished work: "
+    "the retained commit or draft, last test result, and next step."
+)
+
+_TEST_INFRASTRUCTURE_REFUSALS = {
+    "test_scheduler_unavailable": "The test scheduler is unavailable.",
+    "test_containment_unavailable": "The contained test runner is unavailable.",
+}
+
+
+def _remediation_test_guidance(code: str, *, scoped: bool) -> str:
     """Publication advice, not authorization or a replacement for CI checks."""
-    if code == "test_suite_selection_refused":
+    if code == "test_suite_unavailable":
         return (
-            "No tests ran. Retry with exactly one declared suite using suite=<name>. "
-            "If the requested lane has no matching suite, report the missing suite "
-            "to the operator for repositories.yaml configuration; rely on PR CI "
-            "for undeclared validation, not unsupported_operation."
+            "Not run locally (no suite). For ordinary PR remediation, publish the committed "
+            "repair if this is the only gap, all configured tests run passed, and publication guards hold. "
+            "Post the returned publication_comment with pr_comment: it names the published head, "
+            "local test results, and CI-only lanes. "
+            "Wait for green hosted CI at that head before marking ready or re-requesting review."
         )
+    if code == "test_suite_selection_refused":
+        return "No tests ran. Retry with exactly one declared suite using suite=<name>."
     if code == "test_setup_failed":
         return (
             "No test leg ran: suite setup failed, not tests passed. Report the setup "
-            "command, exit code and bounded output; fix the dependency/setup problem "
-            "and retry the declared suite."
+            "command, exit code and bounded output; fix setup problems introduced by your repair and "
+            "retry the declared suite. " + _TEST_REPAIR_GUIDANCE
         )
+    if code == "test_selector_matched_nothing":
+        return "No tests matched. Correct the selectors and re-run the focused tests."
     if code == "repo_test_lease_wait_timeout":
-        return "No tests ran: the shared heavy-run lease wait expired. Retry when the host lease is available."
-    if code == "repo_test_lease_helper_missing":
-        return "No tests ran: the operator must restore the deployment lease helper before retrying."
-    if code == "test_timeout" and compile_timeout:
         return (
-            "The Rust compile phase timed out before tests ran, not a test failure. "
-            "Re-run the same focused repo_test: completed compilations warm the persistent "
-            "cache when sccache is active (see hint). If inactive, ask the operator to check "
-            "the deployment sccache configuration. Hold publication until scoped tests pass."
+            "No tests ran: the shared heavy-run lease wait expired. Retry within the turn's budget "
+            "when the lease is available. If it prevents required validation, report infrastructure "
+            "with the lease-wait refusal as evidence."
+        )
+    if code == "repo_test_lease_helper_missing":
+        return (
+            "Hold publication — infrastructure: no tests ran because the deployment lease helper "
+            "is unavailable. Cite the helper refusal; the operator must restore the deployment "
+            "lease helper before retrying."
         )
     publish = (
-        "After scoped tests pass, commit, push the fix to the PR branch, and "
-        "re-request review. In the PR comment state that the in-runner full suite "
-        "did not complete (not failed) and CI is the validation surface. "
+        "For ordinary remediation, after scoped tests pass, commit, push the fix to the "
+        "PR branch, and re-request review if granted. In the PR comment state that the "
+        "in-runner full suite did not complete (not failed) and CI is the validation surface. "
         "Do not wait for another contained full-suite run."
     )
-    if scoped and code != "tests_passed":
-        return "Hold publication: scoped tests must pass before pushing; this scoped run did not pass."
-    # Overflow stops execution, so even a nonzero exit is incomplete evidence,
-    # not an observed completed failing suite. Scoped runs remain blocked above.
+    if code == "test_snapshot_unavailable":
+        # Snapshot refusal can also mean the checkout changed during preparation.
+        reason = "The test snapshot is unavailable. Check the bound head and checkout. "
+        if scoped:
+            return (
+                reason + "Retry on the current authorized checkout. Hold as infrastructure "
+                "only if a runner or environment failure prevents required tests; cite "
+                "the snapshot refusal and its cause."
+            )
+        return reason + "If only infrastructure failed: " + publish
+    if code in _TEST_INFRASTRUCTURE_REFUSALS:
+        reason = _TEST_INFRASTRUCTURE_REFUSALS[code]
+        if scoped:
+            return (
+                f"Hold publication — infrastructure: {reason} Required focused validation "
+                "did not complete. Report the refusal and retry when available within "
+                "the turn's budget."
+            )
+        return f"Infrastructure: {reason} " + publish
     if code in {"test_timeout", "test_output_overflow", "tests_failed_output_overflow"}:
+        if scoped:
+            return (
+                "The focused run did not complete. Diagnose what interrupted it and re-run "
+                "it; scoped tests must pass before pushing. " + _TEST_REPAIR_GUIDANCE
+            )
+        # Overflow stops execution, so even a nonzero exit is incomplete evidence.
         return (
-            "the contained runner did not complete the suite; this is not test evidence "
-            "either way — push and rely on CI. " + publish
+            "The contained runner did not complete the suite. If there is an observed "
+            "test failure, repair or classify it. " + _TEST_REPAIR_GUIDANCE + " "
+            "If no failure was observed: " + publish
         )
-    if code in {"test_snapshot_unavailable", "test_containment_unavailable"}:
-        return "Infrastructure unavailable, not a failed suite. " + publish
-    if code == "tests_failed":
+    if code == "test_oom":
         return (
-            "Hold publication for a completed failing full-suite run with counts observed "
-            "and failed_tests non-empty. If only the runner failed without test evidence, "
-            "report the infrastructure failure, not a failed suite; " + publish
+            "If memory exhaustion prevented required tests, hold as infrastructure and cite "
+            "the resource evidence. Investigate any error reported by this run before "
+            "attributing it to host memory pressure."
+        )
+    if code == "tests_failed":
+        if scoped:
+            return "Scoped tests must pass before pushing. " + _TEST_REPAIR_GUIDANCE
+        return (
+            "Resolve observed full-suite test failures before pushing. " + _TEST_REPAIR_GUIDANCE
+            + " If only the runner failed without test evidence, report the infrastructure "
+            "failure rather than a failed suite. " + publish
         )
     if code == "tests_passed":
         return (
-            "Scoped tests must pass before pushing. Only a completed failing full-suite "
-            "run with counts observed and failed_tests non-empty blocks publication; "
-            "a full-suite timeout or unavailable snapshot/runner does not. "
-            "Commit, push to the PR branch, and re-request review when these conditions hold."
+            "Configured scoped tests must pass before pushing. A completed failing run "
+            "blocks publication until resolved; a full-suite timeout or unavailable snapshot/runner "
+            "does not by itself. An undeclared lane (test_suite_unavailable) is not a "
+            "local pass or a blocker when the other required validation passed. "
+            "For CI-only lanes, post the returned publication_comment with pr_comment and "
+            "wait for green hosted CI at the published head before marking ready or "
+            "re-requesting review. Otherwise re-request review if granted."
         )
     return "Resolve this refusal; it does not authorize publication or bypass repository policy."
 
@@ -11998,6 +12166,8 @@ def repo_push(
     paths and any conflict-resolved paths, then retry repo_push in the same repair.
     On merge_conflict, resolve and commit it in the active checkout before testing
     and retrying. A clean re-merge does not require a local full suite.
+    If a repair was published with an undeclared test lane, post the returned
+    ``publication_comment`` with ``pr_comment`` and wait for hosted CI at that head.
     """
     return _execute(runtime, repository, pull_request, GitPush())
 
@@ -12041,9 +12211,9 @@ def repository_test_suite_guidance(repository: str) -> str:
         + ". " + _test_suite_ci_coverage(record)
         + ". Map a review's named lane or command to its matching declared suite "
         "and run repo_test(suite=<name>). If none matches, request that lane's "
-        "suite name to obtain test_suite_selection_refused naming the missing "
-        "suite: report this operator configuration gap in repositories.yaml, "
-        "not unsupported_operation. PR CI validates anything not declared."
+        "suite name to obtain test_suite_unavailable. Record it as not run locally "
+        "(no suite); publish the committed repair if configured runs passed and "
+        "publication guards hold. Leave the undeclared lane to hosted CI."
     )
 
 

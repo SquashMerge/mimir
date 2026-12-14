@@ -207,7 +207,7 @@ def test_feedback_routes_based_on_an_explicit_handoff(tick, monkeypatch, kind, s
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, kind)
     if body.startswith("@"):
-        assert "Scoped tests must pass before pushing" in prompt
+        assert "Use `repo_push` only after scoped tests pass" in prompt
         assert not _skipped(events)
     else:
         _assert_review_only(prompt)
@@ -218,7 +218,7 @@ def _assert_review_only(prompt):
     assert "Do not edit files or PR metadata, commit, push" in prompt
     for instruction in (
         "bulk edits", "repo_push", "repo_commit", "repo_merge", "pr_edit_body",
-        "pr_mark_ready", "Scoped tests must pass before pushing", "Address the requested changes",
+        "pr_mark_ready", "Use `repo_push` only after scoped tests pass", "Address the requested changes",
     ):
         assert instruction not in prompt
 
@@ -321,7 +321,7 @@ def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_tit
     tick.red()
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, "issue_comment")
-    assert "Scoped tests must pass before pushing" in prompt
+    assert "Use `repo_push` only after scoped tests pass" in prompt
     assert tick.pr["title"] not in prompt
     assert _turns(events, "pr_ci_failure")
     assert not _turns(events, "pr_opened")

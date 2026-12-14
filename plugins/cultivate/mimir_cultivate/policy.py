@@ -148,6 +148,14 @@ class RepoReviewState:
     base_merge_advances: int = field(default=0, init=False, repr=False, compare=False)
     remerge_needs_test: bool = field(default=False, init=False, repr=False, compare=False)
     remerge_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Host-only evidence for the current repair commit in this lease. Keep
+    # unavailable lanes separate from results of actual suite invocations.
+    _remediation_test_results: dict[tuple[str, tuple[str, ...]], str] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+    _remediation_unavailable_lanes: set[str] = field(
+        default_factory=set, init=False, repr=False, compare=False,
+    )
     # Host-only evidence, never reconstructed from checkout metadata. The last
     # element anchors subsequent clean commits; the prefix binds the exact lease
     # and the original forge observations (not the rewritten local head).
@@ -197,6 +205,8 @@ class RepoReviewState:
         object.__setattr__(self, "interrupted_operation", None)
         object.__setattr__(self, "_scoped_rebase", None)
         object.__setattr__(self, "conflict_merge", None)
+        self._remediation_test_results.clear()
+        self._remediation_unavailable_lanes.clear()
 
     def record_git_head(self, scope_id: str, head: str) -> None:
         lease = self.checkout_lease
@@ -214,6 +224,8 @@ class RepoReviewState:
         object.__setattr__(self, "full_tested_head", None)
         object.__setattr__(self, "remerge_tested_head", None)
         object.__setattr__(self, "conflict_evidence_head", None)
+        self._remediation_test_results.clear()
+        self._remediation_unavailable_lanes.clear()
         with self._author_attestation_lock:
             self._author_attestation_verdicts.clear()
 
@@ -260,6 +272,8 @@ class RepoReviewState:
             object.__setattr__(self, "interrupted_operation", None)
             object.__setattr__(self, "_scoped_rebase", None)
             object.__setattr__(self, "conflict_merge", None)
+            self._remediation_test_results.clear()
+            self._remediation_unavailable_lanes.clear()
 
     def defer_checkout_cleanup(self) -> None:
         """Keep the parent's lease live until host turn-end cleanup."""

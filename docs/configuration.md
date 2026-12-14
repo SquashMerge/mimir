@@ -1015,9 +1015,10 @@ unchanged; suite timeouts do not widen those bounds.
   every selector's path must match a prefix **or** suffix of the same single
   suite. Matching uses the path before any pytest `::` node suffix, not globs.
 - With neither an explicit suite nor selectors, the default suite is selected.
-  If there is no default, the request is refused. Unknown suite names, ambiguous
-  or unmatched selectors, and mixed selectors that cannot route to one suite are
-  also refused with `test_suite_selection_refused`, which lists available suites.
+  If there is no default, or selectors do not identify exactly one suite, the
+  request is refused with `test_suite_selection_refused`. A valid explicit name
+  that has no configured suite produces `test_suite_unavailable`. Both refusals
+  list available suites.
 
 Selection does not relax selector validation: frontend selectors must be bounded
 relative `.ts` or `.tsx` file paths, with no pytest-style `::` node selectors.
