@@ -8,6 +8,32 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc32] — 2026-12-14
+
+- Give the epic checkout lifecycle test a loose deadline, so it no longer fails under host load (#2411).
+
+- A retained PR repair whose PR head moved forward now merges the new head, anchored on its publication SHA, and checks the handoff merge's identity, parents and lineage, instead of refusing to publish (#2420).
+
+- Continue PR remediation after failures caused by the repair, and require evidence for publication holds.
+
+- Classify a scoped forge refusal by the exact controller-generated refusal text, so a fixed refusal (for example, `pr_mark_ready` on red CI) no longer taints the PR turn. Errors that contain PR or CI text still count as untrusted ingest (#2423).
+
+- Fix Worklink CI recovery so a held issue lock defers at info level and only an unsafe lock alerts the operator (#2424).
+
+- Let Worklink CI watch bind the replacement run and the oldest earlier queued run on its own branch, so `ci_run` and `ci_run_jobs` read exact run IDs even outside the recent-runs window. Same-commit supersession is logged with the replacement ID (#2425).
+
+- Cultivate setup records `PLAYWRIGHT_BROWSERS_PATH=/var/cache/mimir-playwright` in the Worklink deployment test environment when the worker-private cache volume exists, so browser lanes in `repo_test` and OpenCode builders reuse Chromium instead of downloading it on every run. Re-run `mimir cultivate setup` to apply it, and merge it into a hand-edited `worklink.yaml` (#2426).
+
+- Publish committed PR repairs when a needed test lane has no local suite, and report which lanes are left to hosted CI.
+
+- Retry an OpenCode epic driver whose session was never admitted (for example, a session-create timeout under host load) instead of marking the epic failed (#2428).
+
+- Make the Rust focused-selector `repo_test` test use a test scheduler instead of the real `LocalJobSlot`, so it no longer depends on host job slots (#2429).
+
+- Worklink builder sessions, worker jobs, the factory backend and `repo_test` legs now use the deployment's `RUSTUP_HOME` and `CARGO_HOME` (from `test_env`, then pass-through) instead of installing a fresh per-run toolchain without rust-analyzer. Legs cannot override or unset them, `RUSTUP_AUTO_INSTALL=0` makes a missing toolchain fail loudly, and `RUSTUP_HOME` is read-only under Landlock (#2430).
+
+- Update Python dependencies, including deepagents 0.7.48, LangChain 1.6.0, langchain-anthropic 1.9.1, langchain-openai 1.8.8, openai 3.66.0, pypdf 7.3.1 and slack-bolt 1.31.1.
+
 ## [1.0.0rc31] — 2026-12-13
 
 - Keep budget-gate tool refusals and permission refusals in parity across sync and async tool calls under LangChain Core 1.9: refusals carry the tool name and error status, and default message IDs are cleared consistently (#2408).
