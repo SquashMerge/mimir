@@ -294,10 +294,10 @@ def mergeability_ticks(tmp_path, monkeypatch, events):
     ):
         monkeypatch.setattr(poller, name, lambda *a, _result=result, **kw: _result)
 
-    def tick(now, *, base_tip=BASE, mergeable=False, **api_options):
+    def tick(now, *, base_tip=BASE, mergeable=False, behind=2, **api_options):
         monkeypatch.setattr(poller, "_utc_now_iso", lambda: now.strftime("%Y-%m-%dT%H:%M:%SZ"))
         monkeypatch.setattr(poller, "_PROCESS_START", poller.time.monotonic())
-        _patch_api(monkeypatch, mergeable=mergeable, behind=2, base_tip=base_tip, **api_options)
+        _patch_api(monkeypatch, mergeable=mergeable, behind=behind, base_tip=base_tip, **api_options)
         events.clear()
         poller.main()
         return list(events)
@@ -461,6 +461,22 @@ def test_consumed_base_advance_refusal_survives_ownership_gap(
     assert "prompt" not in notice
     assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
     assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40) == []
+
+
+def test_consumed_base_advance_refusal_survives_clean_ownership_gap(mergeability_ticks):
+    tick, complete = mergeability_ticks
+    [event] = tick(NOW, mergeable=True)
+    complete(_completed_turn(event, NOW + timedelta(minutes=1)))
+    [retry] = tick(NOW + timedelta(minutes=15), base_tip=NEXT_BASE, mergeable=True)
+    assert retry["base_sha"] == NEXT_BASE
+    expected = poller._load_cursor()["pr_mergeability"]["o/r"]["42"]
+    assert expected["reason"] == "behind_base" and expected["base_advanced_handled"]
+
+    assert tick(NOW + timedelta(minutes=30), base_tip=NEXT_BASE, mergeable=True,
+                behind=0, detail_author="worklink-bot") == []
+    assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
+    assert tick(NOW + timedelta(minutes=45), base_tip="d" * 40, mergeable=True) == []
+    assert poller._load_cursor()["pr_mergeability"]["o/r"].get("42") == expected
 
 
 @pytest.mark.parametrize("case", [

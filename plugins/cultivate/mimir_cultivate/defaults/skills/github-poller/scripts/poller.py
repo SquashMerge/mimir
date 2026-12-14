@@ -155,10 +155,10 @@ from mimir.poller_recovery import _read_outcomes_since
 from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
 from mimir_cultivate.forge import (
-    ForgeError, GitHubForgeClient, _activity_prose, _direct_handoff, _handoff_prose,
-    _looks_like_change_request, remediation_blocking_reviews, remediation_check_version,
+    ForgeError, GitHubForgeClient, PRRemediationDeferred, _activity_prose, _direct_handoff, _handoff_prose,
+    _looks_like_change_request, observe_remediation_ci, remediation_blocking_reviews, remediation_check_version,
     remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
-    remediation_cancelled_runs, remediation_check_in_runs, remediation_eligible_checks,
+    remediation_cancelled_runs, remediation_check_in_runs, remediation_discovery_failures,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
@@ -1617,7 +1617,7 @@ def _queue_own_feedback(
         or type(item_id) is not int or item_id < 1
     ):
         return
-    version = remediation_feedback_version(item, kind=kind)
+    version = remediation_feedback_version(item)
     legacy_key = f"{kind}:{item_id}"
     if legacy_key in seen:
         return
@@ -3391,10 +3391,10 @@ def _check_pr_ci_failures(
 ) -> tuple[int, dict[str, object]]:
     """Route newly completed check failures and unexplained cancellations.
 
-    Owned PRs receive a mutation-capable remediation event. Other authors only
-    produce a notification signal. Trusted cancellations get one deterministic
-    rerun then a signal, never a turn or remediation. API failures preserve
-    affected cursor entries.
+    Owned PRs can send exact-head hints for server attestation. Other authors
+    only produce a notification signal. Trusted cancellations get one
+    deterministic rerun then a signal, never a turn or remediation. Incomplete
+    discovery preserves affected cursor entries and the observation window.
     """
     observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     observed_iso = observed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3417,6 +3417,10 @@ def _check_pr_ci_failures(
     collection_complete = True
     reconciled = 0
     prs = _rotate(list(prs), rotate_offset)
+
+    def read_ci(endpoint: str) -> object:
+        return _gh_api(endpoint, token, paginate=False)
+
     for listed in prs:
         number = listed.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
@@ -3438,12 +3442,12 @@ def _check_pr_ci_failures(
             continue
         reconciled += 1
         pr = _gh_api(f"repos/{repo}/pulls/{number}", token)
-        if not isinstance(pr, dict):
+        if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
             collection_complete = False
             if key in prior:
                 new[key] = prior[key]
             continue
-        if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
+        if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
             new.pop(attention_key, None)
             new.pop(review_ci_key, None)
             continue
@@ -3479,8 +3483,8 @@ def _check_pr_ci_failures(
         checks_endpoint = f"repos/{repo}/commits/{head_sha}/check-runs"
         runs_endpoint = f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100"
         if owned:
-            checks_data = _gh_api(f"{checks_endpoint}?filter=all&per_page=100", token, paginate=False)
-            runs_data = _gh_api(runs_endpoint, token, paginate=False)
+            checks_data = read_ci(f"{checks_endpoint}?filter=all&per_page=100")
+            runs_data = read_ci(runs_endpoint)
         else:
             checks_data = _gh_api(f"{checks_endpoint}?per_page=100", token)
             runs_data = _gh_api(runs_endpoint, token)
@@ -3503,6 +3507,25 @@ def _check_pr_ci_failures(
             if key in prior:
                 new[key] = prior[key]
             continue
+        try:
+            failures = remediation_discovery_failures(repo, head_sha, checks_data, runs, read_ci, owned=owned)
+        except PRRemediationDeferred:
+            collection_complete = False
+            if key in prior:
+                new[key] = prior[key]
+            if owned:
+                continue
+            # We can still report independently observed external cancellations,
+            # but not tell whether the failing checks belong to them.
+            failures = None
+        if owned and failures:
+            emitted, delivery_entry = _deliver_pr_ci(
+                repo, pr, token, me, failures, prior.get(key), observed_at, since_dt,
+                trust_cache=trust_cache, tick_budget=tick_budget, ownership=ownership,
+            )
+            count += emitted
+            new[key] = delivery_entry
+
         cancelled = remediation_cancelled_runs(runs, head_sha)
         attention = [
             dict(
@@ -3520,14 +3543,37 @@ def _check_pr_ci_failures(
             and bool(item.get("conclusion"))
             for item in [*checks, *runs]
         )
-        # An unexplained cancellation is infrastructure attention, not a CI-only
-        # review result. Do not sneak a model turn in through the follow-up lane.
-        if (trusted_pr and me and not pr.get("draft") and checks_concluded and not attention
-                and type(total_runs) is int and total_runs == len(runs)
+        followup_checks = None
+        review = None
+        if (trusted_pr and me and not pr.get("draft") and checks_concluded
+                and failures is not None and type(total_runs) is int and total_runs == len(runs)
                 and all(run.get("head_sha") == head_sha for run in runs)):
+            if owned:
+                review = _latest_current_head_review(repo, number, head_sha, me, token)
+                entry = prior.get(review_ci_key)
+                legacy_key = f"{repo}:{number}:{head_sha}:{me}:review_ci_completed"
+                if (review and review.get("state") in ("COMMENTED", "CHANGES_REQUESTED")
+                        or isinstance(entry, dict) and legacy_key in entry.get("completed_reviews", [])):
+                    try:
+                        generation = observe_remediation_ci(repo, head_sha, read_ci)
+                    except PRRemediationDeferred:
+                        pass  # Historical hints are not a verdict on current CI.
+                    else:
+                        if (all(run["conclusion"] not in ("cancelled", "stale")
+                                for run in generation.current_runs.values())
+                                and all(job.conclusion not in ("cancelled", "stale")
+                                        for job in generation.current_jobs)):
+                            effective = generation.effective_checks
+                            followup_checks = {"check_runs": effective, "total_count": len(effective)}
+            elif not attention:
+                # An unexplained cancellation is infrastructure attention, not
+                # a CI-only review result.
+                followup_checks = checks_data
+                review = _latest_current_head_review(repo, number, head_sha, me, token)
+        if followup_checks is not None:
             entry = prior.get(review_ci_key)
             completed_reviews = list(entry.get("completed_reviews", [])) if isinstance(entry, dict) else []
-            failed = [check for check in checks if check.get("conclusion") not in {
+            failed = [check for check in followup_checks["check_runs"] if check.get("conclusion") not in {
                 "success", "neutral", "skipped",
             }]
             failure_snapshot = sorted(
@@ -3548,7 +3594,6 @@ def _check_pr_ci_failures(
                     completed_reviews.append(completion_key)
                 new[review_ci_key] = {**entry, "completed_reviews": completed_reviews}
             if completion_key not in completed_reviews:
-                review = _latest_current_head_review(repo, number, head_sha, me, token)
                 state = str(review.get("state") or "").upper() if review else ""
                 ci_only_review = (
                     state == "CHANGES_REQUESTED"
@@ -3577,7 +3622,7 @@ def _check_pr_ci_failures(
                         )
                     ):
                         reason = approval_blocker(
-                            checks_data, status_data, expected_head=head_sha,
+                            followup_checks, status_data, expected_head=head_sha,
                         )
                         if not reason or reason.startswith("CI checks not green:"):
                             evidence = _remediation_logs(repo, pr, token, failed) if failed else ""
@@ -3664,7 +3709,6 @@ def _check_pr_ci_failures(
                                                       else None),
                             }
 
-        failures = remediation_eligible_checks(repo, head_sha, checks, runs)
         attention_entry = prior.get(attention_key)
         if not (
             isinstance(attention_entry, dict)
@@ -3673,7 +3717,7 @@ def _check_pr_ci_failures(
         ):
             new.pop(attention_key, None)
         for delivery_cursor, items, is_attention in (
-            (key, failures, False), (attention_key, attention, True),
+            (key, failures if not owned else None, False), (attention_key, attention, True),
         ):
             if not items:
                 continue
@@ -4027,13 +4071,13 @@ def _check_own_mergeability(
             continue
         reconciled += 1
         pr = _gh_api(f"repos/{repo}/pulls/{number}", token)
-        if not isinstance(pr, dict):
+        if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
             if key in prior:
                 new[key] = prior[key]
             continue
         # Listing and detail retrieval are not atomic. Only the live detail
         # response may authorize work if the PR merges between those requests.
-        if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
+        if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
             continue
         eligible = _framework_triage_ownership(repo, me, pr)
         if eligible is None:
@@ -4092,6 +4136,7 @@ def _check_own_mergeability(
         refusals = refusal_streaks.get((repo.casefold(), number, head_sha, base_ref, author), [])
         refused_turn, refused_item = refusals[-1] if refusals else (None, {})
         handled_turn = entry.get("base_advanced_handled") if isinstance(entry, dict) else None
+        handled_on_this_head = bool(handled_turn and entry.get("head_sha") == head_sha)
         conflicted_head = (
             isinstance(entry, dict)
             and entry.get("head_sha") == head_sha
@@ -4103,9 +4148,9 @@ def _check_own_mergeability(
             else "behind_base"
         )
         if mergeable and behind_by <= 0:
-            # Keep the conflict latch until the head changes, including through
-            # a temporarily current/clean base snapshot.
-            if conflicted_head or (refusals and entry is not None):
+            # A clean comparison does not undo a conflict latch or a consumed
+            # refusal. The latter is still needed if the base drifts again.
+            if conflicted_head or handled_on_this_head or (refusals and entry is not None):
                 new[key] = entry
             continue
         if not eligible:
@@ -4113,7 +4158,6 @@ def _check_own_mergeability(
                               else "pr_mergeability_rebase")
             # A different live author cannot look up the original refusal.
             # Keep its consumed marker for the same head in case ownership returns.
-            handled_on_this_head = handled_turn and entry.get("head_sha") == head_sha
             if (refusals or handled_on_this_head) and entry is not None:
                 new[key] = entry
             continue

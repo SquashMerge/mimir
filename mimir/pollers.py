@@ -774,6 +774,7 @@ def _github_api_attestation(
     token: str,
     *,
     timeout: float = 10.0,
+    body: dict | None = None,
 ) -> tuple[int, Any] | None:
     """Read one GitHub API endpoint from the server process, failing closed."""
     _github_attestation_failure.set(None)
@@ -791,8 +792,11 @@ def _github_api_attestation(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         f"https://api.github.com/{endpoint.lstrip('/')}", headers=headers,
+        data=json.dumps(body).encode() if body is not None else None,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310

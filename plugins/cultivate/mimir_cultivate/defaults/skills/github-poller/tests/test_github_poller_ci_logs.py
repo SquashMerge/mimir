@@ -437,6 +437,8 @@ def test_metadata_names_are_bounded(ci, monkeypatch, capsys, metadata, limit):
         _untrusted_attention(ci, monkeypatch)
         ci.run.update(conclusion="cancelled", updated_at=ci.check["completed_at"])
         ci.check["conclusion"] = ci.job["conclusion"] = "cancelled"
+    else:
+        ci.job["name"] = ci.check["name"]
     poller._check_pr_ci_failures("o/r", SINCE, "test-token", "bot", {}, now=NOW)
     event = json.loads(capsys.readouterr().out)
     assert event["event_type"] == ("pr_ci_attention" if metadata == "job" else "pr_ci_failure")

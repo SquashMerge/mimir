@@ -93,7 +93,7 @@ def _feedback(kind, author="collaborator", id=101):
         return dict(common, html_url=f"{PR_URL}#discussion_r{id}",
                     pull_request_url=f"https://api.github.com/repos/{REPO}/pulls/372",
                     path="README.md", line=None, side="RIGHT", pull_request_review_id=id + 1000,
-                    in_reply_to_id=None)
+                    node_id=f"PRRC_fixture{id}")
     return dict(common, html_url=f"{PR_URL}#pullrequestreview-{id}",
                 submitted_at=CREATED, state="COMMENTED")
 
@@ -696,7 +696,7 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
     monkeypatch.setattr(forge, "_clock", SimpleNamespace(time=lambda: api.now))
     token = "offline-provider-token"
 
-    def http(endpoint, credential, *, accept=None, **_):
+    def http(endpoint, credential, *, accept=None, body=None, **_):
         assert credential == token
         api.calls.append(endpoint)
         if endpoint == f"repos/{REPO}/pulls?state=open&sort=created&direction=desc&per_page=100":
@@ -706,6 +706,10 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             return (200, pr) if api.pr_available else (503, None)
         if endpoint == "user":
             return 200, {"login": BOT}
+        if endpoint == "graphql":
+            assert "... on PullRequestReviewComment { id url replyTo { id } }" in body["query"]
+            node_id = body["variables"]["id"]
+            return 200, {"data": {"node": api.records.get(f"graphql:{node_id}")}}
         if endpoint == f"repos/{REPO}/git/ref/heads/main":
             return 200, {
                 "ref": "refs/heads/main", "object": {"type": "commit", "sha": pr["base"].get("sha", api.alternate)},
@@ -811,6 +815,11 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             record["body"] = f"@{BOT}, please fix file.txt"
         if kind in {"pr_review", "pr_review_comment"}:
             record["commit_id"] = pr["head"]["sha"]
+        if kind == "pr_review_comment":
+            api.records[f"graphql:{record['node_id']}"] = {
+                "__typename": "PullRequestReviewComment",
+                "id": record["node_id"], "url": record["html_url"], "replyTo": None,
+            }
         endpoint = {
             "issue_comment": f"repos/{REPO}/issues/comments/{event_id}",
             "pr_review_comment": f"repos/{REPO}/pulls/comments/{event_id}",
@@ -1739,7 +1748,7 @@ async def test_pr_remediation_mergeability_closing_observation(fork_review, monk
         assert ledger == before
 
 
-@pytest.mark.parametrize("missing", ["author", "head_repo"])
+@pytest.mark.parametrize("missing", ["author", "head_repo", "state"])
 @pytest.mark.parametrize("capped", [False, True])
 def test_pr_remediation_mergeability_preserves_conflict_on_unknown_owner(
     fork_review, monkeypatch, capsys, missing, capped,
@@ -1754,14 +1763,20 @@ def test_pr_remediation_mergeability_preserves_conflict_on_unknown_owner(
     now = datetime.fromtimestamp(api.now, tz=timezone.utc)
     attempts = poller.REVIEW_REQUEST_MAX_ATTEMPTS if capped else 1
     prior = {"372": dict(head_sha=api.head, base_sha=api.alternate, reason="conflicting", attempts=attempts)}
-    parent, key = (api.pr, "user") if missing == "author" else (api.pr["head"], "repo")
+    parent, key = {
+        "author": (api.pr, "user"), "head_repo": (api.pr["head"], "repo"), "state": (api.pr, "state"),
+    }[missing]
     identity = parent.pop(key)
     budget = poller.TickBudget()
     arguments = dict(now=now, base_update="always", tick_budget=budget)
 
     count, cursor = poller._check_own_mergeability(REPO, "offline-provider-token", BOT, prior, **arguments)
     assert count == 0 and cursor == prior and not budget.remediation_skipped
-    assert json.loads(capsys.readouterr().out)["signal"] == "pr_remediation_discovery_deferred"
+    output = capsys.readouterr().out
+    if missing != "state":
+        assert json.loads(output)["signal"] == "pr_remediation_discovery_deferred"
+    else:
+        assert output == ""
     assert not any("/compare/" in path for path in api.calls)
 
     parent[key] = identity
@@ -1780,8 +1795,8 @@ def test_pr_remediation_mergeability_preserves_conflict_on_unknown_owner(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_base_tip_read")
-@pytest.mark.parametrize("missing", ["author", "head_repo"])
-async def test_pr_remediation_ci_holds_new_failure_window_on_unknown_owner(fork_review, monkeypatch, capsys, missing):
+@pytest.mark.parametrize("missing", ["author", "head_repo", "state", "row", "completion", "locator", "job"])
+async def test_pr_remediation_ci_holds_new_failure_window_until_complete(fork_review, monkeypatch, capsys, missing):
     api = fork_review
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
@@ -1806,17 +1821,34 @@ async def test_pr_remediation_ci_holds_new_failure_window_on_unknown_owner(fork_
     monkeypatch.setattr(poller, "_gh_api", read)
     removed = []
     monkeypatch.setattr(poller, "_remove_delivery_artifacts", removed.append)
-    parent, key = (api.pr, "user") if missing == "author" else (api.pr["head"], "repo")
-    identity = parent.pop(key)
+    check = api.checks[0]
+    if missing in {"row", "locator"}:
+        # Both runs have the same suite. Only the old one was cancelled.
+        api.checks.append(_ci_job(api, 8, 27, 18, run_conclusion="cancelled"))
+    parent, key = {
+        "author": (api.pr, "user"), "head_repo": (api.pr["head"], "repo"), "state": (api.pr, "state"),
+        "row": (api.checks, 0), "completion": (check, "completed_at"), "locator": (check, "details_url"),
+        "job": (api.records[f"repos/{REPO}/actions/jobs/19"], "check_run_url"),
+    }[missing]
+    original = parent[key]
+    parent[key] = None
+    if missing == "locator":
+        parent[key] = f"https://github.com/{REPO}/actions/runs/28"
+    elif isinstance(parent, dict):
+        parent.pop(key)
     budget = poller.TickBudget()
     now = datetime.fromtimestamp(api.now, tz=timezone.utc)
     count, cursor = poller._check_pr_ci_failures(
         REPO, since, "offline-provider-token", BOT, prior, now=now, tick_budget=budget,
     )
     assert count == 0 and cursor == prior and not budget.remediation_skipped and not removed
-    assert json.loads(capsys.readouterr().out)["signal"] == "pr_remediation_discovery_deferred"
+    output = capsys.readouterr().out
+    if missing in {"author", "head_repo"}:
+        assert json.loads(output)["signal"] == "pr_remediation_discovery_deferred"
+    else:
+        assert output == ""
 
-    parent[key] = identity
+    parent[key] = original
     api.now += 10
     count, cursor = poller._check_pr_ci_failures(
         REPO, since, "offline-provider-token", BOT, cursor,
@@ -1825,8 +1857,10 @@ async def test_pr_remediation_ci_holds_new_failure_window_on_unknown_owner(fork_
     assert count == 1 and not cursor["372"].get("baseline")
     event = json.loads(capsys.readouterr().out)
     assert event["event_type"] == "pr_ci_failure" and event["pr_remediation_review"]
+    assert [row["id"] for row in event["failed_checks"]] == [9]
     _, auth = await api.fire(event)
-    assert auth.repo_review_state.dispatch_binding.candidate_id is not None
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id is not None and [job.job_id for job in binding.ci_jobs] == [19]
 
 
 @pytest.mark.asyncio
@@ -2217,7 +2251,8 @@ async def test_pr_remediation_reply_without_linkage_does_not_retire_delivery(for
     item, endpoint = api.feedback("pr_review_comment")
     row = api.records[endpoint]
     row["in_reply_to_id"] = 88
-    item["source_version"] = forge.remediation_feedback_version(row, kind=item["event_type"])
+    api.records[f"graphql:{row['node_id']}"]["replyTo"] = {"id": "PRRC_fixture88"}
+    item["source_version"] = forge.remediation_feedback_version(row)
     _, auth = await api.fire(item)
     binding = auth.repo_review_state.dispatch_binding
     assert binding.candidate_id is not None
@@ -2252,10 +2287,12 @@ async def test_pr_remediation_reply_hint_needs_a_matching_complete_version(fork_
     monkeypatch.setenv("WORKLINK_REPO", str(api.source))
     item, endpoint = api.feedback("pr_review_comment")
     row = api.records[endpoint]
+    row["in_reply_to_id"] = 88
+    api.records[f"graphql:{row['node_id']}"]["replyTo"] = {"id": "PRRC_fixture88"}
     # A listing can omit the linkage while the detail read supplies it.
     # Neither omission nor digest inequality proves an earlier version stale.
     without_linkage = {key: val for key, val in row.items() if key != "in_reply_to_id"}
-    version = forge.remediation_feedback_version(row, kind=item["event_type"])
+    version = forge.remediation_feedback_version(row)
     pending = {}
     poller._queue_own_feedback(pending, set(), REPO, api.pr, without_linkage, item["event_type"], row["body"])
     [feedback] = pending["372"]["feedback"]
@@ -2278,13 +2315,47 @@ async def test_pr_remediation_reply_hint_needs_a_matching_complete_version(fork_
     assert not (api.control / "triage-deliveries-v1.json").exists()
     assert read_pr_ledger(api.home) == before
 
-    row["in_reply_to_id"] = None
+    row["in_reply_to_id"] = 88
     _, auth = await api.fire(item, expected=1)
     assert auth.repo_review_state.dispatch_binding.candidate_id is not None and receipt.exists()
     result, calls = await _dispatch_tool(api, auth, "no_job", reason="no_change")
     assert calls and result.status == "success"
     [settled] = read_pr_ledger(api.home)["deliveries"].values()
     assert settled["status"] == "no_job"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+async def test_pr_remediation_top_level_inline_comment_binds_and_settles(fork_review, monkeypatch, capsys):
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    _, endpoint = api.feedback("pr_review_comment")
+    row = api.records[endpoint]
+    assert "in_reply_to_id" not in row
+    pending = {}
+    seen = set()
+    poller._queue_own_feedback(pending, seen, REPO, api.pr, row, "pr_review_comment", row["body"])
+    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: api.http(endpoint, token)[1])
+    assert poller._emit_own_feedback(REPO, BOT, pending, seen, token="offline-provider-token") == 1
+    item = json.loads(capsys.readouterr().out)
+
+    node = api.records[f"graphql:{row['node_id']}"]
+    reply_to = node.pop("replyTo")
+    event, auth = await api.fire(item)
+    assert auth.repo_review_state.dispatch_binding.candidate_id is None
+    assert "evidence could not be verified" in event.content
+    node["replyTo"] = reply_to
+    _, auth = await api.fire(item)
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id is not None and binding.feedback_version == item["source_version"]
+    result, effects = await _dispatch_tool(api, auth, "no_job", reason="no_change")
+    assert effects and result.status == "success"
+    assert read_pr_ledger(api.home)["deliveries"][binding.delivery_id]["status"] == "no_job"
+    assert api.calls.count("graphql") >= 3
 
 
 @pytest.mark.asyncio
