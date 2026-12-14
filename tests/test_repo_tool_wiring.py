@@ -354,6 +354,7 @@ def test_checkout_proof_is_isolated_to_named_pr(
         lease = SimpleNamespace(
             path=tmp_path / str(scope.pr_number), scope_id=scope.scope_id,
             head_sha=scope.observed_head_sha, owner=owner, is_active=True,
+            repair_publication_sha=None,
         )
         review_state.attach_checkout_lease(lease)
         return lease, ()
@@ -1558,6 +1559,7 @@ def test_stale_own_remediation_head_is_reminted_and_checked_out(
         lease = SimpleNamespace(
             path=tmp_path / "fresh", scope_id=scope.scope_id,
             head_sha=scope.observed_head_sha, owner=owner, is_active=True,
+            repair_publication_sha=None,
         )
         review_state.attach_checkout_lease(lease)
         return lease, ()
@@ -1634,6 +1636,7 @@ def test_remediation_head_advancing_twice_does_not_remint_again(
         lease = SimpleNamespace(
             path=tmp_path / "fresh", scope_id=scope.scope_id,
             head_sha=scope.observed_head_sha, owner=owner, is_active=True,
+            repair_publication_sha=None,
         )
         review_state.attach_checkout_lease(lease)
         return lease, ()

@@ -897,36 +897,41 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Done when: the scoped tests pass and the authorized repair is published with "
-    "`repo_commit` and `repo_push`. Scoped tests must pass before pushing. "
-    "Commit before queuing tests: the next checkout archives and resets uncommitted work. A completed "
-    "run with observed test counts and nonempty `failed_tests` blocks publication. "
-    "Report incomplete full-suite evidence. PR CI is the full-suite gate at the published head "
-    "once scoped tests pass. Use `pr_rerequest_review` if granted, or report the need."
+    "Fix failures your changes caused; rerun focused tests. Commit with `repo_commit` "
+    "before async tests (checkout archives/resets drafts). Use `repo_push` only after "
+    "scoped tests pass; any failed configured suite blocks publication "
+    "(observed counts and nonempty `failed_tests`). "
+    "Hold only with evidence: unrelated (same failure on unmodified base SHA), infrastructure "
+    "(runner/env evidence), or requirement conflict (decision needed). Otherwise keep fixing "
+    "within budget; on exhaustion report retained work, last result, next step. "
+    "If `test_suite_unavailable` is the only gap, publish if configured runs passed "
+    "and guards hold. Post `publication_comment` via `pr_comment` (head, local passes, "
+    "CI-only lanes). Report incomplete full-suite runs with no observed failures. "
+    "Hosted CI is the full-suite gate; wait for green on the new head before "
+    "marking ready or re-requesting review. `pr_rerequest_review` only if granted; "
+    "else report review needed."
 )
 
 _MERGE_FIRST_GUIDANCE = (
-    "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base before review or CI work. "
-    "Resolve and commit merge conflicts in this checkout. On `base_remerged` or `merge_conflict` "
-    "from `repo_push`, resolve any conflicts, re-run focused `repo_test` for changed and "
-    "conflict-resolved paths at the new HEAD, then retry. PR CI covers clean re-merges. "
-    "On `base_merge_limit_reached`, report retained work and end the turn."
+    "Before review/CI, start with `repo_checkout`, then `repo_merge` the verified base; "
+    "commit conflict resolutions. "
+    "On `base_remerged` or `merge_conflict`: resolve/commit conflicts, focused `repo_test` "
+    "on changed/resolved paths at new HEAD, retry `repo_push`. CI covers clean re-merges. "
+    "`base_merge_limit_reached`: report retained work and stop."
 )
 
 _PR_BODY_BRIEF = (
-    "For a requested PR-body correction, use `pr_edit_body` only with `pr.edit` "
-    "authority. After publishing review fixes and confirming hosted CI is green "
-    "at that head, apply the requested edit, then use `pr_mark_ready` and "
-    "`pr_rerequest_review` if authorized. Other metadata changes are outside this "
-    "grant; report them with `unsupported_operation`."
+    "On green published CI, use `pr_edit_body` only with `pr.edit` authority. "
+    "Then `pr_mark_ready` and `pr_rerequest_review` if authorized. "
+    "Other metadata edits: `unsupported_operation`."
 )
 
 
 def _verification_guidance() -> str:
     """Describe the selected provider's configured repository test runner."""
     return (
-        "run focused tests for the changed code with repo_test selectors. Use repo-relative paths "
-        "that already exist (no symlinks, no flags); use `path::node_id` only when the configured runner accepts it"
+        "run focused `repo_test` on changed code (existing repo-relative paths; no symlinks or flags; "
+        "`path::node_id` if supported)"
     )
 
 
@@ -3340,13 +3345,12 @@ def _check_own_changes_requested(
         attempt = prior_attempts + 1
         reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
         prompt = (
-            f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
+            f"PR #{number} on {repo}: CHANGES_REQUESTED: "
             f"{title}\n"
-            f"{reviewers} requested changes and no commits have landed "
-            f"since (head {head_sha[:8]}).\nGoal: resolve the blocking feedback. "
-            f"Read the latest review, inline, and PR comments on this PR; make the fix, "
-            f"{_verification_guidance()}, and follow explicit reviewer publication instructions "
-            "such as 'CI is the gate' within the bound scope.\n"
+            f"{reviewers}: blocking feedback still applies at {head_sha[:8]}. "
+            "Read latest reviews and inline/conversation comments. Fix and "
+            f"{_verification_guidance()}. Follow reviewer publication instructions "
+            "(e.g. 'CI is the gate') within scope.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
         )
         prompt += _remediation_logs(repo, pr, token)
@@ -3982,14 +3986,12 @@ def _deliver_pr_ci(
     )
     if repair:
         prompt = (
-            f"CI failed on PR #{number} on {repo} at head {head_sha}: {names}.\n"
-            "Confirm the PR is open and still red at that head. Inspect "
-            "`pr_job_log` and classify with "
-            "repo_diff(mode='base', failing_test=<test path>, "
-            "imported_modules=<module paths>, inputs=<test input paths>). Fix only "
-            "when the classifier links the failure to the PR or attests an exact repair scope. "
-            "Otherwise report it via `pr_comment` or operator escalation without changing the PR. "
-            f"For a repair, {_verification_guidance()}.\n"
+            f"CI failed on PR #{number} on {repo} at {head_sha}: {names}.\n"
+            "Verify open PR, same head, red CI. Read `pr_job_log`; classify with "
+            "`repo_diff(mode='base', failing_test=..., imported_modules=..., inputs=...)`. "
+            "Fix only classifier-confirmed PR failures or exact authorized paths; "
+            "else leave unchanged; `pr_comment` or escalate. "
+            f"Then {_verification_guidance()}.\n"
             f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
             f"{pr.get('html_url', '')}"
         )

@@ -407,10 +407,15 @@ def test_lease_rebind_attestation_denial_mutation_is_killed(
 ):
     original = getattr(access_control, function)
     source = inspect.getsource(original)
-    before = f"return _lease_refuse(LeaseAttestationReason.{denial})"
+    refusal = f"return _lease_refuse(LeaseAttestationReason.{denial})"
+    before = refusal
+    if denial == "MERGE_PARENT_MISMATCH":
+        # This fixture exercises the base-merge denial after the handoff branch.
+        before = f"{refusal}\n                continue"
+    after = before.replace(refusal, "return True")
     assert source.count(before) == 1
     monkeypatch.setattr(access_control, function, original)
-    exec("from __future__ import annotations\n" + source.replace(before, "return True"),
+    exec("from __future__ import annotations\n" + source.replace(before, after),
          vars(access_control))
     with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
         test_lease_rebind_unsafe_work_stays_refused(

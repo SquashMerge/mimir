@@ -121,8 +121,11 @@ def test_rendered_remediation_prompt_has_clean_turn_guidance(
     ))
     assert "untrusted reads can taint the turn and block PR actions" in prompt
     assert "leave remediation and publication to Worklink" in prompt
-    assert "observed test counts and nonempty `failed_tests` blocks publication" in prompt
-    assert "scoped tests pass and the authorized repair is published" in prompt
+    assert "Fix failures your changes caused; rerun focused tests" in prompt
+    assert "Use `repo_push` only after scoped tests pass" in prompt
+    assert "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)" in prompt
+    assert "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold" in prompt
+    assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes)" in prompt
 
 
 @pytest.mark.parametrize("kind", ["issue_comment", "pr_review_comment", "pr_review"])
@@ -144,8 +147,8 @@ def test_emitted_remediation_names_declared_lane_suites(monkeypatch, tmp_path, c
     ) if "prompt" in item]
     assert f"Declared repo_test suites for {REPO}: default, focused, checks, lint" in event["prompt"]
     assert "Map a review's named lane or command" in event["prompt"]
-    assert "operator configuration gap" in event["prompt"]
-    assert "PR CI validates anything not declared" in event["prompt"]
+    assert "test_suite_unavailable" in event["prompt"]
+    assert "Leave the undeclared lane to hosted CI" in event["prompt"]
     assert f"{REPO}: default, focused, checks, lint" in repository.build_repo_test_tool().description
 
 
@@ -166,8 +169,8 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     event = AgentEvent(
         trigger=trigger, channel_id=f"poller:{payload['poller']}",
         content=(payload["prompt"] if trigger == "poller" else
-                 '{"job_id":"rt_test","status":"completed","result":{"ok":true}}'),
-        extra={"job_id": "rt_test", "exit_code": 0},
+                 '{"job_id":"rt_test","status":"completed","result":{"ok":false,"code":"tests_failed"}}'),
+        extra={"job_id": "rt_test", "exit_code": 1},
     )
     skill = find_skill_for_channel(
         event.channel_id, [Path(__file__).resolve().parents[2]],
@@ -181,7 +184,10 @@ def test_rendered_remediation_and_completion_prompt_has_clean_turn_guidance(
     assert "leave remediation and publication to Worklink" in prompt
     assert "## Installation" not in prompt
     if trigger == "repo_test_complete":
+        assert "fix the code or test, re-run the focused tests, and continue" in brief
         assert "nonempty `failed_tests` blocks publication" in prompt
+        assert "`test_suite_unavailable` and that is the only gap, publish" in prompt
+        assert "lanes not run locally (no suite)" in prompt
         assert "**Test continuation:**" in prompt
 
 
