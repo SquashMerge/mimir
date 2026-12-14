@@ -21,6 +21,7 @@ SHA = "1234567890abcdef1234567890abcdef12345678"
 # Independent fixture, not imported from the implementation under test.
 REQUIRED = [
     "pytest (3.11)", "pytest (3.12)", "pytest (3.13)",
+    "pytest-macos (3.11)", "pytest-macos (3.12)", "pytest-macos (3.13)",
     "pytest-worker-uid", "pytest-enforced", "pytest-fresh-resolve",
     "skill-conformance", "frontend", "claude-code-extra-smoke", "package",
     "chainlink-cli-audit", "worklink-image-identity",
@@ -515,7 +516,7 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
         and any(isinstance(t, ast.Name) and t.id == "REQUIRED_CHECKS" for t in node.targets)
     )
     required = ast.literal_eval(assignment.value)
-    assert len(required) == len(set(required)) == 12  # pytest-macos (3.x) left 2026-12-14
+    assert len(required) == len(set(required)) == 15
     assert set(required) == set(REQUIRED)
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     names = []
@@ -542,11 +543,8 @@ def test_fixed_required_names_match_workflow_check_runs() -> None:
         *(f"pytest-cultivate-{leg} ({shard})"
           for leg in ("shadow", "enforced") for shard in range(1, 5)),
     }
-    # Hosted macOS runs only on workflow_dispatch (unpaid minutes); it is neither a
-    # required nor an internal context. The local mirror status is the macOS gate.
-    dispatch_only = {f"pytest-macos ({version})" for version in ("3.11", "3.12", "3.13")}
-    assert set(required).isdisjoint(internal | dispatch_only)
-    assert set(names) == set(required) | internal | dispatch_only
+    assert set(required).isdisjoint(internal)
+    assert set(names) == set(required) | internal
     assert workflow["jobs"]["pytest-312"]["needs"] == ["pytest-core", "pytest-cultivate-shadow"]
     assert workflow["jobs"]["pytest-enforced"]["needs"] == [
         "pytest-enforced-core", "pytest-cultivate-enforced",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -112,32 +111,55 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
             assert "--durations=25" in suite["run"]
 
 
-@pytest.mark.parametrize("probe_status", [0, 37])
-def test_macos_installs_and_probes_timeout_before_tests(tmp_path: Path, probe_status: int) -> None:
+@pytest.mark.parametrize(
+    "preinstalled, brew_status, probe_status, expected_status, expected_calls",
+    [
+        # Self-hosted runner: coreutils is preinstalled and Homebrew is not
+        # writable, so brew must not run; the readiness probe still decides.
+        (True, 0, 0, 0, ["gtimeout --version"]),
+        (True, 0, 37, 37, ["gtimeout --version"]),
+        # Missing gtimeout: install it, and a broken install cannot silently pass.
+        (False, 0, 0, 0, ["brew install coreutils", "gtimeout --version"]),
+        (False, 23, 0, 23, ["brew install coreutils"]),
+    ],
+)
+def test_macos_installs_and_probes_timeout_before_tests(
+    tmp_path: Path, preinstalled: bool, brew_status: int, probe_status: int,
+    expected_status: int, expected_calls: list[str],
+) -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     steps = workflow["jobs"]["pytest-macos"]["steps"]
     install = next(step for step in steps if step.get("name") == "Install GNU timeout")
     suite = next(step for step in steps if step.get("name") == "Run mimir test suite")
     assert steps.index(install) < steps.index(suite)
     assert [shlex.split(line) for line in install["run"].splitlines() if line.strip()] == [
-        ["brew", "install", "coreutils"], ["gtimeout", "--version"],
+        ["command", "-v", "gtimeout", ">/dev/null", "||", "brew", "install", "coreutils"],
+        ["gtimeout", "--version"],
     ]
-    # Execute the shipped step with fixture-owned tools: prove the readiness
-    # probe is reached, and a broken install cannot silently pass its step.
+    # Execute the shipped step with fixture-owned tools. A successful brew
+    # "installs" gtimeout by creating it, as the real formula would.
     log = tmp_path / "calls"
-    for name, status in (("brew", 0), ("gtimeout", probe_status)):
-        tool = tmp_path / name
-        tool.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "$PROBE_LOG"\nexit {status}\n'
-        )
-        tool.chmod(0o755)
+    gtimeout = (
+        f'#!/bin/sh\nprintf "%s\\n" "gtimeout $*" >> "$PROBE_LOG"\nexit {probe_status}\n'
+    )
+    brew = tmp_path / "brew"
+    brew.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "brew $*" >> "$PROBE_LOG"\n'
+        + (f"cat > \"$(dirname \"$0\")/gtimeout\" <<'EOF'\n{gtimeout}EOF\n"
+           f"chmod 755 \"$(dirname \"$0\")/gtimeout\"\n" if brew_status == 0 else "")
+        + f"exit {brew_status}\n"
+    )
+    brew.chmod(0o755)
+    if preinstalled:
+        (tmp_path / "gtimeout").write_text(gtimeout)
+        (tmp_path / "gtimeout").chmod(0o755)
     result = subprocess.run(
         ["/bin/bash", "-eo", "pipefail", "-c", install["run"]],
-        env={**os.environ, "PATH": str(tmp_path), "PROBE_LOG": str(log)},
+        env={**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin", "PROBE_LOG": str(log)},
         capture_output=True, text=True,
     )
-    assert result.returncode == probe_status, result.stderr
-    assert log.read_text().splitlines() == ["brew install coreutils", "gtimeout --version"]
+    assert result.returncode == expected_status, result.stderr
+    assert log.read_text().splitlines() == expected_calls
 
 
 @pytest.mark.parametrize(
@@ -156,18 +178,16 @@ def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -
         _assert_matrix_matches(requires_python, versions)
 
 
-def test_hosted_macos_job_is_dispatch_only_and_not_a_verify_gate() -> None:
-    """Hosted macOS is unpaid: it must not run on PRs, pushes or the merge queue.
+def test_macos_job_runs_on_self_hosted_runner_and_never_for_forks() -> None:
+    """Hosted macOS is unpaid; the job runs on the project's isolated runner.
 
-    A job-level ``if`` makes GitHub report it as skipped there, which satisfies
-    branch protection, while ``scripts/ci_verify.sh`` must not wait on it (it
-    treats a skipped required check as inconclusive and would never finish).
+    Forked pull requests must never reach that machine, and the required
+    ``pytest-macos (3.x)`` contexts stay real Actions check runs.
     """
-    workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
-    assert workflow["jobs"]["pytest-macos"]["if"] == "github.event_name == 'workflow_dispatch'"
-    verify = (ROOT / "scripts/ci_verify.sh").read_text()
-    block = verify.split("REQUIRED_CHECKS = (", 1)[1].split("\n)\n", 1)[0]
-    required = re.findall(r'^\s*"([^"]+)",\s*$', block, re.MULTILINE)
-    assert "pytest (3.13)" in required and "worklink-image-identity" in required
-    assert not [name for name in required if name.startswith("pytest-macos")]
+    job = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["pytest-macos"]
+    assert job["runs-on"] == ["self-hosted", "macOS", "mimir-local"]
+    assert job["if"] == (
+        "github.event_name != 'pull_request' || "
+        "github.event.pull_request.head.repo.full_name == github.repository"
+    )
 
