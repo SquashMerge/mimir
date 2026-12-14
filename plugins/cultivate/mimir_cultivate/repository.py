@@ -6550,12 +6550,14 @@ class RepoGitTools:
                                     else _client(self._scope).remediation_ci_evidence(
                                         self._scope, expected_version=binding.derived_version,
                                     ))
-                        job = remediation_ci_job(observed, limit)
+                        selected = remediation_ci_job(observed, limit)
                     except ForgeError:
-                        job = None
-                    related = job is not None
-                    if job is not None:
-                        object.__setattr__(self._state, "ci_remediation_limit", replace(limit, failure_job=job))
+                        selected = None
+                    related = selected is not None
+                    if selected is not None:
+                        job, diagnostic = selected
+                        object.__setattr__(self._state, "ci_remediation_limit",
+                                           replace(limit, failure_job=job, failure_diagnostic=diagnostic))
                 decision = {
                     "action": "remediate" if related else "report",
                     "edit_allowed": related,

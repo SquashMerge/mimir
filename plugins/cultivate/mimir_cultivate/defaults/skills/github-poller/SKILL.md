@@ -119,6 +119,8 @@ reviewed head; never reconstruct it from history or a cursor.
   `requested_changes` (up to 8 KiB). Describe the change, not shell commands
   or test-suite selections. CI-only changes also require a current failing
   job and a related `repo_diff(mode="base", failing_test=...)` decision.
+  Free-form job logs are for triage, not path authorization. Use the job's
+  verified failure location or a current literal-path override.
 - To add feedback to a Worklink job already owning the PR, use
   `decision: "attach_only"` and no other decision fields. This cannot start
   a job. Do not wait on the owning job or try a second launch.

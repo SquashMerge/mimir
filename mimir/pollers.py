@@ -4350,6 +4350,14 @@ async def run_poller(
                 await acknowledge_producer()
         else:
             rejected_count += 1
+            if remediation_receipt is not None:
+                try:
+                    await asyncio.to_thread(
+                        pr_review_backend.acknowledge_remediation_delivery,
+                        Path(env["MIMIR_HOME"]), remediation_receipt, accepted=False,
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
             if not remediation_batch:
                 await poller_recovery.stash_enqueued_event(
                     persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,

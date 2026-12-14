@@ -863,7 +863,7 @@ def admit_or_attach(
     home: Path, repository: str, number: int, *, head_repo: str, head_ref: str,
     delivery_id: str, order: dict[str, Any], expires: int,
     mode: str = "code_change", submission: str | None = None, stale: bool = False,
-    attachment: dict[str, Any] | None = None, reason: str | None = None,
+    attachment: dict[str, Any] | None = None, reason: str | None = None, allow_new_arm: bool = True,
 ) -> str:
     """Settle an authenticated decision atomically, without charging a slot."""
     key = _pr_key(repository, number)
@@ -895,6 +895,8 @@ def admit_or_attach(
                 return "deferred"
             if row is None and _legacy_ownership_refusal(home, repository, number, state) is not None:
                 return "deferred"
+            if not allow_new_arm:
+                return "pressure_check"
             row = state["prs"].setdefault(key, {})
             status = "queued"
         elif (row["head_repo"], row["head_ref"]) != (head_repo, head_ref):

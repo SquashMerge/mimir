@@ -1058,6 +1058,22 @@ def _worklink_target(_name: str, _arguments: dict, _context: object) -> tuple[st
     return (str(target) if target else None,)
 
 
+def pr_remediation_repo_target(repository: str) -> bool | None:
+    """Match the configured Worklink checkout to the server-resolved repository."""
+    from mimir.access_control import _canonical_repo_binding_resolution
+
+    (target,) = _worklink_target("worklink_run", {}, None)
+    if not target:
+        return False
+    resolution = _canonical_repo_binding_resolution(repository)
+    if resolution.binding is None:
+        return None
+    try:
+        return Path(target).resolve(strict=True) == Path(resolution.binding[0])
+    except (OSError, RuntimeError):
+        return None
+
+
 def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path) -> RepoReviewState | None:
     from mimir.access_control import get_trusted_service_from_auth_context, _turn_has_untrusted_active_ingest
     from mimir.pollers import github_pr_review_issuer

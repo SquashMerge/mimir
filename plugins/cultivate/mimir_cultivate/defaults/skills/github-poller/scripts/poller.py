@@ -158,6 +158,8 @@ from mimir_cultivate.forge import (
     ForgeError, GitHubForgeClient, _activity_prose, _direct_handoff, _handoff_prose,
     _looks_like_change_request, remediation_blocking_reviews, remediation_check_version,
     remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
+    remediation_cancelled_runs, remediation_check_in_runs, remediation_eligible_checks,
+    remediation_review_diff_changed,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
@@ -564,7 +566,7 @@ def _delivery_receipt_exists(delivery_key: str) -> bool:
     return (STATE_DIR / _DELIVERY_RECEIPTS_DIR / digest).is_file()
 
 
-def _pending_triage_hints() -> dict:
+def _pending_triage_hints(*, reclaim: bool = False) -> dict:
     path = STATE_DIR / _TRIAGE_HINTS_FILE
     try:
         if path.stat().st_size > _TRIAGE_HINT_FILE_BYTES:
@@ -576,26 +578,35 @@ def _pending_triage_hints() -> dict:
         raise OSError("invalid PR triage hint file") from exc
     if not isinstance(records, dict) or len(records) > _TRIAGE_HINT_LIMIT:
         raise OSError("invalid PR triage hint queue")
-    now = time.time()
-    return {
-        key: row for key, row in records.items()
-        if re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", key)
-        and isinstance(row, dict) and isinstance(row.get("item"), dict)
-        and type(row.get("created")) in {int, float}
-        and row["created"] <= now
-        and not _delivery_receipt_exists(key)
-    }
+    if any(
+        not re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", key)
+        or not isinstance(row, dict) or not isinstance(row.get("item"), dict)
+        or type(row.get("created")) not in {int, float} or not 0 <= row["created"] < float("inf")
+        for key, row in records.items()
+    ):
+        raise OSError("invalid PR triage hint record")
+    # Only a receipt releases capacity. A future timestamp can mean the
+    # wall clock moved backwards, not that this discovery was disposable.
+    pending = {key: row for key, row in records.items() if not _delivery_receipt_exists(key)}
+    if reclaim and pending != records:
+        _write_state_json(path, pending)
+    return pending
 
 
-def _remember_triage_hint(event: dict) -> str:
+def _remember_triage_hint(event: dict) -> str | None:
     # This is only a discovery hint. The server independently binds the
     # provider version, ownership and exact head before offering dispatch.
     item = {key: event[key] for key in _TRIAGE_HINT_FIELDS if key in event}
-    digest = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+    identity = item
+    if item.get("event_type") in {"issue_comment", "pr_review_comment", "pr_review"} and item.get("source_version"):
+        identity = {key: item.get(key) for key in ("repo", "number", "event_type", "url", "source_version")}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     key = f"github-pr-triage-hint:{digest}"
     if _delivery_receipt_exists(key):
         return key
     records = _pending_triage_hints()
+    if key in records and time.time() - records[key]["created"] >= _TRIAGE_HINT_LIFETIME:
+        return None  # Its durable terminal-notice receipt has not arrived yet.
     if key not in records:
         if len(records) >= _TRIAGE_HINT_LIMIT:
             raise OSError("too many unacknowledged PR triage hints")
@@ -613,7 +624,7 @@ def _remember_triage_hint(event: dict) -> str:
 def _emit_pending_triage_hints() -> None:
     global _triage_hint_write_failed
     try:
-        records = _pending_triage_hints()
+        records = _pending_triage_hints(reclaim=True)
     except OSError:
         _triage_hint_write_failed = True
         _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
@@ -621,7 +632,8 @@ def _emit_pending_triage_hints() -> None:
     for key, row in records.items():
         age = time.time() - row["created"]
         if age >= _TRIAGE_HINT_LIFETIME:
-            _emit_signal("pr_remediation_discovery_gave_up", operator_visible=True, delivery_key=key)
+            _emit_signal("pr_remediation_discovery_gave_up", operator_visible=True,
+                         delivery_key=key, delivery_barrier=True)
             continue
         if age < 300:
             continue
@@ -1099,6 +1111,8 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     if _persist_triage_hints and event.get("pr_remediation_review") is True:
         try:
             hint_key = _remember_triage_hint(event)
+            if hint_key is None:
+                return False
             if _delivery_receipt_exists(hint_key):
                 return True
             event.setdefault("delivery_key", hint_key)
@@ -2775,91 +2789,6 @@ def _compare_data(
     return data if isinstance(data, dict) else None
 
 
-def _compare_file_signature(data: dict) -> tuple[tuple[str, str, str, str], ...] | None:
-    """Stable-enough signature of a compare payload's file patches.
-
-    For normal text diffs, ``patch`` is the important part.  For binary
-    or too-large diffs GitHub omits ``patch``; include the resulting blob
-    SHA and counters so such files still participate in the equality
-    check instead of being silently ignored.
-    """
-    files = data.get("files")
-    if not isinstance(files, list):
-        return None
-    sig: list[tuple[str, str, str, str]] = []
-    for file in files:
-        if not isinstance(file, dict):
-            return None
-        filename = str(file.get("filename") or "")
-        if not filename:
-            return None
-        previous = str(file.get("previous_filename") or "")
-        status = str(file.get("status") or "")
-        patch = file.get("patch")
-        if patch is None:
-            patch = "sha={sha};additions={additions};deletions={deletions};changes={changes}".format(
-                sha=file.get("sha") or "",
-                additions=file.get("additions") or 0,
-                deletions=file.get("deletions") or 0,
-                changes=file.get("changes") or 0,
-            )
-        sig.append((filename, previous, status, str(patch)))
-    return tuple(sorted(sig))
-
-
-def _head_changes_pr_diff_since_review(
-    repo: str,
-    review_sha: str,
-    head_sha: str,
-    current_base_sha: str,
-    token: str,
-) -> bool | None:
-    """Return whether the current PR diff changed since the reviewed head.
-
-    ``compare/{review_sha}...{head_sha}`` alone is not the answer: for a
-    content-free rebase, GitHub reports a non-empty ``files`` list because
-    the three-dot compare is from the merge base to the new head.  Instead:
-
-    * If the reviewed commit is the merge base of the new head, commits
-      really landed on top of the reviewed state, so suppress the stale
-      reminder.
-    * If the heads diverged, compare the PR patch signature at review
-      time (old merge base → reviewed head) with the current PR patch
-      signature (current base → current head).  Equal signatures mean the
-      head only moved by rebase/freshening and the review is still stale.
-    """
-    if not review_sha or review_sha == head_sha:
-        return False
-
-    head_compare = _compare_data(repo, review_sha, head_sha, token)
-    if head_compare is None:
-        return None
-
-    status = str(head_compare.get("status") or "").lower()
-    merge_base = (head_compare.get("merge_base_commit") or {}).get("sha") or ""
-    ahead_by = head_compare.get("ahead_by")
-    behind_by = head_compare.get("behind_by")
-
-    if status == "identical" or ahead_by == 0:
-        return False
-    if merge_base == review_sha and behind_by == 0:
-        return True
-
-    # Diverged/rebased: compare old PR diff to current PR diff.
-    old_base_sha = merge_base
-    if not old_base_sha or not current_base_sha:
-        return None
-    reviewed_diff = _compare_data(repo, old_base_sha, review_sha, token)
-    current_diff = _compare_data(repo, current_base_sha, head_sha, token)
-    if reviewed_diff is None or current_diff is None:
-        return None
-    reviewed_sig = _compare_file_signature(reviewed_diff)
-    current_sig = _compare_file_signature(current_diff)
-    if reviewed_sig is None or current_sig is None:
-        return None
-    return reviewed_sig != current_sig
-
-
 def _remediation_logs(repo: str, pr: dict, token: str, checks: list | None = None) -> str:
     """Enrich only an emitted remediation, without granting model shell access."""
     limitation = "\nCI log limitation: "
@@ -3077,27 +3006,7 @@ def _check_own_changes_requested(
             if key in prior:
                 new[key] = prior[key]
             continue
-        # Latest substantive review per reviewer. COMMENTED/PENDING/
-        # DISMISSED don't change the blocking state; a reviewer's later
-        # APPROVED clears their earlier CHANGES_REQUESTED.
-        latest: dict[str, tuple[str, str, str]] = {}
-        for review in reviews:
-            login = (review.get("user") or {}).get("login") or ""
-            state = (review.get("state") or "").upper()
-            submitted = review.get("submitted_at") or ""
-            commit_id = review.get("commit_id") or ""
-            if not login or login == me or not submitted:
-                continue
-            if state not in ("APPROVED", "CHANGES_REQUESTED"):
-                continue
-            cur = latest.get(login)
-            if cur is None or submitted > cur[0]:
-                latest[login] = (submitted, state, commit_id)
-        blocking = {
-            login: (ts, commit_id)
-            for login, (ts, st, commit_id) in latest.items()
-            if st == "CHANGES_REQUESTED"
-        }
+        blocking = remediation_blocking_reviews(reviews, me)
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
         if not _can_propose_framework_triage(repo, me, pr):
@@ -3115,19 +3024,20 @@ def _check_own_changes_requested(
         # Stale only when no commits landed after the newest blocking
         # review. An unknown head-commit date (API hiccup) counts as
         # stale; the elapsed-time floor bounds reminders during hiccups.
-        newest_block_ts, newest_block_sha = max(
-            blocking.values(), key=lambda item: item[0],
-        )
+        newest_block_ts = blocking[0]["submitted_at"]
+        newest_block_sha = blocking[0].get("commit_id")
         head_date = _head_commit_date(repo, head_sha, token)
         head_datetime = _parse_utc_datetime(head_date)
         review_datetime = _parse_utc_datetime(newest_block_ts)
         if (
-            head_datetime is not None
+            (isinstance(newest_block_sha, str) and re.fullmatch(r"[0-9a-f]{40}", newest_block_sha))
+            or (head_datetime is not None
             and review_datetime is not None
-            and head_datetime >= review_datetime
+            and head_datetime >= review_datetime)
         ):
-            changed = _head_changes_pr_diff_since_review(
-                repo, newest_block_sha, head_sha, base_sha, token,
+            changed = remediation_review_diff_changed(
+                newest_block_sha, head_sha, base_sha,
+                lambda before, after: _compare_data(repo, before, after, token),
             )
             if changed is not False:
                 continue
@@ -3343,7 +3253,8 @@ def _check_own_changes_requested(
             recovery_after = observed_at_iso if recovery_available else ""
 
         attempt = prior_attempts + 1
-        reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
+        reviewer_logins = sorted({review["user"]["login"] for review in blocking})
+        reviewers = ", ".join(f"@{login}" for login in reviewer_logins)
         prompt = (
             f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
             f"{title}\n"
@@ -3364,8 +3275,8 @@ def _check_own_changes_requested(
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
             base_sha=base_sha,
-            source_version=remediation_review_version(remediation_blocking_reviews(reviews, me)),
-            reviewers=sorted(blocking),
+            source_version=remediation_review_version(blocking),
+            reviewers=reviewer_logins,
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
             max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
@@ -3604,12 +3515,7 @@ def _check_pr_ci_failures(
             if key in prior:
                 new[key] = prior[key]
             continue
-        cancelled = [
-            run for run in runs
-            if run.get("head_sha") == head_sha
-            and run.get("status") == "completed"
-            and run.get("conclusion") == "cancelled"
-        ]
+        cancelled = remediation_cancelled_runs(runs, head_sha)
         attention = [
             dict(
                 run, name=f"run {run.get('id')}",
@@ -3770,30 +3676,7 @@ def _check_pr_ci_failures(
                                                       else None),
                             }
 
-        def belongs_to_cancelled(check: dict, candidates: list[dict]) -> bool:
-            cancelled_ids = {str(run["id"]) for run in candidates if run.get("id")}
-            cancelled_suites = {
-                run["check_suite_id"] for run in candidates if run.get("check_suite_id")
-            }
-            if (check.get("check_suite") or {}).get("id") in cancelled_suites:
-                return True
-            for field in ("details_url", "html_url"):
-                url = check.get(field)
-                match = re.fullmatch(
-                    rf"https://github\.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)(?:/job/[1-9][0-9]*)?",
-                    url, re.IGNORECASE,
-                ) if isinstance(url, str) else None
-                if match and match[1] in cancelled_ids:
-                    return True
-            return False
-
-        failures = [
-            check for check in checks
-            if isinstance(check, dict)
-            and check.get("status") == "completed"
-            and check.get("conclusion") in CI_FAILURE_CONCLUSIONS
-            and not belongs_to_cancelled(check, cancelled)
-        ]
+        failures = remediation_eligible_checks(repo, head_sha, checks, runs)
         attention_entry = prior.get(attention_key)
         if not (
             isinstance(attention_entry, dict)
@@ -3813,7 +3696,7 @@ def _check_pr_ci_failures(
                 ownership=ownership,
                 evidence_checks=[
                     check for check in checks
-                    if isinstance(check, dict) and belongs_to_cancelled(check, attention)
+                    if isinstance(check, dict) and remediation_check_in_runs(repo, check, attention)
                 ] if is_attention else None,
             )
             count += emitted
@@ -3919,7 +3802,7 @@ def _deliver_pr_ci(
     if repair:
         event_base_sha = _base_branch_tip(repo, base.get("ref"), token)
         if event_base_sha is None:
-            return 0, entry if isinstance(entry, dict) else {}
+            return 0, {"head_sha": head_sha, "delivery_key": delivery_key}
     if not repair and not _claim_delivery(delivery_key, observed_at):
         return 0, {
             "head_sha": head_sha,

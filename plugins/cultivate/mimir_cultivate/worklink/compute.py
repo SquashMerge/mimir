@@ -106,6 +106,7 @@ class PRRemediationCI:
     excerpt: str = ""
     log_text: str | None = field(default=None, repr=False)
     truncated: bool = False
+    failure_diagnostics: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         from .checkout import canonical_pr_repository
@@ -124,6 +125,19 @@ class PRRemediationCI:
             raise ValueError("CI evidence without available verified bytes cannot carry text")
         if type(self.truncated) is not bool:
             raise ValueError("invalid CI truncation flag")
+        if (not isinstance(self.failure_diagnostics, (list, tuple)) or len(self.failure_diagnostics) > 16
+                or (self.availability == "unavailable" and self.failure_diagnostics)):
+            raise ValueError("invalid CI failure diagnostics")
+        diagnostics = []
+        for entry in self.failure_diagnostics:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError("invalid CI failure diagnostic")
+            path, version = entry
+            _pr_text(path, 1024)
+            if not isinstance(version, str) or re.fullmatch(r"[0-9a-f]{64}", version) is None:
+                raise ValueError("invalid CI failure diagnostic version")
+            diagnostics.append((path, version))
+        object.__setattr__(self, "failure_diagnostics", tuple(diagnostics))
 
     def _material(self) -> bytes | None:
         if self.availability == "available":
@@ -177,6 +191,7 @@ class PRRemediationCILimit:
     requested_edit_paths: tuple[str, ...] = ()
     override: PRRemediationCIOverride | None = None
     failure_job: tuple[int, int, int] | None = None
+    failure_diagnostic: str | None = None
 
     def __post_init__(self) -> None:
         _pr_text(self.scope_id, 256)
@@ -203,6 +218,11 @@ class PRRemediationCILimit:
             for identifier in job:
                 _pr_id(identifier)
             object.__setattr__(self, "failure_job", job)
+        if self.failure_diagnostic is not None and (
+            self.failure_job is None or self.override is not None or not isinstance(self.failure_diagnostic, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.failure_diagnostic) is None
+        ):
+            raise ValueError("invalid bound CI failure diagnostic")
 
 
 @dataclass(frozen=True)

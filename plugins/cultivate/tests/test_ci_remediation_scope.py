@@ -54,6 +54,9 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
     client = forge.GitHubForgeClient(token="fixture")
     records = {
         f"/repos/{repo}/commits/{oid}/check-runs?per_page=100": checks,
+        f"/repos/{repo}/actions/runs?head_sha={oid}&per_page=100": {
+            "total_count": 1, "workflow_runs": [{"id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure"}],
+        },
         f"/repos/{repo}/actions/jobs/3": job,
         f"/repos/{repo}/actions/runs/2": run,
     }

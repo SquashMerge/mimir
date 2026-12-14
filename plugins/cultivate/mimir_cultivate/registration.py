@@ -57,7 +57,9 @@ class _WorklinkRunArgs(BaseModel):
     runtime: ToolRuntime[AuthContext] = None
 
 
-def _submit_pr_remediation(home: Path, context: AuthContext, decision: PRRemediationDecision) -> str:
+def _submit_pr_remediation(
+    home: Path, context: AuthContext, decision: PRRemediationDecision, *, allow_new_arm: bool,
+) -> str | None:
     from mimir.access_control import _canonical_repo_binding_resolution
 
     from .forge import ForgeError, prepare_pr_remediation_delivery
@@ -117,13 +119,41 @@ def _submit_pr_remediation(home: Path, context: AuthContext, decision: PRRemedia
             home, state.repo, state.pr_number, head_repo=scope.head_repo, head_ref=scope.destination_ref,
             delivery_id=binding.delivery_id, expires=binding.expires_at,
             order=asdict(order) if order else {}, mode=decision.decision, submission=submission,
-            attachment=attachment, reason=decision.reason,
+            attachment=attachment, reason=decision.reason, allow_new_arm=allow_new_arm,
         )
     except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
         raise ToolException("worklink_run refused: PR admission evidence or protected state could not be verified") from exc
     if status == "deferred":
         raise ToolException("worklink_run deferred: no eligible owner or an existing producer is still binding this PR")
+    if status == "pressure_check":
+        return None
     return f"worklink_run PR {state.repo}#{state.pr_number} at {scope.observed_head_sha}: {status}"
+
+
+async def _check_worklink_pressure(home: Path) -> None:
+    from mimir.tools import registry as core_tools
+    from .worklink.autonomy import worklink_priority
+
+    arbiter = core_tools._STATE.get("arbiter")
+    if arbiter is None:
+        return
+    try:
+        priority = worklink_priority(home)
+    except Exception:
+        priority = "normal"
+    try:
+        decision = await asyncio.to_thread(
+            arbiter.should_fire, priority=priority, event_loop=asyncio.get_running_loop(),
+        )
+    except Exception as exc:
+        log.warning("worklink_run arbiter check failed: %s", exc)
+        return
+    if decision is not None and not decision.fire:
+        raise ToolException(
+            f"worklink_run shed: resource pressure {decision.severity.name} "
+            f"(priority={decision.priority}) — {decision.reason}. "
+            "Try again later, or ask the operator to run `mimir worklink run`."
+        )
 
 
 @tool("worklink_run", args_schema=_WorklinkRunArgs)
@@ -133,7 +163,7 @@ async def worklink_run(
 ) -> str:
     """Dispatch a ready Chainlink leaf, or settle a server-bound PR triage candidate."""
     from mimir.tools import registry as core_tools
-    from .worklink.autonomy import check_concurrency, worklink_priority, worklink_repo
+    from .worklink.autonomy import check_concurrency, worklink_repo
     from .worklink.orchestrator import run_worklink
 
     home_value = os.environ.get("MIMIR_HOME")
@@ -143,32 +173,24 @@ async def worklink_run(
     if pr_remediation is not None:
         if issue_id is not None or backend is not None:
             raise ToolException("worklink_run refused: PR triage cannot select an issue or backend")
-        return await asyncio.to_thread(_submit_pr_remediation, home, getattr(runtime, "context", None), pr_remediation)
+        context = getattr(runtime, "context", None)
+        result = await asyncio.to_thread(
+            _submit_pr_remediation, home, context, pr_remediation,
+            allow_new_arm=core_tools._STATE.get("arbiter") is None,
+        )
+        if result is not None:
+            return result
+        await _check_worklink_pressure(home)
+        result = await asyncio.to_thread(_submit_pr_remediation, home, context, pr_remediation, allow_new_arm=True)
+        assert result is not None
+        return result
     if issue_id is None:
         raise ToolException("worklink_run requires either issue_id or pr_remediation")
     try:
         repo = Path(worklink_repo())
     except Exception as exc:
         raise ToolException(f"worklink_run failed: {exc}") from exc
-    arbiter = core_tools._STATE.get("arbiter")
-    if arbiter is not None:
-        try:
-            priority = worklink_priority(home)
-        except Exception:
-            priority = "normal"
-        try:
-            decision = await asyncio.to_thread(
-                arbiter.should_fire, priority=priority, event_loop=asyncio.get_running_loop(),
-            )
-        except Exception as exc:
-            log.warning("worklink_run arbiter check failed: %s", exc)
-            decision = None
-        if decision is not None and not decision.fire:
-            raise ToolException(
-                f"worklink_run shed: resource pressure {decision.severity.name} "
-                f"(priority={decision.priority}) — {decision.reason}. "
-                "Try again later, or ask the operator to run `mimir worklink run`."
-            )
+    await _check_worklink_pressure(home)
     try:
         concurrency = check_concurrency(home)
     except Exception as exc:
