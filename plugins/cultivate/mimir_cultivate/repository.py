@@ -6548,33 +6548,39 @@ class RepoGitTools:
                             if pr_trust_verdict(self._auth_context, self._scope, client) is not True:
                                 raise ForgeError("current PR trust could not be verified")
                     except ForgeError:
-                        observed = ()
+                        observed = None
+                    jobs = observed.jobs if observed is not None else ()
                     selected = None
                     imported_modules, inputs = (), ()
-                    supporting_paths_complete = True
                     if override is None:
                         matched = set()
                         for job, failure in remediation_ci_failures(
-                            observed, operation.failing_test, operation.imported_modules, operation.inputs,
+                            jobs, operation.failing_test, operation.imported_modules, operation.inputs,
                         ):
                             imported_modules, inputs = failure.imported_modules, failure.inputs
                             matched = changed.intersection((failure.test_path, *imported_modules, *inputs))
                             selected = job, failure.version
                             if matched:
                                 break
-                            supporting_paths_complete &= failure.supporting_paths_complete
                     try:
                         limit = PRRemediationCILimit(
                             self._scope.scope_id, self._scope.observed_head_sha, self._scope.observed_base_sha,
                             operation.failing_test, imported_modules, inputs,
-                            tuple(sorted(matched | authorized_matches)), tuple(sorted(targets)) if override else paths,
+                            tuple(sorted(matched | authorized_matches)), tuple(sorted(targets)) if override else (),
                             override,
                         )
                     except (TypeError, ValueError) as exc:
                         raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
                     if override is not None:
-                        selected = remediation_ci_job(observed, limit)
-                    inconclusive = selected is None or (not matched and not supporting_paths_complete)
+                        selected = remediation_ci_job(jobs, limit)
+                    # A verified intersection is positive proof. Ruling one
+                    # out requires usable supporting paths from every job.
+                    inconclusive = selected is None or (override is None and not matched and (
+                        not observed.all_jobs_sampled or any(
+                            item.availability != "available" or len(item.failure_diagnostics) != 1
+                            or not item.failure_diagnostics[0].supporting_paths_complete for item in jobs
+                        )
+                    ))
                     related = bool(matched or allowed_by_operator) and not inconclusive
                     if related and selected is not None:
                         job, diagnostic = selected

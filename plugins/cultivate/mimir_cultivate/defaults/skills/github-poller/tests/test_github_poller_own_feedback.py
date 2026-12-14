@@ -24,6 +24,7 @@ from mimir.models import SourceLabel
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
 from mimir_cultivate.policy import RepoPRAction, RepoPRScopeProvenance
+from tests.test_worklink_checkout import exact_pr_root  # noqa: F401
 
 REPO = "owner/repo"
 BOT = "mimir-bot"
@@ -1151,7 +1152,9 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     api.pr["mergeable"] = kind != "pr_mergeability_conflicting"
     now = datetime.fromtimestamp(api.now, tz=timezone.utc)
     api.checks = [{"id": 99, "name": "tests", "status": "completed", "conclusion": "failure",
-                   "head_sha": api.head, "completed_at": api.stamp(api.now - 5)}]
+                   "head_sha": api.head, "completed_at": api.stamp(api.now - 5),
+                   "details_url": f"https://github.com/{REPO}/actions/runs/28/job/19"}]
+    api.workflows = [{"id": 28, "head_sha": api.head, "status": "completed", "conclusion": "failure"}]
     review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
                   submitted_at=api.stamp(api.now - 86400), commit_id=api.head, body="")
     reviews = [review] if kind == "pr_changes_requested_stale" else []
@@ -1179,7 +1182,9 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
         },
         f"repos/{REPO}/compare/{api.alternate}...{api.head}": {"behind_by": 2},
         f"repos/{REPO}/commits/{api.head}/check-runs?per_page=100": {"check_runs": api.checks, "total_count": 1},
-        f"repos/{REPO}/actions/runs?head_sha={api.head}&per_page=100": {"workflow_runs": [], "total_count": 0},
+        f"repos/{REPO}/actions/runs?head_sha={api.head}&per_page=100": {
+            "workflow_runs": api.workflows, "total_count": 1,
+        },
     }
     monkeypatch.setattr(poller, "STATE_DIR", api.persist)
     monkeypatch.setattr(poller, "_gh_api", lambda endpoint, _token: payloads[endpoint])
@@ -2192,8 +2197,10 @@ def _pytest_job_log(test, *, name="test_input", frames=(), missing=None, second=
                                   "mixed_evidence", "multiple_jobs", "changed_diagnostic", "import_only",
                                   "input_only", "mixed_paths", "wrong_role", "split_jobs", "frozen_limit",
                                   "partial_marker", "omitted_support", "omitted_direct", "omitted_causal",
-                                  "unusable_support", "partial_runs", "closing_checks", "closing_runs"])
-async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatch, case):
+                                  "unusable_support", "partial_runs", "closing_checks", "closing_runs",
+                                  "missing_locator", "post_capture_missing_locator", "post_capture_replaced",
+                                  "post_capture_green", "sibling_missing_log", "sibling_unusable_log"])
+async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatch, case, request):
     from mimir import github_identity
     from mimir_cultivate import ci, forge
     from mimir_cultivate.worklink import pr_ownership as ownership
@@ -2206,7 +2213,9 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         "omitted_support", "unusable_support",
     }
     omitted_cases = {"omitted_support", "omitted_direct", "omitted_causal"}
-    incomplete_reads = {"partial", "partial_runs", "closing_checks", "closing_runs"}
+    incomplete_reads = {"partial", "partial_runs", "closing_checks", "closing_runs", "missing_locator"}
+    unresolved_siblings = {"sibling_missing_log", "sibling_unusable_log"}
+    post_capture = {"post_capture_missing_locator", "post_capture_replaced", "post_capture_green"}
     failing_test = "tests/test_input.py"
     module, data = "transform.py", "fixture.json"
     changed = ()
@@ -2214,7 +2223,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         (api.source / module).write_text("VALUE = 3\n")
         (api.source / data).write_text('{"value": 3}\n')
         changed = (module, data)
-    elif case not in {"unrelated", "override", "edited_override"}:
+    elif case not in {"unrelated", "override", "edited_override"} | unresolved_siblings:
         (api.source / failing_test).parent.mkdir(exist_ok=True)
         (api.source / failing_test).write_text("def test_input():\n    assert 2 == 3\n")
         changed = (failing_test,)
@@ -2230,6 +2239,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     api.checks = [{
         "id": 9, "head_sha": api.head, "name": "tests", "status": "completed", "conclusion": "failure",
         "details_url": f"https://github.com/{REPO}/actions/runs/28/job/19",
+        "completed_at": api.stamp(api.now - 1),
     }]
     api.records[f"repos/{REPO}/actions/jobs/19"] = {
         "id": 19, "run_id": 28, "head_sha": api.head, "status": "completed", "conclusion": "failure",
@@ -2261,7 +2271,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         }[case]
         log = log.replace(omitted_line + b"\n", omitted_line + b"x" * ci.LOG_EXCERPT_BYTES + b"\n", 1)
     captures = []
-    if case in {"mixed_evidence", "multiple_jobs", "split_jobs"}:
+    if case in {"mixed_evidence", "multiple_jobs", "split_jobs"} | unresolved_siblings:
         for check_id, job_id in ([(10, 20), (11, 21)] if case == "mixed_evidence" else [(10, 20)]):
             api.checks.append(dict(api.checks[0], id=check_id,
                                    details_url=f"https://github.com/{REPO}/actions/runs/28/job/{job_id}"))
@@ -2289,8 +2299,10 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         if case == "split_jobs":
             return _pytest_job_log(failing_test, frames=imports if job == 19 else (),
                                    missing=data if job == 20 else None), ""
-        if job == 20 and case == "mixed_evidence":
+        if job == 20 and case in {"mixed_evidence", "sibling_missing_log"}:
             return b"", "log expired"
+        if job == 20 and case == "sibling_unusable_log":
+            return b"FAILED tests/test_input.py::test_input - incomplete summary\n", ""
         if case in omitted_cases:
             excerpt = ci._select_excerpt(BytesIO(log), kwargs["limit"], kwargs["token"])
             assert b"[omitted " in excerpt and f"FAILED {failing_test}::test_input".encode() in excerpt
@@ -2305,7 +2317,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     (api.home / "repositories.yaml").write_text(
         f"repositories:\n  - slug: {REPO}\n    root: {api.source}\n    mode: rw\n"
         f"    origin: https://github.com/{REPO}.git\n    base_branch: main\n    test_suites:\n"
-        "      - name: focused\n        default: true\n        command: /usr/bin/true\n",
+        "      - name: focused\n        default: true\n        command: git rev-parse HEAD\n",
     )
     if case in {"override", "edited_override", "partial_marker"}:
         marker = "WORKLINK_REMEDIATION_SCOPE " + json.dumps({
@@ -2340,7 +2352,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     if case == "unrelated":
         assert "ci_failure_unrelated" in diff.content
     elif case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role",
-                  "omitted_support", "unusable_support"}:
+                  "omitted_support", "unusable_support"} | unresolved_siblings:
         assert "ci_failure_inconclusive" in diff.content
         assert auth.repo_review_state.ci_remediation_limit is None
     else:
@@ -2350,14 +2362,44 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     if case == "replaced":
         api.checks[0]["id"] += 1
     if case in incomplete_reads:
-        def omit_live_page():
+        def make_checks_incomplete():
             if len(captures) == (2 if case.startswith("closing_") else 1):
                 if case in {"partial", "closing_checks"}:
                     api.total_checks = len(api.checks) + 1
+                elif case == "missing_locator":
+                    api.checks[0].pop("details_url", None)
                 else:
                     api.total_workflows = len(api.workflows) + 1
 
-        api.after_checks = omit_live_page
+        api.after_checks = make_checks_incomplete
+    if case in post_capture:
+        checks_after_capture = 0
+
+        def change_during_evidence_read():
+            nonlocal checks_after_capture
+            if len(captures) != 2:
+                return
+            checks_after_capture += 1
+            # The first read is the closing source guard. The next one
+            # belongs to the independent post-capture evidence reader.
+            if checks_after_capture != 2:
+                return
+            if case == "post_capture_missing_locator":
+                api.checks[0]["details_url"] = f"https://github.com/{REPO}/actions/runs/28"
+            elif case == "post_capture_green":
+                api.checks[0]["conclusion"] = "success"
+            else:
+                replacement_url = f"https://github.com/{REPO}/actions/runs/29/job/20"
+                api.checks[0].update(id=10, details_url=replacement_url, completed_at=api.stamp(api.now))
+                api.workflows[:] = [dict(api.workflows[0], id=29)]
+                api.records[f"repos/{REPO}/actions/runs/29"] = api.workflows[0]
+                api.records[f"repos/{REPO}/actions/jobs/20"] = dict(
+                    api.records[f"repos/{REPO}/actions/jobs/19"], id=20, run_id=29,
+                    run_url=f"https://api.github.com/repos/{REPO}/actions/runs/29",
+                    check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/10",
+                )
+
+        api.after_checks = change_during_evidence_read
     if case in {"green_report", "unrelated"}:
         monkeypatch.setattr(github_identity, "_verified_identity", (
             BOT, github_identity.credential_fingerprint(api.config.env["GITHUB_TOKEN"]),
@@ -2387,7 +2429,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         assert ledger == before and not api.posted
         expected_captures = (
             3 if case in {"changed_diagnostic", "frozen_limit"}
-            else 2 if case in {"split_jobs", "closing_checks", "closing_runs"}
+            else 2 if case in {"split_jobs", "closing_checks", "closing_runs"} | unresolved_siblings | post_capture
             else 1
         )
         assert len(captures) == expected_captures
@@ -2395,11 +2437,15 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
             assert api.calls.count("capture:19") == 2
         if case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role",
                     "changed_diagnostic", "frozen_limit", "edited_override", "omitted_support",
-                    "unusable_support"} | incomplete_reads:
+                    "unusable_support", "post_capture_missing_locator"} | unresolved_siblings | incomplete_reads:
             assert "worklink_run deferred" in result.content
         if case in incomplete_reads:
             assert "current CI checks or workflow runs could not be verified" in result.content
-        if case in {"green", "replaced"}:
+        if case in post_capture:
+            assert checks_after_capture == 2
+        if case == "post_capture_missing_locator":
+            assert "the failing CI generation could not be reverified" in result.content
+        if case in {"green", "replaced", "post_capture_replaced", "post_capture_green"}:
             assert "worklink_run refused" in result.content
         return
     assert result.status == "success", result.content
@@ -2415,8 +2461,7 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     elif case in path_cases:
         assert order["ci_limit"]["matched_paths"] == sorted(imports + inputs)
         assert order["ci_limit"]["override"] is None
-        if case == "partial_marker":
-            assert order["ci_limit"]["requested_edit_paths"] == list(arguments["paths"])
+        assert order["ci_limit"]["requested_edit_paths"] == []
         assert order["ci_limit"]["failure_diagnostic"] == hashlib.sha256(
             json.dumps((f"{failing_test}::test_input", imports, inputs)).encode(),
         ).hexdigest()
@@ -2434,6 +2479,33 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     if case == "mixed_evidence":
         assert [row["availability"] for row in order["ci"]] == ["available", "reference_only", "unavailable"]
         assert not any(row["excerpt"] for row in order["ci"][1:])
+    if case in {"partial_marker", "override"}:
+        from mimir_cultivate.worklink import checkout as leaf_checkout, compute
+        from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
+
+        request.getfixturevalue("exact_pr_root")
+        monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-5")
+        fields = {key: value for key, value in order.items() if key not in {"ci_limit", "ci", "reviews", "kind"}}
+        limit_fields = dict(order["ci_limit"])
+        if limit_fields["override"]:
+            limit_fields["override"] = compute.PRRemediationCIOverride(**limit_fields["override"])
+        leaf_order = compute.PRRemediationOrder(
+            **fields, ci=tuple(compute.PRRemediationCI(**row) for row in order["ci"]),
+            ci_limit=compute.PRRemediationCILimit(**limit_fields),
+        )
+        checkout = leaf_checkout.create_pr_remediation_checkout(
+            api.source, repo_slug=REPO, pr_number=372, launch_sequence=1,
+            reviewed_head=api.head, head_ref=order["head_ref"],
+        )
+        prepared = compute.prepare_pr_remediation_leaf(
+            leaf_order, checkout, backend=OpenCodeBackend(), home=api.home, timeout_s=30,
+        )
+        worker_text = prepared.spec.session_request.text
+        if case == "partial_marker":
+            assert "docs/literal.md" not in worker_text and "limits edits" not in worker_text
+            assert not (checkout.path / leaf_checkout.PR_REMEDIATION_EVIDENCE_DIR / "ci-edit-limit.txt").exists()
+        else:
+            assert "| docs/literal.md" in worker_text
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,14 @@ class PRRemediationCIDeferred(ForgeError):
     """The bound CI failure does not currently establish authority to edit."""
 
 
+@dataclass(frozen=True)
+class RemediationCIEvidence:
+    """Bounded job reads and whether the snapshot left candidate jobs unsampled."""
+
+    jobs: tuple[PRRemediationCI, ...]
+    all_jobs_sampled: bool
+
+
 class ForgeResponseTooLarge(ForgeError):
     """A forge response exceeded the closed tool's configured bound."""
 
@@ -1239,7 +1247,7 @@ class GitHubForgeClient:
 
     def remediation_ci_evidence(
         self, scope: RepoPRActionScope, *, expected_version: str | None = None, capture_logs: bool = True,
-    ) -> tuple[PRRemediationCI, ...]:
+    ) -> RemediationCIEvidence:
         from .worklink.compute import PRRemediationCI
 
         repository, _number = self._target(scope)
@@ -1255,22 +1263,18 @@ class GitHubForgeClient:
         else:
             rows = []
         if expected_version is not None and remediation_check_version(rows) != expected_version:
-            raise ForgeError("the scoped failing check generation changed")
+            raise _StaleRemediationSource("the scoped failing check generation changed")
         evidence = []
+        all_jobs_sampled = True
         seen = set()
         for row in sorted(rows, key=lambda row: row["id"]):
             check_id = row["id"]
-            url = row.get("details_url")
-            locator = re.fullmatch(
-                rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]{{0,18}})/job/([1-9][0-9]{{0,18}})",
-                url, re.IGNORECASE,
-            ) if isinstance(url, str) else None
-            if locator is None:
+            locator = _remediation_job_locator(repository, row)
+            if locator is None or locator in seen or len(evidence) == 4:
+                all_jobs_sampled = False
                 continue
-            run_id, job_id = map(int, locator.groups())
-            if (run_id, job_id) in seen:
-                continue
-            seen.add((run_id, job_id))
+            seen.add(locator)
+            run_id, job_id = locator
             identifiers = (repository, scope.observed_head_sha, check_id, run_id, job_id)
             try:
                 self._verify_failing_job(scope, job_id, run_id, check_id=check_id)
@@ -1288,9 +1292,7 @@ class GitHubForgeClient:
                     excerpt=excerpt, truncated=truncated or bool(log and text.endswith(TRUNCATION_MARKER)),
                     failure_diagnostics=(failure,) if failure else (),
                 ))
-            if len(evidence) == 4:
-                break
-        return tuple(evidence)
+        return RemediationCIEvidence(tuple(evidence), all_jobs_sampled)
 
     def list_run_jobs(self, repository: str, run_id: int) -> list[dict[str, Any]]:
         """Return only bounded job and failed-step metadata for a named run."""
@@ -2898,11 +2900,21 @@ def _feedback_record(
 
 def _has_remediation_status(row: dict) -> bool:
     status, conclusion = row.get("status"), row.get("conclusion")
-    if not isinstance(status, str) or not status:
-        return False
-    if conclusion is None:
-        return status != "completed"
-    return isinstance(conclusion, str) and bool(conclusion)
+    if status == "completed":
+        return isinstance(conclusion, str) and (
+            conclusion in _FAILED_JOB_CONCLUSIONS or conclusion in {"success", "neutral", "skipped", "stale"}
+        )
+    return (status in ("queued", "in_progress", "requested", "waiting", "pending")
+            and "conclusion" in row and conclusion is None)
+
+
+def _remediation_job_locator(repository: str, row: dict) -> tuple[int, int] | None:
+    url = row.get("details_url")
+    locator = re.fullmatch(
+        rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]{{0,18}})/job/([1-9][0-9]{{0,18}})",
+        url, re.IGNORECASE,
+    ) if isinstance(url, str) else None
+    return (int(locator[1]), int(locator[2])) if locator else None
 
 
 def _complete_check_rows(payload: object, head_oid: str) -> list[dict]:
@@ -2949,7 +2961,24 @@ def _eligible_checks_from_runs(repository: str, head: str, rows: list[dict], pay
                    or not _has_remediation_status(run) for run in runs)
             or len({run["id"] for run in runs}) != count):
         raise ForgeError("incomplete remediation workflows")
-    return remediation_eligible_checks(repository, head, rows, runs)
+    eligible = remediation_eligible_checks(repository, head, rows, runs)
+    run_ids = {run["id"] for run in runs}
+    for row in eligible:
+        # The fingerprint defaults are for discovery, not proof that a
+        # previously adjudicated generation has been replaced.
+        url = row.get("details_url")
+        if (_pr_timestamp(row.get("completed_at")) is None or not isinstance(url, str)
+                or not re.fullmatch(r"https?://[^\s/]+(?:/[^\s]*)?", url)):
+            raise ForgeError("incomplete failing check identity")
+        locator = _remediation_job_locator(repository, row)
+        if locator is None and (
+            _pr_object(row.get("app")).get("slug") == "github-actions"
+            or re.match(r"https?://github\.com/[^/]+/[^/]+/actions/runs(?:[/?#]|$)", url, re.IGNORECASE)
+        ):
+            raise ForgeError("the failing check's job locator could not be verified")
+        if locator is not None and locator[0] not in run_ids:
+            raise ForgeError("the failing check's workflow run could not be verified")
+    return eligible
 
 
 def _comment_belongs(head: GithubPRHead, kind: str, raw: dict) -> bool:
@@ -3702,7 +3731,7 @@ def remediation_ci_job(
 def prepare_pr_remediation_delivery(
     context: AuthContext, state: RepoReviewState, *, requested_changes: str | None,
     code_change: bool, actionable: bool,
-    revalidate_ci: Callable[[PRRemediationCILimit, tuple[PRRemediationCI, ...]], None],
+    revalidate_ci: Callable[[PRRemediationCILimit, RemediationCIEvidence], None],
 ) -> PRRemediationOrder | None:
     from .repository import RepositoryInventory
     from .worklink.compute import (
@@ -3726,7 +3755,9 @@ def prepare_pr_remediation_delivery(
     reviews = _remediation_reviews(binding, sources, token)
     read_ci = getattr(client, "remediation_ci_evidence", None)
     try:
-        ci = read_ci(scope, expected_version=binding.derived_version if limit else None) if callable(read_ci) else ()
+        ci = read_ci(scope, expected_version=binding.derived_version if limit else None).jobs if callable(read_ci) else ()
+    except _StaleRemediationSource:
+        raise
     except ForgeError:
         ci = ()
     if limit is not None and not any(item.availability != "unavailable" for item in ci):
@@ -3759,6 +3790,8 @@ def prepare_pr_remediation_delivery(
         # actual failure again before the closing identity read.
         try:
             current = read_ci(scope, expected_version=binding.derived_version, capture_logs=frozen_limit.override is None)
+        except _StaleRemediationSource:
+            raise
         except ForgeError as exc:
             raise PRRemediationCIDeferred("the failing CI generation could not be reverified") from exc
         revalidate_ci(frozen_limit, current)

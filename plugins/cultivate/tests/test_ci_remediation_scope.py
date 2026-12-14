@@ -29,6 +29,7 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
     checks = {"total_count": 1, "check_runs": [{
         "id": 5, "head_sha": oid, "status": "completed", "conclusion": "failure",
         "details_url": f"https://github.com/{repo}/actions/runs/2/job/3",
+        "completed_at": "2026-12-14T12:00:00Z",
     }]}
     job = {
         "id": 3, "run_id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure",
@@ -68,7 +69,7 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         return b"", "log no longer available"
 
     monkeypatch.setattr(ci, "capture_job_log", capture)
-    [evidence] = client.remediation_ci_evidence(scope)
+    [evidence] = client.remediation_ci_evidence(scope).jobs
     assert (evidence.repo_slug, evidence.head_oid, evidence.check_id, evidence.run_id, evidence.job_id) == (
         repo, oid, 5, 2, 3,
     )
