@@ -62,11 +62,14 @@ def _submit_pr_remediation(
 ) -> str | None:
     from mimir.access_control import _canonical_repo_binding_resolution
 
-    from .forge import ForgeError, PRRemediationCIDeferred, prepare_pr_remediation_delivery
+    from .forge import (
+        ForgeError, PRRemediationDeferred, _StaleRemediationSource, _remediation_proof, prepare_pr_remediation_delivery,
+    )
     from .policy import pr_remediation_dispatch_state
     from .repository import GitDiff, GitRefusal, ProjectTestRefusal, RepoGitTools, hold_pr_checkout_lease
     from .worklink.pr_ownership import PRControlError, admit_or_attach
 
+    state = None
     try:
         state = pr_remediation_dispatch_state(context, decision.candidate_id, home)
         if state is None:
@@ -77,21 +80,35 @@ def _submit_pr_remediation(
         if _canonical_repo_binding_resolution(state.repo).binding != target:
             raise ToolException("worklink_run refused: configured repository identity changed")
 
+        def evaluate_ci(operation, evidence):
+            lease = _remediation_proof(
+                state.checkout_lease, "establish current CI relevance with repo_diff on the reviewed head",
+            )
+            try:
+                with hold_pr_checkout_lease(lease):
+                    return RepoGitTools(state, auth_context=context).execute(operation, remediation_ci=evidence)
+            except (GitRefusal, OSError) as exc:
+                raise PRRemediationDeferred("the published CI diff could not be reverified") from exc
+
         def revalidate_ci(limit, evidence) -> None:
-            lease = state.checkout_lease
-            if lease is None:
-                raise PRRemediationCIDeferred("establish current CI relevance with repo_diff on the reviewed head")
-            with hold_pr_checkout_lease(lease):
-                RepoGitTools(state, auth_context=context).execute(GitDiff(
-                    "base", limit.requested_edit_paths, limit.failing_test, limit.imported_modules, limit.inputs,
-                ), remediation_ci=evidence)
+            evaluate_ci(GitDiff(
+                "base", limit.requested_edit_paths, limit.failing_test, limit.imported_modules, limit.inputs,
+            ), evidence)
             if state.ci_remediation_limit != limit:
-                raise PRRemediationCIDeferred("the CI relevance or scope authorization changed")
+                raise PRRemediationDeferred("the CI relevance or scope authorization changed")
+
+        def revalidate_unrelated_ci(evidence) -> None:
+            test, modules, inputs, paths = _remediation_proof(
+                state.ci_unrelated_probe, "establish an unrelated failure with repo_diff on the reviewed head",
+            )
+            result = evaluate_ci(GitDiff("base", paths, test, modules, inputs), evidence)
+            if result.code != "ci_failure_unrelated":
+                raise PRRemediationDeferred("CI could not be reverified as unrelated")
 
         order = prepare_pr_remediation_delivery(
             context, state, requested_changes=decision.requested_changes,
             code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
-            revalidate_ci=revalidate_ci,
+            reason=decision.reason, revalidate_ci=revalidate_ci, revalidate_unrelated_ci=revalidate_unrelated_ci,
         )
         # Preserve the middleware SPAWN veto and recheck the live turn at the
         # last effect boundary after the provider and lease reads.
@@ -121,8 +138,12 @@ def _submit_pr_remediation(
             order=asdict(order) if order else {}, mode=decision.decision, submission=submission,
             attachment=attachment, reason=decision.reason, allow_new_arm=allow_new_arm,
         )
-    except PRRemediationCIDeferred as exc:
-        raise ToolException(f"worklink_run deferred: {exc}") from exc
+    except (PRRemediationDeferred, _StaleRemediationSource) as exc:
+        if state is not None:
+            object.__setattr__(state, "ci_remediation_limit", None)
+            object.__setattr__(state, "ci_unrelated_probe", None)
+        disposition = "deferred" if isinstance(exc, PRRemediationDeferred) else "refused"
+        raise ToolException(f"worklink_run {disposition}: {exc}") from exc
     except (ForgeError, GitRefusal, OSError, PRControlError, ProjectTestRefusal, ValueError) as exc:
         raise ToolException("worklink_run refused: PR admission evidence or protected state could not be verified") from exc
     if status == "deferred":

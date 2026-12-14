@@ -679,6 +679,9 @@ class GithubPRReviewBinding:
     expires_at: int | None = None
     ordinary_author: bool = False
     discovery_complete: bool = False
+    source_proof: str | None = None
+    ci_jobs: tuple[tuple[int, int, str], ...] = ()
+    source_stale: bool = False
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -4192,6 +4195,7 @@ async def run_poller(
                     if verified is not None:
                         binding, presentation = verified
                         complete_discovery = len(batch) == 1 and binding.discovery_complete
+                        duplicate_delivery = len(batch) == 1 and binding.source_stale
                         reservation = None
                         if len(batch) == 1 and binding.candidate_id is not None:
                             try:

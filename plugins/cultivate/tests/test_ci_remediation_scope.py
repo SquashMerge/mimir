@@ -29,17 +29,21 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
     checks = {"total_count": 1, "check_runs": [{
         "id": 5, "head_sha": oid, "status": "completed", "conclusion": "failure",
         "details_url": f"https://github.com/{repo}/actions/runs/2/job/3",
-        "completed_at": "2026-12-14T12:00:00Z",
+        "completed_at": "2026-12-14T12:00:00Z", "app": {"id": 15368, "slug": "github-actions"},
+        "name": "tests", "check_suite": {"id": 42},
     }]}
     job = {
         "id": 3, "run_id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure",
         "run_url": f"https://api.github.com/repos/{repo}/actions/runs/2",
         "check_run_url": f"https://api.github.com/repos/{repo}/check-runs/5",
+        "completed_at": "2026-12-14T12:00:00Z", "name": "tests", "run_attempt": 1,
     }
     run = {
         "id": 2, "repository": {"full_name": repo}, "head_sha": oid,
         "status": "completed", "conclusion": "failure",
+        "workflow_id": 10, "check_suite_id": 42, "run_attempt": 1, "run_number": 12,
     }
+    listed = dict(run)
     if case == "wrong_check":
         job["check_run_url"] = f"https://api.github.com/repos/{repo}/check-runs/4"
     elif case == "wrong_run":
@@ -56,7 +60,7 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
     records = {
         f"/repos/{repo}/commits/{oid}/check-runs?per_page=100": checks,
         f"/repos/{repo}/actions/runs?head_sha={oid}&per_page=100": {
-            "total_count": 1, "workflow_runs": [{"id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure"}],
+            "total_count": 1, "workflow_runs": [listed],
         },
         f"/repos/{repo}/actions/jobs/3": job,
         f"/repos/{repo}/actions/runs/2": run,

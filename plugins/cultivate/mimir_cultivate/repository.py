@@ -6498,6 +6498,7 @@ class RepoGitTools:
                     raise GitRefusal("invalid_shape", "CI failure classification requires a PR base diff")
                 if self._scope.pinned_review:
                     object.__setattr__(self._state, "ci_remediation_limit", None)
+                    object.__setattr__(self._state, "ci_unrelated_probe", None)
                 evidence = _validated_paths(
                     (operation.failing_test, *operation.imported_modules, *operation.inputs),
                     required=True,
@@ -6527,7 +6528,9 @@ class RepoGitTools:
                 inconclusive = False
                 binding = self._state.dispatch_binding if self._state is not None else None
                 if self._scope.pinned_review and binding and binding.event_type == "pr_ci_failure":
-                    from .forge import ForgeError, _client, pr_trust_verdict, remediation_ci_failures, remediation_ci_job
+                    from .forge import (
+                        ForgeError, _client, _remediation_proof, pr_trust_verdict, remediation_ci_failures, remediation_ci_job,
+                    )
                     from .worklink.compute import PRRemediationCILimit, PRRemediationCIOverride
 
                     override = None
@@ -6539,11 +6542,13 @@ class RepoGitTools:
                     try:
                         observed = remediation_ci
                         if observed is None:
+                            proof = _remediation_proof(binding.source_proof, "the original CI generation was not verified")
                             client = _client(self._scope)
                             if pr_trust_verdict(self._auth_context, self._scope, client) is not True:
                                 raise ForgeError("current PR trust could not be verified")
                             observed = client.remediation_ci_evidence(
-                                self._scope, expected_version=binding.derived_version, capture_logs=override is None,
+                                self._scope, expected_proof=proof, expected_jobs=binding.ci_jobs,
+                                capture_logs=override is None,
                             )
                             if pr_trust_verdict(self._auth_context, self._scope, client) is not True:
                                 raise ForgeError("current PR trust could not be verified")
@@ -6573,12 +6578,15 @@ class RepoGitTools:
                         raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
                     if override is not None:
                         selected = remediation_ci_job(jobs, limit)
-                    # A verified intersection is positive proof. Ruling one
-                    # out requires usable supporting paths from every job.
+                    # A verified intersection proves relevance. An unrelated
+                    # verdict must also rule out intersections in sibling jobs.
                     inconclusive = selected is None or (override is None and not matched and (
                         not observed.all_jobs_sampled or any(
                             item.availability != "available" or len(item.failure_diagnostics) != 1
                             or not item.failure_diagnostics[0].supporting_paths_complete for item in jobs
+                        ) or any(
+                            changed.intersection((failure.test_path, *failure.imported_modules, *failure.inputs))
+                            for item in jobs for failure in item.failure_diagnostics
                         )
                     ))
                     related = bool(matched or allowed_by_operator) and not inconclusive
@@ -6586,6 +6594,10 @@ class RepoGitTools:
                         job, diagnostic = selected
                         object.__setattr__(self._state, "ci_remediation_limit",
                                            replace(limit, failure_job=job, failure_diagnostic=diagnostic))
+                    elif not inconclusive:
+                        object.__setattr__(self._state, "ci_unrelated_probe", (
+                            operation.failing_test, tuple(operation.imported_modules), tuple(operation.inputs), paths,
+                        ))
                 decision = {
                     "action": "remediate" if related else "report",
                     "edit_allowed": related,
@@ -9722,7 +9734,7 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
-    from .forge import _client, pr_trust_verdict, remediation_checkout_preflight
+    from .forge import PRRemediationDeferred, _client, pr_trust_verdict, remediation_checkout_preflight
     from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
     from .worklink.pr_ownership import PRControlError
 
@@ -9776,7 +9788,10 @@ def checkout_scoped_pr(
         # remint legacy remediation or withhold it while a publisher owns the PR.
         state, stopped = known, None
     else:
-        state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+        try:
+            state, stopped = remediation_checkout_preflight(context, repository, pull_request)
+        except PRRemediationDeferred as exc:
+            return {"status": "deferred", "message": str(exc), "guidance": "No checkout lease was acquired."}
     if stopped is not None:
         if state is not None and state.action_scope.pinned_review:
             invalidate_pinned_review(context, state.action_scope)

@@ -159,7 +159,6 @@ from mimir_cultivate.forge import (
     _looks_like_change_request, remediation_blocking_reviews, remediation_check_version,
     remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
     remediation_cancelled_runs, remediation_check_in_runs, remediation_eligible_checks,
-    remediation_review_head_delta,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
@@ -2746,18 +2745,6 @@ def _emit_pr_review_needed(
     return True
 
 
-def _head_commit_date(repo: str, sha: str, token: str) -> str:
-    """Committer date of ``sha`` (ISO-8601), or ``""`` when the lookup
-    fails. Used by the changes-requested reconciliation to decide
-    whether commits landed after the blocking review."""
-    data = _gh_api(f"repos/{repo}/commits/{sha}", token)
-    if not isinstance(data, dict):
-        return ""
-    commit = data.get("commit") or {}
-    committer = commit.get("committer") or {}
-    return str(committer.get("date") or "")
-
-
 def _parse_utc_datetime(value: str) -> datetime | None:
     """Parse an ISO-8601 timestamp and normalize its instant to UTC."""
     try:
@@ -2919,10 +2906,9 @@ def _check_own_changes_requested(
     loses the work signal permanently — observed 2026-06-11: a batched
     turn read two request-changes reviews, merged a sibling approved
     PR, and ended; nothing ever re-fired the rework. This is the
-    PR *state* (open, authored by ``me``,
-    latest review per reviewer == CHANGES_REQUESTED, no commits since
-    that review) is the authoritative "fixes still owed" signal, so it
-    is re-derived from the live snapshot each poll.
+    PR *state* (open, authored by ``me``, latest review per reviewer ==
+    CHANGES_REQUESTED) proposes a candidate. Only the server can verify
+    the reviewed base and compare the two published PR diffs.
 
     Reminder contract: ``prior`` maps each PR key to ``head_sha``, ``base_sha``,
     ``last_reminded_at``, and ``attempts``. An unchanged unresolved head re-emits up to
@@ -2938,14 +2924,6 @@ def _check_own_changes_requested(
     ``last_reminded_at=now`` so deployment does not produce a reminder storm.
     Cleanup remains rebuild-on-every-poll: closed, merged, fixed, and
     no-longer-blocked PRs are not copied into the returned dict.
-
-    "No commits since the review" matters: right after the agent
-    pushes fixes the PR's review decision STAYS CHANGES_REQUESTED
-    until a re-review lands, so reminding on that state would nag the
-    agent for work it already did. A head commit newer than the latest
-    blocking review → not stale, nothing emitted, nothing recorded
-    (the state is re-evaluated next poll; if a reviewer then requests
-    changes again, that review is newer than the head and fires).
 
     Empty ``me`` → skipped entirely (no self identity to match).
     On the PR-list API failing, ``prior`` is preserved unchanged so a
@@ -3021,29 +2999,6 @@ def _check_own_changes_requested(
             if key in prior:
                 new[key] = prior[key]
             continue
-        # Stale only when no commits landed after the newest blocking
-        # review. An unknown head-commit date (API hiccup) counts as
-        # stale; the elapsed-time floor bounds reminders during hiccups.
-        newest_block_ts = blocking[0]["submitted_at"]
-        newest_block_sha = blocking[0].get("commit_id")
-        head_date = _head_commit_date(repo, head_sha, token)
-        head_datetime = _parse_utc_datetime(head_date)
-        review_datetime = _parse_utc_datetime(newest_block_ts)
-        if (
-            (isinstance(newest_block_sha, str) and re.fullmatch(r"[0-9a-f]{40}", newest_block_sha))
-            or (head_datetime is not None
-            and review_datetime is not None
-            and head_datetime >= review_datetime)
-        ):
-            delta = remediation_review_head_delta(
-                newest_block_sha, head_sha,
-                lambda before, after: _compare_data(repo, before, after, token),
-            )
-            # A diverged head is only a discovery hint. The server binds the
-            # actual reviewed base and verifies both published PR diffs.
-            if delta not in {"unchanged", "diverged"}:
-                continue
-
         prior_entry = prior.get(key)
         handoff_at = review_handoff_at(repo, number, head_sha)
         rearmed_for_handoff = False

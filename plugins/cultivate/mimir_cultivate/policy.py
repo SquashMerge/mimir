@@ -153,6 +153,9 @@ class RepoReviewState:
     action_scope: RepoPRActionScope
     dispatch_binding: GithubPRReviewBinding | None = field(default=None, repr=False, compare=False)
     ci_remediation_limit: PRRemediationCILimit | None = field(default=None, init=False, repr=False, compare=False)
+    ci_unrelated_probe: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
     checkout_recovery_notices: list[dict[str, str]] = field(
         default_factory=list, init=False, repr=False, compare=False,
     )
