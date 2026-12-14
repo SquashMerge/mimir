@@ -575,8 +575,8 @@ async def test_emitted_json_through_framework_attestation_and_checkout_grant(
             def untrusted_http(endpoint, token, **kwargs):
                 if endpoint == content_endpoint:
                     return 200, {"user": {"login": "outsider"}}
-                if "/pulls?state=open" in endpoint:
-                    return 200, [pr]
+                if "/pulls?state=open" in endpoint or endpoint == f"repos/{REPO}/git/ref/heads/main":
+                    return http(endpoint, token, **kwargs)
                 assert endpoint in {
                     f"repos/{REPO}/collaborators/outsider",
                     "orgs/owner/memberships/outsider",
@@ -1257,7 +1257,10 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["code_change", "attach_only", "missing_reverse", "unchanged_rebase"])
+@pytest.mark.parametrize("case", [
+    "code_change", "attach_only", "missing_reverse", "unchanged_rebase",
+    "different_preimage", "shared_change_disappears", "missing_reviewed_base", "truncated_tree",
+])
 async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review, monkeypatch, case):
     from mimir_cultivate import forge
     from mimir_cultivate.worklink import pr_ownership as ownership
@@ -1267,9 +1270,26 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     api.pr["user"]["login"] = BOT
     api.pr["head"]["repo"]["full_name"] = REPO
     reviewed = "f" * 40
+    old_base, common = "e" * 40, "d" * 40
+    review_at = api.now + 10
     review = dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
-                  submitted_at=api.stamp(api.now - 86400), commit_id=reviewed, body="Please address my review")
+                  submitted_at=api.stamp(review_at), commit_id=reviewed, body="Please address my review")
     api.review_rows = [review]
+    if case != "missing_reviewed_base":
+        api.pr["head"]["sha"], api.pr["base"]["sha"] = reviewed, old_base
+        await api.fire()
+        api.now += 20
+        await api.fire()
+        api.pr["head"]["sha"], api.pr["base"]["sha"] = api.head, api.alternate
+    api.now = review_at + 30
+
+    def tree(commit, tree_oid, paths, *, truncated=False):
+        api.records[f"repos/{REPO}/git/commits/{commit}"] = {"sha": commit, "tree": {"sha": tree_oid}}
+        api.records[f"repos/{REPO}/git/trees/{tree_oid}?recursive=1"] = {
+            "sha": tree_oid, "truncated": truncated,
+            "tree": [dict(path=path, mode="100644", type="blob", sha=blob) for path, blob in paths.items()],
+        }
+
     forward = f"repos/{REPO}/compare/{reviewed}...{api.head}"
     reverse = f"repos/{REPO}/compare/{api.head}...{reviewed}"
     api.records[forward] = dict(status="behind", ahead_by=0, behind_by=1, merge_base_commit={"sha": api.head},
@@ -1277,11 +1297,32 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
     api.records[reverse] = dict(status="ahead", ahead_by=1, behind_by=0, merge_base_commit={"sha": api.head},
                                 files=[])
     changed_file = dict(filename="file.txt", status="modified", patch=api.patch)
-    if case == "unchanged_rebase":
-        old_base = "e" * 40
-        api.records[forward] = dict(status="diverged", ahead_by=1, behind_by=1, merge_base_commit={"sha": old_base})
-        api.records[f"repos/{REPO}/compare/{old_base}...{reviewed}"] = {"files": [changed_file]}
-        api.records[f"repos/{REPO}/compare/{api.alternate}...{api.head}"] = {"files": [changed_file.copy()]}
+    negatives = {"different_preimage", "shared_change_disappears", "missing_reviewed_base", "truncated_tree"}
+    diverged = case in negatives | {"unchanged_rebase"}
+    if diverged:
+        api.records[forward] = dict(status="diverged", ahead_by=1, behind_by=1, merge_base_commit={"sha": common})
+    original_preimage, live_preimage, postimage, upstream = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
+    old_tree = {"file.txt": original_preimage}
+    new_tree = {"file.txt": live_preimage if case == "different_preimage" else original_preimage}
+    reviewed_tree, live_tree = {"file.txt": postimage}, {"file.txt": postimage}
+    if diverged:
+        new_tree["upstream.txt"] = live_tree["upstream.txt"] = upstream
+    if case == "different_preimage":
+        changed_file = dict(filename="file.txt", status="modified", sha=postimage, additions=0, deletions=0, changes=0)
+    if case == "shared_change_disappears":
+        reviewed_tree["shared.txt"] = new_tree["shared.txt"] = live_tree["shared.txt"] = upstream
+    old_compare = f"repos/{REPO}/compare/{old_base}...{reviewed}"
+    live_compare = f"repos/{REPO}/compare/{api.alternate}...{api.head}"
+    api.records[old_compare] = dict(base_commit={"sha": old_base}, merge_base_commit={"sha": old_base},
+                                    files=[changed_file] + ([dict(filename="shared.txt", status="added")]
+                                                            if case == "shared_change_disappears" else []))
+    api.records[live_compare] = dict(base_commit={"sha": api.alternate}, merge_base_commit={"sha": api.alternate},
+                                    files=[changed_file])
+    api.records[f"repos/{REPO}/compare/{common}...{reviewed}"] = {"files": [changed_file]}
+    tree(old_base, "5" * 40, old_tree)
+    tree(reviewed, "6" * 40, reviewed_tree)
+    tree(api.alternate, "7" * 40, new_tree)
+    tree(api.head, "8" * 40, live_tree, truncated=case == "truncated_tree")
     if case == "attach_only":
         ownership.begin_leaf_publication(api.home, REPO, api.pr["head"]["ref"], 38, 1, head_repo=REPO)
         ownership.bind_leaf_publication(api.home, 38, 1, PR_URL)
@@ -1292,7 +1333,18 @@ async def test_pr_remediation_same_review_diff_checked_at_admission(fork_review,
         head_ref=api.pr["head"]["ref"], head_remote="origin", base_ref="main", base_sha=api.alternate,
         source_version=version,
     ))
-    assert auth.repo_review_state.dispatch_binding.derived_version == version
+    binding = auth.repo_review_state.dispatch_binding
+    if case in negatives:
+        assert binding.candidate_id is None
+        if case != "missing_reviewed_base":
+            assert old_compare in api.calls and live_compare in api.calls
+        assert f"repos/{REPO}/compare/{common}...{reviewed}" not in api.calls
+        before = ownership.read_pr_ledger(api.home)
+        result, _ = await _dispatch_tool(api, auth, "code_change", candidate="0" * 32,
+                                         requested_changes="Apply the review feedback")
+        assert result.status == "error" and ownership.read_pr_ledger(api.home) == before and not api.posted
+        return
+    assert binding.derived_version == version and binding.candidate_id is not None
     before = ownership.read_pr_ledger(api.home)
     api.calls.clear()
     # Correct the earlier provider snapshot, without changing the review
@@ -1896,9 +1948,6 @@ async def test_pr_remediation_dispatch_locked_producer_keeps_undurable_feedback(
                 run_url=f"https://api.github.com/repos/{REPO}/actions/runs/28",
                 check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/9",
             ),
-            f"repos/{REPO}/check-runs/9/annotations?per_page=100": [
-                _test_failure_annotation("file.txt"),
-            ],
         })
 
     def producer(mode=None, *, include_feedback=True):
@@ -1953,7 +2002,9 @@ module.main()
         api.now += 301
         _, retry = await api.fire(expected=1)
         assert retry.repo_review_state.dispatch_binding.delivery_id == binding.delivery_id
-        monkeypatch.setattr(forge, "capture_job_log", lambda *_, **__: (b"fixture failure", ""))
+        from mimir_cultivate import ci
+
+        monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (_pytest_job_log("file.txt"), ""))
         args = {"repository": REPO, "pull_request": 372}
         checkout, _ = await _review_tool(api, retry, "repo_checkout", args)
         assert checkout.status == "success", checkout.content
@@ -2106,31 +2157,62 @@ async def test_pr_remediation_dispatch_exact_return_still_requires_live_policy(f
     )
 
 
-def _test_failure_annotation(test_path, *, name="test_input", imports=(), inputs=()):
-    return dict(path=test_path, start_line=1, end_line=1, annotation_level="failure", message="Mismatch",
-                raw_details=json.dumps(dict(schema="worklink.test-failure/v1", test_path=test_path,
-                                            test_name=name, imported_modules=imports, inputs=inputs)))
+def _pytest_job_log(test, *, name="test_input", frames=(), missing=None, second=None, captured=()):
+    error = "FileNotFoundError" if missing else "AssertionError"
+    lines = [
+        "=================================== FAILURES ===================================",
+        f"__________________________________ {name} __________________________________",
+        f"{test}:12: in {name}",
+        "    check_value()",
+    ]
+    for frame in frames:
+        lines.extend([f"{frame}:4: in check_value", "    load_value()"])
+    if missing:
+        lines.extend(["/usr/local/lib/python3.11/pathlib.py:1044: in open", "    return io.open(self, mode)"])
+    lines.append(f"E   FileNotFoundError: [Errno 2] No such file or directory: '{missing}'" if missing
+                 else "E   AssertionError: unexpected value")
+    if captured:
+        lines.extend(["----------------------------- Captured stdout call -----------------------------", *captured])
+    lines += [
+        "=========================== short test summary info ============================",
+        f"FAILED {test}::{name} - {error}: unexpected value",
+    ]
+    if second:
+        lines.append(f"FAILED {second}::test_second - AssertionError")
+    lines.extend([f"{2 if second else 1} failed, 15 passed in 0.51s", "##[error]Process completed with exit code 1."])
+    return "".join(f"2026-12-14T12:00:00.0000000Z {line}\n" for line in lines).encode()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["related", "unrelated", "uncorroborated", "split_diagnostics", "green",
                                   "green_report", "replaced", "partial", "override", "edited_override",
                                   "mixed_evidence", "multiple_jobs", "changed_diagnostic", "import_only",
-                                  "input_only", "mixed_paths", "wrong_role"])
+                                  "input_only", "mixed_paths", "wrong_role", "split_jobs", "frozen_limit"])
 async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatch, case):
     from mimir import github_identity
-    from mimir_cultivate import forge
+    from mimir_cultivate import ci, forge
     from mimir_cultivate.worklink import pr_ownership as ownership
     from tests.test_pr_checkout_lease import _git
 
     api = fork_review
-    path_cases = {"import_only", "input_only", "mixed_paths", "wrong_role", "split_diagnostics", "changed_diagnostic"}
+    path_cases = {
+        "import_only", "input_only", "mixed_paths", "wrong_role", "split_diagnostics",
+        "changed_diagnostic", "split_jobs", "frozen_limit",
+    }
+    failing_test = "tests/test_input.py"
     module, data = "transform.py", "fixture.json"
+    changed = ()
     if case in path_cases:
         (api.source / module).write_text("VALUE = 3\n")
         (api.source / data).write_text('{"value": 3}\n')
-        _git(api.source, "add", module, data)
-        _git(api.source, "commit", "-qm", "Change module and input")
+        changed = (module, data)
+    elif case not in {"unrelated", "override", "edited_override"}:
+        (api.source / failing_test).parent.mkdir(exist_ok=True)
+        (api.source / failing_test).write_text("def test_input():\n    assert 2 == 3\n")
+        changed = (failing_test,)
+    if changed:
+        _git(api.source, "add", *changed)
+        _git(api.source, "commit", "-qm", "Change test evidence paths")
         api.head = api.pr["head"]["sha"] = _git(api.source, "rev-parse", "HEAD")
         _git(api.source, "push", "-q", "origin", "HEAD:refs/pull/372/head")
     api.pr["user"]["login"] = BOT
@@ -2151,26 +2233,18 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
         "status": "completed", "conclusion": "failure",
     }
     api.workflows = [api.records[f"repos/{REPO}/actions/runs/28"]]
-    failing_test = "tests/test_input.py" if case in path_cases else "file.txt"
     imports = (module,) if case in path_cases - {"input_only"} else ()
-    inputs = (data,) if case in {"input_only", "mixed_paths", "split_diagnostics"} else ()
-    annotation = _test_failure_annotation(failing_test, imports=imports, inputs=inputs)
-    annotations_url = f"repos/{REPO}/check-runs/9/annotations?per_page=100"
-    api.records[annotations_url] = [annotation]
+    inputs = (data,) if case in {"input_only", "mixed_paths", "split_diagnostics", "split_jobs"} else ()
+    log = _pytest_job_log("tests/unrelated.py" if case == "unrelated" else failing_test,
+                          frames=imports, missing=inputs[0] if inputs else None)
     if case == "uncorroborated":
-        api.records[annotations_url] = [
-            _test_failure_annotation("tests/other.py"),
-            dict(annotation, raw_details=None, title="Unrelated lint failure"),
-        ]
+        log = b"FAILED tests/test_input.py::test_input - arbitrary diagnostic\n"
     if case == "split_diagnostics":
-        api.records[annotations_url] = [
-            _test_failure_annotation(failing_test, name="test_import", imports=imports),
-            _test_failure_annotation(failing_test, name="test_data", inputs=inputs),
-        ]
+        log = _pytest_job_log(failing_test, frames=imports, second="tests/test_other.py")
     if case == "wrong_role":
-        api.records[annotations_url] = [_test_failure_annotation(failing_test, inputs=imports)]
+        log = _pytest_job_log(failing_test, missing=module, captured=(f"{module}:12: in fake_frame",))
     captures = []
-    if case in {"mixed_evidence", "multiple_jobs"}:
+    if case in {"mixed_evidence", "multiple_jobs", "split_jobs"}:
         for check_id, job_id in ([(10, 20), (11, 21)] if case == "mixed_evidence" else [(10, 20)]):
             api.checks.append(dict(api.checks[0], id=check_id,
                                    details_url=f"https://github.com/{REPO}/actions/runs/28/job/{job_id}"))
@@ -2178,25 +2252,31 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
             api.records[f"repos/{REPO}/actions/jobs/19"], id=20,
             check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/10",
         )
-        api.records[f"repos/{REPO}/check-runs/10/annotations?per_page=100"] = [annotation] if case == "multiple_jobs" else []
         api.records[f"repos/{REPO}/actions/jobs/21"] = None
 
     def capture(repo, job, **kwargs):
         captures.append((repo, job, kwargs["limit"]))
         api.calls.append(f"capture:{job}")
-        if case == "edited_override" and len(captures) == 2:
+        if case == "edited_override" and len(captures) == 1:
             api.comment_rows[0]["updated_at"] = api.stamp(api.now)
-        if case == "changed_diagnostic" and len(captures) == 2:
-            annotation.update(_test_failure_annotation(failing_test, name="test_different_failure", imports=imports))
+        if case in {"changed_diagnostic", "frozen_limit"} and len(captures) == 3:
+            if case == "frozen_limit":
+                state = auth.repo_review_state
+                changed_version = hashlib.sha256(
+                    json.dumps((f"{failing_test}::test_different_failure", imports, inputs)).encode(),
+                ).hexdigest()
+                object.__setattr__(state, "ci_remediation_limit", replace(
+                    state.ci_remediation_limit, failure_diagnostic=changed_version,
+                ))
+            return _pytest_job_log(failing_test, name="test_different_failure", frames=imports), ""
+        if case == "split_jobs":
+            return _pytest_job_log(failing_test, frames=imports if job == 19 else (),
+                                   missing=data if job == 20 else None), ""
         if job == 20 and case == "mixed_evidence":
             return b"", "log expired"
-        path = b"tests/other.py" if case == "uncorroborated" else b"file.txt"
-        log = b"FAILED " + path + b"::test_input - AssertionError"
-        if case == "split_diagnostics":
-            log += b"\nFAILED tests/other.py::other - RuntimeError\nfile.txt:1: unrelated diagnostic"
         return log + forge.TRUNCATION_MARKER, ""
 
-    monkeypatch.setattr(forge, "capture_job_log", capture)
+    monkeypatch.setattr(ci, "capture_job_log", capture)
     (api.home / "repositories.yaml").write_text(
         f"repositories:\n  - slug: {REPO}\n    root: {api.source}\n    mode: rw\n"
         f"    origin: https://github.com/{REPO}.git\n    base_branch: main\n    test_suites:\n"
@@ -2222,13 +2302,16 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     arguments = {
         "repository": REPO, "pull_request": 372, "mode": "base",
         "failing_test": "tests/unrelated.py" if case in {"unrelated", "override", "edited_override"} else failing_test,
-        "imported_modules": imports, "inputs": inputs,
+        "imported_modules": () if case == "import_only" else imports,
+        "inputs": () if case == "input_only" else inputs,
     }
     if case in {"override", "edited_override"}:
         arguments["paths"] = ("docs/literal.md",)
     diff, _ = await _review_tool(api, auth, "repo_diff", arguments)
-    if case in {"unrelated", "uncorroborated", "split_diagnostics", "wrong_role"}:
+    if case == "unrelated":
         assert "ci_failure_unrelated" in diff.content
+    elif case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role"}:
+        assert "ci_failure_inconclusive" in diff.content
     else:
         assert "ci_failure_related" in diff.content, diff.content
     if case in {"green", "green_report"}:
@@ -2263,9 +2346,12 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     if case not in {"related", "override", "mixed_evidence", "multiple_jobs", "import_only", "input_only", "mixed_paths"}:
         assert result.status == "error", result.content
         assert ledger == before and not api.posted
-        assert len(captures) == (2 if case in {"edited_override", "changed_diagnostic"} else 1)
-        if case == "changed_diagnostic":
-            assert annotations_url in api.calls[api.calls.index("capture:19") + 1:]
+        assert len(captures) == (3 if case in {"changed_diagnostic", "frozen_limit"} else 2 if case == "split_jobs" else 1)
+        if case in {"changed_diagnostic", "frozen_limit"}:
+            assert api.calls.count("capture:19") == 2
+        if case in {"uncorroborated", "split_diagnostics", "split_jobs", "wrong_role",
+                    "changed_diagnostic", "frozen_limit", "edited_override"}:
+            assert "worklink_run deferred" in result.content
         return
     assert result.status == "success", result.content
     [row] = ledger["deliveries"].values()
@@ -2280,16 +2366,15 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     elif case in path_cases:
         assert order["ci_limit"]["matched_paths"] == sorted(imports + inputs)
         assert order["ci_limit"]["failure_diagnostic"] == hashlib.sha256(
-            json.dumps(annotation, sort_keys=True).encode(),
+            json.dumps((f"{failing_test}::test_input", imports, inputs)).encode(),
         ).hexdigest()
         after_capture = api.calls[api.calls.index("capture:19") + 1:]
-        assert annotations_url in after_capture
-        assert f"repos/{REPO}/pulls/372" in after_capture[after_capture.index(annotations_url) + 1:]
+        assert f"repos/{REPO}/pulls/372" in after_capture[after_capture.index("capture:19") + 1:]
     expected_jobs = [19, 20] if case in {"mixed_evidence", "multiple_jobs"} else [19]
-    assert captures == [(REPO, job, 4096) for job in expected_jobs * 2]
+    assert captures == [(REPO, job, ci.LOG_EXCERPT_BYTES) for job in expected_jobs * (1 if case == "override" else 3)]
     log = order["ci"][0]
     assert (log["availability"], log["check_id"], log["run_id"], log["job_id"]) == ("available", 9, 28, 19)
-    assert log["excerpt"].startswith("FAILED file.txt::test_input")
+    assert f"FAILED {failing_test}::test_input" in log["excerpt"]
     assert log["truncated"]
     assert "log_path" not in log
     if case == "mixed_evidence":

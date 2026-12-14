@@ -159,7 +159,7 @@ from mimir_cultivate.forge import (
     _looks_like_change_request, remediation_blocking_reviews, remediation_check_version,
     remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
     remediation_cancelled_runs, remediation_check_in_runs, remediation_eligible_checks,
-    remediation_review_diff_changed,
+    remediation_review_head_delta,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
@@ -3035,11 +3035,13 @@ def _check_own_changes_requested(
             and review_datetime is not None
             and head_datetime >= review_datetime)
         ):
-            changed = remediation_review_diff_changed(
-                newest_block_sha, head_sha, base_sha,
+            delta = remediation_review_head_delta(
+                newest_block_sha, head_sha,
                 lambda before, after: _compare_data(repo, before, after, token),
             )
-            if changed is not False:
+            # A diverged head is only a discovery hint. The server binds the
+            # actual reviewed base and verifies both published PR diffs.
+            if delta not in {"unchanged", "diverged"}:
                 continue
 
         prior_entry = prior.get(key)
@@ -3258,8 +3260,8 @@ def _check_own_changes_requested(
         prompt = (
             f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
             f"{title}\n"
-            f"{reviewers} requested changes and no commits have landed "
-            f"since (head {head_sha[:8]}).\nRead the current reviews, inline and PR comments "
+            f"{reviewers} requested changes (current head {head_sha[:8]}).\n"
+            f"Read the current reviews, inline and PR comments "
             f"to establish what feedback still needs an answer or a change.\n{url}"
         )
         dispatched = _emit(

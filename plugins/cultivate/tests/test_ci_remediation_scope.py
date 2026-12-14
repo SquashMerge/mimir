@@ -11,7 +11,7 @@ import pytest
 
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
-from mimir_cultivate import forge, repository
+from mimir_cultivate import ci, forge, repository
 from mimir_cultivate.policy import RepoReviewState
 from tests.test_budget_gate_and_alias import _untainted_ifc_auth
 from tests.test_repo_tools import _fixture_git_env, _git, _repo_scope_and_state
@@ -67,7 +67,7 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         calls.append((repo, job_id))
         return b"", "log no longer available"
 
-    monkeypatch.setattr(forge, "capture_job_log", capture)
+    monkeypatch.setattr(ci, "capture_job_log", capture)
     [evidence] = client.remediation_ci_evidence(scope)
     assert (evidence.repo_slug, evidence.head_oid, evidence.check_id, evidence.run_id, evidence.job_id) == (
         repo, oid, 5, 2, 3,

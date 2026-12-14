@@ -6504,10 +6504,10 @@ class RepoGitTools:
                 )
                 # Use the published immutable PR diff, not local drafts, an
                 # optional path filter, or commits produced during remediation.
-                changed = self._checked((
+                changed = set(self._checked((
                     "diff", "--name-only", "-z", "--no-renames",
                     f"{self._scope.observed_base_sha}...{self._scope.observed_head_sha}", "--",
-                )).stdout.split("\0")
+                )).stdout.rstrip("\0").split("\0"))
                 matched = set(evidence).intersection(changed)
                 authorized = self._ci_remediation_authorizations() if not matched else {}
                 # For out-of-diff repairs, paths are exact requested edit targets;
@@ -6525,9 +6525,10 @@ class RepoGitTools:
                         authorized_by = []
                         authorized_matches = set()
                 related = bool(matched) or allowed_by_operator
+                inconclusive = False
                 binding = self._state.dispatch_binding if self._state is not None else None
-                if self._scope.pinned_review and related and binding and binding.event_type == "pr_ci_failure":
-                    from .forge import ForgeError, _client, remediation_ci_job
+                if self._scope.pinned_review and binding and binding.event_type == "pr_ci_failure":
+                    from .forge import ForgeError, _client, pr_trust_verdict, remediation_ci_failures, remediation_ci_job
                     from .worklink.compute import PRRemediationCILimit, PRRemediationCIOverride
 
                     override = None
@@ -6537,31 +6538,51 @@ class RepoGitTools:
                             int(marker["comment_id"]), marker["author"], marker["version_digest"],
                         )
                     try:
+                        observed = remediation_ci
+                        if observed is None:
+                            client = _client(self._scope)
+                            if pr_trust_verdict(self._auth_context, self._scope, client) is not True:
+                                raise ForgeError("current PR trust could not be verified")
+                            observed = client.remediation_ci_evidence(
+                                self._scope, expected_version=binding.derived_version, capture_logs=override is None,
+                            )
+                            if pr_trust_verdict(self._auth_context, self._scope, client) is not True:
+                                raise ForgeError("current PR trust could not be verified")
+                    except ForgeError:
+                        observed = ()
+                    selected = None
+                    imported_modules, inputs = (), ()
+                    if override is None:
+                        matched = set()
+                        for job, failure in remediation_ci_failures(
+                            observed, operation.failing_test, operation.imported_modules, operation.inputs,
+                        ):
+                            imported_modules, inputs = failure.imported_modules, failure.inputs
+                            matched = changed.intersection((failure.test_path, *imported_modules, *inputs))
+                            selected = job, failure.version
+                            if matched:
+                                break
+                    try:
                         limit = PRRemediationCILimit(
                             self._scope.scope_id, self._scope.observed_head_sha, self._scope.observed_base_sha,
-                            operation.failing_test, operation.imported_modules, operation.inputs,
+                            operation.failing_test, imported_modules, inputs,
                             tuple(sorted(matched | authorized_matches)), tuple(sorted(targets)) if override else paths,
                             override,
                         )
                     except (TypeError, ValueError) as exc:
                         raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
-                    try:
-                        observed = (remediation_ci if remediation_ci is not None
-                                    else _client(self._scope).remediation_ci_evidence(
-                                        self._scope, expected_version=binding.derived_version,
-                                    ))
+                    if override is not None:
                         selected = remediation_ci_job(observed, limit)
-                    except ForgeError:
-                        selected = None
-                    related = selected is not None
-                    if selected is not None:
+                    inconclusive = selected is None
+                    related = bool(matched or allowed_by_operator) and not inconclusive
+                    if related and selected is not None:
                         job, diagnostic = selected
                         object.__setattr__(self._state, "ci_remediation_limit",
                                            replace(limit, failure_job=job, failure_diagnostic=diagnostic))
                 decision = {
                     "action": "remediate" if related else "report",
                     "edit_allowed": related,
-                    "matched_paths": sorted(matched | authorized_matches),
+                    "matched_paths": [] if inconclusive else sorted(matched | authorized_matches),
                     "authorized_by": [
                         {k: v for k, v in authority.items() if k != "version_digest"}
                         for authority in authorized_by
@@ -6577,11 +6598,15 @@ class RepoGitTools:
                              "Remediate the related failure, verify, and push with a lease.")
                         )
                         if related else
-                        "Report the unrelated failure with pr_comment or operator escalation; leave the PR unchanged."
+                        ("CI evidence is insufficient to verify relevance on this head. Report the limitation; "
+                         "leave the PR unchanged."
+                         if inconclusive else
+                         "Report the unrelated failure with pr_comment or operator escalation; leave the PR unchanged.")
                     ),
                 }
                 return GitOperationResult(
-                    True, "ci_failure_related" if related else "ci_failure_unrelated",
+                    True, ("ci_failure_related" if related else
+                           "ci_failure_inconclusive" if inconclusive else "ci_failure_unrelated"),
                     json.dumps(decision, sort_keys=True),
                 )
             revisions: tuple[str, ...] = ()
