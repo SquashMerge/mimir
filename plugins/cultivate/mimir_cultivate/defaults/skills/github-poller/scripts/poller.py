@@ -864,9 +864,9 @@ _GH_API_BUDGET_REFUSED = _GhApiBudgetRefused()
 
 
 def _gh_api(
-    endpoint: str, token: str,
+    endpoint: str, token: str, *, paginate: bool = True,
 ) -> list | dict | None | _GhApiBudgetRefused:
-    """Call ``gh api <endpoint> --paginate`` and return parsed JSON.
+    """Call ``gh api <endpoint>`` and return parsed JSON.
 
     Returns ``None`` on an ordinary API error and a private marker when the tick
     budget refuses the call. Since-gated callers must hold their watermark in
@@ -897,7 +897,7 @@ def _gh_api(
                 )
                 return _GH_API_BUDGET_REFUSED
             timeout = allowed
-        argv = ["gh", "api", endpoint, "--paginate"]
+        argv = ["gh", "api", endpoint, *(["--paginate"] if paginate else [])]
         result = subprocess.run(
             argv,
             capture_output=True, text=True, timeout=timeout, env=env,
@@ -1482,10 +1482,6 @@ def _framework_triage_ownership(repo: str, me: str, pr: dict) -> bool | None:
     return name.casefold() == repo.casefold() and login == me
 
 
-def _can_propose_framework_triage(repo: str, me: str, pr: dict) -> bool:
-    return _framework_triage_ownership(repo, me, pr) is True
-
-
 def _feedback_can_remediate(
     ownership: _RemediationOwnership, pr: dict, item: dict, kind: str, state: str = "",
 ) -> bool:
@@ -1621,7 +1617,7 @@ def _queue_own_feedback(
         or type(item_id) is not int or item_id < 1
     ):
         return
-    version = remediation_feedback_version(item)
+    version = remediation_feedback_version(item, kind=kind)
     legacy_key = f"{kind}:{item_id}"
     if legacy_key in seen:
         return
@@ -3451,6 +3447,13 @@ def _check_pr_ci_failures(
             new.pop(attention_key, None)
             new.pop(review_ci_key, None)
             continue
+        owned = _framework_triage_ownership(repo, me, pr)
+        if owned is None:
+            collection_complete = False
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
+            continue
         trusted_pr = _trusted_pr(repo, token, pr, me, trust_cache, tick_budget,
                                  "ci_pr_trust", since_window=False)
         if not trusted_pr and not ownership.allows(pr):
@@ -3470,14 +3473,19 @@ def _check_pr_ci_failures(
             if key in prior:
                 new[key] = prior[key]
             continue
-        checks_data = _gh_api(
-            f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", token,
-        )
+        # Remediation hints use the same bounded inventory as the server.
+        # The default filtered listing can omit an unrerun job or retain only
+        # some of the superseded failures. Neither listing grants authority.
+        checks_endpoint = f"repos/{repo}/commits/{head_sha}/check-runs"
+        runs_endpoint = f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100"
+        if owned:
+            checks_data = _gh_api(f"{checks_endpoint}?filter=all&per_page=100", token, paginate=False)
+            runs_data = _gh_api(runs_endpoint, token, paginate=False)
+        else:
+            checks_data = _gh_api(f"{checks_endpoint}?per_page=100", token)
+            runs_data = _gh_api(runs_endpoint, token)
         checks = checks_data.get("check_runs") if isinstance(checks_data, dict) else None
         total_checks = checks_data.get("total_count") if isinstance(checks_data, dict) else None
-        runs_data = _gh_api(
-            f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token,
-        )
         runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
         total_runs = runs_data.get("total_count") if isinstance(runs_data, dict) else None
         if (
@@ -3486,6 +3494,10 @@ def _check_pr_ci_failures(
             or not isinstance(runs, list)
             or isinstance(total_runs, int) and total_runs > len(runs)
             or any(not isinstance(run, dict) for run in runs)
+            or owned and (
+                type(total_checks) is not int or total_checks != len(checks) or total_checks > 100
+                or type(total_runs) is not int or total_runs != len(runs) or total_runs > 100
+            )
         ):
             collection_complete = False
             if key in prior:
@@ -3711,7 +3723,7 @@ def _deliver_pr_ci(
         if isinstance(check.get("completed_at"), str)
         and (completed := _parse_utc_datetime(check["completed_at"])) is not None
     ), default=None)
-    repair = not attention and completed_at is not None and _can_propose_framework_triage(repo, me, pr)
+    repair = not attention and completed_at is not None and _framework_triage_ownership(repo, me, pr) is True
     generation = remediation_check_version(failures) if repair else None
     if generation is not None:
         delivery_key += f":{generation}"
@@ -4023,16 +4035,21 @@ def _check_own_mergeability(
         # response may authorize work if the PR merges between those requests.
         if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
             continue
+        eligible = _framework_triage_ownership(repo, me, pr)
+        if eligible is None:
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
+            continue
         head = pr.get("head") or {}
-        base = pr.get("base") or {}
-        head_sha = head.get("sha") or ""
+        base = pr.get("base")
+        head_sha = head.get("sha")
         mergeable = pr.get("mergeable")
-        base_ref = base.get("ref")
+        base_ref = base.get("ref") if isinstance(base, dict) else None
         if not head_sha or not isinstance(base_ref, str) or not base_ref or not isinstance(mergeable, bool):
             if key in prior:
                 new[key] = prior[key]
             continue
-        eligible = _can_propose_framework_triage(repo, me, pr)
         if eligible:
             # The queue already tests against the current base and rejects
             # pushes. Defer before comparing or setting up remediation.

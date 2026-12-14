@@ -87,11 +87,7 @@ class _RemediationCIGeneration:
     jobs: dict[int, _RemediationCIJob]
     runs: dict[int, dict]
     current_runs: dict[int, dict]
-
-    @property
-    def current_jobs(self) -> tuple[_RemediationCIJob, ...]:
-        return tuple(job for job in self.jobs.values() if job.run_id in self.current_runs
-                     and job.attempt == self.current_runs[job.run_id]["run_attempt"])
+    current_jobs: tuple[_RemediationCIJob, ...]
 
     @property
     def listed_failures(self) -> list[dict]:
@@ -2339,17 +2335,18 @@ def _bounded_remediation_excerpt(text: str) -> tuple[str, bool]:
     return data[:4096].decode("utf-8", errors="ignore"), len(data) > 4096
 
 
-def remediation_feedback_version(raw: dict) -> str:
+def remediation_feedback_version(raw: dict, *, kind: str | None = None) -> str:
     """Fingerprint the exact provider payload used by feedback discovery."""
-    return hashlib.sha256(json.dumps(
-        [_handoff_login(_pr_object(raw.get("user")).get("login")), *(
-            raw.get(key) for key in (
-                "id", "body", "created_at", "updated_at", "submitted_at", "state", "commit_id", "path", "line", "side",
-                "pull_request_review_id", "in_reply_to_id",
-            )
-        )],
-        ensure_ascii=False,
-    ).encode()).hexdigest()
+    fields = [_handoff_login(_pr_object(raw.get("user")).get("login")), *(
+        raw.get(key) for key in (
+            "id", "body", "created_at", "updated_at", "submitted_at", "state", "commit_id", "path", "line", "side",
+            "pull_request_review_id", "in_reply_to_id",
+        )
+    )]
+    # An incomplete inline hint must not match a verified top-level comment.
+    if kind == "pr_review_comment" and "in_reply_to_id" not in raw:
+        fields.append("reply linkage unavailable")
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
 def remediation_check_version(rows: list[dict]) -> str:
@@ -2987,9 +2984,9 @@ def _feedback_version_proof(kind: str, raw: dict) -> str | None:
                 or "line" not in raw or line is not None and not _positive_id(line)
                 or raw.get("side") not in ("LEFT", "RIGHT")
                 or not _positive_id(raw.get("pull_request_review_id"))
-                or reply is not None and not _positive_id(reply)):
+                or "in_reply_to_id" not in raw or reply is not None and not _positive_id(reply)):
             return None
-    return remediation_feedback_version(raw)
+    return remediation_feedback_version(raw, kind=kind)
 
 
 def _has_remediation_status(row: dict) -> bool:
@@ -3129,18 +3126,35 @@ def _observe_remediation_ci(
             row["id"], run_id, job_id, suite, attempt, app["id"], row["conclusion"], row["completed_at"],
             run["workflow_id"], run["run_number"], name, run["event"], run["head_branch"],
         )
-    generation = _RemediationCIGeneration(rows, jobs, listed, current)
-    if len({job.slot for job in generation.current_jobs}) != len(generation.current_jobs):
-        raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-    for run in current.values():
-        conclusions = {job.conclusion for job in generation.current_jobs if job.run_id == run["id"]}
+    # A rerun can execute only selected jobs. A slot remains effective until
+    # that slot, not merely its workflow, has an independently linked successor.
+    by_run: dict[int, dict[str, _RemediationCIJob]] = {}
+    run_apps: dict[int, int] = {}
+    seen_slots = set()
+    for job in sorted(jobs.values(), key=lambda job: job.attempt):
+        key = (job.run_id, job.attempt, job.name)
+        if key in seen_slots or run_apps.setdefault(job.run_id, job.app_id) != job.app_id:
+            raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+        seen_slots.add(key)
+        by_run.setdefault(job.run_id, {})[job.name] = job
+    effective = []
+    for run_id, slots in by_run.items():
+        run = listed[run_id]
+        latest = newest[run["workflow_id"], run["event"], run["head_branch"]]
+        if run_id != latest["id"]:
+            successor = latest["id"]
+            if run_apps[run_id] != run_apps[successor] or not slots.keys() <= by_run[successor].keys():
+                raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+            continue
+        conclusions = {job.conclusion for job in slots.values()}
         if (not conclusions
                 or run["conclusion"] not in _FAILED_JOB_CONCLUSIONS and conclusions & _FAILED_JOB_CONCLUSIONS
                 or run["conclusion"] in _REMEDIATION_FAILURES and not conclusions & _REMEDIATION_FAILURES):
             raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
+        effective.extend(slots.values())
     if list_runs() != listed:
         raise PRRemediationDeferred(_CI_PROOF_UNAVAILABLE)
-    return generation
+    return _RemediationCIGeneration(rows, jobs, listed, current, tuple(effective))
 
 
 def _live_remediation_ci(head: GithubPRHead, token: str) -> _RemediationCIGeneration:
@@ -3698,9 +3712,11 @@ def bind_remediation_review(
         if version is not None:
             head_bound = (commit == head.head_sha if commit is not None else
                           _feedback_head_bound(home, live, at, _source_key(head, kind, raw["id"], version)))
-        if version is None or head_bound is not True or item.get("source_version", version) != version:
-            actionable = False
-            complete = version is not None and (head_bound is False or item.get("source_version", version) != version)
+        matched = version is not None and item.get("source_version", version) == version
+        actionable = matched and head_bound is True
+        # An unmatched writable digest could describe an incomplete listing,
+        # not a proven previous version. It cannot acknowledge the hint.
+        complete = matched and head_bound is False
         state = raw.get("state") if kind == "pr_review" else None
         body = raw.get("body")
         if body is None and (state in ("APPROVED", "DISMISSED")
@@ -4080,6 +4096,8 @@ def prepare_pr_remediation_delivery(
     ci_only = binding.event_type == "pr_ci_failure"
     if reason == "insufficient_evidence":
         raise PRRemediationDeferred("report the evidence limitation and leave remediation pending")
+    if ci_only and not actionable and reason not in {"unrelated_ci", "green_rerun"}:
+        raise PRRemediationDeferred("report or ask for clarification without settling unverified CI")
     if not ci_only and reason in {"unrelated_ci", "green_rerun"}:
         raise PRRemediationDeferred("the candidate does not bind a CI failure")
     client = _client(scope)

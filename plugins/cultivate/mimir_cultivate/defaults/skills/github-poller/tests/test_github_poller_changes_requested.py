@@ -1369,7 +1369,7 @@ def _slow_main_harness(
 
     prs = [pr(n) for n in numbers]
 
-    def slow_api(endpoint: str, token: str):
+    def slow_api(endpoint: str, token: str, *, paginate: bool = True):
         calls.append(endpoint)
         _time.sleep(call_seconds)
         if "pulls?state=open" in endpoint:
@@ -1378,7 +1378,7 @@ def _slow_main_harness(
             return [_review("jasoncarreira", "CHANGES_REQUESTED",
                             "2026-08-22T12:00:00Z")]
         if "/check-runs" in endpoint:
-            return {"check_runs": []}
+            return {"check_runs": [], "total_count": 0}
         if "/actions/runs?head_sha=" in endpoint:
             return {"workflow_runs": [], "total_count": 0}
         if "/compare/" in endpoint:

@@ -58,7 +58,7 @@ class Poll:
             "origin": f"https://github.com/{REPO}.git", "base_branch": "main", **settings,
         }]}))
 
-    def api(self, endpoint, token):
+    def api(self, endpoint, token, *, paginate=True):
         if "/pulls?state=open" in endpoint:
             return [self.pr]
         if endpoint.endswith("/pulls/42"):

@@ -127,14 +127,13 @@ reviewed head; never reconstruct it from history or a cursor.
 - To add feedback to a Worklink job already owning the PR, use
   `decision: "attach_only"` and no other decision fields. This cannot start
   a job. Do not wait on the owning job or try a second launch.
-- For a reply or clarification, use the usual forge route and settle with
-  `decision: "no_job"` and `reason` of `no_change` or `clarification`. For CI,
-  report an unrelated failure only after a verified `repo_diff` decision, then
-  settle it with `no_job` and `unrelated_ci`. Check listings alone do not prove
-  a green rerun or that the original failing jobs were replaced. Describe
-  observations without claiming a final disposition unless Worklink confirms
-  it. If verification defers, report the limitation without settling or
-  requesting edits.
+- For a feedback reply or clarification, use the usual forge route and settle
+  with `decision: "no_job"` and `reason` of `no_change` or `clarification`.
+  A CI-only delivery can settle without a job only as `unrelated_ci` after a
+  verified `repo_diff` decision or as `green_rerun` after a verified replacement
+  of the original failing jobs. A selective rerun does not clear an unrerun
+  failure. Check listings alone do not prove those outcomes. Report or ask for
+  clarification without settling if the evidence is incomplete.
 
 An enqueued poller turn is not confirmation of an order. Report only the
 disposition returned by Worklink; an unsettled candidate can be delivered again
