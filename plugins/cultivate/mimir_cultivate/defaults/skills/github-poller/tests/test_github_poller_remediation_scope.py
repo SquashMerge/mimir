@@ -35,6 +35,8 @@ class Poll:
         self.items = {}
         self.timeline = []
         self.checks = []
+        self.runs = []
+        self.jobs = {}
         self.collaborators = {"alice", "maintainer"}
         self.inventory()
         monkeypatch.setenv("MIMIR_HOME", str(self.home))
@@ -76,7 +78,9 @@ class Poll:
         if "/check-runs?" in endpoint:
             return {"check_runs": self.checks, "total_count": len(self.checks)}
         if "/actions/runs?" in endpoint:
-            return {"workflow_runs": [], "total_count": 0}
+            return {"workflow_runs": self.runs, "total_count": len(self.runs)}
+        if "/actions/jobs/" in endpoint:
+            return self.jobs.get(endpoint)
         if "/git/ref/heads/" in endpoint:
             return {"ref": "refs/heads/main", "object": {"sha": BASE, "type": "commit"}}
         if "/compare/" in endpoint:
@@ -105,8 +109,21 @@ class Poll:
         self.items[kind] = [item]
 
     def red(self, at=AFTER):
-        self.checks = [{"name": "tests", "id": 1, "completed_at": at,
-                        "status": "completed", "conclusion": "failure"}]
+        completed = {"status": "completed", "conclusion": "failure", "head_sha": HEAD}
+        self.checks = [dict(
+            completed, name="tests", id=1, completed_at=at,
+            details_url=f"https://github.com/{REPO}/actions/runs/2/job/3",
+            check_suite={"id": 4}, app={"slug": "github-actions", "id": 15368},
+        )]
+        self.runs = [dict(
+            completed, id=2, check_suite_id=4, workflow_id=5, run_number=1, run_attempt=1,
+            event="pull_request", head_branch="feature", repository={"full_name": REPO},
+        )]
+        self.jobs[f"repos/{REPO}/actions/jobs/3"] = dict(
+            completed, id=3, name="tests", completed_at=at, run_id=2, run_attempt=1,
+            run_url=f"https://api.github.com/repos/{REPO}/actions/runs/2",
+            check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/1",
+        )
 
     def assignment(self, *, actor="maintainer", target="bot", event="assigned", at=HANDOFF):
         self.pr["assignees"] = [{"login": "BOT"}]
