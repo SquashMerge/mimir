@@ -38,10 +38,21 @@ def _items(home: Path) -> dict:
 
 def test_transaction_creates_schema_and_persists(tmp_path: Path) -> None:
     with evidence_transaction(tmp_path) as data:
-        assert data == {"version": 1, "items": {}, "notices": []}
+        assert data == {
+            "version": 1, "items": {}, "notices": [], "filing_refusals": {}, "filing_comments": {},
+        }
         data["notices"].append({"delivery_key": "k"})
     assert json.loads(evidence_path(tmp_path).read_text())["notices"] == [{"delivery_key": "k"}]
     assert not list(evidence_path(tmp_path).parent.glob("*.tmp"))
+
+
+def test_existing_evidence_without_filing_sections_remains_readable(tmp_path: Path) -> None:
+    path = evidence_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"version": 1, "items": {}, "notices": []}', encoding="utf-8")
+
+    assert read_evidence(tmp_path)["filing_refusals"] == {}
+    assert read_evidence(tmp_path)["filing_comments"] == {}
 
 
 def test_transaction_exception_writes_nothing(tmp_path: Path) -> None:

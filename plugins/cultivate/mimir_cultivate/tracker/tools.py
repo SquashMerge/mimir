@@ -21,7 +21,8 @@ import yaml
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
-from mimir.models import AuthContext
+from mimir._context import get_current_turn
+from mimir.models import AuthContext, SourceLabel
 from mimir.poller_tracker import NOTICE_REASONS
 from mimir.tools.refusals import ToolPolicyRefusal
 
@@ -32,6 +33,7 @@ from .adapters import build_adapter
 from .adapters.base import ActionResult
 from .config import MAX_STATE_LENGTH, TrackerConfig, configured_states
 from .evidence import EvidenceError, evidence_transaction, tracker_dir
+from .filing import TaintSource, record_filing_refusal
 from .lifecycle import request_transition
 from .record import ExternalRecord, render_external_record, strip_external_record
 from .transport import TrackerUnavailable
@@ -79,11 +81,46 @@ def _bound_record(runtime: ToolRuntime[AuthContext] | None, external_ref: object
     raise ToolPolicyRefusal("Tracker action rejected: issue is outside this turn's poller scope")
 
 
-def _turn_is_tainted(context: Any) -> bool:
+def _turn_taint_sources(context: Any) -> tuple[SourceLabel, ...]:
     fallback = getattr(context, "ifc_labels", None)
     state = getattr(context, "ifc_state", None)
     labels = state.current(fallback=fallback) if state is not None else fallback
-    return any(source.integrity != "trusted" for source in getattr(labels, "sources", ()))
+    return tuple(source for source in getattr(labels, "sources", ()) if source.integrity != "trusted")
+
+
+def _refuse_filing(
+    context: Any, issue: ExternalRecord, kind: str, reason: str,
+    missing: list[str] | None = None, *, taint: tuple[SourceLabel, ...] = (),
+) -> dict[str, Any]:
+    turn = get_current_turn()
+    state = getattr(context, "ifc_state", None)
+    if (turn is not None and turn.tracker_delivery_key is not None
+            and state is not None and turn.auth_context.ifc_state is state):
+        sources = None
+        if taint:
+            sources = []
+            for source in taint:
+                tool_name = turn.tracker_source_tools.get(source)
+                sources.append(TaintSource(
+                    label=source.sensitivity,
+                    integrity=source.integrity,
+                    integrity_effect=source.integrity_effect,
+                    source_event=source.domain_qualifier or source.domain or str(source.source_kind),
+                    source_tool=tool_name,
+                    inherited_from_session=tool_name is None and (
+                        source.domain == "recent_activity" or source.source_kind == "auto_recall"
+                    ),
+                ))
+        home = _home()
+        try:
+            if home is None:
+                raise OSError("tracker home unavailable")
+            record_filing_refusal(home, turn.tracker_delivery_key, issue, reason, taint_source=sources)
+        except (OSError, EvidenceError):
+            turn.tracker_filing_record_failed = True
+            log.exception("tracker filing refusal could not be recorded for %s (%s)",
+                          issue.external_ref(), reason)
+    return _file_result("refused", kind, reason, missing)
 
 
 def _home() -> Path | None:
@@ -157,11 +194,11 @@ def tracker_file_work(
 ) -> dict[str, Any]:
     """File a Worklink leaf or epic for the tracker issue named by this turn."""
     context, record = _bound_record(runtime, external_ref)
-    if _turn_is_tainted(context):
-        return _file_result("refused", str(kind), "tainted_turn")
+    if taint := _turn_taint_sources(context):
+        return _refuse_filing(context, record, str(kind), "tainted_turn", taint=taint)
     invalid = _validate_filing(kind, title, description)
     if invalid is not None:
-        return _file_result("refused", str(kind), *invalid)
+        return _refuse_filing(context, record, str(kind), *invalid)
     home = _home()
     if home is None:
         return _file_result("error", kind, "home_unavailable")
@@ -202,7 +239,7 @@ def tracker_comment(
 ) -> dict[str, Any]:
     """Post a comment on the tracker issue named by this turn."""
     context, record = _bound_record(runtime, external_ref)
-    if _turn_is_tainted(context):
+    if _turn_taint_sources(context):
         return _result("refused", "tainted_turn")
     if not isinstance(body, str) or not 1 <= len(body) <= _BODY_MAX or not body.strip():
         return _result("refused", "invalid_body")
@@ -266,7 +303,7 @@ def tracker_set_state(
 ) -> dict[str, Any]:
     """Move the tracker issue named by this turn to one of its configured states."""
     context, record = _bound_record(runtime, external_ref)
-    if _turn_is_tainted(context):
+    if _turn_taint_sources(context):
         return _result("refused", "tainted_turn")
     if record.adapter == "github_issues":
         return _result("unsupported", "github_issues")

@@ -27,7 +27,10 @@ def evidence_path(home: Path) -> Path:
 
 
 def _empty() -> dict[str, Any]:
-    return {"version": SCHEMA_VERSION, "items": {}, "notices": []}
+    return {
+        "version": SCHEMA_VERSION, "items": {}, "notices": [],
+        "filing_refusals": {}, "filing_comments": {},
+    }
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -46,6 +49,8 @@ def _load(path: Path) -> dict[str, Any]:
         or data.get("version") != SCHEMA_VERSION
         or not isinstance(data.get("items"), dict)
         or not isinstance(data.get("notices"), list)
+        or not isinstance(data.setdefault("filing_refusals", {}), dict)
+        or not isinstance(data.setdefault("filing_comments", {}), dict)
     ):
         raise EvidenceError("tracker evidence has an unexpected shape")
     return data

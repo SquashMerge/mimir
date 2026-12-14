@@ -1532,6 +1532,10 @@ class TurnContext:
     hard_boundary_denials: list[dict[str, str]] = field(default_factory=list)
     # Host-generated test job identity, copied only from an admitted continuation.
     escalation_job_id: str | None = None
+    tracker_delivery_key: str | None = None
+    tracker_filing_record_failed: bool = False
+    # Diagnostic provenance for the tracker refusal record, never authority.
+    tracker_source_tools: dict[SourceLabel, str] = field(default_factory=dict, repr=False)
     # IDs of results successfully offloaded by deepagents during this turn.
     # Only these artifacts may be read back by session-boundary synthesis.
     evicted_tool_result_ids: list[str] = field(default_factory=list)

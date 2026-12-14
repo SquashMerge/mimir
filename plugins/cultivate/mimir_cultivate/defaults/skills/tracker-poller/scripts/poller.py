@@ -60,6 +60,9 @@ warnings.filterwarnings("ignore")
 import yaml  # noqa: E402
 
 from mimir.poller_tracker import (  # noqa: E402
+    FILING_EXHAUSTED,
+    FILING_REFUSED,
+    FILING_REFUSAL_REASONS,
     TRACKER_KINDS,
     TRACKER_STDERR_CODE_RE,
     safe_adapter,
@@ -67,17 +70,25 @@ from mimir.poller_tracker import (  # noqa: E402
     safe_event_id,
     safe_ref,
     safe_url,
+    tracker_turn_receipt_key,
 )
 from mimir_cultivate.tracker import transport as tracker_transport  # noqa: E402
 from mimir_cultivate.tracker.adapters import build_adapter  # noqa: E402
 from mimir_cultivate.tracker.config import TrackerConfig  # noqa: E402
 from mimir_cultivate.tracker.drain import NOTICE_KIND, drain  # noqa: E402
-from mimir_cultivate.tracker.evidence import EvidenceError  # noqa: E402
+from mimir_cultivate.tracker.evidence import EvidenceError, read_evidence  # noqa: E402
+from mimir_cultivate.tracker.filing import (  # noqa: E402
+    FilingRefusal,
+    claim_deferral_comment,
+    deferral_comment,
+    record_filing_exhaustion,
+)
 from mimir_cultivate.tracker.lifecycle import request_transition  # noqa: E402
 from mimir_cultivate.tracker.prompts import render_prompt  # noqa: E402
 from mimir_cultivate.tracker.thread import (  # noqa: E402
     Decision,
     TrackerIssue,
+    activity_id,
     delivery_decision,
     parse_timestamp,
 )
@@ -98,6 +109,10 @@ WITHHELD_CAP = 5
 DEADLINE_MARGIN_SECONDS = 15.0
 DEFAULT_TIMEOUT_SECONDS = 120.0
 RETRY_AFTER = timedelta(hours=24)
+FILING_BACKOFF = (timedelta(minutes=15), timedelta(minutes=30))
+FILING_ATTEMPTS = len(FILING_BACKOFF) + 1
+HANDOFF_TIMEOUT = timedelta(hours=1)
+DEFERRAL_COMMENTS = frozenset(map(deferral_comment, FILING_REFUSAL_REASONS))
 TITLE_CHARS = 300
 GH_TIMEOUT_SECONDS = 30
 
@@ -147,8 +162,8 @@ def _digest(text: str) -> str:
     return "trk-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def _item_key(kind: str, entry_key: str, event_id: str, *, retry: bool = False) -> str:
-    return _digest(f"{kind}:{entry_key}:{event_id}" + (":retry" if retry else ""))
+def _item_key(kind: str, entry_key: str, event_id: str, *, retry: bool, attempt: int) -> str:
+    return _digest(f"{kind}:{entry_key}:{event_id}:{retry}:attempt:{attempt}")
 
 
 def _withheld_key(entry_key: str, latest_event_id: str, reason: str) -> str:
@@ -215,11 +230,18 @@ def _checked_entry(raw: object) -> dict[str, Any]:
             or pending.get("kind") not in TRACKER_KINDS
             or _timestamp_text(pending.get("emitted_at")) is None
             or not isinstance(pending.get("retry"), bool)
+            or type(pending.get("attempt", 0)) is not int
+            or not 0 <= pending.get("attempt", 0) <= FILING_ATTEMPTS
+            or (pending.get("exhausted_seen_at") is not None
+                and _timestamp_text(pending["exhausted_seen_at"]) is None)
         ):
             raise CursorError("pending")
         checked_pending = {
             key: pending[key] for key in ("delivery_key", "event_id", "kind", "emitted_at", "retry")
         }
+        # Pre-upgrade pending entries did not have an attempt number.
+        checked_pending["attempt"] = pending.get("attempt", 0)
+        checked_pending["exhausted_seen_at"] = pending.get("exhausted_seen_at")
     return {
         "ref": raw["ref"],
         "updated_at": updated_at,
@@ -313,6 +335,16 @@ class _Fire:
         self.deadline = deadline
         self.clock = clock
         self.cursor = _load_cursor()
+        # Read completion receipts before the refusal snapshot: the tool
+        # persists a refusal before the controller writes the turn receipt.
+        self.completed = set()
+        for entry in self.cursor["issues"].values():
+            pending = entry["pending"]
+            if pending is not None:
+                key = pending["delivery_key"]
+                if delivery_receipt_exists(STATE_DIR, tracker_turn_receipt_key(key)):
+                    self.completed.add(key)
+        self.refusals = read_evidence(home)["filing_refusals"]
         self.out: list[dict[str, Any]] = []
         self.reads = 0
         self.finds = 0
@@ -412,9 +444,14 @@ class _Fire:
             except (OSError, ValueError, EvidenceError):
                 _diag("transition_request_failed")
 
-    def reconcile_receipt(self, entry: dict[str, Any]) -> None:
+    def reconcile_receipt(self, entry: dict[str, Any], adapter: str) -> None:
         pending = entry["pending"]
-        if pending is None or not delivery_receipt_exists(STATE_DIR, pending["delivery_key"]):
+        if pending is None:
+            return
+        # Independent confirmation from Chainlink can settle a triage item
+        # even if the turn refused or never ran.
+        filed = pending["kind"] == "triage" and entry["triage"]["state"] == _FILED
+        if not filed and (self.refusal(entry, adapter) is not None or pending["delivery_key"] not in self.completed):
             return
         entry["last_delivered_event_id"] = pending["event_id"]
         triage = entry["triage"]
@@ -425,6 +462,64 @@ class _Fire:
                 entry["triage"] = {"state": "pending", "since": _stamp(self.now), "reemitted": False}
         entry["pending"] = None
 
+    def refusal(self, entry: dict[str, Any], adapter: str) -> FilingRefusal | None:
+        pending = entry["pending"]
+        if pending is None:
+            return None
+        outcome = self.refusals.get(pending["delivery_key"])
+        # The delivery key is tied to the stable issue id. A project move can
+        # change the display ref while the same filing attempt is still pending.
+        if outcome and outcome["adapter"] == adapter:
+            return outcome
+        return None
+
+    def filing_notices(self) -> None:
+        # Report even if the tracker list/read fails or the issue is unassigned
+        # since the refusal. No titles, model arguments or provenance leave here.
+        for issue_key, entry in self.cursor["issues"].items():
+            adapter, _, _ = issue_key.partition(":")
+            pending = entry["pending"]
+            if (pending is None or pending["attempt"] < FILING_ATTEMPTS
+                    or (pending["kind"] == "triage" and entry["triage"]["state"] == _FILED)):
+                continue
+            outcome = self.refusal(entry, adapter)
+            if (outcome is not None and not outcome.get("exhausted")
+                    and (pending["delivery_key"] in self.completed
+                         or self.now - parse_timestamp(pending["emitted_at"]) >= HANDOFF_TIMEOUT)):
+                record_filing_exhaustion(self.home, pending["delivery_key"])
+                outcome["exhausted"] = True
+
+        emitted = set()
+        for delivery_key, outcome in self.refusals.items():
+            adapter, ref = outcome["adapter"], outcome["ref"]
+            reason = outcome["reason"]
+            notices = [(FILING_REFUSED, _digest(f"filing:{adapter}:{ref}:{reason}"))]
+            if outcome.get("exhausted"):
+                notices.append((FILING_EXHAUSTED, _digest(f"filing:exhausted:{delivery_key}")))
+            for signal, key in notices:
+                if key in emitted:
+                    continue
+                emitted.add(key)
+                if delivery_receipt_exists(STATE_DIR, key):
+                    continue
+                self.out.append({
+                    "signal": signal, "poller": POLLER_NAME, "delivery_key": key,
+                    "adapter": adapter, "ref": ref, "url": outcome["url"], "reason": reason,
+                })
+
+    def comment_on_deferral(self, adapter: Any, issue: TrackerIssue, outcome: FilingRefusal) -> bool:
+        # The issue was just re-read and is still assigned and trusted. Reserve
+        # before POST so an ambiguous API response cannot cause a second comment.
+        try:
+            if not claim_deferral_comment(self.home, f"{issue.adapter}:{issue.ref}", outcome["reason"]):
+                return False
+            result = adapter.comment(issue.ref, deferral_comment(outcome["reason"]))
+            if result.status != "posted":
+                _diag("filing_deferral_comment_failed")
+        except (TrackerUnavailable, OSError, EvidenceError):
+            _diag("filing_deferral_comment_failed")
+        return True
+
     def retry_due(self, entry: dict[str, Any]) -> bool:
         triage = entry["triage"]
         if triage["state"] != "pending" or triage["reemitted"]:
@@ -433,8 +528,12 @@ class _Fire:
 
     def visit(self, adapter: Any, listed: TrackerIssue, key: str) -> None:
         entry = self.cursor["issues"][key]
-        self.reconcile_receipt(entry)
+        self.reconcile_receipt(entry, listed.adapter)
         listed_at = _timestamp_text(listed.updated_at)
+        pending = entry["pending"]
+        if pending is not None and listed_at is not None and listed_at == pending["exhausted_seen_at"]:
+            # Parked, unchanged refusals must not spend the thread-read cap.
+            return
         changed = listed_at is None or listed_at != entry["updated_at"]
         if not (changed or entry["pending"] is not None or self.retry_due(entry)):
             return
@@ -453,6 +552,14 @@ class _Fire:
         if (issue.adapter, issue.ref, issue.stable_id) != (listed.adapter, listed.ref, listed.stable_id):
             _diag("read_mismatch")
             return
+        pending = entry["pending"]
+        if (self.config.comment_on_filing_deferral and decision.cutoff is not None
+                and pending is not None and pending["event_id"] == decision.cutoff.id
+                and pending["attempt"] < FILING_ATTEMPTS and entry["triage"]["state"] != _FILED):
+            outcome = self.refusal(entry, issue.adapter)
+            if outcome is not None and self.comment_on_deferral(adapter, issue, outcome):
+                # The comment may have changed the prompt the host would attest.
+                return
         self.apply(entry, key, issue, decision, listed_at)
 
     @staticmethod
@@ -478,7 +585,8 @@ class _Fire:
             self._commit(entry, listed_at)
             return
         if decision.kind == "withhold":
-            entry["pending"] = None
+            if self.refusal(entry, issue.adapter) is None:
+                entry["pending"] = None
             self._withhold(entry, key, issue, decision.reason or "withheld", listed_at)
             return
         self._deliver(entry, key, issue, decision, listed_at)
@@ -517,8 +625,33 @@ class _Fire:
         cutoff = decision.cutoff
         assert cutoff is not None
         triage = entry["triage"]
+        pending = entry["pending"]
+        if pending is not None and pending["event_id"] == cutoff.id:
+            within_handoff = self.now - parse_timestamp(pending["emitted_at"]) < HANDOFF_TIMEOUT
+            outcome = self.refusal(entry, issue.adapter)
+            if outcome is not None:
+                if pending["delivery_key"] not in self.completed and within_handoff:
+                    return
+                attempt = max(1, pending["attempt"])
+                if attempt == FILING_ATTEMPTS:
+                    pending["exhausted_seen_at"] = listed_at
+                elif self.now >= parse_timestamp(outcome["recorded_at"]) + FILING_BACKOFF[attempt - 1]:
+                    self._emit_item(entry, key, issue, pending["kind"], cutoff.id,
+                                    retry=pending["retry"], attempt=attempt + 1)
+                return
+            if (not delivery_receipt_exists(STATE_DIR, pending["delivery_key"])
+                    or not within_handoff):
+                self._emit_item(entry, key, issue, pending["kind"], cutoff.id,
+                                retry=pending["retry"], attempt=pending["attempt"])
+            return  # Queued or running; handoff is not the turn's outcome.
+        deferral_ids = {
+            identifier
+            for comment in issue.comments if comment.author_id == issue.bot_id and comment.body in DEFERRAL_COMMENTS
+            for identifier in (comment.id, activity_id(issue.adapter, comment.id))
+        }
         replied = any(
             a.kind == "comment" and a.actor_id == issue.bot_id and a.at > cutoff.at
+            and a.id not in deferral_ids
             for a in issue.activities
         )
         state = "responded" if triage["state"] == "pending" and replied else triage["state"]
@@ -544,6 +677,7 @@ class _Fire:
         event_id: str,
         *,
         retry: bool,
+        attempt: int = 1,
     ) -> bool:
         if self.items >= ITEM_CAP:
             return False
@@ -552,7 +686,14 @@ class _Fire:
             _diag("issue_url_invalid")
             return False
         self.items += 1
-        delivery_key = _item_key(kind, key, event_id, retry=retry)
+        delivery_key = _item_key(kind, key, event_id, retry=retry, attempt=attempt)
+        # Redispatch of the same in-flight attempt must keep its identity, even
+        # when the queue or host is temporarily unavailable.
+        pending = entry["pending"]
+        if pending is not None and (pending["kind"], pending["event_id"], pending["retry"]) == (kind, event_id, retry):
+            if pending["attempt"] == attempt:
+                delivery_key = pending["delivery_key"]
+                attempt = pending["attempt"]
         self.out.append({
             "poller": POLLER_NAME,
             "prompt": render_prompt(kind, issue, env=self.env),
@@ -569,6 +710,7 @@ class _Fire:
             "kind": kind,
             "emitted_at": _stamp(self.now),
             "retry": retry,
+            "attempt": attempt,
         }
         return True
 
@@ -611,6 +753,7 @@ def run_fire(
             complete_listings.append((name, {key for _, _, key in queue}))
     everything = [work_item for queue in queues for work_item in queue]
     fire.adopt(everything)
+    fire.filing_notices()
     for adapter, listed, key in everything:
         fire.visit(adapter, listed, key)
     for name, listed_keys in complete_listings:
