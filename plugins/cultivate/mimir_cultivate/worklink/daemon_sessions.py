@@ -1326,6 +1326,7 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
     from .network_environment import network_retry_environment
     from .pytest_environment import pytest_session_environment
     from .browser_environment import browser_environment
+    from .rust_environment import disable_rustup_auto_install
 
     if not isinstance(pass_env, dict) or len(pass_env) > 128:
         raise ValueError("invalid session pass_env")
@@ -1375,6 +1376,7 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
         environment[f"GIT_CONFIG_KEY_{index}"] = key
         environment[f"GIT_CONFIG_VALUE_{index}"] = value
     environment.update(credentials)
+    disable_rustup_auto_install(environment)
     return environment
 
 

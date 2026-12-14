@@ -444,6 +444,9 @@ def test_enabled_missing_binary_is_not_pause(monkeypatch):
 def test_preparation_private_layout_and_socket_preservation(
     tmp_path, monkeypatch, daemon_operator_home,
 ):
+    (daemon_operator_home / "worklink.yaml").write_text(
+        "backends:\n  opencode:\n    test_env:\n      RUSTUP_HOME: /opt/rustup\n",
+    )
     paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
     paths.run.mkdir()
     socket = paths.run / "socket"
@@ -458,13 +461,18 @@ def test_preparation_private_layout_and_socket_preservation(
     try:
         env = service.prepare(
             {"MIMIR_HOME": str(daemon_operator_home), "CODEX_HOME": str(daemon_operator_home / ".codex"),
-             "GH_TOKEN": "bot-value", "OTHER_KEY": secret, "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot"},
+             "GH_TOKEN": "bot-value", "OTHER_KEY": secret, "MIMIR_FACTORY_PUBLISHING_IDENTITY": "bot",
+             "CARGO_HOME": "/var/cache/mimir-cargo", "RUSTUP_HOME": "/old/rustup",
+             "MIMIR_SHELL_PASS_ENV": "CARGO_HOME,RUSTUP_HOME,OTHER_KEY"},
             ids, paths,
         )
     finally:
         os.umask(previous_umask)
     assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == "bot-value"
     assert env["FACTORY_PUBLISHING_IDENTITY"] == "bot"
+    assert env["RUSTUP_HOME"] == "/opt/rustup"
+    assert env["CARGO_HOME"] == "/var/cache/mimir-cargo"
+    assert env["RUSTUP_AUTO_INSTALL"] == "0"
     assert "OTHER_KEY" not in env
     assert socket.stat() == before
     assert paths.run.stat().st_mode & 0o777 == 0o711
@@ -487,6 +495,22 @@ def test_preparation_private_layout_and_socket_preservation(
     assert (paths.api.stat().st_ino, ids.worklink_uid, ids.worklink_gid) in owners
     contents = "".join(p.read_text() for p in tmp_path.rglob("*.json"))
     assert secret not in contents
+
+
+@pytest.mark.parametrize("bad_home,reason", [
+    ("../rustup", "must be an absolute path"),
+    ("/home/mimir/.rustup", "refers to controller home"),
+])
+def test_daemon_preparation_rejects_unsafe_rustup_pass_env(tmp_path, monkeypatch, bad_home, reason):
+    def unexpected_preparation(*args):
+        pytest.fail("invalid Rust home passed validation")
+
+    monkeypatch.setattr(service, "protect_agent_paths", unexpected_preparation)
+    env = {"MIMIR_HOME": str(tmp_path), "RUSTUP_HOME": bad_home, "MIMIR_SHELL_PASS_ENV": "RUSTUP_HOME"}
+    paths = service.RuntimePaths(tmp_path / "daemon", tmp_path / "run")
+    with pytest.raises((ValueError, RuntimeError), match=f"RUSTUP_HOME.*{reason}"):
+        service.prepare(env, WorklinkIdentities(42001, 42002, 42003), paths)
+    assert not paths.daemon.exists()
 
 
 def test_preparation_writes_the_deployment_model_into_the_daemon_config(

@@ -21,6 +21,7 @@ from mimir._provider_errors import TransientTransportError
 from .oom import OOM_REMEDIATION, oom_kill_delta, oom_report, read_oom_kill
 from .project_tools import is_project_tool_export, read_project_tool_env
 from .worklink.browser_environment import PLAYWRIGHT_ENV
+from .worklink.rust_environment import RUST_HOME_NAMES, deployment_rust_homes
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class RepositoryTestLeg:
 _TEST_LEG_ENV_NAMES = frozenset({"MIMIR_PLUGINS", "MIMIR_ACCESS_CONTROL_ENFORCED"})
 _TEST_LEG_ENV_VALUE = re.compile(r"[A-Za-z0-9_,.-]{0,64}", re.ASCII)
 _RUST_TEST_LEG_ENV_NAMES = frozenset({
-    "RUSTUP_HOME", "CARGO_HOME", "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
+    *RUST_HOME_NAMES, "RUSTC_WRAPPER", "SCCACHE_DIR", "SCCACHE_CACHE_SIZE",
 })
 _SCCACHE_WRAPPER = "/usr/local/bin/sccache"
 
@@ -7653,6 +7654,7 @@ def _configured_command(
         chosen = matches[0]
         project_tool_env = read_project_tool_env(repo_slug)
         deployment_test_env = config.backend_settings.get("opencode", {}).get("test_env", {})
+        rust_homes = deployment_rust_homes(deployment_test_env)
         if not legacy and chosen in record.test_suites:
             source = "repository"
     except ProjectTestRefusal:
@@ -7681,6 +7683,7 @@ def _configured_command(
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        **rust_homes,
     }
     # WorklinkConfig validates the deployment path. Repository suite env has a
     # separate allowlist and cannot supply or redirect this cache.
@@ -7731,6 +7734,13 @@ def _resolve_test_leg(
             f"project test command from {source} configuration is empty",
             execution_started=False,
         )
+    rust_homes = {name: base_env[name] for name in RUST_HOME_NAMES if name in base_env}
+    for name, value in leg.env:
+        if name in rust_homes and value != rust_homes[name]:
+            raise ProjectTestRefusal(
+                "test_config_invalid", f"test leg cannot override deployment {name}",
+                execution_started=False,
+            )
     # Preserve the existing shell-free `env -u NAME` compatibility form. Its
     # unset operation applies only to this leg's fresh environment.
     leg_env = dict(base_env)
@@ -7743,7 +7753,13 @@ def _resolve_test_leg(
                     "invalid env unset directive",
                     execution_started=False,
                 )
-            leg_env.pop(words[index + 1], None)
+            name = words[index + 1]
+            if name in rust_homes:
+                raise ProjectTestRefusal(
+                    "test_config_invalid", f"test leg cannot unset deployment {name}",
+                    execution_started=False,
+                )
+            leg_env.pop(name, None)
             index += 2
         words = words[index:]
         if not words:
@@ -11419,6 +11435,7 @@ async def _exec_in_lease(
     from .worklink.backends.opencode import validate_test_env
 
     validate_test_env(toolchain)
+    toolchain.update(deployment_rust_homes(toolchain))
     identifier = str(uuid.uuid4())
     environment = {
         **base_worker_environment(identifier), "PATH": _PATH, "CI": "1",

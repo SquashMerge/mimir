@@ -27,6 +27,7 @@ from mimir.otel_credentials import filter_otlp_env
 from ...project_tools import is_project_tool_export
 from ..browser_environment import PLAYWRIGHT_CACHE_DIR, PLAYWRIGHT_ENV, browser_environment
 from ..compute import ComputeResult, WorkSpec
+from ..rust_environment import deployment_rust_homes
 from .base import (
     Caps,
     CheckoutShape,
@@ -156,7 +157,11 @@ class OpenCodeBackend:
         model_home = order.env.get("MIMIR_HOME") or os.environ.get("MIMIR_HOME")
         configured = model_spec_at_call_time(Path(model_home) if model_home else None)
         values = {**os.environ, **order.env}
-        test_env = {**browser_environment({**values, **self.test_env}), **self.test_env}
+        test_env = {
+            **browser_environment({**values, **self.test_env}),
+            **self.test_env,
+            **deployment_rust_homes(self.test_env),
+        }
         if self.project_tool_env:
             from mimir.access_control import _github_repo_from_remote
 

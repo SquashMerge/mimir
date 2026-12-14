@@ -27,6 +27,7 @@ from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate import install_identity
 from .checkout import _normalize_checkout_fd
 from .identities import get_identities
+from .rust_environment import disable_rustup_auto_install
 from .worker_client import (
     DEFAULT_EXECUTOR_SOCKET,
     ENABLED_CHECKOUT_ROOT,
@@ -977,7 +978,9 @@ def _validate_environment(value: object) -> dict[str, str]:
         for key, item in value.items()
     ):
         raise RuntimeError("worker environment must be string pairs")
-    return filter_otlp_env(value)
+    environment = filter_otlp_env(value)
+    disable_rustup_auto_install(environment)
+    return environment
 
 
 def _leaf_git_environment(environment: dict[str, str], checkout: Path) -> None:
