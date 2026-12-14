@@ -4111,9 +4111,10 @@ def _check_own_mergeability(
         if not eligible:
             ownership.skipped("pr_mergeability_conflicting" if reason == "conflicting"
                               else "pr_mergeability_rebase")
-            # Eligibility can return before the refusal ages out. Keep its
-            # cursor so that restoring ownership cannot dispatch it twice.
-            if refusals and entry is not None:
+            # A different live author cannot look up the original refusal.
+            # Keep its consumed marker for the same head in case ownership returns.
+            handled_on_this_head = handled_turn and entry.get("head_sha") == head_sha
+            if (refusals or handled_on_this_head) and entry is not None:
                 new[key] = entry
             continue
 

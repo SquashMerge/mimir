@@ -2365,6 +2365,11 @@ def remediation_cancelled_runs(runs: list[dict], head: str) -> list[dict]:
 
 
 def remediation_check_in_runs(repository: str, check: dict, runs: list[dict]) -> bool:
+    # A check suite can be shared. Prefer the same job locator the server
+    # verifies so an old cancellation does not mask another run's failure.
+    locator = _remediation_job_locator(repository, check)
+    if locator is not None:
+        return any(run.get("id") == locator[0] for run in runs)
     suite = _pr_object(check.get("check_suite")).get("id")
     if suite and any(run.get("check_suite_id") == suite for run in runs):
         return True

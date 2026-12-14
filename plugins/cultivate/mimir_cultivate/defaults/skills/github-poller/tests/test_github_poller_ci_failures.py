@@ -62,19 +62,21 @@ def _pr(author: str = "mimir-bot", *, state: str = "open", head: str = HEAD) -> 
 def _check(conclusion: str = "failure", *, completed_at: str = "2026-08-16T10:01:00Z") -> dict:
     return {
         "id": 99,
+        "head_sha": HEAD,
         "name": "tests",
         "status": "completed",
         "conclusion": conclusion,
         "completed_at": completed_at,
         "html_url": "https://github.com/o/r/runs/99",
-        "details_url": "https://github.com/o/r/runs/99/logs",
+        "details_url": "https://ci.example.test/o/r/build/99",
         "external_id": "job-99",
     }
 
 
 def _api(pr: dict, checks: list[dict], runs: list[dict] | None = None,
-         *, reviews: list[dict] | None = None, timeline: list[dict] | None = None):
-    def fake(endpoint: str, _token: str):
+         *, reviews: list[dict] | None = None, timeline: list[dict] | None = None,
+         historical_checks: tuple[dict, ...] = ()):
+    def fake(endpoint: str, _token: str, *, paginate=True):
         if endpoint.startswith("repos/o/r/pulls?state=open"):
             return [pr]
         if endpoint == "repos/o/r/pulls/42":
@@ -83,8 +85,14 @@ def _api(pr: dict, checks: list[dict], runs: list[dict] | None = None,
             return reviews or []
         if endpoint == "repos/o/r/issues/42/timeline?per_page=100":
             return timeline or []
-        if endpoint == f"repos/o/r/commits/{pr['head']['sha']}/check-runs?per_page=100":
+        check_path = f"repos/o/r/commits/{pr['head']['sha']}/check-runs?"
+        if endpoint == check_path + "per_page=100":
+            assert paginate
             return {"check_runs": checks, "total_count": len(checks)}
+        if endpoint == check_path + "filter=all&per_page=100":
+            assert not paginate
+            return {"check_runs": [*checks, *historical_checks],
+                    "total_count": len(checks) + len(historical_checks)}
         if endpoint == f"repos/o/r/commits/{pr['head']['sha']}/status":
             return {"statuses": []}
         if endpoint == f"repos/o/r/actions/runs?head_sha={pr['head']['sha']}&per_page=100":
@@ -295,12 +303,14 @@ def test_unrelated_legacy_completion_does_not_suppress_followup(
 def test_completion_dedup_is_per_head_and_reviewer(monkeypatch, captured_emits):
     pr = _pr("contributor")
     reviews = [_deferred_review()]
-    api = _api(pr, [_check("success")], reviews=reviews)
+    checks = [_check("success")]
+    api = _api(pr, checks, reviews=reviews)
     monkeypatch.setattr(poller, "_gh_api", api)
     cursor = {}
     for head, reviewer in [(HEAD, "mimir-bot"), ("c" * 40, "mimir-bot"),
                            ("c" * 40, "another-bot"), (HEAD, "mimir-bot")]:
         pr["head"]["sha"] = head
+        checks[0]["head_sha"] = head
         pr["requested_reviewers"] = [{"login": reviewer}]
         reviews[:] = [_deferred_review(commit_id=head, user={"login": reviewer})]
         _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", reviewer, cursor)
@@ -415,13 +425,25 @@ def test_infrastructure_rerun_is_capped_per_head(monkeypatch, captured_emits, fa
     count, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", cursor)
     assert count == 0 and len(attempts) == 1
     pr["head"]["sha"] = "b" * 40
+    checks[0]["head_sha"] = pr["head"]["sha"]
     reviews[:] = [_deferred_review(commit_id="b" * 40)]
     count, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", cursor)
     assert count == 0 and len(attempts) == 2
 
 
-def test_owned_failure_emits_bound_remediation(monkeypatch, captured_emits):
-    monkeypatch.setattr(poller, "_gh_api", _api(_pr(), [_check()]))
+@pytest.mark.parametrize("current_suite", [1075, 1050], ids=["distinct-suite", "shared-suite"])
+def test_owned_failure_emits_bound_remediation(monkeypatch, captured_emits, current_suite):
+    # A failed check from a cancelled historical run is present only in the
+    # unfiltered inventory. It must not appear in the remediation hint.
+    check = dict(_check(), app={"id": 15368, "slug": "github-actions"}, check_suite={"id": current_suite},
+                 details_url="https://github.com/o/r/actions/runs/75/job/99")
+    cancelled = dict(check, id=98, check_suite={"id": 1050},
+                     details_url="https://github.com/o/r/actions/runs/50/job/98")
+    read = Mock(wraps=_api(
+        _pr(), [check], [_run(), _run(75, conclusion="failure", check_suite_id=current_suite)],
+        historical_checks=(cancelled,),
+    ))
+    monkeypatch.setattr(poller, "_gh_api", read)
 
     count, cursor = poller._check_pr_ci_failures(
         "o/r", SINCE, "token", "mimir-bot", {},
@@ -439,10 +461,13 @@ def test_owned_failure_emits_bound_remediation(monkeypatch, captured_emits):
         "name": "tests",
         "conclusion": "failure",
         "url": "https://github.com/o/r/runs/99",
-        "details_url": "https://github.com/o/r/runs/99/logs",
+        "details_url": "https://github.com/o/r/actions/runs/75/job/99",
         "external_id": "job-99",
     }]
+    assert event["source_version"] == poller.remediation_check_version([check])
     assert cursor["42"]["delivery_key"] == event["delivery_key"]
+    read.assert_any_call(f"repos/o/r/commits/{HEAD}/check-runs?filter=all&per_page=100", "token", paginate=False)
+    read.assert_any_call(f"repos/o/r/actions/runs?head_sha={HEAD}&per_page=100", "token", paginate=False)
 
 
 def test_external_failure_routes_to_signal_only(monkeypatch, captured_emits):
@@ -510,7 +535,7 @@ def test_closed_and_green_races_terminate_and_clear_cursor(monkeypatch, captured
     assert count == 0
     assert "42" not in cursor
 
-    monkeypatch.setattr(poller, "_gh_api", _api(_pr(), [_check("success")]))
+    monkeypatch.setattr(poller, "_gh_api", _api(_pr(), [_check("success")], [_run(75, conclusion="success")]))
     count, cursor = poller._check_pr_ci_failures(
         "o/r", SINCE, "token", "mimir-bot", prior,
     )
@@ -519,35 +544,52 @@ def test_closed_and_green_races_terminate_and_clear_cursor(monkeypatch, captured
     assert captured_emits == []
 
 
-def test_check_api_failure_preserves_cursor(monkeypatch, captured_emits):
-    prior = {"42": {"head_sha": HEAD, "delivery_key": "old", "emitted_at": SINCE}}
+@pytest.mark.parametrize("checks", [
+    None,
+    {"check_runs": [_check()]},
+    {"check_runs": [_check()], "total_count": 0},
+    {"check_runs": [_check()], "total_count": 101},
+], ids=["unavailable", "missing-count", "contradictory-count", "truncated"])
+def test_check_api_failure_preserves_cursor(monkeypatch, captured_emits, checks):
+    prior = {
+        "42": {"head_sha": HEAD, "delivery_key": "old", "emitted_at": SINCE},
+        "42:attention": {"head_sha": HEAD, "delivery_key": "attention"},
+        "42:review_ci": {"completed_reviews": ["completed"]},
+    }
 
-    def fake(endpoint: str, _token: str):
+    def fake(endpoint: str, _token: str, *, paginate=True):
         if endpoint.startswith("repos/o/r/pulls?state=open"):
             return [_pr()]
         if endpoint == "repos/o/r/pulls/42":
             return _pr()
-        return None
+        if "/check-runs?" in endpoint:
+            assert not paginate and "filter=all" in endpoint
+            return checks
+        assert not paginate and "/actions/runs?" in endpoint
+        return {"workflow_runs": [], "total_count": 0}
 
     monkeypatch.setattr(poller, "_gh_api", fake)
     count, cursor = poller._check_pr_ci_failures(
         "o/r", SINCE, "token", "mimir-bot", prior,
     )
     assert count == 0
-    assert cursor["42"] == prior["42"]
-    assert cursor["_last_checked"] == SINCE
+    assert cursor == {**prior, "_last_checked": SINCE}
     assert captured_emits == []
 
 
 def test_check_api_failure_does_not_advance_new_failure_window(
     monkeypatch, captured_emits,
 ):
-    def failed_api(endpoint: str, _token: str):
+    def failed_api(endpoint: str, _token: str, *, paginate=True):
         if endpoint.startswith("repos/o/r/pulls?state=open"):
             return [_pr()]
         if endpoint == "repos/o/r/pulls/42":
             return _pr()
-        return None
+        if "/check-runs?" in endpoint:
+            assert not paginate and "filter=all" in endpoint
+            return None
+        assert not paginate and "/actions/runs?" in endpoint
+        return {"workflow_runs": [], "total_count": 0}
 
     monkeypatch.setattr(poller, "_gh_api", failed_api)
     count, cursor = poller._check_pr_ci_failures(
@@ -597,13 +639,15 @@ def _pr_n(number: int, *, author: str = "mimir-bot") -> dict:
 def _multi_api(prs: list[dict], checks: list[dict]):
     by_number = {p["number"]: p for p in prs}
 
-    def fake(endpoint: str, _token: str):
+    def fake(endpoint: str, _token: str, *, paginate=True):
         if endpoint.startswith("repos/o/r/pulls?state=open"):
             return prs
         if endpoint.endswith("/reviews"):
             return []
-        if "/check-runs" in endpoint:
-            return {"check_runs": checks}
+        if "/check-runs?" in endpoint:
+            head = endpoint.split("/commits/", 1)[1].split("/", 1)[0]
+            assert not paginate and endpoint.endswith("/check-runs?filter=all&per_page=100")
+            return {"check_runs": [dict(row, head_sha=head) for row in checks], "total_count": len(checks)}
         if "/actions/runs?head_sha=" in endpoint:
             return {"workflow_runs": [], "total_count": 0}
         if endpoint.startswith("repos/o/r/pulls/"):
@@ -658,6 +702,8 @@ def _run(run_id=50, *, status="completed", conclusion="cancelled", **extra):
     return {
         "id": run_id, "head_sha": HEAD, "workflow_id": 7,
         "check_suite_id": run_id + 1000,
+        "repository": {"full_name": "o/r"}, "head_branch": "worklink/42",
+        "event": "pull_request", "run_number": run_id, "run_attempt": 1,
         "status": status, "conclusion": conclusion,
         "created_at": "2026-08-16T10:00:00Z",
         "updated_at": "2026-08-16T10:01:00Z", **extra,
@@ -854,8 +900,8 @@ def test_run_listing_failure_preserves_both_cursors_and_window(
     if existing:
         prior.update({"42": {"delivery_key": "failure"}, "42:attention": {"delivery_key": "attention"}})
     api = _api(_pr(), [_check()], [_run()])
-    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: (
-        listing if "/actions/runs?" in endpoint else api(endpoint, token)
+    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token, **options: (
+        listing if "/actions/runs?" in endpoint else api(endpoint, token, **options)
     ))
     monkeypatch.setattr(poller, "_remove_delivery_artifacts", lambda *a: pytest.fail("discarded receipt"))
     count, cursor = poller._check_pr_ci_failures(
@@ -878,8 +924,8 @@ def test_run_listing_recovers_without_losing_attention(monkeypatch, captured_emi
     api = _api(_pr(), [], [_run()])
     rerun = Mock(return_value=True)
     monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)
-    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: (
-        None if "/actions/runs?" in endpoint else api(endpoint, token)
+    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token, **options: (
+        None if "/actions/runs?" in endpoint else api(endpoint, token, **options)
     ))
     count, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
     assert count == 0 and cursor == {"_last_checked": SINCE}
