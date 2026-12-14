@@ -848,13 +848,14 @@ jobs:
     # minutes are not paid for. The runner is a dedicated non-admin macOS user
     # with no Docker or operator-home access, started at reduced priority, so
     # these are real Actions check runs for branch protection, the merge queue
-    # and ci_verify. Fork pull requests never run on it.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # and ci_verify. Admission is the repository setting, not this file: fork
+    # pull-request workflows need maintainer approval for every external
+    # contributor, and an approved fork run produces the required checks here.
     runs-on: [self-hosted, macOS, mimir-local]
-    # 35, not 25: a slow hosted macOS runner took 22m for the core suite on
-    # 2026-11-30 (normally ~11m) and the 25m cap cut off the passing job during
-    # the skills step, ejecting the 1.0.0rc15 release from the merge queue.
-    timeout-minutes: 35
+    # 240: on the shared self-hosted runner the core suite first waits for the
+    # host's heavy-run lease (MIMIR_HEAVY_LOCK_TIMEOUT=14400 bounds wait plus run),
+    # so the job budget covers queueing, not just the ~11-22m suite.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:

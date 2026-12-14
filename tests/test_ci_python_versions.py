@@ -82,7 +82,7 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
         }
         suites = {
             "pytest": (35, "Run mimir test suite"),
-            "pytest-macos": (35, "Run mimir test suite"),
+            "pytest-macos": (240, "Run mimir test suite"),
             "pytest-worker-uid": (20, "Run mimir test suite as the non-owning worker uid"),
             "pytest-core": (15, "Run mimir test suite"),
             "pytest-enforced-core": (15, "Run mimir test suite (enforcement on)"),
@@ -178,18 +178,18 @@ def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -
         _assert_matrix_matches(requires_python, versions)
 
 
-def test_macos_job_runs_on_self_hosted_runner_and_never_for_forks() -> None:
-    """Hosted macOS is unpaid; the job runs on the project's isolated runner.
+def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> None:
+    """Hosted macOS is unpaid; the job runs on the project's self-hosted runner.
 
-    Forked pull requests must never reach that machine, and the required
-    ``pytest-macos (3.x)`` contexts stay real Actions check runs.
+    Admission is the repository's fork-PR approval setting, not a workflow
+    condition: a fork run a maintainer approves must still produce the required
+    ``pytest-macos (3.x)`` check runs, so the job carries no head-repository guard.
     """
     job = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["pytest-macos"]
     assert job["runs-on"] == ["self-hosted", "macOS", "mimir-local"]
-    assert job["if"] == (
-        "github.event_name != 'pull_request' || "
-        "github.event.pull_request.head.repo.full_name == github.repository"
-    )
+    assert "if" not in job  # an approved fork run must produce the required checks
+    # The job budget includes waiting for the lease, so it must cover the lease timeout.
+    assert job["timeout-minutes"] * 60 >= int(job["env"]["MIMIR_HEAVY_LOCK_TIMEOUT"])
     # A shared machine: the core suite takes the host's heavy-run lease (an absolute
     # path, since the runner user's HOME differs) and xdist is capped below one worker
     # per logical CPU.
