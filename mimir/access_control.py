@@ -12045,7 +12045,7 @@ def _lease_has_clean_lineage(
         recorded_lease = resume[1] if resume is not None and resume[0] is lease else lease
         if not isinstance(raw, dict) or any(raw.get(key) != getattr(recorded_lease, key) for key in (
             "scope_id", "canonical_repo", "pr_number", "head_sha", "base_sha",
-        )):
+        )) or raw.get("repair_publication_sha") != getattr(recorded_lease, "repair_publication_sha", None):
             return _lease_refuse(LeaseAttestationReason.LINEAGE_METADATA_MISMATCH)
         lineage = _recorded_lineage(raw)
         if lineage is None:
@@ -12182,7 +12182,13 @@ def _lease_head_is_author_attested(
         )
         if verified_base:
             base = lease.base_sha.lower()
-        head_ancestor = _lease_ancestor_ok(run("merge-base", "--is-ancestor", expected_head, current_head))
+        repair_publication = getattr(lease, "repair_publication_sha", None)
+        if repair_publication is not None and not _lease_ancestry_matches(
+            path, ((repair_publication, expected_head),),
+        ):
+            return _lease_refuse(LeaseAttestationReason.ANCESTRY_FAILURE)
+        local_anchor = repair_publication or expected_head
+        head_ancestor = _lease_ancestor_ok(run("merge-base", "--is-ancestor", local_anchor, current_head))
         base_ancestor = verified_base and _lease_ancestor_ok(run(
             "merge-base", "--is-ancestor", base, current_head,
         ))
@@ -12210,10 +12216,29 @@ def _lease_head_is_author_attested(
             if [committer, committer_email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
                 return _lease_refuse(LeaseAttestationReason.COMMIT_IDENTITY_MISMATCH)
             if len(parents.split()) > 1:
+                if [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+                    return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
+                if repair_publication is not None:
+                    # Typed handoff merges have a local first parent and merge
+                    # only from the verified base or the attested PR history.
+                    # The entire unpublished side is still checked in this loop.
+                    parent_commits = parents.split()
+                    if len(parent_commits) != 2:
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    local, target = parent_commits
+                    if not _lease_ancestry_matches(path, (
+                        (local_anchor, local), *(((base, local),) if base_ancestor else ()),
+                    )):
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    if not _lease_ancestry_matches(path, (
+                        (target, expected_head), *(((target, base),) if base_ancestor else ()),
+                    )):
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    continue
                 # Only server-authored base merges may introduce ancestry.
                 # An earlier merged base may be an ancestor of today's verified
                 # base after recovery and a subsequent repo_merge.
-                if not base_ancestor or [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+                if not base_ancestor:
                     return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
                 if any(parent != base and not _lease_ancestry_matches(
                            path, ((expected_head, parent), (parent, base)),
@@ -12230,13 +12255,13 @@ def _lease_head_is_author_attested(
             if not base_ancestor:
                 return _lease_refuse(LeaseAttestationReason.ANCESTRY_FAILURE)
             if original_patches is None:
-                merge_base = run("merge-base", expected_head, base)
+                merge_base = run("merge-base", local_anchor, base)
                 if not _lease_ancestor_ok(merge_base):
                     return False
                 # Read one beyond the budget so oversized ranges fail closed
                 # before any per-commit show/patch-id subprocess is launched.
                 original = run("rev-list", "--no-merges", "--max-count=501",
-                               f"{merge_base.stdout.strip()}..{expected_head}", "--")
+                               f"{merge_base.stdout.strip()}..{local_anchor}", "--")
                 if not _lease_git_ok(original):
                     return False
                 original_commits = original.stdout.splitlines()

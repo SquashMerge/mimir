@@ -629,7 +629,7 @@ def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, m
     if mutation in {"allow_wrong_target", "old_lineage_target"}:
         owner = module = policy
         function = "_valid_interrupted_operation"
-        boundary = "if evidence.target not in {evidence.observed_base, state.verified_merge_base}:"
+        boundary = "if evidence.target not in targets:"
         before = boundary + "\n            return False"
         after = (
             boundary + "\n            return True"
@@ -640,7 +640,7 @@ def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, m
             regression = test_restored_merge_recovery_refuses_lineage_base_as_target
             arguments = (tmp_path, monkeypatch)
     elif mutation == "drop_restore_receipt":
-        function = "_merge_verified_base"
+        function = "_merge_verified_target"
         before = 'object.__setattr__(self._state, "interrupted_operation", receipt)'
         after = (
             'object.__setattr__(self._state, "interrupted_operation", '
@@ -651,7 +651,7 @@ def test_restored_merge_interruption_mutants_are_killed(tmp_path, monkeypatch, m
         before = "_write_recovery_record(self._state.checkout_lease.path / _METADATA, record)"
         after = "pass"
     else:
-        before = "self._record_local_head(previous, verified_base=verified_base)"
+        before = "self._record_local_head(previous, verified_base=merge_target)"
         after = "self._record_local_head(previous)"
         arguments = (tmp_path, monkeypatch, "restore", "commit")
     original = getattr(owner, function)
