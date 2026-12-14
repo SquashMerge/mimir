@@ -176,6 +176,7 @@ class PRRemediationCILimit:
     matched_paths: tuple[str, ...] = ()
     requested_edit_paths: tuple[str, ...] = ()
     override: PRRemediationCIOverride | None = None
+    failure_job: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         _pr_text(self.scope_id, 256)
@@ -195,6 +196,13 @@ class PRRemediationCILimit:
             type(self.override) is not PRRemediationCIOverride or not self.requested_edit_paths
         ):
             raise ValueError("CI override requires a version-bound comment and literal edit paths")
+        if self.failure_job is not None:
+            job = _pr_items(self.failure_job, 3, int)
+            if len(job) != 3:
+                raise ValueError("CI relevance requires a check, run and job identity")
+            for identifier in job:
+                _pr_id(identifier)
+            object.__setattr__(self, "failure_job", job)
 
 
 @dataclass(frozen=True)

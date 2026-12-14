@@ -1128,7 +1128,7 @@ def _repo_pr_scope_resolution(
             or (review_binding.handoff is not None and (
                 review_binding.handoff.head != review_binding.head
                 or review_binding.handoff.recipient != self_login.casefold()
-                or review_binding.handoff.expires_at <= time.time()
+                or (not review_binding.ordinary_author and review_binding.handoff.expires_at <= time.time())
             ))
         ):
             return RepoPRScopeResolution(refusal_reason="exact PR review binding is invalid or expired")
@@ -1231,7 +1231,7 @@ def _repo_pr_scope_resolution(
     if pinned_review:
         scope_fields["pinned_review"] = True
         if review_binding is not None:
-            scope_fields["pr_handoff"] = review_binding.handoff
+            scope_fields["pr_handoff"] = None if review_binding.ordinary_author else review_binding.handoff
             scope_fields["pr_control_home"] = review_binding.home
     issued = scope_type(is_remediation=is_remediation, **scope_fields)
     if isinstance(issued, RepoPRScopeResolution):

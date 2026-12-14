@@ -26,7 +26,7 @@ LEDGER = "plugins/cultivate/mimir_cultivate/defaults/skill_releases.json"
 def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeypatch, case):
     _, _, scope, _ = _repo_scope_and_state(tmp_path)
     repo, oid = scope.canonical_repo, scope.observed_head_sha
-    checks = {"check_runs": [{
+    checks = {"total_count": 1, "check_runs": [{
         "id": 5, "head_sha": oid, "status": "completed", "conclusion": "failure",
         "details_url": f"https://github.com/{repo}/actions/runs/2/job/3",
     }]}

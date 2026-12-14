@@ -362,9 +362,9 @@ def _validate_ledger(state: Any) -> None:
         if (status not in {
                 "code_change": {"queued", "attached", "consumed", "stale", "expired", "refused_stale"},
                 "attach_only": {"attached", "consumed", "owner_finished", "expired", "refused_stale"},
-                "no_job": {"no_job", "refused_stale"},
+                "no_job": {"no_job", "refused_stale", "unsettled"},
             }.get(mode, ())
-                or (status not in {"no_job", "refused_stale"} and key not in state["prs"])
+                or (status not in {"no_job", "refused_stale", "unsettled"} and key not in state["prs"])
                 or (mode != "code_change" and row["order"])
                 or (mode == "code_change" and status == "refused_stale" and row["order"])
                 or ("attachment" in row and (
@@ -918,6 +918,23 @@ def admit_or_attach(
         return status
 
 
+def retire_pending_pr_delivery(
+    files: ProtectedPRFiles, repository: str, number: int, *, delivery_id: str,
+    head_repo: str, head_ref: str, expires: int, disposition: str,
+) -> None:
+    """Keep the dedup key for a controller-retired delivery without taking ownership."""
+    if disposition not in {"refused_stale", "unsettled"}:
+        raise ValueError("invalid pending PR disposition")
+    key = _pr_key(repository, number)
+    with locked_pr_ledger(files) as state:
+        if delivery_id not in state["deliveries"]:
+            state["deliveries"][delivery_id] = {
+                "key": key, "head_repo": _canonical_repo(head_repo), "head_ref": head_ref,
+                "status": disposition, "order": {}, "expires": expires,
+                "mode": "no_job", "submission": delivery_id,
+            }
+
+
 def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", **updates: Any,
@@ -997,12 +1014,27 @@ def local_issue_claim_ids(state: dict, claims: ChainlinkClaims) -> set[int]:
     return active
 
 
-def register_issue_waiter(home: Path, issue: int, *, ttl: int = 300) -> None:
+def register_issue_waiter(home: Path, issue: int, *, ttl: int = 300, track_detach: bool = False) -> str | None:
     """Arm an ordinary leaf before detaching it; repeated arming preserves FIFO."""
     if not _positive(issue) or not _positive(ttl):
         raise ValueError("invalid issue waiter")
     with pr_ledger_transaction(home) as state:
+        key = str(issue)
+        previous = state["issues"].get(key)
         arm_issue(state, issue, expires=int(time.time()) + ttl)
+        if not track_detach or state["issues"][key] is previous:
+            return None
+        token = secrets.token_hex(16)
+        state["issues"][key]["detach_token"] = token
+        return token
+
+
+def retire_unspawned_issue_waiter(home: Path, issue: int, token: str) -> None:
+    """Retire only the new waiter created by the failed detach."""
+    with pr_ledger_transaction(home) as state:
+        key = str(issue)
+        if state["issues"].get(key, {}).get("detach_token") == token:
+            del state["issues"][key]
 
 
 def cancel_issue_waiter(home: Path, issue: int) -> None:
@@ -1016,6 +1048,7 @@ def arm_issue(state: dict[str, Any], issue: int, *, expires: int) -> None:
         state["issues"][key] = {"sequence": _next_sequence(state), "expires": expires}
     else:
         state["issues"][key]["expires"] = expires
+        state["issues"][key].pop("detach_token", None)
 
 
 def next_ready_owner(state: dict[str, Any]) -> tuple[str, str] | None:

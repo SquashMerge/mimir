@@ -677,6 +677,8 @@ class GithubPRReviewBinding:
     candidate_id: str | None = None
     delivery_id: str | None = None
     expires_at: int | None = None
+    ordinary_author: bool = False
+    discovery_complete: bool = False
 
 
 def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
@@ -3102,9 +3104,16 @@ async def run_poller(
         return await enqueue(event, relevance_check=relevance_check)
 
     async def enqueue_recovered(event: AgentEvent) -> bool:
+        items = event.extra.get("items")
+        if (poller.name == "github-activity" and github_pr_review_issuer(poller.resolved_authority())
+                and isinstance(items, list)
+                and any(isinstance(item, dict) and item.get("pr_remediation_review") is True
+                        for item in items)):
+            # A legacy stash can contain a candidate ID, but never its live
+            # authority. The protected pending record owns retries.
+            return True
         accepted = await enqueue_for_delivery(event)
         if accepted:
-            items = event.extra.get("items") if isinstance(event.extra, dict) else None
             if isinstance(items, list):
                 for item in items:
                     if isinstance(item, dict):
@@ -3945,8 +3954,18 @@ async def run_poller(
                     "context_key": f"pr-remediation-retry:{source}", "batch_context": None,
                     "context_omitted": 0, "prompt_omitted": 0, "remediation_retry": source,
                 })
-            for notice in notices:
-                await log_event("pr_remediation_delivery_unsettled", poller=poller.name, operator_visible=True, **notice)
+            for source, notice in notices:
+                try:
+                    await asyncio.to_thread(
+                        get_logger().log_durable_sync, "pr_remediation_delivery_gave_up",
+                        poller=poller.name, operator_visible=True, **notice,
+                    )
+                    await asyncio.to_thread(
+                        pr_review_backend.acknowledge_remediation_notice,
+                        Path(env["MIMIR_HOME"]), source, notice["delivery"],
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
 
     # Phase 2: first-arrival-ordered context groups, each chunked into
     # batches of up to ``poller.batch_size``. The original context is the
@@ -4066,6 +4085,10 @@ async def run_poller(
         review_bindings: list[GithubPRReviewBinding] = []
         review_presentations: list[str] = []
         review_refused = False
+        remediation_batch = False
+        protected_delivery = False
+        duplicate_delivery = False
+        complete_discovery = False
         remediation_receipt = None
         retry_source = batch[0].get("remediation_retry") if len(batch) == 1 else None
         for item in batch:
@@ -4144,14 +4167,18 @@ async def run_poller(
                     item_extras["author_is_trusted"] = trusted is True
                 recipient = env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
                 if pr_review_backend is not None and github_pr_review_candidate(item_extras):
+                    remediation_batch = True
                     verified = None
                     if trusted is True:
-                        verified = await run_in_pool(
-                            _ATTESTATION_POOL, attest_in_fire,
-                            pr_review_backend.bind_remediation_review,
-                            Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
-                            env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
-                        )
+                        try:
+                            verified = await run_in_pool(
+                                _ATTESTATION_POOL, attest_in_fire,
+                                pr_review_backend.bind_remediation_review,
+                                Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
+                                env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
+                            )
+                        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                            await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
                     # Keep transport receipts, but do not forward subprocess
                     # prose, context, or presentation fields for this route.
                     safe_item = {key: item_extras[key] for key in (
@@ -4164,6 +4191,7 @@ async def run_poller(
                     item_extras.update(safe_item, pr_remediation_review=True)
                     if verified is not None:
                         binding, presentation = verified
+                        complete_discovery = len(batch) == 1 and binding.discovery_complete
                         reservation = None
                         if len(batch) == 1 and binding.candidate_id is not None:
                             try:
@@ -4172,10 +4200,13 @@ async def run_poller(
                                 )
                             except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                                 await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
-                        if reservation is None:
+                        if reservation is not None:
+                            expires_at, remediation_receipt = reservation
+                            protected_delivery = True
+                            duplicate_delivery = remediation_receipt is None
+                        if remediation_receipt is None:
                             binding = dataclasses.replace(binding, candidate_id=None)
                         else:
-                            expires_at, remediation_receipt = reservation
                             binding = dataclasses.replace(binding, expires_at=expires_at)
                             item["producer_delivery_key"] = item_extras.get("delivery_key")
                             item_extras["delivery_key"] = remediation_receipt[1]
@@ -4220,7 +4251,30 @@ async def run_poller(
             ))
         if retry_source is not None and remediation_receipt is None:
             # Protected pending records contain hints, not replay authority.
-            # Never deliver without re-establishing the original exact scope.
+            # Retire only if the provider conclusively invalidates that key.
+            try:
+                await run_in_pool(
+                    _ATTESTATION_POOL, attest_in_fire, pr_review_backend.settle_stale_remediation_retry,
+                    Path(env["MIMIR_HOME"]), retry_source, env.get("GITHUB_TOKEN", ""),
+                )
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+            continue
+
+        async def acknowledge_producer() -> None:
+            for item in batch:
+                extras = item["extras"]
+                await asyncio.to_thread(
+                    _write_delivery_receipt, persist_dir,
+                    item.get("producer_delivery_key", extras.get("delivery_key")),
+                )
+                hint_key = extras.get("triage_hint_key")
+                if ((protected_delivery or complete_discovery) and isinstance(hint_key, str)
+                        and re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", hint_key)):
+                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, hint_key)
+
+        if duplicate_delivery:
+            await acknowledge_producer()
             continue
         event = AgentEvent(
             trigger="poller",
@@ -4255,9 +4309,10 @@ async def run_poller(
         if attestation_deferred:
             # Hold the entire batch, including mixed batches. No receipt or
             # delivery/turn attempt is consumed until live re-attestation works.
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             continue
         # Stash the plain event here, not this live server carrier. Recovery
         # replays cannot consume the carrier even on a different enqueue path.
@@ -4267,9 +4322,10 @@ async def run_poller(
         try:
             accepted = await enqueue_for_delivery(delivery_event)
         except Exception as exc:  # noqa: BLE001
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             await log_event(
                 "poller_enqueue_error",
                 poller=poller.name,
@@ -4279,23 +4335,8 @@ async def run_poller(
             continue
         if accepted:
             event_count += 1
-            # Best-effort durable handoff: every accepted poller event is
-            # stashed so an unclean restart cannot erase the in-memory turn.
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at,
-            )
-            for item in batch:
-                await asyncio.to_thread(
-                    _write_delivery_receipt,
-                    persist_dir,
-                    item["extras"].get("delivery_key"),
-                )
-                if item.get("producer_delivery_key") is not None:
-                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, item["producer_delivery_key"])
-                hint_key = item["extras"].get("triage_hint_key")
-                if (pr_review_backend is not None and isinstance(hint_key, str)
-                        and re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", hint_key)):
-                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, hint_key)
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
             if remediation_receipt is not None:
                 try:
                     await asyncio.to_thread(
@@ -4304,11 +4345,15 @@ async def run_poller(
                     )
                 except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                     await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                    continue
+            if not remediation_batch or protected_delivery or complete_discovery:
+                await acknowledge_producer()
         else:
             rejected_count += 1
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             # Back-pressure observability: when the dispatcher refuses
             # an event (queue cap hit, channel saturated, etc.) record
             # it so the events_emitted vs events_rejected gap on

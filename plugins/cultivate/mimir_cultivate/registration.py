@@ -48,6 +48,15 @@ class PRRemediationDecision(BaseModel):
         return self
 
 
+class _WorklinkRunArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    issue_id: int | None = None
+    backend: str | None = None
+    pr_remediation: PRRemediationDecision | None = None
+    runtime: ToolRuntime[AuthContext] = None
+
+
 def _submit_pr_remediation(home: Path, context: AuthContext, decision: PRRemediationDecision) -> str:
     from mimir.access_control import _canonical_repo_binding_resolution
 
@@ -62,33 +71,48 @@ def _submit_pr_remediation(home: Path, context: AuthContext, decision: PRRemedia
             raise ToolException("worklink_run refused: no authorized current-turn PR candidate for the target")
         binding, scope = state.dispatch_binding, state.action_scope
         assert binding is not None and binding.delivery_id is not None and binding.expires_at is not None
-        if decision.decision == "code_change" and binding.event_type == "pr_ci_failure":
+        target = (scope.canonical_root, scope.canonical_origin)
+        if _canonical_repo_binding_resolution(state.repo).binding != target:
+            raise ToolException("worklink_run refused: configured repository identity changed")
+
+        def revalidate_ci(evidence) -> None:
             limit, lease = state.ci_remediation_limit, state.checkout_lease
             if limit is None or lease is None:
                 raise ToolException("worklink_run refused: establish current CI relevance with repo_diff")
             with hold_pr_checkout_lease(lease):
                 RepoGitTools(state, auth_context=context).execute(GitDiff(
                     "base", limit.requested_edit_paths, limit.failing_test, limit.imported_modules, limit.inputs,
-                ))
+                ), remediation_ci=evidence)
             if state.ci_remediation_limit != limit:
                 raise ToolException("worklink_run refused: the CI relevance or scope authorization changed")
+
         order = prepare_pr_remediation_delivery(
             context, state, requested_changes=decision.requested_changes,
-            code_change=decision.decision == "code_change",
+            code_change=decision.decision == "code_change", actionable=decision.decision != "no_job",
+            revalidate_ci=revalidate_ci,
         )
         # Preserve the middleware SPAWN veto and recheck the live turn at the
         # last effect boundary after the provider and lease reads.
         if pr_remediation_dispatch_state(context, decision.candidate_id, home) is not state:
             raise ToolException("worklink_run refused: PR dispatch authority is no longer live")
-        if _canonical_repo_binding_resolution(state.repo).binding != (scope.canonical_root, scope.canonical_origin):
+        if _canonical_repo_binding_resolution(state.repo).binding != target:
             raise ToolException("worklink_run refused: configured repository identity changed")
         submission = hashlib.sha256(json.dumps(
             (scope.scope_id, binding.actor, decision.decision, decision.requested_changes, decision.reason),
         ).encode()).hexdigest()
-        attachment = dict(
-            head_oid=scope.observed_head_sha, source_type=binding.event_type,
-            provider_id=binding.feedback_id, source_version=binding.feedback_version,
-        ) if decision.decision == "attach_only" else None
+        attachment = None
+        if decision.decision == "attach_only":
+            attachment = dict(
+                head_oid=scope.observed_head_sha, source_type=binding.event_type,
+                base_ref=binding.base_ref, base_oid=binding.base_sha, actor=binding.actor,
+                provider_id=binding.feedback_id, source_version=binding.feedback_version or binding.derived_version,
+                source_url=binding.feedback_url,
+            )
+            if binding.handoff is not None:
+                attachment["handoff"] = dict(
+                    kind=binding.handoff.kind, provider_id=binding.handoff.provider_event_id,
+                    version=binding.handoff.version_digest,
+                )
         status = admit_or_attach(
             home, state.repo, state.pr_number, head_repo=scope.head_repo, head_ref=scope.destination_ref,
             delivery_id=binding.delivery_id, expires=binding.expires_at,
@@ -102,7 +126,7 @@ def _submit_pr_remediation(home: Path, context: AuthContext, decision: PRRemedia
     return f"worklink_run PR {state.repo}#{state.pr_number} at {scope.observed_head_sha}: {status}"
 
 
-@tool
+@tool("worklink_run", args_schema=_WorklinkRunArgs)
 async def worklink_run(
     issue_id: int | None = None, backend: str | None = None,
     pr_remediation: PRRemediationDecision | None = None, runtime: ToolRuntime[AuthContext] = None,
@@ -176,6 +200,7 @@ async def worklink_run(
 
 
 worklink_run.handle_tool_error = True
+worklink_run.handle_validation_error = "worklink_run refused: invalid issue/backend or PR triage arguments"
 
 
 @tool

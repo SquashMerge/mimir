@@ -156,7 +156,8 @@ from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
 from mimir_cultivate.forge import (
     ForgeError, GitHubForgeClient, _activity_prose, _direct_handoff, _handoff_prose,
-    _looks_like_change_request,
+    _looks_like_change_request, remediation_blocking_reviews, remediation_check_version,
+    remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
@@ -166,10 +167,12 @@ CURSOR_FILE = STATE_DIR / "cursor.json"
 _TRIAGE_HINTS_FILE = "pr-triage-hints.json"
 _TRIAGE_HINT_LIFETIME = 24 * 60 * 60
 _TRIAGE_HINT_LIMIT = 256
+_TRIAGE_HINT_FILE_BYTES = 512 * 1024
 _persist_triage_hints = False
+_triage_hint_write_failed = False
 _TRIAGE_HINT_FIELDS = (
     "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo", "head_remote",
-    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review",
+    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review", "source_version",
 )
 POLLER_NAME = os.environ.get("POLLER_NAME", "github-activity")
 POLLER_MANIFEST = Path(__file__).resolve().parents[1] / "pollers.json"
@@ -564,20 +567,22 @@ def _delivery_receipt_exists(delivery_key: str) -> bool:
 def _pending_triage_hints() -> dict:
     path = STATE_DIR / _TRIAGE_HINTS_FILE
     try:
-        if path.stat().st_size > 512 * 1024:
-            return {}
+        if path.stat().st_size > _TRIAGE_HINT_FILE_BYTES:
+            raise OSError("PR triage hint file exceeds its size limit")
         records = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    if not isinstance(records, dict):
-        return {}
+    except ValueError as exc:
+        raise OSError("invalid PR triage hint file") from exc
+    if not isinstance(records, dict) or len(records) > _TRIAGE_HINT_LIMIT:
+        raise OSError("invalid PR triage hint queue")
     now = time.time()
     return {
-        key: row for key, row in list(records.items())[:_TRIAGE_HINT_LIMIT]
+        key: row for key, row in records.items()
         if re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", key)
         and isinstance(row, dict) and isinstance(row.get("item"), dict)
         and type(row.get("created")) in {int, float}
-        and now - _TRIAGE_HINT_LIFETIME < row["created"] <= now
+        and row["created"] <= now
         and not _delivery_receipt_exists(key)
     }
 
@@ -594,17 +599,36 @@ def _remember_triage_hint(event: dict) -> str:
     if key not in records:
         if len(records) >= _TRIAGE_HINT_LIMIT:
             raise OSError("too many unacknowledged PR triage hints")
-        records[key] = {"item": item, "created": time.time()}
+        transport = event.get("delivery_key")
+        records[key] = {
+            "item": item, "created": time.time(),
+            "transport": transport if isinstance(transport, str) and len(transport) <= 512 else None,
+        }
+        if len(json.dumps(records, indent=2).encode()) > _TRIAGE_HINT_FILE_BYTES:
+            raise OSError("PR triage hint queue size limit reached")
         _write_state_json(STATE_DIR / _TRIAGE_HINTS_FILE, records)
     return key
 
 
 def _emit_pending_triage_hints() -> None:
-    for key, row in _pending_triage_hints().items():
-        if time.time() - row["created"] < 300:
+    global _triage_hint_write_failed
+    try:
+        records = _pending_triage_hints()
+    except OSError:
+        _triage_hint_write_failed = True
+        _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
+        return
+    for key, row in records.items():
+        age = time.time() - row["created"]
+        if age >= _TRIAGE_HINT_LIFETIME:
+            _emit_signal("pr_remediation_discovery_gave_up", operator_visible=True, delivery_key=key)
+            continue
+        if age < 300:
             continue
         item = {name: row["item"][name] for name in _TRIAGE_HINT_FIELDS if name in row["item"]}
-        print(json.dumps({**item, "delivery_key": key, "prompt": "Revalidate PR triage."}), flush=True)
+        transport = row.get("transport")
+        print(json.dumps({**item, "delivery_key": transport if isinstance(transport, str) else key, "triage_hint_key": key,
+                          "prompt": "Revalidate PR triage."}), flush=True)
 
 
 def _claim_delivery(delivery_key: str, now: datetime) -> bool:
@@ -980,6 +1004,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     can detect "wrote a review, didn't submit" and emit
     ``poller_review_missed_submission`` algedonically.
     """
+    global _triage_hint_write_failed
     event_type = extras.get("event_type")
     if (remediation and event_type in {"pr_ci_failure", "pr_changes_requested_stale",
                                       "pr_mergeability_rebase", "pr_mergeability_conflicting"}
@@ -1074,10 +1099,13 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     if _persist_triage_hints and event.get("pr_remediation_review") is True:
         try:
             hint_key = _remember_triage_hint(event)
+            if _delivery_receipt_exists(hint_key):
+                return True
             event.setdefault("delivery_key", hint_key)
             event["triage_hint_key"] = hint_key
-        except OSError as exc:
-            _eprint(f"Could not persist PR triage hint: {exc}")
+        except OSError:
+            _triage_hint_write_failed = True
+            _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
             return False
     print(json.dumps(event), flush=True)
     return True
@@ -1568,11 +1596,15 @@ def _queue_own_feedback(
         or type(item_id) is not int or item_id < 1
     ):
         return
-    key = f"{kind}:{item_id}"
+    version = remediation_feedback_version(item)
+    legacy_key = f"{kind}:{item_id}"
+    if legacy_key in seen:
+        return
+    key = f"{legacy_key}:{version}"
     entry = pending.setdefault(str(number), {"pr": pr, "feedback": []})
     if key not in seen and all(existing[0] != key for existing in entry["feedback"]):
         entry["feedback"].append((key, text, item.get("html_url", ""),
-                                  (item.get("user") or {}).get("login"), item.get("state")))
+                                  (item.get("user") or {}).get("login"), item.get("state"), version))
 
 
 def _emit_own_feedback(
@@ -1591,7 +1623,7 @@ def _emit_own_feedback(
         if scope_fields["base_sha"] is None:
             continue
         title = f": {pr.get('title', '')}" if scope_fields["pr_author_is_trusted"] is True else ""
-        for key, text, url, author, state in feedback:
+        for key, text, url, author, state, version in feedback:
             kind = key.split(":", 1)[0]
             prompt = (
                 f"Trusted feedback on open PR #{number} on {repo}{title}\n"
@@ -1603,7 +1635,7 @@ def _emit_own_feedback(
                 prompt, remediation=True, event_type=kind, repo=repo, number=number,
                 url=url, author=(pr.get("user") or {}).get("login"), actor=author,
                 **({"state": state} if kind == "pr_review" else {}),
-                pr_state="open", pr_remediation_review=True, **scope_fields,
+                pr_state="open", pr_remediation_review=True, source_version=version, **scope_fields,
             )
             if dispatched is not False:
                 seen.add(key)
@@ -3332,6 +3364,7 @@ def _check_own_changes_requested(
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
             base_sha=base_sha,
+            source_version=remediation_review_version(remediation_blocking_reviews(reviews, me)),
             reviewers=sorted(blocking),
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
@@ -3794,7 +3827,7 @@ def _check_pr_ci_failures(
             or current_entry.get("delivery_key") != old_entry.get("delivery_key")
         ):
             _remove_delivery_artifacts(old_entry.get("delivery_key"))
-    new["_last_checked"] = observed_iso if collection_complete else window_since
+    new["_last_checked"] = observed_iso if collection_complete and not _triage_hint_write_failed else window_since
     return count, new
 
 
@@ -3820,6 +3853,9 @@ def _deliver_pr_ci(
         and (completed := _parse_utc_datetime(check["completed_at"])) is not None
     ), default=None)
     repair = not attention and completed_at is not None and _can_propose_framework_triage(repo, me, pr)
+    generation = remediation_check_version(failures) if repair else None
+    if generation is not None:
+        delivery_key += f":{generation}"
     if not attention and not repair:
         # An external notice must not acknowledge a later remediation, and an
         # earlier remediation receipt must not hide newly unassigned work.
@@ -3884,7 +3920,7 @@ def _deliver_pr_ci(
         event_base_sha = _base_branch_tip(repo, base.get("ref"), token)
         if event_base_sha is None:
             return 0, entry if isinstance(entry, dict) else {}
-    if not _claim_delivery(delivery_key, observed_at):
+    if not repair and not _claim_delivery(delivery_key, observed_at):
         return 0, {
             "head_sha": head_sha,
             "delivery_key": delivery_key,
@@ -3970,6 +4006,7 @@ def _deliver_pr_ci(
             head_ref=head.get("ref"),
             base_ref=base.get("ref"),
             base_sha=event_base_sha,
+            source_version=generation,
             **common,
         ):
             return 0, entry or {}
@@ -4386,6 +4423,9 @@ def _check_own_mergeability(
             remediation=True,
             event_type=event_type,
             behind_by=behind_by,
+            source_version=remediation_mergeability_version(
+                mergeable, behind_by, base_update if reason == "behind_base" else "conflict",
+            ),
             **({"reviewers": reviewers} if reason == "conflicting" else {}),
             **{**scope_fields, **common},
         )
@@ -4545,7 +4585,7 @@ def _seed_state_gitignore() -> None:
 
 
 def main() -> None:
-    global _persist_triage_hints
+    global _persist_triage_hints, _triage_hint_write_failed
     _seed_state_gitignore()
     # Manual and scheduled fires can overlap. Serialize the cursor read,
     # review emission and cursor save so they can't both admit the same head.
@@ -4555,10 +4595,12 @@ def main() -> None:
         except BlockingIOError:
             return
         _persist_triage_hints = True
+        _triage_hint_write_failed = False
         try:
             _poll()
         finally:
             _persist_triage_hints = False
+            _triage_hint_write_failed = False
 
 
 def _poll() -> None:
@@ -4791,8 +4833,10 @@ def _poll() -> None:
             hard_deadline_seconds=TICK_HARD_DEADLINE_SECONDS,
             truncated=dict(budget.truncated),
         )
-    else:
+    elif not _triage_hint_write_failed:
         cursor["last_checked"] = new_cursor_ts
+    else:
+        cursor["last_checked"] = since
     cursor["pr_heads"] = new_pr_heads_all
     cursor.pop("pr_review_requests", None)
     cursor["pr_review_heads"] = review_heads_all

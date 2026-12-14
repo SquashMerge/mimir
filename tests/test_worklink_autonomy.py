@@ -662,6 +662,40 @@ def test_pr_remediation_only_exact_parked_claim_is_free(tmp_path, shared_issue_c
     assert len(tracker.locks) == 1
 
 
+@pytest.mark.parametrize("failure", ["unspawned", "ambiguous", "other_producer"])
+def test_pr_remediation_detach_failure_retires_only_its_unspawned_waiter(
+    tmp_path, monkeypatch, shared_issue_claims, failure,
+):
+    import errno
+
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    tracker, claims, reserve, _, _ = shared_issue_claims
+    producer = _load_poller_module()
+    if failure == "ambiguous":
+        def ambiguous(**_):
+            raise OSError("launch outcome unknown")
+
+        monkeypatch.setattr(producer, "launch_detached_worklink", ambiguous)
+    elif failure == "other_producer":
+        def competing_popen(*_, **__):
+            ownership.register_issue_waiter(tmp_path, 38)
+            raise FileNotFoundError(errno.ENOENT, "executable missing")
+
+        monkeypatch.setattr(producer.subprocess, "Popen", competing_popen)
+    assert not producer._dispatch(
+        item=producer.DispatchItem(38, "leaf"), home=tmp_path, repo=str(tmp_path),
+        state_dir=tmp_path, run_bin=[str(tmp_path / "missing-executable")], active=0, leaf_cap=1, factory_cap=1,
+    )
+    assert ("38" in ownership.read_pr_ledger(tmp_path)["issues"]) == (failure != "unspawned")
+    result = reserve(39)
+    if failure == "unspawned":
+        assert result.claimed and ownership.claim_lock_identity(claims, 39) is not None
+    else:
+        assert not result.claimed and result.reason == "worklink_admission_wait"
+    assert "38" not in tracker.locks
+
+
 def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(tmp_path, monkeypatch, shared_issue_claims):
     from mimir_cultivate.worklink import pr_ownership as ownership
     from mimir_cultivate.worklink.run_state import load_run_state

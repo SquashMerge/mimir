@@ -6416,7 +6416,7 @@ class RepoGitTools:
             "author": scope.pull_request_author or scope.principal,
         })
 
-    def execute(self, operation: GitOperation) -> GitOperationResult:
+    def execute(self, operation: GitOperation, *, remediation_ci=None) -> GitOperationResult:
         """Authorize one typed operation and execute only server-built argv."""
         recovery = self._state.checkout_lease.interrupted_operation if self._state is not None else None
         if recovery is not None:
@@ -6525,7 +6525,9 @@ class RepoGitTools:
                         authorized_by = []
                         authorized_matches = set()
                 related = bool(matched) or allowed_by_operator
-                if self._scope.pinned_review and related:
+                binding = self._state.dispatch_binding if self._state is not None else None
+                if self._scope.pinned_review and related and binding and binding.event_type == "pr_ci_failure":
+                    from .forge import ForgeError, _client, remediation_ci_job
                     from .worklink.compute import PRRemediationCILimit, PRRemediationCIOverride
 
                     override = None
@@ -6543,7 +6545,17 @@ class RepoGitTools:
                         )
                     except (TypeError, ValueError) as exc:
                         raise GitRefusal("invalid_shape", "CI decision exceeds the accepted evidence or path limits") from exc
-                    object.__setattr__(self._state, "ci_remediation_limit", limit)
+                    try:
+                        observed = (remediation_ci if remediation_ci is not None
+                                    else _client(self._scope).remediation_ci_evidence(
+                                        self._scope, expected_version=binding.derived_version,
+                                    ))
+                        job = remediation_ci_job(observed, limit)
+                    except ForgeError:
+                        job = None
+                    related = job is not None
+                    if job is not None:
+                        object.__setattr__(self._state, "ci_remediation_limit", replace(limit, failure_job=job))
                 decision = {
                     "action": "remediate" if related else "report",
                     "edit_allowed": related,
