@@ -133,12 +133,14 @@ def test_poller_orders_current_base_merge_before_repair_items(capsys, remediatio
     prompt = json.loads(capsys.readouterr().out)["prompt"]
     if remediation:
         assert prompt.startswith(
-            "For remediation, start with `repo_checkout`, then `repo_merge` the current verified base"
+            "Before review/CI, start with `repo_checkout`, then `repo_merge` the verified base;"
         )
-        assert prompt.index("before review or CI work") < prompt.index(item)
-        assert "Resolve and commit merge conflicts in this checkout" in prompt
-        assert "changed and conflict-resolved paths at the new HEAD" in prompt
-        assert "PR CI covers clean re-merges" in prompt
+        assert prompt.index("`repo_merge`") < prompt.index(item)
+        assert "commit conflict resolutions" in prompt
+        assert "resolve/commit conflicts, focused `repo_test`" in prompt
+        assert "changed/resolved paths at new HEAD" in prompt
+        assert "retry `repo_push`" in prompt
+        assert "CI covers clean re-merges" in prompt
     else:
         assert "review-only turn" in prompt
         assert "`repo_merge`" not in prompt

@@ -184,15 +184,20 @@ def prepare(environ: dict[str, str], identities: WorklinkIdentities,
             paths: RuntimePaths = RuntimePaths()) -> dict[str, str]:
     from ..contained_execution import heavy_lock_environment
     from .backends.registry import WorklinkConfig
+    from .rust_environment import deployment_rust_homes, disable_rustup_auto_install
 
     # Builder shell tools inherit the daemon's environment.
     heavy_lock = heavy_lock_environment(environ)
     credentials = resolve_daemon_credentials(environ)
     # Only the operator's agent home is a config source, never cwd/a checkout.
     home = Path(environ.get("MIMIR_HOME", "/home/mimir"))
-    profiles = WorklinkConfig.load(home / "worklink.yaml").factory_profiles
+    config = WorklinkConfig.load(home / "worklink.yaml")
+    rust_homes = deployment_rust_homes(
+        config.backend_settings.get("opencode", {}).get("test_env", {}), environ,
+    )
+    disable_rustup_auto_install(rust_homes)
     configuration = daemon_configuration(environ, credentials, model=deployment_model(environ),
-                                         factory_profiles=profiles)
+                                          factory_profiles=config.factory_profiles)
     generation = str(uuid4())
     password = secrets.token_urlsafe(48)
     protect_agent_paths(environ, identities)
@@ -217,7 +222,7 @@ def prepare(environ: dict[str, str], identities: WorklinkIdentities,
                 gid=identities.worklink_gid, mode=0o600)
     atomic_json(paths.snapshot, make_launch_snapshot(credentials, generation).to_dict(),
                 uid=identities.mimir_uid, gid=-1, mode=0o600)
-    return {**daemon_environment(credentials, api_password=password), **heavy_lock}
+    return {**daemon_environment(credentials, api_password=password), **heavy_lock, **rust_homes}
 
 
 def root_start(environ: dict[str, str]) -> None:

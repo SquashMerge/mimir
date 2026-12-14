@@ -25,7 +25,7 @@ from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSp
 from mimir_cultivate.worklink.daemon_client import OpenCodeDaemonClient
 from mimir_cultivate.worklink.daemon_processes import _alive, _process, _signal
 from mimir_cultivate.worklink.daemon_service import read_json
-from mimir_cultivate.worklink.daemon_sessions import SessionController, session_permissions
+from mimir_cultivate.worklink.daemon_sessions import SessionController, session_environment, session_permissions
 from mimir_cultivate.worklink.lease_wait import BuilderLeaseCompute, LeaseRelay
 from tests.worklink_daemon_fixtures import FakeOpenCodeDaemon
 
@@ -1367,6 +1367,41 @@ async def test_worklink_job_controller_quiescence_and_cleanup(tmp_path, monkeypa
             assert (await recovered.observe()).execution_state == "succeeded"
         finally:
             await jobs.session_jobs(controller.path, sid, close=True)
+
+
+async def test_worklink_job_uses_session_rustup_and_cargo_home(tmp_path, monkeypatch, scheduler_key):
+    monkeypatch.setattr(jobs, "local_job_key", lambda environment=None: scheduler_key)
+    monkeypatch.delenv("MIMIR_HEAVY_LOCK_FILE", raising=False)
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    homes = {"RUSTUP_HOME": "/opt/rustup", "CARGO_HOME": "/var/cache/mimir-cargo"}
+    environment = session_environment(homes, home=home, git_settings=(), credentials={})
+    path = tmp_path / "controller.json"
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await SessionController.create(
+            client, path,
+            request=SessionRequest("leaf", {"providerID": "unit", "id": "unit"}, "build",
+                                   (f"{sys.executable} *",)),
+            issue_id=2430, attempt=1, generation="unit", checkout=tmp_path,
+            environment=environment, timeout_s=60,
+        )
+        sid = controller.record.opencode_session_id
+        reference = read_json(jobs.reference_path(path, sid), uid=os.geteuid(), mode=0o600)
+        try:
+            expected = {**homes, "HOME": str(home), "RUSTUP_AUTO_INSTALL": "0"}
+            assert {key: daemon.sessions[sid].environment[key] for key in expected} == expected
+            code = (
+                "import json, os; "
+                f"print(json.dumps({{key: os.environ[key] for key in {list(expected)!r}}}))"
+            )
+            job = await start_job(reference, tmp_path, code, env={
+                "RUSTUP_HOME": "/checkout/rustup", "CARGO_HOME": "/checkout/cargo",
+            })
+            result = await done(reference, job["id"])
+            assert result["exit_code"] == 0, result["log"]
+            assert json.loads(result["log"]) == expected
+        finally:
+            await jobs.session_jobs(path, sid, close=True)
 
 
 @pytest.fixture

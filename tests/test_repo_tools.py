@@ -252,15 +252,19 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
     ("test_timeout", False, "publish"),
     ("test_output_overflow", False, "publish"),
     ("tests_failed_output_overflow", False, "publish"),
-    ("test_output_overflow", True, "hold"),
-    ("tests_failed_output_overflow", True, "hold"),
+    ("test_output_overflow", True, "retry"),
+    ("tests_failed_output_overflow", True, "retry"),
     ("test_snapshot_unavailable", False, "publish"),
+    ("test_suite_unavailable", False, "ci_only"),
     ("test_containment_unavailable", False, "publish"),
-    ("tests_failed", False, "hold"),
-    ("tests_failed", True, "hold"),
-    ("test_timeout", True, "hold"),
-    ("test_snapshot_unavailable", True, "hold"),
-    ("test_containment_unavailable", True, "hold"),
+    ("tests_failed", False, "repair"),
+    ("tests_failed", True, "repair"),
+    ("test_killed", True, "diagnose_signal"),
+    ("test_selector_matched_nothing", True, "correct_selectors"),
+    ("test_timeout", True, "retry"),
+    ("test_snapshot_unavailable", True, "snapshot_retry"),
+    ("test_containment_unavailable", True, "infrastructure_hold"),
+    ("repo_test_lease_helper_missing", True, "restore_lease_helper"),
     ("tests_passed", True, "eligible"),
     ("tests_passed", False, "eligible"),
     ("scope_action_denied", False, "refuse"),
@@ -269,28 +273,33 @@ def test_bounded_subprocess_runner_killpg_guard(monkeypatch, error):
 async def test_remediation_publication_decision_table(monkeypatch, code, scoped, decision):
     from mimir_cultivate import repository as repo_module
 
-    result_codes = {
-        "tests_passed", "tests_failed", "test_timeout",
-        "test_output_overflow", "tests_failed_output_overflow",
+    result_exit_codes = {
+        "tests_passed": 0,
+        "tests_failed": 1,
+        "test_timeout": None,
+        "test_output_overflow": 0,
+        "tests_failed_output_overflow": 1,
+        "test_killed": -signal.SIGKILL,
+        "test_selector_matched_nothing": 5,
     }
+    killed_hint = "Check if memory pressure killed the runner or this repair caused the signal."
 
     async def execute(self, selectors, *, suite):
         assert bool(selectors) is scoped
-        if code not in result_codes:
+        if code not in result_exit_codes:
             raise ProjectTestRefusal(code, "unavailable", execution_started=False)
         return ProjectTestResult(
-            code == "tests_passed", code,
-            None if code == "test_timeout" else (
-                0 if code in {"tests_passed", "test_output_overflow"} else 1
-            ),
+            code == "tests_passed", code, result_exit_codes[code],
             stdout="1 failed, 2 passed\nFAILED tests/test_fix.py::test_fix"
             if code == "tests_failed" else "",
+            signal="SIGKILL" if code == "test_killed" else None,
+            hint=killed_hint if code == "test_killed" else "",
         )
 
-    monkeypatch.setattr(repo_module, "_state", lambda *args: object())
+    monkeypatch.setattr(repo_module, "_state", lambda *args: SimpleNamespace(git_expected_head=None))
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", execute)
     selectors = ("tests/test_fix.py",) if scoped else ()
-    if code not in result_codes:
+    if code not in result_exit_codes:
         with pytest.raises(ToolException) as error:
             await repo_module.repo_test.coroutine("owner/repo", 42, selectors)
         guidance = str(error.value).split("\n", 1)[1]
@@ -301,28 +310,66 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
         assert result["ok"] is (code == "tests_passed")
         guidance = result["remediation_guidance"]
 
-    if decision != "refuse":
-        assert guidance != (
-            "Resolve this refusal; it does not authorize publication or bypass repository policy."
-        )
-
     if decision == "publish":
         assert not guidance.startswith("Hold publication")
-        assert "After scoped tests pass, commit, push" in guidance
+        assert "after scoped tests pass, commit, push" in guidance
         assert "re-request review" in guidance
         assert "did not complete (not failed)" in guidance
         assert "CI is the validation surface" in guidance
         if code in {"test_timeout", "test_output_overflow", "tests_failed_output_overflow"}:
-            assert "the contained runner did not complete the suite; this is not test evidence either way — push and rely on CI" in guidance
-    elif decision == "hold":
-        assert guidance.startswith("Hold publication")
-        if scoped:
-            assert "scoped tests must pass" in guidance
-            assert "push and rely on CI" not in guidance
+            assert "The contained runner did not complete the suite" in guidance
+            assert "If no failure was observed:" in guidance
+    elif decision == "infrastructure_hold":
+        assert guidance.startswith("Hold publication — infrastructure:")
+        assert "The contained test runner is unavailable" in guidance
+        assert "Required focused validation did not complete" in guidance
+        assert "retry when available within the turn's budget" in guidance
+        assert "commit, push" not in guidance
+    elif decision == "restore_lease_helper":
+        assert guidance.startswith("Hold publication — infrastructure: no tests ran")
+        assert "Cite the helper refusal" in guidance
+        assert "the operator must restore the deployment lease helper before retrying" in guidance
+        assert "commit, push" not in guidance
+    elif decision == "snapshot_retry":
+        assert guidance.startswith("The test snapshot is unavailable. Check the bound head and checkout.")
+        assert "Hold as infrastructure only if a runner or environment failure prevents required tests" in guidance
+        assert "cite the snapshot refusal and its cause" in guidance
+        assert "commit, push" not in guidance
+    elif decision in {"retry", "repair"}:
+        assert not guidance.startswith("Hold publication")
+        assert "Without a supported class, keep diagnosing and fixing" in guidance
+        if decision == "retry":
+            assert "The focused run did not complete. Diagnose what interrupted it and re-run it" in guidance
         else:
-            assert "completed failing full-suite run with counts observed and failed_tests non-empty" in guidance
+            assert (
+                "If your changed code or tests caused the failure, fix it, re-run the same focused tests, "
+                "and continue to authorized publication once the required tests pass"
+            ) in guidance
+            assert (
+                "Hold only with a class and evidence: unrelated pre-existing (show the same failure on the "
+                "unmodified base SHA with comparable setup and why it is unrelated to the repair)"
+            ) in guidance
+            assert "requirement conflict (name the conflicting requirements and the decision needed)" in guidance
+            assert "retain the repair and report unfinished work: the retained commit or draft" in guidance
+            if not scoped:
+                assert "Resolve observed full-suite test failures before pushing" in guidance
+    elif decision == "diagnose_signal":
+        assert guidance.startswith(killed_hint)
+        assert (
+            "If your changed code or tests caused the failure, fix it, re-run the same focused tests, "
+            "and continue to authorized publication once the required tests pass"
+        ) in guidance
+    elif decision == "correct_selectors":
+        assert guidance == "No tests matched. Correct the selectors and re-run the focused tests."
+    elif decision == "ci_only":
+        assert guidance.startswith("Not run locally (no suite). For ordinary PR remediation")
+        assert "if this is the only gap, all configured tests run passed, and publication guards hold" in guidance
+        assert "Post the returned publication_comment with pr_comment" in guidance
+        assert "Wait for green hosted CI at that head before marking ready or re-requesting review" in guidance
     elif decision == "eligible":
-        assert "Scoped tests must pass before pushing" in guidance
+        assert "Configured scoped tests must pass before pushing" in guidance
+        assert "A completed failing run blocks publication until resolved" in guidance
+        assert "post the returned publication_comment with pr_comment" in guidance
     else:
         assert "does not authorize publication" in guidance
         assert "commit, push" not in guidance
@@ -4240,6 +4287,7 @@ async def test_project_suite_selection_and_snapshot_argv(
     (None, ("test_example.py", "tracked.txt"), False),
     (None, ("tracked.txt",), False),
     ("unknown", (), False),
+    ("not a lane", (), False),
     (None, ("test_example.py",), True),
 ])
 async def test_project_suite_selection_refuses_without_execution(
@@ -4263,7 +4311,9 @@ async def test_project_suite_selection_refuses_without_execution(
 
     with pytest.raises(ProjectTestRefusal) as error:
         await RepoProjectTests(state, checkout_factory=forbidden).execute(selectors, suite=suite)
-    assert error.value.code == "test_suite_selection_refused"
+    assert error.value.code == (
+        "test_suite_unavailable" if suite == "unknown" else "test_suite_selection_refused"
+    )
     assert "python, frontend" in str(error.value)
 
 
