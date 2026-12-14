@@ -46,9 +46,10 @@ REQUIRED_CHECKS = (
     "pytest (3.11)",
     "pytest (3.12)",
     "pytest (3.13)",
-    "pytest-macos (3.11)",
-    "pytest-macos (3.12)",
-    "pytest-macos (3.13)",
+    # pytest-macos (3.x) is dispatch-only since 2026-12-14: hosted macOS minutes
+    # are not paid for, so on push it is skipped, and a skipped required check
+    # would make this gate report "unavailable" forever. The macOS gate is the
+    # operator's local mirror (commit status "pytest-macos (local mirror)").
     "pytest-worker-uid",
     "pytest-enforced",
     "pytest-fresh-resolve",

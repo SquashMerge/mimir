@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -153,3 +154,20 @@ def test_macos_installs_and_probes_timeout_before_tests(tmp_path: Path, probe_st
 def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -> None:
     with pytest.raises(AssertionError):
         _assert_matrix_matches(requires_python, versions)
+
+
+def test_hosted_macos_job_is_dispatch_only_and_not_a_verify_gate() -> None:
+    """Hosted macOS is unpaid: it must not run on PRs, pushes or the merge queue.
+
+    A job-level ``if`` makes GitHub report it as skipped there, which satisfies
+    branch protection, while ``scripts/ci_verify.sh`` must not wait on it (it
+    treats a skipped required check as inconclusive and would never finish).
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
+    assert workflow["jobs"]["pytest-macos"]["if"] == "github.event_name == 'workflow_dispatch'"
+    verify = (ROOT / "scripts/ci_verify.sh").read_text()
+    block = verify.split("REQUIRED_CHECKS = (", 1)[1].split("\n)\n", 1)[0]
+    required = re.findall(r'^\s*"([^"]+)",\s*$', block, re.MULTILINE)
+    assert "pytest (3.13)" in required and "worklink-image-identity" in required
+    assert not [name for name in required if name.startswith("pytest-macos")]
+
