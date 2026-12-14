@@ -845,13 +845,13 @@ jobs:
     # ``pytest (3.11)`` and ``pytest (3.12)`` check names remain unchanged.
     #
     # Hosted macOS runs only on manual dispatch (2026-12-14). Hosted macOS minutes
-    # are not paid for, so these jobs queued indefinitely and blocked every PR. On
-    # pull_request, push and merge_group the job is skipped, and a skipped job
-    # satisfies the required ``pytest-macos (3.x)`` checks. The macOS gate is the
-    # operator's local mirror of this job on the shared heavy-run lease (Python
-    # 3.13, core suite plus per-skill tests). It reports as the commit status
-    # ``pytest-macos (local mirror)`` on the exact tested head. That status is
-    # deliberately not a required check: merge-group commits never receive it.
+    # are not paid for, so these jobs queued indefinitely and blocked every PR.
+    # Elsewhere this job is skipped, and GitHub reports it as one unexpanded
+    # ``pytest-macos`` check. The required ``pytest-macos (3.11)``, ``(3.12)`` and
+    # ``(3.13)`` contexts are commit statuses posted by the operator's local mirror
+    # of this job (core suite plus per-skill tests per Python version, on the
+    # shared heavy-run lease) on the exact tested head, so branch protection still
+    # enforces macOS. Merge-group commits need the same statuses.
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     # 35, not 25: a slow hosted macOS runner took 22m for the core suite on

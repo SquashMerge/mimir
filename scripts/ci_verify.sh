@@ -46,10 +46,11 @@ REQUIRED_CHECKS = (
     "pytest (3.11)",
     "pytest (3.12)",
     "pytest (3.13)",
-    # pytest-macos (3.x) is dispatch-only since 2026-12-14: hosted macOS minutes
-    # are not paid for, so on push it is skipped, and a skipped required check
-    # would make this gate report "unavailable" forever. The macOS gate is the
-    # operator's local mirror (commit status "pytest-macos (local mirror)").
+    # pytest-macos (3.x) is not awaited here since 2026-12-14. Hosted macOS is
+    # dispatch-only (unpaid minutes), and the required contexts are now commit
+    # statuses from the operator's local mirror, which this check-run reader
+    # does not see and which pre-PR verify pushes do not get. Branch protection
+    # still requires them on the PR into main.
     "pytest-worker-uid",
     "pytest-enforced",
     "pytest-fresh-resolve",
