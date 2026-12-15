@@ -1041,11 +1041,21 @@ def reconcile_run_states(
                     path=str(path),
                     reason="unparseable run state",
                 )
+    settled_leaves = (
+        _protected_leaf_settlement_ids(home, event_logger)
+        if any(state.handle_substrate == "controller" for state in known_paths.values())
+        else set()
+    )
     for state in known_paths.values():
         if (state.opencode_session_id is not None or state.compute_name != "local_subprocess" or process_is_alive(state)
-                or state.handle_substrate == "controller" and state.phase == "ci_wait"):
+                or state.handle_substrate == "controller" and state.phase == "ci_wait"
+                or state.handle_substrate == "controller"
+                and (settled_leaves is None or state.issue_id in settled_leaves)):
             # Correlated gates and CI waiters need session-aware terminal
             # evidence/routing, not the historical process-only orphan reaper.
+            # So does a published leaf whose protected terminal settlement is
+            # still pending: CI recovery replays it from the ledger and retires
+            # this pointer. Releasing and relabelling it here would demote the PR.
             alive.append(state)
             continue
         with _claim_mutex(home):
@@ -1319,6 +1329,27 @@ def _emit_orphan_reconcile_failed(
         error=(result.stderr or result.stdout).strip()[:500],
         state_retained=True,
     )
+
+
+def _protected_leaf_settlement_ids(
+    home: Path, event_logger: EventLogger | None,
+) -> set[int] | None:
+    """Issues whose published leaf CI recovery owns, or ``None`` if unknown.
+
+    An unreadable protected ledger cannot prove that a controller publication
+    pointer is unowned, so the caller must keep such pointers.
+    """
+    from .pr_ownership import bound_leaf_settlements
+
+    try:
+        return set(bound_leaf_settlements(home))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        _emit_reconcile_event(
+            event_logger,
+            "worklink_run_state_reconcile_failed",
+            reason=f"protected leaf settlements unavailable: {exc}",
+        )
+        return None
 
 
 def _emit_reconcile_event(

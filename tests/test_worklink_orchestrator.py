@@ -4413,6 +4413,62 @@ def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_pa
     _reset_logger_for_tests()
 
 
+@pytest.mark.parametrize("ledger", ["readable", "unreadable"])
+def test_startup_orphan_reconcile_keeps_publication_pointer_it_cannot_prove_unowned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: str,
+) -> None:
+    """Only a pending protected settlement, or an unreadable ledger, exempts a pointer.
+
+    Dead worker pointers stay the process-only reaper's to retire, and so does a
+    dead controller publication pointer that the readable ledger shows no
+    settlement for (e.g. a crashed, never-bound publication).
+    """
+    from mimir_cultivate.worklink import control, pr_ownership
+
+    def pointer(issue_id: int, substrate: str) -> WorklinkRunState:
+        return WorklinkRunState(
+            issue_id=issue_id, attempt=1, backend="fake", compute_name="local_subprocess",
+            handle_substrate=substrate, handle_identifier="999999", branch=f"issue/{issue_id}-a1",
+            base_ref="main", local_base="main", repo=str(tmp_path / "repo"), repo_url="",
+            test_command=None, started_at="2026-01-01T00:00:00+00:00",
+            phase="claiming" if substrate == "controller" else "spawned",
+        )
+
+    publication, worker = pointer(441, "controller"), pointer(442, "local_subprocess")
+    save_run_state(tmp_path, publication)
+    save_run_state(tmp_path, worker)
+    if ledger == "unreadable":
+        def unreadable(home: Path) -> dict:
+            raise pr_ownership.PRControlError("invalid PR control ledger")
+
+        monkeypatch.setattr(pr_ownership, "bound_leaf_settlements", unreadable)
+    monkeypatch.setattr(control, "process_is_alive", lambda state: False)
+    calls: list[list[str]] = []
+    events: list[tuple[str, dict]] = []
+
+    def run(args):
+        calls.append(list(args))
+        return cp(args, stdout=json.dumps({"labels": []}))
+
+    remaining = control.reconcile_run_states(
+        tmp_path, runner=run, git_runner=run,
+        event_logger=lambda event, **payload: events.append((event, payload)),
+    )
+    assert load_run_state(tmp_path, 442) is None
+    assert ["chainlink", "locks", "release", "442"] in calls
+    if ledger == "unreadable":
+        assert remaining == [publication]
+        assert load_run_state(tmp_path, 441) == publication
+        assert not any(call[:1] == ["chainlink"] and call[3:4] == ["441"] for call in calls)
+        assert ("worklink_run_state_reconcile_failed", {
+            "reason": "protected leaf settlements unavailable: invalid PR control ledger",
+        }) in events
+    else:
+        assert remaining == []
+        assert load_run_state(tmp_path, 441) is None
+        assert ["chainlink", "locks", "release", "441"] in calls
+
+
 def test_confirmed_autonomous_release_triggers_ready_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
