@@ -433,7 +433,10 @@ without a configured lease too; a wrapper invoked inside an already-held lease
 executes directly to avoid a nested lease.
 
 Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
-seconds, run seconds (including any cap grace), and whether the cap fired. A
+seconds, run seconds (including any cap grace), whether the cap fired, and for
+attribution the participant's `MIMIR_HEAVY_LABEL` (`label`, when set) and a short
+command summary (`cmd`: the first four words, with `KEY=VALUE` words dropped and
+paths reduced to their final component, sanitised like the label). A
 job that never started has a null run duration and is excluded from the report's
 percentiles and cap rate. Review the first week before raising the small slot
 count:

@@ -51,6 +51,7 @@ import errno
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -370,9 +371,26 @@ def _owner_label() -> str | None:
     The value may come from CI, so it is reduced to a safe character set and capped;
     it never influences ordering, staleness or ownership.
     """
-    raw = os.environ.get("MIMIR_HEAVY_LABEL", "")
-    label = "".join(ch if ch in _LABEL_SAFE else "?" for ch in raw)[:_LABEL_MAX].strip()
-    return label or None
+    return _display(os.environ.get("MIMIR_HEAVY_LABEL", ""))
+
+
+def _display(raw: str) -> str | None:
+    text = "".join(ch if ch in _LABEL_SAFE else "?" for ch in raw)[:_LABEL_MAX].strip()
+    return text or None
+
+
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _command_summary(command: list[str]) -> str | None:
+    """What ran, for the metrics log: enough to attribute a cap kill, never env values.
+
+    The metrics file is shared and world-readable, so ``KEY=VALUE`` words (``env``
+    assignments may carry credentials) are dropped, paths are reduced to their final
+    component, and only the first four remaining words are kept, sanitised as labels are.
+    """
+    words = [os.path.basename(w.rstrip("/")) or w for w in command if not _ASSIGNMENT.match(w)]
+    return _display(" ".join(words[:4]))
 
 
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
@@ -718,10 +736,15 @@ def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> Non
 
 
 def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
-                    cap_killed: bool) -> None:
+                    cap_killed: bool, command: list[str]) -> None:
     path = base + ".metrics"
-    line = (json.dumps({"time": time.time(), "tier": tier, "wait_s": wait_s,
-                        "run_s": run_s, "cap_killed": cap_killed}) + "\n").encode()
+    record = {"time": time.time(), "tier": tier, "wait_s": wait_s,
+              "run_s": run_s, "cap_killed": cap_killed}
+    # Display-only attribution so a slow or cap-killed job can be traced to its owner.
+    for key, value in (("label", _owner_label()), ("cmd", _command_summary(command))):
+        if value is not None:
+            record[key] = value
+    line = (json.dumps(record) + "\n").encode()
     try:
         # Participants may use different uids and restrictive umasks. One
         # append write per record keeps concurrent writers from interleaving.
@@ -892,7 +915,7 @@ def run(command: list[str]) -> int:
         if base:
             wait_s = (acquired if acquired is not None else finished) - queued
             run_s = finished - started if child is not None else None
-            _append_metrics(base, tier, wait_s, run_s, cap_killed)
+            _append_metrics(base, tier, wait_s, run_s, cap_killed, command)
         if cap_killed:
             print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
                   "a killed cargo/nextest run may leave the target dir inconsistent: "

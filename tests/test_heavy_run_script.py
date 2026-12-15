@@ -1559,6 +1559,7 @@ def test_small_cap_terms_then_kills_group_but_leaves_identical_command_alive(
         assert not _slot(tmp_path, "small.lease").exists()
         record = json.loads(_slot(tmp_path, "metrics").read_text())
         assert record["cap_killed"] is True
+        assert record["cmd"].startswith(os.path.basename(sys.executable))  # attributable
         assert record["run_s"] >= 1.8  # The full grace is measured after the cap.
     finally:
         unrelated.kill()
@@ -1768,3 +1769,19 @@ def test_owner_label_is_sanitised_display_metadata(tmp_path: Path, start, raw: s
     assert owner["role"] and owner["token"]  # the label adds a key; it replaces nothing
     release.touch()
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_metrics_attribute_each_job_without_env_values(tmp_path: Path, start) -> None:
+    """A cap kill or long wait must be traceable to its owner, never leaking env values."""
+    child = start("/usr/bin/env", "API_TOKEN=s3cr3t-value", "/usr/bin/true", "--lane", "lint", "extra",
+                  MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_LABEL="gh:SquashMerge/trellis lint #7")
+    _, err = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert child.returncode == 0, err
+    child = start("true", MIMIR_HEAVY_TIER="small")
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    text = _slot(tmp_path, "metrics").read_text()
+    assert "s3cr3t" not in text and "API_TOKEN" not in text
+    labelled, plain = [json.loads(line) for line in text.splitlines()]
+    assert labelled["label"] == "gh:SquashMerge/trellis lint #7"
+    assert labelled["cmd"] == "env true --lane lint"  # paths reduced, four words kept
+    assert "label" not in plain and plain["cmd"] == "true"
