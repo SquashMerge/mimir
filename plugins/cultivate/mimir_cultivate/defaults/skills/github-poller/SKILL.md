@@ -321,8 +321,10 @@ For each repo in `GITHUB_REPOS`:
   discovery is intentionally bounded to the 100 most recently updated PRs; a
   newly completed check normally refreshes the affected PR into that window.
   Derived CI, stale review and mergeability turns require the bot's own open
-  same-repository PR at the exact live head. For other PRs, defer to genuine
-  feedback rather than treating these notifications as a handoff.
+  same-repository PR at the exact live head. Mergeability turns also cover a
+  same-repository PR Worklink recorded publishing under the configured
+  `MIMIR_FACTORY_PUBLISHING_IDENTITY`, so it can be kept current. For other PRs,
+  defer to genuine feedback rather than treating these notifications as a handoff.
   Owned CI hints come from the same proof gate the server binds against: every
   run attempt's own record and job inventory. A failure is suppressed as
   cancelled only when its own attempt was cancelled; a later cancelled rerun

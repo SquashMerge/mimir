@@ -4304,6 +4304,43 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
     ) is False
 
 
+@pytest.mark.parametrize("event_type", [
+    "pr_changes_requested_stale", "pr_ci_failure",
+    "pr_mergeability_conflicting", "pr_mergeability_rebase",
+])
+@pytest.mark.parametrize("author", ["factory-publisher", "outsider"])
+def test_github_framework_trigger_trust_admits_publisher_only_for_mergeability(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, author: str,
+) -> None:
+    """Owner ruling 7 (#2379): a factory-published PR stays eligible for mergeability triage."""
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    item = {
+        "event_type": event_type, "repo": "acme/widget", "number": 11,
+        "url": "https://github.com/acme/widget/pull/11", "author": author,
+        "head_repo": "acme/widget", "head_remote": "origin", "head_ref": "worklink/11",
+        "head_sha": "a" * 40, "base_ref": "main", "base_sha": "b" * 40,
+    }
+    live = {
+        "state": "open", "number": 11, "html_url": item["url"], "user": {"login": author},
+        "head": {"ref": "worklink/11", "sha": "a" * 40, "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": "main", "sha": "c" * 40},
+    }
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", lambda endpoint, token: (
+        (200, live) if endpoint == "repos/acme/widget/pulls/11"
+        else (200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}})
+    ))
+
+    def trusted(claim: dict) -> bool | None:
+        return _github_framework_trigger_is_trusted("acme/widget", claim, "server-token", "mimir-bot")
+
+    assert trusted(item) is (author == "factory-publisher" and event_type.startswith("pr_mergeability_"))
+    # The claimed author must still be the live one, and the bot's own claim
+    # cannot stand in for the publisher's PR.
+    assert trusted({**item, "author": "mimir-bot"}) is False
+    monkeypatch.delenv("MIMIR_FACTORY_PUBLISHING_IDENTITY")
+    assert trusted(item) is False
+
+
 @pytest.mark.parametrize("base_attestation", [
     None, (403, {}), (200, []), (200, {}), (200, {"ref": "refs/heads/release/next"}),
     (403, {"ref": "refs/heads/release/next", "object": {"type": "commit", "sha": "b" * 40}}),

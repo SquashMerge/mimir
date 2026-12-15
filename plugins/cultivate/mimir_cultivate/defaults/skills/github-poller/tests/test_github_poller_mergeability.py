@@ -720,29 +720,39 @@ def test_conflict_ineligible_live_author_has_no_resolution_authority(monkeypatch
     assert count == 0 and events == []
 
 
-@pytest.mark.parametrize("author", ["mimir-bot", "worklink-bot"])
-def test_conflict_verified_worklink_publication_requires_bot_author(monkeypatch, tmp_path, events, author):
+@pytest.mark.parametrize("mergeable", [False, True])
+@pytest.mark.parametrize("case", ["bot", "publisher", "unrecorded_publisher", "unconfigured_author"])
+def test_mergeability_keeps_verified_worklink_publication_eligible(
+    monkeypatch, tmp_path, events, mergeable, case,
+):
+    """Owner ruling 7 (#2379): a recorded factory publication stays eligible."""
+    author = "mimir-bot" if case == "bot" else "worklink-bot"
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", author)
-    pr = _pr(mergeable=False)
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY",
+                       "someone-else" if case == "unconfigured_author" else "worklink-bot")
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *args, **kwargs: (True, None))
+    pr = _pr(mergeable=mergeable)
     pr["user"]["login"] = author
-    _record_worklink_publication(tmp_path, pr)
-    _patch_api(monkeypatch, mergeable=False, behind=2,
+    if case != "unrecorded_publisher":
+        _record_worklink_publication(tmp_path, pr)
+    _patch_api(monkeypatch, mergeable=mergeable, behind=2,
                listed_author=author, detail_author=author)
     budget = poller.TickBudget()
     ownership = poller._RemediationOwnership("o/r", "mimir-bot", "tok", budget)
-    # Publication remains usable in ordinary feedback discovery, but is not
-    # authority to synthesize a framework repair turn as a different author.
-    assert ownership.allows(pr)
     count, cursor = poller._check_own_mergeability(
         "o/r", "tok", "mimir-bot", {}, now=NOW, tick_budget=budget, ownership=ownership,
     )
-    if author == "mimir-bot":
-        assert count == 1 and events[0]["author"] == author
-        assert cursor["42"]["reason"] == "conflicting"
+    event_type = "pr_mergeability_rebase" if mergeable else "pr_mergeability_conflicting"
+    if case in {"bot", "publisher"}:
+        [event] = events
+        assert count == 1 and event["event_type"] == event_type and event["remediation"] is True
+        assert event["author"] == author and event["head_remote"] == "origin"
+        assert cursor["42"]["reason"] == ("behind_base" if mergeable else "conflicting")
     else:
+        # Neither an unrecorded PR by the publishing identity nor a recorded
+        # one by any other author is the deployment's publication.
         assert count == 0 and cursor == {} and events == []
-        assert budget.remediation_skipped == {"pr_mergeability_conflicting": 1}
+        assert budget.remediation_skipped == {event_type: 1}
 
 
 def test_conflict_poller_receives_worklink_publication_identity():

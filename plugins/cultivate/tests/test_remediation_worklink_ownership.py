@@ -1750,9 +1750,42 @@ def test_pr_remediation_publish_provider_reads_only_proven_values(monkeypatch):
     assert provider.push_target(order, {"maintainer_can_modify": False}, "a" * 40) is None
     assert provider.handoff_attested(order, "b" * 40) is True
     assert provider.handoff_attested(SimpleNamespace(**{**vars(order), "pr_author": "other"}), "b" * 40) is False
+    # Owner ruling 7 (#2379): a factory-published PR stays attested only while
+    # its author is still the configured publishing identity.
+    published = SimpleNamespace(**{**vars(order), "ownership_basis": "publisher_author", "pr_author": "Publisher"})
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "publisher")
+    assert provider.handoff_attested(published, "b" * 40) is True
+    assert provider.handoff_attested(SimpleNamespace(**{**vars(published), "pr_author": "other"}), "b" * 40) is False
+    assert provider.handoff_attested(SimpleNamespace(**{**vars(published), "pr_author": "mimir-bot"}), "b" * 40) is False
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "someone-else")
+    assert provider.handoff_attested(published, "b" * 40) is False
     # A handed-off PR needs its retained exact-SHA attestation; none is recorded here.
     handed_off = SimpleNamespace(**{**vars(order), "ownership_basis": "trusted_handoff", "handoff": None})
     assert provider.handoff_attested(handed_off, "b" * 40) is None
+
+
+@pytest.mark.parametrize("kind", [
+    "pr_mergeability_rebase", "pr_mergeability_conflicting", "pr_ci_failure", "pr_changes_requested_stale",
+    "pr_review",
+])
+@pytest.mark.parametrize(("author", "head_repo", "owner"), [
+    ("Mimir-Bot", "owner/repo", "bot_author"),
+    ("Factory-Publisher", "owner/repo", "publisher_author"),
+    ("factory-publisher", "fork/repo", None),
+    ("mimir-bot", "fork/repo", None),
+    ("outsider", "owner/repo", None),
+])
+def test_pr_triage_owner_admits_the_publisher_only_for_mergeability(monkeypatch, kind, author, head_repo, owner):
+    """Owner ruling 7 (#2379) widens mergeability triage, not CI or review remediation."""
+    from mimir.pollers import GithubPRHead
+
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    head = GithubPRHead("owner/repo", 7, author, head_repo, "worklink/7", "a" * 40)
+    if owner == "publisher_author" and not kind.startswith("pr_mergeability_"):
+        owner = None
+    assert forge._triage_owner(head, "mimir-bot", kind) == owner
+    monkeypatch.delenv("MIMIR_FACTORY_PUBLISHING_IDENTITY")
+    assert forge._triage_owner(head, "mimir-bot", kind) == (owner if owner == "bot_author" else None)
 
 
 def test_pr_remediation_publish_drain_is_kicked_only_for_live_owners(tmp_path, monkeypatch):

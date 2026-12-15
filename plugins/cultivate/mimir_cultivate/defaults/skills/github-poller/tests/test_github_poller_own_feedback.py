@@ -718,9 +718,9 @@ def _fork_review_controller(monkeypatch, tmp_path, *, cold=None):
             node_id = body["variables"]["id"]
             return 200, {"data": {"node": api.records.get(f"graphql:{node_id}")}}
         if endpoint == f"repos/{REPO}/git/ref/heads/main":
-            return 200, {
-                "ref": "refs/heads/main", "object": {"type": "commit", "sha": pr["base"].get("sha", api.alternate)},
-            }
+            # The PR's recorded base.sha can lag the branch tip; a test may set the tip.
+            tip = getattr(api, "base_tip", None) or pr["base"].get("sha", api.alternate)
+            return 200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}}
         if endpoint.startswith(f"repos/{REPO}/commits/") and "/check-runs?" in endpoint:
             if api.after_checks:
                 api.after_checks()
@@ -1326,6 +1326,106 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
         assert [row["provider_id"] for row in excerpts] == list(range(200, 208))
         assert all(row["source_type"] == "pr_review_comment" and row["truncated"]
                    and len(row["excerpt"].encode()) == 4096 for row in excerpts)
+    with policy_scope(api.policy):
+        repository.cleanup_deferred_pr_checkouts(auth)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+@pytest.mark.parametrize("kind", ["pr_mergeability_rebase", "pr_mergeability_conflicting"])
+@pytest.mark.parametrize("case", ["trusted", "untrusted", "changed"])
+async def test_pr_remediation_factory_published_mergeability_reaches_worklink(
+    fork_review, monkeypatch, capsys, kind, case,
+):
+    """Owner ruling 7 (#2379): keep a factory-published PR current via review-only triage.
+
+    The PR Worklink published under the configured publishing identity takes
+    the bot's own exact-head route end to end: poller hint, server attestation
+    and binding, pinned review scope, and a Worklink order bound to the live
+    base tip. The publisher's collaborator trust is still consulted before the
+    order is admitted, and a stale candidate is settled like the bot's own.
+    """
+    from mimir_cultivate import repository
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    trusted = case != "untrusted"
+    publisher = "factory-publisher"
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", publisher)
+    if trusted:
+        api.collaborators.add(publisher)
+    api.pr["user"]["login"] = publisher
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.pr["mergeable"] = kind != "pr_mergeability_conflicting"
+    api.review_rows = []
+    publication = api.home / "state/worklink/evidence/100-1.json"
+    publication.parent.mkdir(parents=True, exist_ok=True)
+    publication.write_text(json.dumps({"pr_url": PR_URL, "branch": api.pr["head"]["ref"], "head_sha": api.head}))
+    (api.home / "repositories.yaml").write_text(
+        f"repositories:\n  - slug: {REPO}\n    root: {api.source}\n    mode: rw\n"
+        f"    origin: https://github.com/{REPO}.git\n    base_branch: main\n    base_update: always\n",
+    )
+    payloads = {
+        f"repos/{REPO}/pulls?state=open&sort=created&direction=desc&per_page=100": [api.pr],
+        f"repos/{REPO}/pulls/372": api.pr,
+        f"repos/{REPO}/pulls/372/reviews": [],
+        f"repos/{REPO}/git/ref/heads/main": {
+            "ref": "refs/heads/main", "object": {"type": "commit", "sha": api.alternate},
+        },
+        f"repos/{REPO}/compare/{api.alternate}...{api.head}": {"behind_by": 2},
+    }
+    monkeypatch.setattr(poller, "STATE_DIR", api.persist)
+    monkeypatch.setattr(poller, "_gh_api", lambda endpoint, _token, **_: payloads.get(endpoint))
+    monkeypatch.setattr(poller, "_pr_author_trust", lambda *args, **kwargs: (trusted, None))
+    monkeypatch.setattr(poller, "_pr_merge_queue_status", lambda *_: False)
+    count, _ = poller._check_own_mergeability(
+        REPO, "token", BOT, {}, now=datetime.fromtimestamp(api.now, tz=timezone.utc), base_update="always",
+    )
+    assert count == 1
+    [line] = capsys.readouterr().out.splitlines()
+    item = json.loads(line)
+    assert item["event_type"] == kind and item["author"] == publisher
+    assert item["pr_remediation_review"] is True and item["pr_author_is_trusted"] is trusted
+    event, auth = await api.fire(item)
+    assert {label.integrity for label in event.ifc_labels.sources} == {"trusted"}, event.content
+    assert "Review-only triage" in event.content
+    scope = auth.repo_pr_action_scope
+    assert scope.pinned_review and scope.event_type == kind
+    assert scope.pull_request_author == publisher and scope.principal == BOT
+    assert scope.observed_head_sha == api.head and scope.observed_base_sha == api.alternate
+    assert RepoPRAction.WRITE not in scope.allowed_operations
+    assert auth.repo_review_state.dispatch_binding.candidate_id is not None
+    checkout, _ = await _review_tool(api, auth, "repo_checkout", {"repository": REPO, "pull_request": 372})
+    if trusted:
+        assert checkout.status == "success", checkout.content
+    if case == "trusted":
+        # GitHub's recorded base.sha lags the branch; dispatch binds the live tip, as for the bot's PR.
+        api.base_tip, api.pr["base"]["sha"] = api.alternate, "e" * 40
+    elif case == "changed":
+        # A trusted blocking review now owns the PR, so the mergeability candidate is stale.
+        api.review_rows = [dict(_feedback("pr_review", id=102), state="CHANGES_REQUESTED",
+                                submitted_at=api.stamp(api.now + 10), commit_id=api.head, body="")]
+    result, effects = await _dispatch_tool(api, auth, "code_change", requested_changes="Merge the current base")
+    ledger = read_pr_ledger(api.home)
+    if case == "trusted":
+        assert effects and result.status == "success", result.content
+        [delivery] = ledger["deliveries"].values()
+        assert delivery["status"] == "queued"
+        order = delivery["order"]
+        assert order["pr_author"] == publisher and order["ownership_basis"] == "publisher_author"
+        assert (order["head_oid"], order["base_oid"]) == (api.head, api.alternate)
+    else:
+        # An untrusted publisher or a stale candidate: nothing reaches Worklink.
+        assert result.status == "error", result.content
+        assert not ledger["deliveries"] and not ledger["prs"]
+    if case == "changed":
+        api.now += 301
+        await api.fire()
+        ledger = read_pr_ledger(api.home)
+        assert not ledger["prs"]
+        [delivery] = ledger["deliveries"].values()
+        assert delivery["status"] == "refused_stale"
     with policy_scope(api.policy):
         repository.cleanup_deferred_pr_checkouts(auth)
 

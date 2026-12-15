@@ -166,12 +166,20 @@ def _skipped(events):
 @pytest.mark.parametrize("event", [
     "pr_ci_failure", "pr_mergeability_conflicting", "pr_mergeability_rebase", "pr_changes_requested_stale",
 ])
-@pytest.mark.parametrize("owner", ["none", "self", "assigned"])
+@pytest.mark.parametrize("owner", ["none", "self", "assigned", "publisher"])
 def test_pr_remediation_framework_turns_require_same_repo_bot_author(tick, monkeypatch, event, owner):
     if owner == "self":
         tick.pr["user"]["login"] = "bot"
     elif owner == "assigned":
         tick.assignment()
+    elif owner == "publisher":
+        # Owner ruling 7 (#2379): Worklink's recorded publication under the
+        # configured publishing identity stays eligible for mergeability triage.
+        monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "alice")
+        evidence = tick.home / "state/worklink/evidence/100-1.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text(json.dumps({"pr_url": PR_URL, "branch": "feature", "head_sha": "c" * 40}))
+    triaged = owner == "self" or owner == "publisher" and event.startswith("pr_mergeability_")
     if event == "pr_ci_failure":
         tick.red()
     elif event == "pr_mergeability_conflicting":
@@ -181,12 +189,13 @@ def test_pr_remediation_framework_turns_require_same_repo_bot_author(tick, monke
     else:
         tick.feedback("pr_review", "", state="CHANGES_REQUESTED", at=AFTER)
     events = tick.tick(monkeypatch)
-    if owner != "self":
+    if not triaged:
         assert not _turns(events, event)
         assert _skipped(events)[event] == 1
     else:
         [emitted] = [item for item in events if item.get("event_type") == event and "prompt" in item]
         assert emitted["pr_remediation_review"] is True
+        assert emitted["author"] == tick.pr["user"]["login"] and emitted["head_remote"] == "origin"
         assert "exact-head, review-only triage" in emitted["prompt"]
         assert not _skipped(events)
 

@@ -94,7 +94,7 @@ import urllib.request
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from .background_io import run_in_pool
-from .github_identity import same_github_pr_url, same_github_repo, same_github_url
+from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -1054,7 +1054,11 @@ def _github_framework_trigger_is_trusted(
     token: str,
     self_login: str,
 ) -> bool | None:
-    """Attest live remediation input; None means defer, never untrusted delivery."""
+    """Attest live remediation input; None means defer, never untrusted delivery.
+
+    The live author must be the bot itself or, for mergeability triage only,
+    the configured factory publishing identity (owner ruling 7, #2379).
+    """
     if (
         not isinstance(repo, str)
         or not isinstance(extras, dict)
@@ -1119,13 +1123,15 @@ def _github_framework_trigger_is_trusted(
     head = pull_request.get("head")
     base = pull_request.get("base")
     head_repo = head.get("repo") if isinstance(head, dict) else None
+    login = user.get("login") if isinstance(user, dict) else None
     identity_matches = bool(
         pull_request.get("state") == "open"
         and type(pull_request.get("number")) is int
         and pull_request["number"] == number
-        and isinstance(user, dict)
-        and user.get("login") == self_login
-        and extras.get("author") == self_login
+        and isinstance(login, str)
+        and (login == self_login
+             or publisher_triage_author(login, self_login, extras["event_type"]))
+        and extras.get("author") == login
         and isinstance(head, dict)
         and isinstance(head_repo, dict)
         and same_github_repo(head_repo.get("full_name"), repo)
@@ -4170,7 +4176,8 @@ async def run_poller(
                 if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
                     # These contain repository facts computed by the poller, not
                     # third-party prose. Trust still requires a matching live,
-                    # agent-owned PR; active ingest remains recorded below.
+                    # agent-owned (or, for mergeability, factory-published) PR;
+                    # active ingest remains recorded below.
                     trusted = await run_in_pool(
                         _ATTESTATION_POOL,
                         attest_in_fire,

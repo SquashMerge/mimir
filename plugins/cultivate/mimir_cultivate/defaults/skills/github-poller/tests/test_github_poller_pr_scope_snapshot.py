@@ -33,6 +33,7 @@ SELF = "mimir-carreira"
 _REAL_PR_AUTHOR_IS_TRUSTED = poller._pr_author_is_trusted
 _REAL_PR_AUTHOR_TRUST = poller._pr_author_trust
 _REAL_AUTHOR_IS_TRUSTED = poller._github_author_is_trusted
+_REAL_EMIT = poller._emit
 
 
 @pytest.fixture(autouse=True)
@@ -486,9 +487,14 @@ def test_external_ci_attention_carries_verdict_without_granting_scope(
     (True, None), (False, None), (None, "collaborator_timeout"),
 ])
 def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
-    monkeypatch, tmp_path, captured, author, verdict, cause,
+    monkeypatch, tmp_path, capsys, captured, author, verdict, cause,
 ):
-    """The configured publisher is a separate author, not a new admission rule."""
+    """A factory-published PR stays eligible for review-only mergeability triage.
+
+    Owner ruling 7 (#2379): the configured publisher is a separate author whose
+    collaborator trust is consulted, as before #2379, and its PR is kept current
+    through the same exact-head triage payload as the bot's own PR.
+    """
     pr = _full_pr(24, author=author)
     pr["mergeable"] = False
     monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
@@ -517,21 +523,30 @@ def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
     monkeypatch.setattr(poller, "_gh_api", api)
     cache = {}
     budget = poller.TickBudget()
-    count = poller._check_own_mergeability(
+    assert poller._check_own_mergeability(
         REPO, "token", SELF, {}, trust_cache=cache, tick_budget=budget,
-    )[0]
-    if author != SELF:
-        # Since #2379 only the bot's own same-repository PRs are eligible for
-        # exact-head triage; a factory-published PR stays with its Worklink run.
-        assert count == 0
-        assert not [item for item in captured if item.get("event_type") == "pr_mergeability_conflicting"]
-        return
-    assert count == 1
+    )[0] == 1
     event = _only_of(captured, "pr_mergeability_conflicting")
-    trust.assert_not_called()
-    assert "pr_author_is_trusted" not in event
-    assert "pr_author_trust_cause" not in event
-    assert "pr_draft" not in event
+    if author == SELF:
+        trust.assert_not_called()
+        assert "pr_author_is_trusted" not in event
+        assert "pr_author_trust_cause" not in event
+        assert "pr_draft" not in event
+    else:
+        trust.assert_called_once_with(
+            REPO, 24, pr["html_url"], "token", cache, tick_budget=budget,
+        )
+        assert event["pr_author_is_trusted"] is verdict
+        assert event["pr_author_trust_cause"] == cause
+    # Both authors take the exact-head, review-only triage route, never a write turn.
+    payload = {key: value for key, value in event.items() if key not in {"prompt", "remediation"}}
+    capsys.readouterr()
+    assert _REAL_EMIT(event["prompt"], remediation=event["remediation"], **payload) is True
+    [line] = capsys.readouterr().out.splitlines()
+    emitted = json.loads(line)
+    assert emitted["pr_remediation_review"] is True
+    assert emitted["author"] == author and emitted["head_remote"] == "origin"
+    assert "exact-head, review-only triage" in emitted["prompt"]
     # The existing deployment-owned conflict authorization is unchanged.
     scope = _framework_scope_from(event, monkeypatch)
     assert scope is not None

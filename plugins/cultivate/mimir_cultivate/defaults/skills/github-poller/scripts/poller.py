@@ -150,7 +150,7 @@ from mimir.pollers import (
     bounded_github_author_cause, _github_author_diagnostic_sink,
 )
 from mimir.prompt_safety import sanitize_prompt_field
-from mimir.github_identity import own_conflict_pr_author, same_github_pr_url
+from mimir.github_identity import own_conflict_pr_author, publisher_triage_author, same_github_pr_url
 from mimir.poller_recovery import _read_outcomes_since
 from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
@@ -1017,11 +1017,13 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     """
     global _triage_hint_write_failed
     event_type = extras.get("event_type")
+    self_login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN")
     if (remediation and event_type in {"pr_ci_failure", "pr_changes_requested_stale",
                                       "pr_mergeability_rebase", "pr_mergeability_conflicting"}
             and isinstance(extras.get("repo"), str) and isinstance(extras.get("head_repo"), str)
             and extras["repo"].casefold() == extras["head_repo"].casefold()
-            and extras.get("author") == os.environ.get("MIMIR_GITHUB_SELF_LOGIN")
+            and (extras.get("author") == self_login
+                 or publisher_triage_author(extras.get("author"), self_login or "", event_type))
             and extras.get("head_remote") == "origin"):
         extras["pr_remediation_review"] = True
     if remediation and extras.get("pr_remediation_review") is not True:
@@ -1468,7 +1470,16 @@ class _RemediationOwnership:
             counts[event_type] = counts.get(event_type, 0) + 1
 
 
-def _framework_triage_ownership(repo: str, me: str, pr: dict) -> bool | None:
+def _framework_triage_ownership(
+    repo: str, me: str, pr: dict, publications: _RemediationOwnership | None = None,
+) -> bool | None:
+    """Propose exact-head triage for a same-repository PR the deployment owns.
+
+    Only the mergeability reconciler passes ``publications``: owner ruling 7
+    (#2379) keeps a PR that Worklink recorded publishing under the configured
+    factory publishing identity eligible, as before #2379, so it can be kept
+    current. The server independently re-attests the author.
+    """
     head, author = pr.get("head"), pr.get("user")
     head_repo = head.get("repo") if isinstance(head, dict) else None
     name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
@@ -1479,7 +1490,13 @@ def _framework_triage_ownership(repo: str, me: str, pr: dict) -> bool | None:
             or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
             or {".", ".."}.intersection(name.split("/"))):
         return None
-    return name.casefold() == repo.casefold() and login == me
+    if name.casefold() != repo.casefold():
+        return False
+    if login == me:
+        return True
+    number = pr.get("number")
+    # The publication record itself requires the configured publishing identity.
+    return publications is not None and type(number) is int and publications._worklink_published(pr, number)
 
 
 def _feedback_can_remediate(
@@ -4143,7 +4160,7 @@ def _check_own_mergeability(
         # response may authorize work if the PR merges between those requests.
         if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
             continue
-        eligible = _framework_triage_ownership(repo, me, pr)
+        eligible = _framework_triage_ownership(repo, me, pr, ownership)
         if eligible is None:
             if key in prior:
                 new[key] = prior[key]

@@ -2665,7 +2665,7 @@ def settle_stale_remediation_retry(home: Path, source: str, token: str) -> None:
     item = record["item"]
     head = GithubPRHead(item["repo"], item["number"], item["author"], item["head_repo"], item["head_ref"], item["head_sha"])
     kind, base_ref, base_sha = item["event_type"], item["base_ref"], item["base_sha"]
-    owned = head.pr_author.casefold() == record["recipient"].casefold() and head.head_repo == head.repo
+    owned = _triage_owner(head, record["recipient"], kind) is not None
     try:
         actual, live_ref, oid, pr = _observed_dispatch_target(head, token, owned=owned)
         mergeable = _dispatch_mergeability(kind, pr)
@@ -2803,6 +2803,22 @@ def _pr_object(value: Any) -> dict:
 def _handoff_login(value: Any) -> str:
     return (value.casefold() if isinstance(value, str)
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?", value) else "")
+
+
+def _triage_owner(head: GithubPRHead, recipient: str, kind: str) -> str | None:
+    """The ownership basis of a same-repository PR that needs no handoff, if any.
+
+    The bot's own PR qualifies for every framework kind. A PR the configured
+    factory publishing identity opened qualifies only for mergeability triage
+    (owner ruling 7, #2379), so Worklink can keep it current.
+    """
+    from mimir.github_identity import publisher_triage_author
+
+    if head.head_repo != head.repo:
+        return None
+    if head.pr_author.casefold() == recipient.casefold():
+        return "bot_author"
+    return "publisher_author" if publisher_triage_author(head.pr_author, recipient, kind) else None
 
 
 def _pr_timestamp(value: Any) -> float | None:
@@ -3872,7 +3888,7 @@ def bind_remediation_review(
             or head.head_repo != str(item.get("head_repo", head.head_repo)).lower()
             or (kind not in GITHUB_PR_FEEDBACK_TYPES and base_ref != item.get("base_ref"))):
         return None
-    owned = _handoff_login(head.pr_author) == recipient and head.head_repo == repo
+    owned = _triage_owner(head, recipient, kind) is not None
     actor = _handoff_login(author)
     proof = None
     ordinary_author = owned
@@ -4015,7 +4031,7 @@ def bind_remediation_review(
 
 def _confirm_dispatch_target(binding: GithubPRReviewBinding, token: str) -> dict:
     head = binding.head
-    owned = head.pr_author.casefold() == binding.recipient.casefold() and head.head_repo == head.repo
+    owned = _triage_owner(head, binding.recipient, binding.event_type) is not None
     observed, ref, sha, pr = _observed_dispatch_target(head, token, owned=owned)
     if pr["state"] != "open" or observed != head or ref != binding.base_ref:
         raise _StaleRemediationSource(_FRESH_HANDOFF)
@@ -4061,9 +4077,9 @@ def _dispatch_live_review(
     if binding is None or not binding.expires_at or binding.expires_at <= _clock.time():
         raise _StaleRemediationSource(_FRESH_HANDOFF)
     token = getattr(client, "_token", os.environ.get("GITHUB_TOKEN", ""))
-    owned = (binding.head.pr_author.casefold() == binding.recipient.casefold()
-             and binding.head.head_repo == binding.head.repo)
-    basis = "bot_author" if owned else binding.handoff.kind if binding.handoff else None
+    owner = _triage_owner(binding.head, binding.recipient, binding.event_type)
+    owned = owner is not None
+    basis = owner or (binding.handoff.kind if binding.handoff else None)
     pr = _confirm_dispatch_target(binding, token)
     mergeable = _dispatch_mergeability(binding.event_type, pr)
     sources = []
@@ -6309,12 +6325,20 @@ class GitHubPRPublishProvider:
         return frozenset([*contexts, *checks])
 
     def handoff_attested(self, order: Any, sha: str) -> bool | None:
-        """The recorded author-trust input: bot authorship or the exact-SHA handoff."""
+        """The recorded author-trust input: deployment authorship or the exact-SHA handoff."""
+        from mimir.github_identity import own_conflict_pr_author
         from .worklink.pr_ownership import protected_pr_lock
 
-        if order.ownership_basis == "bot_author":
+        if order.ownership_basis in {"bot_author", "publisher_author"}:
             login = self._login()
-            return None if login is None else _handoff_login(order.pr_author) == login
+            if login is None:
+                return None
+            author = _handoff_login(order.pr_author)
+            if order.ownership_basis == "bot_author":
+                return author == login
+            # Only mergeability triage records this basis (owner ruling 7, #2379):
+            # the PR must still be the configured publishing identity's.
+            return author != login and own_conflict_pr_author(author, login)
         if order.handoff is None:
             return None
         head = GithubPRHead(order.repo_slug, order.pr_number, order.pr_author, order.head_repo.lower(),
