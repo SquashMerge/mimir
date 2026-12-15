@@ -3770,9 +3770,15 @@ async def test_pr_remediation_review_disposes_execution_snapshot(
     snapshot_root.mkdir()
     monkeypatch.setattr(contained_checkout, "REPO_TEST_CHECKOUT_ROOT", snapshot_root)
     monkeypatch.setattr(worker_checkout, "_REPO_TEST_CHECKOUT_ROOT", snapshot_root)
-    monkeypatch.setattr(contained_checkout, "get_identities", lambda: WorklinkIdentities(
+    # The worker runs as this test's user. Execution resolves the identities in
+    # both the snapshot and the Git execution context; patch both, so the test
+    # never depends on the host having provisioned `mimir`/`worklink` accounts
+    # (this skill directory does not get tests/'s synthetic-identity fixture).
+    test_identities = WorklinkIdentities(
         mimir_uid=os.getuid(), worklink_uid=os.getuid(), worklink_gid=os.getgid(),
-    ))
+    )
+    monkeypatch.setattr(contained_checkout, "get_identities", lambda: test_identities)
+    monkeypatch.setattr(repository, "get_identities", lambda: test_identities)
 
     if background:
         async def complete(event):
