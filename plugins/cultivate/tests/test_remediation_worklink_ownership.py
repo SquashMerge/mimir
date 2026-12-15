@@ -1358,28 +1358,46 @@ async def test_pr_remediation_publish_merges_a_trusted_moved_head(publish_case, 
     assert case.row()["cas"]["expected"] == case.moved
 
 
+_MOVES = {"rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "unresolved_conflict", "merge_ignored"}
+_DEFERRED = {"unknown_activity", "trust_unknown", "no_destination", "pull_ref_mismatch"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("problem", [
-    "rewritten", "foreign_principal", "unknown_activity", "gate_failed", "edit_limit",
-    "builder_incomplete", "no_destination", "unresolved_conflict",
+    "rewritten", "foreign_principal", "unknown_activity", "trust_unknown", "gate_failed", "edit_limit",
+    "builder_incomplete", "no_change", "evidence_committed", "evidence_tampered", "no_destination",
+    "destination_mismatch", "remote_denied", "unresolved_conflict", "merge_ignored", "closed", "retargeted",
+    "pull_ref_mismatch", "generations_exhausted",
 ])
 async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, monkeypatch, problem):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.checkout import PR_REMEDIATION_EVIDENCE_DIR
     from mimir_cultivate.worklink.compute import PRRemediationCILimit
 
     case = publish_case
-    before = case.provider.head()
 
     def build(work, prepared):
+        if problem == "no_change":
+            return True
         (work / "app.py").write_text("value = 3\n")
+        evidence = work / PR_REMEDIATION_EVIDENCE_DIR
+        if problem in {"evidence_committed", "evidence_tampered"}:
+            evidence.mkdir()
+            (evidence / "leak.txt").write_text("not projected\n")
+        if problem == "evidence_committed":
+            _sh(work, "add", "-f", "--", PR_REMEDIATION_EVIDENCE_DIR)
         _sh(work, "commit", "-qam", "Set value to 3")
-        if problem in {"rewritten", "foreign_principal", "unknown_activity", "unresolved_conflict"}:
+        if problem == "evidence_committed":
+            # Cleanup finds nothing on disk; only the committed tree shows it.
+            (evidence / "leak.txt").unlink()
+            evidence.rmdir()
+        if problem in _MOVES:
             _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
             _sh(case.source, "checkout", "-q", "FETCH_HEAD" if problem != "rewritten" else "HEAD~1")
             (case.source / "app.py").write_text("value = 9\n")
             _sh(case.source, "commit", "-qam", "other change")
             _sh(case.source, "push", "-qf", str(case.origin), f"HEAD:{_HEAD_REF}")
-            if problem == "unresolved_conflict":
-                case.builder.hook = leave_markers
+            case.builder.hook = {"unresolved_conflict": leave_markers, "merge_ignored": ignore_merge}.get(problem)
         return problem != "builder_incomplete"
 
     def leave_markers(work, prepared):
@@ -1388,16 +1406,23 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
         _sh(work, "commit", "-qm", "Commit the conflict as is")
         return True
 
+    def ignore_merge(work, prepared):
+        (work / "notes.txt").write_text("not a merge\n")
+        _sh(work, "commit", "-qam", "Ignore the merge instruction")
+        return True
+
     case.builder.hook = build
+    provider = case.provider
     if problem == "foreign_principal":
-        case.provider.updater = "outsider"
+        provider.updater = "outsider"
     elif problem == "unknown_activity":
-        case.provider.updater = None
+        provider.updater = None
+    elif problem == "trust_unknown":
+        provider.actor_trusted = lambda repo, actor: None
     elif problem == "gate_failed":
         inventory = case.home / "repositories.yaml"
         inventory.write_text(inventory.read_text().replace("git rev-parse HEAD", "git rev-parse --verify HEAD:absent"))
     elif problem == "edit_limit":
-        ledger = ownership.read_pr_ledger(case.home)
         limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
                                      requested_edit_paths=("notes.txt",))
         order = asdict(replace(case.order, ci_limit=limit))
@@ -1405,23 +1430,143 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
             state["deliveries"]["delivery-1"]["order"] = order
             state["prs"][f"{_SLUG}#31"]["order"] = order
     elif problem == "no_destination":
-        case.provider.target = False
+        provider.target = False
+    elif problem == "destination_mismatch":
+        real = provider.push_target
+        provider.push_target = lambda order, live, expected: (
+            replace(real(order, live, expected)[0], head_ref="refs/heads/other"), real(order, live, expected)[1])
+    elif problem == "remote_denied":
+        hook = case.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    elif problem in {"closed", "retargeted", "pull_ref_mismatch"}:
+        real_live = provider.live_pr
+
+        def live_pr(repo, number):
+            live = real_live(repo, number)
+            if problem == "pull_ref_mismatch":
+                _sh(case.origin, "update-ref", f"refs/pull/{number}/head", case.order.base_oid)
+            return {**live, **({"state": "closed"} if problem == "closed" else
+                               {"head_ref": "refs/heads/elsewhere"} if problem == "retargeted" else {})}
+
+        provider.live_pr = live_pr
+    elif problem == "generations_exhausted":
+        monkeypatch.setattr(pr_publish, "MAX_GENERATIONS", 0)
     outcome = await case.drain()
     # Zero CAS: the controller never pushed to the PR branch.
-    assert case.pushes == []
-    if problem not in {"rewritten", "foreign_principal", "unknown_activity", "unresolved_conflict"}:
+    if problem != "remote_denied":
+        assert case.pushes == []
+    if problem not in _MOVES:
         assert case.provider.head() == case.reviewed
     row = case.row()
-    if problem in {"unknown_activity", "no_destination"}:
+    deliveries = ownership.read_pr_ledger(case.home)["deliveries"]
+    if problem in _DEFERRED:
         # Unproven: readmitted to the shared FIFO, not settled.
         assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
-        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
+        assert deliveries["delivery-1"]["status"] == "queued"
     else:
-        code = {"rewritten": "pr_head_rewritten", "unresolved_conflict": "unverified_merge"}.get(problem, problem)
+        code = {"rewritten": "pr_head_rewritten", "unresolved_conflict": "unverified_merge",
+                "merge_ignored": "unverified_merge", "closed": "pr_closed", "retargeted": "pr_branch_changed",
+                "remote_denied": "destination_not_authorized"}.get(problem, problem)
         assert outcome == f"refused:{code}" and row["phase"] == "terminal"
-        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+        assert deliveries["delivery-1"]["status"] == "stale"
         assert any("without publishing" in text for text in case.provider.posted)
-    assert before == case.reviewed
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_ci_limited_order_survives_readmission(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+    from mimir_cultivate.worklink.compute import PRRemediationCILimit
+
+    case = publish_case
+    limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
+                                 requested_edit_paths=("app.py",))
+    order = asdict(replace(case.order, ci_limit=limit))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+    assert await case.drain() == "parked_ci"
+    first = case.provider.head()
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+
+    def repair(work, prepared):
+        # The frozen limit is rebound to this generation's own starting head.
+        assert prepared.spec.pr_remediation_checkout.local_base == first
+        (work / "app.py").write_text("value = 6\n")
+        _sh(work, "commit", "-qam", "repair within the limit")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert _sh(case.origin, "rev-parse", f"{case.provider.head()}^") == first
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_reconciles_a_race_during_the_conditional_update(publish_case):
+    case = publish_case
+    real = case.provider.push_target
+    raced = []
+
+    def push_target(order, live, expected):
+        if not raced:
+            # A trusted collaborator lands a commit between the gate and the CAS.
+            _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+            _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+            (case.source / "notes.txt").write_text("raced\n")
+            _sh(case.source, "commit", "-qam", "race")
+            _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+            raced.append(case.provider.head())
+        return real(order, live, expected)
+
+    case.provider.push_target = push_target
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert len(case.pushes) == 2  # The first CAS lost the race and was not retried blindly.
+    assert raced[0] in _sh(case.origin, "rev-list", "--parents", "-n", "1", published).split()[1:]
+    assert _sh(case.origin, "show", f"{published}:notes.txt") == "raced"
+    assert case.row()["cas"]["expected"] == raced[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", ["missing", "unobserved", "other_command", "skipped"])
+async def test_pr_remediation_publish_requires_a_fresh_observed_gate_result(publish_case, monkeypatch, gap):
+    from mimir_cultivate.worklink import evidence
+
+    case = publish_case
+    real = evidence.observe_evidence
+
+    async def observe(**kwargs):
+        validation = await real(**kwargs)
+        tests = validation.evidence.tests
+        tests = None if gap == "missing" else replace(tests, **{
+            "unobserved": {"observed": False}, "other_command": {"cmd": "true"},
+            "skipped": {"skipped_reason": "not run"},
+        }[gap])
+        return replace(validation, evidence=replace(validation.evidence, tests=tests))
+
+    monkeypatch.setattr(evidence, "observe_evidence", observe)
+    assert await case.drain() == "deferred"
+    assert case.pushes == [] and case.provider.head() == case.reviewed and case.row()["phase"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_comment_is_idempotent_and_proven(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    row = case.row()
+    gen = pr_publish._Generation(case.runtime, f"{_SLUG}#31", row, case.order, case.origin)
+    first = pr_publish._comment(gen, "d" * 40, "report")
+    assert pr_publish._comment(gen, "d" * 40, "report") == first and len(case.provider.posted) == 1
+    case.provider.comments = lambda repo, number: None
+    with pytest.raises(pr_publish.PRPublishDeferred):
+        pr_publish._comment(gen, "e" * 40, "report")
+    case.provider.comments = lambda repo, number: []
+    case.provider.post_comment = lambda repo, number, body: False
+    with pytest.raises(pr_publish.PRPublishDeferred):
+        pr_publish._comment(gen, "e" * 40, "report")
 
 
 @pytest.mark.asyncio
@@ -1469,15 +1614,28 @@ async def test_pr_remediation_publish_live_owner_is_not_recovered(publish_case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ci", ["red", "unattested", "missing_required"])
+@pytest.mark.parametrize("ci", ["red", "red_unattested", "unattested", "missing_required", "moved"])
 async def test_pr_remediation_publish_parked_ci_readmits_only_on_proven_need(publish_case, ci):
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
     assert await case.drain() == "parked_ci"
     published = case.provider.head()
-    if ci == "red":
+    if ci == "moved":
+        # The parked SHA is no longer the PR head: CI for it says nothing now.
+        case.provider.ci = "green"
+        _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+        _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+        (case.source / "notes.txt").write_text("moved while parked\n")
+        _sh(case.source, "commit", "-qam", "moved")
+        _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+        assert case.row()["phase"] == "queued" and case.row()["result"]["published"] == published
+        return
+    if ci.startswith("red"):
         case.provider.ci = "red"
+        if ci == "red_unattested":
+            case.provider.attested = None
     elif ci == "unattested":
         case.provider.ci = "green"
         case.provider.attested = None
@@ -1612,6 +1770,7 @@ def test_pr_remediation_publish_order_round_trips_exactly(publish_case):
     case = publish_case
     data = case.row()["order"]
     assert json.loads(json.dumps(asdict(pr_publish.order_from_ledger(data)))) == data
-    for forged in ({**data, "kind": "leaf"}, {**data, "extra": 1}, {**data, "head_oid": "short"}):
+    for forged in ({**data, "kind": "leaf"}, {**data, "extra": 1}, {**data, "head_oid": "short"},
+                   {**data, "reviews": [{"source_type": "review", "provider_id": 1, "excerpt": "x", "extra": 1}]}):
         with pytest.raises(pr_publish.PRPublishDeferred):
             pr_publish.order_from_ledger(forged)

@@ -134,14 +134,9 @@ def order_from_ledger(data: dict[str, Any]):
                 if limit.get(key) is not None:
                     limit[key] = tuple(limit[key])
             values["ci_limit"] = PRRemediationCILimit(**limit)
-        order = PRRemediationOrder(**values)
+        return PRRemediationOrder(**values)
     except (TypeError, ValueError, KeyError) as exc:
         raise PRPublishDeferred("the admitted order could not be rebuilt") from exc
-    from dataclasses import asdict
-
-    if json.loads(json.dumps(asdict(order))) != json.loads(json.dumps(data)):
-        raise PRPublishDeferred("the admitted order did not round-trip exactly")
-    return order
 
 
 # -- Controller-owned Git ---------------------------------------------------------------------------------
@@ -363,14 +358,21 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None) 
         extra_oids=(merge_oid,) if merge_oid else (),
     )
     try:
-        # The reviewed request is unchanged; only the starting head and the
-        # controller's trusted merge instruction differ between generations.
+        # The reviewed request is unchanged; only the starting head (with the
+        # frozen CI edit limit rebound to it) and the controller's trusted
+        # merge instruction differ between generations.
+        limit = gen.order.ci_limit
+        order = replace(gen.order, head_oid=start,
+                        ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         prepared = prepare_pr_remediation_leaf(
-            replace(gen.order, head_oid=start), checkout, backend=runtime.backend, home=runtime.home,
+            order, checkout, backend=runtime.backend, home=runtime.home,
             timeout_s=runtime.timeout_s, merge_oid=merge_oid,
         )
         complete = await runtime.builder(prepared)
-        cleanup_pr_remediation_evidence(checkout, prepared.projection)
+        try:
+            cleanup_pr_remediation_evidence(checkout, prepared.projection)
+        except RuntimeError as exc:
+            raise PRPublishRefused("evidence_tampered", "the builder altered the projected evidence") from exc
         if not complete:
             raise PRPublishRefused("builder_incomplete", "the builder did not report completion")
         fd = checkout.open()
@@ -450,15 +452,10 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
         candidate_oid=candidate, candidate_tree=tree,
     )
     try:
-        # Exactness is proven before execution: the sealed allocation holds the
-        # candidate tree. Running the gate may refresh its index or add files;
-        # publication uses the mirror's object, never this checkout.
-        checkout.verify()
-        if checkout.tree_oid != tree or checkout.local_base != candidate:
-            raise PRPublishDeferred("the gate checkout does not hold the exact candidate")
+        # The allocator proved the exact candidate tree before any execution.
+        # Running the gate may refresh its index or add files; publication
+        # uses the mirror's object, never this checkout.
         suites = resolve_pr_remediation_suites(gen.order, root=checkout.path)
-        if not any(suite.legs for suite in suites):
-            raise PRPublishRefused("no_configured_suite", "no configured test suite can prove the candidate")
         leased = _git(gen.mirror, "cat-file", "-e", f"{candidate}:scripts/heavy_run.sh", check=False).returncode == 0
         command = gate_command(suites, leased=leased)
         from .compute import WorkSpec
@@ -490,11 +487,9 @@ def _check_edit_limit(gen: _Generation, base: str, candidate: str) -> None:
     limit = gen.order.ci_limit
     if limit is None:
         return
-    if limit.head_oid != gen.order.head_oid:
-        raise PRPublishDeferred("the CI edit limit is not bound to the admitted head")
     allowed = set(limit.requested_edit_paths) | set(limit.matched_paths)
     changed = set(filter(None, _git(gen.mirror, "diff", "--name-only", "--no-renames", base, candidate).stdout.splitlines()))
-    if not changed or not changed <= allowed:
+    if not changed <= allowed:
         raise PRPublishRefused("edit_limit", "the candidate changes paths outside the verified CI edit limit")
 
 
