@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mimir_cultivate.worklink.backends.base import SessionRequest
+from mimir_cultivate.worklink.backends.base import SessionAdmissionError, SessionRequest
 from mimir_cultivate.worklink.daemon_client import DaemonClientError, OpenCodeDaemonClient, ServerEvent
 from mimir_cultivate.worklink.daemon_sessions import ControllerRecord, SessionController, session_environment
 from tests.worklink_daemon_fixtures import FIXTURES, FakeOpenCodeDaemon, SyntheticFault, cleanup_clock, effective_permission
@@ -62,7 +62,7 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     from mimir_cultivate.worklink import daemon_service, daemon_sessions, identities, jobs, lease_wait, worker_exec
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend, _prompt_for_order
     from mimir_cultivate.worklink.compute import (
-        ComputeLaunchError, OpenCodeDaemonComputeBackend, PRRemediationCI, PRRemediationCILimit,
+        OpenCodeDaemonComputeBackend, PRRemediationCI, PRRemediationCILimit,
         PRRemediationOrder, PRRemediationReview, _pr_admission_size, _pr_admission_wire_limit,
         _pr_edit_limit_forms, _pr_remediation_prompt,
         cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf,
@@ -294,8 +294,10 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         monkeypatch.setattr(checkout, "_run_exact_git",
                             lambda *a, **kw: pytest.fail("controller ran Git in the exposed checkout"))
         monkeypatch.setattr(WorkerClient, "_connect", lambda *a: pytest.fail("submitted an invalid checkout"))
-        with pytest.raises(ComputeLaunchError, match="files or Git metadata changed"):
+        with pytest.raises(SessionAdmissionError, match="files or Git metadata changed") as refusal:
             await compute.launch(spec)
+        # A certain, quiescent refusal: nothing reached the worker or the model.
+        assert refusal.value.uncertain is False and refusal.value.quiescent is True
         cleanup_pr_remediation_evidence(lease, prepared.projection)
         assert not reserved.exists()
         return
@@ -306,8 +308,9 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
             manifest.write_text("| different.py\n", encoding="utf-8")
             with monkeypatch.context() as patched:
                 patched.setattr(WorkerClient, "_connect", lambda *a: pytest.fail("submitted a changed edit manifest"))
-                with pytest.raises(ComputeLaunchError, match="PR evidence projection changed"):
+                with pytest.raises(SessionAdmissionError, match="PR evidence projection changed") as refusal:
                     await compute.launch(spec)
+            assert refusal.value.uncertain is False and refusal.value.quiescent is True
         finally:
             manifest.write_bytes(original)
 
