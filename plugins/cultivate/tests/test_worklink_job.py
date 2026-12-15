@@ -257,7 +257,9 @@ def lease_env(tmp_path):
 async def holder(environment):
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",
-        "import sys; sys.stdin.read()", env={**environment, "MIMIR_HEAVY_REPORT_FD": "1"},
+        # The holder occupies the whole machine; the helper's default tier is medium.
+        "import sys; sys.stdin.read()",
+        env={"MIMIR_HEAVY_TIER": "large", **environment, "MIMIR_HEAVY_REPORT_FD": "1"},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     )
     assert await asyncio.wait_for(process.stdout.readline(), 8) == b"queued\n"

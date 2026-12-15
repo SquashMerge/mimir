@@ -301,8 +301,9 @@ for `--heavy-lock-dir` clears both settings; omitting the flags on a rerun
 preserves them. Without a shared directory, no timeout is written. Outside setup,
 an unset timeout is not forwarded, so `heavy_run`'s own default applies.
 The lease has two slots. A command run with `MIMIR_HEAVY_TIER=medium` holds one,
-so two medium commands can share the host; `large` (the default) holds both and
-runs alone. Waiting commands take FIFO tickets and start in best-effort arrival order, so later medium commands cannot starve a large one. A waiter that loses its place gives back any slot it reserved, so a reordering can never wedge the lease. Worklink forwards
+so two medium commands can share the host, and medium is the default (an unset tier,
+including an agent environment that sets none, since 2026-12-15); `large` holds both
+and runs alone, after the small lane drains. Waiting commands take FIFO tickets and start in best-effort arrival order, so later medium commands cannot starve a large one. A waiter that loses its place gives back any slot it reserved, so a reordering can never wedge the lease. Worklink forwards
 a `medium` or `large` tier set in the agent's environment the same way as the
 timeout (anything else fails closed); setup does not write one. Keep anything
 whose timing or footprint is measured on `large`. Set `medium` only once every

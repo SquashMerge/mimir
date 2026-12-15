@@ -161,10 +161,15 @@ async def test_gate_missing_packaged_helper_fails_before_enqueue(tmp_path, monke
     assert_released(lease)
 
 
+
+def whole_machine(lease):
+    """A holder that occupies both main slots; the helper's default tier is medium."""
+    return {**lease, "MIMIR_HEAVY_TIER": "large"}
+
 @pytest.mark.asyncio
 async def test_gate_queue_wait_longer_than_run_budget_passes(tmp_path, lease):
     compute = ProcessCompute(tmp_path)
-    async with ev._gate_heavy_lease(lease):
+    async with ev._gate_heavy_lease(whole_machine(lease)):
         task = asyncio.create_task(ev._run_compute_gate(
             command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
         ))
@@ -217,6 +222,8 @@ async def test_gate_queued_cancel_and_timeout_leave_no_ticket_or_helper(
         # The controller validates operator values elsewhere; use a short owned
         # deadline here rather than a minute-long regression test.
         lease["MIMIR_HEAVY_LOCK_TIMEOUT"] = "0.3"
+        # The gate under test needs the whole machine, so it queues behind either holder.
+        lease["MIMIR_HEAVY_TIER"] = "large"
         task = asyncio.create_task(ev._run_compute_gate(
             command("print('must not start')"), checkout=tmp_path,
             work_spec=spec(tmp_path, 0.1), compute=compute,
@@ -262,7 +269,7 @@ async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease):
     holder = None
 
     async def contend():
-        async with ev._gate_heavy_lease(lease):
+        async with ev._gate_heavy_lease(whole_machine(lease)):
             holder_entered.set()
             await holder_release.wait()
 
@@ -303,6 +310,20 @@ async def test_gate_two_legs_exclude_second_queue_wait(tmp_path, lease):
         await asyncio.gather(task, return_exceptions=True)
     assert_released(lease)
 
+
+
+@pytest.mark.asyncio
+async def test_gate_without_a_tier_runs_as_medium_beside_a_medium_holder(tmp_path, lease):
+    """Owner decision (2026-12-15): an agent environment that sets no tier is medium."""
+    compute = ProcessCompute(tmp_path)
+    assert "MIMIR_HEAVY_TIER" not in lease
+    async with ev._gate_heavy_lease({**lease, "MIMIR_HEAVY_TIER": "medium"}):
+        result = await asyncio.wait_for(ev._run_compute_gate(
+            command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
+        ), 5)
+        assert result.exit_code == 0 and result.stdout == "ran\n"
+        assert result.lease_wait_s < 0.3  # took the second slot instead of queueing
+    assert_released(lease)
 
 @pytest.mark.asyncio
 async def test_gate_two_legs_share_one_run_budget(tmp_path, lease):
@@ -405,7 +426,7 @@ async def test_gate_queued_helper_publishes_stoppable_identity(tmp_path, lease, 
         if stop == "persistence-failure":
             raise RuntimeError("cannot persist")
 
-    async with ev._gate_heavy_lease(lease):
+    async with ev._gate_heavy_lease(whole_machine(lease)):
         task = asyncio.create_task(ev._run_compute_gate(
             command("print('must not run')"), checkout=tmp_path,
             work_spec=spec(tmp_path), compute=compute, on_launch=launched,
@@ -528,14 +549,14 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
     leave = asyncio.Event()
 
     async def participant():
-        async with ev._gate_heavy_lease(lease):
+        async with ev._gate_heavy_lease(whole_machine(lease)):
             entered.set()
             await leave.wait()
 
     task = canceller = None
     async with AsyncExitStack() as holders:
         if queued_helper:
-            await holders.enter_async_context(ev._gate_heavy_lease(lease))
+            await holders.enter_async_context(ev._gate_heavy_lease(whole_machine(lease)))
         monkeypatch.setattr(ev.asyncio, "create_subprocess_exec", spawn)
         monkeypatch.setattr(ev.os, "killpg", observed_signal)
         task = asyncio.create_task(participant())
@@ -593,7 +614,7 @@ async def test_gate_term_ignoring_helper_is_killed_and_stale_state_reclaimed(
     # A fresh real participant must reclaim the frozen generation/ticket,
     # not merely observe that the killed PID disappeared.
     async with asyncio.timeout(5):
-        async with ev._gate_heavy_lease(lease):
+        async with ev._gate_heavy_lease(whole_machine(lease)):
             pass
     assert_released(lease)
 
@@ -624,7 +645,7 @@ async def test_gate_post_kill_reap_is_bounded(tmp_path, monkeypatch, lease):
     monkeypatch.setattr(ev, "_GATE_LEASE_KILL_GRACE_S", 0.01)
     async with asyncio.timeout(1):
         with pytest.raises(ev.ComputeLaunchError, match="retirement timed out"):
-            async with ev._gate_heavy_lease(lease):
+            async with ev._gate_heavy_lease(whole_machine(lease)):
                 pass
     assert signals == [signal.SIGTERM, signal.SIGKILL]
 
@@ -647,7 +668,7 @@ async def test_factory_gate_lease_budget_is_retained_in_evidence(tmp_path, monke
     monkeypatch.setattr(worker_client, "factory_checkout_for_path", lambda path: (repo, 2202, 1))
     gate = command("import os; assert os.environ['MIMIR_HEAVY_LOCK_HELD'] == '1'; print('ran')")
     work_spec = replace(spec(repo, 10), backend="feature_factory", execution=OPENCODE_FACTORY)
-    async with ev._gate_heavy_lease(lease):
+    async with ev._gate_heavy_lease(whole_machine(lease)):
         task = asyncio.create_task(ev.observe_evidence(
             issue=2202, attempt=1, backend="feature_factory", branch="branch", checkout=repo,
             started_at=datetime.now(UTC), base_ref="main", backend_status="completed",
