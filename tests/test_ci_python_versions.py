@@ -199,4 +199,12 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 8
     suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
     assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
+    # Concurrent matrix jobs on one host: each has its own evidence/basetemp root and
+    # removes only that root, last, whatever the outcome.
+    assert "${{ matrix.python-version }}" in env["PYTEST_EVIDENCE_DIR_NAME"]
+    assert "${{ github.run_id }}" in env["PYTEST_EVIDENCE_DIR_NAME"]
+    cleanup = job["steps"][-1]
+    assert cleanup["name"] == "Remove pytest evidence directory"
+    assert cleanup["if"].startswith("${{ always()")
+    assert 'rm -rf -- "$PYTEST_EVIDENCE_ROOT"' in cleanup["run"]
 

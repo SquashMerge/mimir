@@ -871,6 +871,9 @@ jobs:
       PYTEST_XDIST_AUTO_NUM_WORKERS: "6"
       # Display-only: lets operators see which project/job holds or waits for the lease.
       MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }} py${{ matrix.python-version }} #${{ github.run_number }}"
+      # Several self-hosted runners on one host run this matrix concurrently, so each
+      # job needs its own pytest basetemp root (the workflow-level name is per run).
+      PYTEST_EVIDENCE_DIR_NAME: mimir-pytest-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-py${{ matrix.python-version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -948,6 +951,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
+
+      - name: Remove pytest evidence directory
+        # Self-hosted runners persist between jobs: each job removes only its own root,
+        # also when cancelled. The runner hook sweeps anything older than a day.
+        if: ${{ always() && env.PYTEST_EVIDENCE_ROOT != '' }}
+        run: |
+          case "$PYTEST_EVIDENCE_ROOT" in
+            */mimir-pytest-evidence-*-py*) rm -rf -- "$PYTEST_EVIDENCE_ROOT" ;;
+            *) echo "::warning::unexpected evidence root; not removed" ;;
+          esac
 
   # Resolves dependencies FRESH instead of from uv.lock, so an upstream release
   # inside a permitted range is exercised here before it reaches a deployment.
