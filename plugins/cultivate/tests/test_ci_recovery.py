@@ -27,13 +27,27 @@ from mimir_cultivate.worklink.factory_state import (
 from test_worklink_ci_gate import (
     A, B, PR, Forge, StarvationForge, changes_requested, check, fast_budget, is_pr_query, rate_clock, rate_response,
 )
-from test_ci_live_guards import mutate
+from test_ci_live_guards import mutate as _mutate_first_occurrence
 from mimir_cultivate.worklink.safe_git import ControllerGitPublication
 from mimir_cultivate.worklink.backends.base import LaunchHandle, RawResult
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
 from mimir_cultivate.worklink.compute import ComputeResult
 from mimir_cultivate.worklink.evidence import validate_evidence
 from mimir_cultivate.worklink.execution_policy import ExecutionPolicy
+
+
+def mutate(monkeypatch, module, name, old, new):
+    """Mutate the one guard named by ``old``; a repeated anchor could mutate the wrong occurrence."""
+    import inspect
+    import textwrap
+
+    source = textwrap.dedent(inspect.getsource(getattr(module, name)))
+    assert source.count(old) == 1, f"mutation anchor must occur exactly once in {name}: {old!r}"
+    _mutate_first_occurrence(monkeypatch, module, name, old, new)
+
+
+# The Worklink lock claimant a real Chainlink reports as each lock's agent_id.
+TRACKER = "tracker"
 
 
 @pytest.fixture
@@ -614,11 +628,19 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
     prompts, pushed, events = [], [], []
     initial_publications = []
     opened = []
+    # Protected leaves bind reservations to the exact tracker receipt, so the
+    # fake tracker reports what Chainlink does: the configured claimant and a
+    # fresh stamp per acquired lock.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER)
+    reservations = iter(range(1, 1000))
 
     def runner(args, **kwargs):
         if args[:2] == ["git", "-C"]:
             return subprocess.run(args, capture_output=True, text=True, timeout=30)
-        return forge(args, **kwargs)
+        result = forge(args, **kwargs)
+        if args[1:3] == ["locks", "claim"] and "already hold" not in result.stdout:
+            forge.locks[args[3]].update(agent_id=TRACKER, claimed_at=f"reservation-{next(reservations)}")
+        return result
 
     @dataclass(frozen=True)
     class Spec:
@@ -702,19 +724,23 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
             return snapshot(*args, **kwargs)
 
         monkeypatch.setattr(ci_gate, "_snapshot", newly_red)
+    late_faults = []
     if fault in {"race", "late_head"}:
-        from mimir_cultivate.worklink.claims import ChainlinkClaims
-        acquire = ChainlinkClaims.try_acquire_ci_slot
+        # The change lands once the shared arbiter admits the repair to a local
+        # slot: after the red observation, before the post-admission re-read.
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def recovered(self, *args, **kwargs):
-            result = acquire(self, *args, **kwargs)
-            if fault == "race":
-                forge.heads[published] = [{**check("success"), "head_sha": published}]
-            else:
-                (metadata / "git/refs/heads" / branch).write_text(base + "\n")
+        def recovered(*args, **kwargs):
+            result = acquire(*args, **kwargs)
+            if result and not late_faults:
+                late_faults.append(fault)
+                if fault == "race":
+                    forge.heads[published] = [{**check("success"), "head_sha": published}]
+                else:
+                    (metadata / "git/refs/heads" / branch).write_text(base + "\n")
             return result
 
-        monkeypatch.setattr(ChainlinkClaims, "try_acquire_ci_slot", recovered)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", recovered)
     worker = orchestrator.WorklinkRunner(home=home, repo=checkout, runner=runner,
         registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
     monkeypatch.setattr(orchestrator, "WorklinkRunner", lambda **kw: worker)
@@ -724,7 +750,7 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
 
         issue = orchestrator.IssueContext(2050, "Fix", "body", set())
         claims = ChainlinkClaims(agent_id=claim.agent_id, runner=runner, home_path=home)
-        forge.locks["2050"] = {"issue_id": 2050}
+        forge.locks["2050"] = {"issue_id": 2050, "agent_id": TRACKER, "claimed_at": "reservation-0"}
         lease = orchestrator.CheckoutLease(
             2050, 1, checkout, checkout, branch, "main", local_base="main",
             isolated_checkout=True, worker_authorized=True,
@@ -800,6 +826,8 @@ async def private_publication_cycle(tmp_path, monkeypatch, fault=None, *, park_f
         metadata.rename(metadata.with_name(metadata.name + "-old"))
         metadata.mkdir(mode=0o700)
     await ci_recovery.resume_for_home(home)
+    if fault in {"race", "late_head"}:
+        assert late_faults == [fault], "the late fault was never injected after CI-slot admission"
     resumed = [fields for name, fields in events if name == "worklink_ci_resume"]
     refused = [fields for name, fields in events if name == "worklink_ci_resume_refused"]
     refusal_case = fault in {"head", "missing", "missing_metadata", "corrupt", "corrupt_index", "replaced"}
@@ -1313,6 +1341,7 @@ async def test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_rel
 
 @pytest.mark.parametrize("mismatch", ["attempt", "latest", "merged", "retained_attempt", "retained_session"])
 def test_operator_ci_release_refuses_unbound_publication(recovery_rig, operator_ci_release, mismatch):
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
     from mimir_cultivate.worklink.publication_release import publication_is_released
     from mimir_cultivate.worklink.run_state import save_run_state
 
@@ -1332,13 +1361,21 @@ def test_operator_ci_release_refuses_unbound_publication(recovery_rig, operator_
     assert ci_recovery.checkpoint_path(home, claim.issue_id).exists()
     assert not publication_is_released(home, evidence_path, PR)
     assert forge.labels == {"worklink:ci-runner-starved"}
+    # The protected ledger is the release commit point; a refusal neither
+    # commits a release there nor announces one on the tracker.
+    assert read_pr_ledger(home)["publication_releases"] == {}
+    assert not any(comment.startswith("WORKLINK_PUBLICATION_RELEASED") for comment in forge.comments)
 
 
+# Each guard refuses before the tracker release audit and the ledger commit.
+# The downstream backstops refuse too late: ledger validation rejects a
+# mismatched attempt after the audit is sent, and release completion rejects
+# a stale claim or retained worker after the release is committed.
 @pytest.mark.parametrize("mismatch,guard,permissive", [
     ("attempt", "if claim.attempt != args.attempt:", "if False:"),
     ("latest", "if not same_ci_claim(latest_ci_claim(claims, args.issue_id), claim):", "if False:"),
     ("merged", "if snapshot.merged:", "if False:"),
-    ("retained_attempt", "retained != state or ", ""),
+    ("retained_attempt", "retained != expected or ", ""),
     ("retained_session", " or retained.opencode_session_id is not None", ""),
 ])
 def test_operator_ci_release_authority_mutants(recovery_rig, operator_ci_release, monkeypatch, mismatch, guard, permissive):
@@ -1360,8 +1397,10 @@ async def test_operator_ci_release_requires_issue_lease_mutant(recovery_rig, ope
 
 @pytest.mark.asyncio
 async def test_operator_ci_release_legacy_adoption_mutant(recovery_rig, operator_ci_release, monkeypatch):
+    # The committed release now lives in the protected ledger, not the marker.
     mutate(monkeypatch, ci_recovery, "adopt_legacy_starved",
-           "if publication_is_released(home, path, evidence.pr_url):", "if False:")
+           "if publication_is_verified_released(read_pr_ledger(home), issue_id, claim.attempt, evidence.pr_url):",
+           "if False:")
     with pytest.raises(AssertionError):
         await test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_release, monkeypatch, False)
 
@@ -1406,7 +1445,9 @@ def test_retired_ci_checkpoint_does_not_mask_others(recovery_rig, monkeypatch):
 
 def test_parked_ci_ownership_mutant(recovery_rig, monkeypatch):
     from mimir_cultivate.worklink import pr_ownership
-    mutate(monkeypatch, pr_ownership, "remediation_ownership_refusal",
+    # Without a protected ledger owner, the compatibility check defers to the
+    # legacy scan of parked checkpoints.
+    mutate(monkeypatch, pr_ownership, "_legacy_ownership_refusal",
         'for path in (home / "state" / "worklink" / "ci-starved").glob("*.json"):',
         "for path in []:")
     with pytest.raises((AssertionError, TypeError)):
@@ -1444,20 +1485,22 @@ def test_checkpoint_integrity_refuses(recovery_rig, field, value):
 def test_checkpoint_fail_closed_mutants(recovery_rig, monkeypatch, guard, field, value):
     import ast
     import inspect
-    tree = ast.parse(inspect.getsource(ci_recovery.load_checkpoint))
+    # load_checkpoint and the protected-payload readers share this parser.
+    name = "_parse_checkpoint"
+    tree = ast.parse(inspect.getsource(getattr(ci_recovery, name)))
     diagnostic = "CI checkpoint identity mismatch" if guard == "identity" else "CI checkpoint lost its validated publication evidence"
-    for node in ast.walk(tree):
+    guards = [
+        node for node in ast.walk(tree)
         if isinstance(node, ast.If) and any(
             isinstance(child, ast.Constant) and child.value == diagnostic
             for statement in node.body for child in ast.walk(statement)
-        ):
-            node.test = ast.Constant(False)
-            break
-    else:
-        pytest.fail("checkpoint guard not found")
+        )
+    ]
+    assert len(guards) == 1, f"expected exactly one {diagnostic!r} guard in {name}"
+    guards[0].test = ast.Constant(False)
     namespace = dict(vars(ci_recovery))
     exec(compile(ast.fix_missing_locations(tree), "<checkpoint-guard-mutant>", "exec"), namespace)
-    monkeypatch.setattr(ci_recovery, "load_checkpoint", namespace["load_checkpoint"])
+    monkeypatch.setattr(ci_recovery, name, namespace[name])
     with pytest.raises(pytest.fail.Exception):
         test_checkpoint_integrity_refuses(recovery_rig, field, value)
 
@@ -1573,7 +1616,7 @@ def _mutate_resource_lock(monkeypatch, guard, permissive):
 
     name = "factory_issue_resource_lock_status"
     source = inspect.getsource(getattr(factory_state, name))
-    assert guard in source
+    assert source.count(guard) == 1, f"mutation anchor must occur exactly once in {name}: {guard!r}"
     namespace = dict(vars(factory_state))
     exec(compile(source.replace(guard, permissive, 1), "<ci-resource-lock-mutant>", "exec"), namespace)
     monkeypatch.setattr(factory_state, name, namespace[name])
