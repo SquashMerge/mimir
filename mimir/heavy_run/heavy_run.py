@@ -20,6 +20,11 @@ claims. Device/inode numbers and filesystem timestamps are not portable.
 ``MIMIR_HEAVY_STALE_SECONDS`` (default 600) sets the unchanged-counter window.
 The window is at least three heartbeat intervals, including the owner's interval
 when advertised. Set it above expected heartbeat visibility delays and suspends.
+A holder or ticket whose owner record names this host, boot and pid namespace,
+and whose pid no longer exists, is broken at once instead (2026-12-15): a waiter
+killed while queued, e.g. a cancelled CI job, otherwise stalled the FIFO for the
+whole window once its ticket reached the head. Owners elsewhere (other hosts or
+containers), older owner records and pids we may not signal keep the window.
 Older or unreadable owner records get the same counter grace period. Older
 observers still use their original stale policy; update all participants to get
 the new protection on every host.
@@ -310,6 +315,12 @@ class Lease:
         try:
             owner = _read_owner(fd)
             observation = _observation(fd, owner)
+            if _owner_process_gone(owner):
+                # Provably dead holder on this host: no need to wait out the
+                # heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+                if _break_stale(self.path, fd, observation):
+                    self._previous = None
+                return
             identity, heartbeat = observation
             counter = _counter(heartbeat)
             now = time.monotonic()
@@ -355,8 +366,52 @@ def _boot_id() -> str | None:
             ).strip() or None
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
     except (OSError, subprocess.SubprocessError):
-        # Diagnostics only. The owner token is unique even without a boot ID.
+        # The owner token is unique even without a boot ID; without one, a dead
+        # owner is only detected by the ordinary stale window.
         return None
+
+
+@lru_cache(maxsize=1)
+def _pid_namespace() -> str | None:
+    """Which pid space this helper's pids belong to.
+
+    Containers in one VM share its boot ID but not their pids, so the boot ID
+    alone cannot say that a recorded pid is comparable with ours. macOS has one
+    pid space per boot.
+    """
+    if sys.platform == "darwin":
+        return "darwin"
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def _owner_process_gone(owner: dict) -> bool:
+    """True only when the owner's process provably no longer exists.
+
+    That needs the owner record to name this host, this boot and this pid
+    namespace (recorded since 2026-12-15; older records never qualify), and the
+    pid to be absent (ESRCH). A process we may not signal (another uid's) counts
+    as alive. Pid reuse can only make a dead owner look alive, never the reverse,
+    so anything uncertain stays with the ordinary heartbeat stale window.
+    """
+    pid = owner.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    namespace, boot = _pid_namespace(), _boot_id()
+    if namespace is None or boot is None:
+        return False
+    if (owner.get("pid_namespace") != namespace or owner.get("boot_id") != boot
+            or owner.get("host") != socket.gethostname()):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 _LABEL_SAFE = frozenset(
@@ -399,7 +454,7 @@ def _command_summary(command: list[str]) -> str | None:
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
-        "host": socket.gethostname(), "pid": os.getpid(),
+        "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
         "tier": tier, "role": role, "heartbeat_interval": interval,
