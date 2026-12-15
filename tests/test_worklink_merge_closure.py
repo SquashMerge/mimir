@@ -123,6 +123,8 @@ class Tracker:
         if command[:2] == ["issue", "unlabel"]:
             self.labels.discard(command[3])
             return cp()
+        if command[:2] == ["locks", "list"]:
+            return cp(stdout='{"locks":[]}')
         return cp(1, stderr="unexpected tracker command")
 
 
@@ -194,6 +196,43 @@ def test_any_branch_merge_closes_with_actual_base_and_tombstone(
         "merge_reconciliations"]["intents"].values()))
     assert intent["result_finalized"] is True
     assert intent["audit_text"] == tracker.comments[-1]
+
+
+def test_verified_merge_closure_reclaims_outputs_immediately(tmp_path, monkeypatch):
+    home, repo = configured_home(tmp_path, monkeypatch)
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    git("init", "-qb", "main")
+    git("remote", "add", "origin", "https://github.com/example/project.git")
+    (repo / ".gitignore").write_text("target/\n")
+    git("add", ".gitignore")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base")
+    attempt = repo / ".worklink/2014-1"
+    (repo / ".worklink").mkdir()
+    git("clone", "-q", str(repo), str(attempt))
+    source = attempt / "source.py"
+    source.write_text("Retained source\n")
+    (attempt / "target").mkdir()
+    (attempt / "target/build").write_text("build output")
+    record = evidence(home, 2014)
+    tracker = Tracker(2014)
+
+    def reconcile(*, dry_run=False):
+        return closure.reconcile_merged_leaves(
+            home, chainlink_runner=tracker, gh_runner=forge(2014),
+            git_runner=git_runner(repo), dry_run=dry_run,
+        )
+
+    assert reconcile(dry_run=True)
+    assert (attempt / "target/build").exists()
+    assert reconcile()
+    assert tracker.status == "closed"
+    assert not (attempt / "target").exists()
+    assert source.read_text() == "Retained source\n"
+    assert (attempt / ".git/HEAD").exists()
+    assert record.exists()
 
 
 @pytest.mark.parametrize(("target", "pr_base", "evidence_base"), [

@@ -1074,7 +1074,9 @@ def _archive_factory_record_locked(
     return destination
 
 
-def list_factory_records(home: Path, *, archived: bool = False) -> FactoryRecordListing:
+def list_factory_records(
+    home: Path, *, archived: bool = False, archived_metadata_only: bool = False,
+) -> FactoryRecordListing:
     """List live records by default, or archive evidence without reactivating it."""
     directory = factory_record_archive_dir(home) if archived else factory_records_dir(home)
     if not _require_safe_directory(directory, create=False):
@@ -1087,7 +1089,15 @@ def list_factory_records(home: Path, *, archived: bool = False) -> FactoryRecord
         loaded = None
         try:
             loaded = _read_factory_record_path(path)
-            record = FactoryRunRecord.from_json(loaded[0]) if loaded is not None else None
+            record = None
+            if loaded is not None:
+                data = loaded[0]
+                if archived and archived_metadata_only and "status" in data:
+                    # Archival retires the cached factory status. Older
+                    # snapshots can predate its current schema; the controller
+                    # identity and retirement fields must still validate.
+                    data = {**data, "status": None}
+                record = FactoryRunRecord.from_json(data)
             if record is not None and not archived and record.run_id != path.stem:
                 raise FactoryRecordError("factory record key does not match its run id")
         except Exception as exc:
