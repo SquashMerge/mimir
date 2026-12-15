@@ -8261,7 +8261,9 @@ async def test_repo_test_conflict_deadline_retry(tmp_path, monkeypatch, case):
     ("non_default", "_queue_repo_test_locked", "and not selected and prepared.is_default", "and not selected"),
     ("failed_retry", "_queue_repo_test_locked", 'publishable = result["ok"] and result["full_suite_evidence"]',
      'publishable = reused_legs or (result["ok"] and result["full_suite_evidence"])'),
-    ("failed_cleanup", "_queue_repo_test_locked", "await registry._cleanup(job)", "pass"),
+    # The pinned-review disposal (#2379) also awaits registry cleanup; anchor the retry's.
+    ("failed_cleanup", "_queue_repo_test_locked",
+     "survive snapshot cleanup.\n                await registry._cleanup(job)", "survive snapshot cleanup.\n                pass"),
     ("failed_origin_audit", "_queue_repo_test_locked", "registry.save(job, result=result)", "pass"),
     ("failed_audit_write", "_queue_repo_test_locked", "registry.save(job, result=result)", "pass"),
     ("rebound_in_flight", "_queue_repo_test_locked",

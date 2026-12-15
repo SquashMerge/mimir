@@ -3412,14 +3412,26 @@ def test_trusted_poller_issues_checkout_grant_but_http_ingress_does_not(tmp_path
     from mimir.plugins.manager import load_plugins
 
     policy = load_plugins(enable="cultivate").policy
-    _root, authority, item = _github_scope_test_setup(
+    _root, github_activity, item = _github_scope_test_setup(
         tmp_path, monkeypatch, selected_policy=policy,
     )
-    event = AgentEvent(
-        trigger="poller", channel_id="poller:github-activity",
-        service_principal=authority.canonical, service_authority=authority,
-        extra={"poller_name": "github-activity", "items": [item]},
-    )
+    # Since #2379 poller:github-activity is the pinned review issuer: a legacy
+    # remediation item mints no write scope, while a review item still gets a
+    # checkout-only grant from the trusted poller.
+    def github_activity_event(payload):
+        return AgentEvent(
+            trigger="poller", channel_id="poller:github-activity",
+            service_principal=github_activity.canonical, service_authority=github_activity,
+            extra={"poller_name": "github-activity", "items": [payload]},
+        )
+
+    assert create_auth_context(
+        github_activity_event(item), policy=policy, enforce=True,
+    ).repo_pr_action_scope is None
+    event = github_activity_event({
+        **item, "event_type": "pr_opened", "author": "collaborator",
+        "author_is_trusted": True, "pr_author_is_trusted": True,
+    })
     trusted = create_auth_context(event, policy=policy, enforce=True)
     protocol = policy.scoped_actions["cultivate"]
     assert trusted.repo_pr_action_scope is not None

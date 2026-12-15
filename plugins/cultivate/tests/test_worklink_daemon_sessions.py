@@ -315,6 +315,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
     root = tmp_path / "daemon"
     root.mkdir(mode=0o700)
     (root / "sessions").mkdir(mode=0o700)
+    # The daemon provisions per-session TMPDIRs under tmp/ (#474).
+    (root / "tmp").mkdir(mode=0o700)
     (root / "launch.json").touch(mode=0o600)
     (root / "launch.json").write_text(json.dumps({"launch_generation": generation}))
     monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
@@ -426,6 +428,8 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         monkeypatch.setattr(WorkerClient, "_connect", connect)
         monkeypatch.setattr(worker_exec, "subprocess", SimpleNamespace(
             run=run_helper, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+            # _handle_session catches a helper timeout since #457.
+            TimeoutExpired=subprocess.TimeoutExpired,
         ))
         handle = await compute.launch(spec)
         sid = handle.identifier

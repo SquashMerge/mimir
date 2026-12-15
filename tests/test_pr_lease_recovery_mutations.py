@@ -17,9 +17,9 @@ from mimir_cultivate import policy, repository
 
 
 _MUTATIONS = [
-    ("acquire_pr_checkout_lease", "path not in retained_repairs and _reclaim_changed_base_candidate(",
+    ("_acquire_pr_checkout_lease_locked", "path not in retained_repairs and _reclaim_changed_base_candidate(",
      "_reclaim_changed_base_candidate(", "handoff", None),
-    ("acquire_pr_checkout_lease", "moved_repairs[path] = published",
+    ("_acquire_pr_checkout_lease_locked", "moved_repairs[path] = published",
      'raise RuntimeError("retained PR repair publication does not match the scoped head")',
      "forward_handoff", "clean"),
     ("_verify_repair_publication", "if ancestry.returncode != 0:",
@@ -44,23 +44,23 @@ _MUTATIONS = [
      "if rewritten_history or", "forward_handoff", "conditional"),
     ("RepoGitTools.execute", "self._state.remerge_needs_test\n                    and self._expected_head not in",
      "False\n                    and self._expected_head not in", "forward_handoff", "clean"),
-    ("acquire_pr_checkout_lease",
+    ("_acquire_pr_checkout_lease_locked",
      """if (not all(raw.get(key) == value for key, value in recovery_identity.items())
                             or prior is None or not _same_repair_scope_identity(prior, scope)
                             or prior.base_ref != scope.base_ref):""",
      "if False:", "handoff", "foreign_principal"),
     ("_same_repair_scope_identity", '"head_repo", ', "", "handoff", "prior_scope_identity"),
     ("_same_repair_scope_identity", ', "head_remote"', "", "handoff", "prior_head_remote"),
-    ("acquire_pr_checkout_lease",
+    ("_acquire_pr_checkout_lease_locked",
      """or prior is None or not _same_repair_scope_identity(prior, scope)
                             or prior.base_ref != scope.base_ref""",
      "or (prior is not None and (not _same_repair_scope_identity(prior, scope) "
      "or prior.base_ref != scope.base_ref))", "handoff", "missing_prior_scope"),
-    ("acquire_pr_checkout_lease", "or prior.base_ref != scope.base_ref", "", "handoff", "retargeted_base"),
+    ("_acquire_pr_checkout_lease_locked", "or prior.base_ref != scope.base_ref", "", "handoff", "retargeted_base"),
     ("_rebind_foreign_candidate", "if retained_repair and attest_resume is None:",
      "if False:", "handoff", "no_attestation"),
-    ("acquire_pr_checkout_lease", "and lease.path not in retained_repairs", "", "handoff", "forge_moved"),
-    ("acquire_pr_checkout_lease", "if active.intersection(paths) - {current_path}:",
+    ("_acquire_pr_checkout_lease_locked", "and lease.path not in retained_repairs", "", "handoff", "forge_moved"),
+    ("_acquire_pr_checkout_lease_locked", "if active.intersection(paths) - {current_path}:",
      "if False:", "handoff", "active_same_scope"),
     ("_rebind_foreign_candidate", "if remote_head != scope.observed_head_sha.lower():",
      "if False:", "handoff", "stale_scope"),

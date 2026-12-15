@@ -606,14 +606,18 @@ def test_ci_remediation_effect_verification_mutants(monkeypatch, mutation):
     import textwrap
     import mimir_cultivate.forge as forge
     source = textwrap.dedent(inspect.getsource(forge.remediation_checkout_preflight))
-    if mutation == "live_checks":
-        source = source.replace("if not any(", "if False and not any(", 1)
-    elif mutation == "remint_snapshot":
-        source = source.replace("original = cached", "return cached, None", 1)
-    else:
-        source = source.replace(
-            'if current.state != "open" or current.head_sha.lower() != scope.observed_head_sha.lower():',
-            "if False:", 1)
+    # Anchor each guard exactly: the #2379 pinned-review branch also reads
+    # cached state and checks, so a first-match replace would miss the guard.
+    before, after = {
+        "live_checks": ('if not any(\n            check.status == "completed"',
+                        'if False and not any(\n            check.status == "completed"'),
+        "remint_snapshot": ("original = cached\n                scope = cached.action_scope",
+                            "return cached, None\n                scope = cached.action_scope"),
+        "final_head": ('if current.state != "open" or current.head_sha.lower() != scope.observed_head_sha.lower():',
+                       "if False:"),
+    }[mutation]
+    assert source.count(before) == 1
+    source = source.replace(before, after)
     namespace = dict(vars(forge))
     exec(compile(source, "<ci-remediation-mutant>", "exec"), namespace)
     monkeypatch.setattr(__import__(__name__, fromlist=["x"]),

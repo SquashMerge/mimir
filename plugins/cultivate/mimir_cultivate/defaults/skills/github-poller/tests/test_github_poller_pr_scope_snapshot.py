@@ -152,20 +152,22 @@ def _passthrough_emit(prompt, *, token, reviewer, **extras):
     return True
 
 
-def test_pr_review_on_own_pr_grants_remediation_authority(monkeypatch, captured):
-    """A CHANGES_REQUESTED review on this agent's own PR must let it push a fix.
+def test_pr_review_on_own_pr_routes_to_review_only_triage(monkeypatch, captured):
+    """A CHANGES_REQUESTED review on this agent's own PR reaches exact-head triage.
 
-    Remediation authority is gated on the event's principal being this agent,
-    which the framework reads from ``author``. Naming the reviewer there left
-    the agent able to read the review but not to act on it.
+    Since #2379 the poller no longer grants a write scope for it: the triage
+    turn asks Worklink for the change. The event must still name the PR author
+    (not the reviewer) as its principal and the reviewer as the actor.
     """
     pr = _full_pr(11, author=SELF)
     monkeypatch.setattr(poller, "_gh_api", lambda endpoint, token: (
-        [{"user": {"login": "jasoncarreira"}, "state": "CHANGES_REQUESTED",
+        [{"id": 1, "user": {"login": "jasoncarreira"}, "state": "CHANGES_REQUESTED",
           "submitted_at": "2026-06-01T00:00:00Z", "body": "please fix",
           "html_url": f"https://github.com/{REPO}/pull/11#r1"}]
         if "/reviews" in endpoint else [pr]
     ))
+    # Own-PR remediation binds the live base tip, not the recorded base.sha.
+    monkeypatch.setattr(poller, "_base_branch_tip", lambda *args: "c" * 40)
 
     assert poller._check_pr_reviews(REPO, "2026-01-01T00:00:00Z", "token", SELF) == 1
     event = _only_of(captured, "pr_review")
@@ -173,13 +175,11 @@ def test_pr_review_on_own_pr_grants_remediation_authority(monkeypatch, captured)
     assert event["author"] == SELF, "author must be the PR author, not the reviewer"
     assert event["actor"] == "jasoncarreira"
     assert event["pr_state"] == "open"
-    assert event["reviewer"] == "jasoncarreira"
-    assert "@jasoncarreira requested changes on" in event["prompt"]
-
-    scope = _scope_from(event)
-    assert scope is not None
-    for action in (RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH):
-        assert action.value in scope.allowed_operations
+    assert event["state"] == "CHANGES_REQUESTED"
+    assert event["base_sha"] == "c" * 40
+    assert event["pr_remediation_review"] is True
+    assert event["remediation"] is True
+    assert '@jasoncarreira https://github.com/owner/repo/pull/11#r1: "please fix"' in event["prompt"]
 
 
 @pytest.mark.parametrize("event_type", ["issue_comment", "pr_review_comment"])
@@ -517,21 +517,21 @@ def test_conflict_emitter_attests_other_publisher_but_preserves_own_payload(
     monkeypatch.setattr(poller, "_gh_api", api)
     cache = {}
     budget = poller.TickBudget()
-    assert poller._check_own_mergeability(
+    count = poller._check_own_mergeability(
         REPO, "token", SELF, {}, trust_cache=cache, tick_budget=budget,
-    )[0] == 1
+    )[0]
+    if author != SELF:
+        # Since #2379 only the bot's own same-repository PRs are eligible for
+        # exact-head triage; a factory-published PR stays with its Worklink run.
+        assert count == 0
+        assert not [item for item in captured if item.get("event_type") == "pr_mergeability_conflicting"]
+        return
+    assert count == 1
     event = _only_of(captured, "pr_mergeability_conflicting")
-    if author == SELF:
-        trust.assert_not_called()
-        assert "pr_author_is_trusted" not in event
-        assert "pr_author_trust_cause" not in event
-        assert "pr_draft" not in event
-    else:
-        trust.assert_called_once_with(
-            REPO, 24, pr["html_url"], "token", cache, tick_budget=budget,
-        )
-        assert event["pr_author_is_trusted"] is verdict
-        assert event["pr_author_trust_cause"] == cause
+    trust.assert_not_called()
+    assert "pr_author_is_trusted" not in event
+    assert "pr_author_trust_cause" not in event
+    assert "pr_draft" not in event
     # The existing deployment-owned conflict authorization is unchanged.
     scope = _framework_scope_from(event, monkeypatch)
     assert scope is not None
