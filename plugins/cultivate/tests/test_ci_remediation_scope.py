@@ -65,6 +65,7 @@ def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeyp
         },
         f"/repos/{repo}/actions/jobs/3": job,
         f"/repos/{repo}/actions/runs/2": run,
+        f"/repos/{repo}/actions/runs/2/attempts/1": dict(listed),
         f"/repos/{repo}/actions/runs/2/attempts/1/jobs?per_page=100": {"total_count": 1, "jobs": [listed_job]},
     }
     monkeypatch.setattr(client, "_request", lambda _, endpoint, **kwargs: records[endpoint])

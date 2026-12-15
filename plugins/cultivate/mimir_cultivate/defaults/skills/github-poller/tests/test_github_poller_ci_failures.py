@@ -83,13 +83,20 @@ def _actions_check(run, check_id=99, job_id=101, *, conclusion="failure", **chan
 
 def _api(pr: dict, checks: list[dict], runs: list[dict] | None = None,
          *, reviews: list[dict] | None = None, timeline: list[dict] | None = None,
-         historical_checks: tuple[dict, ...] = (), attempts: dict[int, int] | None = None):
+         historical_checks: tuple[dict, ...] = (), attempts: dict[int, int] | None = None,
+         attempt_conclusions: dict[tuple[int, int], str] | None = None,
+         job_checks: dict[int, tuple[int, int]] | None = None):
     def jobs():
+        # Actions jobs come from each attempt's inventory; ``job_checks`` maps a
+        # check ID to its (run, job) when the listed row itself is partial.
         for check in [*checks, *historical_checks]:
             url = check["details_url"]
-            if not url.startswith("https://github.com/o/r/actions/runs/") or "/job/" not in url:
+            if check["id"] in (job_checks or {}):
+                run_id, job_id = job_checks[check["id"]]
+            elif not url.startswith("https://github.com/o/r/actions/runs/") or "/job/" not in url:
                 continue
-            run_id, job_id = map(int, url.split("/runs/")[1].split("/job/"))
+            else:
+                run_id, job_id = map(int, url.split("/runs/")[1].split("/job/"))
             yield dict(
                 id=job_id, run_id=run_id, run_attempt=(attempts or {}).get(job_id, 1),
                 run_url=f"https://api.github.com/repos/o/r/actions/runs/{run_id}",
@@ -127,6 +134,16 @@ def _api(pr: dict, checks: list[dict], runs: list[dict] | None = None,
             path = f"repos/o/r/actions/runs/{run['id']}"
             if endpoint == path:
                 return run
+            if endpoint.startswith(f"{path}/attempts/") and "/jobs" not in endpoint:
+                # Each attempt keeps its own record; only the latest is the run's.
+                attempt = int(endpoint.rsplit("/", 1)[1])
+                if attempt == run["run_attempt"]:
+                    return run
+                conclusions = {job["conclusion"] for job in jobs()
+                               if job["run_id"] == run["id"] and job["run_attempt"] == attempt}
+                return dict(run, run_attempt=attempt, conclusion=(attempt_conclusions or {}).get(
+                    (run["id"], attempt), "failure" if conclusions & {"failure", "timed_out"} else "success",
+                ))
             if endpoint.startswith(f"{path}/attempts/"):
                 attempt = int(endpoint.split("/attempts/")[1].split("/")[0])
                 rows = [job for job in jobs() if job["run_id"] == run["id"] and job["run_attempt"] == attempt]
@@ -281,18 +298,28 @@ def test_owned_review_followup_uses_proven_effective_checks(
     read = _api(pr, [successor], [run], reviews=[_deferred_review(state=review_state, body=marker)],
                 historical_checks=tuple(historical), attempts={107: 2})
 
+    missing = [rerun == "missing_job_inventory"]
+
     def fake(endpoint, token, *, paginate=True):
-        if rerun == "missing_job_inventory" and "/attempts/2/" in endpoint:
+        if missing[0] and endpoint.endswith("/attempts/2/jobs?per_page=100"):
             return {"jobs": [], "total_count": 0}
         return read(endpoint, token, paginate=paginate)
 
     monkeypatch.setattr(poller, "_gh_api", fake)
     _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", prior)
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if missing[0]:
+        # The listed successor has no job in its attempt's inventory. Neither
+        # the hint nor the follow-up is proven: hold the window and cursors.
+        assert events == [] and cursor["_last_checked"] == SINCE
+        assert cursor["42:review_ci"] == prior["42:review_ci"]
+        missing[0] = False
+        _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", cursor)
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     [hint] = [event for event in events if event["event_type"] == "pr_ci_failure"]
     assert hint["source_version"] == poller.remediation_check_version(historical)
     followups = [event["prompt"] for event in events if event["event_type"] == "pr_checks_completed"]
-    if rerun == "green":
+    if rerun in {"green", "missing_job_inventory"}:
         [prompt] = followups
         assert "CI is green; approve without a full re-review" in prompt
     elif rerun == "sibling_failed" and review_state == "COMMENTED":
@@ -302,6 +329,236 @@ def test_owned_review_followup_uses_proven_effective_checks(
     else:
         assert not followups
         assert cursor["42:review_ci"] == prior["42:review_ci"]
+
+
+def _external_check(check_id=77, *, conclusion="success", completed_at="2026-08-16T10:03:00Z", **changes):
+    """A check from another GitHub App: never an Actions job, never in a job inventory."""
+    return dict(
+        id=check_id, head_sha=HEAD, name="codecov/patch", status="completed", conclusion=conclusion,
+        completed_at=completed_at, html_url=f"https://github.com/o/r/runs/{check_id}",
+        details_url=f"https://codecov.example.test/o/r/pull/42?check={check_id}",
+        app={"id": 254, "slug": "codecov"}, check_suite={"id": 9000},
+    ) | changes
+
+
+@pytest.mark.parametrize("review_state", ["CHANGES_REQUESTED", "COMMENTED"])
+@pytest.mark.parametrize("external", ["green", "failed", "replaced", "re_requested", "pending", "unidentified"])
+def test_owned_review_followup_keeps_external_checks_in_review_status_only(
+    monkeypatch, tmp_path, capsys, review_state, external,
+):
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(poller, "_remediation_logs", lambda *_: "")
+    pr = _pr()
+    run = _run(conclusion="success", run_attempt=2)
+    historical = [_actions_check(run, name="superseded tests")]
+    successor = _actions_check(run, 105, 107, name="superseded tests", conclusion="success")
+    others = {
+        "green": [_external_check()],
+        "failed": [_external_check(conclusion="failure")],
+        # A re-requested external check is current only by a strictly later
+        # completion; an equal completion leaves its current state unproven.
+        "replaced": [_external_check(conclusion="failure"), _external_check(78, completed_at="2026-08-16T10:04:00Z")],
+        "re_requested": [_external_check(conclusion="failure"), _external_check(78)],
+        # A pending replacement leaves the review status open, not the hint.
+        "pending": [_external_check(conclusion="failure"),
+                    _external_check(78, status="in_progress", conclusion=None, completed_at=None)],
+        "unidentified": [_external_check(app=None)],
+    }[external]
+    marker = "ci-only:verified-previous-review"
+    prior = {"42:review_ci": {"head_sha": HEAD, "ci_failure_marker": marker, "completed_reviews": []}}
+    monkeypatch.setattr(poller, "_gh_api", _api(
+        pr, [successor, *others], [run], reviews=[_deferred_review(state=review_state, body=marker)],
+        historical_checks=tuple(historical), attempts={107: 2},
+    ))
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", prior)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    hints = [event for event in events if event["event_type"] == "pr_ci_failure"]
+    followups = [event["prompt"] for event in events if event["event_type"] == "pr_checks_completed"]
+    if external == "unidentified":
+        # Without a positive app identity the row is neither a job nor an
+        # external check. Nothing is decided; the window and cursors hold.
+        assert events == [] and cursor["_last_checked"] == SINCE
+        assert cursor["42:review_ci"] == prior["42:review_ci"]
+        return
+    # An external check never becomes an Actions remediation hint.
+    [hint] = hints
+    assert [row["id"] for row in hint["failed_checks"]] == [99]
+    assert hint["source_version"] == poller.remediation_check_version(historical)
+    if external in {"green", "replaced"}:
+        # A complete external green check does not block the CI-only follow-up.
+        [prompt] = followups
+        assert "CI is green; approve without a full re-review" in prompt
+    elif external == "failed" and review_state == "COMMENTED":
+        # Its existing review-status role: a failed external check is named.
+        [prompt] = followups
+        assert "Request changes naming failed checks (codecov/patch)" in prompt
+        assert "superseded tests" not in prompt
+    else:
+        assert not followups
+        assert cursor["42:review_ci"] == prior["42:review_ci"]
+
+
+@pytest.mark.parametrize("case", [
+    "control", "earlier_control", "cancelled_selective_rerun", "startup_failure_run",
+    "earlier_attempt_wrong_id", "earlier_attempt_wrong_number", "earlier_attempt_running",
+    "earlier_attempt_other_repo", "earlier_attempt_bad_conclusion", "earlier_attempt_other_suite",
+    "latest_attempt_contradicts_run", "duplicate_check_link", "locator_mismatch", "running_job_in_completed_run",
+    "unlisted_job_locator", "external_no_slug", "external_no_app_id", "external_no_name", "external_no_completion",
+    "malformed_row_without_failure", "malformed_run_without_failure", "failed_run_without_failed_row",
+    "newest_run_without_jobs",
+])
+def test_owned_ci_discovery_binds_rows_only_through_the_job_inventory(monkeypatch, tmp_path, capsys, case):
+    """Hints come from the server's own CI proof gate; anything unproven defers."""
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    run = _run(conclusion="failure")
+    runs = [run]
+    failing = _actions_check(run)
+    checks = [failing]
+    historical = ()
+    attempts = None
+    attempt_conclusions = None
+    expected = [99]
+    if case.startswith("earlier_") or case == "cancelled_selective_rerun":
+        # Attempt 1 failed; attempt 2 reran "tests" only. The run ID is shared.
+        sibling = _actions_check(run, 98, 100, name="lint")
+        historical = (failing, sibling)
+        rerun_conclusion = "cancelled" if case == "cancelled_selective_rerun" else "success"
+        run.update(run_attempt=2, conclusion="cancelled" if case == "cancelled_selective_rerun" else "failure")
+        checks = [_actions_check(run, 105, 107, conclusion=rerun_conclusion)]
+        attempts = {107: 2}
+        # The selective rerun was cancelled; attempt 1 itself was not.
+        attempt_conclusions = {(50, 1): "failure"}
+        expected = [99, 98]
+    elif case == "unlisted_job_locator":
+        checks.append(dict(_external_check(), details_url="https://github.com/o/r/actions/runs/50/job/999"))
+    elif case.startswith("external_"):
+        external = _external_check()
+        if case == "external_no_slug":
+            external["app"] = {"id": 254}
+        elif case == "external_no_app_id":
+            external["app"] = {"slug": "codecov"}
+        else:
+            external[{"external_no_name": "name", "external_no_completion": "completed_at"}[case]] = None
+        checks.append(external)
+    elif case in {"malformed_row_without_failure", "malformed_run_without_failure"}:
+        run["conclusion"] = failing["conclusion"] = "success"
+        if case == "malformed_row_without_failure":
+            checks.append(dict(_external_check(), status=None))
+        else:
+            runs.append(_run(51, conclusion="success", head_sha="c" * 40, workflow_id=8))
+    elif case == "failed_run_without_failed_row":
+        # "tests" is in the job inventory but missing from the check listing; a
+        # hint built from the listed "lint" failure alone would be unproven.
+        historical = (failing,)
+        checks = [_actions_check(run, 98, 100, name="lint"), _external_check()]
+    elif case == "startup_failure_run":
+        runs.append(_run(60, conclusion="startup_failure", workflow_id=9))
+    elif case == "newest_run_without_jobs":
+        runs.append(_run(60, conclusion="startup_failure"))  # Same workflow, no slot successor.
+    elif case == "running_job_in_completed_run":
+        # The run completed failed; one of its listed jobs claims to still run.
+        failing.update(status="in_progress", conclusion=None, completed_at=None)
+        checks.append(_actions_check(run, 98, 100, name="lint"))
+    elif case == "duplicate_check_link":
+        checks.append(_external_check())  # Room in the row bound for a second job.
+    read = _api(_pr(), checks, runs, historical_checks=historical, attempts=attempts,
+                attempt_conclusions=attempt_conclusions)
+    hidden = case == "failed_run_without_failed_row"
+
+    def fake(endpoint, token, *, paginate=True):
+        data = read(endpoint, token, paginate=paginate)
+        if hidden and "/check-runs?" in endpoint:
+            return {"check_runs": checks, "total_count": len(checks)}
+        if endpoint == "repos/o/r/actions/runs/50/attempts/1":
+            data = dict(data)
+            if case == "earlier_attempt_wrong_id":
+                data["id"] = 51
+            elif case == "earlier_attempt_wrong_number":
+                data["run_attempt"] = 3
+            elif case == "earlier_attempt_running":
+                data.update(status="in_progress", conclusion=None)
+            elif case == "earlier_attempt_other_repo":
+                data["repository"] = {"full_name": "o/other"}
+            elif case == "earlier_attempt_bad_conclusion":
+                data["conclusion"] = "unknown"
+            elif case == "earlier_attempt_other_suite":
+                data["check_suite_id"] += 1
+            elif case == "latest_attempt_contradicts_run":
+                data["conclusion"] = "success"
+        elif endpoint == "repos/o/r/actions/runs/50/attempts/1/jobs?per_page=100" and case in {
+            "duplicate_check_link", "locator_mismatch", "unlisted_job_locator",
+        }:
+            job = data["jobs"][0]
+            if case == "unlisted_job_locator":
+                # No attempt lists job 999, whatever the external row's URL says.
+                data = {"jobs": [row for row in data["jobs"] if row["id"] != 999], "total_count": 1}
+            elif case == "duplicate_check_link":
+                # A second job claiming the same check run, listed first.
+                data = {"jobs": [dict(job, id=103, name="tests (twin)"), job], "total_count": 2}
+            else:
+                # The row's job locator and the inventory disagree.
+                data = {"jobs": [dict(job, id=103)], "total_count": 1}
+        return data
+
+    monkeypatch.setattr(poller, "_gh_api", fake)
+    prior = {"42": {"head_sha": HEAD, "delivery_key": "older", "emitted_at": SINCE}}
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", prior)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    hints = [event for event in events if event.get("event_type") == "pr_ci_failure"]
+    if case in {"control", "earlier_control", "cancelled_selective_rerun", "startup_failure_run"}:
+        # Every attempt-1 failure is a hint unless attempt 1 itself was
+        # cancelled. A run that started no job is positively empty.
+        [hint] = hints
+        assert [row["id"] for row in hint["failed_checks"]] == expected
+        assert cursor["_last_checked"] != SINCE
+    else:
+        # Not proven: no hint, and the window and repair cursor are retained.
+        assert hints == [] and cursor["_last_checked"] == SINCE and cursor["42"] == prior["42"]
+
+
+def test_external_notice_defers_when_listings_disagree(monkeypatch, tmp_path, capsys):
+    # The all-attempts listing and job inventory agree with each other, but
+    # GitHub's default listing shows a failure neither contains. Whether it
+    # belongs to the cancelled run is unproven, so nothing is decided.
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    cancelled = _run()
+    check = _actions_check(cancelled)
+    read = _api(_pr("contributor"), [check], [cancelled])
+
+    def fake(endpoint, token, *, paginate=True):
+        if "filter=all" in endpoint:
+            return {"check_runs": [], "total_count": 0}
+        if endpoint.endswith("/attempts/1/jobs?per_page=100"):
+            return {"jobs": [], "total_count": 0}
+        return read(endpoint, token, paginate=paginate)
+
+    monkeypatch.setattr(poller, "_gh_api", fake)
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", Mock(return_value=True))
+    monkeypatch.setattr(poller, "_trusted_pr", lambda *a, **kw: True)
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
+    assert '"signal": "pr_ci_failure_external"' not in capsys.readouterr().out
+    assert cursor["_last_checked"] == SINCE and "42" not in cursor
+
+
+def test_external_notice_keeps_failure_from_an_uncancelled_attempt(monkeypatch, tmp_path, capsys):
+    # Another author's PR: attempt 1 failed "lint" and "tests"; a selective
+    # rerun of "tests" was then cancelled. The run's latest conclusion is
+    # cancelled, but "lint" failed in attempt 1, which was not.
+    monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
+    run = _run(conclusion="cancelled", run_attempt=2)
+    lint = _actions_check(run, 98, 100, name="lint")
+    tests = _actions_check(run, 99, 101)
+    rerun = _actions_check(run, 105, 107, conclusion="cancelled")
+    read = _api(_pr("contributor"), [lint, rerun], [run], historical_checks=(tests,),
+                attempts={107: 2}, attempt_conclusions={(50, 1): "failure"})
+    monkeypatch.setattr(poller, "_gh_api", read)
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", Mock(return_value=True))
+    monkeypatch.setattr(poller, "_trusted_pr", lambda *a, **kw: True)
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "token", "mimir-bot", {})
+    [notice] = [json.loads(line) for line in capsys.readouterr().out.splitlines()
+                if '"signal": "pr_ci_failure_external"' in line]
+    assert [row["id"] for row in notice["failed_checks"]] == [98]
+    assert cursor["_last_checked"] != SINCE
 
 
 def test_new_failed_check_snapshot_gets_a_new_followup_for_deferred_review(
@@ -742,6 +999,9 @@ def _multi_api(prs: list[dict], checks: list[dict]):
             return by_head[endpoint.split("head_sha=")[1].split("&")[0]](endpoint, _token, paginate=paginate)
         if "/actions/jobs/" in endpoint:
             return by_number[int(endpoint.rsplit("/", 1)[1])](endpoint, _token, paginate=paginate)
+        if endpoint.startswith("repos/o/r/actions/runs/"):
+            run_id = int(endpoint.split("/actions/runs/", 1)[1].split("/", 1)[0])
+            return by_number[run_id](endpoint, _token, paginate=paginate)
         if endpoint.startswith("repos/o/r/pulls/"):
             return by_number[int(endpoint.rsplit("/", 1)[1])](endpoint, _token, paginate=paginate)
         raise AssertionError(endpoint)
@@ -819,15 +1079,16 @@ def test_cancelled_run_never_authorizes_remediation(
     checks = []
     if binding != "no_checks":
         # A failed job in a cancelled run is not authority, but these partial
-        # views must not prove that a failed check was part of that run.
+        # views must not prove that a failed check was part of that run. The
+        # job is in its attempt's inventory; only the listed row is partial.
         check = _actions_check(cancelled)
         if binding != "details_url":
             check["details_url"] = _check()["details_url"]
         if binding == "html_url":
             check["html_url"] = "https://github.com/o/r/actions/runs/50/job/101"
-        checks = [check, _actions_check(cancelled, 100, 102, conclusion="cancelled")]
+        checks = [check, _actions_check(cancelled, 100, 102, conclusion="cancelled", name="lint")]
     monkeypatch.setattr(poller, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(poller, "_gh_api", _api(_pr(author), checks, runs))
+    monkeypatch.setattr(poller, "_gh_api", _api(_pr(author), checks, runs, job_checks={99: (50, 101)}))
     monkeypatch.setattr(poller, "capture_job_log", lambda *a, **kw: pytest.fail("log capture"))
     rerun = Mock(return_value=True)
     monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", rerun)

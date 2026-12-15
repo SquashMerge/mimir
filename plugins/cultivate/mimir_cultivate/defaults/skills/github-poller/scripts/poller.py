@@ -3332,6 +3332,57 @@ def _rerun_infrastructure_jobs(repo: str, checks: list[dict], token: str) -> boo
     return bool(run_ids)
 
 
+def _ci_followup_snapshot(checks_data: object, runs_data: object, status_data: object) -> str | None:
+    """Fingerprint every CI field a follow-up verdict reads, or None if incomplete.
+
+    For owned PRs, ``checks_data`` is the proven observation's review version
+    and ``runs_data`` is unused; the commit statuses are read separately.
+    """
+    statuses = status_data.get("statuses") if isinstance(status_data, dict) else None
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return None
+    if isinstance(checks_data, str):
+        listing: object = checks_data
+    else:
+        checks = checks_data.get("check_runs") if isinstance(checks_data, dict) else None
+        runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
+        if (not isinstance(checks, list) or not isinstance(runs, list)
+                or any(not isinstance(row, dict) for row in [*checks, *runs])):
+            return None
+        listing = [
+            checks_data.get("total_count"), runs_data.get("total_count"),
+            sorted((str(row.get("id")), str(row.get("name")), str(row.get("status")),
+                    str(row.get("conclusion")), str(row.get("completed_at"))) for row in checks),
+            sorted((str(row.get("id")), str(row.get("run_attempt")), str(row.get("status")),
+                    str(row.get("conclusion"))) for row in runs),
+        ]
+    return json.dumps([listing, sorted((str(row.get("context")), str(row.get("state"))) for row in statuses)])
+
+
+def _ci_followup_still_current(
+    repo: str, head_sha: str, token: str, read_ci, generation, observed: str | None,
+) -> bool:
+    """Re-observe CI after the bounded log read, before any effect or marker.
+
+    A same-head rerun can replace a failure while its old job log remains
+    readable. Only an unchanged, complete closing observation may act; an
+    inconclusive one acts on and settles nothing.
+    """
+    if observed is None:
+        return False
+    if generation is not None:
+        try:
+            checks: object = observe_remediation_ci(repo, head_sha, read_ci).review_version
+        except PRRemediationDeferred:
+            return False
+        runs: object = None
+    else:
+        checks = _gh_api(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", token)
+        runs = _gh_api(f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
+    status = _gh_api(f"repos/{repo}/commits/{head_sha}/status", token)
+    return _ci_followup_snapshot(checks, runs, status) == observed
+
+
 def _handle_trusted_ci_attention(
     repo: str, pr: dict, token: str, runs: list[dict], entry: object,
     delivery_key: str, tick_budget: TickBudget | None,
@@ -3544,6 +3595,7 @@ def _check_pr_ci_failures(
             for item in [*checks, *runs]
         )
         followup_checks = None
+        followup_generation = None
         review = None
         if (trusted_pr and me and not pr.get("draft") and checks_concluded
                 and failures is not None and type(total_runs) is int and total_runs == len(runs)
@@ -3556,6 +3608,9 @@ def _check_pr_ci_failures(
                         or isinstance(entry, dict) and legacy_key in entry.get("completed_reviews", [])):
                     try:
                         generation = observe_remediation_ci(repo, head_sha, read_ci)
+                        # Current Actions slots plus independently identified
+                        # external checks; an unproven external order defers.
+                        effective = generation.effective_checks
                     except PRRemediationDeferred:
                         pass  # Historical hints are not a verdict on current CI.
                     else:
@@ -3563,8 +3618,8 @@ def _check_pr_ci_failures(
                                 for run in generation.current_runs.values())
                                 and all(job.conclusion not in ("cancelled", "stale")
                                         for job in generation.current_jobs)):
-                            effective = generation.effective_checks
                             followup_checks = {"check_runs": effective, "total_count": len(effective)}
+                            followup_generation = generation
             elif not attention:
                 # An unexplained cancellation is infrastructure attention, not
                 # a CI-only review result.
@@ -3626,88 +3681,96 @@ def _check_pr_ci_failures(
                         )
                         if not reason or reason.startswith("CI checks not green:"):
                             evidence = _remediation_logs(repo, pr, token, failed) if failed else ""
-                            infrastructure = any(
-                                check.get("conclusion") == "startup_failure" for check in failed
-                            ) or bool(re.search(r"toomanyrequests|HTTP 429|runner startup failure", evidence, re.I))
-                            rerun_attempted = bool(
-                                isinstance(entry, dict) and entry.get("head_sha") == head_sha
-                                and entry.get("rerun_attempted")
+                            # The verdict above was observed before the bounded log read. A
+                            # same-head rerun can replace it meanwhile, so re-observe before any
+                            # rerun request, prompt or completion marker; otherwise retry later.
+                            observed = _ci_followup_snapshot(
+                                followup_generation.review_version if followup_generation is not None else checks_data,
+                                None if followup_generation is not None else runs_data, status_data,
                             )
-                            if (infrastructure and rerun_attempted
-                                    and entry.get("rerun_ok")
-                                    and entry.get("rerun_baseline") == failure_snapshot):
-                                continue  # GitHub has not reported the rerun's result yet.
-                            if infrastructure and not rerun_attempted:
-                                rerun_ok = _rerun_infrastructure_jobs(repo, failed, token)
+                            if _ci_followup_still_current(repo, head_sha, token, read_ci, followup_generation, observed):
+                                infrastructure = any(
+                                    check.get("conclusion") == "startup_failure" for check in failed
+                                ) or bool(re.search(r"toomanyrequests|HTTP 429|runner startup failure", evidence, re.I))
+                                rerun_attempted = bool(
+                                    isinstance(entry, dict) and entry.get("head_sha") == head_sha
+                                    and entry.get("rerun_attempted")
+                                )
+                                if (infrastructure and rerun_attempted
+                                        and entry.get("rerun_ok")
+                                        and entry.get("rerun_baseline") == failure_snapshot):
+                                    continue  # GitHub has not reported the rerun's result yet.
+                                if infrastructure and not rerun_attempted:
+                                    rerun_ok = _rerun_infrastructure_jobs(repo, failed, token)
+                                    new[review_ci_key] = {
+                                        "completed_reviews": completed_reviews,
+                                        "rerun_attempted": True, "head_sha": head_sha,
+                                        "rerun_ok": rerun_ok, "rerun_baseline": failure_snapshot,
+                                    }
+                                    if rerun_ok:
+                                        continue
+                                    rerun_attempted = True
+                                names = ", ".join(
+                                    clean_log_tail(BytesIO(str(check.get("name") or "unknown").encode()), 200).decode()
+                                    for check in failed
+                                )
+                                prompt = (
+                                    f"CI follow-up for {repo} PR #{number} on unchanged reviewed head {head_sha}. "
+                                    "This is not a fresh review. "
+                                )
+                                if infrastructure and rerun_attempted:
+                                    prompt += (
+                                        "Infrastructure failure; the one permitted rerun for this head has "
+                                        "already been attempted. Post a PR comment flagging the failure "
+                                        "for the operator; do not rerun again. "
+                                    )
+                                elif reason:
+                                    prompt += (
+                                        f"Request changes naming failed checks ({names or reason}) and "
+                                        "the first failing test or log excerpt. "
+                                    )
+                                    if failed:
+                                        ci_failure_marker = (
+                                            "ci-only:" + hashlib.sha256(completion_key.encode()).hexdigest()[:16]
+                                        )
+                                        prompt += (
+                                            "If this review has no code findings, put the following marker "
+                                            "on its own line in the review body: "
+                                            f"{ci_failure_marker}. Do not include it for code findings. "
+                                        )
+                                else:
+                                    prompt += "CI is green; approve without a full re-review. "
+                                review_extras = dict(
+                                    repo=repo, number=number, event_type="pr_checks_completed",
+                                    head_sha=head_sha, delivery_key=completion_key,
+                                )
+                                recovery_key = _review_recovery_key(review_extras, me)
+                                if _review_refusal_settled(recovery_key):
+                                    continue
+                                _emit(
+                                    prompt + f"\n{pr.get('html_url', '')}" + evidence,
+                                    event_type="pr_checks_completed", reason="checks_concluded",
+                                    repo=repo, number=number, url=pr.get("html_url", ""),
+                                    **_pr_scope_fields(pr, repo, token=token, me=me,
+                                                       trust_cache=trust_cache, tick_budget=tick_budget),
+                                    author=(pr.get("user") or {}).get("login"),
+                                    followup_action=("operator_comment" if infrastructure and rerun_attempted
+                                                     else "review"),
+                                    requested_reviewer=me, checks_concluded=True,
+                                    delivery_key=completion_key, dedup_scope="head_sha,reviewer,failed_checks",
+                                    recovery_key=recovery_key,
+                                )
+                                count += 1
+                                completed_reviews.append(completion_key)
                                 new[review_ci_key] = {
                                     "completed_reviews": completed_reviews,
-                                    "rerun_attempted": True, "head_sha": head_sha,
-                                    "rerun_ok": rerun_ok, "rerun_baseline": failure_snapshot,
+                                    "rerun_attempted": rerun_attempted, "head_sha": head_sha,
+                                    "rerun_ok": bool(isinstance(entry, dict) and entry.get("rerun_ok")),
+                                    "rerun_baseline": (entry.get("rerun_baseline")
+                                                       if isinstance(entry, dict) else None),
+                                    "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
+                                                          else None),
                                 }
-                                if rerun_ok:
-                                    continue
-                                rerun_attempted = True
-                            names = ", ".join(
-                                clean_log_tail(BytesIO(str(check.get("name") or "unknown").encode()), 200).decode()
-                                for check in failed
-                            )
-                            prompt = (
-                                f"CI follow-up for {repo} PR #{number} on unchanged reviewed head {head_sha}. "
-                                "This is not a fresh review. "
-                            )
-                            if infrastructure and rerun_attempted:
-                                prompt += (
-                                    "Infrastructure failure; the one permitted rerun for this head has "
-                                    "already been attempted. Post a PR comment flagging the failure "
-                                    "for the operator; do not rerun again. "
-                                )
-                            elif reason:
-                                prompt += (
-                                    f"Request changes naming failed checks ({names or reason}) and "
-                                    "the first failing test or log excerpt. "
-                                )
-                                if failed:
-                                    ci_failure_marker = (
-                                        "ci-only:" + hashlib.sha256(completion_key.encode()).hexdigest()[:16]
-                                    )
-                                    prompt += (
-                                        "If this review has no code findings, put the following marker "
-                                        "on its own line in the review body: "
-                                        f"{ci_failure_marker}. Do not include it for code findings. "
-                                    )
-                            else:
-                                prompt += "CI is green; approve without a full re-review. "
-                            review_extras = dict(
-                                repo=repo, number=number, event_type="pr_checks_completed",
-                                head_sha=head_sha, delivery_key=completion_key,
-                            )
-                            recovery_key = _review_recovery_key(review_extras, me)
-                            if _review_refusal_settled(recovery_key):
-                                continue
-                            _emit(
-                                prompt + f"\n{pr.get('html_url', '')}" + evidence,
-                                event_type="pr_checks_completed", reason="checks_concluded",
-                                repo=repo, number=number, url=pr.get("html_url", ""),
-                                **_pr_scope_fields(pr, repo, token=token, me=me,
-                                                   trust_cache=trust_cache, tick_budget=tick_budget),
-                                author=(pr.get("user") or {}).get("login"),
-                                followup_action=("operator_comment" if infrastructure and rerun_attempted
-                                                 else "review"),
-                                requested_reviewer=me, checks_concluded=True,
-                                delivery_key=completion_key, dedup_scope="head_sha,reviewer,failed_checks",
-                                recovery_key=recovery_key,
-                            )
-                            count += 1
-                            completed_reviews.append(completion_key)
-                            new[review_ci_key] = {
-                                "completed_reviews": completed_reviews,
-                                "rerun_attempted": rerun_attempted, "head_sha": head_sha,
-                                "rerun_ok": bool(isinstance(entry, dict) and entry.get("rerun_ok")),
-                                "rerun_baseline": (entry.get("rerun_baseline")
-                                                   if isinstance(entry, dict) else None),
-                                "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
-                                                      else None),
-                            }
 
         attention_entry = prior.get(attention_key)
         if not (

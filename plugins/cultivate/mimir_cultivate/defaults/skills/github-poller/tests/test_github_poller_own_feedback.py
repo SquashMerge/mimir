@@ -55,6 +55,8 @@ def _ci_job(api, check_id=9, run_id=28, job_id=19, *, name="tests", conclusion="
         check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/{check_id}",
     )
     api.records[f"repos/{REPO}/actions/runs/{run_id}"] = run.copy()
+    # GitHub reuses the run ID for every attempt; each attempt has its own record.
+    api.records[f"repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}"] = run.copy()
     api.records[f"repos/{REPO}/actions/jobs/{job_id}"] = job
     endpoint = f"repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
     jobs = api.records.get(endpoint, {}).get("jobs", [])
@@ -2998,6 +3000,135 @@ async def test_pr_remediation_ci_selective_rerun_keeps_unsuperseded_failure(fork
     [delivery] = read_pr_ledger(api.home)["deliveries"].values()
     assert [row["job_id"] for row in delivery["order"]["ci"]] == [18, 20]
     assert delivery["order"]["ci_limit"]["failure_job"] == [8, 28, 18]
+
+
+def _produce_ci_hints(api, monkeypatch, capsys, prior=None):
+    """Run the real owned-PR CI producer against the provider fixture."""
+    from unittest.mock import Mock
+
+    def read(endpoint, token, *, paginate=True):
+        if "/pulls?" in endpoint:
+            return [api.pr]
+        return api.http(endpoint, token)[1]
+
+    monkeypatch.setattr(poller, "_gh_api", read)
+    # A cancelled run's one deterministic rerun is infrastructure attention.
+    monkeypatch.setattr(poller, "_rerun_infrastructure_jobs", Mock(return_value=True))
+    since = api.stamp(api.start - 10)
+    _, cursor = poller._check_pr_ci_failures(
+        REPO, since, "offline-provider-token", BOT, prior if prior is not None else {"_last_checked": since},
+        now=datetime.fromtimestamp(api.now, tz=timezone.utc),
+    )
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return [event for event in events if event.get("event_type") == "pr_ci_failure"], cursor, since
+
+
+def _external_check_row(api, check_id=77, *, conclusion="success", **changes):
+    return dict(
+        id=check_id, head_sha=api.head, name="codecov/patch", status="completed", conclusion=conclusion,
+        completed_at=api.stamp(api.now - 1), details_url=f"https://codecov.example.test/{REPO}/pull/372",
+        app={"id": 254, "slug": "codecov"}, check_suite={"id": 9000},
+    ) | changes
+
+
+async def _admit_ci_failure(api, auth, failing_test="file.txt"):
+    args = {"repository": REPO, "pull_request": 372}
+    checkout, _ = await _review_tool(api, auth, "repo_checkout", args)
+    assert checkout.status == "success", checkout.content
+    diff, _ = await _review_tool(api, auth, "repo_diff", {**args, "mode": "base", "failing_test": failing_test})
+    assert "ci_failure_related" in diff.content, diff.content
+    result, _ = await _dispatch_tool(api, auth, "code_change", requested_changes="Fix the failing test")
+    assert result.status == "success", result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+async def test_pr_remediation_ci_cancelled_selective_rerun_keeps_earlier_attempt_failure(
+    fork_review, monkeypatch, capsys,
+):
+    from mimir import github_identity
+    from mimir_cultivate import ci
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    monkeypatch.setattr(github_identity, "confirm_github_identity", lambda *_: BOT)
+    # Attempt 1 failed two jobs. A selective rerun of only "tests" was then
+    # cancelled, so the run's latest conclusion is cancelled. The run ID is
+    # shared by both attempts; the unrerun sibling failed in attempt 1.
+    api.checks = [
+        _ci_job(api, 8, 28, 18, name="not rerun"),
+        _ci_job(api),
+        _ci_job(api, 10, 28, 20, attempt=2, conclusion="cancelled"),
+    ]
+    assert api.records[f"repos/{REPO}/actions/runs/28"]["conclusion"] == "cancelled"
+    assert api.records[f"repos/{REPO}/actions/runs/28/attempts/1"]["conclusion"] == "failure"
+
+    [hint], cursor, since = _produce_ci_hints(api, monkeypatch, capsys)
+    # Discovery keeps both attempt-1 failures; neither was cancelled.
+    assert [row["id"] for row in hint["failed_checks"]] == [8, 9]
+    assert cursor["_last_checked"] != since
+    _, auth = await api.fire(hint)
+    binding = auth.repo_review_state.dispatch_binding
+    # Only the unrerun sibling is still effective; its slot has no successor.
+    assert binding.candidate_id is not None and [job.job_id for job in binding.ci_jobs] == [18]
+    monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (_pytest_job_log("file.txt"), ""))
+    await _admit_ci_failure(api, auth)
+    [delivery] = read_pr_ledger(api.home)["deliveries"].values()
+    assert [row["job_id"] for row in delivery["order"]["ci"]] == [18]
+    assert delivery["order"]["ci_limit"]["failure_job"] == [8, 28, 18]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_base_tip_read")
+@pytest.mark.parametrize("external", ["green", "failed", "unidentified"])
+async def test_pr_remediation_ci_external_check_has_no_actions_authority(
+    fork_review, monkeypatch, capsys, external,
+):
+    from mimir import github_identity
+    from mimir_cultivate import ci, forge
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
+    api = fork_review
+    api.pr["user"]["login"] = BOT
+    api.pr["head"]["repo"]["full_name"] = REPO
+    api.records[f"repos/{REPO}/pulls/372/reviews"] = []
+    monkeypatch.setenv("WORKLINK_REPO", str(api.source))
+    monkeypatch.setattr(github_identity, "confirm_github_identity", lambda *_: BOT)
+    monkeypatch.setattr(ci, "capture_job_log", lambda *_, **__: (_pytest_job_log("file.txt"), ""))
+    other = _external_check_row(api, conclusion="failure" if external == "failed" else "success")
+    if external == "unidentified":
+        del other["app"]
+    actions = _ci_job(api)
+    api.checks = [actions, other]
+    before = read_pr_ledger(api.home)
+
+    hints, cursor, since = _produce_ci_hints(api, monkeypatch, capsys)
+    if external == "unidentified":
+        # A row without a positive app identity is neither an Actions job
+        # nor an external check: discovery defers and keeps the window.
+        assert hints == [] and cursor["_last_checked"] == since
+        api.checks[1]["app"] = {"id": 254, "slug": "codecov"}
+        hints, cursor, since = _produce_ci_hints(api, monkeypatch, capsys, cursor)
+    # Only the Actions failure is a hint, whatever the external check says.
+    [hint] = hints
+    assert [row["id"] for row in hint["failed_checks"]] == [9]
+    if external == "failed":
+        # A hint naming only the external failure binds no job and no order.
+        forged = {key: value for key, value in hint.items() if key not in {"delivery_key", "triage_hint_key"}}
+        forged.update(failed_checks=[{"id": 77}], source_version=forge.remediation_check_version([other]))
+        _, forged_auth = await api.fire(forged)
+        assert forged_auth.repo_review_state.dispatch_binding.candidate_id is None
+        assert read_pr_ledger(api.home) == before
+    _, auth = await api.fire(hint)
+    binding = auth.repo_review_state.dispatch_binding
+    assert binding.candidate_id is not None and [job.job_id for job in binding.ci_jobs] == [19]
+    await _admit_ci_failure(api, auth)
+    [delivery] = read_pr_ledger(api.home)["deliveries"].values()
+    assert [row["job_id"] for row in delivery["order"]["ci"]] == [19]
 
 
 @pytest.mark.asyncio

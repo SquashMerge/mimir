@@ -79,7 +79,7 @@ def ci(monkeypatch, tmp_path):
             return {"workflow_runs": [run], "total_count": 1}
         if endpoint == "repos/o/r/actions/jobs/101":
             return job
-        if endpoint == "repos/o/r/actions/runs/50":
+        if endpoint in ("repos/o/r/actions/runs/50", "repos/o/r/actions/runs/50/attempts/1"):
             return run
         if endpoint == "repos/o/r/actions/runs/50/attempts/1/jobs?per_page=100":
             return {"jobs": [job], "total_count": 1}
@@ -469,3 +469,160 @@ def test_capture_is_bounded_and_deduplicated(ci, monkeypatch, jobs):
     assert captures == ([101, 102, 103] if jobs == "distinct" else [101])
     if jobs == "distinct":
         assert "additional failing jobs omitted" in result
+
+
+def _ci_followup_state(ci, monkeypatch, author):
+    """Serve CI from mutable state so a test can move it during the real log read."""
+    ci.pr["user"]["login"] = author
+    if author != "bot":
+        monkeypatch.setattr(poller, "_trusted_pr", lambda *a, **kw: True)
+    # The bot's own COMMENTED review on the head defers its verdict to CI.
+    ci.review.update(user={"login": "bot"}, state="COMMENTED", body="")
+    state = SimpleNamespace(
+        checks=[ci.check], runs=[ci.run], attempts={(50, 1): ci.run}, jobs={(50, 1): [ci.job]},
+        job_rows={101: ci.job}, incomplete=False, log=b"FAILED tests/test_x.py::test_x - assert 1\n",
+        during_log=None, posts=[], statuses=[],
+    )
+
+    def respond(data):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(data), stderr="")
+
+    original = poller.subprocess.run
+
+    def gh(argv, **kwargs):
+        if "--allow-escape-sequences" in argv:
+            ci.calls.append(argv)
+            kwargs["stdout"].write(state.log)
+            if state.during_log is not None:
+                state.during_log()
+                state.during_log = None
+            return SimpleNamespace(returncode=0, stderr=b"")
+        if "--method" in argv:
+            state.posts.append(argv)
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        endpoint = argv[2]
+        if endpoint == f"repos/o/r/commits/{HEAD}/status":
+            return respond({"statuses": state.statuses})
+        if endpoint == f"repos/o/r/commits/{HEAD}/check-runs?filter=all&per_page=100":
+            return respond({"check_runs": state.checks, "total_count": len(state.checks)})
+        if endpoint == f"repos/o/r/commits/{HEAD}/check-runs?per_page=100":
+            latest = {}
+            for row in state.checks:
+                latest[row["name"]] = row  # GitHub's default listing keeps the latest per name.
+            return respond({"check_runs": list(latest.values()), "total_count": len(latest)})
+        if endpoint == f"repos/o/r/actions/runs?head_sha={HEAD}&per_page=100":
+            total = len(state.runs) + int(state.incomplete)
+            return respond({"workflow_runs": state.runs, "total_count": total})
+        for (run_id, attempt), record in state.attempts.items():
+            if endpoint == f"repos/o/r/actions/runs/{run_id}/attempts/{attempt}":
+                return respond(record)
+            if endpoint == f"repos/o/r/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100":
+                rows = state.jobs[run_id, attempt]
+                return respond({"jobs": rows, "total_count": len(rows)})
+        if endpoint.startswith("repos/o/r/actions/jobs/") and int(endpoint.rsplit("/", 1)[1]) in state.job_rows:
+            return respond(state.job_rows[int(endpoint.rsplit("/", 1)[1])])
+        for run in state.runs:
+            if endpoint == f"repos/o/r/actions/runs/{run['id']}":
+                return respond(run)
+        return original(argv, **kwargs)
+
+    monkeypatch.setattr(poller.subprocess, "run", gh)
+    monkeypatch.setattr(poller, "_review_has_pending_turn", lambda *_: False)
+
+    def rerun_succeeds():
+        # A same-head rerun of the failed job: the run ID is reused by attempt 2.
+        rerun = dict(ci.run, run_attempt=2, conclusion="success")
+        check = dict(ci.check, id=98, conclusion="success", completed_at="2026-09-08T11:30:00Z",
+                     details_url="https://github.com/o/r/actions/runs/50/job/102")
+        job = dict(ci.job, id=102, run_attempt=2, conclusion="success", completed_at=check["completed_at"],
+                   check_run_url="https://api.github.com/repos/o/r/check-runs/98")
+        state.runs[:] = [rerun]
+        state.attempts.update({(50, 1): dict(ci.run), (50, 2): rerun})
+        state.jobs[50, 2] = [job]
+        state.job_rows[102] = job
+        state.checks[:] = [ci.check, check]
+
+    def external_fails():
+        # Another GitHub App's check completes red; it is not an Actions job.
+        state.checks.append({
+            "id": 77, "head_sha": HEAD, "name": "codecov/patch", "status": "completed", "conclusion": "failure",
+            "completed_at": "2026-09-08T11:30:00Z", "details_url": "https://codecov.example.test/o/r/pull/42",
+            "app": {"id": 254, "slug": "codecov"}, "check_suite": {"id": 9000},
+        })
+
+    def run_cancelled():
+        # A new workflow run on the head, cancelled before starting any job.
+        cancelled = dict(ci.run, id=60, workflow_id=9, run_number=30, check_suite_id=1060,
+                         conclusion="cancelled", updated_at="2026-09-08T11:30:00Z")
+        state.runs.append(cancelled)
+        state.attempts[60, 1] = cancelled
+        state.jobs[60, 1] = []
+
+    def status_fails():
+        state.statuses.append({"context": "deploy/preview", "state": "failure"})
+
+    state.rerun_succeeds = rerun_succeeds
+    state.external_fails = external_fails
+    state.run_cancelled = run_cancelled
+    state.status_fails = status_fails
+    return state
+
+
+def _followups(capsys):
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return [event for event in events if event.get("event_type") == "pr_checks_completed"]
+
+
+@pytest.mark.parametrize("author", ["bot", "contributor"])
+@pytest.mark.parametrize("change", [
+    "replaced", "replaced_infrastructure", "inconclusive", "external_failed", "run_cancelled", "status_failed",
+])
+def test_ci_followup_reobserves_after_bounded_log_read(ci, monkeypatch, capsys, author, change):
+    state = _ci_followup_state(ci, monkeypatch, author)
+    if change == "replaced_infrastructure":
+        state.log = b"Error: toomanyrequests: HTTP 429 from the registry\n"
+    state.during_log = {
+        "inconclusive": lambda: setattr(state, "incomplete", True),
+        "external_failed": state.external_fails, "run_cancelled": state.run_cancelled,
+        "status_failed": state.status_fails,
+    }.get(change, state.rerun_succeeds)
+
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "test-token", "bot", {}, now=NOW)
+    # The old job log stayed readable, but the verdict it would support is
+    # obsolete or unproven: no review prompt, rerun request or marker.
+    assert _followups(capsys) == [] and state.posts == []
+    assert sum("--allow-escape-sequences" in call for call in ci.calls) == 1
+    assert "42:review_ci" not in cursor
+
+    state.incomplete = False
+    _, cursor = poller._check_pr_ci_failures("o/r", SINCE, "test-token", "bot", cursor, now=NOW)
+    followups = _followups(capsys)
+    if change == "run_cancelled":
+        # A cancellation is infrastructure attention, not a CI-only verdict.
+        assert followups == [] and "42:review_ci" not in cursor
+        return
+    [followup] = followups
+    if change in {"inconclusive", "external_failed", "status_failed"}:
+        # Acted on only after a complete, unchanged re-observation.
+        assert "Request changes naming failed checks" in followup["prompt"]
+        assert sum("--allow-escape-sequences" in call for call in ci.calls) == 2
+        if change == "external_failed":
+            assert "codecov/patch" in followup["prompt"]
+    else:
+        assert "CI is green; approve without a full re-review" in followup["prompt"]
+        assert state.posts == []
+    assert cursor["42:review_ci"]["completed_reviews"] == [followup["delivery_key"]]
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_ci_followup_unproven_observation_never_matches(monkeypatch, owned):
+    # Two incomplete observations are not the same generation.
+    monkeypatch.setattr(poller, "_gh_api", lambda *_a, **_k: None)
+    generation = SimpleNamespace(review_version="v") if owned else None
+
+    def unavailable(_endpoint):
+        raise poller.PRRemediationDeferred("unavailable")
+
+    monkeypatch.setattr(poller, "observe_remediation_ci", lambda *_a: SimpleNamespace(review_version=None))
+    assert poller._ci_followup_snapshot(None, None, None) is None
+    assert not poller._ci_followup_still_current("o/r", HEAD, "t", unavailable, generation, None)
