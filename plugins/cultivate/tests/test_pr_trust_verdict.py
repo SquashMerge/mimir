@@ -10,6 +10,12 @@ from mimir.models import InformationFlowState
 from mimir_cultivate.forge import GitHubForgeClient, pr_trust_verdict
 
 
+def _scope(**fields):
+    # pr_trust_verdict reads RepoPRActionScope.pinned_review (default False)
+    # since #2379 (9b2e2483d). These cases are ordinary, non-pinned scopes.
+    return SimpleNamespace(pinned_review=False, **fields)
+
+
 @pytest.mark.parametrize(
     ("verified", "login", "owner", "collaborator", "expected"),
     [
@@ -23,7 +29,7 @@ from mimir_cultivate.forge import GitHubForgeClient, pr_trust_verdict
     ],
 )
 def test_fork_head_identity(verified, login, owner, collaborator, expected):
-    scope = SimpleNamespace(
+    scope = _scope(
         canonical_repo="acme/repo", head_repo=f"{owner}/repo",
         pr_number=7, observed_head_sha="a" * 40, pull_request_author="outsider",
     )
@@ -39,7 +45,7 @@ def test_fork_head_identity(verified, login, owner, collaborator, expected):
 
 
 def test_base_head_ignores_event_actor_and_unavailable_collaborator_api():
-    scope = SimpleNamespace(
+    scope = _scope(
         canonical_repo="acme/repo", head_repo="acme/repo", pr_number=7,
         observed_head_sha="a" * 40, pull_request_author="dependabot[bot]",
     )
@@ -54,7 +60,7 @@ def test_base_head_ignores_event_actor_and_unavailable_collaborator_api():
 
 
 def test_native_identity_snapshot_must_match_scoped_head_repository():
-    scope = SimpleNamespace(
+    scope = _scope(
         canonical_repo="acme/repo", head_repo="acme/repo", pr_number=7,
         observed_head_sha="a" * 40, pull_request_author="dependabot[bot]",
     )
@@ -76,7 +82,7 @@ def test_native_identity_snapshot_must_match_scoped_head_repository():
 
 
 def test_fork_head_identity_lookup_unavailable():
-    scope = SimpleNamespace(
+    scope = _scope(
         canonical_repo="acme/repo", head_repo="collaborator/repo", pr_number=7,
         observed_head_sha="a" * 40, pull_request_author="outsider",
     )
@@ -118,7 +124,7 @@ def test_github_head_commit_identity_uses_verified_and_linked_login(monkeypatch)
 
 
 def _native_case():
-    scope = SimpleNamespace(
+    scope = _scope(
         canonical_repo="acme/repo", head_repo="acme/repo", pr_number=7,
         observed_head_sha="a" * 40, pull_request_author="collaborator",
     )
