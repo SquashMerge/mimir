@@ -1440,6 +1440,11 @@ async def test_pr_remediation_publish_fails_closed_without_cas(publish_case, mon
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
     elif problem in {"closed", "retargeted", "pull_ref_mismatch"}:
+        if problem == "pull_ref_mismatch":
+            # The mirror already holds the head, as on a later generation; only
+            # the provider's PR ref disagrees with the observed head.
+            _sh(case.origin, "update-ref", "refs/pull/31/head", case.reviewed)
+            pr_publish.fetch_pr_head(pr_publish.ensure_mirror(case.runtime, case.order), 31, case.reviewed)
         real_live = provider.live_pr
 
         def live_pr(repo, number):
