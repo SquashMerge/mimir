@@ -3692,8 +3692,11 @@ def test_published_transition_failure_is_reaped_to_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: str, release_first: bool,
 ) -> None:
     import mimir_cultivate.worklink.orchestrator as orchestrator
+    from mimir_cultivate.worklink import control
+    from mimir_cultivate.worklink.ci_recovery import resume_for_home
     from mimir_cultivate.worklink.claims import _ChainlinkContentionExhausted
     from mimir_cultivate.worklink.control import reconcile_run_states
+    from mimir_cultivate.worklink.pr_ownership import bound_leaf_settlements
 
     repo = tmp_path / "repo"
     checkout = repo.parent / ".worklink" / repo.name / "441-1"
@@ -3769,11 +3772,30 @@ def test_published_transition_failure_is_reaped_to_review(
     assert "worklink:review" not in labels
     assert ("worklink:in-progress" in labels) == (failure_step == "unlabel")
     assert held is not release_first
-    assert load_run_state(tmp_path, 441) is None
+    retained = load_run_state(tmp_path, 441)
+    if release_first:
+        # The legacy finalizer released the lock and cleared the pointer first.
+        assert retained is None
+    else:
+        # The recorded protected terminal decision keeps the publication's own
+        # controller pointer (never a worker handle) until its settlement replays.
+        assert retained is not None
+        assert (retained.attempt, retained.phase, retained.handle_substrate) == (1, "claiming", "controller")
+        assert retained.opencode_session_id is None and retained.shim_pid is None
+        assert 441 in bound_leaf_settlements(tmp_path)
+    expected_alive = [] if retained is None else [retained]
     labels_before = labels.copy()
-    assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == []
+    assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == expected_alive
     assert labels == labels_before
     assert held is not release_first
+    # A controller restart leaves the pointer's PID dead. Startup orphan
+    # reconciliation must still neither release, relabel nor clear it.
+    with monkeypatch.context() as restarted:
+        restarted.setattr(control, "process_is_alive", lambda state: False)
+        assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == expected_alive
+    assert labels == labels_before
+    assert held is not release_first
+    assert load_run_state(tmp_path, 441) == retained
 
     claims = ChainlinkClaims(
         agent_id="reaper", home_path=tmp_path, runner=runner, max_attempts=1,
@@ -3814,6 +3836,15 @@ def test_published_transition_failure_is_reaped_to_review(
     assert held
     fail_transition = False
     assert claims.reap_home(ttl=timedelta(minutes=1)).reaped == records
+    assert labels == {"worklink", "worklink:review"}
+    assert not held
+    # The reaper never read the retained pointer. CI recovery replays the
+    # protected settlement against the routed issue and retires it.
+    assert load_run_state(tmp_path, 441) == retained
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *args, **kwargs: runner)
+    asyncio.run(resume_for_home(tmp_path))
+    assert load_run_state(tmp_path, 441) is None
+    assert 441 not in bound_leaf_settlements(tmp_path)
     assert labels == {"worklink", "worklink:review"}
     assert not held
     assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == []
@@ -4373,13 +4404,35 @@ def test_leaf_controller_holds_issue_lock_before_run_state(tmp_path, monkeypatch
     asyncio.run(getattr(WorklinkRunner(home=tmp_path, repo=tmp_path), operation)(2152))
 
 
-def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_path: Path) -> None:
+def test_published_failed_lock_release_is_logged_without_orphan_run_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A routed, published leaf whose release fails keeps a protected pointer.
+
+    The pointer belongs to the leaf's protected terminal settlement, not to an
+    orphaned worker: startup orphan reconciliation leaves it alone even after
+    a controller restart, and CI recovery retires it once Chainlink releases.
+    """
+    import mimir_cultivate.worklink.orchestrator as orchestrator
+    from mimir_cultivate.worklink import control
+    from mimir_cultivate.worklink.ci_recovery import resume_for_home
+    from mimir_cultivate.worklink.control import reconcile_run_states
+    from mimir_cultivate.worklink.pr_ownership import bound_leaf_settlements
+
     _reset_logger_for_tests()
     events = tmp_path / "logs" / "events.jsonl"
     logger = init_logger(events, session_id="test-worklink")
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
-    calls, runner = _orchestrator_runner(repo, worktree, release_returncode=1)
+    calls, base_runner = _orchestrator_runner(repo, worktree)
+    release_fails = True
+
+    def runner(args, **kwargs):
+        if release_fails and isinstance(args, list) and args[:3] == ["chainlink", "locks", "release"]:
+            calls.append(args)
+            return cp(args, returncode=1, stderr="release denied\n")
+        return base_runner(args, **kwargs)
+
     registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
@@ -4391,7 +4444,11 @@ def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_pa
 
     assert result.status == "failed"
     assert result.reason == "terminal recovery incomplete: Chainlink lock release failed"
-    assert load_run_state(tmp_path, 441) is None
+    retained = load_run_state(tmp_path, 441)
+    assert retained is not None
+    assert (retained.attempt, retained.phase, retained.handle_substrate) == (1, "claiming", "controller")
+    assert retained.opencode_session_id is None and retained.shim_pid is None
+    assert 441 in bound_leaf_settlements(tmp_path)
     assert ["chainlink", "issue", "label", "441", "worklink:review"] in calls
     logger.flush_sync()
     records = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
@@ -4409,7 +4466,30 @@ def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_pa
     )
     assert recovery["lock_released"] is False
     assert recovery["label_transition_applied"] is True
-    assert recovery["state_retained"] is False
+    assert recovery["state_retained"] is True
+    # After a controller restart the pointer's PID is dead; it is still not an
+    # orphan to release, relabel or clear.
+    reconciled_from = len(calls)
+    with monkeypatch.context() as restarted:
+        restarted.setattr(control, "process_is_alive", lambda state: False)
+        assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == [retained]
+    assert not any(
+        isinstance(call, list) and call[:1] == ["chainlink"] and call[1:3] != ["locks", "list"]
+        and call[1:3] != ["issue", "show"]
+        for call in calls[reconciled_from:]
+    )
+    assert load_run_state(tmp_path, 441) == retained
+    assert "441" in base_runner.locks.table
+    # Once Chainlink confirms the release, CI recovery's settlement replay
+    # releases the exact reservation and retires the pointer.
+    release_fails = False
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *args, **kwargs: runner)
+    asyncio.run(resume_for_home(tmp_path))
+    assert ["chainlink", "locks", "release", "441"] in calls[reconciled_from:]
+    assert "441" not in base_runner.locks.table
+    assert load_run_state(tmp_path, 441) is None
+    assert 441 not in bound_leaf_settlements(tmp_path)
+    assert sum(isinstance(c, list) and c[:3] == ["gh", "pr", "create"] for c in calls) == 1
     _reset_logger_for_tests()
 
 
