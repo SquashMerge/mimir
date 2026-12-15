@@ -2,8 +2,8 @@
 
 The main pool (v2, 2026-11-21) has two slots.
 
-* ``MIMIR_HEAVY_TIER=medium`` (the default, 2026-12-15) holds ONE slot. Two
-  medium jobs can run at once. Use it for verification, builds and tests whose
+* ``MIMIR_HEAVY_TIER=medium`` (the default, 2026-12-15) holds ONE slot. With
+  ``MIMIR_HEAVY_MAIN_SLOTS`` (default 2, up to 8) medium jobs can run at once. Use it for verification, builds and tests whose
   timing is not being measured.
 * ``MIMIR_HEAVY_TIER=large`` holds BOTH main slots, then waits for running small
   jobs to finish. Use it for measurements and anything that needs a quiet machine.
@@ -549,11 +549,43 @@ class Queue:
         return False
 
 
-def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat) -> None:
+def _main_slot_number(base: str, name: str) -> int | None:
+    """1 for ``<file>.lease``, k for ``<file>.lease<k>`` (k >= 2), else None."""
+    match = re.fullmatch(re.escape(Path(base).name) + r"\.lease([2-9]|[1-9][0-9]+)?", name)
+    if match is None:
+        return None
+    return int(match.group(1)) if match.group(1) else 1
+
+
+def _main_slot_path(base: str, number: int) -> Path:
+    return Path(base + (".lease" if number == 1 else f".lease{number}")).absolute()
+
+
+def _other_main_slots(base: str, configured: int, stale: float) -> list[Lease]:
+    """Live main slots numbered above ours: participants configured with more slots."""
+    folder = Path(base).absolute().parent
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    numbers = sorted(n for n in (_main_slot_number(base, name) for name in names)
+                     if n is not None and n > configured)
+    return [Lease(_main_slot_path(base, n), stale) for n in numbers]
+
+
+def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
+             slots: int = 2) -> None:
+    """Take one main slot (medium) or all of them (large), in FIFO order.
+
+    ``slots`` (MIMIR_HEAVY_MAIN_SLOTS, default 2) may differ between participants
+    during a rollout. A large job therefore also waits for every higher-numbered
+    slot another participant holds, and a medium takes slot k > 1 only while every
+    lower slot is held by a medium, so it never starts beside a large job.
+    """
     stale = max(stale, 3 * interval)
-    slot1 = Lease(Path(base + ".lease").absolute(), stale)
-    slot2 = Lease(Path(base + ".lease2").absolute(), stale)
-    for lease in (slot1, slot2):
+    leases = [Lease(_main_slot_path(base, n), stale) for n in range(1, slots + 1)]
+    slot1 = leases[0]
+    for lease in leases:
         _sweep_retired(lease.path)
     # Transition: helpers started before the FIFO queue (2026-11-21) mark a
     # waiting large job with ``<file>.intent``. Honour it so they are not skipped.
@@ -583,7 +615,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
     def give_back() -> None:
         # Only a large job keeps a slot before its command starts, and only as
         # the head of the queue. Its command has not started, so this is safe.
-        for path in (slot2.path, slot1.path):
+        for path in reversed([lease.path for lease in leases]):
             fd = hb.held.pop(path, None)
             if fd is not None:
                 try:
@@ -610,30 +642,43 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             give_back()
             legacy_intent.probe_stale()
         elif tier == "large":
-            if slot1.path not in hb.held:
-                take(slot1, "slot1")
-            if slot2.path not in hb.held:
-                take(slot2, "slot2")
-            if slot1.path in hb.held and slot2.path in hb.held:
-                done()
-                return
+            for number, lease in enumerate(leases, 1):
+                if lease.path not in hb.held:
+                    take(lease, f"slot{number}")
+            if all(lease.path in hb.held for lease in leases):
+                # Slots beyond our own count belong to participants configured
+                # with more. Wait for them to drain; a medium cannot take one
+                # while we hold slot 1, so this converges.
+                others = _other_main_slots(base, slots, stale)
+                for other in others:
+                    other.probe_stale()
+                if not any(other.path.exists() for other in others):
+                    done()
+                    return
         else:
             if take(slot1, "slot1"):
                 done()
                 return
-            # Slot 2 only beside a medium: a v1 or unknown slot-1 holder
+            # Slot k > 1 only beside mediums: a v1 or unknown lower holder
             # counts as large and must keep the machine to itself.
-            if slot1.holder_tier() == "medium" and take(slot2, "slot2"):
-                done()
-                return
-            slot2.probe_stale()
+            for number in range(2, slots + 1):
+                if all(lower.holder_tier() == "medium" for lower in leases[:number - 1]):
+                    if take(leases[number - 1], f"slot{number}"):
+                        done()
+                        return
+                leases[number - 1].probe_stale()
         time.sleep(min(interval, 0.1))
 
 
 def _large_active(base: str, stale: float) -> bool:
     """True while a large job holds a main slot: running, or reserving the machine."""
-    return any(Lease(Path(base + name).absolute(), stale).holder_tier() == "large"
-               for name in (".lease", ".lease2"))
+    folder = Path(base).absolute().parent
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return False
+    return any(Lease(_main_slot_path(base, n), stale).holder_tier() == "large"
+               for n in (_main_slot_number(base, name) for name in names) if n is not None)
 
 
 def _small_leases(base: str, stale: float) -> list[Lease]:
@@ -950,6 +995,14 @@ def run(command: list[str]) -> int:
         env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
     else:
         raise ValueError("MIMIR_HEAVY_TIER must be small, medium or large")
+    # Main-pool slot count. Raise it only once every participant runs a helper that
+    # knows about it: older helpers ignore slots beyond 2.
+    try:
+        main_slots = int(os.environ.get("MIMIR_HEAVY_MAIN_SLOTS", "2") or "2")
+    except ValueError:
+        raise ValueError("MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8") from None
+    if not 2 <= main_slots <= 8:
+        raise ValueError("MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8")
     stale = _seconds("MIMIR_HEAVY_STALE_SECONDS", "600")
     interval = _seconds("MIMIR_HEAVY_HEARTBEAT_SECONDS", "1")
     if interval >= stale:
@@ -979,7 +1032,7 @@ def run(command: list[str]) -> int:
                       "queues as medium and runs after it", file=sys.stderr, flush=True)
                 tier, small, promoted = "medium", False, True
             if not small:
-                _acquire(base, tier, stale, interval, hb)
+                _acquire(base, tier, stale, interval, hb, main_slots)
             if tier == "large":
                 _drain_small(base, stale, interval, hb)
             acquired = time.monotonic()
