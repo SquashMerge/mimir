@@ -1840,20 +1840,37 @@ def test_owner_label_is_sanitised_display_metadata(tmp_path: Path, start, raw: s
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 
-def test_metrics_attribute_each_job_without_env_values(tmp_path: Path, start) -> None:
-    """A cap kill or long wait must be traceable to its owner, never leaking env values."""
-    child = start("/usr/bin/env", "API_TOKEN=s3cr3t-value", "/usr/bin/true", "--lane", "lint", "extra",
+def test_metrics_attribute_each_job_without_any_argument(tmp_path: Path, start) -> None:
+    """A cap kill or long wait must be traceable to its owner, never leaking arguments.
+
+    Credentials can be environment assignments, option values or positional words, so
+    the metrics record keeps only the executable's name plus the explicit label.
+    """
+    child = start("/usr/bin/env", "-u", "UNSET_ME", "API_TOKEN=s3cr3t-env", "/usr/bin/true",
+                  "--token=s3cr3t-option", "--password", "s3cr3t-value", "s3cr3t-positional",
                   MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_LABEL="gh:SquashMerge/trellis lint #7")
     _, err = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
     assert child.returncode == 0, err
-    child = start("true", MIMIR_HEAVY_TIER="small")
+    child = start("true", "s3cr3t-bare", MIMIR_HEAVY_TIER="small")
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     text = _slot(tmp_path, "metrics").read_text()
-    assert "s3cr3t" not in text and "API_TOKEN" not in text
+    for secret in ("s3cr3t", "API_TOKEN", "UNSET_ME", "--token", "--password"):
+        assert secret not in text, secret
     labelled, plain = [json.loads(line) for line in text.splitlines()]
     assert labelled["label"] == "gh:SquashMerge/trellis lint #7"
-    assert labelled["cmd"] == "env true --lane lint"  # paths reduced, four words kept
+    assert labelled["cmd"] == "true"  # looked through env and its options; no arguments
     assert "label" not in plain and plain["cmd"] == "true"
+
+
+@pytest.mark.parametrize("command, expected", [
+    (["/usr/bin/env"], "env"),
+    (["env", "-i", "A=1", "-u", "B", "cargo", "test", "--", "secret"], "cargo"),
+    (["sh", "tools/verify", "--lane", "lint"], "sh"),
+    (["/opt/homebrew/bin/gtimeout/", "10"], "gtimeout"),
+    ([], None),
+])
+def test_command_summary_is_the_executable_only(command, expected) -> None:
+    assert _helper()._command_summary(command) == expected
 
 
 def test_small_job_that_loses_a_race_with_a_large_job_gives_its_slot_back(tmp_path: Path,
