@@ -27,6 +27,10 @@ from test_ci_live_guards import mutate
 from test_worklink_ci_gate import B, PR, Forge, check
 
 
+# The Worklink lock claimant a real Chainlink reports as each lock's agent_id.
+TRACKER = "tracker"
+
+
 @pytest.fixture
 def restart_rig(tmp_path, monkeypatch):
     home = tmp_path.resolve()
@@ -61,11 +65,20 @@ def restart_rig(tmp_path, monkeypatch):
     forge = Forge({})
     forge.comments = [claim.to_comment()]
     events, cancellations = [], []
+    # Since #2379 (b02414ba5) a protected leaf binds its CI wait to the exact
+    # tracker receipt, so the fake tracker reports what Chainlink does: the
+    # configured claimant and a fresh stamp per acquired lock.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER)
+    reservations = iter(range(1, 1000))
+    forge.locks["2050"].update(agent_id=TRACKER, claimed_at="reservation-0")
 
     def runner(args, **kwargs):
         if args[:2] == ["git", "-C"]:
             return subprocess.run(args, capture_output=True, text=True, timeout=30)
-        return forge(args, **kwargs)
+        result = forge(args, **kwargs)
+        if args[1:3] == ["locks", "claim"] and "already hold" not in result.stdout:
+            forge.locks[args[3]].update(agent_id=TRACKER, claimed_at=f"reservation-{next(reservations)}")
+        return result
 
     @dataclass(frozen=True)
     class Spec:
@@ -193,13 +206,40 @@ async def crash_during_wait(rig, monkeypatch):
     return state
 
 
+def write_checkpoint(rig, data):
+    """Persist a checkpoint the way save_checkpoint does.
+
+    Since #2379 the PR ledger's copy is the authority for a protected leaf (the
+    file is its projection), so a changed checkpoint goes to both, bound to its
+    new identity, keeping the tracker reservation the wait recorded.
+    """
+    from mimir_cultivate.worklink.pr_ownership import mark_leaf_ci, read_pr_ledger
+
+    mark_leaf_ci(
+        rig.home, 2050, 1, PR, head=data["evidence"]["head_sha"], deadline=data["state"]["ci_deadline_at"],
+        checkpoint=ci_recovery._checkpoint_identity(data), payload=data,
+        remote_claim=read_pr_ledger(rig.home)["remote_claims"].get("2050"),
+    )
+    path = ci_recovery.checkpoint_path(rig.home, 2050)
+    path.write_text(json.dumps(data))
+    return path
+
+
+def remove_checkpoint(rig):
+    """Lose the checkpoint itself: the protected ledger copy and its file."""
+    from mimir_cultivate.worklink.pr_ownership import pr_ledger_transaction
+
+    with pr_ledger_transaction(rig.home) as ledger:
+        ledger["leaf_bindings"]["2050/1"]["payload"] = None
+    ci_recovery.checkpoint_path(rig.home, 2050).unlink()
+
+
 def update_checkpoint_state(rig, state):
     save_run_state(rig.home, state)
     path = ci_recovery.checkpoint_path(rig.home, 2050)
     data = json.loads(path.read_text())
     data["state"] = state.to_json()
-    path.write_text(json.dumps(data))
-    return path
+    return write_checkpoint(rig, data)
 
 
 def renumber_metadata(metadata):
@@ -463,12 +503,13 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
     state = await crash_during_wait(rig, monkeypatch)
     path = ci_recovery.checkpoint_path(rig.home, 2050)
     data = json.loads(path.read_text())
+    original = json.loads(path.read_text())
     if fault == "head":
         rig.forge.head = B
     elif fault in {"closed", "merged"}:
         rig.forge.state = fault.upper()
     elif fault == "missing":
-        path.unlink()
+        remove_checkpoint(rig)
     elif fault == "publication":
         data["publication"] = None
     elif fault == "metadata_token":
@@ -499,8 +540,8 @@ async def test_ci_wait_restart_fails_closed(restart_rig, monkeypatch, fault):
         state = replace(state, handle_substrate="local_subprocess")
         save_run_state(rig.home, state)
         data["state"] = state.to_json()
-    if fault != "missing":
-        path.write_text(json.dumps(data))
+    if fault != "missing" and data != original:
+        write_checkpoint(rig, data)
     checkpoint = path.read_bytes() if fault != "missing" else None
 
     async def unauthorized_wait(*args, **kwargs):
@@ -538,7 +579,8 @@ async def test_ci_wait_restart_resume_path_mutant(restart_rig, monkeypatch):
 @pytest.mark.asyncio
 async def test_ci_wait_restart_deadline_reset_mutant(restart_rig, monkeypatch):
     mutate(monkeypatch, type(restart_rig.worker), "resume_starved_ci",
-        "ci_deadline_at=state.ci_deadline_at if _restart_state is not None else None,", "ci_deadline_at=None,")
+        "ci_deadline_at=state.ci_deadline_at if _restart_state is not None or restarting_protected else None,",
+        "ci_deadline_at=None,")
     with pytest.raises(AssertionError):
         await test_ci_wait_restart_resumes_then_green(restart_rig, monkeypatch, "boot", True, False)
 
@@ -572,7 +614,10 @@ async def test_ci_wait_live_controller_is_left_owned(restart_rig, monkeypatch, e
     async def no_reattach(*args, **kwargs):
         raise AssertionError("live controller must keep sole ownership")
 
+    # Since #2379 the reaper continues a protected leaf's wait through
+    # resume_starved_ci rather than reattach; neither may take it over.
     monkeypatch.setattr(type(rig.worker), "reattach", no_reattach)
+    monkeypatch.setattr(type(rig.worker), "resume_starved_ci", no_reattach)
     if entry == "boot":
         monkeypatch.setenv("WORKLINK_REPO", str(rig.checkout))
         assert server.reattach_inflight_worklink_runs(rig.home,
