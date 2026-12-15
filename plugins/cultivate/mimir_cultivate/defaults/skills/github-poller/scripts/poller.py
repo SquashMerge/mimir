@@ -161,7 +161,7 @@ from mimir_cultivate.forge import (
     remediation_cancelled_runs, remediation_check_in_runs, remediation_discovery_failures,
 )
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
-from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, RepositoryInventory
+from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, BASE_MERGE_LIMIT_EVENT, RepositoryInventory
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
@@ -3228,7 +3228,7 @@ def _check_own_changes_requested(
         reviewer_logins = sorted({review["user"]["login"] for review in blocking})
         reviewers = ", ".join(f"@{login}" for login in reviewer_logins)
         prompt = (
-            f"PR #{number} on {repo} is stuck at CHANGES_REQUESTED: "
+            f"PR #{number} on {repo}: CHANGES_REQUESTED: "
             f"{title}\n"
             f"{reviewers} requested changes (current head {head_sha[:8]}).\n"
             f"Read the current reviews, inline and PR comments "
@@ -4039,6 +4039,7 @@ def _base_advance_refusals(home: Path, now: datetime) -> _BaseAdvanceRefusals:
     outcomes = _read_outcomes_since(
         home / "logs" / "events.jsonl", f"poller:{POLLER_NAME}",
         (now - BASE_ADVANCED_REFUSAL_WINDOW).isoformat(),
+        additional_types=(BASE_MERGE_LIMIT_EVENT,),
     )
     streaks: _BaseAdvanceRefusals = {}
     for outcome in outcomes:
@@ -4063,7 +4064,7 @@ def _base_advance_refusals(home: Path, now: datetime) -> _BaseAdvanceRefusals:
         if (
             isinstance(refusals, list) and refusals
             and all(refusal == binding for refusal in refusals)
-            and (outcome.get("type") == "turn_completed"
+            and (outcome.get("type") in {"turn_completed", BASE_MERGE_LIMIT_EVENT}
                  or outcome.get("attempt_disposition") == "exempt_hard_refusal")
         ):
             # Repeated calls within the same turn are one refusal.

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from mimir.poller_tracker import safe_url
+from mimir.poller_tracker import tracker_poller_state_dir as poller_state_dir
 
 from ..worklink.dispatch_failures import delivery_receipt_exists
 from ..worklink.merge_closure import ClosureReadError, Runner, read_pr_snapshot
@@ -46,10 +47,6 @@ def _latest_milestone(queued: Mapping[str, Mapping[str, Any]]) -> int:
         if event in _RANK and (entry["stage"] in _OPEN_STAGES or entry["result"] != "unset")
     ]
     return max(ranks, default=-1)
-
-
-def poller_state_dir(home: Path) -> Path:
-    return home / "state" / "pollers" / "tracker-poller"
 
 
 def _split(ext_ref: str) -> tuple[str, str]:

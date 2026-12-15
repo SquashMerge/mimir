@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
     from mimir.pollers import GithubPRHandoff, GithubPRReviewBinding
+    from .repository import _RepoTestRetry
     from .worklink.compute import PRRemediationCILimit
 
 
@@ -166,10 +167,25 @@ class RepoReviewState:
     detached_review_lease: object = field(default=None, init=False, repr=False, compare=False)
     git_expected_head: str | None = field(default=None, init=False, repr=False, compare=False)
     full_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Host-only proof of passed legs from an incomplete background run.
+    _repo_test_retry: _RepoTestRetry | None = field(default=None, init=False, repr=False, compare=False)
     conflict_evidence_head: str | None = field(default=None, init=False, repr=False, compare=False)
     conflict_merge: object = field(default=None, init=False, repr=False, compare=False)
     interrupted_operation: InterruptedPROperation | None = field(
         default=None, init=False, repr=False, compare=False,
+    )
+    # Host-only progress for this repair (including a repo_test continuation).
+    verified_merge_base: str | None = field(default=None, init=False, repr=False, compare=False)
+    base_merge_advances: int = field(default=0, init=False, repr=False, compare=False)
+    remerge_needs_test: bool = field(default=False, init=False, repr=False, compare=False)
+    remerge_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
+    # Host-only evidence for the current repair commit in this lease. Keep
+    # unavailable lanes separate from results of actual suite invocations.
+    _remediation_test_results: dict[tuple[str, tuple[str, ...]], str] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+    _remediation_unavailable_lanes: set[str] = field(
+        default_factory=set, init=False, repr=False, compare=False,
     )
     # Host-only evidence, never reconstructed from checkout metadata. The last
     # element anchors subsequent clean commits; the prefix binds the exact lease
@@ -222,6 +238,8 @@ class RepoReviewState:
         object.__setattr__(self, "interrupted_operation", None)
         object.__setattr__(self, "_scoped_rebase", None)
         object.__setattr__(self, "conflict_merge", None)
+        self._remediation_test_results.clear()
+        self._remediation_unavailable_lanes.clear()
 
     def record_git_head(self, scope_id: str, head: str) -> None:
         lease = self.checkout_lease
@@ -237,7 +255,10 @@ class RepoReviewState:
             raise ValueError("Git HEAD update does not match active review scope")
         object.__setattr__(self, "git_expected_head", normalized)
         object.__setattr__(self, "full_tested_head", None)
+        object.__setattr__(self, "remerge_tested_head", None)
         object.__setattr__(self, "conflict_evidence_head", None)
+        self._remediation_test_results.clear()
+        self._remediation_unavailable_lanes.clear()
         with self._author_attestation_lock:
             self._author_attestation_verdicts.clear()
 
@@ -253,6 +274,9 @@ class RepoReviewState:
 
     def record_full_test(self, scope_id: str, head: str) -> None:
         self._record_checkout_proof(scope_id, head, "full_tested_head")
+
+    def record_remerge_test(self, scope_id: str, head: str) -> None:
+        self._record_checkout_proof(scope_id, head, "remerge_tested_head")
 
     def record_conflict_evidence(self, scope_id: str, head: str) -> None:
         self._record_checkout_proof(scope_id, head, "conflict_evidence_head")
@@ -283,6 +307,8 @@ class RepoReviewState:
             object.__setattr__(self, "interrupted_operation", None)
             object.__setattr__(self, "_scoped_rebase", None)
             object.__setattr__(self, "conflict_merge", None)
+            self._remediation_test_results.clear()
+            self._remediation_unavailable_lanes.clear()
 
     def defer_checkout_cleanup(self) -> None:
         """Keep the parent's lease live until host turn-end cleanup."""
@@ -765,7 +791,7 @@ def _live_scoped_pr_lease(
         if any(raw.get(field) != getattr(attached, field) for field in (
             "recovery_id", "scope_id", "owner", "head_sha", "canonical_origin",
             "canonical_repo", "pr_number", "destination_ref",
-        )):
+        )) or raw.get("repair_publication_sha") != getattr(attached, "repair_publication_sha", None):
             return refuse("lease metadata identity differs from attached lease")
         if getattr(scope, "pinned_review", False) and raw.get("pinned_review") is not True:
             return refuse("pinned review lease metadata does not match")
@@ -790,7 +816,10 @@ def _live_scoped_pr_lease(
         else:
             from .repository import interrupted_pr_checkout
 
-            interrupted = interrupted_pr_checkout(attached, scope)
+            receipt = getattr(review_state, "interrupted_operation", None)
+            interrupted = interrupted_pr_checkout(
+                attached, scope, verified_merge_target=_merge_receipt_target(receipt),
+            )
             if interrupted is not None:
                 if not _valid_interrupted_operation(
                     scope, review_state, tool_name, turn_nonce, interrupted=interrupted,
@@ -815,6 +844,13 @@ def _live_scoped_pr_lease(
             timeout=10,
         )
         head_bound = ancestry.returncode == 0 and not ancestry.timed_out and not ancestry.output_limited
+        if (ancestry.returncode == 1 and not ancestry.timed_out and not ancestry.output_limited
+                and getattr(attached, "repair_publication_sha", None) is not None):
+            # Before this repair incorporates the new publication, only admit
+            # checkout and the operations needed to start/finish that merge.
+            head_bound = tool_name in {None, "repo_checkout", "repo_merge", "repo_status", "repo_unmerged"}
+            if recovered is not None:
+                head_bound = head_bound or tool_name in {"repo_commit", "repo_merge_abort"}
         if not head_bound:
             proof = getattr(review_state, "_scoped_rebase", None)
             if (proof is not None and proof[0] == _scoped_rebase_binding(scope, attached)
@@ -832,6 +868,12 @@ def _live_scoped_pr_lease(
     return attached
 
 
+def _merge_receipt_target(receipt: object) -> str | None:
+    if isinstance(receipt, InterruptedPROperation) and receipt.kind == "merge":
+        return receipt.target
+    return None
+
+
 def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interrupted=None) -> bool:
     """Add same-turn operation authority to the shared Git recovery identity."""
     from .repository import hardened_git_command, interrupted_pr_checkout
@@ -841,7 +883,9 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
     if not isinstance(evidence, InterruptedPROperation) or not turn_nonce:
         return False
     try:
-        interrupted = interrupted or interrupted_pr_checkout(lease, scope)
+        interrupted = interrupted or interrupted_pr_checkout(
+            lease, scope, verified_merge_target=_merge_receipt_target(evidence),
+        )
     except (OSError, RuntimeError, ValueError):
         return False
     if (interrupted is None or interrupted.kind != evidence.kind
@@ -908,10 +952,12 @@ def _valid_interrupted_operation(scope, state, tool_name, turn_nonce, *, interru
                 timeout=10,
             )
             return ancestor.returncode == 0 and not ancestor.timed_out and not ancestor.output_limited
-        # A restored/resumed lease retains the producing history's lineage
-        # base. The typed merge instead targets the current immutable scope
-        # base; those may legitimately differ until the merge is committed.
-        if evidence.target != evidence.observed_base:
+        # The target may be the verified descendant fetched by this turn's
+        # typed merge. Checkout metadata alone cannot authorize that target.
+        targets = {evidence.observed_base, state.verified_merge_base}
+        if interrupted.pr_head_merge:
+            targets.add(evidence.observed_head)
+        if evidence.target not in targets:
             return False
         if any((git_dir / marker).exists() for marker in ("rebase-merge", "rebase-apply")):
             return False

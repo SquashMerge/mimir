@@ -27,8 +27,8 @@ NAMES = {
 }
 DEFAULTS = {"chainlink-orchestrator", "worklink-tool-pins"}
 GITHUB_POLLER_RELEASE = "2379-pr-dispatch"
-CI_WATCH_RELEASE = "2331-lease-shell"
-TRACKER_POLLER_RELEASE = "2367-per-poller-prompt-cap"
+CI_WATCH_RELEASE = "2425-ci-watch-comparisons"
+TRACKER_POLLER_RELEASE = "2410-tracker-filing-refusals"
 ORCHESTRATOR_RELEASE = "2379-pr-dispatch"
 REVIEW_RELEASE = "2389-auto-review-per-head"
 

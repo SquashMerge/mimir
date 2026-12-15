@@ -1343,7 +1343,7 @@ def _operator_shell_recorded_refusal(
     )
     return ToolMessage(
         content=content, tool_call_id=_tool_call_id(request),
-        name="shell_exec", status="error",
+        name="shell_exec", status="error", id=None,
     )
 
 
@@ -1429,6 +1429,7 @@ def _operator_shell_hard_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1471,6 +1472,7 @@ def _operator_shell_chainlink_mutation_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1511,6 +1513,7 @@ def _operator_shell_soft_live_refusal(
         tool_call_id=_tool_call_id(request),
         name="shell_exec",
         status="error",
+        id=None,
     )
 
 
@@ -1809,6 +1812,7 @@ def _duplicate_review_result(request: ToolCallRequest, claim: Any) -> ToolMessag
             f"{claim.head} already satisfies this submission."
         ),
         tool_call_id=_tool_call_id(request),
+        id=None,
         name=_tool_name_from_request(request),
         status="success",
     )
@@ -2418,7 +2422,9 @@ def _fetched_body_url_recorder(
     return record
 
 
-def _merge_result_labels(auth_context: AuthContext | None, added: Any) -> None:
+def _merge_result_labels(
+    auth_context: AuthContext | None, added: Any, *, source_tool: str | None = None,
+) -> None:
     """Monotonically taint the exact turn and rebind harness egress."""
     if auth_context is None or added is None:
         return
@@ -2438,6 +2444,10 @@ def _merge_result_labels(auth_context: AuthContext | None, added: Any) -> None:
     active_auth = getattr(active_ctx, "auth_context", None)
     if active_auth is not None and active_auth.ifc_state is not auth_context.ifc_state:
         return
+    if source_tool is not None and getattr(active_ctx, "tracker_delivery_key", None) is not None:
+        for source in added.sources:
+            if source.integrity != "trusted":
+                active_ctx.tracker_source_tools.setdefault(source, source_tool)
     from dataclasses import replace
 
     active_ctx.ifc_labels = merged
@@ -2484,7 +2494,7 @@ def _merge_result_labels_from_result(
         text = _external_result_text(tool_name, added, result, failed=failed, policy=policy)
         if text is not None:
             record_external_ingested_urls(auth_context, text)
-    _merge_result_labels(auth_context, added)
+    _merge_result_labels(auth_context, added, source_tool=tool_name)
 
 
 def _result_labels_for_call(
@@ -2957,6 +2967,7 @@ def _execute_declassification_action(
         tool_call_id=_tool_call_id(request),
         name="approve_declassification",
         status="success" if approved else "error",
+        id=None,
     )
 
 
@@ -3037,6 +3048,7 @@ def _tool_refusal_message(request: ToolCallRequest, exc: ToolException) -> ToolM
         tool_call_id=_tool_call_id(request),
         name=_tool_call_name(request),
         status="error",
+        id=None,
     )
 
 
@@ -3161,6 +3173,7 @@ def _malformed_arguments_refusal(
         tool_call_id=_tool_call_id(request),
         name=tool_name,
         status="error",
+        id=None,
     )
 
 
@@ -3183,6 +3196,7 @@ def _acp_send_message_refusal(
         tool_call_id=_tool_call_id(request),
         name=tool_name,
         status="error",
+        id=None,
     )
 
 
@@ -3654,7 +3668,7 @@ def _tool_call_refusal(
         refusal = "shell_exec (async mode) " + refusal.removeprefix("bash_async ")
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=name, status="error",
+        name=name, status="error", id=None,
     )
 
 
@@ -3958,7 +3972,7 @@ def _prepare_tool_call_execution(
             auth_context,
             derived_by=tool_name,
         )
-        _merge_result_labels(auth_context, propagated)
+        _merge_result_labels(auth_context, propagated, source_tool=tool_name)
     started = time.monotonic()
     # A consumed one-time grant admits this exact open-shell call. Do not
     # re-apply the operator's soft-unbound refusal after authorization.
@@ -4141,7 +4155,7 @@ def _permission_refusal(
     )
     return ToolMessage(
         content=refusal, tool_call_id=_tool_call_id(call.request),
-        name=_tool_call_name(call.request), status="error",
+        name=_tool_call_name(call.request), status="error", id=None,
     )
 
 
@@ -4234,7 +4248,7 @@ def _finish_tool_exception(
             failed=True,
             operator_declared_shell=bool(call.operator_shell_preparation and call.operator_shell_preparation.declaration),
         )
-        _merge_result_labels(call.auth_context, result_labels)
+        _merge_result_labels(call.auth_context, result_labels, source_tool=call.tool_name)
     emit_kwargs: dict[str, Any] = {
         "ok": False,
         "duration_ms": (time.monotonic() - call.started) * 1000.0,
@@ -4300,6 +4314,15 @@ def _finish_tool_result(
     if lease_refusal is not None:
         _taint_expired_pr_result(call)
         return lease_refusal
+    # langchain-core 1.9 gives omitted ToolMessage IDs a random default.
+    # Like gate-created messages, leave those IDs for LangGraph's reducer
+    # to assign. Preserve explicit message IDs and the separate tool_call_id.
+    if (
+        isinstance(result, ToolMessage)
+        and result.id is not None
+        and "id" not in result.model_fields_set
+    ):
+        result.id = None
     return result
 
 
@@ -4672,6 +4695,7 @@ def _task_failure_result(call: _PreparedToolCall, exc: Exception) -> ToolMessage
         tool_call_id=_tool_call_id(call.request),
         name="task",
         status="error",
+        id=None,
     )
 
 

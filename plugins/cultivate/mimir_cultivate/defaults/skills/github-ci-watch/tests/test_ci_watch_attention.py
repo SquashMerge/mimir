@@ -13,7 +13,8 @@ from github_ci_test_support import poller
 def _run(run_id, conclusion="cancelled", **fields):
     return {
         "databaseId": run_id, "conclusion": conclusion, "status": "completed",
-        "headSha": "abc", "workflowDatabaseId": 10, "workflowName": "CI", "event": "push",
+        "headBranch": "main", "headSha": "abc", "workflowDatabaseId": 10,
+        "workflowName": "CI", "event": "push",
         "createdAt": (datetime.now(timezone.utc) - timedelta(minutes=100 - run_id)).isoformat(),
         "url": f"https://github.com/o/r/actions/runs/{run_id}", **fields,
     }
@@ -37,7 +38,7 @@ def events(monkeypatch, tmp_path):
     ({"status": "in_progress", "conclusion": "success", "workflowDatabaseId": 20}, False),
     ({"status": "queued", "conclusion": "", "workflowDatabaseId": 20}, False),
 ])
-def test_cancelled_classification_uses_gh_projection(monkeypatch, events, replacement, silent):
+def test_cancelled_classification_uses_gh_projection(monkeypatch, events, capsys, replacement, silent):
     runs = [_run(42), _run(43, **replacement)]
 
     def gh(*args):
@@ -51,6 +52,143 @@ def test_cancelled_classification_uses_gh_projection(monkeypatch, events, replac
     monkeypatch.setattr(poller, "_gh", gh)
     poller._check_repo("o/r", {"o/r": {"watermark": 41, "alerted": set()}})
     assert [event["run_id"] for event in events] == ([] if silent else [42])
+    if silent:
+        outcome = "overtaken by successful run" if replacement.get("workflowDatabaseId") else "superseded by run"
+        assert f"run 42: {outcome} 43 ({runs[1]['status']})" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("outcome,replacement_status,expected", [
+    ("cancelled", "in_progress", "Likely superseded by run 43 (in_progress)"),
+    ("cancelled", "queued", "Likely superseded by run 43 (queued)"),
+    ("cancelled", "same-head", "Superseded by run 43 (in_progress)"),
+    ("failure", "in_progress", None),
+])
+def test_ci_alert_names_same_workflow_replacement_and_oldest_queue(
+    monkeypatch, events, outcome, replacement_status, expected,
+):
+    now = datetime.now(timezone.utc)
+    queued_at = (now - timedelta(hours=10)).isoformat()
+    status = "in_progress" if replacement_status == "same-head" else replacement_status
+    runs = [
+        _run(43, "", status=status, headSha="abc" if replacement_status == "same-head" else "new-push",
+             createdAt=now.isoformat(), startedAt=now.isoformat()),
+        _run(42, outcome, updatedAt=now.isoformat()),
+        _run(41, "", status="queued"),
+        _run(40, "", status="queued", createdAt=queued_at),
+    ]
+
+    def gh(*args):
+        if args[:2] == ("run", "list"):
+            assert args[args.index("--repo") + 1] == "o/r"
+            assert args[args.index("--branch") + 1] == "main"
+            fields = set(args[args.index("--json") + 1].split(","))
+            assert {"headBranch", "workflowDatabaseId", "createdAt", "startedAt", "updatedAt", "url"} <= fields
+            return runs
+        assert args[1] == "repos/o/r/actions/runs/42/jobs?per_page=100"
+        return [{"jobs": []}]
+
+    monkeypatch.setattr(poller, "_gh", gh)
+    poller._check_repo("o/r", {"o/r": {"watermark": 39, "alerted": set()}})
+
+    (event,) = events
+    assert event["run_id"] == 42
+    assert event["event_type"] == ("ci_failure" if outcome == "failure" else "ci_attention")
+    scope = {"repo": "o/r", "branch": "main", "workflow_id": 10}
+    assert event["oldest_queued_run"] == {**scope, "run_id": 40}
+    assert f"Older same-workflow run 40 is still queued since {queued_at}" in event["prompt"]
+    if expected:
+        assert event["replacement_run"] == {**scope, "run_id": 43}
+        assert expected in event["prompt"]
+        assert "Cancellation reason is unknown" not in event["prompt"]
+        assert "could not confirm" not in event["prompt"]
+    else:
+        assert "replacement_run" not in event
+        assert "superseded" not in event["prompt"].lower()
+
+
+@pytest.mark.parametrize("fields", [
+    pytest.param({"headBranch": "other"}, id="branch"),
+    pytest.param({"workflowDatabaseId": 11}, id="workflow"),
+    pytest.param({"workflowDatabaseId": 10.0}, id="workflow-float"),
+    pytest.param({"url": "https://github.com/o/other/actions/runs/40"}, id="repo"),
+    pytest.param({"url": None}, id="url-missing"),
+    pytest.param({"url": 40}, id="url-type"),
+    pytest.param({"databaseId": -1, "url": "https://github.com/o/r/actions/runs/-1"}, id="nonpositive-id"),
+    pytest.param({"databaseId": True, "url": "https://github.com/o/r/actions/runs/True"}, id="bool-id"),
+    pytest.param({"databaseId": 40.0, "url": "https://github.com/o/r/actions/runs/40.0"}, id="float-id"),
+    pytest.param({"event": "pull_request_target"}, id="untrusted-event"),
+])
+def test_ci_comparison_scope_rejects_invalid_listed_run(monkeypatch, events, fields):
+    cancelled = _run(42)
+    runs = [cancelled, _run(41, "", status="queued"), _run(40, "", status="queued", **fields)]
+    monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
+    poller._check_repo("o/r", {"o/r": {"watermark": 39, "alerted": set()}})
+
+    (event,) = events
+    assert event["oldest_queued_run"]["run_id"] == 41
+
+
+@pytest.mark.parametrize("workflow_id", [None, 0, -1, 10.0, "10"])
+def test_ci_comparison_scope_requires_exact_event_workflow(monkeypatch, events, workflow_id):
+    queued = _run(41, "", status="queued")
+    if type(workflow_id) is int:
+        queued["workflowDatabaseId"] = workflow_id
+    runs = [_run(42, workflowDatabaseId=workflow_id), queued]
+    monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
+    poller._check_repo("o/r", {"o/r": {"watermark": 39, "alerted": set()}})
+    (event,) = events
+    assert "oldest_queued_run" not in event
+
+
+def test_newer_same_workflow_run_without_close_timing_is_only_a_candidate(monkeypatch, events):
+    now = datetime.now(timezone.utc)
+    runs = [
+        _run(42, updatedAt=(now - timedelta(minutes=20)).isoformat()),
+        _run(43, "", headSha="new", status="in_progress", startedAt=now.isoformat()),
+    ]
+    monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
+    poller._check_repo("o/r", {"o/r": {"watermark": 41, "alerted": set()}})
+    (event,) = events
+    assert "Newer same-workflow run 43 is in_progress" in event["prompt"]
+    assert "superseded" not in event["prompt"].lower()
+
+
+@pytest.mark.parametrize("invalid_comparison", ["older-started", "newer-queued", "unknown-status"])
+def test_ci_comparison_scope_keeps_run_roles(monkeypatch, events, invalid_comparison):
+    now = datetime.now(timezone.utc)
+    near = (now - timedelta(minutes=5)).isoformat()
+    later = now.isoformat()
+    alternatives = {
+        "older-started": _run(41, "", status="in_progress", headSha="old", startedAt=near),
+        "newer-queued": _run(43, "", status="queued", headSha="newer", createdAt=later),
+        "unknown-status": _run(43, "", status="unknown", headSha="newer", createdAt=near),
+    }
+    runs = [
+        _run(42, updatedAt=near),
+        _run(44, "", status="in_progress", headSha="new", startedAt=later),
+        alternatives[invalid_comparison],
+    ]
+    monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
+    poller._check_repo("o/r", {"o/r": {"watermark": 39, "alerted": set()}})
+
+    (event,) = events
+    assert "oldest_queued_run" not in event
+    if invalid_comparison != "newer-queued":
+        assert event["replacement_run"]["run_id"] == 44
+
+
+def test_malformed_same_head_workflow_does_not_bind_comparison(monkeypatch, events):
+    runs = [
+        _run(43, "", status="in_progress", workflowDatabaseId=10.0),
+        _run(42),
+        _run(41, "", status="queued"),
+    ]
+    monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
+    poller._check_repo("o/r", {"o/r": {"watermark": 39, "alerted": set()}})
+
+    (event,) = events
+    assert "replacement_run" not in event
+    assert event["oldest_queued_run"]["run_id"] == 41
 
 
 @pytest.mark.parametrize("conclusion", ["cancelled", "action_required"])
@@ -155,7 +293,7 @@ def test_attention_keeps_age_and_terminal_guards(monkeypatch, events, conclusion
 
 
 def test_action_required_is_not_suppressed_by_cancellation_classifier(monkeypatch, events):
-    monkeypatch.setattr(poller, "classify_cancelled_run", lambda *args: pytest.fail("not a cancellation"))
+    monkeypatch.setattr(poller, "cancellation_replacement", lambda *args: pytest.fail("not a cancellation"))
     runs = [_run(42, "action_required"), _run(43, "success")]
     monkeypatch.setattr(poller, "_gh", lambda *args: runs if args[0] == "run" else [{"jobs": []}])
     poller._check_repo("o/r", {"o/r": {"watermark": 41, "alerted": set()}})

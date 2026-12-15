@@ -572,6 +572,101 @@ async def test_pr_remediation_prepares_and_runs_an_ordinary_leaf(tmp_path, monke
         assert not reserved.exists()
 
 
+@pytest.mark.parametrize("timeout_s, startup_s, admitted", [
+    (120, 11, True),    # Crosses the former 10-second cutoff.
+    (32, 33, False),    # Session deadline is earlier than the readiness guard.
+    (120, 61, False),   # Readiness guard is earlier than the session deadline.
+])
+async def test_leaf_admission_uses_bounded_job_service_readiness(tmp_path, monkeypatch, timeout_s, startup_s, admitted):
+    from mimir_cultivate.worklink import daemon_sessions, jobs
+
+    assert jobs.JOB_SERVICE_READY_HANG_GUARD_S >= 60
+    home = tmp_path / "home"
+    home.mkdir()
+    synthetic_secret = "fixture-private-startup-material"
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    wall = time.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+    for module in (jobs, daemon_sessions):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: wall() + elapsed))
+
+    async def delayed_ready():
+        nonlocal elapsed
+        elapsed = startup_s
+        # Let the actual event loop run due timeout callbacks before readiness.
+        # The tiny pause is just a scheduling boundary, not the time under test.
+        await asyncio.sleep(0.001)
+        return b"ready\n"
+
+    class ServiceProcess:
+        pid = 23456
+        returncode = None
+
+        def __init__(self):
+            self.stdin = SimpleNamespace(write=self.configure, drain=self.drain,
+                                         close=lambda: None)
+            self.stdout = SimpleNamespace(readline=delayed_ready)
+            self.stderr = asyncio.StreamReader()
+            self.waited = False
+
+        def configure(self, data):
+            auth = json.loads(data)["reference"]["auth"]
+            self.stderr.feed_data(f"fixture import still running {synthetic_secret} {auth}\n".encode())
+
+        async def drain(self):
+            pass
+
+        def kill(self):
+            self.returncode = -9
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            assert self.returncode is not None
+            self.waited = True
+            return self.returncode
+
+    process = ServiceProcess()
+
+    async def spawn(*argv, **kwargs):
+        assert kwargs["stderr"] == asyncio.subprocess.PIPE
+        assert kwargs["env"] == {"PATH": "/usr/bin:/bin"}
+        return process
+
+    monkeypatch.setattr(jobs.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(jobs, "_process", lambda pid: (1, 777, "S") if pid == process.pid else None)
+    path = tmp_path / "controller.json"
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        launch = SessionController.create(
+            client, path, request=SessionRequest("leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",)),
+            issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+            environment={"HOME": str(home), "GH_TOKEN": synthetic_secret}, timeout_s=timeout_s,
+        )
+        if admitted:
+            controller = await launch
+            assert controller.record.admission_state == "admitted"
+            assert controller.record.input_id is not None
+            state = daemon.sessions[controller.record.opencode_session_id]
+            assert state.environment[jobs.SOCKET_ENV].startswith("@wl-job-")
+            assert process.returncode is None and not process.waited
+        else:
+            with pytest.raises(jobs.JobServiceReadyTimeout, match="readiness timed out") as raised:
+                await launch
+            detail = str(raised.value)
+            seconds = float(re.search(r"after ([0-9.]+)s;", detail)[1])
+            assert seconds >= startup_s
+            assert "stderr: fixture import still running <redacted> <redacted>" in detail
+            assert synthetic_secret not in detail
+            checkpoint = json.loads(path.read_text())
+            assert (checkpoint["admission_state"], checkpoint["input_id"]) == ("created", None)
+            state = daemon.sessions[checkpoint["opencode_session_id"]]
+            assert not state.environment
+            assert process.returncode == -9 and process.waited
+            assert json.loads((home / f"{checkpoint['opencode_session_id']}.jobs/closed.json").read_text()) == {"closed": True}
+        assert sum(route.endswith("/prompt") for _, route, _, _ in daemon.requests) == int(admitted)
+
+
 def test_session_helper_preserves_factory_ownership_refusal(monkeypatch, capsys):
     from mimir_cultivate.worklink import daemon_sessions, worker_exec
     from mimir_cultivate.worklink.factory_ownership import FactorySandboxOwnershipError
@@ -1320,6 +1415,85 @@ async def test_setup_http_401_keeps_created_identity_and_is_not_provider_auth(tm
         assert await controller.cancel(timeout_s=5)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_observe_never_admitted_leaf_after_grace(tmp_path, monkeypatch, cleanup_clock, legacy):
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        async def timeout(*args):
+            raise TimeoutError("startup exceeded its deadline")
+
+        path = tmp_path / "controller.json"
+        monkeypatch.setattr(client, "set_environment", timeout)
+        with pytest.raises(TimeoutError, match="startup"):
+            await SessionController.create(
+                client, path, request=SessionRequest(
+                    "leaf", {"providerID": "openai", "id": "fixture"}, "build", ("git *",),
+                ), issue_id=2125, attempt=1, generation="generation-1", checkout=tmp_path,
+                environment={}, timeout_s=5400,
+            )
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        assert controller.record.admission_state == "created"
+        if legacy:
+            payload = json.loads(path.read_text())
+            del payload["created_at_ms"]
+            path.write_text(json.dumps(payload))
+            controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+
+        cleanup_clock.jump(SESSION_ADMISSION_GRACE_MS / 1000 - 1 if not legacy else 0)
+        assert (await controller.observe()).execution_state == "pending"
+        cleanup_clock.jump(1 if not legacy else SESSION_ADMISSION_GRACE_MS / 1000)
+        # Each observation helper reopens the checkpoint.
+        controller = SessionController.recover(client, path, generation="generation-1", checkout=tmp_path)
+        requests_before = len(daemon.requests)
+        outcome = await controller.observe()
+        assert outcome.execution_state == "not_admitted"
+        assert outcome.error.type == "session_not_admitted"
+        assert "never admitted after 180.000s" in outcome.error.message
+        assert all(witness in outcome.error.message for witness in (
+            "admission_state=created", "execution_state=pending", "last_seq=0", "input_id=None",
+        ))
+        assert len(daemon.requests) == requests_before
+        assert not any(route.endswith("/prompt") for _, route, _, _ in daemon.requests)
+
+
+@pytest.mark.parametrize("case", ["admitted", "dispatching", "spawn", "stopped", "incomplete"])
+async def test_observe_grace_only_applies_to_fresh_pending_leaves(tmp_path, case):
+    import uuid
+
+    from mimir_cultivate.worklink.daemon_sessions import SESSION_ADMISSION_GRACE_MS
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        session = await client.create_session(directory=str(tmp_path), model={"providerID": "openai", "id": "fixture"},
+                                              permissions=[])
+        sid = session["data"]["id"]
+        now = int(time.time() * 1000)
+        controller = SessionController(client, tmp_path / "controller.json", ControllerRecord(
+            1, str(uuid.uuid4()), 2125, 1, "spawn" if case == "spawn" else "leaf", sid, "generation",
+            str(tmp_path), tmp_path.stat().st_dev, tmp_path.stat().st_ino, 0, 0, [],
+            "msg_queued" if case == "admitted" else None,
+            case if case in {"admitted", "dispatching"} else "created",
+            "incomplete" if case == "incomplete" else "pending",
+            case == "stopped", "verified" if case == "stopped" else "none", now + 60_000,
+            created_at_ms=now - SESSION_ADMISSION_GRACE_MS,
+        ))
+        assert (await controller.observe()).execution_state != "not_admitted"
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"created_at_ms": True}, "creation time"),
+    ({"created_at_ms": 0}, "creation time"),
+    ({"admission_state": "created"}, "inconsistent session controller state"),
+])
+async def test_invalid_admission_checkpoint_refuses_observation(tmp_path, changes, reason):
+    from dataclasses import replace
+
+    async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
+        controller = await create(client, tmp_path)
+        with pytest.raises(ValueError, match=reason):
+            replace(controller.record, **changes).validate()
+
+
 async def test_generation_and_inode_binding(tmp_path):
     async with FakeOpenCodeDaemon() as daemon, OpenCodeDaemonClient(**daemon.connection) as client:
         controller = await create(client, tmp_path)
@@ -1789,13 +1963,76 @@ async def test_eof_reconnect_never_readmits(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name,value", [
     ("OPENAI_API_KEY", "fake"), ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=fake"),
-    ("HOME", "/tmp"), ("home", "/tmp"), ("XDG_CONFIG_HOME", "/tmp"),
+    ("HOME", "/tmp"), ("home", "/tmp"), ("TMPDIR", "/tmp"), ("tmpdir", "/tmp"),
+    ("XDG_CONFIG_HOME", "/tmp"),
     ("API_URL", "http://localhost"), ("OPENCODE_SERVER_PASSWORD", "fake"),
     ("CFLAGS", "-I/home/mimir/private"), ("GIT_CONFIG_COUNT", "1"),
 ])
 def test_session_environment_refuses_untrusted_overrides(tmp_path, name, value):
     with pytest.raises((ValueError, RuntimeError)):
-        session_environment({name: value}, home=tmp_path, git_settings=(), credentials={})
+        session_environment({name: value}, home=tmp_path / "home", git_settings=(), credentials={},
+                            tmpdir=tmp_path / "scratch")
+
+
+async def test_session_tmpdir_supports_unix_sockets_and_is_removed_on_release(
+    tmp_path, short_socket_dir, monkeypatch,
+):
+    from mimir_cultivate.worklink import daemon_config, daemon_health, daemon_service, daemon_sessions, identities
+
+    root = short_socket_dir / "state"
+    root.mkdir(mode=0o700)
+    (root / "sessions").mkdir(mode=0o700)
+    (root / "tmp").mkdir(mode=0o700)
+    checkout = tmp_path.resolve()
+    info = checkout.stat()
+    generation = "generation-1"
+    daemon_service.atomic_json(root / "launch.json", {"launch_generation": generation},
+                               uid=os.geteuid(), gid=os.getegid(), mode=0o600)
+    monkeypatch.setattr(daemon_config, "DAEMON_ROOT", str(root))
+    monkeypatch.setattr(daemon_service, "RuntimePaths", lambda: SimpleNamespace(daemon=root))
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
+    monkeypatch.setattr(identities, "assert_worklink_identity", lambda ids: None)
+    request = {"issue": 2266, "path": str(checkout), "device": info.st_dev, "inode": info.st_ino,
+               "generation": generation}
+    async with FakeOpenCodeDaemon() as daemon:
+        monkeypatch.setattr(daemon_health, "load_api", lambda paths, uid: {
+            "url": daemon.base_url, "username": daemon.username, "password": daemon.password})
+        scratch = []
+        for attempt in (1, 2):
+            response = await daemon_sessions._executor_operation({
+                **request, "op": "session_create", "attempt": attempt,
+                "request": asdict(SessionRequest("spawn", {"providerID": "proof", "id": "model"}, "build")),
+                "pass_env": {}, "git_settings": (), "timeout_s": 30,
+            })
+            sid = response["opencode_session_id"]
+            env = daemon.sessions[sid].environment
+            # The old 113-byte <key>.home/tmp exceeded Linux's 108-byte sun_path
+            # (including the NUL) even before adding the 40-byte socket name.
+            probe = subprocess.run(
+                [sys.executable, "-c",
+                 "import os, socket; "
+                 "s = socket.socket(socket.AF_UNIX); "
+                 "s.bind(os.path.join(os.environ['TMPDIR'], 's' * 40))"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            assert probe.returncode == 0, probe.stderr
+            tmpdir = Path(env["TMPDIR"])
+            assert tmpdir.parent == root / "tmp"
+            assert len(os.fsencode(tmpdir)) <= 61
+            assert (tmpdir / ("s" * 40)).is_socket()
+            assert tmpdir.stat().st_uid == os.geteuid()
+            assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o700
+            scratch.append((sid, tmpdir))
+
+        (first_sid, first_tmp), (second_sid, second_tmp) = scratch
+        assert first_tmp != second_tmp
+        for attempt, sid, tmpdir in [(1, first_sid, first_tmp), (2, second_sid, second_tmp)]:
+            assert tmpdir.is_dir()
+            daemon.finish(sid)
+            assert await daemon_sessions._executor_operation({
+                **request, "op": "session_release", "attempt": attempt, "opencode_session_id": sid,
+            }) == {"released": True}
+            assert not tmpdir.exists()
 
 
 def test_session_environment_is_closed(tmp_path, monkeypatch):
@@ -1804,12 +2041,13 @@ def test_session_environment_is_closed(tmp_path, monkeypatch):
     monkeypatch.delenv("CARGO_HTTP_TIMEOUT", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "fragment-" + "not-in-session")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "99")
-    env = session_environment({"CFLAGS": "-O2"}, home=tmp_path, git_settings=(), credentials={})
+    tmpdir = tmp_path / "scratch"
+    env = session_environment({"CFLAGS": "-O2"}, home=tmp_path, git_settings=(), credentials={}, tmpdir=tmpdir)
     assert env == {
         "PATH": "/opt/mimir-worklink/pytest-guard/bin:/opt/mimir-opencode/bin:/usr/local/bin:/usr/bin:/bin",
         "PYTHONPATH": "/opt/mimir-worklink/pytest-guard/python", "USER": "worklink",
         "LOGNAME": "worklink", "SHELL": "/bin/sh", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-        "HOME": str(tmp_path), "TMPDIR": str(tmp_path / "tmp"), "MIMIR_WORKLINK_GATE": "1",
+        "HOME": str(tmp_path), "TMPDIR": str(tmpdir), "MIMIR_WORKLINK_GATE": "1",
         "MIMIR_SPAWN_DEPTH": "1", "CFLAGS": "-O2", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(tmp_path),
@@ -2095,8 +2333,14 @@ async def test_setup_cannot_post_after_persisted_deadline(tmp_path, monkeypatch)
         clock[0] += 61
         release.set()
         # Hang guard, not a latency budget; the owned clock enforces the deadline.
-        controller = await asyncio.wait_for(task, 60)
+        with pytest.raises(TimeoutError, match="session deadline exceeded"):
+            await asyncio.wait_for(task, 60)
         assert not any(r[1].endswith(("/prompt", "/command")) for r in daemon.requests)
+        controller = SessionController.recover(
+            client, tmp_path / "controller.json", generation="generation-1", checkout=tmp_path,
+        )
+        assert controller.record.admission_state == "created"
+        assert controller.record.input_id is None
         assert (await controller.observe()).error.type == "timeout"
 
 
@@ -2601,10 +2845,12 @@ async def test_executor_reports_a_session_that_ended_with_its_daemon(tmp_path, m
                 return launch
             raise FileNotFoundError(path)
         monkeypatch.setattr(daemon_service, "read_json", read_json)
-        import hashlib
-        home = root / "sessions" / (hashlib.sha256(f"{checkout}:2151:2".encode()).hexdigest() + ".home")
-        (home / "tmp").mkdir(parents=True)
-        (home / "tmp" / "sentinel").write_text("attempt scratch")
+        key = hashlib.sha256(f"{checkout}:2151:2".encode()).hexdigest()
+        home = root / "sessions" / f"{key}.home"
+        home.mkdir()
+        tmpdir = root / "tmp" / f"s-{key[:24]}"
+        tmpdir.mkdir(parents=True)
+        (tmpdir / "sentinel").write_text("attempt scratch")
         (checkout / "work.txt").write_text("retained work")
         output = tmp_path / "stdout"
         output.write_bytes(b"stale")
@@ -2635,9 +2881,10 @@ async def test_executor_reports_a_session_that_ended_with_its_daemon(tmp_path, m
         else:
             assert response == {"released": True}
             assert not home.exists()
+            assert not tmpdir.exists()
         assert (checkout / "work.txt").read_text() == "retained work"
         if op != "session_release":
-            assert (home / "tmp" / "sentinel").exists()
+            assert (tmpdir / "sentinel").exists()
 
 
 @pytest.fixture
@@ -2647,6 +2894,7 @@ async def release_session(tmp_path, monkeypatch):
     root = tmp_path / "daemon"
     sessions = root / "sessions"
     sessions.mkdir(parents=True, mode=0o700)
+    (root / "tmp").mkdir(mode=0o700)
     checkout = (tmp_path / "checkout").resolve()
     checkout.mkdir()
     (checkout / "work").write_text("preserve checkout")
@@ -2681,7 +2929,7 @@ async def release_session(tmp_path, monkeypatch):
                    "device": info.st_dev, "inode": info.st_ino, "path": str(checkout),
                    "generation": "generation-1", "opencode_session_id": sid}
         yield SimpleNamespace(
-            request=request, home=home, controller=path, checkout=checkout,
+            request=request, home=home, tmpdir=root / "tmp" / f"s-{key[:24]}", controller=path, checkout=checkout,
             retired=path.with_name(f"{path.stem}.{sid}.retired.json"),
             lock=sessions / f"{key}.lock", daemon=daemon,
         )
@@ -3247,20 +3495,25 @@ async def test_builder_cleanup_timeout_reproduces_with_old_ordering(
     assert "TimeoutError" in retained["cleanup_error"]
 
 
-async def test_session_release_removes_readonly_home(release_session, readonly_tree, monkeypatch):
+async def test_session_release_removes_readonly_home_and_tmpdir(release_session, readonly_tree, monkeypatch):
     import fcntl
     from mimir import _rmtree
     from mimir_cultivate.worklink.daemon_sessions import _executor_operation
 
     session = release_session
     readonly_tree(session.home)
+    readonly_tree(session.tmpdir)
     original = _rmtree.rmtree_missing_ok
     removed = []
 
     def remove(path, **kwargs):
-        assert path == session.home
-        assert not session.controller.exists()
-        assert json.loads(session.retired.read_text())["cancellation_state"] == "verified"
+        if path == session.tmpdir:
+            assert json.loads(session.controller.read_text())["cancellation_state"] == "verified"
+            assert not session.retired.exists()
+        else:
+            assert path == session.home
+            assert not session.controller.exists()
+            assert json.loads(session.retired.read_text())["cancellation_state"] == "verified"
         lock = os.open(session.lock, os.O_WRONLY)
         try:
             with pytest.raises(BlockingIOError):
@@ -3272,17 +3525,20 @@ async def test_session_release_removes_readonly_home(release_session, readonly_t
 
     monkeypatch.setattr(_rmtree, "rmtree_missing_ok", remove)
     assert await _executor_operation(session.request) == {"released": True}
-    assert removed == [session.home]
+    assert removed == [session.tmpdir, session.home]
     assert not session.home.exists()
+    assert not session.tmpdir.exists()
     assert session.lock.exists()
     assert (session.checkout / "work").read_text() == "preserve checkout"
 
-    # A replay of a retired release must not remove a subsequently reused home.
-    session.home.mkdir()
-    (session.home / "reused").write_text("keep")
+    # A replay of a retired release must not touch a newer session's directories.
+    for path in (session.home, session.tmpdir):
+        path.mkdir()
+        (path / "reused").write_text("keep")
     assert await _executor_operation(session.request) == {"released": True}
     assert (session.home / "reused").read_text() == "keep"
-    assert removed == [session.home]
+    assert (session.tmpdir / "reused").read_text() == "keep"
+    assert removed == [session.tmpdir, session.home]
 
 
 async def test_session_release_does_not_chmod_outside_symlink(release_session, readonly_tree, tmp_path):
@@ -3301,11 +3557,12 @@ async def test_session_release_does_not_chmod_outside_symlink(release_session, r
     assert stat.S_IMODE((outside / "nested" / "fixture").stat().st_mode) == 0o444
 
 
-async def test_session_release_surfaces_busy_after_repair(release_session, readonly_tree, monkeypatch):
+@pytest.mark.parametrize("directory", ["home", "tmpdir"])
+async def test_session_release_surfaces_busy_after_repair(release_session, readonly_tree, monkeypatch, directory):
     from mimir_cultivate.worklink.daemon_sessions import _executor_operation
 
     session = release_session
-    readonly_tree(session.home)
+    tree = readonly_tree(getattr(session, directory))
     original = os.rmdir
     calls = []
 
@@ -3322,8 +3579,14 @@ async def test_session_release_surfaces_busy_after_repair(release_session, reado
         await _executor_operation(session.request)
     assert caught.value.errno == errno.EBUSY
     assert len(calls) == 2
-    assert session.home.exists()
-    assert session.retired.exists()
+    assert tree.exists()
+    assert session.retired.exists() == (directory == "home")
+    if directory == "tmpdir":
+        assert session.controller.exists()
+        monkeypatch.setattr(os, "rmdir", original)
+        assert await _executor_operation(session.request) == {"released": True}
+        assert not tree.exists()
+        assert session.retired.exists()
     assert session.lock.exists()
     assert (session.checkout / "work").read_text() == "preserve checkout"
 
@@ -3343,12 +3606,13 @@ async def test_session_release_requires_worker_identity(release_session, readonl
     assert stat.S_IMODE(home.stat().st_mode) == 0o555
 
 
-async def test_session_release_does_not_remove_home_after_failed_cancel(
+async def test_session_release_retains_home_and_tmpdir_after_failed_cancel(
     release_session, readonly_tree, monkeypatch,
 ):
     from mimir_cultivate.worklink.daemon_sessions import _executor_operation
 
     home = readonly_tree(release_session.home)
+    tmpdir = readonly_tree(release_session.tmpdir)
 
     async def fail_cancel(self):
         return False
@@ -3359,6 +3623,7 @@ async def test_session_release_does_not_remove_home_after_failed_cancel(
     assert release_session.controller.exists()
     assert not release_session.retired.exists()
     assert stat.S_IMODE(home.stat().st_mode) == 0o555
+    assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o555
 
 
 async def test_idle_with_an_owned_background_shell_is_not_quiescent(tmp_path):

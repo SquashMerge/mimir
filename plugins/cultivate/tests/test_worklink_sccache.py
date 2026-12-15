@@ -96,11 +96,12 @@ if '--fail' in sys.argv:
 target = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
 target.write_text(json.dumps({'argv': sys.argv[1:], 'tmp': os.environ['TMPDIR']}))
 """)
-    home = tmp_path / ("session-" + "x" * 120) / "home"
-    (home / "tmp").mkdir(parents=True, mode=0o700)
+    # Deliberately long caller scratch to exercise the sccache startup workaround.
+    caller_tmp = tmp_path / ("scratch-" + "x" * 120)
+    caller_tmp.mkdir(mode=0o700)
     env = session_environment(
         {**installer.toolchain_test_env("rust"), "SCCACHE_DIR": str(cache_base)},
-        home=home, git_settings=(), credentials={},
+        home=tmp_path / "home", git_settings=(), credentials={}, tmpdir=caller_tmp,
     )
     assert len(os.fsencode(env["TMPDIR"])) > 108
     # Only remap the public executable for this fixture; the renderer and every

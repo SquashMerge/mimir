@@ -250,7 +250,7 @@ async def test_unparseable_review_is_refused_by_sync_and_async_middleware(
 
     tool_calls: list[dict[str, object]] = []
     outcomes: list[tuple[str, str]] = []
-    label_merges: list[object] = []
+    label_merges: list[tuple[object, str | None]] = []
     original_record_outcome = budget_gate._record_tool_outcome
     monkeypatch.setattr(budget_gate, "_emit_event_sync", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -269,7 +269,7 @@ async def test_unparseable_review_is_refused_by_sync_and_async_middleware(
     monkeypatch.setattr(
         budget_gate,
         "_merge_result_labels",
-        lambda _auth, labels: label_merges.append(labels),
+        lambda _auth, labels, *, source_tool=None: label_merges.append((labels, source_tool)),
     )
     monkeypatch.setattr(
         budget_gate, "_request_for_authorized_execution", lambda request, *_: request,
@@ -309,7 +309,7 @@ async def test_unparseable_review_is_refused_by_sync_and_async_middleware(
     assert len(tool_calls) == 1
     assert tool_calls[0]["denied"] is True
     assert tool_calls[0]["ok"] is False
-    assert len(label_merges) == 1
+    assert label_merges == [(None, None)]
     assert turn.hard_boundary_denials == [{
         "tool": "shell_exec",
         "boundary": "tool_policy",
@@ -840,7 +840,7 @@ async def test_duplicate_review_uses_common_audit_and_label_tail(
     )
     tool_calls: list[dict[str, object]] = []
     outcomes: list[str] = []
-    label_merges: list[object] = []
+    label_sources: list[str | None] = []
     monkeypatch.setattr(guard, "claim_review_submission", lambda spec: claim)
     monkeypatch.setattr(budget_gate, "_emit_event_sync", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -856,7 +856,7 @@ async def test_duplicate_review_uses_common_audit_and_label_tail(
     monkeypatch.setattr(
         budget_gate,
         "_merge_result_labels",
-        lambda _auth, labels: label_merges.append(labels),
+        lambda _auth, _labels, *, source_tool=None: label_sources.append(source_tool),
     )
     request = _tool_request(
         "gh pr review 152 --repo o/r --approve", tool_call_id="duplicate-tail",
@@ -877,7 +877,7 @@ async def test_duplicate_review_uses_common_audit_and_label_tail(
 
     assert result.status == "success"
     assert outcomes == ["shell_exec"]
-    assert len(label_merges) == 1
+    assert label_sources == ["shell_exec"]
     assert len(tool_calls) == 1
     assert tool_calls[0]["ok"] is True
 

@@ -45,6 +45,7 @@ one adapter. Unknown keys are rejected.
 ```yaml
 tracker:
   close_on_merge: false        # close the tracker issue after the Worklink PR merges
+  comment_on_filing_deferral: false  # opt in to one fixed deferral comment per issue
   adapters:
     github_issues:
       repos: [owner/repo]      # defaults to the worklink repository
@@ -114,6 +115,14 @@ re-attests it. The host re-reads the issue and re-applies the rule before the ag
 Withheld issues and transitions that could not be applied raise operator notices. Titles
 appear only on a web chat operator alert channel (live, never stored); the dashboard and every
 other channel receive title-free lines.
+
+Filing refusals leave the issue pending. The next poll alerts the operator once per
+issue and reason. Retries wait at least 15 minutes and then 30 minutes. A third
+refusal sends one escalation and pauses filing until a new trusted assignment or
+comment. With `comment_on_filing_deferral: true`, the poller also attempts one
+fixed deferral comment on the issue. Tracker turns start from the attested thread
+without previous conversation or recalled skill learnings. Refusal diagnostics
+are stored in `<home>/state/worklink/tracker/evidence.json` under `filing_refusals`.
 
 Known limitation: a notice reason the host does not recognize, such as `adapter_unavailable`
 or `attempts_exhausted`, is reported as `failed`.

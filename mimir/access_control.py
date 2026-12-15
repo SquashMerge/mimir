@@ -12120,7 +12120,7 @@ def _lease_has_clean_lineage(
         recorded_lease = resume[1] if resume is not None and resume[0] is lease else lease
         if not isinstance(raw, dict) or any(raw.get(key) != getattr(recorded_lease, key) for key in (
             "scope_id", "canonical_repo", "pr_number", "head_sha", "base_sha",
-        )):
+        )) or raw.get("repair_publication_sha") != getattr(recorded_lease, "repair_publication_sha", None):
             return _lease_refuse(LeaseAttestationReason.LINEAGE_METADATA_MISMATCH)
         lineage = _recorded_lineage(raw)
         if lineage is None:
@@ -12257,7 +12257,13 @@ def _lease_head_is_author_attested(
         )
         if verified_base:
             base = lease.base_sha.lower()
-        head_ancestor = _lease_ancestor_ok(run("merge-base", "--is-ancestor", expected_head, current_head))
+        repair_publication = getattr(lease, "repair_publication_sha", None)
+        if repair_publication is not None and not _lease_ancestry_matches(
+            path, ((repair_publication, expected_head),),
+        ):
+            return _lease_refuse(LeaseAttestationReason.ANCESTRY_FAILURE)
+        local_anchor = repair_publication or expected_head
+        head_ancestor = _lease_ancestor_ok(run("merge-base", "--is-ancestor", local_anchor, current_head))
         base_ancestor = verified_base and _lease_ancestor_ok(run(
             "merge-base", "--is-ancestor", base, current_head,
         ))
@@ -12285,10 +12291,29 @@ def _lease_head_is_author_attested(
             if [committer, committer_email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
                 return _lease_refuse(LeaseAttestationReason.COMMIT_IDENTITY_MISMATCH)
             if len(parents.split()) > 1:
+                if [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+                    return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
+                if repair_publication is not None:
+                    # Typed handoff merges have a local first parent and merge
+                    # only from the verified base or the attested PR history.
+                    # The entire unpublished side is still checked in this loop.
+                    parent_commits = parents.split()
+                    if len(parent_commits) != 2:
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    local, target = parent_commits
+                    if not _lease_ancestry_matches(path, (
+                        (local_anchor, local), *(((base, local),) if base_ancestor else ()),
+                    )):
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    if not _lease_ancestry_matches(path, (
+                        (target, expected_head), *(((target, base),) if base_ancestor else ()),
+                    )):
+                        return _lease_refuse(LeaseAttestationReason.MERGE_PARENT_MISMATCH)
+                    continue
                 # Only server-authored base merges may introduce ancestry.
                 # An earlier merged base may be an ancestor of today's verified
                 # base after recovery and a subsequent repo_merge.
-                if not base_ancestor or [author, email] != [DEFAULT_USER_NAME, DEFAULT_USER_EMAIL]:
+                if not base_ancestor:
                     return _lease_refuse(LeaseAttestationReason.MERGE_IDENTITY_MISMATCH)
                 if any(parent != base and not _lease_ancestry_matches(
                            path, ((expected_head, parent), (parent, base)),
@@ -12305,13 +12330,13 @@ def _lease_head_is_author_attested(
             if not base_ancestor:
                 return _lease_refuse(LeaseAttestationReason.ANCESTRY_FAILURE)
             if original_patches is None:
-                merge_base = run("merge-base", expected_head, base)
+                merge_base = run("merge-base", local_anchor, base)
                 if not _lease_ancestor_ok(merge_base):
                     return False
                 # Read one beyond the budget so oversized ranges fail closed
                 # before any per-commit show/patch-id subprocess is launched.
                 original = run("rev-list", "--no-merges", "--max-count=501",
-                               f"{merge_base.stdout.strip()}..{expected_head}", "--")
+                               f"{merge_base.stdout.strip()}..{local_anchor}", "--")
                 if not _lease_git_ok(original):
                     return False
                 original_commits = original.stdout.splitlines()
@@ -12335,7 +12360,7 @@ def _lease_head_is_author_attested(
 
 @dataclass(frozen=True)
 class ProtectedResultProvenance:
-    """Non-model-visible provenance for the exact resources a native read returned."""
+    """Non-model-visible provenance for exact sources or a content-free error."""
 
     sources: tuple["SourceLabel", ...]
     content_free_error: str | None = None
@@ -13744,17 +13769,21 @@ def classify_protected_result(
     descriptor = get_tool_descriptor(tool_name)
     if descriptor and descriptor.result_origin & ResultOriginKind.REPOSITORY:
         if (
-            tool_name.startswith("repo_")
-            and failed
-            and isinstance(result, ToolMessage)
-            and result.status == "error"
+            failed
             and provenance is not None
             and not provenance.sources
             and provenance.content_free_error is not None
-            and result.content in {
-                provenance.content_free_error,
-                f"Error: {provenance.content_free_error}",
-            }
+            and (
+                isinstance(result, ToolMessage)
+                and result.status == "error"
+                and result.content in (
+                    provenance.content_free_error,
+                    f"Error: {provenance.content_free_error}",
+                )
+                # The gate classifies raised tool errors before returning str(exc).
+                or isinstance(result, ToolException)
+                and str(result) == provenance.content_free_error
+            )
         ):
             return None
         scope = authorization.repo_pr_action_scope
@@ -15006,9 +15035,29 @@ def create_auth_context(
                 and isinstance(item.get("branch"), str)
                 and bool(item["branch"])
             ]
-            ci_run_targets = frozenset(
-                (item["repo"].lower(), item["run_id"]) for item in valid_items
-            )
+            run_targets = {(item["repo"].lower(), item["run_id"]) for item in valid_items}
+            for item in valid_items:
+                # The CI watcher can name two comparison runs from its own
+                # branch listing. A comparison must match this event's exact
+                # scope, even when the turn carries multiple events.
+                repo = item["repo"].lower()
+                workflow = item.get("workflow_id")
+                if type(workflow) is not int or workflow <= 0:
+                    continue
+                for key in ("replacement_run", "oldest_queued_run"):
+                    related = item.get(key)
+                    if (
+                        isinstance(related, dict)
+                        and isinstance(related.get("repo"), str)
+                        and related["repo"].lower() == repo
+                        and related.get("branch") == item["branch"]
+                        and type(related.get("workflow_id")) is int
+                        and related["workflow_id"] == workflow
+                        and type(related.get("run_id")) is int
+                        and related["run_id"] > 0
+                    ):
+                        run_targets.add((repo, related["run_id"]))
+            ci_run_targets = frozenset(run_targets)
             ci_branch_targets = frozenset(
                 (
                     item["repo"].lower(), item["branch"],

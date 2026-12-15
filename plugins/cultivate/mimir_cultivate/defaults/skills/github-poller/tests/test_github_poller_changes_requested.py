@@ -176,7 +176,8 @@ def test_stale_changes_requested_reemits_on_elapsed_boundary(
     assert ev["event_type"] == "pr_changes_requested_stale"
     assert ev["head_ref"] == "worklink/638"
     assert ev["reviewers"] == ["jasoncarreira"]
-    assert "stuck at CHANGES_REQUESTED" in ev["prompt"]
+    assert "PR #638 on o/r: CHANGES_REQUESTED:" in ev["prompt"]
+    assert "@jasoncarreira: blocking feedback still applies at aaa111" in ev["prompt"]
 
     # Before the floor, repeated polls neither emit nor refresh the timestamp.
     count2, cursor2 = poller._check_own_changes_requested(

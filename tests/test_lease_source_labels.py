@@ -2457,20 +2457,20 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
         ["git", "-C", str(lease.path), "remote", "add", "origin", scope.canonical_origin],
         check=True,
     )
-    # Keep canonical GitHub identity checks real, but route fetches to a
-    # test-owned origin. repo_merge now verifies and fetches the bound base.
+    # Keep canonical GitHub identity checks real, but route Git transport to a
+    # test-owned origin for both the bound fetch and the current-tip lookup.
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "clone", "-q", "--bare", str(lease.path), str(origin)], check=True)
     subprocess.run(
         ["git", "-C", str(origin), "update-ref", f"refs/heads/{scope.base_ref}", verified_base],
         check=True,
     )
-    fetches = []
+    base_reads = []
 
     def runner(argv, **kwargs):
-        if "fetch" in argv:
+        if "fetch" in argv or "ls-remote" in argv:
             assert argv[-2] == scope.canonical_origin
-            fetches.append(argv[-1])
+            base_reads.append(("fetch" if "fetch" in argv else "ls-remote", argv[-1]))
             argv = (
                 *argv[:1], "-c", "protocol.file.allow=always",
                 *(str(origin) if arg == scope.canonical_origin else arg for arg in argv[1:]),
@@ -2491,7 +2491,7 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     finally:
         provenance = end_protected_result_capture(token)
     assert result["ok"]
-    assert fetches == [verified_base, f"refs/heads/{scope.base_ref}"]
+    assert base_reads == [("fetch", verified_base), ("ls-remote", f"refs/heads/{scope.base_ref}")]
     merge_head = subprocess.run(
         ["git", "-C", str(lease.path), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True,
@@ -2521,9 +2521,8 @@ def test_unprotected_verified_base_merge_keeps_lease_reads_and_writes(
     auth.ifc_state.merge(merge_labels)
     assert not auth.ifc_state.has_untrusted_active_ingest()
 
-    # Older leases can still be attested after a verified base advance. Exercise
-    # that read-only compatibility separately: new merges require an exact bound
-    # base. Keep the second verified-base disjunct discriminating.
+    # Older leases can still be attested after a verified base advance.
+    # Keep the second verified-base disjunct discriminating.
     assert _self_login(lease.path, scope.head_ref, attested, merge_head,
                        scope=scope, lease=lease, ifc_state=auth.ifc_state)
     older_scope = replace(scope, observed_base_sha=observed_base)
@@ -3599,8 +3598,9 @@ def test_core_unknown_repo_status_error_cannot_claim_content_free_trust() -> Non
 
 
 @pytest.mark.usefixtures("selected_repository_policy")
-def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("output", ["", "; remote says: denied"], ids=["fixed", "git_output"])
+def test_repo_provenance_distinguishes_fixed_pre_execution_refusal_from_git_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str,
 ) -> None:
     from mimir_cultivate.repository import GitRefusal, GitStatus
     from mimir_cultivate import repository as repo
@@ -3616,18 +3616,17 @@ def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
 
         def execute(self, _operation):
             raise GitRefusal(
-                "inactive_checkout", "an active matching checkout lease is required; "
-                "remote says: denied", execution_started=False,
+                "inactive_checkout", "an active matching checkout lease is required" + output,
+                execution_started=False,
             )
 
     monkeypatch.setattr(repo, "RepoGitTools", FailingGit)
     capture = begin_protected_result_capture()
     try:
-        with pytest.raises(Exception, match="remote says: denied") as refusal:
+        with pytest.raises(Exception, match="inactive_checkout") as refusal:
             repo._execute(SimpleNamespace(context=auth), "owner/repo", 7, GitStatus())
     finally:
         provenance = end_protected_result_capture(capture)
-    assert provenance is None
     labels = classify_protected_result(
         "repo_status", {"repository": "owner/repo", "pull_request": 7}, auth,
         ToolAuthorization(tool_name="repo_status", decision=OperationDecision.RESOURCE_SCOPED,
@@ -3635,7 +3634,13 @@ def test_interpolated_git_output_cannot_claim_fixed_pre_execution_refusal(
         result=ToolMessage(content=f"Error: {refusal.value}", tool_call_id="git", status="error"),
         provenance=provenance, failed=True,
     )
-    assert labels is not None and labels.has_untrusted_active_ingest
+    if output:
+        assert "remote says: denied" in str(refusal.value)
+        assert provenance is None
+        assert labels is not None and labels.has_untrusted_active_ingest
+    else:
+        assert provenance == ProtectedResultProvenance((), str(refusal.value))
+        assert labels is None
 
 
 @pytest.mark.usefixtures("selected_repository_policy")

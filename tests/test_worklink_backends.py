@@ -1273,6 +1273,37 @@ def test_opencode_test_env_reaches_pytest_through_bash(
         assert f"created: {workers}/{workers} {noun}" in result.stdout
 
 
+@pytest.mark.parametrize("backend_name", ["opencode", "feature_factory"])
+@pytest.mark.parametrize("source", ["test_env", "pass_env", "unlisted"])
+def test_opencode_builder_rust_toolchain(tmp_path, monkeypatch, backend_name, source):
+    from mimir_cultivate.worklink.daemon_sessions import session_environment
+
+    homes = {"RUSTUP_HOME": "/opt/rustup", "CARGO_HOME": "/var/cache/mimir-cargo"}
+    monkeypatch.setenv("MIMIR_SHELL_PASS_ENV", ",".join(homes) if source != "unlisted" else "RUSTUP_*")
+    for name, path in homes.items():
+        monkeypatch.setenv(name, "/old-image" + path if source == "test_env" else path)
+    config_path = tmp_path / "worklink.yaml"
+    config_path.write_text(json.dumps({"backends": {"opencode": {
+        "test_env": homes if source == "test_env" else {},
+    }}}))
+    backend = BackendRegistry(WorklinkConfig.load(config_path)).get(backend_name)
+    spec = backend.work_spec(
+        WorkOrder(2430, tmp_path, "build", None, 30, {
+            "MIMIR_MODEL_SPEC": "openai:test",
+            "RUSTUP_HOME": "/checkout/rustup", "CARGO_HOME": "/checkout/cargo",
+        }),
+        attempt=1, repo_url="https://github.com/org/repo.git", base_ref="main",
+        branch="issue/2430-a1", test_command="./tools/verify",
+    )
+    home = tmp_path / "isolated-home"
+    pass_env = {name: spec.env[name] for name in spec.backend_config["pass_env"]}
+    environment = session_environment(pass_env, home=home, git_settings=(), credentials={})
+    assert environment["HOME"] == str(home)
+    expected = {} if source == "unlisted" else homes
+    assert {key: environment[key] for key in homes if key in environment} == expected
+    assert environment.get("RUSTUP_AUTO_INSTALL") == ("0" if expected else None)
+
+
 @pytest.mark.parametrize("key", [
     "OPENAI_API_KEY", "MIMIR_MODEL_SPEC", "OPENCODE_CONFIG", "PATH", "BASH_ENV",
     "PYTHONPATH", "pytest_addopts",

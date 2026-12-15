@@ -12,6 +12,7 @@ from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Callable
 from mimir._atomic import atomic_write_json
 from .claims import ChainlinkClaims, ClaimRecord, _claim_is_newer, claim_records_from_comments
 from .evidence import CommandResult, TestCounts, TestResult, WorklinkEvidence, validate_evidence
+from .factory_state import FactoryIssueResourceLockStatus
 from .run_state import WorklinkRunState
 from .safe_git import ControllerGitPublication, SafeGitError
 
@@ -30,6 +32,10 @@ if TYPE_CHECKING:
     from .pr_ownership import ProtectedPRFiles
 
 _OBSERVE_RESERVATION = object()
+
+_log = logging.getLogger(__name__)
+# Do not write refusal markers through a potentially unsafe lock directory.
+_unsafe_lock_notice_until: dict[tuple[Path, int], datetime] = {}
 
 
 def checkpoint_path(home: Path, issue_id: int) -> Path:
@@ -586,6 +592,47 @@ def _log_refusal(home: Path, path: Path, reason: str) -> None:
         pass  # Suppression is best-effort; never abort recovery of other leaves.
 
 
+async def _report_ci_resume_lock_failure(
+    home: Path, issue_id: int, lock_status: FactoryIssueResourceLockStatus, *, attempt: int | None = None,
+) -> WorklinkRunResult:
+    from .orchestrator import WorklinkRunResult, _log_event
+
+    if lock_status is FactoryIssueResourceLockStatus.HELD:
+        reason = "CI continuation already owned; next reaper tick retries"
+        _log.info("Worklink #%d: %s", issue_id, reason)
+        _log_event("worklink_ci_resume_deferred", issue_id=issue_id, reason="continuation_owned")
+        return WorklinkRunResult(issue_id, attempt, "ci_waiting", reason=reason, resource_lock_status=lock_status)
+
+    from mimir.tools.operator_alert import send_operator_notice
+
+    reason = (
+        "CI continuation resource lock unsafe; operator action required: "
+        f"check ownership, type and permissions of state/worklink/factory-issue-{issue_id}.lock "
+        "and verify its directory chain has no symlinks"
+    )
+    result = WorklinkRunResult(issue_id, attempt, "refused", reason=reason, resource_lock_status=lock_status)
+    now = datetime.now(UTC)
+    for key, until in tuple(_unsafe_lock_notice_until.items()):
+        if until <= now:
+            del _unsafe_lock_notice_until[key]
+    key = (home, issue_id)
+    if key in _unsafe_lock_notice_until:
+        return result
+
+    _log_event("worklink_ci_resume_refused", issue_id=issue_id,
+               checkpoint=checkpoint_path(home, issue_id).name, reason=reason)
+    try:
+        async with asyncio.timeout(5):
+            if await send_operator_notice(f"Worklink #{issue_id}: {reason}"):
+                _unsafe_lock_notice_until[key] = now + timedelta(days=1)
+                return result
+    except Exception:
+        pass  # Channel failures must not interrupt recovery of other leaves.
+    # An unavailable channel must not silence the unsafe lock or suppress the next notice attempt.
+    _log.warning("Worklink #%d: %s (operator notice not delivered)", issue_id, reason)
+    return result
+
+
 async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
     """Shared operator/reaper entrypoint: always re-read live authority and PR."""
     from .orchestrator import WorklinkRunner, WorklinkRunResult, _log_event
@@ -619,9 +666,15 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
                 return WorklinkRunResult(issue_id, retained.attempt, "ci_waiting",
                     reason="CI controller still owns the wait")
             if protected is None:
-                return await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
+                result = await WorklinkRunner(home=home, repo=Path(retained.repo)).reattach(
                     issue_id, autonomous=True,
                 )
+                if result.resource_lock_status is not None:
+                    return await _report_ci_resume_lock_failure(
+                        home, issue_id, result.resource_lock_status, attempt=retained.attempt,
+                    )
+                _unsafe_lock_notice_until.pop((home, issue_id), None)
+                return result
         state, claim, _ = load_checkpoint(path, authority_home=home)
         result = await WorklinkRunner(home=home, repo=Path(state.repo), agent_id=claim.agent_id).resume_starved_ci(
             state.issue_id,
@@ -634,6 +687,9 @@ async def reconcile_checkpoint(home: Path, issue_id: int) -> WorklinkRunResult:
         return WorklinkRunResult(issue_id, None, "ci_waiting", reason=reason)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         result = WorklinkRunResult(issue_id, None, "refused", reason=str(exc))
+    if result.resource_lock_status is not None:
+        return result  # The resource-lock failure was already reported.
+    _unsafe_lock_notice_until.pop((home, issue_id), None)
     if result.status == "refused":
         if path.exists():
             _log_refusal(home, path, result.reason or "CI continuation refused")

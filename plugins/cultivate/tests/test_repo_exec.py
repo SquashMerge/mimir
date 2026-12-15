@@ -1873,6 +1873,59 @@ else:
             shared.cleanup()
 
 
+def test_repo_exec_real_landlock_rustup_is_read_only(tmp_path, real_landlock):
+    root, home, rustup_home, cargo_home = (
+        tmp_path / name for name in ("lease", "home", "rustup", "cargo")
+    )
+    for directory in (root, home, rustup_home, cargo_home):
+        directory.mkdir()
+    (root / ".git").mkdir()
+    settings = rustup_home / "settings.toml"
+    settings.write_text('default_toolchain = "1.99.1"\n')
+    toolchain = rustup_home / "toolchains/1.99.1"
+    toolchain.mkdir(parents=True)
+    analyzer = toolchain / "rust-analyzer"
+    analyzer.write_text("#!/bin/sh\nprintf 'provisioned analyzer\\n'\n")
+    analyzer.chmod(0o755)
+
+    code = """
+import ctypes, os, subprocess, sys
+from pathlib import Path
+from mimir_cultivate.worklink.format_worker import restrict_pr_execution
+from mimir_cultivate.worklink.worker_exec import _validate_environment
+
+root, home, rustup_home, cargo_home = map(Path, sys.argv[1:5])
+settings = rustup_home / "settings.toml"
+assert os.access(rustup_home, os.W_OK) and os.access(settings, os.W_OK)
+env = _validate_environment({
+    "RUSTUP_HOME": str(rustup_home), "CARGO_HOME": str(cargo_home), "RUSTUP_AUTO_INSTALL": "1",
+})
+assert env["RUSTUP_AUTO_INSTALL"] == "0"
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+restrict_pr_execution(fd, home, env)
+os.close(fd)
+
+assert '1.99.1' in settings.read_text()
+analyzer = rustup_home / 'toolchains/1.99.1/rust-analyzer'
+assert subprocess.check_output([analyzer], text=True) == 'provisioned analyzer\\n'
+for path in (settings, rustup_home / 'download'):
+    try:
+        path.write_text('unexpected write')
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('Rustup home is writable: ' + str(path))
+(cargo_home / 'registry-cache').write_text('cached')
+(home / 'private').write_text('private')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(root), str(home), str(rustup_home), str(cargo_home)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("action", [
     "target", "node_modules", "temp", "git_rename", "git_replace", "git_remove",
     "git_write", "git_unlink", "git_rmdir", "system_tmp",
@@ -2321,8 +2374,9 @@ async def test_repo_exec_admission_refuses_without_shared_lease_receipt(monkeypa
 
 
 @pytest.mark.parametrize("denied", ["outside", "git_directory"])
+@pytest.mark.parametrize("cache_env", ["SCCACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"])
 def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writes(
-    tmp_path, real_landlock, denied,
+    tmp_path, real_landlock, denied, cache_env,
 ):
     import sys
     root, home, cache = (tmp_path / name for name in ("lease", "home", "cache"))
@@ -2331,16 +2385,21 @@ def test_repo_exec_sandbox_allows_network_and_cache_but_not_git_or_external_writ
     (root / ".git").mkdir(mode=0o700)
     outside = tmp_path / "outside"
     outside.write_text("unchanged")
+    (cache / "preexisting").write_text("cached")
     code = """
 import ctypes, os, socket, sys
 from pathlib import Path
+from mimir_cultivate.worklink.backends import opencode
 from mimir_cultivate.worklink.format_worker import restrict_pr_execution
 root, home, cache, outside = map(Path, sys.argv[1:5])
+# Relocate the deployment mount for this unprivileged fixture.
+opencode.PLAYWRIGHT_CACHE_DIR = str(cache)
 assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
 fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-restrict_pr_execution(fd, home, {"SCCACHE_DIR": str(cache)})
+restrict_pr_execution(fd, home, {sys.argv[6]: str(cache)})
 (root / 'generated').write_text('generated')
 (home / 'cache').write_text('cache')
+assert (cache / 'preexisting').read_text() == 'cached'
 (cache / 'object').write_text('object')
 socket.socket(socket.AF_INET).close()
 socket.socket(socket.AF_UNIX).close()
@@ -2355,7 +2414,7 @@ else:
     raise AssertionError('project execution escaped write confinement')
 """
     result = subprocess.run(
-        [sys.executable, "-c", code, str(root), str(home), str(cache), str(outside), denied],
+        [sys.executable, "-c", code, str(root), str(home), str(cache), str(outside), denied, cache_env],
         capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr

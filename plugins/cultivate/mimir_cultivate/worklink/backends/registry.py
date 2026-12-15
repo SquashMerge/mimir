@@ -831,7 +831,8 @@ class BackendRegistry:
             "claude_code": self._build_claude_code(self.config.backend_settings.get("claude_code", {}),
                                                    test_command=self.config.defaults.test_command),
             "feature_factory": self._build_feature_factory(
-                self.config.backend_settings.get("feature_factory", {})
+                self.config.backend_settings.get("feature_factory", {}),
+                test_env=self.config.backend_settings.get("opencode", {}).get("test_env", {}),
             ),
             "opencode": self._build_opencode(
                 self.config.backend_settings.get("opencode", {}),
@@ -974,7 +975,9 @@ class BackendRegistry:
         )
 
     @staticmethod
-    def _build_feature_factory(settings: Mapping[str, Any]) -> FeatureFactoryBackend:
+    def _build_feature_factory(
+        settings: Mapping[str, Any], *, test_env: Mapping[str, str],
+    ) -> FeatureFactoryBackend:
         retired = sorted(set(settings) & {"bin", "args", "ready", "reviewer"})
         if retired:
             raise ValueError(
@@ -1000,7 +1003,9 @@ class BackendRegistry:
         )
         if not Path(entrypoint).is_absolute():
             raise ValueError("worklink feature_factory entrypoint must be an absolute path")
-        return FeatureFactoryBackend(entrypoint=entrypoint, host=host, model=settings.get("model"))
+        return FeatureFactoryBackend(
+            entrypoint=entrypoint, host=host, model=settings.get("model"), test_env=test_env,
+        )
 
 
 def _derive_bash_allowlist(test_command: str) -> tuple[str, ...]:

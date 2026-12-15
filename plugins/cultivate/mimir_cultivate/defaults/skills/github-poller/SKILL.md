@@ -104,12 +104,11 @@ For each triage turn:
    Suite `setup` commands run automatically before test legs, without selectors.
    Do not append flags or selectors to a selector-free verify lane.
    If no declared suite provides the requested lane/command, call `repo_test`
-   with that lane's suite name to get `test_suite_selection_refused`, then report
-   the precise operator configuration gap: **missing suite `<requested lane>`**
-   in `$MIMIR_HOME/repositories.yaml`, including needed CI setup. Do not escalate
-   this as a generic `unsupported_operation` or silently park the repair.
-   PR CI remains the validation surface for anything not declared. A test
-   result does not grant authority to publish.
+   with that lane's suite name. `test_suite_unavailable` means **not run locally
+   (no suite)**; report that lane as left to hosted CI. Other selection refusals
+   (such as ambiguous selectors) still need to be resolved. PR CI remains the
+   validation surface for anything not declared. A test result does not grant
+   authority to publish.
 
 When the event supplies a **PR triage candidate ID**, use `worklink_run` with
 only `pr_remediation`. The candidate is valid in this turn and for this exact

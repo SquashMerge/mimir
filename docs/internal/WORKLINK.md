@@ -181,9 +181,11 @@ that builders can run, the operator must declare those suites explicitly.
 The `repo_test` tool description and remediation context list their names.
 A review asking for `./tools/verify --lane checks` maps to `suite="checks"`;
 lint maps to `suite="lint"`. An undeclared lane produces
-`test_suite_selection_refused`, naming the missing suite and the operator
-configuration change needed, rather than a generic unsupported operation.
-PR CI remains the validation surface for anything not declared.
+`test_suite_unavailable`, naming the lane that could not run. For ordinary PR
+remediation, publish the committed repair if every configured run passed and
+the publication guards hold. The PR comment records the new head, local passes,
+and lanes not run locally (no suite). Hosted CI supplies evidence for those
+lanes before review readiness.
 
 For example, a Rust repository whose schema tests invoke Node/ajv needs its
 CI install in both the focused suite and the checks lane:

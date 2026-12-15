@@ -6,15 +6,80 @@ the original function after each case, including when the mutation survives.
 from __future__ import annotations
 
 import inspect
+import textwrap
 
 import pytest
 
 from tests import test_pr_checkout_lease as cases
 from tests.test_pr_checkout_lease import selected_tracked_file_policy  # noqa: F401
-from mimir_cultivate import repository
+from mimir import access_control
+from mimir_cultivate import policy, repository
 
 
 _MUTATIONS = [
+    ("acquire_pr_checkout_lease", "path not in retained_repairs and _reclaim_changed_base_candidate(",
+     "_reclaim_changed_base_candidate(", "handoff", None),
+    ("acquire_pr_checkout_lease", "moved_repairs[path] = published",
+     'raise RuntimeError("retained PR repair publication does not match the scoped head")',
+     "forward_handoff", "clean"),
+    ("_verify_repair_publication", "if ancestry.returncode != 0:",
+     "if False:", "forward_handoff", "rewrite"),
+    ("_verify_repair_publication", "if proof != publication:",
+     "if False:", "forward_handoff", "publication_changed"),
+    ("_verify_pending_pr_merge", "if result.returncode != 0:",
+     "if False:", "forward_handoff", "conflict_target_rewritten"),
+    ("_recover_pr_checkout_lease_unlocked", "if attest_resume is None:",
+     "if False:", "forward_handoff", "conflict_retry"),
+    ("RepoGitTools.execute", "not pr_head_merge or merge_target != proof.base",
+     "False", "forward_handoff", "conflict"),
+    ("access_control._pr_checkout_lease_attestation", "if author_trust.get(scope_id) is not True:",
+     "if False:", "forward_handoff", "untrusted"),
+    ("access_control._lease_head_is_author_attested", "if not _lease_ancestry_matches(path, (\n"
+     "                        (target, expected_head),", "if False and not _lease_ancestry_matches(path, (\n"
+     "                        (target, expected_head),", "forward_handoff", "side_merge"),
+    ("policy._live_scoped_pr_lease",
+     'head_bound = tool_name in {None, "repo_checkout", "repo_merge", "repo_status", "repo_unmerged"}',
+     "head_bound = True", "forward_handoff", "clean"),
+    ("RepoGitTools.execute", "if handoff or rewritten_history or",
+     "if rewritten_history or", "forward_handoff", "conditional"),
+    ("RepoGitTools.execute", "self._state.remerge_needs_test\n                    and self._expected_head not in",
+     "False\n                    and self._expected_head not in", "forward_handoff", "clean"),
+    ("acquire_pr_checkout_lease",
+     """if (not all(raw.get(key) == value for key, value in recovery_identity.items())
+                            or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref):""",
+     "if False:", "handoff", "foreign_principal"),
+    ("_same_repair_scope_identity", '"head_repo", ', "", "handoff", "prior_scope_identity"),
+    ("_same_repair_scope_identity", ', "head_remote"', "", "handoff", "prior_head_remote"),
+    ("acquire_pr_checkout_lease",
+     """or prior is None or not _same_repair_scope_identity(prior, scope)
+                            or prior.base_ref != scope.base_ref""",
+     "or (prior is not None and (not _same_repair_scope_identity(prior, scope) "
+     "or prior.base_ref != scope.base_ref))", "handoff", "missing_prior_scope"),
+    ("acquire_pr_checkout_lease", "or prior.base_ref != scope.base_ref", "", "handoff", "retargeted_base"),
+    ("_rebind_foreign_candidate", "if retained_repair and attest_resume is None:",
+     "if False:", "handoff", "no_attestation"),
+    ("acquire_pr_checkout_lease", "and lease.path not in retained_repairs", "", "handoff", "forge_moved"),
+    ("acquire_pr_checkout_lease", "if active.intersection(paths) - {current_path}:",
+     "if False:", "handoff", "active_same_scope"),
+    ("_rebind_foreign_candidate", "if remote_head != scope.observed_head_sha.lower():",
+     "if False:", "handoff", "stale_scope"),
+    ("_rebind_foreign_candidate", "and lease.verified_base_sha != lease.base_sha",
+     "and False", "handoff", "unverified_base"),
+    ("_rebind_foreign_candidate", "(lease.base_sha.lower(), actual_base),", "", "handoff", "rewritten_base"),
+    ("_rebind_foreign_candidate",
+     "(scoped_base, actual_base if interrupted or retained_repair else lease.base_sha.lower()),",
+     "", "handoff", "unreachable_scoped_base"),
+    ("_attest_resume_candidate", "attest_resume(lease)", "pass", "handoff", "lineage"),
+    ("_attest_resume_candidate", "attest_resume(lease)", "pass", "handoff", "author"),
+    ("_snapshot_refused_repair", "lease.path in {p.resolve() for p in active_pr_checkout_lease_paths()}",
+     "False", "handoff", "active"),
+    ("_restore_reclaimed_bundles", '"wake_pending": bundle_id is not None,',
+     '"wake_pending": False,', "attestation", None),
+    ("pending_pr_checkout_lease_wakes", "ready = path.is_dir()", "ready = True", "wake_target", "missing"),
+    ("pending_pr_checkout_lease_wakes", " and path.parent == root", "", "wake_target", "outside"),
+    ("pending_pr_checkout_lease_wakes", " and not path.is_symlink()", "", "wake_target", "symlink"),
+    ("pending_pr_checkout_lease_wakes", ' and path.name != ".."', "", "wake_target", "parent"),
     # A consumed composite scope must not revert to a reclaim-time snapshot.
     # Advance publication AFTER reclaim: an unchanged bundle publication can
     # now legitimately use the independently attested ordinary-scope path.
@@ -153,12 +218,16 @@ for field, expression in (
 def test_recovery_guard_mutant_is_killed(
     tmp_path, monkeypatch, capsys, function, before, after, regression, boundary,
 ):
-    original = getattr(repository, function)
+    prefix, _, name = function.rpartition(".")
+    owner = {"": repository, "RepoGitTools": repository.RepoGitTools,
+             "access_control": access_control, "policy": policy}[prefix]
+    original = getattr(owner, name)
     source = inspect.getsource(original)
     assert before in source
-    monkeypatch.setattr(repository, function, original)  # register restoration
-    exec("from __future__ import annotations\n" + source.replace(before, after, 1),
-         vars(repository))
+    namespace = {}
+    exec("from __future__ import annotations\n" + textwrap.dedent(source.replace(before, after, 1)),
+         original.__globals__, namespace)
+    monkeypatch.setattr(owner, name, namespace[name])
     if regression == "identity_pair":
         monkeypatch.setattr(repository, "_recovery_scope_matches", lambda *_: True)
     with pytest.raises((AssertionError, pytest.fail.Exception)):
@@ -217,5 +286,11 @@ def test_recovery_guard_mutant_is_killed(
             cases.test_recovery_bundle_cli_lists_restores_and_preserves_attestation(
                 tmp_path, monkeypatch, capsys, boundary,
             )
+        elif regression == "handoff":
+            cases.test_retained_repair_handoff(tmp_path, monkeypatch, boundary)
+        elif regression == "forward_handoff":
+            cases.test_retained_repair_after_pr_head_moves(tmp_path, monkeypatch, boundary)
+        elif regression == "wake_target":
+            cases.test_restored_lease_wake_requires_existing_checkout_in_root(tmp_path, boundary)
         else:
             cases.test_recovery_bundle_identity_boundary(tmp_path, boundary)

@@ -56,7 +56,7 @@ from .compute import (
 from .claims import (
     ChainlinkClaims, ClaimRecord, ClaimResult, ShutdownAbortRecord, OPERATOR_STOP_PREFIX,
     SHUTDOWN_ABORT_PREFIX, QUOTA_HOLD_PREFIX, BASE_FETCH_DEFERRED_PREFIX, CI_RUNNER_STARVED_PREFIX,
-    WORKLINK_EPIC_LABEL, record_clean_park,
+    SESSION_NOT_ADMITTED_PREFIX, WORKLINK_EPIC_LABEL, record_clean_park,
     claim_records_from_comments,
 )
 from .control import operator_stop_requested
@@ -130,10 +130,13 @@ from .backends.registry import factory_run_timeout_s
 from .backends.opencode import transcript_path, write_transcript
 from .factory_ownership import FactorySandboxOwnershipError
 from .factory_state import (
+    FACTORY_ADMISSION_DEFERRED,
+    FactoryIssueResourceLockStatus,
     FactoryRecordError,
     FactoryRunRecord,
     factory_checkout_interlock,
     factory_issue_resource_lock,
+    factory_issue_resource_lock_status,
     factory_driver_stop_reason,
     factory_process_is_alive,
     factory_process_is_verified_dead,
@@ -592,6 +595,7 @@ class WorklinkRunResult:
     preservation_error: str | None = None
     next: str | None = None
     incident_recorded: bool = False
+    resource_lock_status: FactoryIssueResourceLockStatus | None = None
 
 
 @dataclass
@@ -1757,6 +1761,7 @@ class WorklinkRunner:
                     record_ordinary_launch_quiescence(self.home, claims, record, worker=pending_worker)
                     retain_session = launch_pending = False
                     raise
+                observed = None
                 try:
                     observed = await _heartbeat_while(
                         compute.wait(handle, spec.timeout_s),
@@ -1767,14 +1772,8 @@ class WorklinkRunner:
                     _persist_leaf_retirement(self.home, issue.issue_id, handle, observed)
                     return observed
                 finally:
-                    if retain_session:
-                        try:
-                            await compute.cancel(handle)
-                        except RuntimeError:
-                            terminal_release.retain_for_recovery = True
-                            raise
                     try:
-                        await compute.cleanup(handle)
+                        await _cleanup_leaf_compute(compute, handle, observed)
                     except RuntimeError:
                         retain_session = True
                         session_handle = handle
@@ -1867,10 +1866,12 @@ class WorklinkRunner:
                 incident_owner.bind(exc)
                 raise
             base_fetch_deferred = False
+            session_deferred = False
             failure_status = "failed"
             transition_applied = False
             transition_error = None
             from .compute import ComputeCleanupError
+            from .backends.base import SessionNotAdmittedError
             from .dispatch_failures import terminal_error
 
             if isinstance(exc, ComputeCleanupError):
@@ -1908,6 +1909,13 @@ class WorklinkRunner:
                     if base_fetch_deferred:
                         deferred_comment = candidate
                         failure_status = "refused"
+                elif isinstance(exc, SessionNotAdmittedError) and exc.quiescent:
+                    candidate = _session_admission_retry_marker(claims, issue.issue_id, record.attempt)
+                    if candidate is not None:
+                        claims._run("issue", "comment", str(issue.issue_id), candidate)
+                        deferred_comment = candidate
+                        session_deferred = True
+                        failure_status = "refused"
                 try:
                     incident_owner.record(
                         producer="leaf_exception",
@@ -1917,12 +1925,12 @@ class WorklinkRunner:
                         error=failure_error,
                         builder_timeout=builder_timeout,
                         exit_status=1,
-                        autonomous=autonomous,
+                        autonomous=autonomous or session_deferred,
                         preserved_ref=lease.branch if lease else None,
                         work_path=str(lease.path) if lease else None,
                         work_started=False if base_fetch_deferred else None,
                         failure_kind=(
-                            "base_fetch_transient"
+                            "session_not_admitted" if session_deferred else "base_fetch_transient"
                             if base_fetch_deferred and isinstance(exc, BaseFetchTransientError)
                             else "operator_required"
                         ),
@@ -1930,7 +1938,7 @@ class WorklinkRunner:
                 except OSError as write_exc:
                     incident_owner.bind(write_exc)
                     raise
-                if deferred_comment is not None:
+                if base_fetch_deferred:
                     # Persist credit before rearming/releasing. Relabelling alone
                     # cannot undo a claim charged by the history-based budget.
                     claims._run("issue", "comment", str(issue.issue_id), deferred_comment)
@@ -1938,7 +1946,7 @@ class WorklinkRunner:
                     issue.issue_id,
                     status=failure_status,
                     review_ready=False,
-                    attempt=None if base_fetch_deferred else record.budget_attempt or record.attempt,
+                    attempt=None if deferred_comment is not None else record.budget_attempt or record.attempt,
                     reason=None if base_fetch_deferred else preserve_reason,
                     check_leaf_incident=True,
                 )
@@ -2358,6 +2366,12 @@ class WorklinkRunner:
             compute_result = continuation_result
             raw = await backend.interpret(continuation_order, compute_result)
             spec = continuation_spec
+        # Only a pre-publication admission failure can schedule fresh dispatch.
+        # A CI repair on a published head belongs to the original attempt.
+        admission_retry_marker = (
+            _session_admission_retry_marker(claims, issue.issue_id, attempt)
+            if raw.backend_status == "session_not_admitted" else None
+        )
         builder_timeout = _builder_timeout(compute_result, started)
         if builder_timeout is not None:
             raw = replace(raw, exit_code=raw.exit_code or 124, backend_status="timeout",
@@ -3139,8 +3153,12 @@ class WorklinkRunner:
         terminal_release.retain_for_recovery = True
         incident_recorded = False
         quota_hold = False
+        session_deferred = False
         if transition_status == "failed":
             try:
+                if admission_retry_marker is not None:
+                    claims._run("issue", "comment", str(issue.issue_id), admission_retry_marker)
+                    session_deferred = True
                 quota_pool = _backend_quota_pool(backend)
                 quota_failure = quota_pool is not None and raw.backend_status == "quota_exhausted"
                 if quota_failure and type(raw.retry_after_ms) is int and 0 <= raw.retry_after_ms <= 8 * 86400 * 1000:
@@ -3157,13 +3175,14 @@ class WorklinkRunner:
                     attempt=attempt,
                     error=transition_reason or "Worklink run failed",
                     failure_kind=(
+                        "session_not_admitted" if session_deferred else
                         "quota_exhausted" if quota_failure else "tests_failed"
                         if "tests_failed" in validation.reasons
                         else "operator_required"
                     ),
                     quota_reset_at=reset_at,
                     exit_status=raw.exit_code if raw.exit_code != 0 else 1,
-                    autonomous=autonomous or quota_failure,
+                    autonomous=autonomous or quota_failure or session_deferred,
                     preserved_ref=lease.branch,
                     work_path=str(lease.path),
                     builder_timeout=builder_timeout,
@@ -3191,7 +3210,9 @@ class WorklinkRunner:
             except OSError as write_exc:
                 incident_owner.bind(write_exc)
                 raise
-            incident_recorded = autonomous or quota_hold
+            if session_deferred:
+                transition_status = "refused"
+            incident_recorded = autonomous or quota_hold or session_deferred
         protected_terminal = False
         if pr_url and validation.status not in {"ci_runner_starved", "ci_waiting"}:
             protected_terminal = record_leaf_ci_terminal(
@@ -3199,8 +3220,9 @@ class WorklinkRunner:
                 self._leaf_ci_decision(
                     validation.evidence, review_ready=validation.review_ready, route="transition",
                     transition={"status": transition_status, "reason": transition_reason,
-                                "attempt": None if quota_hold else claim_record.budget_attempt or attempt,
-                                "check_leaf_incident": transition_status in {"failed", "quota_hold"}},
+                                "attempt": None if (quota_hold or session_deferred)
+                                else claim_record.budget_attempt or attempt,
+                                "check_leaf_incident": session_deferred or transition_status in {"failed", "quota_hold"}},
                 ),
             )
         if pr_url and not protected_terminal:
@@ -3216,9 +3238,9 @@ class WorklinkRunner:
                     issue.issue_id,
                     status=transition_status,
                     review_ready=validation.review_ready,
-                    attempt=None if quota_hold else claim_record.budget_attempt or attempt,
+                    attempt=None if (quota_hold or session_deferred) else claim_record.budget_attempt or attempt,
                     reason=transition_reason,
-                    check_leaf_incident=transition_status in {"failed", "quota_hold"},
+                    check_leaf_incident=session_deferred or transition_status in {"failed", "quota_hold"},
                 )
             except Exception as exc:
                 transition_error = str(exc)
@@ -3433,6 +3455,7 @@ class WorklinkRunner:
     ) -> WorklinkRunResult:
         """Ordinary reaper continuation, never a new issue claim/attempt."""
         from .ci_recovery import (
+            _report_ci_resume_lock_failure,
             bind_checkpoint_reservation, checkpoint_path, checkpoint_payload, ci_probe_outcome, complete_operator_release, latest_ci_claim,
             load_checkpoint, load_starved_reruns, merged_checkpoint_commit, reserve_checkpoint,
             reattach_publication, same_ci_claim, save_starved_reruns,
@@ -3443,13 +3466,10 @@ class WorklinkRunner:
             return WorklinkRunResult(issue_id, None, "refused", reason=reason)
 
         # The private restart entry is called by reattach under this same lease.
-        with (nullcontext(True) if _restart_state is not None
-              else factory_issue_resource_lock(self.home, issue_id)) as acquired:
-            if not acquired:
-                return refused(
-                    "CI continuation already owned or resource lock unsafe; next reaper tick retries contention; "
-                    "operator action required: reconcile invalid lock ownership, type or permissions"
-                )
+        with (nullcontext(FactoryIssueResourceLockStatus.ACQUIRED) if _restart_state is not None
+              else factory_issue_resource_lock_status(self.home, issue_id)) as lock_status:
+            if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:
+                return await _report_ci_resume_lock_failure(self.home, issue_id, lock_status)
             path = checkpoint_path(self.home, issue_id)
             state, claim, evidence = load_checkpoint(path, authority_home=self.home)
             evidence_path = self.home / "state" / "worklink" / "evidence" / f"{issue_id}-{claim.attempt}.json"
@@ -3748,9 +3768,12 @@ class WorklinkRunner:
     async def reattach(
         self, issue_id: int, *, autonomous: bool = False
     ) -> WorklinkRunResult:
-        with factory_issue_resource_lock(self.home, issue_id) as acquired:
-            if not acquired:
-                return WorklinkRunResult(issue_id, None, "refused", reason="issue resource lock unavailable")
+        with factory_issue_resource_lock_status(self.home, issue_id) as lock_status:
+            if lock_status is not FactoryIssueResourceLockStatus.ACQUIRED:
+                return WorklinkRunResult(
+                    issue_id, None, "refused", reason="issue resource lock unavailable",
+                    resource_lock_status=lock_status,
+                )
             recovered = self._recover_leaf_admission(issue_id, reattaching=True)
             if recovered is not None:
                 return recovered
@@ -4563,6 +4586,8 @@ class WorklinkRunner:
         expected_recovery: FactoryRecoveryIdentity | None = None,
     ) -> WorklinkRunResult:
         from .autonomy import factory_max_concurrent
+        from .backends.base import SessionNotAdmittedError
+        from .dispatch_failures import autonomous_dispatch_block_reason, dispatch_failure_state_dir
 
         if self._incident_owner is None:
             self._begin_incident_invocation(autonomous)
@@ -4703,12 +4728,7 @@ class WorklinkRunner:
                 return WorklinkRunResult(issue_id, None, "refused", reason=reason, incident_recorded=True)
         retained: FactoryRunRecord | None = None
         initial_retained = recorded_hosts
-        if autonomous and not initial_retained:
-            from .dispatch_failures import (
-                autonomous_dispatch_block_reason,
-                dispatch_failure_state_dir,
-            )
-
+        if autonomous and (not initial_retained or initial_retained[0].controller_phase == FACTORY_ADMISSION_DEFERRED):
             admission_reason = autonomous_dispatch_block_reason(
                 dispatch_failure_state_dir(self.home), issue_id
             )
@@ -4721,7 +4741,7 @@ class WorklinkRunner:
             nonlocal retained
             candidates = load_factory_records_for_issue(self.home, issue_id)
             if expected_recovery is not None:
-                from .dispatch_failures import current_failure_record, dispatch_failure_state_dir
+                from .dispatch_failures import current_failure_record
 
                 incident = current_failure_record(dispatch_failure_state_dir(self.home), issue_id)
                 fallback = candidates[0] if candidates else initial_retained[0] if initial_retained else None
@@ -4751,23 +4771,16 @@ class WorklinkRunner:
                     or incident.get("work_path") != exact.sandbox
                 ):
                     raise FactoryRecoveryBlocked(exact, "expected retained factory recovery target was replaced")
+            if not candidates and initial_retained:
+                raise FactoryRecoveryBlocked(
+                    initial_retained[0],
+                    "retained factory recovery target disappeared before claim",
+                )
+            if autonomous and (not candidates or candidates[0].controller_phase == FACTORY_ADMISSION_DEFERRED):
+                reason = autonomous_dispatch_block_reason(dispatch_failure_state_dir(self.home), issue_id)
+                if reason:
+                    raise _AutonomousAdmissionRefused(reason)
             if not candidates:
-                if initial_retained:
-                    raise FactoryRecoveryBlocked(
-                        initial_retained[0],
-                        "retained factory recovery target disappeared before claim",
-                    )
-                if autonomous:
-                    from .dispatch_failures import (
-                        autonomous_dispatch_block_reason,
-                        dispatch_failure_state_dir,
-                    )
-
-                    reason = autonomous_dispatch_block_reason(
-                        dispatch_failure_state_dir(self.home), issue_id
-                    )
-                    if reason:
-                        raise _AutonomousAdmissionRefused(reason)
                 return
             candidate = candidates[0]
             try:
@@ -4785,6 +4798,11 @@ class WorklinkRunner:
                     command_runner=runner,
                 )
                 require_no_factory_repair_journal(sandbox, candidate.run_id)
+                admission_deferred = candidate.controller_phase == FACTORY_ADMISSION_DEFERRED
+                if admission_deferred and candidate.status is None:
+                    # Verified above: the original driver never created its sandbox.
+                    retained = candidate
+                    return
                 try:
                     live = selected.status(
                         candidate.run_id, sandbox=sandbox, launcher=candidate.launcher,
@@ -4803,9 +4821,10 @@ class WorklinkRunner:
                         raise WorklinkError("factory recovery refuses a live retained process")
                     if not daemon_host and not factory_process_is_verified_dead(candidate):
                         raise WorklinkError("factory recovery cannot verify the retained process is dead")
-                    if candidate.host != "claude_code" and not daemon_host and not (live.is_parked and candidate.children_reaped
-                                                and (candidate.source_reference is not None
-                                                     or candidate.run_id == epic_run_id(candidate.issue_id))):
+                    if (not admission_deferred and candidate.host != "claude_code" and not daemon_host
+                            and not (live.is_parked and candidate.children_reaped
+                                     and (candidate.source_reference is not None
+                                          or candidate.run_id == epic_run_id(candidate.issue_id)))):
                         raise WorklinkError("legacy factory host requires operator parking and fresh daemon recovery")
                     if live.status == "needs-human" and live.park_snapshot is None:
                         raise WorklinkError("factory recovery requires a published park snapshot")
@@ -5120,15 +5139,20 @@ class WorklinkRunner:
             else:
                 _write_factory_host_evidence(self.home, current,
                     "backend_error" if current.opencode_session_id is None else "failed", _factory_controller_error(exc))
+            admission_retry_marker = None
+            if isinstance(exc, SessionNotAdmittedError) and exc.quiescent and current is not None:
+                # Recovery can reuse an older checkout; credit this dispatch's claim.
+                admission_retry_marker = _session_admission_retry_marker(claims, issue_id, claim_record.attempt)
+            session_deferred = admission_retry_marker is not None
             published_url = (
-                current.status.pr_url if current is not None and current.status is not None
+                current.status.pr_url if not session_deferred and current is not None and current.status is not None
                 else None
             )
             published = published_url is not None
             host_unverified = factory_launch_uncertain or bool(current is not None and not current.children_reaped
                 and (current.host == "claude_code" or current.handle is not None
                      and current.handle.substrate == "opencode_daemon"))
-            can_preserve = not (host_unverified or isinstance(exc, FactorySandboxOwnershipError))
+            can_preserve = not (session_deferred or host_unverified or isinstance(exc, FactorySandboxOwnershipError))
             preserved_ref, preservation_error = (None, None) if not can_preserve else _preserve_failed_factory_run(
                 home=self.home, trusted_repo=self.repo, record=current)
             reason = original_reason
@@ -5161,10 +5185,15 @@ class WorklinkRunner:
                     self.home,
                     replace(
                         current,
-                        controller_phase="published-with-controller-error" if published else "failed",
+                        controller_phase=(
+                            FACTORY_ADMISSION_DEFERRED if session_deferred
+                            else "published-with-controller-error" if published else "failed"
+                        ),
                         controller_error=_factory_controller_error(reason),
                     ),
                 )
+            if admission_retry_marker is not None:
+                claims._run("issue", "comment", str(issue_id), admission_retry_marker)
             quota_failure = (
                 isinstance(exc, _FactoryQuotaExhausted)
                 and _backend_quota_pool(selected) == "claude_code"
@@ -5186,8 +5215,11 @@ class WorklinkRunner:
                     attempt=claim_record.attempt,
                     error=reason,
                     exit_status=1,
-                    autonomous=autonomous or quota_failure,
-                    failure_kind="quota_exhausted" if quota_failure else "operator_required",
+                    autonomous=autonomous or quota_failure or session_deferred,
+                    failure_kind=(
+                        "session_not_admitted" if session_deferred
+                        else "quota_exhausted" if quota_failure else "operator_required"
+                    ),
                     quota_reset_at=reset_at,
                     preserved_ref=preserved_ref,
                     preservation_error=preservation_error,
@@ -5204,8 +5236,10 @@ class WorklinkRunner:
             quota_hold = bool(quota_failure and incident is not None
                               and incident.get("failure_kind") == "quota_exhausted")
             from .factory_state import FactoryRunIdentityCollision
-            failure_status = ("blocked" if published or isinstance(
-                exc, (FactoryPRHeadMismatch, FactoryRunIdentityCollision)) else "failed")
+            failure_status = (
+                "refused" if session_deferred else "blocked" if published or isinstance(
+                    exc, (FactoryPRHeadMismatch, FactoryRunIdentityCollision)) else "failed"
+            )
             if quota_hold:
                 hold = ShutdownAbortRecord(
                     issue_id=issue_id, attempt=claim_record.attempt,
@@ -5225,7 +5259,7 @@ class WorklinkRunner:
                     issue_id,
                     status=failure_status,
                     review_ready=False,
-                    attempt=None if quota_hold else claim_record.budget_attempt or claim_record.attempt,
+                    attempt=None if quota_hold or session_deferred else claim_record.budget_attempt or claim_record.attempt,
                     reason=reason,
                 )
             except Exception as routing_exc:
@@ -5260,7 +5294,7 @@ class WorklinkRunner:
                 reason=reason,
                 preserved_ref=preserved_ref,
                 preservation_error=preservation_error,
-                incident_recorded=autonomous or quota_hold,
+                incident_recorded=autonomous or quota_hold or session_deferred,
             )
         except BaseException as exc:
             release_permitted = False
@@ -5421,19 +5455,25 @@ class WorklinkRunner:
             command_runner=runner,
         )
         require_no_factory_repair_journal(sandbox, retained.run_id)
-        pre = backend.status(retained.run_id, sandbox=sandbox, launcher=retained.launcher)
-        _require_factory_status(pre, retained)
-        if retained.controller_phase == "terminal" and not pre.is_terminal:
-            raise WorklinkError("factory recovery terminal lifecycle regressed")
+        admission_deferred = retained.controller_phase == FACTORY_ADMISSION_DEFERRED
+        uninitialized = admission_deferred and retained.status is None
+        if uninitialized:
+            pre = FactoryStatus(retained.run_id, False, retained.sandbox)
+        else:
+            pre = backend.status(retained.run_id, sandbox=sandbox, launcher=retained.launcher)
+            _require_factory_status(pre, retained)
+            if retained.controller_phase == "terminal" and not pre.is_terminal:
+                raise WorklinkError("factory recovery terminal lifecycle regressed")
         from .compute import OpenCodeDaemonComputeBackend
 
         handle = retained.handle
         daemon_host = retained.opencode_session_id is not None and handle is not None and handle.substrate == "opencode_daemon" and retained.opencode_session_id == handle.opencode_session_id
-        daemon_restarted = retained.reaped_by_daemon_generation is not None
+        # Admission cleanup already retired a deferred session (or verified absence).
+        host_retired = retained.reaped_by_daemon_generation is not None or admission_deferred
         legacy_quiescent = (not daemon_host and retained.children_reaped and factory_process_is_verified_dead(retained))
         if retained.host == "claude_code" and not legacy_quiescent:
             raise WorklinkError("Claude factory recovery requires verified descendant retirement")
-        if not daemon_host and not (legacy_quiescent and (retained.host == "claude_code" or pre.is_terminal or (
+        if not admission_deferred and not daemon_host and not (legacy_quiescent and (retained.host == "claude_code" or pre.is_terminal or (
                 pre.is_parked and (retained.source_reference is not None
                                   or retained.run_id == epic_run_id(retained.issue_id))))):
             raise WorklinkError("legacy factory host requires operator parking and fresh daemon recovery")
@@ -5445,7 +5485,7 @@ class WorklinkRunner:
         if pre.lock == "absent" and pre.lock_session is not None:
             raise WorklinkError("factory recovery absent lock has an owner")
         if pre.is_terminal:
-            if daemon_host and not daemon_restarted:
+            if daemon_host and not host_retired:
                 await _cancel_and_cleanup_factory_handle(compute, handle)
             retained = replace(retained.observed(pre, datetime.now(UTC).isoformat()), children_reaped=True)
             save_factory_record(self.home, retained)
@@ -5454,8 +5494,8 @@ class WorklinkRunner:
                 runner=runner, started_at=datetime.now(UTC))
         fresh_running = False
         recovery = None
-        if daemon_host and (pre.status == "running" or pre.is_parked):
-            recovery = "fresh" if daemon_restarted else await compute.rearm_session(handle)
+        if (daemon_host or admission_deferred) and (pre.status == "running" or pre.is_parked):
+            recovery = "fresh" if host_retired else await compute.rearm_session(handle)
             fresh_running = pre.status == "running" and recovery == "fresh"
         if recovery == "continued" and pre.is_parked:
             return await self._supervise_factory_070(issue=issue, claim_record=claim_record, claims=claims,
@@ -5467,16 +5507,17 @@ class WorklinkRunner:
                 backend=backend, compute=compute, factory_record=retained, test_cmd=test_cmd,
                 runner=runner, started_at=datetime.now(UTC), initial_status=pre, autonomous=autonomous)
         fresh_running = fresh_running or (retained.host == "claude_code" and pre.status == "running")
-        if not pre.is_parked and not fresh_running:
+        if not (pre.is_parked or fresh_running or uninitialized):
             raise WorklinkError("factory recovery status is not resumable")
         if retained.source_reference is None and retained.run_id != epic_run_id(retained.issue_id):
             raise WorklinkError("fresh host recovery requires a canonical factory run id")
-        if pre.park_snapshot is None and not fresh_running:
-            raise WorklinkError("factory recovery requires a published park snapshot")
-        if not fresh_running:
+        if pre.is_parked:
+            if pre.park_snapshot is None:
+                raise WorklinkError("factory recovery requires a published park snapshot")
             pre.require_recovery_next()
-        prior_park_time = (retained.observed_at if retained.status is not None and retained.status.is_parked
-                           and retained.status.park_snapshot == pre.park_snapshot else None)
+        same_park = (retained.status is not None and retained.status.is_parked
+                     and retained.status.park_snapshot == pre.park_snapshot)
+        prior_park_time = retained.observed_at if same_park else None
         epic_environment = dict(os.environ)
         operator_checkout = sandbox.parent.parent
         order, publishing_identity = self._factory_launch_order(issue=issue, checkout=operator_checkout,
@@ -5513,7 +5554,8 @@ class WorklinkRunner:
         from .daemon_health import daemon_health
         if backend.host == "opencode" and daemon_health(epic_environment).get("ok") is not True:
             raise WorklinkError("OpenCode daemon admission unavailable before fresh factory recovery")
-        spec = backend.work_spec(order, attempt=retained.attempt, repo_url=_repo_remote_url(sandbox, runner=runner),
+        spec = backend.work_spec(order, attempt=retained.attempt,
+                                 repo_url=_repo_remote_url(operator_checkout if uninitialized else sandbox, runner=runner),
                                  base_ref=retained.base_ref, branch=retained.branch, test_command=test_cmd,
                                  run_id=retained.run_id)
         _require_factory_launch_binding(spec, retained.run_id, publishing_identity, retained.source_reference)
@@ -5522,8 +5564,7 @@ class WorklinkRunner:
         from .daemon_sessions import session_environment
         session_environment({} if backend.host == "claude_code" else dict(spec.env), home=Path("/var/lib/mimir-worklink/session-validation"),
                             git_settings=spec.factory_credential_settings, credentials={})
-        if (retained.status is not None and retained.status.is_parked
-                and retained.status.park_snapshot == pre.park_snapshot and retained.observed_at is not None):
+        if same_park and prior_park_time is not None and not admission_deferred:
             history = claim_records_from_comments(claims._issue_comments(issue.issue_id, strict=True))
             prior = {(entry.agent_id, entry.claimed_at, entry.generation): entry for entry in history
                      if entry.issue_id == retained.issue_id and entry.attempt == retained.attempt
@@ -5534,27 +5575,31 @@ class WorklinkRunner:
                 retained = replace(retained, controller_phase="parked")
                 save_factory_record(self.home, retained)
                 self._archive_factory_park(next(iter(prior.values())), retained)
-        if daemon_host and not daemon_restarted and not fresh_running:
+        if daemon_host and not (host_retired or fresh_running):
             await _cancel_and_cleanup_factory_handle(compute, handle)
         require_no_factory_repair_journal(sandbox, retained.run_id)
-        if pre.lock_session is not None:
-            await _await_factory_control(backend.lock, retained.run_id, "release", session=retained.session,
-                                   sandbox=sandbox, launcher=retained.launcher)
-        released = await asyncio.to_thread(backend.status, retained.run_id, sandbox=sandbox, launcher=retained.launcher)
-        _require_factory_status(released, retained)
-        if (released.status != pre.status
-                or (not released.is_parked and not (fresh_running and released.status == "running"))
-                or released.lock != "absent" or released.lock_session is not None
-                or released.next != pre.next
-                or _opaque_json_bytes(released.terminal_result) != _opaque_json_bytes(pre.terminal_result)):
-            raise WorklinkError("factory recovery could not verify the old host lock was released")
+        if not uninitialized:
+            if pre.lock_session is not None:
+                if admission_deferred:
+                    raise WorklinkError("deferred factory admission found an occupied run lock")
+                await _await_factory_control(backend.lock, retained.run_id, "release", session=retained.session,
+                                        sandbox=sandbox, launcher=retained.launcher)
+            released = await asyncio.to_thread(backend.status, retained.run_id, sandbox=sandbox, launcher=retained.launcher)
+            _require_factory_status(released, retained)
+            if (released.status != pre.status
+                    or (not released.is_parked and not (fresh_running and released.status == "running"))
+                    or released.lock != "absent" or released.lock_session is not None
+                    or released.next != pre.next
+                    or _opaque_json_bytes(released.terminal_result) != _opaque_json_bytes(pre.terminal_result)):
+                raise WorklinkError("factory recovery could not verify the old host lock was released")
+            retained = retained.observed(released, prior_park_time)
         from .control import clear_legacy_factory_stop
         clear_legacy_factory_stop(self.home, retained.issue_id, retained.attempt)
-        pending = replace(retained.observed(released, prior_park_time), handle=None,
+        pending = replace(retained, handle=None,
             session=spec.backend_config.get("lock_session"), lock_session=spec.backend_config.get("lock_session"),
             launch_generation=spec.backend_config.get("launch_generation"),
             opencode_session_id=None, children_reaped=False, reaped_by_daemon_generation=None,
-            controller_phase="running", transcript=None,
+            controller_phase="running", transcript=None, controller_error=None,
             session_checkout=str(operator_checkout),
             source_unresolved=json.loads(work_item_json).get("source_unresolved") is True)
         save_factory_record(self.home, pending)
@@ -5601,9 +5646,10 @@ class WorklinkRunner:
         if autonomous:
             _record_factory_milestone(self.home, kind="factory_start", issue=issue,
                                       run_id=retained.run_id, attempt=retained.attempt)
+        recovery_session = None if uninitialized else relaunched.lock_session or handle.opencode_session_id
         return await self._supervise_factory_070(issue=issue, claim_record=claim_record, claims=claims,
             backend=backend, compute=compute, factory_record=relaunched, test_cmd=test_cmd,
-            runner=runner, started_at=datetime.now(UTC), recovery_session=relaunched.lock_session or handle.opencode_session_id,
+            runner=runner, started_at=datetime.now(UTC), recovery_session=recovery_session,
             autonomous=autonomous)
 
     async def _supervise_factory_070(
@@ -6985,6 +7031,9 @@ def _verify_factory_recovery_target(
         raise WorklinkError("retained factory base does not match recovery request")
     if retained.launcher != str(launcher):
         raise WorklinkError("retained factory launcher does not match recovery request")
+    admission_deferred = retained.controller_phase == FACTORY_ADMISSION_DEFERRED
+    if admission_deferred and (retained.host != "opencode" or not factory_process_is_verified_dead(retained)):
+        raise WorklinkError("deferred factory admission requires verified OpenCode quiescence")
     if not retained.session and not (retained.handle is None and retained.opencode_session_id is None
                                      and retained.children_reaped and (
                                          retained.source_reference is not None
@@ -7005,6 +7054,19 @@ def _verify_factory_recovery_target(
         or sandbox != binding[0] / ".factory-sandboxes" / retained.run_id
     ):
         raise WorklinkError("factory recovery sandbox is outside the recorded worker checkout")
+    if admission_deferred and retained.status is None:
+        # Initial admission failed before the driver could init. Verify the
+        # original outer checkout; there is no inner repository to inspect.
+        if binding is None or sandbox.resolve() != sandbox:
+            raise WorklinkError("deferred factory admission has no private checkout boundary")
+        try:
+            sandbox.lstat()
+        except FileNotFoundError:
+            _verify_factory_checkout(
+                binding[0], retained.base_ref, retained.base_ref, command_runner, repository=retained.repository,
+            )
+            return sandbox
+        raise WorklinkError("factory sandbox appeared after deferred admission")
     if binding is not None:
         # The caller holds the issue resource lock. Repair only after verified
         # retirement; a possibly live driver gets a read-only Git owner check.
@@ -7903,6 +7965,25 @@ def run_worklink(
     return result
 
 
+def _session_admission_retry_marker(claims: ChainlinkClaims, issue_id: int, attempt: int) -> str | None:
+    history = claims._issue_comments(issue_id, strict=True)
+    # The attempt can have been reattached by a new controller. Bind credit
+    # to the original claim rather than the new waiter or its start time.
+    matching_claims = {
+        (claim.agent_id, claim.claimed_at)
+        for claim in claim_records_from_comments(history)
+        if (claim.issue_id, claim.attempt) == (issue_id, attempt)
+    }
+    if len(matching_claims) != 1:
+        return None
+    agent, claimed_at = matching_claims.pop()
+    deferred = ShutdownAbortRecord(issue_id, attempt, agent, claimed_at, datetime.now(UTC))
+    marker = SESSION_NOT_ADMITTED_PREFIX + deferred.to_comment().removeprefix(SHUTDOWN_ABORT_PREFIX)
+    if claims.attempts_used([*history, marker]) >= claims.attempts_used(history):
+        return None
+    return marker
+
+
 def _record_run_failure(
     *,
     home: Path,
@@ -7922,7 +8003,9 @@ def _record_run_failure(
     builder_timeout: BuilderTimeout | None = None,
     lease_signature: str | None = None,
 ) -> dict[str, Any] | None:
-    from .dispatch_failures import dispatch_failure_state_dir, record_failure, record_lease_wait_backoff, terminal_error
+    from .dispatch_failures import (
+        INFRASTRUCTURE_DEFERRAL_KINDS, dispatch_failure_state_dir, record_failure, record_lease_wait_backoff, terminal_error,
+    )
 
     if operator_stop_requested(home, issue_id, attempt):
         return None
@@ -7937,6 +8020,7 @@ def _record_run_failure(
         issue_id=issue_id,
         attempt=attempt,
         attempt_consumed=(attempt is not None and work_started is not False
+                          and failure_kind not in INFRASTRUCTURE_DEFERRAL_KINDS
                           and failure_kind not in {"quota_exhausted", "lease_wait_timeout"}),
         failure_kind=failure_kind,
         exit_status=exit_status,
@@ -8351,6 +8435,10 @@ async def _cleanup_leaf_compute(
     except ComputeCleanupError as exc:
         if result is not None:
             exc.builder_timeout = result.builder_timeout
+            if result.session_error is not None and result.session_error.type in {
+                "session_not_admitted", "session_observe_helper_timeout",
+            }:
+                exc.args = (f"{exc}; {result.session_error.message}",)
         raise
 
 

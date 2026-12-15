@@ -12,6 +12,7 @@ import re
 import stat
 from typing import Any
 
+from .browser_environment import PLAYWRIGHT_ENV
 from .checkout import _normalize_directory_fd, _preflight_directory_fd
 from .identities import get_identities
 
@@ -299,13 +300,14 @@ def _restrict_live_checkout(
                 os.close(fd)
         allow_path(home, handled)
         if project:
-            # Only operator-validated toolchain/cache paths, never arbitrary
-            # worker environment paths or the controller's home.
+            # Only operator-validated caches are writable. Rustup's provisioned
+            # settings and toolchains need only read/execute, which this ruleset
+            # does not restrict.
             from .backends.opencode import validate_test_env
 
             writable = {key: environment[key] for key in (
-                "CARGO_HOME", "RUSTUP_HOME", "SCCACHE_DIR", "UV_PYTHON_INSTALL_DIR",
-                "PLAYWRIGHT_BROWSERS_PATH",
+                "CARGO_HOME", "SCCACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+                PLAYWRIGHT_ENV,
             ) if key in environment}
             validate_test_env(writable)
             for path in writable.values():

@@ -27,6 +27,7 @@ from mimir._rmtree import rmtree_missing_ok
 from mimir_cultivate import install_identity
 from .checkout import _normalize_checkout_fd
 from .identities import get_identities
+from .rust_environment import disable_rustup_auto_install
 from .worker_client import (
     DEFAULT_EXECUTOR_SOCKET,
     ENABLED_CHECKOUT_ROOT,
@@ -45,7 +46,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v31-factory-ownership"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v33-job-service-readiness"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -977,7 +978,9 @@ def _validate_environment(value: object) -> dict[str, str]:
         for key, item in value.items()
     ):
         raise RuntimeError("worker environment must be string pairs")
-    return filter_otlp_env(value)
+    environment = filter_otlp_env(value)
+    disable_rustup_auto_install(environment)
+    return environment
 
 
 def _leaf_git_environment(environment: dict[str, str], checkout: Path) -> None:
@@ -2108,13 +2111,19 @@ def _handle_session(connection: socket.socket, request: dict[str, Any], fds: lis
         if not stat.S_ISREG(os.fstat(fds[1]).st_mode) or _positive_integer(request, "stdout_limit") > 64 * 1024 * 1024:
             raise RuntimeError("invalid session output capability")
         environment["WORKLINK_SESSION_OUTPUT_FD"] = str(fds[1])
-    process = subprocess.run(
-        [UID_HELPER, "worklink", PYTHON, "-I", "-m", "mimir_cultivate.worklink.daemon_sessions"],
-        input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=environment, cwd="/",
-        timeout=SESSION_BASE_SYNC_TIMEOUT_S if sync_base else SESSION_HELPER_TIMEOUT_S, check=False,
-        pass_fds=(fds[1],) if observe else (),
-    )
+    try:
+        process = subprocess.run(
+            [UID_HELPER, "worklink", PYTHON, "-I", "-m", "mimir_cultivate.worklink.daemon_sessions"],
+            input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=environment, cwd="/",
+            timeout=SESSION_BASE_SYNC_TIMEOUT_S if sync_base else SESSION_HELPER_TIMEOUT_S, check=False,
+            pass_fds=(fds[1],) if observe else (),
+        )
+    except subprocess.TimeoutExpired:
+        if not (create or observe):
+            raise
+        _send(connection, {"session_timeout": "helper"})
+        return
     if process.returncode != 0 or len(process.stdout) > MAX_REQUEST_BYTES:
         raise RuntimeError("session operation failed" + _helper_failure(process.stdout)
                            + "; retain controller and checkout")
