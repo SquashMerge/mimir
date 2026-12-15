@@ -55,7 +55,28 @@ def fast_budget(monkeypatch):
     monkeypatch.setattr(orchestrator, "CIPollBudget", make_budget)
 
 
+# Chainlink's lock owner for this Worklink home (MIMIR_WORKLINK_AGENT_ID).
+TRACKER = "tracker"
+
+
+def report_tracker_receipts(monkeypatch, forge: "Forge") -> None:
+    """Have the fake tracker report what Chainlink does for each granted lock.
+
+    Since #2379 (b02414ba5) a protected leaf binds its parked CI wait
+    (``observe_ci_reservation``), its CI repair charge
+    (``acquire_ordinary_ci_slot``) and a reaper probe (``reserve_checkpoint``)
+    to the exact tracker receipt: the configured claimant and the lock's
+    ``claimed_at``. An identity-free lock table cannot prove any of them.
+    """
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER)
+    forge.report_claimant(TRACKER)
+
+
 class Forge:
+    # None keeps the identity-free lock table for importers that stamp the
+    # tracker receipt themselves; report_tracker_receipts() opts in.
+    claimant: str | None = None
+
     def __init__(self, heads: dict[str, list[dict]], *, change_head: bool = False, ready_at: int | None = None):
         self.heads = {sha: [{**row, **({"head_sha": sha} if sha != A else {})} for row in rows]
             for sha, rows in heads.items()}
@@ -74,8 +95,22 @@ class Forge:
         self.actor = "reviewer"
         self.reviews: list[dict] = []
         self.locks = {"2050": {"issue_id": 2050}}
+        self.grants = 0
         self.comments: list[str] = []
         self.labels = {"worklink:in-progress"}
+
+    def report_claimant(self, claimant: str) -> None:
+        """Name the claimant and a fresh acquisition stamp on every held lock."""
+        self.claimant = claimant
+        for issue in self.locks:
+            self.locks[issue] = self._grant(issue)
+
+    def _grant(self, issue: str) -> dict:
+        lock: dict = {"issue_id": int(issue)}
+        if self.claimant is not None:
+            self.grants += 1
+            lock.update(agent_id=self.claimant, claimed_at=f"reservation-{self.grants}")
+        return lock
 
     def __call__(self, args, **kw):
         result: object = ""
@@ -85,7 +120,7 @@ class Forge:
             if args[3] in self.locks:
                 result = "already hold"
             else:
-                self.locks[args[3]] = {"issue_id": int(args[3])}
+                self.locks[args[3]] = self._grant(args[3])
         elif args[1:3] == ["locks", "release"]:
             self.locks.pop(args[3], None)
         elif args[1:3] == ["issue", "show"]:
@@ -631,6 +666,7 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
         StarvationForge if scenario in ("starved", "starved_exhausted", "mixed_starved") else Forge
     )
     forge = forge_type(heads, change_head=scenario == "moved", ready_at=2 if scenario in ("trusted_handoff", "trusted_repair", "untrusted_handoff") else None)
+    report_tracker_receipts(monkeypatch, forge)
     if isinstance(forge, StarvationForge):
         forge.recover = scenario == "starved"
         forge.mixed = scenario == "mixed_starved"
@@ -978,7 +1014,12 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
             forge.head = B
         forge.locks["2050"] = {"issue_id": 2050}
         busy = await worker.resume_starved_ci(2050)
-        assert busy.status == "refused" and "next reaper tick" in busy.reason
+        # A protected leaf (#2379, 5c1bc0122) treats a held issue lock as its
+        # own retained reservation; one without the recorded tracker receipt
+        # is refused as unverifiable, never stolen, and retried next tick.
+        assert busy.status == "refused"
+        assert busy.reason == "protected CI continuation cannot verify its retained reservation"
+        assert forge.locks["2050"] == {"issue_id": 2050}
         forge.locks.pop("2050")
         worker = replace(worker, registry=SimpleNamespace(get=lambda name: Backend(), get_compute=lambda name: Compute()))
         # Recovery must reconstruct the backend's execution policy, not run an
@@ -1093,6 +1134,7 @@ async def test_ci_repair_consumes_publication_files_before_real_commit(
     git("commit", "-qm", "Base")
     base = git("rev-parse", "HEAD")
     forge = Forge({})
+    report_tracker_receipts(monkeypatch, forge)
     pushed = []
     opened = []
     interpretations = []
@@ -3012,6 +3054,7 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
         return result.stdout.strip()
 
     forge = Forge({})
+    report_tracker_receipts(monkeypatch, forge)
     pushed, prompts, focused, outcomes = [], [], [], []
     live = [initial]
 
