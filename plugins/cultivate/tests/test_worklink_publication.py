@@ -51,6 +51,10 @@ async def test_stopped_attempt_does_not_fence_next_publication(
     def runner(args, **kwargs):
         if args[:3] == ["chainlink", "issue", "comment"]:
             comments.append(args[-1])
+        if args[1:3] == ["locks", "list"]:
+            # The #2379 publication fence records the tracker reservation from
+            # Chainlink's lock table; this tracker holds no issue lock.
+            return subprocess.CompletedProcess(args, 0, json.dumps({"locks": {}}), "")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(control, "process_is_alive", lambda state: True)
@@ -105,10 +109,12 @@ async def test_stopped_attempt_does_not_fence_next_publication(
     monkeypatch.setattr(orchestrator, "_with_head_sha", lambda result, *a, **kw: result)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
     opened = []
+    # The fence binds the leaf PR to the canonical repository it was pushed to.
+    repository = "https://github.com/example/project"
 
     def open_pr(*args, **kwargs):
         opened.append(args)
-        return "https://example.test/pr/2037"
+        return f"{repository}/pull/2037"
 
     monkeypatch.setattr(orchestrator, "_open_pr", open_pr)
     second = await worker._finalize(
@@ -116,11 +122,11 @@ async def test_stopped_attempt_does_not_fence_next_publication(
         attempt=2, config=WorklinkConfig(), backend=SimpleNamespace(name="opencode", interpret=interpret),
         compute=None, compute_result=ComputeResult(0, "", ""), order=None,
         lease=CheckoutLease(ISSUE, 2, tmp_path, tmp_path, f"issue/{ISSUE}-a2", "feature/plugins"),
-        spec=SimpleNamespace(backend_config={}), started=started, test_cmd=None,
+        spec=SimpleNamespace(backend_config={}, repo_url=f"{repository}.git"), started=started, test_cmd=None,
         root_dirty_before=(), runner=runner, terminal_release=terminal(2),
     )
     assert second.status == "completed", second.reason
-    assert second.pr_url == "https://example.test/pr/2037"
+    assert second.pr_url == f"{repository}/pull/2037"
     assert len(opened) == 1
     assert json.loads(second.evidence_path.read_text())["pr_url"] == second.pr_url
 
