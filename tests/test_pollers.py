@@ -582,9 +582,20 @@ def test_verified_own_push_drops_stale_framework_trigger_before_scope_binding(
         assert _drop_superseded_github_framework_items([{"prompt": "current", "extras": current}])
 
         monkeypatch.setattr(access_control, "_repo_pr_scope", lambda **kwargs: scope)
-        event = AgentEvent(trigger="poller", channel_id="poller:github-activity",
+        # Since #2379 (9b2e2483d) github-activity, the pinned review issuer,
+        # binds a framework trigger only through a verified review binding, so
+        # it never reaches the legacy scope binder (and logs nothing there).
+        # During the soak, another poller's legacy ingress still binds framework
+        # triggers, and must drop the superseded one at scope binding.
+        review_issuer = SimpleNamespace(canonical="poller:github-activity",
+                                        authority_profile="github", github_activity=True)
+        event = AgentEvent(trigger="poller", channel_id=review_issuer.canonical,
                            extra={"items": [item]})
-        service = SimpleNamespace(authority_profile="github")
+        assert access_control._repo_review_state_from_event(event, review_issuer) is None
+        service =SimpleNamespace(canonical="poller:legacy-pr-remediation",
+                                  authority_profile="github", github_activity=False)
+        event = AgentEvent(trigger="poller", channel_id=service.canonical,
+                           extra={"items": [item]})
         assert access_control._repo_review_state_from_event(event, service) is None
     with policy_scope(core_policy_registry()):
         assert _drop_superseded_github_framework_items(batch) == batch
@@ -9944,8 +9955,19 @@ github_poller._emit(
     assert manifest_secret not in serialized
     assert serialized.count("[REDACTED]") >= 4
 
+    # Since #2379 (9b2e2483d, fb17041ef) github-activity, the pinned review
+    # issuer, has no route to legacy write scopes: the unbound review item (42)
+    # mints none, and the opened PR (43) keeps only its review scope. During the
+    # soak, legacy remediation ingress from another poller still binds the
+    # redacted emission's identity fields to a write scope.
+    review_issuer = SimpleNamespace(canonical=authority.canonical, authority_profile="github",
+                                    github_activity=True)
+    pinned = _repo_review_state_from_event(event, review_issuer)
+    assert pinned is not None and [scope.pr_number for scope in pinned.action_scopes] == [43]
+    assert not {RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value} & pinned.action_scopes[0].allowed_operations
     registry = _repo_review_state_from_event(
-        event, SimpleNamespace(authority_profile="github"),
+        event, SimpleNamespace(canonical="poller:legacy-pr-remediation", authority_profile="github",
+                               github_activity=False),
     )
     assert registry is not None, event.extra
     remediation = next(
