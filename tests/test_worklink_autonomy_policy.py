@@ -118,6 +118,9 @@ def _run(
             return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "claim"]:
             return cp(args, returncode=1)  # fail claim → a run past the gate stops here
+        if isinstance(args, list) and args[:4] == ["chainlink", "locks", "list", "--json"]:
+            # Admission arbitrates on Chainlink's lock table before claiming; no lock is held.
+            return cp(args, stdout='{"locks": {}}')
         return cp(args)
 
     registry = _registry(
