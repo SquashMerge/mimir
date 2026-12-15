@@ -881,6 +881,13 @@ jobs:
       # heavy_run.sh deliberately refuses a configured lease without GNU timeout.
       # macOS supplies neither timeout nor gtimeout in its base system; the
       # self-hosted runner has coreutils preinstalled and cannot write Homebrew.
+      - name: Match the hosted runner's tool set
+        # The shared Mac's /usr/local/bin holds OrbStack's docker/kubectl CLIs; the runner
+        # user cannot reach the daemon, so docker-gated tests must skip as they do on
+        # hosted macOS instead of failing on a permission-denied socket.
+        run: |
+          echo "PATH=$(printf %s "$PATH" | tr ':' '\n' | grep -vx /usr/local/bin | paste -sd: -)" >> "$GITHUB_ENV"
+
       - name: Install GNU timeout
         run: |
           command -v gtimeout >/dev/null || brew install coreutils
