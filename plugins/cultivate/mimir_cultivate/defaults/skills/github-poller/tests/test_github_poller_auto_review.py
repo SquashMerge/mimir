@@ -61,7 +61,42 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
     if not poller.CURSOR_FILE.exists():
         poller._save_cursor({"last_checked": SINCE, "pr_heads": {REPO: heads or {}}})
 
-    def api(endpoint, token):
+    owned_ci = {}
+    if ci_failure and pr["user"]["login"] == BOT:
+        head = pr["head"]["sha"]
+        failure = {"head_sha": head, "status": "completed", "conclusion": "failure"}
+        completed_at = "2026-10-27T18:20:00Z"
+        check = dict(
+            failure, id=99, name="tests", completed_at=completed_at,
+            app={"id": 15368, "slug": "github-actions"}, check_suite={"id": 101},
+            details_url=f"https://github.com/{REPO}/actions/runs/102/job/103",
+        )
+        run = dict(
+            failure, id=102, check_suite_id=101, run_attempt=1, run_number=1,
+            workflow_id=104, event="pull_request", head_branch=pr["head"]["ref"],
+            repository={"full_name": REPO},
+        )
+        job = dict(
+            failure, id=103, name="tests", completed_at=completed_at, run_id=102, run_attempt=1,
+            run_url=f"https://api.github.com/repos/{REPO}/actions/runs/102",
+            check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/99",
+        )
+        owned_ci = {
+            f"repos/{REPO}/commits/{head}/check-runs?filter=all&per_page=100": {
+                "check_runs": [check], "total_count": 1,
+            },
+            f"repos/{REPO}/actions/runs?head_sha={head}&per_page=100": {
+                "workflow_runs": [run], "total_count": 1,
+            },
+            f"repos/{REPO}/actions/jobs/103": job,
+        }
+
+    def api(endpoint, token, *, paginate=True):
+        assert token == "token"
+        if endpoint in owned_ci:
+            assert not paginate
+            return owned_ci[endpoint]
+        assert paginate, f"unexpected bounded CI read: {endpoint}"
         if endpoint.startswith(f"repos/{REPO}/pulls?state=open"):
             return [pr]
         if endpoint == f"repos/{REPO}/pulls/42":
@@ -628,18 +663,28 @@ def test_requested_only_preserves_untrusted_notices(monkeypatch, tmp_path, capsy
 def test_requested_only_preserves_own_pr_feedback(monkeypatch, tmp_path, capsys):
     events, _ = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=_pr(BOT),
                        comment=True)
-    assert [e["event_type"] for e in events] == ["issue_comment"]
-    assert events[0]["author"] == BOT
-    prompt = events[0]["prompt"]
-    assert "Goal: resolve actionable feedback" in prompt
-    assert "the authorized repair is published with `repo_commit` and `repo_push`" in prompt
+    [event] = events
+    assert event["event_type"] == "issue_comment"
+    assert event["author"] == BOT and event["actor"] == "alice"
+    assert event["pr_remediation_review"] is True
+    prompt = event["prompt"]
+    assert "exact-head, review-only triage" in prompt
+    assert "Do not edit the checkout, commit or push" in prompt
+    assert "Leave remediation and publication to Worklink" in prompt
+    assert "repo_commit" not in prompt and "repo_push" not in prompt
 
 
 def test_requested_only_preserves_own_pr_ci_remediation(monkeypatch, tmp_path, capsys):
-    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=_pr(BOT),
+    head = "a" * 40
+    events, _ = _drive(monkeypatch, tmp_path, capsys, mode="requested-only", pr=_pr(BOT, sha=head),
                        ci_failure=True)
-    assert [e["event_type"] for e in events] == ["pr_ci_failure"]
-    assert events[0]["author"] == BOT
+    [event] = events
+    assert event["event_type"] == "pr_ci_failure"
+    assert event["author"] == BOT and event["head_sha"] == head
+    assert event["pr_remediation_review"] is True
+    [check] = event["failed_checks"]
+    assert check["id"] == 99 and check["conclusion"] == "failure"
+    assert check["details_url"] == f"https://github.com/{REPO}/actions/runs/102/job/103"
 
 
 def _activity(kind, body):
