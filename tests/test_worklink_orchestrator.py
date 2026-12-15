@@ -2658,6 +2658,71 @@ def test_push_failure_blocks_build_and_reports_publication_step(tmp_path: Path) 
     _reset_logger_for_tests()
 
 
+# A leaf attempt's verified head, as the fake checkout reports it for publication.
+LEAF_HEAD_SHA = "c0ffee" * 6 + "c0ff"
+
+
+class ProviderPullRequests:
+    """GitHub's record of leaf PRs, shared by every controller process.
+
+    A successful ``gh pr create`` records its PR before replying. Protected
+    recovery observes PRs only through the authenticated pulls API, answered
+    here as GitHub would, so recovery can adopt (never duplicate) a PR whose
+    creator died, and a request that created nothing shows no PR.
+    """
+
+    login = "worklink-bot"
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def created(self) -> list[dict[str, Any]]:
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        return [json.loads(line) for line in lines]
+
+    def record(self, args: Sequence[str], reply: str) -> None:
+        url = reply.strip().splitlines()[-1]
+        pr = {
+            "number": int(url.rsplit("/", 1)[1]),
+            "repo": args[args.index("--repo") + 1] if "--repo" in args else "jasoncarreira/mimir",
+            "head": args[args.index("--head") + 1],
+            "base": args[args.index("--base") + 1],
+        }
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(pr) + "\n")
+
+    def answer(self, args: Any) -> subprocess.CompletedProcess | None:
+        from urllib.parse import parse_qs, urlsplit
+
+        if not isinstance(args, list) or args[:2] != ["gh", "api"]:
+            return None
+        if args[2] == "user":
+            return cp(args, stdout=json.dumps({"login": self.login}))
+        endpoint = urlsplit(args[2])
+        if not endpoint.path.endswith("/pulls") or "head" not in parse_qs(endpoint.query):
+            return None
+        repo = endpoint.path.removeprefix("repos/").removesuffix("/pulls")
+        branch = parse_qs(endpoint.query)["head"][0].split(":", 1)[1]
+        pulls = [{
+            "number": pr["number"], "state": "open", "user": {"login": self.login},
+            "head": {"repo": {"full_name": pr["repo"]}, "ref": pr["head"], "sha": LEAF_HEAD_SHA},
+            "base": {"repo": {"full_name": pr["repo"]}, "ref": pr["base"]},
+        } for pr in self.created() if (pr["repo"], pr["head"]) == (repo, branch)]
+        return cp(args, stdout=json.dumps([pulls]))
+
+
+def _admission_effects(calls: Sequence[Any]) -> list[list[str]]:
+    """Tracker mutations and checkout creation; reads are not admission effects."""
+    return [call for call in calls if isinstance(call, list) and call[:3] in [
+        ["chainlink", "locks", "claim"], ["chainlink", "locks", "steal"], ["chainlink", "locks", "release"],
+        ["chainlink", "issue", "label"], ["chainlink", "issue", "unlabel"], ["chainlink", "issue", "comment"],
+        ["git", "clone", "--local"],
+    ]]
+
+
 @pytest.mark.parametrize("fenced", [True, False], ids=["fenced", "negative-control"])
 @pytest.mark.parametrize("crash", [False, True], ids=["live", "process-death"])
 def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fenced, crash) -> None:
@@ -2665,14 +2730,28 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
 
     The fake tracker models the reaper's stolen/released lock and ready label;
     neither heartbeat nor claim ownership is used as the publication guarantee.
-    Disabling only the new fence reproduces two PRs through the real pipeline.
+    Both controllers share one tracker history (the original's real claim) but
+    not its locks. Disabling only the new fence -- the protected pending open,
+    its marker and the provider-open lock -- reproduces two PRs through the
+    real pipeline. With the fence, a live original's in-flight request refuses
+    the replacement, and a dead original's request is adopted exactly once.
     """
+    import errno
     import mimir_cultivate.worklink.orchestrator as module
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     if not fenced:
+        class UnfencedPublication:
+            """The publication interface without marker, protected open or open lock."""
+
+            completed = False
+
+            def open_pr(self, home, repository, branch, issue_id, attempt, create, **kwargs):
+                return create(lambda: None)
+
         monkeypatch.setattr(
             module, "_leaf_publication",
-            lambda *args: nullcontext(SimpleNamespace(pr_started=False, completed=False)),
+            lambda *args, **kwargs: nullcontext(UnfencedPublication()),
         )
     ctx = multiprocessing.get_context("fork")
     published = ctx.Event()
@@ -2680,23 +2759,45 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
     publications = ctx.Value("i", 0)
     results = ctx.Queue()
     repo = tmp_path / "repo"
+    provider = ProviderPullRequests(tmp_path / "provider-pulls.jsonl")
+    tracker = tmp_path / "tracker-comments.json"
+    tracker.write_text("[]")
+    marker = tmp_path / "state/worklink/publications/441.json"
+    pr_url = "https://github.com/jasoncarreira/mimir/pull/999"
+
+    def share_comment(text: str) -> None:
+        staged = tracker.with_suffix(".tmp")
+        staged.write_text(json.dumps([*json.loads(tracker.read_text()), text]))
+        os.replace(staged, tracker)
 
     def run_attempt(attempt):
         issue = json.loads(ISSUE_JSON)
         if attempt == 2:
-            issue["comments"] = [ClaimRecord(
-                441, 1, "original", datetime(2020, 1, 1, tzinfo=UTC),
-            ).to_comment()]
+            # The replacement reads every comment the original posted (its
+            # claim and heartbeats) but none of the original's locks.
+            issue["comments"] = json.loads(tracker.read_text())
         worktree = repo.parent / ".worklink" / repo.name / f"441-{attempt}"
         calls, base_runner = _orchestrator_runner(repo, worktree, issue_json=json.dumps(issue))
 
         def runner(args, **kwargs):
-            if isinstance(args, list) and args[:3] == ["gh", "pr", "create"]:
-                with publications.get_lock():
-                    publications.value += 1
-                if attempt == 1:
-                    published.set()
-                    assert finish.wait(30), "replacement never finished"
+            if isinstance(args, list):
+                answer = provider.answer(args)
+                if answer is not None:
+                    calls.append(args)
+                    return answer
+                if args == ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD^{commit}"]:
+                    return cp(args, stdout=f"{LEAF_HEAD_SHA}\n")
+                if args[:3] == ["gh", "pr", "create"]:
+                    with publications.get_lock():
+                        publications.value += 1
+                    created = base_runner(args, **kwargs)
+                    provider.record(args, created.stdout)
+                    if attempt == 1:
+                        published.set()
+                        assert finish.wait(30), "replacement never finished"
+                    return created
+                if attempt == 1 and args[:4] == ["chainlink", "issue", "comment", "441"]:
+                    share_comment(args[-1])
             return base_runner(args, **kwargs)
 
         registry = _launching_registry(WorklinkConfig())
@@ -2707,32 +2808,13 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
         result = asyncio.run(WorklinkRunner(
             home=tmp_path, repo=repo, runner=runner, registry=registry,
         )._run_under_issue_lock(441, backend_name="fake", test_command="echo ok"))
-        if attempt == 2 and fenced:
-            assert result.status == "refused"
-            assert result.reason == "publication_intent_exists"
-            assert result.attempt is None
-            assert result.checkout is None
-            assert not worktree.exists()
-            assert "worklink:ready" in issue["labels"]
-            assert not any(
-                isinstance(call, list) and (
-                    call[:2] == ["chainlink", "locks"]
-                    or call[:3] in [
-                        ["chainlink", "issue", "label"],
-                        ["chainlink", "issue", "unlabel"],
-                        ["chainlink", "issue", "comment"],
-                        ["git", "clone", "--local"],
-                    ]
-                ) for call in calls
-            )
-            assert not (tmp_path / "state/worklink/evidence/441-2.json").exists()
-        else:
+        if attempt == 1:
             assert ["chainlink", "locks", "claim", "441"] in calls
-            assert result.attempt == attempt
-        return result
+            assert result.attempt == 1
+        return result, calls, worktree
 
     def original():
-        results.put(run_attempt(1).status)
+        results.put(run_attempt(1)[0].status)
 
     process = ctx.Process(target=original)
     process.start()
@@ -2747,16 +2829,57 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
             process.terminate()
             process.join(10)
             assert not process.is_alive()
-        replacement = run_attempt(2)
-        assert replacement.status == ("refused" if fenced else "completed")
-        assert publications.value == (1 if fenced else 2)
-        if fenced:
-            assert replacement.reason == "publication_intent_exists"
+        replacement, calls, worktree = run_attempt(2)
+        if not fenced:
+            # Without the fence the replacement is admitted and publishes again.
+            assert replacement.status == "completed", replacement.reason
+            assert replacement.attempt == 2
+            assert ["chainlink", "locks", "claim", "441"] in calls
+            assert publications.value == 2
+        else:
+            # The fence never admits a replacement attempt or a second PR.
+            assert publications.value == 1
+            assert replacement.attempt == 1
+            assert ["chainlink", "locks", "claim", "441"] not in calls
+            assert not any(isinstance(call, list) and call[:3] == ["git", "clone", "--local"] for call in calls)
+            assert not worktree.exists()
+            assert not (tmp_path / "state/worklink/evidence/441-2.json").exists()
+            if crash:
+                # The dead original's request is observed at the provider and
+                # its PR adopted for the original attempt; the fence retires.
+                assert replacement.status == "completed", replacement.reason
+                assert replacement.pr_url == pr_url
+                assert json.loads(evidence.read_text())["pr_url"] == pr_url
+                assert not marker.exists()
+                assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
+            else:
+                # The live original's in-flight request holds the provider-open
+                # lock: the replacement is refused before any tracker access.
+                assert replacement.status == "refused"
+                assert os.strerror(errno.EAGAIN) in replacement.reason
+                assert replacement.checkout is None
+                assert not any(
+                    isinstance(call, list) and (
+                        call[:2] == ["chainlink", "locks"]
+                        or call[:3] in [
+                            ["chainlink", "issue", "label"],
+                            ["chainlink", "issue", "unlabel"],
+                            ["chainlink", "issue", "comment"],
+                        ]
+                    ) for call in calls
+                )
+                assert marker.exists()
         if not crash:
             finish.set()
             process.join(10)
             assert process.exitcode == 0
             assert results.get(timeout=5) == "completed"
+            assert publications.value == (1 if fenced else 2)
+            if fenced:
+                # Completed evidence takes over: the original retires its fence.
+                assert json.loads(evidence.read_text())["pr_url"] == pr_url
+                assert not marker.exists()
+                assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
     finally:
         if not crash:
             finish.set()
@@ -2772,23 +2895,37 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
     "evidence-list", "corrupt-evidence", "invalid-json", "completed-evidence",
 ])
 def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failure) -> None:
+    """The fence holds from preparation; exact recovery, not the failed run, retires it.
+
+    A failure before the provider request leaves a ``prepared`` protected open
+    (and its marker, once written) that the next run's recovery retires before
+    admitting a fresh attempt. After the request, the open stays fenced until
+    the provider's answer is observed: an observed PR is adopted for the
+    original attempt, never duplicated; a request with no observed PR stays
+    fenced. Evidence-scan failures precede preparation and leave no fence.
+    """
     import mimir_cultivate.worklink.orchestrator as module
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, base_runner = _orchestrator_runner(repo, worktree)
+    provider = ProviderPullRequests(tmp_path / "provider-pulls.jsonl")
+    pr_url = "https://github.com/jasoncarreira/mimir/pull/999"
     publications = []
     fail = True
-    original_open = Path.open
     original_read = Path.read_text
     original_iterdir = Path.iterdir
     original_fsync = os.fsync
+    original_link = os.link
     original_write = module._write_evidence
+    fence_scan = module._leaf_publication.__wrapped__.__code__
 
-    def open_path(path, *args, **kwargs):
-        if fail and failure == "intent" and path.parent.name == "publications":
+    def link(source, target, *args, **kwargs):
+        # The marker's exclusive creation: link a complete file into place.
+        if fail and failure == "intent" and Path(target).parent.name == "publications":
             raise PermissionError("intent storage unavailable")
-        return original_open(path, *args, **kwargs)
+        return original_link(source, target, *args, **kwargs)
 
     def read_path(path, *args, **kwargs):
         if fail and path.name == "441-0.json":
@@ -2801,21 +2938,30 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
         return original_read(path, *args, **kwargs)
 
     def list_paths(path):
-        if fail and failure == "evidence-list" and path.name == "evidence" and intent.exists():
+        # Only the fence's own scan of every attempt's evidence.
+        if (fail and failure == "evidence-list" and path.name == "evidence"
+                and sys._getframe(1).f_code is fence_scan):
             raise PermissionError("evidence listing unavailable")
         return original_iterdir(path)
 
+    failed_syncs = []
+
     def sync(fd):
-        if fail and failure == "intent-sync" and intent.exists():
+        # Exactly the linked marker's durability sync fails. A continuing
+        # outage would also fail this attempt's own failure routing and leave
+        # the fake gate's handle (not a valid worker pointer) behind, which
+        # refuses the retry for a reason unrelated to the fence.
+        if fail and failure == "intent-sync" and intent.exists() and not failed_syncs:
+            failed_syncs.append(fd)
             raise OSError("intent sync unavailable")
         return original_fsync(fd)
 
-    def write_evidence(home, evidence):
+    def write_evidence(home, evidence, **kwargs):
         if fail and failure == "completed-evidence" and evidence.pr_url:
             raise OSError("completed evidence unavailable")
-        return original_write(home, evidence)
+        return original_write(home, evidence, **kwargs)
 
-    monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(os, "link", link)
     monkeypatch.setattr(Path, "read_text", read_path)
     monkeypatch.setattr(Path, "iterdir", list_paths)
     monkeypatch.setattr(os, "fsync", sync)
@@ -2830,10 +2976,19 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
 
     def runner(args, **kwargs):
         if isinstance(args, list):
+            answer = provider.answer(args)
+            if answer is not None:
+                calls.append(args)
+                return answer
+            if args == ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD^{commit}"]:
+                return cp(args, stdout=f"{LEAF_HEAD_SHA}\n")
             if args[:3] == ["gh", "pr", "create"]:
                 publications.append(args)
                 if fail and failure == "pr":
                     return cp(args, returncode=1, stderr="ambiguous remote failure")
+                created = base_runner(args, **kwargs)
+                provider.record(args, created.stdout)
+                return created
             if fail and failure == "push" and args[3:4] == ["push"]:
                 return cp(args, returncode=1, stderr="push rejected")
         return base_runner(args, **kwargs)
@@ -2863,37 +3018,67 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
     else:
         assert result.status in {"blocked", "failed"}
     assert len(publications) == (1 if failure in {"pr", "completed-evidence"} else 0)
-    retained = failure in {"pr", "completed-evidence", "intent-sync", "existing-intent"}
-    assert intent.exists() == retained
+    # The fence exists from preparation, before the push; evidence-scan
+    # failures precede preparation. A failed run never retires its own fence.
+    prepared = failure in {"push", "intent", "intent-sync"}
+    assert intent.exists() == (failure in {"push", "pr", "intent-sync", "completed-evidence", "existing-intent"})
+    ledger = read_pr_ledger(tmp_path)
+    stage = (ledger["pending_leaves"].get("441/1") or {}).get("open_stage")
+    assert stage == ("prepared" if prepared else "sending" if failure == "pr" else None)
+    assert ("441/1" in ledger["leaf_bindings"]) == (failure == "completed-evidence")
+    assert len(failed_syncs) == (failure == "intent-sync")
     fail = False
+    # One tracker: the retry reads the claim history the first run posted.
     issue = json.loads(ISSUE_JSON)
-    issue["comments"] = [] if failure == "existing-intent" else [ClaimRecord(
-        441, 1, "original", datetime(2020, 1, 1, tzinfo=UTC),
-    ).to_comment()]
+    issue["comments"] = [
+        call[-1] for call in calls
+        if isinstance(call, list) and call[:4] == ["chainlink", "issue", "comment", "441"]
+    ]
     next_attempt = 1 if failure == "existing-intent" else 2
     worktree = worktree.with_name(f"441-{next_attempt}")
     calls, base_runner = _orchestrator_runner(repo, worktree, issue_json=json.dumps(issue))
     retried = asyncio.run(orchestrator.run(441, backend_name="fake", test_command="echo ok"))
-    assert retried.status == ("refused" if retained else "completed"), retried.reason
-    if retained:
-        assert retried.reason == "publication_intent_exists"
-        assert retried.attempt is None
-        assert retried.checkout is None
+    ledger = read_pr_ledger(tmp_path)
+    if failure in {"existing-intent", "pr"}:
+        assert retried.status == "refused"
         assert not worktree.exists()
+        assert retried.checkout is None
         assert "worklink:ready" in issue["labels"]
         assert not (evidence_dir / f"441-{next_attempt}.json").exists()
-        assert not any(
-            isinstance(call, list) and (
-                call[:2] == ["chainlink", "locks"]
-                or call[:3] in [
-                    ["chainlink", "issue", "label"],
-                    ["chainlink", "issue", "unlabel"],
-                    ["chainlink", "issue", "comment"],
-                    ["git", "clone", "--local"],
-                ]
-            ) for call in calls
-        )
-    assert len(publications) == (0 if failure in {"intent-sync", "existing-intent"} else 1)
+        assert not _admission_effects(calls)
+        assert intent.exists()
+        if failure == "existing-intent":
+            # An unknown marker with no protected open still fences as before.
+            assert retried.reason == "publication_intent_exists"
+            assert retried.attempt is None
+            assert not any(isinstance(call, list) and call[:2] == ["chainlink", "locks"] for call in calls)
+        else:
+            # The provider shows no PR for the ambiguous request, which is not
+            # proof that none will appear: the original attempt stays fenced.
+            assert retried.reason == "provider effect is unresolved; keep leaf publication fenced"
+            assert retried.attempt == 1
+            assert ledger["pending_leaves"]["441/1"]["open_stage"] == "sending"
+    elif failure == "completed-evidence":
+        # Recovery observes the provider's PR and completes the ORIGINAL attempt.
+        assert retried.status == "completed", retried.reason
+        assert retried.attempt == 1
+        assert retried.pr_url == pr_url
+        assert json.loads((evidence_dir / "441-1.json").read_text())["pr_url"] == pr_url
+        assert ["chainlink", "locks", "claim", "441"] not in calls
+        assert not any(isinstance(call, list) and call[:3] == ["git", "clone", "--local"] for call in calls)
+        assert not worktree.exists()
+        assert not (evidence_dir / f"441-{next_attempt}.json").exists()
+        assert not intent.exists()
+        assert ledger["pending_leaves"] == {}
+    else:
+        # Nothing reached the provider: recovery retires any prepared open and
+        # its marker, then admits the next attempt, which publishes once.
+        assert retried.status == "completed", retried.reason
+        assert retried.attempt == next_attempt
+        assert ["chainlink", "locks", "claim", "441"] in calls
+        assert not intent.exists()
+        assert ledger["pending_leaves"] == {}
+    assert len(publications) == (0 if failure == "existing-intent" else 1)
     if failure in {"pr", "existing-intent"}:
         # Operator reconciliation: the creator and its children have stopped,
         # and GitHub confirms this deliberately rejected request created no PR.
