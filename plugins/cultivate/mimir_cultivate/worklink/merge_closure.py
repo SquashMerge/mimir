@@ -893,7 +893,7 @@ def reconcile_merged_leaves(
     git_runner = git_runner or _default_runner
     state_dir = dispatch_failure_state_dir(home)
 
-    def sweep() -> list[ClosureOutcome]:
+    def sweep() -> tuple[list[ClosureOutcome], Path | None]:
         try:
             repository = resolve_completion_repository(home, runner=git_runner)
         except ClosureReadError as exc:
@@ -902,7 +902,7 @@ def reconcile_merged_leaves(
                     state_dir, issue_id=None, repository=None, pr_url=None,
                     reason="repository_trust_failed", detail=str(exc),
                 )
-            return []
+            return [], None
         pending = {} if dry_run else _pending_intents(state_dir)
         pending_issue_ids = {
             int(entry["issue_id"]) for entry in pending.values()
@@ -921,7 +921,7 @@ def reconcile_merged_leaves(
                     state_dir, issue_id=None, repository=repository.slug, pr_url=None,
                     reason="tracker_inventory_failed", detail=str(exc),
                 )
-            return []
+            return [], None
         if not dry_run:
             for issue_id, signature, occurrence_id in observed_incidents:
                 if issue_id not in open_ids:
@@ -1059,15 +1059,21 @@ def reconcile_merged_leaves(
                         pr_url=association.pr_url if association is not None else None,
                         reason=reason, detail=detail, issue=issue, pr=pr,
                     )
-        return outcomes
+        return outcomes, repository.root if outcomes else None
 
     if dry_run:
-        return sweep()
+        return sweep()[0]
     lock_path = home / "state" / "worklink" / "merge-closure.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            return sweep()
+            outcomes, repo = sweep()
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    if repo is not None:
+        from .build_outputs import reclaim_issue_build_outputs
+
+        for outcome in outcomes:
+            reclaim_issue_build_outputs(home, repo, outcome.issue_id, runner=chainlink_runner)
+    return outcomes

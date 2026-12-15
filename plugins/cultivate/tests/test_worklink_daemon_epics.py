@@ -132,6 +132,7 @@ def wire_retained_executor(tmp_path, monkeypatch, daemon, boundary):
     root = tmp_path / "executor"
     root.mkdir(mode=0o700)
     (root / "sessions").mkdir(mode=0o700)
+    (root / "tmp").mkdir(mode=0o700)
     key = hashlib.sha256(f"{boundary.checkout}:2125:1".encode()).hexdigest()
     path = root / "sessions" / f"{key}.json"
     boundary.controller.path.replace(path)

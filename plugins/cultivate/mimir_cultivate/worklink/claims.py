@@ -529,6 +529,41 @@ def _lock_issue_id(lock: dict[str, Any]) -> int | None:
     return None
 
 
+def read_lock_issue_ids(result: subprocess.CompletedProcess[str], *, require_identity: bool) -> set[int]:
+    """Parse reservations from a lock-table read, including locks without a label."""
+    if result.returncode != 0:
+        raise RuntimeError(
+            (result.stderr or result.stdout).strip()
+            or f"chainlink locks list --json failed (rc={result.returncode})"
+        )
+    try:
+        data = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("chainlink locks list --json returned invalid JSON") from exc
+    try:
+        entries = _lock_table_entries(data)
+    except ValueError as exc:
+        raise RuntimeError("chainlink locks list --json returned unexpected shape") from exc
+    ids: set[int] = set()
+    anonymous = 0
+    for key, value in entries:
+        raw = _lock_issue_id(value) if isinstance(value, dict) else None
+        if raw is None:
+            try:
+                raw = int(key)
+            except (TypeError, ValueError):
+                if require_identity:
+                    raise RuntimeError("chainlink locks list --json omitted issue identity")
+                anonymous += 1
+                continue
+        ids.add(raw)
+    # Allocate only after reading every identity, below all parsed IDs (even
+    # negative ones), so anonymous reservations never disappear in the set.
+    floor = min(0, min(ids, default=0))
+    ids.update(range(floor - anonymous, floor))
+    return ids
+
+
 def _require_factory_quiescent(
     home: Path, issue_id: int, *, allow_missing_start_ticks: bool,
 ) -> None:
@@ -1941,37 +1976,7 @@ class ChainlinkClaims:
 
     def _active_worklink_lock_ids(self, *, require_identity: bool) -> set[int]:
         result = self._run("locks", "list", "--json", check=False)
-        if result.returncode != 0:
-            raise RuntimeError(
-                (result.stderr or result.stdout).strip()
-                or f"chainlink locks list --json failed (rc={result.returncode})"
-            )
-        try:
-            data = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("chainlink locks list --json returned invalid JSON") from exc
-        try:
-            entries = _lock_table_entries(data)
-        except ValueError as exc:
-            raise RuntimeError("chainlink locks list --json returned unexpected shape") from exc
-        ids: set[int] = set()
-        anonymous = 0
-        for key, value in entries:
-            raw = _lock_issue_id(value) if isinstance(value, dict) else None
-            if raw is None:
-                try:
-                    raw = int(key)
-                except (TypeError, ValueError):
-                    if require_identity:
-                        raise RuntimeError("chainlink locks list --json omitted issue identity")
-                    anonymous += 1
-                    continue
-            ids.add(raw)
-        # Allocate only after reading every identity, below all parsed IDs (even
-        # negative ones), so anonymous reservations never disappear in the set.
-        floor = min(0, min(ids, default=0))
-        ids.update(range(floor - anonymous, floor))
-        return ids
+        return read_lock_issue_ids(result, require_identity=require_identity)
 
     def _issue_comments(self, issue_id: int, *, strict: bool = False) -> list[str]:
         result = self._run("issue", "show", str(issue_id), "--json", check=False)

@@ -426,7 +426,7 @@ async def session_boundary(tmp_path, monkeypatch):
         os.fchdir(fd)
     monkeypatch.setattr(worker_exec, "_drop_worker", native_identity)
     root, run = tmp_path / "daemon", tmp_path / "run"
-    for path in (root, root / "sessions", run, run / "agent"):
+    for path in (root, root / "sessions", root / "tmp", run, run / "agent"):
         path.mkdir(mode=0o700)
     generation = str(uuid.uuid4())
     paths = daemon_service.RuntimePaths(daemon=root, run=run)

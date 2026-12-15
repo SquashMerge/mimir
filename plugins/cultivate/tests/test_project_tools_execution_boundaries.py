@@ -182,14 +182,15 @@ def test_session_environment_home_and_path(tmp_path, poisoned_environment):
     environments = []
     for index in range(2):
         home = tmp_path / f"session-{index}"
+        scratch = tmp_path / f"scratch-{index}"
         env = daemon_sessions.session_environment(
-            {}, home=home, git_settings=[],
+            {}, home=home, git_settings=[], tmpdir=scratch,
             credentials={"GH_TOKEN": "explicit-publishing-token"},
         )
         # The existing pytest guard precedes the daemon's fixed lookup path.
         assert env["PATH"] == f"/opt/mimir-worklink/pytest-guard/bin:{DAEMON_PATH}"
         assert env["HOME"] == str(home)
-        assert env["TMPDIR"] == str(home / "tmp")
+        assert env["TMPDIR"] == str(scratch)
         assert env["GH_TOKEN"] == "explicit-publishing-token"
         assert "NODE_OPTIONS" not in env
         assert "OPENCODE_CONFIG" not in env

@@ -150,6 +150,7 @@ async def retired_driver(retained_repo, monkeypatch):
     root = repo.home / "daemon"
     sessions = root / "sessions"
     sessions.mkdir(parents=True, mode=0o700)
+    (root / "tmp").mkdir(mode=0o700)
     key = hashlib.sha256(f"{repo.checkout}:7:6".encode()).hexdigest()
     path = sessions / f"{key}.json"
     launch = {}
@@ -280,8 +281,8 @@ async def test_retired_sync_rearm_then_one_fresh_driver(retired_driver, monkeypa
     commands_seen = [body for method, route, _, body in driver.daemon.requests
                      if method == "POST" and route.endswith("/command")]
     assert len(commands_seen) == 2  # initial driver plus exactly one fresh driver
+    peer = WorkerClient.for_path_checkout(repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
     for _ in range(2):
-        peer = WorkerClient.for_path_checkout(repo.checkout, issue_id=7, attempt=6, run_uid=os.geteuid())
         with pytest.raises(DaemonClientError, match="retained_resume_already_dispatched"):
             await peer.session_rearm_sync_base(driver.record.handle, run_id="989")
     assert len(syncs) == 1
@@ -292,8 +293,14 @@ async def test_retired_sync_rearm_then_one_fresh_driver(retired_driver, monkeypa
         recovery_args(repo, "rearm-session", sync_base=True)) == 1
     assert len(driver.created) == 1
     # A new retained driver is a new generation, not a lifetime ban on syncing.
-    driver.daemon.finish(fresh.record.opencode_session_id, outcome="interrupted")
-    await fresh.release()
+    sid = fresh.record.opencode_session_id
+    tmpdir = Path(driver.daemon.sessions[sid].environment["TMPDIR"])
+    assert tmpdir.is_dir()
+    driver.daemon.finish(sid, outcome="interrupted")
+    await peer.session_release_quiescent(LaunchHandle(
+        "opencode_daemon", sid, opencode_session_id=sid, launch_generation=fresh.record.launch_generation,
+    ))
+    assert not tmpdir.exists()
     driver.calls.clear()
     advance_retained_base(repo, "another base fix\n")
     assert await asyncio.to_thread(commands._recover_session,
@@ -613,8 +620,13 @@ async def test_resume_session_operator_base_sync(retained_repo, monkeypatch, cap
     tree_before = git(repo.sandbox, "rev-parse", "HEAD^{tree}").stdout.strip()
     factory_calls = []
     git_calls = []
+    scratch = set()
     real_run = feature_factory._run_bounded
     def run(argv, **kwargs):
+        tmpdir = Path(kwargs["env"]["TMPDIR"])
+        assert tmpdir.stat().st_uid == os.geteuid()
+        assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o700
+        scratch.add(tmpdir)
         if argv[0] != "node":
             git_calls.append(argv)
             result = real_run(argv, **kwargs)
@@ -654,6 +666,8 @@ async def test_resume_session_operator_base_sync(retained_repo, monkeypatch, cap
         assert len(prompts) == int(success)
         assert any(argv[-1] == "worklink:ready" for argv in calls) == success
         assert len(factory_calls) == int(scenario in {"clean", "factory-refusal", "bad-evidence", "race"})
+        assert len(scratch) == int(bool(git_calls))
+        assert all(not path.exists() for path in scratch)
         incident = current_failure_record(state_dir, 7)
         assert (incident is None) is success
         if incident is not None:
