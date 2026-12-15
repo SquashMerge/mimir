@@ -324,6 +324,16 @@ For each repo in `GITHUB_REPOS`:
   Derived CI, stale review and mergeability turns require the bot's own open
   same-repository PR at the exact live head. For other PRs, defer to genuine
   feedback rather than treating these notifications as a handoff.
+  Owned CI hints come from the same proof gate the server binds against: every
+  run attempt's own record and job inventory. A failure is suppressed as
+  cancelled only when its own attempt was cancelled; a later cancelled rerun
+  does not cancel an earlier attempt's unrerun failure. Checks outside the
+  Actions job inventory need a positive GitHub App identity; they keep their
+  review-status role but never become a remediation hint or job. Anything not
+  positively proven holds the window and repair cursor. The CI-only review
+  follow-up re-observes CI after its bounded job-log read and acts, reruns or
+  records its marker only when that closing observation is complete and
+  unchanged.
 - **Cancelled CI without a known replacement** — on trusted-author open PRs,
   the poller deterministically requests one Actions `rerun-failed-jobs` rerun of
   the cancelled runs per repository/PR/head SHA. This also reruns cancelled jobs.

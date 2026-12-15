@@ -2465,7 +2465,7 @@
       "scripts/poller.py": "a22c51346859b4363a2de9815d4e3309e5e9f5d6fe24ea46b84ae9efbb828a92"
     },
     "github-poller": {
-      "SKILL.md": "db4991c285c498c5e664b074caa3ecc047a665ee004da8518fd4b936c5b27d05",
+      "SKILL.md": "4d7924d0b815931102ea8d139764cb1a74e54eac27510405aa145e4de1869862",
       "pollers.json": "186856f7cb94e3d092f023e73f8657b476241b689852ccc062a0500aa4c50e07",
       "scripts/hooks.py": "2cbfc1ddc10f0ff808bb6da032e55e9bc76526012efb4779e4d235da41399335",
       "scripts/poller.py": "21a6c83f6fb2c8f3ff28372f927e51431ebd037064b4de7678073cb8d3c52053",
