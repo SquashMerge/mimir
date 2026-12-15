@@ -382,15 +382,30 @@ def _display(raw: str) -> str | None:
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def _command_summary(command: list[str]) -> str | None:
-    """What ran, for the metrics log: enough to attribute a cap kill, never env values.
+_ENV_OPTIONS_WITH_VALUE = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
 
-    The metrics file is shared and world-readable, so ``KEY=VALUE`` words (``env``
-    assignments may carry credentials) are dropped, paths are reduced to their final
-    component, and only the first four remaining words are kept, sanitised as labels are.
+
+def _command_summary(command: list[str]) -> str | None:
+    """The executable's name only, for the metrics log. Never any argument.
+
+    The metrics file is shared and world-readable, and credentials can travel as
+    environment assignments, option values or positional arguments, so no argument
+    is recorded: only the final path component of the program that runs, looking
+    through an ``env`` wrapper (its options and ``KEY=VALUE`` words). Richer
+    attribution is the participant's explicit ``MIMIR_HEAVY_LABEL``.
     """
-    words = [os.path.basename(w.rstrip("/")) or w for w in command if not _ASSIGNMENT.match(w)]
-    return _display(" ".join(words[:4]))
+    words = iter(command)
+    for word in words:
+        if os.path.basename(word) == "env":
+            for word in words:
+                if word in _ENV_OPTIONS_WITH_VALUE:
+                    next(words, None)
+                elif not (word.startswith("-") or _ASSIGNMENT.match(word)):
+                    break
+            else:
+                return "env"
+        return _display(os.path.basename(word.rstrip("/")) or word)
+    return None
 
 
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
