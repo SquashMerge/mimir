@@ -387,6 +387,7 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
 | `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `1` | Number of small-lane slots. Use the same positive value on every participant sharing the lease. |
 | `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped small command group. Must be finite and positive. |
@@ -432,7 +433,11 @@ without a configured lease too; a wrapper invoked inside an already-held lease
 executes directly to avoid a nested lease.
 
 Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
-seconds, run seconds (including any cap grace), and whether the cap fired. A
+seconds, run seconds (including any cap grace), whether the cap fired, and for
+attribution the participant's `MIMIR_HEAVY_LABEL` (`label`, when set) and the
+launched program's name (`cmd`: the final path component of the command's first
+word, so a wrapper such as `env` or `sh` is recorded as itself). No argument is
+ever recorded: the file is world-readable and arguments can carry credentials. A
 job that never started has a null run duration and is excluded from the report's
 percentiles and cap rate. Review the first week before raising the small slot
 count:
