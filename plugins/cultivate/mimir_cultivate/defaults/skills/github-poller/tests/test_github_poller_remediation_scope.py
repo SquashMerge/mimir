@@ -81,6 +81,14 @@ class Poll:
             return {"workflow_runs": self.runs, "total_count": len(self.runs)}
         if "/actions/jobs/" in endpoint:
             return self.jobs.get(endpoint)
+        for run in self.runs:
+            # Each run attempt's own record and job inventory.
+            path = f"repos/{REPO}/actions/runs/{run['id']}"
+            if endpoint in (path, f"{path}/attempts/1"):
+                return run
+            if endpoint == f"{path}/attempts/1/jobs?per_page=100":
+                jobs = [job for job in self.jobs.values() if job["run_id"] == run["id"]]
+                return {"jobs": jobs, "total_count": len(jobs)}
         if "/git/ref/heads/" in endpoint:
             return {"ref": "refs/heads/main", "object": {"sha": BASE, "type": "commit"}}
         if "/compare/" in endpoint:

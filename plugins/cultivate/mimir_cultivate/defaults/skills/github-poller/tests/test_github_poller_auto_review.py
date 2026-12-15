@@ -89,6 +89,10 @@ def _drive(monkeypatch, tmp_path, capsys, *, mode, pr, heads=None, comment=False
                 "workflow_runs": [run], "total_count": 1,
             },
             f"repos/{REPO}/actions/jobs/103": job,
+            # Each run attempt's own record and job inventory.
+            f"repos/{REPO}/actions/runs/102": run,
+            f"repos/{REPO}/actions/runs/102/attempts/1": run,
+            f"repos/{REPO}/actions/runs/102/attempts/1/jobs?per_page=100": {"jobs": [job], "total_count": 1},
         }
 
     def api(endpoint, token, *, paginate=True):
