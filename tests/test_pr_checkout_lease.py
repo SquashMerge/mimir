@@ -2753,27 +2753,36 @@ def test_repo_checkout_abandonment_uses_bound_poller_remediation_scope(
         monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {retained.path})
 
     # Use actual poller ingress and scope issuance, with no standing discovery capability.
-    service = build_trigger_service_principal(
-        canonical="poller:github-activity", trigger="poller", profile="github",
-        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout",),
-        creation_path="mimir.pollers.run_poller", poller_owner="cultivate",
-    )
+    # Since #2379 the github-activity poller only triages: it has no route to
+    # legacy write scopes. During the soak, a legacy remediation scope is still
+    # issued through another poller's ingress, so the abandonment checks use it.
+    def ingress(name: str, items: list[dict]):
+        service = build_trigger_service_principal(
+            canonical=f"poller:{name}", trigger="poller", profile="github",
+            tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout",),
+            creation_path="mimir.pollers.run_poller", poller_owner="cultivate",
+        )
+        return access_control.create_auth_context(
+            AgentEvent(
+                trigger="poller", source="poller", channel_id=service.canonical,
+                service_principal=service.canonical, service_authority=service,
+                extra={"poller_name": name, "items": items},
+            ),
+            enforce=True,
+        )
+
     item = dict(
         event_type="pr_opened" if case == "review_only" else prior.event_type,
         repo=prior.canonical_repo, number=prior.pr_number, author=prior.principal,
         head_repo=prior.head_repo, head_remote=prior.head_remote, head_ref=prior.head_ref,
         head_sha=prior.observed_head_sha, base_ref=prior.base_ref, base_sha=base,
     )
-    context = access_control.create_auth_context(
-        AgentEvent(
-            trigger="poller", source="poller", channel_id=service.canonical,
-            service_principal="poller:github-activity", service_authority=service,
-            extra={"poller_name": "github-activity", "items": [] if case == "no_scope" else [item]},
-        ),
-        enforce=True,
-    )
+    poller = "github-activity" if case in {"review_only", "no_scope"} else "legacy-pr-remediation"
+    if poller != "github-activity":
+        assert ingress("github-activity", [item]).repo_pr_action_scope is None
+    context = ingress(poller, [] if case == "no_scope" else [item])
     scope = context.repo_pr_action_scope
-    assert context.is_service and context.canonical_principal == "poller:github-activity"
+    assert context.is_service and context.canonical_principal == f"poller:{poller}"
     assert (scope is None) == (case == "no_scope")
     if scope is not None:
         assert scope.principal == "mimir-bot"
@@ -5025,6 +5034,33 @@ def test_pr_write_retirement_rollback_remint_and_resume(retirement_env):
     assert retirement.migrate(env.home)["epoch"] == "resumed-epoch"
     assert retirement.read_marker(env.home)["state"] == "retired"
     assert (env.leases / ".retired" / "resumed-epoch" / "leases" / "lease-11.tar").exists()
+
+
+def test_pr_write_retirement_unverified_bundle_keeps_the_lease(retirement_env, monkeypatch):
+    import os
+    import shutil
+
+    env = retirement_env
+    retirement = env.module
+    lease = _legacy_lease(env.leases, "lease-7", pr=7, kind="dirty")
+    real = shutil.which("git")
+    fake = env.tmp / "fake-bin"
+    fake.mkdir()
+    (fake / "git").write_text(
+        "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = verify ] && exit 1; done\n"
+        f"exec {real} \"$@\"\n"
+    )
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    env.flag("1")
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "preservation_failed"
+    # An unverified bundle never retires the work it was meant to preserve.
+    assert (lease / "file.txt").read_text() == "unsaved\n"
+    assert retirement.read_marker(env.home)["state"] == "migrating"
+    monkeypatch.setenv("PATH", os.environ["PATH"].split(os.pathsep, 1)[1])
+    assert retirement.migrate(env.home)["status"] == "retired" and not lease.exists()
 
 
 def test_pr_write_retirement_cli_list_is_independent_of_mutation(retirement_env, capsys):

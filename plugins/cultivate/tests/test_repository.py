@@ -121,6 +121,30 @@ def test_review_only_lease_edits_discarded_at_next_acquisition(tmp_path, monkeyp
     monkeypatch.setattr(repository, "_archive_prior_turn_draft", unavailable)
     monkeypatch.setattr(repository, "_lease_turn_id", lambda: "next-review-turn")
     run = lambda args: subprocess.run(args, capture_output=True, text=True, env=_fixture_git_env())
+    if legacy:
+        # Since #2379 a lease without the review marker (pre-upgrade metadata)
+        # is never adopted by a review scope: in-flight legacy work defers
+        # rather than importing authority. The next review turn still sees no
+        # prior edits: acquisition allocates a fresh exact checkout, and
+        # recovery of the unmarked lease refuses.
+        if entry == "acquire":
+            fresh, candidates = repository.acquire_pr_checkout_lease(
+                scope, owner=scope.principal, lease_root=lease.lease_root,
+                review_state=state, runner=run,
+            )
+            assert candidates == () and fresh.path != lease.path and fresh.review_only
+            assert _git(fresh.path, "status", "--porcelain=v1") == ""
+            assert _git(fresh.path, "rev-parse", "HEAD") == scope.observed_head_sha
+            assert (fresh.path / "tracked.txt").read_text() == "pull request\n"
+        else:
+            with pytest.raises(RuntimeError, match="scope mismatch"):
+                repository.recover_pr_checkout_lease(
+                    lease.path, scope, owner=scope.principal, lease_root=lease.lease_root,
+                    review_state=state, runner=run,
+                )
+        # The unmarked lease itself is left untouched for its own owner.
+        assert (lease.path / "tracked.txt").read_text() == "unstaged review edit\n"
+        return
     if entry == "acquire":
         resumed, candidates = repository.acquire_pr_checkout_lease(
             scope, owner=scope.principal, lease_root=lease.lease_root,
