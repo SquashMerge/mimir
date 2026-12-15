@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from functools import cache, partial
 import json
-from functools import partial
 import os
 from pathlib import Path
 import re
@@ -14,9 +16,10 @@ from typing import Any
 
 
 DEFAULT_BUILD_OUTPUT_DIRS = ("target", "node_modules")
+Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _PROTECTED_DIRECTORIES = frozenset({
-    ".git", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout",
+    ".git", ".factory", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout",
 })
 
 
@@ -48,8 +51,19 @@ def _open_path(path: Path) -> int:
         os.close(fd)
 
 
+def checkout_mount_id(fd: int) -> str:
+    # A bind mount can have the same st_dev as the attempt. Inspect the opened
+    # directory's mount rather than treating a matching device as containment.
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return line.split()[1]
+    raise RuntimeError("build output mount identity is unavailable")
+
+
 def directory_bytes(fd: int, *, freed: bool = False,
-                    seen: set[tuple[int, int]] | None = None) -> int:
+                    seen: set[tuple[int, int]] | None = None,
+                    mount_id: str | None = None) -> int:
     """Allocated bytes without following symlinks or double-counting hardlinks.
 
     For deletion, omit hardlinks with peers surviving outside this tree.
@@ -58,6 +72,8 @@ def directory_bytes(fd: int, *, freed: bool = False,
     seen = seen if seen is not None else set()
 
     def walk(directory: int) -> None:
+        if mount_id is not None and checkout_mount_id(directory) != mount_id:
+            raise RuntimeError("build output crosses a mount boundary")
         for name in os.listdir(directory):
             value = os.stat(name, dir_fd=directory, follow_symlinks=False)
             key = (value.st_dev, value.st_ino)
@@ -101,6 +117,7 @@ def operate_outputs(fd: int, directories: list[dict[str, Any]], *, remove: bool)
     removed: list[str] = []
     total = 0
     seen: set[tuple[int, int]] = set()
+    mount_id = checkout_mount_id(fd) if remove and directories else None
     for item in directories:
         name = item["name"]
         value = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -113,7 +130,7 @@ def operate_outputs(fd: int, directories: list[dict[str, Any]], *, remove: bool)
             opened = os.fstat(child)
             if (opened.st_dev, opened.st_ino) != (item["device"], item["inode"]):
                 raise RuntimeError("opened build output identity changed")
-            size = directory_bytes(child, freed=remove, seen=None if remove else seen)
+            size = directory_bytes(child, freed=remove, seen=None if remove else seen, mount_id=mount_id)
         finally:
             os.close(child)
         if remove:
@@ -137,9 +154,17 @@ def _configured_dirs(home: Path, repo: Path) -> tuple[str, ...]:
     return configured.build_output_dirs if configured else DEFAULT_BUILD_OUTPUT_DIRS
 
 
-def _selected_outputs(fd: int, names: tuple[str, ...], git: Any) -> list[dict[str, Any]]:
+def _selected_outputs(
+    fd: int, names: tuple[str, ...], run: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[dict[str, Any]]:
+    head_paths = run("ls-tree", "-r", "-z", "--name-only", "HEAD", timeout=30)
+    if head_paths.returncode != 0:
+        raise RuntimeError("cannot inspect tracked build output paths")
+    paths = head_paths.stdout.split("\0")
     selected = []
     for name in names:
+        if any(path == name or path.startswith(name + "/") for path in paths):
+            continue
         try:
             value = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -148,40 +173,69 @@ def _selected_outputs(fd: int, names: tuple[str, ...], git: Any) -> list[dict[st
             continue
         # Tracked descendants (including staged additions) are preservation
         # inputs, even when an ignore rule names their parent.
-        ignored = git.run("check-ignore", "-q", "--", name + "/", timeout=30)
-        tracked = git.run("ls-files", "-z", "--", name, timeout=30)
+        ignored = run("check-ignore", "-q", "--", name + "/", timeout=30)
+        tracked = run("ls-files", "-z", "--", name, timeout=30)
         if ignored.returncode != 0 or tracked.returncode != 0 or tracked.stdout:
             continue
         selected.append({"name": name, "device": value.st_dev, "inode": value.st_ino})
     return selected
 
 
-def _operate_checkout(home: Path, repo: Path, checkout: Path, names: tuple[str, ...],
-                      issue: int, attempt: int, *, remove: bool) -> dict[str, Any]:
+@contextmanager
+def _linked_checkout_git(
+    fd: int, checkout: Path, common_checkout: Path, repo: Path,
+) -> Iterator[Callable[..., subprocess.CompletedProcess[str]]]:
+    from .safe_git import _read_regular_file, inspect_linked_worktree
+
+    pointer = _read_regular_file(fd, ".git").decode().strip()
+    if not pointer.startswith("gitdir: "):
+        raise RuntimeError("linked checkout has no Git directory pointer")
+    admin = Path(os.path.abspath(checkout / pointer.removeprefix("gitdir: ")))
+    # A slice uses its parent clone, or the base repository for process-era
+    # attempts that were themselves linked worktrees.
+    for base in (common_checkout, repo):
+        if admin.parent != base / ".git" / "worktrees":
+            continue
+        common_fd = _open_path(base / ".git")
+        try:
+            with inspect_linked_worktree(fd, checkout, common_fd, admin.name) as run:
+                yield run
+        finally:
+            os.close(common_fd)
+        return
+    raise RuntimeError("linked checkout Git directory is outside its repository")
+
+
+def _operate_checkout(home: Path, repo: Path, checkout: Path, common_checkout: Path,
+                      names: tuple[str, ...], issue: int, attempt: int, *,
+                      remove: bool, mount_id: str | None) -> dict[str, Any]:
     from .safe_git import ControllerGitPublication
     from .worker_client import WorkerClient, worklink_checkout_root
 
     fd = _open_path(checkout)
     try:
-        with ControllerGitPublication.capture(
-            fd, repo, f"issue/{issue}-a{attempt}", home / "state/worklink/publication",
-        ) as git:
-            head_paths = git.run("ls-tree", "-r", "-z", "--name-only", "HEAD", timeout=30)
-            if head_paths.returncode != 0:
-                raise RuntimeError("cannot inspect tracked build output paths")
-            names = tuple(name for name in names if not any(
-                path == name or path.startswith(name + "/") for path in head_paths.stdout.split("\0")
-            ))
-            git.use_checkout_index()
-            selected = _selected_outputs(fd, names, git)
-            if checkout.is_relative_to(worklink_checkout_root()):
-                return WorkerClient(None).build_outputs(
-                    fd, issue=issue, attempt=attempt, directories=selected, remove=remove,
-                )
-            # Legacy controller-owned trees need no privilege boundary.
-            if os.fstat(fd).st_uid != os.geteuid():
-                raise RuntimeError("foreign checkout requires the worker executor")
-            return operate_outputs(fd, selected, remove=remove)
+        if mount_id is not None and checkout_mount_id(fd) != mount_id:
+            raise RuntimeError("checkout crosses the attempt's mount boundary")
+        linked = stat.S_ISREG(os.stat(".git", dir_fd=fd, follow_symlinks=False).st_mode)
+        if not linked and checkout.is_relative_to(common_checkout / ".factory"):
+            raise RuntimeError("factory slice is not a linked Git worktree")
+        if linked:
+            with _linked_checkout_git(fd, checkout, common_checkout, repo) as run:
+                selected = _selected_outputs(fd, names, run)
+        else:
+            with ControllerGitPublication.capture(
+                fd, repo, f"issue/{issue}-a{attempt}", home / "state/worklink/publication",
+            ) as git:
+                git.use_checkout_index()
+                selected = _selected_outputs(fd, names, git.run)
+        if checkout.is_relative_to(worklink_checkout_root()):
+            return WorkerClient(None).build_outputs(
+                fd, issue=issue, attempt=attempt, directories=selected, remove=remove,
+            )
+        # Legacy controller-owned trees need no privilege boundary.
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise RuntimeError("foreign checkout requires the worker executor")
+        return operate_outputs(fd, selected, remove=remove)
     finally:
         os.close(fd)
 
@@ -192,7 +246,10 @@ def _overlaps(left: Path, right: Path) -> bool:
 
 def _has_outputs(checkout: Path, names: tuple[str, ...]) -> bool:
     """Avoid Git/issue lookups on every tick once an attempt is already clean."""
-    fd = _open_path(checkout)
+    try:
+        fd = _open_path(checkout)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     try:
         for name in names:
             try:
@@ -206,7 +263,39 @@ def _has_outputs(checkout: Path, names: tuple[str, ...]) -> bool:
         os.close(fd)
 
 
-def _published_finished(evidence: dict[str, Any], run: Any) -> bool:
+def _subdirectories(parent: Path) -> list[Path]:
+    try:
+        fd = _open_path(parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    try:
+        with os.scandir(fd) as entries:
+            return [parent / entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+    finally:
+        os.close(fd)
+
+
+def _checkout_targets(checkout: Path, repo: Path) -> Iterator[tuple[Path, Path]]:
+    """Yield only checkout roots, along with their possible Git worktree parent."""
+    from .factory_state import _valid_record_run_id
+
+    sandboxes = [path for path in _subdirectories(checkout / ".factory-sandboxes")
+                 if _valid_record_run_id(path.name)]
+    yield checkout, repo
+    for sandbox in sandboxes:
+        yield sandbox, checkout
+    for root in (checkout, *sandboxes):
+        control = root / ".factory"
+        for run in _subdirectories(control / "worktrees"):
+            if _valid_record_run_id(run.name) and (root == checkout or run.name == root.name):
+                yield from ((slice_path, root) for slice_path in _subdirectories(run))
+        # Earlier factories kept slice checkouts under the run directory.
+        for run in _subdirectories(control):
+            if _valid_record_run_id(run.name) and (root == checkout or run.name == root.name):
+                yield from ((slice_path, root) for slice_path in _subdirectories(run / "worktrees"))
+
+
+def _published_finished(evidence: dict[str, Any], run: Runner) -> bool:
     """Publication alone is not retirement: local-gate PRs can still have CI."""
     pr = evidence.get("pr_url")
     if pr is None:
@@ -247,32 +336,54 @@ def _published_finished(evidence: dict[str, Any], run: Any) -> bool:
     ) for row in checks)
 
 
-def _terminal(home: Path, child: Path, records: list[Any], run: Any) -> bool:
+def _terminal(home: Path, child: Path, checkout: Path, records: list[tuple[Any, bool]], run: Runner) -> bool:
     """Positive terminal evidence only; unknown ownership never authorizes."""
     from .factory_state import factory_process_is_verified_dead
     from .control import operator_stop_requested
+    from .merge_closure import _read_issue
 
     issue, attempt = map(int, child.name.split("-"))
+    resolved_child = child.resolve()
+    archived_factory = False
     terminal_factory = False
     factory_publications = []
-    for record in records:
-        if _overlaps(child.resolve(), Path(record.sandbox).resolve()):
-            if (not factory_process_is_verified_dead(record)
-                    or not record.children_reaped
-                    or record.controller_phase not in {
-                        "terminal", "failed", "stopped", "published-with-controller-error",
-                    }):
+    for record, archived in records:
+        sandbox = Path(record.sandbox)
+        if not _overlaps(resolved_child, sandbox.resolve()):
+            continue
+        if not factory_process_is_verified_dead(record) or not record.children_reaped:
+            return False
+        if archived:
+            if (record.issue_id, record.attempt) != (issue, attempt) or sandbox not in {
+                checkout, checkout / ".factory-sandboxes" / record.run_id,
+            }:
                 return False
-            if record.controller_phase == "terminal" and (
-                record.status is None or not record.status.is_terminal
-            ):
-                return False
-            terminal_factory |= record.controller_phase in {"failed", "stopped"} or (
-                record.status is not None and record.status.is_terminal
-            )
-            if (getattr(record.status, "status", None) == "completed"
-                    and getattr(record.status, "pr_url", None)):
-                factory_publications.append({"pr_url": record.status.pr_url})
+            archived_factory = True
+            continue
+        if record.controller_phase not in {"terminal", "failed", "stopped", "published-with-controller-error"}:
+            return False
+        if record.status is not None and record.status.is_parked:
+            return False
+        if record.controller_phase == "terminal" and (
+            record.status is None or not record.status.is_terminal
+        ):
+            return False
+        terminal_factory |= record.controller_phase in {"failed", "stopped"} or (
+            record.status is not None and record.status.is_terminal
+        )
+        if (getattr(record.status, "status", None) == "completed"
+                and getattr(record.status, "pr_url", None)):
+            factory_publications.append({"pr_url": record.status.pr_url})
+
+    # Evidence can predate an active retry, review, or CI handoff. Always
+    # check the live issue before trusting evidence from the retained attempt.
+    snapshot = _read_issue(issue, run)
+    if snapshot.labels & {"worklink:in-progress", "worklink:ci-waiting", "worklink:ci-runner-starved"}:
+        return False
+    if snapshot.is_open and "worklink:review" in snapshot.labels:
+        return False
+    if not snapshot.is_open or archived_factory:
+        return True
     if operator_stop_requested(home, issue, attempt):
         return True
     evidence_path = home / "state/worklink/evidence" / f"{issue}-{attempt}.json"
@@ -285,59 +396,67 @@ def _terminal(home: Path, child: Path, records: list[Any], run: Any) -> bool:
             return True
     elif terminal_factory and all(_published_finished(item, run) for item in factory_publications):
         return True
-    from .autonomy import chainlink_bin
+    return bool(snapshot.labels & {"worklink:blocked", "worklink:failed", "worklink:stopped", "worklink:merged"})
 
-    shown = run([chainlink_bin(), "issue", "show", str(issue), "--json"])
-    if shown.returncode != 0:
-        return False
-    issue_data = json.loads(shown.stdout)
-    labels = {
-        label if isinstance(label, str) else label.get("name")
-        for label in issue_data.get("labels", [])
-    }
-    return issue_data.get("status") == "closed" or bool(
-        labels.intersection({"worklink:blocked", "worklink:failed", "worklink:stopped", "worklink:merged"})
-    )
+
+def _cleanup_runner(home: Path) -> Runner:
+    return partial(subprocess.run, cwd=str(home), capture_output=True, text=True, check=False, timeout=30)
 
 
 def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
-                           issue_id: int | None = None, runner: Any = None) -> dict[str, int]:
+                           issue_id: int | None = None, runner: Runner | None = None) -> dict[str, int]:
     """Sweep or measure ended attempts under the checkout recovery interlocks.
 
     Preservation's ls-files --cached --others --exclude-standard omits these
     ignored, untracked outputs. It does not need them even before its snapshot.
     """
-    from .autonomy import _log_best_effort
-    from .checkout import _attempt_dir_name, _attempt_roots
+    from .autonomy import _log_best_effort, chainlink_bin
+    from .checkout import _attempt_roots
     from .ci_recovery import retained_checkouts
+    from .claims import read_lock_issue_ids
     from .control import _claim_mutex
     from .factory_state import factory_checkout_interlock, factory_issue_resource_lock, list_factory_records
     from .run_state import list_run_states, runs_dir
 
     totals = {"retained_bytes": 0, "build_output_bytes": 0, "attempts": 0, "unavailable": 0}
+    repo = Path(os.path.abspath(repo))
     names = _configured_dirs(home, repo)
-    run = runner or partial(subprocess.run, cwd=str(home), capture_output=True, text=True, check=False, timeout=30)
+    if remove and not names:
+        return totals
+    run = runner or _cleanup_runner(home)
+
+    @cache
+    def lock_owners() -> set[int] | None:
+        # Read once under the claim interlock, only if there is a candidate.
+        # Even a lock without an in-progress label can be a retained claim.
+        try:
+            return read_lock_issue_ids(run([chainlink_bin(), "locks", "list", "--json"]), require_identity=True)
+        except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            _log_best_effort("worklink_build_outputs_cleanup_failed", reason=str(exc))
+            return None
+
     with factory_checkout_interlock(home, pruning=True) as acquired, _claim_mutex(home):
         if not acquired:
             return {**totals, "unavailable": 1}
         try:
-            listings = [list_factory_records(home), list_factory_records(home, archived=True)]
-            if any(listing.failures for listing in listings):
+            listings = [
+                (list_factory_records(home), False),
+                (list_factory_records(home, archived=True, archived_metadata_only=True), True),
+            ]
+            if any(listing.failures for listing, _ in listings):
                 return {**totals, "unavailable": 1}
             states = list_run_states(home)
             if len(list(runs_dir(home).glob("*.json"))) != len(states):
                 return {**totals, "unavailable": 1}
             protected = {Path(state.checkout).resolve() for state in states if state.checkout}
             protected.update(retained_checkouts(home))
-            records = [record for listing in listings for record in listing.records]
+            records = [(record, archived) for listing, archived in listings for record in listing.records]
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             return {**totals, "unavailable": 1}
         visited: set[Path] = set()
         for root, _ in _attempt_roots(repo, ".worklink"):
-            if not root.exists():
-                continue
-            for child in root.iterdir():
-                if child.is_symlink() or not child.is_dir() or not _attempt_dir_name(child.name):
+            for child in _subdirectories(root):
+                if re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", child.name) is None:
                     continue
                 issue, attempt = map(int, child.name.split("-"))
                 if issue_id is not None and issue != issue_id:
@@ -354,17 +473,32 @@ def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
                             or any(_overlaps(child.resolve(), path) for path in protected)):
                         continue
                     try:
-                        checkout = child / "checkout" if (child / "checkout").exists() else child
-                        targets = [checkout]
-                        targets.extend(Path(record.sandbox) for record in records
-                                       if child.resolve() in Path(record.sandbox).resolve().parents
-                                       and Path(record.sandbox).exists())
-                        if remove and not any(_has_outputs(target, names) for target in targets):
+                        checkout = child / "checkout" if os.path.lexists(child / "checkout") else child
+                        targets = [(target, common) for target, common in _checkout_targets(checkout, repo)
+                                   if _has_outputs(target, names)]
+                        if remove and not targets:
                             continue
-                        if not _terminal(home, child, records, run):
+                        claimed = lock_owners()
+                        if claimed is None:
+                            return {**totals, "unavailable": totals["unavailable"] + 1}
+                        if issue in claimed or not _terminal(home, child, checkout, records, run):
                             continue
-                        for target in dict.fromkeys(targets):
-                            result = _operate_checkout(home, repo, target, names, issue, attempt, remove=remove)
+                        fd = _open_path(child.parent)
+                        try:
+                            mount_id = checkout_mount_id(fd) if remove else None
+                        finally:
+                            os.close(fd)
+                        for target, common in targets:
+                            try:
+                                result = _operate_checkout(
+                                    home, repo, target, common, names, issue, attempt,
+                                    remove=remove, mount_id=mount_id,
+                                )
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                                totals["unavailable"] += 1
+                                _log_best_effort("worklink_build_outputs_cleanup_failed",
+                                                 issue_id=issue, attempt=attempt, checkout=str(target), reason=str(exc))
+                                continue
                             totals["build_output_bytes"] += result["build_output_bytes"]
                             if remove and result["directories"]:
                                 _log_best_effort(
@@ -394,3 +528,13 @@ def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
                         _log_best_effort("worklink_build_outputs_cleanup_failed",
                                          issue_id=issue, attempt=attempt, reason=str(exc))
     return totals
+
+
+def reclaim_issue_build_outputs(home: Path, repo: Path, issue_id: int, *, runner: Runner | None = None) -> None:
+    """Best-effort immediate cleanup after the terminal transition releases its locks."""
+    from .autonomy import _log_best_effort
+
+    try:
+        retained_build_outputs(home, repo, remove=True, issue_id=issue_id, runner=runner)
+    except Exception as exc:  # A verified closure or archival has already committed.
+        _log_best_effort("worklink_build_outputs_cleanup_failed", issue_id=issue_id, reason=str(exc))

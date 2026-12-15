@@ -163,6 +163,7 @@ class WorklinkDefaults:
     # steals it back to ready/blocked.
     max_concurrent: int = 2
     reaper_ttl_s: int = 86400
+    workspace_min_free_gib: int = field(default=0, kw_only=True)
     factory_resumable_retention_s: int = 86400
     # chainlink #2114: unpublished attempts kept as refs/worklink/<issue>/<attempt>
     # per issue; older ones are pruned, and all of them when the issue closes.
@@ -202,6 +203,8 @@ class WorklinkDefaults:
             raise ValueError("worklink max_new_untracked_files must be a nonnegative integer")
         if type(self.preserved_attempts_keep) is not int or self.preserved_attempts_keep < 1:
             raise ValueError("worklink preserved_attempts_keep must be a positive integer")
+        if type(self.workspace_min_free_gib) is not int or self.workspace_min_free_gib < 0:
+            raise ValueError("worklink workspace_min_free_gib must be a nonnegative integer")
         required_reaper_ttl_s = minimum_reaper_ttl_s(self.timeout_s)
         if self.reaper_ttl_s < required_reaper_ttl_s:
             raise WorklinkDefaultsValidationError(
@@ -397,6 +400,7 @@ class WorklinkConfig:
                 default=WorklinkDefaults.max_concurrent,
             ),
             reaper_ttl_s=reaper_ttl_s,
+            workspace_min_free_gib=defaults_data.get("workspace_min_free_gib", default_values.workspace_min_free_gib),
             factory_resumable_retention_s=defaults_data.get(
                 "factory_resumable_retention_s",
                 max(default_values.factory_resumable_retention_s, reaper_ttl_s),

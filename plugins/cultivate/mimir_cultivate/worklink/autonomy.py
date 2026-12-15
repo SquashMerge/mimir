@@ -22,6 +22,7 @@ neither the cap nor the arbiter: ``mimir worklink run`` always proceeds.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from contextlib import contextmanager
 from copy import copy
@@ -122,6 +123,60 @@ def _home_runner(home: Path):
 def worklink_defaults(home: Path) -> WorklinkDefaults:
     """Load ``<home>/worklink.yaml`` defaults (or the dataclass defaults)."""
     return WorklinkConfig.load(home / "worklink.yaml").defaults
+
+
+async def report_workspace_disk_pressure(home: Path) -> None:
+    """Report low space on the checkout volume through the operator channel."""
+    from mimir.tools.operator_alert import send_operator_notice
+    from .build_outputs import _open_path
+    from .checkout import _attempt_roots
+    from .worker_client import worklink_checkout_root
+
+    repo = os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
+    if not repo:
+        return
+
+    def check() -> tuple[int, int] | None:
+        floor_gib = worklink_defaults(home).workspace_min_free_gib
+        if not floor_gib:
+            return None
+        workspace = worklink_checkout_root()
+        roots = {workspace, *(root for root, _ in _attempt_roots(Path(repo), ".worklink"))}
+        free_bytes = []
+        for root in roots:
+            try:
+                fd = _open_path(root)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            try:
+                space = os.fstatvfs(fd)
+                free_bytes.append(space.f_bavail * space.f_frsize)
+            finally:
+                os.close(fd)
+        if not free_bytes:
+            return None  # No configured checkout volume exists yet.
+        return min(free_bytes), floor_gib
+
+    try:
+        usage = await asyncio.to_thread(check)
+    except Exception as exc:  # The disk probe must not prevent cleanup.
+        log.warning("Worklink workspace disk-space check failed: %s", exc)
+        return
+    if usage is None:
+        return
+    free_bytes, floor_gib = usage
+    free_gib = free_bytes / (1024 ** 3)
+    if free_gib >= floor_gib:
+        return
+    message = f"Worklink workspace disk space is low: {free_gib:.1f} GiB free, floor {floor_gib} GiB."
+    _log_best_effort("worklink_workspace_disk_pressure", free_bytes=free_bytes, floor_gib=floor_gib)
+    try:
+        async with asyncio.timeout(5):
+            if await send_operator_notice(message):
+                return
+    except Exception:  # The notification must never prevent the reaper from running.
+        log.warning("Worklink workspace disk-space notice delivery could not be confirmed")
+    log.warning("%s", message)
 
 
 def worklink_priority(home: Path) -> str:
@@ -932,7 +987,7 @@ def prune_stale_attempt_checkouts_for_home(
 
     try:
         retained_build_outputs(home, Path(repo_raw), remove=True, runner=runner)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except Exception as exc:  # Build-output cleanup is independent of checkout TTL.
         _log_best_effort("worklink_build_outputs_cleanup_failed", reason=str(exc))
     with factory_checkout_interlock(home, pruning=True) as acquired, _claim_mutex(home):
         if not acquired:
