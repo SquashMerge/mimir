@@ -229,15 +229,16 @@ def test_release_publication_retained_intent_is_unchanged(tmp_path, release):
 @pytest.mark.usefixtures("authorized_fake_backend_gate")
 def test_released_publication_next_attempt_publishes(tmp_path, monkeypatch, release):
     from tests.test_worklink_orchestrator import (
-        ISSUE_JSON, FakeBackend, _orchestrator_runner,
+        ISSUE_JSON, TRACKER_LOCK_CLAIMANT, FakeBackend, _launching_registry, _orchestrator_runner,
     )
     from mimir_cultivate.worklink import daemon_health
-    from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
     from mimir_cultivate.worklink.orchestrator import WorklinkRunner
 
     invoke, _, _, _, _ = release
     assert invoke() == 0
     monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(tmp_path / ".worklink"))
+    # The orchestrator fakes' tracker identity (#2379 binds admission to it).
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     monkeypatch.setattr(daemon_health, "daemon_health", lambda env: {"ok": True})
     repo = tmp_path / "repo"
     issue = json.loads(ISSUE_JSON)
@@ -247,11 +248,12 @@ def test_released_publication_next_attempt_publishes(tmp_path, monkeypatch, rele
     calls, runner = _orchestrator_runner(
         repo, tmp_path / ".worklink/repo/441-2", issue_json=json.dumps(issue),
     )
-    registry = BackendRegistry(WorklinkConfig())
+    # A builder compute that launches: publication needs a committed worker handoff.
+    registry = _launching_registry()
     registry.register(FakeBackend())
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
     ).run(441, backend_name="fake", test_command="echo ok"))
-    assert result.status == "completed"
+    assert result.status == "completed", result.reason
     assert result.attempt == 2
     assert sum(c[:3] == ["gh", "pr", "create"] for c in calls if isinstance(c, list)) == 1

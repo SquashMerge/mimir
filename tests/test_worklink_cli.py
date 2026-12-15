@@ -1109,7 +1109,16 @@ def test_cli_owned_inner_interruption_does_not_fallback_record(
         return real_record(**kwargs)
 
     monkeypatch.setattr(WorklinkConfig, "load", lambda *_: config)
-    monkeypatch.setattr(orchestrator.ChainlinkClaims, "claim_issue", claim_issue)
+    if kind == "leaf":
+        # Since #2379 an ordinary leaf claim is admitted only with Chainlink's
+        # exact reservation receipt, so claim through a tracker that reports
+        # its lock table and posted claim comment instead of stubbing it.
+        from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, with_chainlink_tracker
+
+        monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
+        runner = with_chainlink_tracker(runner)
+    else:
+        monkeypatch.setattr(orchestrator.ChainlinkClaims, "claim_issue", claim_issue)
     monkeypatch.setattr(orchestrator, "_create_backend_checkout", interrupt_checkout)
     monkeypatch.setattr(orchestrator, "_record_run_failure", record_once)
     monkeypatch.setattr(FeatureFactoryBackend, "admit", lambda self: Path("/factory.js"))

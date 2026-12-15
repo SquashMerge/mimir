@@ -244,6 +244,24 @@ def _remote_runner(repo: Path, calls: list, *, issue_id: int, labels: list[str])
     return runner
 
 
+def _chainlink_tracker(monkeypatch: pytest.MonkeyPatch, runner, *, held: Sequence[int] = ()):
+    """Report Chainlink's lock table and posted claim comments back to Worklink.
+
+    Since #2379 an ordinary claim binds its reservation to the exact tracker
+    receipt before launch, and leaf publication records it (b02414ba5): both
+    read ``chainlink locks list --json`` for the configured claimant and the
+    lock's ``claimed_at``. ``held`` names issues whose attempt already holds
+    its lock, such as a retained run being reattached.
+    """
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, TrackerLocks, with_chainlink_tracker
+
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
+    locks = TrackerLocks()
+    for issue_id in held:
+        locks.acquire(issue_id)
+    return with_chainlink_tracker(runner, locks)
+
+
 # --------------------------------------------------------------------------
 # run_state module
 # --------------------------------------------------------------------------
@@ -1024,7 +1042,11 @@ def test_reattach_waits_on_original_handle_and_resolves_startup_incident(
     issue_id = 561
     _save_inflight_state(tmp_path, repo, issue_id=issue_id, job="job-orig")
     calls: list = []
-    runner = _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"])
+    runner = _chainlink_tracker(
+        monkeypatch,
+        _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"]),
+        held=(issue_id,),
+    )
     compute = FakeRemoteCompute(wait_result=ComputeResult(exit_code=0, stdout="ok", stderr=""))
 
     class ReattachWriteBackend(FakeBackend):
@@ -1564,8 +1586,10 @@ def test_successful_reattach_cannot_resolve_newer_concurrent_incident(
     issue_id = 562
     _save_inflight_state(tmp_path, repo, issue_id=issue_id, job="original-job")
     calls: list = []
-    runner = _remote_runner(
-        repo, calls, issue_id=issue_id, labels=["worklink:in-progress"]
+    runner = _chainlink_tracker(
+        monkeypatch,
+        _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"]),
+        held=(issue_id,),
     )
     state_dir = dispatch_failure_state_dir(tmp_path)
     first = record_failure(
@@ -1683,7 +1707,9 @@ def test_reattach_no_state_is_noop(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_run_persists_state_for_persistent_compute_then_clears(tmp_path: Path) -> None:
+def test_run_persists_state_for_persistent_compute_then_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """After #832 the only built-in compute substrate is local_subprocess
     (persistent_after_disconnect=False), so a fresh run never persists state.
     This test pre-dates #832 and exercises the persistence plumbing against
@@ -1695,7 +1721,9 @@ def test_run_persists_state_for_persistent_compute_then_clears(tmp_path: Path) -
     (repo / ".git").mkdir()
     issue_id = 441
     calls: list = []
-    runner = _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"])
+    runner = _chainlink_tracker(
+        monkeypatch, _remote_runner(repo, calls, issue_id=issue_id, labels=["worklink:in-progress"]),
+    )
 
     seen: dict[str, object] = {}
 
@@ -1736,7 +1764,9 @@ def test_run_persists_state_for_persistent_compute_then_clears(tmp_path: Path) -
     assert load_run_state(tmp_path, issue_id) is None
 
 
-def test_run_persists_state_for_local_compute_then_clears(tmp_path: Path) -> None:
+def test_run_persists_state_for_local_compute_then_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".git").mkdir()
@@ -1799,7 +1829,8 @@ def test_run_persists_state_for_local_compute_then_clears(tmp_path: Path) -> Non
                 return cp(args, stdout=b"clean content\n")
             return cp(args)
         if args[:3] == ["gh", "pr", "create"]:
-            return cp(args, stdout="https://github.com/x/y/pull/1\n")
+            # The leaf PR is bound to the repository the attempt pushed to (#2379).
+            return cp(args, stdout="https://github.com/jasoncarreira/mimir/pull/1\n")
         return cp(args)
 
     compute = FakeLocalCompute(on_wait=on_wait)
@@ -1810,9 +1841,9 @@ def test_run_persists_state_for_local_compute_then_clears(tmp_path: Path) -> Non
     registry.register_compute(compute)
 
     result = asyncio.run(
-        WorklinkRunner(home=tmp_path, repo=repo, runner=local_runner, registry=registry).run(
-            issue_id, backend_name="fake"
-        )
+        WorklinkRunner(
+            home=tmp_path, repo=repo, runner=_chainlink_tracker(monkeypatch, local_runner), registry=registry,
+        ).run(issue_id, backend_name="fake")
     )
 
     assert result.status == "completed", (result.reason, calls)
