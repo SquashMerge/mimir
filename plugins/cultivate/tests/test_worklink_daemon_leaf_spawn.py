@@ -119,9 +119,11 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
     from mimir_cultivate.worklink.backends.registry import BackendRegistry, WorklinkConfig
     from mimir_cultivate.worklink.checkout import CheckoutLease
     from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
-    from tests.test_worklink_orchestrator import _orchestrator_runner
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, _orchestrator_runner
 
     monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:gpt-test")
+    # Chainlink's lock owner, as the fake tracker reports it on held locks.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     monkeypatch.setattr(orch, "assert_base_repo_not_worker_writable", lambda *args, **kwargs: None)
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
@@ -138,7 +140,9 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
     for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
         monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    # The fake PR lives in the repository the runner reports as origin: a leaf
+    # publication binds only a PR in the repository its attempt pushed to.
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
 
     async def evidence(**kwargs):
@@ -181,7 +185,7 @@ async def test_oversized_tool_message_cleanup_proceeds_to_publication(tmp_path, 
             assert boundary.controller.record.cancellation_state == "verified"
             assert boundary.controller._retired
             published.append(True)
-            return "https://github.com/owner/repo/pull/1"
+            return "https://github.com/jasoncarreira/mimir/pull/1"
         monkeypatch.setattr(orch, "_open_pr", publish)
         registry = BackendRegistry(WorklinkConfig())
         registry.register(OpenCodeBackend(bash_allowlist=("git *", "uv *")))
@@ -469,8 +473,10 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     from mimir_cultivate.worklink.ci_gate import CIResult
     from mimir_cultivate.worklink.evidence import EvidenceValidation, WorklinkEvidence
     from mimir_cultivate.worklink.run_state import load_run_state
-    from tests.test_worklink_orchestrator import _orchestrator_runner
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, _orchestrator_runner
 
+    # Chainlink's lock owner, as the fake tracker reports it on held locks.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     repo, checkout = tmp_path / "repo", tmp_path / "checkout"
     checkout.mkdir(mode=0o700)
     calls, runner = _orchestrator_runner(repo, checkout, track_claims=True)
@@ -490,8 +496,10 @@ async def test_runner_admission_and_repair_evidence_use_current_session(tmp_path
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
     for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
         monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/owner/repo/pull/1")
-    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    # The fake PR lives in the repository the runner reports as origin: a leaf
+    # publication binds only a PR in the repository its attempt pushed to.
+    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/jasoncarreira/mimir/pull/1")
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
 
     async def observe(**kwargs):

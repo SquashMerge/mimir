@@ -53,6 +53,11 @@ SITES = {
     ("worker_exec.py", "_handle_delete_attempt", "rmtree_missing_ok"): (1, "executor only: exact attempt under trusted FD-anchored parent, symlink-safe deletion"),
     ("checkout.py", "_clone_attempt_checkout", "shutil.rmtree"): (1, "failed checkout construction before launch"),
     ("checkout.py", "create_isolated_checkout", "shutil.rmtree"): (3, "failed checkout construction before launch"),
+    ("checkout.py", "_pr_rmtree", "shutil.rmtree"): (
+        1, "exact PR checkout only, refused without no-follow removal: the original allocation on retire or "
+        "failed construction under its verified parent, or an evidence projection moved to a private directory "
+        "and identity-rechecked",
+    ),
     ("orchestrator.py", "_remove_executor_report_dir_best_effort", "rmtree_missing_ok"): (1, "temporary test report, not attempt checkout"),
     ("orchestrator.py", "_remove_executor_basetemp_best_effort", "rmtree_missing_ok"): (1, "derived pytest temp tree under trusted /tmp, only after leaf directory check; not attempt checkout"),
     ("orchestrator.py", "_make_executor_report_dir", "rmtree_missing_ok"): (1, "temporary test report, not attempt checkout"),
