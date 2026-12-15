@@ -696,7 +696,10 @@ def test_pr_remediation_detach_failure_retires_only_its_unspawned_waiter(
     assert "38" not in tracker.locks
 
 
-def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(tmp_path, monkeypatch, shared_issue_claims):
+@pytest.mark.parametrize("fail_restore", [False, True], ids=["admission-only", "restore-also-fails"])
+def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(
+    tmp_path, monkeypatch, shared_issue_claims, fail_restore,
+):
     from mimir_cultivate.worklink import pr_ownership as ownership
     from mimir_cultivate.worklink.run_state import load_run_state
 
@@ -729,20 +732,59 @@ def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(tmp_path,
     assert load_run_state(tmp_path, 18).phase == "ci_slot_wait"
     assert "18" not in ownership.read_pr_ledger(tmp_path)["issues"]
     assert autonomy.check_concurrency(tmp_path, claims=claims).active == 0
+    now = int(time.time())
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(autonomy, "time", clock)
+    monkeypatch.setattr(ownership, "time", clock)
     ownership.register_issue_waiter(tmp_path, 91)
-    sequence = ownership.read_pr_ledger(tmp_path)["issues"]["91"]["sequence"]
+    waiter = ownership.read_pr_ledger(tmp_path)["issues"]["91"]
+    restored_waiter = {**waiter, "expires": waiter["expires"] + 1}
+    journal = ownership.pr_control_directory(tmp_path)
+    write_phases = []
     with monkeypatch.context() as patch:
         def fail_ledger(files, name, state):
+            nonlocal now
             if name == ownership.LEDGER:
-                fail_commit()
+                if "91" not in state["issues"]:
+                    assert not write_phases
+                    receipt = files.read_json("claim-admission-91.json")
+                    assert receipt["waiter"] == waiter
+                    assert receipt["lock"] == ownership.claim_lock_identity(claims, 91) == {
+                        "agent_id": "tracker", "claimed_at": str(tracker.generation),
+                    }
+                    assert claims.attempt_budget(tracker.comments[91]).charged == 1
+                    write_phases.append("admission")
+                    # Force a restore write even though the original waiter is
+                    # still on disk after the failed admission commit.
+                    now += 1
+                    fail_commit()
+                assert write_phases == ["admission"]
+                assert state["issues"]["91"] == restored_waiter
+                assert "91" not in tracker.locks
+                write_phases.append("restore")
+                if fail_restore:
+                    raise OSError("waiter restore write failed")
             original(files, name, state)
 
         patch.setattr(ownership.ProtectedPRFiles, "replace_json", fail_ledger)
-        assert reserve(91).reason == "protected_admission_deferred"
+        if fail_restore:
+            with pytest.raises(autonomy.ClaimAdmissionUncommitted, match="claim retained after protected admission failure"):
+                reserve(91)
+        else:
+            result = reserve(91)
+            assert not result.claimed and result.reason == "protected_admission_deferred"
+    assert write_phases == ["admission", "restore"]
     assert "91" not in tracker.locks
     assert tracker.lifecycle[91] == {"worklink:ready"}
     assert claims.attempt_budget(tracker.comments[91]).charged == 0
-    assert ownership.read_pr_ledger(tmp_path)["issues"]["91"]["sequence"] == sequence
+    if fail_restore:
+        assert ownership.read_pr_ledger(tmp_path)["issues"]["91"] == waiter
+        assert (journal / "claim-admission-91.json").is_file()
+        assert autonomy.reconcile_ordinary_admission(tmp_path, claims, 91) == "settled"
+    assert ownership.read_pr_ledger(tmp_path)["issues"]["91"] == restored_waiter
+    assert tracker.names().count("locks release 91") == 1
+    assert not (journal / "claim-admission-91.json").exists()
+    assert not (journal / "claim-intent-91.json").exists()
     assert reserve(91).record.attempt == 2
     assert claims.release_issue(91)
 
