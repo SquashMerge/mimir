@@ -439,9 +439,9 @@ executes directly to avoid a nested lease.
 Leased jobs append JSON lines to `<lock>.metrics`: completion time, tier, wait
 seconds, run seconds (including any cap grace), whether the cap fired, and for
 attribution the participant's `MIMIR_HEAVY_LABEL` (`label`, when set) and the
-executable's name (`cmd`: final path component only, looking through an `env`
-wrapper). No command argument is ever recorded: the file is world-readable and
-arguments can carry credentials. A
+launched program's name (`cmd`: the final path component of the command's first
+word, so a wrapper such as `env` or `sh` is recorded as itself). No argument is
+ever recorded: the file is world-readable and arguments can carry credentials. A
 job that never started has a null run duration and is excluded from the report's
 percentiles and cap rate. Review the first week before raising the small slot
 count:

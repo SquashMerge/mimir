@@ -1858,19 +1858,33 @@ def test_metrics_attribute_each_job_without_any_argument(tmp_path: Path, start) 
         assert secret not in text, secret
     labelled, plain = [json.loads(line) for line in text.splitlines()]
     assert labelled["label"] == "gh:SquashMerge/trellis lint #7"
-    assert labelled["cmd"] == "true"  # looked through env and its options; no arguments
+    assert labelled["cmd"] == "env"  # the launched program itself; wrappers are not parsed
     assert "label" not in plain and plain["cmd"] == "true"
 
 
 @pytest.mark.parametrize("command, expected", [
     (["/usr/bin/env"], "env"),
-    (["env", "-i", "A=1", "-u", "B", "cargo", "test", "--", "secret"], "cargo"),
+    (["env", "-i", "A=1", "-u", "B", "cargo", "test", "--", "secret"], "env"),
+    # GNU env -a/--argv0 takes a separate value: a wrapper parser could mistake it
+    # for the program. Only command[0] is ever recorded.
+    (["env", "-a", "s3cr3t-argv0", "/usr/bin/true"], "env"),
+    (["env", "--argv0", "s3cr3t-argv0", "/usr/bin/true"], "env"),
     (["sh", "tools/verify", "--lane", "lint"], "sh"),
     (["/opt/homebrew/bin/gtimeout/", "10"], "gtimeout"),
     ([], None),
 ])
-def test_command_summary_is_the_executable_only(command, expected) -> None:
+def test_command_summary_is_the_launched_program_only(command, expected) -> None:
     assert _helper()._command_summary(command) == expected
+
+
+def test_metrics_never_record_a_wrapper_option_value(tmp_path: Path, start) -> None:
+    # Review (#475): a value following env -a was written as cmd by a look-through parser.
+    child = start("/bin/sh", "-c", "true", "s3cr3t-argv0", MIMIR_HEAVY_TIER="small")
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    module = _helper()
+    assert module._command_summary(["env", "-a", "s3cr3t-argv0", "/usr/bin/true"]) == "env"
+    text = _slot(tmp_path, "metrics").read_text()
+    assert "s3cr3t" not in text and json.loads(text)["cmd"] == "sh"
 
 
 def test_small_job_that_loses_a_race_with_a_large_job_gives_its_slot_back(tmp_path: Path,
