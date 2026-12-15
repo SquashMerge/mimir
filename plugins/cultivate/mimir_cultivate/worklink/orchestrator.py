@@ -3484,7 +3484,11 @@ class WorklinkRunner:
             )
             latest = latest_ci_claim(claims, issue_id)
             if not same_ci_claim(latest, claim) or Path(state.repo).resolve() != self.repo.resolve():
-                return refused("CI continuation lost its exact claim or repository")
+                # Permanent: the checkpoint stays, so name the operator remedy.
+                return refused(
+                    "CI continuation lost its exact claim or repository; "
+                    "operator action required: reconcile exact claim and publication ownership"
+                )
             ledger = read_pr_ledger(self.home)
             owner = f"{issue_id}/{claim.attempt}"
             release = ledger["publication_releases"].get(owner)
