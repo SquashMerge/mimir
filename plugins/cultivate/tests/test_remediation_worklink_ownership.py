@@ -1281,8 +1281,13 @@ def publish_case(tmp_path, monkeypatch, exact_pr_root):
 
 @pytest.mark.asyncio
 async def test_pr_remediation_publish_drains_order_to_verified_publication_and_ci(publish_case):
+    from mimir_cultivate.worklink.compute import _PR_TEST_REPAIR_GUIDANCE
+
     case = publish_case
     assert await case.drain() == "parked_ci"
+    # The drained builder session is told its own test failures are the fix (main's #458).
+    [build] = case.builds
+    assert _PR_TEST_REPAIR_GUIDANCE in build.spec.session_request.text
     published = case.provider.head()
     # The exact builder candidate, fast-forward from the reviewed head, was CAS-published.
     assert _sh(case.origin, "rev-parse", f"{published}^") == case.reviewed
