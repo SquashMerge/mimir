@@ -720,40 +720,47 @@ async def test_ci_publication_scenarios(tmp_path: Path, monkeypatch: pytest.Monk
                 assert check_concurrency(tmp_path, claims=claims).active == 1
             return await wait_for_ci(*args, **kwargs)
 
-        acquire = claims.try_acquire_ci_slot
+        # A CI repair re-enters local capacity through the shared arbiter
+        # (#2379, 68233241b), not ChainlinkClaims.try_acquire_ci_slot.
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def acquire_slot(record, *, cap):
+        def acquire_slot(home, slot_claims, record, *, cap):
+            from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
+
             assert scenario != "green_full", "green evidence must not need a local slot"
-            admitted = acquire(record, cap=cap)
+            admitted = acquire(home, slot_claims, record, cap=cap)
             slot_admissions.append(admitted)
             if not admitted:
                 assert not repair_prompts, "builder setup ran before local admission"
-                assert load_run_state(tmp_path, 2050).phase == "ci_slot_wait"
+                # Refused, the leaf keeps its hosted CI wait (no local slot)
+                # and waits in the shared ready order for the next admission.
+                assert load_run_state(tmp_path, 2050).phase == "ci_wait"
+                assert "2050" in read_pr_ledger(tmp_path)["issues"]
                 claims.release_issue(2051)
             return admitted
 
         monkeypatch.setattr(orchestrator, "wait_for_ci", remote_wait)
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", acquire_slot)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", acquire_slot)
 
     if scenario == "merged_at_repair_snapshot":
-        acquire = claims.try_acquire_ci_slot
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def merge_on_admission(record, *, cap):
+        def merge_on_admission(*args, **kwargs):
             assert forge.current[A] > 0  # The initial snapshot observed completed red CI.
-            admitted = acquire(record, cap=cap)
+            admitted = acquire(*args, **kwargs)
             assert admitted
             forge.state = "MERGED"
             return admitted
 
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", merge_on_admission)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", merge_on_admission)
 
     if ci_race:
-        admission = claims.try_acquire_ci_slot
-        def advancing_admission(record, *, cap):
-            admitted = admission(record, cap=cap)
+        admission = orchestrator.acquire_ordinary_ci_slot
+        def advancing_admission(*args, **kwargs):
+            admitted = admission(*args, **kwargs)
             forge.heads[A] = [check("success")]
             return admitted
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", advancing_admission)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", advancing_admission)
 
     interpreted = []
 
@@ -3145,16 +3152,17 @@ async def test_conflicting_base_ci_wait_liveness(tmp_path, monkeypatch, propagat
     claims = ChainlinkClaims(agent_id="agent", home_path=tmp_path, runner=runner)
     admissions: list[bool] = []
     if slot_full:
-        acquire = claims.try_acquire_ci_slot
+        # The shared arbiter admits CI repairs since #2379 (68233241b).
+        acquire = orchestrator.acquire_ordinary_ci_slot
 
-        def contended(record, *, cap):
+        def contended(home, slot_claims, record, *, cap):
             # The first admission finds every slot taken; the next one is free.
-            admitted = acquire(record, cap=0 if not admissions else cap)
+            admitted = acquire(home, slot_claims, record, cap=0 if not admissions else cap)
             admissions.append(admitted)
             assert admitted or not prompts, "repair started before local admission"
             return admitted
 
-        monkeypatch.setattr(claims, "try_acquire_ci_slot", contended)
+        monkeypatch.setattr(orchestrator, "acquire_ordinary_ci_slot", contended)
 
     async def observe(**kwargs):
         return validate_evidence(WorklinkEvidence(
