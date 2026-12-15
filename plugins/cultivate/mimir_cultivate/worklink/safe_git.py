@@ -582,6 +582,23 @@ class ControllerGitPublication:
             os.close(reopened_objects)
 
 
+# The receiving Git failed its own ref update; this is not a provider policy
+# decision. Git 2.47 reports every such failure as "failed to update ref";
+# newer Git (2.54 here, 2.56 on hosted runners) reports the ref transaction's
+# reason instead, e.g. "incorrect old value provided" for a lost compare-and-swap.
+_REMOTE_REF_UPDATE_FAILURES = frozenset(f"[remote rejected] ({reason})" for reason in (
+    "failed to update ref",
+    "refname conflict",
+    "reference already exists",
+    "reference does not exist",
+    "incorrect old value provided",
+    "invalid new value provided",
+    "expected symref but found regular ref",
+    "reference conflict due to case-insensitive filesystem",
+    "unknown failure",
+))
+
+
 def _check_existing_pr_push(
     result: subprocess.CompletedProcess[str], refspec: str, ref: str, expected_oid: str, *, url: str,
 ) -> None:
@@ -594,7 +611,7 @@ def _check_existing_pr_push(
             return
         # Git checks "up to date" before the lease. That is not our update.
         if flag == "=" or status == "[rejected] (stale info)" or (
-            status == "[remote rejected] (failed to update ref)"
+            status in _REMOTE_REF_UPDATE_FAILURES
             and any(
                 f"cannot lock ref '{ref}'" in diagnostic and f"but expected {expected_oid}" in diagnostic
                 for diagnostic in result.stderr.splitlines()
@@ -603,7 +620,7 @@ def _check_existing_pr_push(
             raise ExistingPRPushRefusal(
                 ExistingPRPushCode.CONCURRENT_UPDATE, "the PR head changed before the conditional update",
             )
-        if status.startswith("[remote rejected]") and status != "[remote rejected] (failed to update ref)":
+        if status.startswith("[remote rejected]") and status not in _REMOTE_REF_UPDATE_FAILURES:
             raise ExistingPRPushRefusal(
                 ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED, "the provider refused the PR head update",
             )

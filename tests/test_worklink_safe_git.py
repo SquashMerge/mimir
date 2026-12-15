@@ -906,3 +906,55 @@ def test_pr_remediation_lease_refuses_a_race_during_receive(pr_transport: _PRTra
 
     assert refusal.value.code == ExistingPRPushCode.CONCURRENT_UPDATE
     pr.assert_refs(base=expected, fork=intervening)
+
+
+# Each Git version reports a failed receive-side ref update with one of these.
+# Git 2.47 says "failed to update ref"; newer Git names the ref transaction's
+# reason, so the real-Git race above only covers the runner's own version.
+_RECEIVE_REF_UPDATE_FAILURES = (
+    "failed to update ref",
+    "refname conflict",
+    "reference already exists",
+    "reference does not exist",
+    "incorrect old value provided",
+    "invalid new value provided",
+    "expected symref but found regular ref",
+    "reference conflict due to case-insensitive filesystem",
+    "unknown failure",
+)
+
+
+@pytest.mark.parametrize("reason", _RECEIVE_REF_UPDATE_FAILURES)
+@pytest.mark.parametrize("lease", ["expected", "other", None], ids=["lost-lease", "other-lease", "undiagnosed"])
+def test_pr_remediation_receive_ref_update_failure_is_not_an_authorization_refusal(
+    pr_transport: _PRTransport, monkeypatch: pytest.MonkeyPatch, reason: str, lease: str | None,
+) -> None:
+    pr = pr_transport
+    candidate = pr.commit()
+    ref = pr.target.head_ref
+    moved = "e" * 40
+    diagnostic = {
+        "expected": f"remote: error: cannot lock ref '{ref}': is at {moved} but expected {pr.target.expected_oid}",
+        "other": f"remote: error: cannot lock ref '{ref}': is at {moved} but expected {'d' * 40}",
+        None: "remote: error: ref update failed",
+    }[lease]
+    run_local = subprocess.run
+
+    def run(command: list[str], **kwargs):
+        if "--porcelain" in command and "push" in command:
+            pr.pushes.append((command, kwargs["env"]))
+            return subprocess.CompletedProcess(
+                command, 1, stdout=f"To {command[-2]}\n!\t{command[-1]}\t[remote rejected] ({reason})\nDone\n",
+                stderr=f"{diagnostic}\nerror: failed to push some refs to '{command[-2]}'\n",
+            )
+        return run_local(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ExistingPRPushRefusal) as refusal:
+        pr.publication.push_existing_pr(pr.target, credential=pr.credential, candidate_oid=candidate)
+
+    # Only the exact lost lease is a concurrent update; any other receive-side
+    # ref failure is unconfirmed and re-observed, never a permanent refusal.
+    expected_code = ExistingPRPushCode.CONCURRENT_UPDATE if lease == "expected" else ExistingPRPushCode.PUSH_FAILED
+    assert refusal.value.code == expected_code
+    assert len(pr.pushes) == 1
