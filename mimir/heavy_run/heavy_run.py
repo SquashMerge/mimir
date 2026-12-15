@@ -987,7 +987,9 @@ def run(command: list[str]) -> int:
     if small:
         cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
         grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
-        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "1"))
+        # Two small slots by default (the shared host runs two). A participant with a
+        # lower count only uses the lower slots, so a mismatch never over-admits.
+        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "2"))
         if slots < 1:
             raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
         env = _small_environment(command)

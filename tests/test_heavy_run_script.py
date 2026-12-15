@@ -1451,8 +1451,10 @@ def _tickets(queue: Path) -> list[Path]:
 
 
 def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
+    # One small slot, so the second small job must queue in the small FIFO.
     first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
-    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT)
+    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(first_in.exists)
     assert _slot(tmp_path, "small.lease").is_dir()
     assert not _slot(tmp_path, "queue").exists()
@@ -1475,7 +1477,7 @@ def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
     assert _lease(tmp_path).is_dir() and _slot(tmp_path, "small.lease").is_dir()
 
     next_in = tmp_path / "next-in"
-    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
+    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert not _slot(tmp_path, "queue").exists() or not _tickets(_slot(tmp_path, "queue"))
     first_go.touch()
@@ -1540,16 +1542,17 @@ def test_default_tier_is_medium(tmp_path: Path, start) -> None:
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
+    # One small slot, so every later small job queues while both main slots sit idle.
     queue = _slot(tmp_path, "small.queue")
     children = []
     entered = [tmp_path / f"in-{i}" for i in range(3)]
     release = [tmp_path / f"release-{i}" for i in range(3)]
     children.append(start(sys.executable, "-c", _marking_payload(entered[0], release[0]),
-                          script=SMALL_SCRIPT))
+                          script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
     _wait(entered[0].exists)
     for i in (1, 2):
         children.append(start(sys.executable, "-c", _marking_payload(entered[i], release[i]),
-                              script=SMALL_SCRIPT))
+                              script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
         _wait(lambda: len(_tickets(queue)) == i)
     ticket_beat = _tickets(queue)[0] / "heartbeat"
     _wait(lambda: ticket_beat.exists() and int(ticket_beat.read_text()) >= 3)
@@ -1565,10 +1568,15 @@ def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None
     assert not _tickets(queue)
 
 
-def test_small_slot_count_is_configurable(tmp_path: Path, start) -> None:
+@pytest.mark.parametrize("configured", [None, "2"], ids=["default", "explicit"])
+def test_small_lane_runs_two_slots_by_default(tmp_path: Path, start,
+                                              configured: str | None) -> None:
+    """The shared host runs two small slots. A participant that never sets the count
+    must use both, or its head-of-queue ticket waits for slot 1 while slot 2 sits idle."""
     release = tmp_path / "release"
+    extra = {} if configured is None else {"MIMIR_HEAVY_SMALL_SLOTS": configured}
     children = [start(sys.executable, "-c", _marking_payload(tmp_path / f"in-{i}", release),
-                      script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="2") for i in range(3)]
+                      script=SMALL_SCRIPT, **extra) for i in range(3)]
     _wait(lambda: sum(path.exists() for path in tmp_path.glob("in-*")) == 2)
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert _slot(tmp_path, "small.lease2").is_dir()
