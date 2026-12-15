@@ -942,9 +942,12 @@ def update_pr_owner(
     phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", **updates: Any,
 ) -> None:
     """Checkpoint one exact protected generation, park it, or settle and transfer."""
+    # Any non-terminal owner may return to the shared FIFO (readmission after
+    # missing proof, a recovered crash or red CI); the next arm bumps the
+    # generation, so a stale process cannot keep acting on the old one.
     transitions = {
-        "running": {"running", "publishing", "parked_ci", "terminal"},
-        "publishing": {"publishing", "parked_ci", "terminal"},
+        "running": {"running", "publishing", "parked_ci", "queued", "terminal"},
+        "publishing": {"publishing", "parked_ci", "queued", "terminal"},
         "parked_ci": {"parked_ci", "queued", "terminal"},
     }
     if (updates.keys() - {"cas", "result", "ci", "comment", "controller_identity"}

@@ -6138,3 +6138,174 @@ FORGE_TOOLS = tuple(_bind_injected_runtime(forge_tool) for forge_tool in (
     pr_rerequest_review,
     unsupported_operation,
 ))
+
+
+class GitHubPRPublishProvider:
+    """Authenticated provider reads and writes for Worklink PR publication.
+
+    Every method returns None (or raises PRRemediationDeferred for CI) when the
+    provider cannot positively establish the answer; the drain then defers.
+    """
+
+    def __init__(self, token: str, *, home: Path) -> None:
+        self._token = token
+        self._home = home
+
+    def _read(self, endpoint: str) -> Any:
+        result = _api_pr_read(endpoint, self._token)
+        return result[1] if result and result[0] == 200 else None
+
+    def _login(self) -> str | None:
+        user = _pr_object(self._read("user"))
+        return _handoff_login(user.get("login")) or None
+
+    def live_pr(self, repo: str, number: int) -> dict[str, Any] | None:
+        pr = _pr_object(self._read(f"repos/{repo}/pulls/{number}"))
+        head, base = _pr_object(pr.get("head")), _pr_object(pr.get("base"))
+        values = {
+            "state": pr.get("state"), "head_oid": head.get("sha"),
+            "head_repo": _pr_object(head.get("repo")).get("full_name"),
+            "head_ref": f"refs/heads/{head.get('ref')}" if isinstance(head.get("ref"), str) else None,
+            "base_ref": f"refs/heads/{base.get('ref')}" if isinstance(base.get("ref"), str) else None,
+            "base_oid": base.get("sha"), "author": _pr_object(pr.get("user")).get("login"),
+            "maintainer_can_modify": pr.get("maintainer_can_modify") is True,
+        }
+        if (pr.get("number") != number or not all(isinstance(values[key], str) for key in (
+                "state", "head_oid", "head_repo", "head_ref", "base_ref", "base_oid"))
+                or not _SHA.fullmatch(values["head_oid"])):
+            return None
+        return values
+
+    def ref_updater(self, repo: str, ref: str, before: str, after: str) -> tuple[str, ...] | None:
+        """Walk authenticated push activity from ``after`` back to ``before``."""
+        rows = self._read(f"repos/{repo}/activity?ref={quote(ref, safe='')}&per_page=100")
+        if not isinstance(rows, list):
+            return None
+        links = {}
+        for row in rows:
+            row = _pr_object(row)
+            if row.get("ref") != ref or row.get("activity_type") not in {"push", "pr_merge", "merge_queue_merge"}:
+                continue
+            links.setdefault(row.get("after"), []).append(row)
+        actors, current = [], after
+        while current != before:
+            candidates = links.get(current, [])
+            if len(candidates) != 1:
+                return None  # Missing or ambiguous activity is not proof.
+            actor = _handoff_login(_pr_object(candidates[0].get("actor")).get("login"))
+            if not actor or len(actors) >= 100:
+                return None
+            actors.append(actor)
+            current = candidates[0].get("before")
+        return tuple(actors)
+
+    def actor_trusted(self, repo: str, actor: str) -> bool | None:
+        from mimir.pollers import _github_author_is_trusted
+
+        if actor == self._login():
+            return True
+        return _github_author_is_trusted(repo, actor, self._token)
+
+    def push_target(self, order: Any, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
+        from .worklink.safe_git import (
+            GitHubRepositoryAccess, GitHubRepositoryIdentity, VerifiedGitHubPushCredential, VerifiedPRPushTarget,
+        )
+
+        principal = _pr_object(self._read("user")).get("id")
+        if not _positive_id(principal):
+            return None
+
+        def repository(slug: str) -> tuple[Any, Any] | None:
+            row = _pr_object(self._read(f"repos/{slug}"))
+            permissions = _pr_object(row.get("permissions"))
+            if (not _positive_id(row.get("id")) or str(row.get("full_name", "")).lower() != slug.lower()
+                    or type(permissions.get("push")) is not bool):
+                return None
+            identity = GitHubRepositoryIdentity(repository_id=row["id"], slug=row["full_name"])
+            return identity, GitHubRepositoryAccess(
+                repository=identity, principal_id=principal, can_push=permissions["push"],
+            )
+
+        head, base = repository(order.head_repo), repository(order.repo_slug)
+        if head is None or base is None:
+            return None
+        fork = head[0].repository_id != base[0].repository_id
+        # Push to the head repository, or a fork's maintainer edit with base push.
+        if not (head[1].can_push or fork and live.get("maintainer_can_modify") is True and base[1].can_push):
+            return None
+        try:
+            target = VerifiedPRPushTarget(
+                head_repo=head[0], base_repo=base[0], head_ref=order.head_ref, expected_oid=expected,
+                head_access=head[1], base_access=base[1] if head[0] != base[0] else None,
+                maintainer_edit_eligible=head[0] != base[0] and live.get("maintainer_can_modify") is True,
+            )
+        except (TypeError, ValueError):
+            return None
+        return target, VerifiedGitHubPushCredential(principal_id=principal, token=self._token)
+
+    def ci_generation(self, repo: str, sha: str) -> _RemediationCIGeneration:
+        return observe_remediation_ci(repo, sha, self._read)
+
+    def required_checks(self, repo: str, base_ref: str) -> frozenset[str] | None:
+        result = _api_pr_read(f"repos/{repo}/branches/{quote(base_ref, safe='')}/protection/required_status_checks",
+                              self._token)
+        if result and result[0] == 404:
+            return frozenset()
+        data = _pr_object(result[1]) if result and result[0] == 200 else None
+        if data is None:
+            return None
+        contexts = data.get("contexts", [])
+        checks = [_pr_object(item).get("context") for item in data.get("checks", [])]
+        if not isinstance(contexts, list) or not all(isinstance(item, str) for item in [*contexts, *checks]):
+            return None
+        return frozenset([*contexts, *checks])
+
+    def handoff_attested(self, order: Any, sha: str) -> bool | None:
+        """The recorded author-trust input: bot authorship or the exact-SHA handoff."""
+        from .worklink.pr_ownership import protected_pr_lock
+
+        if order.ownership_basis == "bot_author":
+            login = self._login()
+            return None if login is None else _handoff_login(order.pr_author) == login
+        if order.handoff is None:
+            return None
+        head = GithubPRHead(order.repo_slug, order.pr_number, order.pr_author, order.head_repo.lower(),
+                            order.head_ref.removeprefix("refs/heads/"), order.head_oid)
+        try:
+            with protected_pr_lock(self._home, create=False) as files:
+                records = _retained_handoffs(_control_records(files, _VERIFIED_HANDOFFS), head) if files else {}
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        matches = [row for row in records.values() if row["proof"]["version_digest"] == order.handoff.version_digest]
+        if len(matches) != 1 or matches[0]["revoked"]:
+            return None
+        proof = _handoff_from_json(matches[0]["proof"])
+        if proof.head.head_sha != order.head_oid or proof.expires_at <= _clock.time():
+            return None
+        pr = _pr_object(self._read(f"repos/{order.repo_slug}/pulls/{order.pr_number}"))
+        return _verified_handoff_current(proof, _current_handoff_event(proof, pr, self._token), self._token)
+
+    def comments(self, repo: str, number: int) -> list[str] | None:
+        login = self._login()
+        if login is None:
+            return None
+        bodies = []
+        for page in range(1, 11):
+            rows = self._read(f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}")
+            if not isinstance(rows, list):
+                return None
+            # Only this bot's own comments can carry its idempotency marker.
+            bodies.extend(row["body"] for row in rows if isinstance(row, dict) and isinstance(row.get("body"), str)
+                          and _handoff_login(_pr_object(row.get("user")).get("login")) == login)
+            if len(rows) < 100:
+                return bodies
+        return None
+
+    def post_comment(self, repo: str, number: int, body: str) -> bool:
+        try:
+            created = GitHubForgeClient(token=self._token)._request(
+                "POST", f"/repos/{repo}/issues/{number}/comments", body={"body": body},
+            )
+        except ForgeError:
+            return False
+        return isinstance(created, dict) and _positive_id(created.get("id"))

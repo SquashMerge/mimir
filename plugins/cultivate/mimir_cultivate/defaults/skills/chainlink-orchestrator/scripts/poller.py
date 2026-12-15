@@ -456,6 +456,30 @@ def _dispatch(
     return True
 
 
+def _kick_pr_drain(home: Path, repo: str, state_dir: Path) -> bool:
+    """Kick one detached PR remediation drain while the protected ledger holds work.
+
+    The drain arms only through the shared arbiter and cap, observes parked CI
+    without a slot, and recovers dead owners; overlapping kicks are harmless.
+    """
+    from mimir_cultivate.worklink.pr_publish import drain_needed
+
+    if not repo or not drain_needed(home):
+        return False
+    run_bin = shlex.split(os.environ.get("WORKLINK_RUN_BIN") or "mimir")
+    try:
+        launch_detached_worklink(
+            command="pr-drain", issue_id=0, home=home, repo=repo, state_dir=state_dir, run_bin=run_bin,
+            argv=[*run_bin, "worklink", "pr-drain", "--home", str(home), "--repo", str(repo)],
+            env_overrides={"STATE_DIR": str(state_dir)}, popen=_start_detached_child, log_name="pr-drain.log",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _emit({"signal": "worklink_pr_drain_failed", "reason": str(exc)})
+        return False
+    _emit({"signal": "worklink_pr_drain_kicked"})
+    return True
+
+
 def _deliver_factory_transitions(state_dir: Path, tick_budget: TickBudget) -> None:
     """Offer factory milestones until the framework acknowledges them."""
     with failure_state_transaction(state_dir) as state:
@@ -774,6 +798,7 @@ def main() -> int:
             }
         )
         return 0
+    _kick_pr_drain(home, repo, state_dir)
     active_lock_ids = _active_lock_issue_ids(home)
     ready_result = (
         None

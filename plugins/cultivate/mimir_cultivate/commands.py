@@ -221,7 +221,31 @@ def add_argparse(
         ),
     )
 
+    pr_drain_p = worklink_sub.add_parser(
+        "pr-drain", help="Drain one admitted PR remediation owner (kicked by the ready-queue poller).",
+    )
+    pr_drain_p.add_argument("--home", type=Path, default=None, help="Agent home (overrides MIMIR_HOME).")
+    pr_drain_p.add_argument("--repo", type=Path, default=None,
+                            help="Dedicated Worklink base repository (default: WORKLINK_REPO).")
+
     return worklink_p
+
+
+def _pr_drain(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from .worklink.pr_publish import production_runtime, run_drain
+
+    home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
+    repo = args.repo or Path(os.environ.get("WORKLINK_REPO", ""))
+    try:
+        runtime, claims, cap, identity = production_runtime(home, Path(repo))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"worklink pr-drain: {exc}", file=sys.stderr)
+        return 1
+    outcome = asyncio.run(run_drain(runtime, claims=claims, cap=cap, controller_identity=identity))
+    print(json.dumps({"outcome": outcome}))
+    return 0
 
 
 def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -229,6 +253,8 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.print_help()
         return 1
 
+    if args.worklink_action == "pr-drain":
+        return _pr_drain(args)
     if args.worklink_action == "run-epic":
         return _run_epic(args, parser)
 

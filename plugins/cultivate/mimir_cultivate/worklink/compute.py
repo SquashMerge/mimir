@@ -498,9 +498,15 @@ class PreparedPRRemediation:
 
 def prepare_pr_remediation_leaf(
     order: PRRemediationOrder, checkout: ExactPRCheckout, *, backend: OpenCodeBackend,
-    home: Path, timeout_s: int, transcript_root: Path | None = None,
+    home: Path, timeout_s: int, transcript_root: Path | None = None, merge_oid: str | None = None,
 ) -> PreparedPRRemediation:
-    """Prepare the existing OpenCode leaf; no forge or publication operation occurs here."""
+    """Prepare the existing OpenCode leaf; no forge or publication operation occurs here.
+
+    ``merge_oid`` is a controller-verified moved PR head that did not merge
+    cleanly; the trusted part of the prompt asks the builder to merge it.
+    """
+    if merge_oid is not None:
+        _pr_oid(merge_oid)
     from .backends.base import WorkOrder
     from .backends.opencode import OpenCodeBackend, _prompt_for_order, validate_test_env
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
@@ -583,7 +589,9 @@ def prepare_pr_remediation_leaf(
                     record["excerpt_truncated"] = True
                 else:
                     record.pop("excerpt_truncated", None)
-            work_order = replace(work_order, prompt=_pr_remediation_prompt(order, commands, evidence, edit_limit))
+            work_order = replace(work_order, prompt=_pr_remediation_prompt(
+                order, commands, evidence, edit_limit, merge_oid=merge_oid,
+            ))
             text = _prompt_for_order(work_order, request.shell_allowlist)
             if len(text.encode()) > 1024 * 1024:
                 continue
@@ -643,13 +651,19 @@ def _pr_edit_limit_forms(paths: tuple[str, ...]) -> Iterator[tuple[str, bytes | 
 
 def _pr_remediation_prompt(
     order: PRRemediationOrder, commands: object, evidence: object, edit_limit: str,
+    *, merge_oid: str | None = None,
 ) -> str:
     limit = f"{edit_limit}\n\n" if edit_limit else ""
+    merge = (
+        f"The PR head moved to {merge_oid}, which is already in this checkout and does not merge "
+        f"cleanly. First run `git merge --no-ff {merge_oid}`, resolve every conflict keeping both "
+        "sides' intent, and commit the merge; then make sure the requested change still holds.\n"
+    ) if merge_oid else ""
     return (
         f"Remediate existing PR {order.repo_slug}#{order.pr_number} at reviewed head {order.head_oid}.\n"
         "Stay within the requested fix and any CI edit limit. Leave a patch in this checkout; "
         "do not stage the evidence directory, publish, push or open a PR. The controller handles publication.\n"
-        f"{limit}"
+        f"{merge}{limit}"
         "Use only the following configured tests from the checkout root. Run steps in order with "
         "`worklink-job start --tier <tier> -- <argv>` and wait for each job before starting the next. "
         "The ordinary shell allowlist and job environment still apply. "
