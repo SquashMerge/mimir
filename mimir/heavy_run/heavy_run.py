@@ -2,12 +2,15 @@
 
 The main pool (v2, 2026-11-21) has two slots.
 
-* ``MIMIR_HEAVY_TIER=medium`` holds ONE slot. Two medium jobs can run at once.
-  Use it for verification, builds and tests whose timing is not being measured.
-* ``MIMIR_HEAVY_TIER=large`` (the default) holds BOTH main slots.
-  Use it for measurements and anything that needs a quiet machine.
+* ``MIMIR_HEAVY_TIER=medium`` (the default, 2026-12-15) holds ONE slot. Two
+  medium jobs can run at once. Use it for verification, builds and tests whose
+  timing is not being measured.
+* ``MIMIR_HEAVY_TIER=large`` holds BOTH main slots, then waits for running small
+  jobs to finish. Use it for measurements and anything that needs a quiet machine.
 * ``MIMIR_HEAVY_TIER=small`` has its own ``<file>.small.lease*`` slots and
-  ``<file>.small.queue/``. Older helpers only look at the main-pool names.
+  ``<file>.small.queue/``. Older helpers only look at the main-pool names. While a
+  large job holds or reserves a main slot, a new small job queues in the main
+  FIFO as medium (uncapped) instead, so it never runs beside the large job.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -572,8 +575,56 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
         time.sleep(min(interval, 0.1))
 
 
-def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat) -> None:
+def _large_active(base: str, stale: float) -> bool:
+    """True while a large job holds a main slot: running, or reserving the machine."""
+    return any(Lease(Path(base + name).absolute(), stale).holder_tier() == "large"
+               for name in (".lease", ".lease2"))
+
+
+def _small_leases(base: str, stale: float) -> list[Lease]:
+    """Every live small-lane slot, whatever slot count its holder was configured with."""
+    folder = Path(base).absolute().parent
+    pattern = re.compile(re.escape(Path(base).name) + r"\.small\.lease\d*")
+    try:
+        names = sorted(n for n in os.listdir(folder) if pattern.fullmatch(n))
+    except FileNotFoundError:
+        return []
+    return [Lease(folder / name, stale) for name in names]
+
+
+def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> None:
+    """A large job holds both main slots; wait for running small jobs to finish.
+
+    New small jobs run as medium while a large job is active (see ``run``), so the
+    small lane only drains: by the small cap at worst. Stale holders are broken
+    exactly like main-pool leases, so a crashed small job cannot hold this up.
+    """
     stale = max(stale, 3 * interval)
+    next_beat = time.monotonic() + interval
+    announced = False
+    probes: dict[Path, Lease] = {}  # stale detection needs the same probe across polls
+    while True:
+        _check_signal()
+        if time.monotonic() >= next_beat:
+            hb.beat()
+            next_beat = time.monotonic() + interval
+        held = [probes.setdefault(lease.path, lease) for lease in _small_leases(base, stale)
+                if lease.path.exists()]
+        if not held:
+            return
+        if not announced:
+            print(f"heavy_run: large job waiting for {len(held)} running small-lane job(s) "
+                  "to finish", file=sys.stderr, flush=True)
+            announced = True
+        for lease in held:
+            lease.probe_stale()
+        time.sleep(min(interval, 0.1))
+
+
+def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat) -> bool:
+    """Take a small-lane slot; False (holding nothing) when a large job became active."""
+    stale = max(stale, 3 * interval)
+    main = base
     base += ".small"
     leases = [Lease(Path(f"{base}.lease{number if number > 1 else ''}").absolute(), stale)
               for number in range(1, slots + 1)]
@@ -585,11 +636,21 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     _hold(tfd, "small", "ticket", interval)
     _report("queued")
     next_beat = time.monotonic() + interval
+    def drop(path: Path) -> None:
+        fd = hb.held.pop(path)
+        try:
+            _release(path, fd)
+        finally:
+            os.close(fd)
+
     while True:
         _check_signal()
         if time.monotonic() >= next_beat:
             hb.beat()
             next_beat = time.monotonic() + interval
+        if _large_active(main, stale):
+            drop(ticket)
+            return False
         if queue.at_head(ticket):
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
@@ -597,11 +658,13 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
                     continue
                 hb.held[lease.path] = fd
                 _hold(fd, "small", f"slot{number}", interval)
-                try:
-                    _release(ticket, hb.held.pop(ticket))
-                finally:
-                    os.close(tfd)
-                return
+                drop(ticket)
+                # Re-check after taking the slot: a large job that arrived meanwhile
+                # either sees this slot and waits for it, or is seen here.
+                if _large_active(main, stale):
+                    drop(lease.path)
+                    return False
+                return True
         time.sleep(min(interval, 0.1))
 
 
@@ -736,10 +799,12 @@ def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> Non
 
 
 def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
-                    cap_killed: bool, command: list[str]) -> None:
+                    cap_killed: bool, command: list[str], promoted: bool = False) -> None:
     path = base + ".metrics"
     record = {"time": time.time(), "tier": tier, "wait_s": wait_s,
               "run_s": run_s, "cap_killed": cap_killed}
+    if promoted:
+        record["promoted_from"] = "small"
     # Display-only attribution so a slow or cap-killed job can be traced to its owner.
     for key, value in (("label", _owner_label()), ("cmd", _command_summary(command))):
         if value is not None:
@@ -778,7 +843,7 @@ def _relay_run(command: list[str]) -> int:
         connection.connect(os.environ["WORKLINK_LEASE_SOCKET"])
         connection.sendall((json.dumps({
             "auth": os.environ["WORKLINK_LEASE_AUTH"],
-            "tier": os.environ.get("MIMIR_HEAVY_TIER", "large") or "large",
+            "tier": os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium",
         }) + "\n").encode())
         with connection.makefile("rb") as source:
             if source.readline(64) != b"acquired\n":
@@ -811,7 +876,7 @@ def _relay_run(command: list[str]) -> int:
 
 
 def run(command: list[str]) -> int:
-    tier = os.environ.get("MIMIR_HEAVY_TIER", "large") or "large"
+    tier = os.environ.get("MIMIR_HEAVY_TIER", "medium") or "medium"
     small = tier == "small"
     if os.environ.get("WORKLINK_LEASE_SOCKET"):
         if small:
@@ -848,13 +913,20 @@ def run(command: list[str]) -> int:
     queued = time.monotonic()
     acquired = started = None
     cap_killed = False
+    promoted = False
     cgroup = None
     try:
         if base or not small:
-            if small:
-                _acquire_small(base, slots, stale, interval, hb)
-            else:
+            if small and not _acquire_small(base, slots, stale, interval, hb):
+                # A large job holds the machine: wait for it in the main queue as
+                # medium, uncapped, instead of running beside it (Jason, 2026-12-15).
+                print("heavy_run: a large job holds the machine; this small-lane job "
+                      "queues as medium and runs after it", file=sys.stderr, flush=True)
+                tier, small, promoted = "medium", False, True
+            if not small:
                 _acquire(base, tier, stale, interval, hb)
+            if tier == "large":
+                _drain_small(base, stale, interval, hb)
             acquired = time.monotonic()
             _report("acquired")
         _check_signal()
@@ -915,7 +987,7 @@ def run(command: list[str]) -> int:
         if base:
             wait_s = (acquired if acquired is not None else finished) - queued
             run_s = finished - started if child is not None else None
-            _append_metrics(base, tier, wait_s, run_s, cap_killed, command)
+            _append_metrics(base, tier, wait_s, run_s, cap_killed, command, promoted)
         if cap_killed:
             print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
                   "a killed cargo/nextest run may leave the target dir inconsistent: "

@@ -386,7 +386,7 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_POLLER_ENV_ALLOWLIST` | csv-list | `""` | Extra env-var names (beyond the builtin allowlist) forwarded into poller subprocess environments; does not bypass secret-name or `MIMIR_` denies. |
 | `MIMIR_HEAVY_LOCK_FILE` | path | unset (no lease) | Shared heavy-run lease path, implicitly forwarded to pollers so detached Worklink runs retain it. Worklink requires a normalized absolute path outside `/home/mimir`; malformed settings fail closed before worker/gate/session environment construction. Empty disables the lease. |
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
-| `MIMIR_HEAVY_TIER` | enum | unset (`large`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
+| `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `1` | Number of small-lane slots. Use the same positive value on every participant sharing the lease. |
 | `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
@@ -403,14 +403,18 @@ outcome, and taint source domains without logging option values.
 
 - **Small** (`sh scripts/heavy-small.sh`): lint, focused serial pytest, focused
   `cargo nextest` with explicit selectors on a warm target, and mutation-rig runs.
-- **Medium or large** (`sh scripts/heavy_run.sh`): full suites, browser lanes,
-  release builds, cold cargo builds, and measurements. Medium uses one of two
-  main slots; large (the default) uses both. When measuring a quiet machine,
-  arrange for the small lane to be idle as well.
+- **Medium** (`sh scripts/heavy_run.sh`, the default): full suites, browser lanes,
+  release builds and cold cargo builds. Uses one of two main slots.
+- **Large** (`MIMIR_HEAVY_TIER=large`): measurements and anything that needs a
+  quiet machine. Holds both main slots, then waits for running small jobs to
+  finish before its command starts (at worst the small cap). While a large job
+  holds or reserves a main slot, new small jobs do not run beside it: they queue
+  in the main FIFO as medium, uncapped, and run after it (their metrics records
+  carry `promoted_from: "small"`).
 
 Small jobs use `<lock>.small.lease`, `<lock>.small.lease2` (if configured), etc.,
-and the separate FIFO at `<lock>.small.queue/`. They never borrow main slots
-or enter the main queue. Older v1 and v2 helpers ignore these paths. The Worklink
+and the separate FIFO at `<lock>.small.queue/`. Apart from that promotion they
+never borrow main slots or enter the main queue. Older v1 and v2 helpers ignore these paths. The Worklink
 controller-owned relay remains medium/large only; the small lane is for
 standalone invocations such as the operator's mutation rig.
 
