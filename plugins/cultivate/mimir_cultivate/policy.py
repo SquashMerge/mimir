@@ -635,6 +635,13 @@ def issue_repo_scope(
         and bool(fields.get("principal"))
     )
     allowed = _REMEDIATION_ACTIONS if is_remediation else _REVIEW_ACTIONS
+    if is_remediation:
+        from .pr_write_retirement import write_retirement_active
+
+        if write_retirement_active():
+            # Retired: no write-capable PR scope is minted. The turn keeps the
+            # review-only checkout and forge tools; Worklink makes the change.
+            return RepoPRActionScope(allowed_operations=_REVIEW_ACTIONS, **fields)
     # Non-CI remediation keeps its existing body-edit grants regardless of
     # authorship; pr_mark_ready enforces own-PR authorship at the tool boundary.
     if is_remediation and fields.get("event_type") == "pr_ci_failure":

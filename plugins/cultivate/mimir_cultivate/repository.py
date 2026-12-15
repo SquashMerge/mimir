@@ -950,6 +950,11 @@ def _archive_prior_turn_draft(lease: PRCheckoutLease, runner: Runner) -> Path:
     """Write a private, independently recoverable snapshot before destructive Git."""
     import tempfile
 
+    from .pr_write_retirement import write_retirement_active
+
+    if write_retirement_active():
+        raise RuntimeError("PR draft archival is retired with the legacy write path")
+
     home = os.environ.get("MIMIR_HOME", "").strip()
     if not home:
         raise RuntimeError("draft archival requires MIMIR_HOME")
@@ -1340,8 +1345,16 @@ def configured_pr_checkout_lease_root() -> Path:
 def _legacy_pr_admission(scope: RepoPRActionScope, *, continuing: bool = False):
     from .worklink.pr_ownership import hold_legacy_pr_admission
 
+    from .pr_write_retirement import write_retirement_active
+
+    if _review_only_scope(scope):
+        return nullcontext(True)
+    if write_retirement_active():
+        from .worklink.pr_ownership import PRControlError
+
+        raise PRControlError("PR write leases are retired; Worklink remediates this PR")
     home = os.environ.get("MIMIR_HOME", "").strip()
-    if not home or _review_only_scope(scope):
+    if not home:
         return nullcontext(True)
     return hold_legacy_pr_admission(
         Path(home), scope.canonical_repo, scope.pr_number,
@@ -1369,6 +1382,12 @@ def _hold_cached_pr_admission(scope: RepoPRActionScope, lease: PRCheckoutLease) 
             raise RuntimeError("a review checkout cannot reuse a legacy write lease")
         yield
         return
+    from .pr_write_retirement import legacy_epoch_started
+
+    started = legacy_epoch_started()
+    if started is not None and lease.created_at.timestamp() < started:
+        # A lease from before a rollback's fresh epoch is never revived.
+        raise LeaseAttestationRefusal("checkout_state_mismatch", existing=True)
     with _legacy_pr_admission(scope, continuing=True):
         root = lease.lease_root
         def verify() -> None:
@@ -2243,6 +2262,10 @@ def _preserve_checkout_head(
     lease: PRCheckoutLease, head: str, runner: Runner, *, incremental: bool = False,
 ) -> Path:
     """Preserve local history; divergent recovery can reuse origin prerequisites."""
+    from .pr_write_retirement import write_retirement_active
+
+    if write_retirement_active():
+        raise RuntimeError("PR recovery bundles are retired with the legacy write path")
     recovery_root = lease.lease_root / _RECOVERY_DIRECTORY
     if recovery_root.is_symlink():
         raise RuntimeError("PR checkout lease recovery directory may not be a symlink")
@@ -5684,7 +5707,16 @@ class RepoGitTools:
             action in {RepoPRAction.WRITE, RepoPRAction.COMMIT, RepoPRAction.PUSH, RepoPRAction.TEST}
             for action in actions
         )):
+            from .pr_write_retirement import write_retirement_active
             from .worklink.pr_ownership import PRControlError, remediation_ownership_refusal
+
+            # A cached or replayed write scope minted before cutover is fenced
+            # at use: typed writes and the write-lease repo_test/repo_exec branch.
+            if write_retirement_active():
+                raise GitRefusal(
+                    "pr_write_retired", "PR write tools are retired; Worklink remediates this PR",
+                    execution_started=False,
+                )
 
             refusal = remediation_ownership_refusal(self._scope.canonical_repo, self._scope.pr_number)
             if refusal is not None:

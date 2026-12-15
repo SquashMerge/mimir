@@ -393,6 +393,14 @@ def _retained_checkout_operation(
 
 
 class CultivateProvider:
+    def startup_preflight(self, bundle: object) -> None:
+        """Pre-ingress: refuse before any producer if PR write retirement is inconsistent."""
+        from .pr_write_retirement import startup_check
+
+        home = getattr(getattr(bundle, "config", None), "home", None) or os.environ.get("MIMIR_HOME", "").strip()
+        if home:
+            startup_check(Path(home))
+
     def register(self, registrar: PolicyRegistrar) -> None:
         from .policy import (
             CultivateState, register_action_protocol, register_tools, validate_scoped_pr_action,

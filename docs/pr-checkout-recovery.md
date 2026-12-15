@@ -30,6 +30,18 @@ Review it with `mimir cultivate pr-lease recovery list`; restore reviewed work
 explicitly or rebuild the repair on the live base. Unverified exports remain
 root-operator-only. The live-base binding is not relaxed.
 
+## Retirement (`MIMIR_PR_WRITE_RETIREMENT`)
+
+When PR writes are retired, this machinery is no longer used. No new write lease, recovery bundle, draft archive or wake is created, and pending wakes are not sent.
+
+Before starting retired, run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer holds the lease root. It then moves each lease, bundle (with its manifest and pending wake) and draft archive under `<lease root>/.retired/<epoch>/`:
+- leases become a verified bundle plus a tar archive;
+- one operator notice is logged per PR.
+
+Clean but unpublished candidates are preserved, not adopted into Worklink orders. Rebuild that work from fresh feedback. `mimir cultivate pr-retirement list` shows the inventory without changing it.
+
+`mimir cultivate pr-retirement rollback`, run with the flag unset, restores this path in a fresh epoch. Artifacts and leases from earlier epochs are never revived.
+
 ## Wake after reclamation
 
 Expiry and immediate base-change reclamation record a pending wake in the

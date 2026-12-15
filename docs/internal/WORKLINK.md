@@ -1166,6 +1166,47 @@ the autonomous refusal is the `allow_autonomous_local_subprocess: true` opt-in.
   lives in Cultivate's executor ahead of the claim, so no model-facing caller can bypass
   it.
 
+## 6.6 PR remediation and write retirement (#2379)
+
+PR remediation runs as an ordinary Worklink builder job; the github-poller only triages with a review-only checkout.
+
+**Admission and dispatch.**
+- An authenticated `worklink_run` decision admits a bounded `pr_remediation` order to the protected PR ledger (`<home>/.mimir/cultivate/pr-control`), or attaches it there.
+- The admitted order carries the reviewed head, the untrusted review and CI evidence, and the configured suites.
+- CI evidence passes one proof gate (`forge.observe_remediation_ci`):
+  - Actions jobs are identified by every run attempt's own job inventory;
+  - cancellation is read per attempt;
+  - checks from other GitHub Apps keep only their review-status role.
+
+**Drain** (`worklink/pr_publish.py`). The ready-queue poller kicks `mimir worklink pr-drain` while the ledger holds a non-terminal PR owner. One drain:
+1. recovers dead owners from protected state only;
+2. observes parked CI without holding a slot;
+3. arms one owner through the shared arbiter and cap.
+
+**One generation:**
+- builds in a fresh exact checkout;
+- captures the candidate into a controller-owned bare mirror;
+- merges a moved head only with ancestry plus authenticated, trusted push activity. A conflict goes to a second builder generation;
+- runs one combined gate command (a heavy-run lease per leg) on a fresh allocation of the exact candidate;
+- records the CAS intent and publishes with a full-ref conditional update;
+- posts one idempotent comment;
+- parks for hosted CI on that exact SHA, which is trusted only with the recorded attestation.
+
+Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
+
+**Retirement.**
+- **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
+- **Migration:** run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer is live, then preserves every lease, recovery bundle, pending wake and draft archive under `<lease root>/.retired/<epoch>` as a verified bundle plus an archive.
+- **The marker:** it lives in protected pr-control storage and binds the lease root and `<home>/state/pr-lease-drafts` by path, device and inode.
+- **Startup** refuses before any producer when the flag and marker disagree or a root is unset, missing, different or recreated.
+- **When retired, these are fenced:**
+  - scope issuance (remediation scopes become review scopes);
+  - the typed write tools, and `repo_test`/`repo_exec` on a write scope;
+  - legacy write admission and cached write leases;
+  - bundle and draft retention, and the wake sink.
+- **Still usable when retired:** review checkout, disposable review execution, the forge tools, factory retention and the Worklink path.
+- **Rollback:** `mimir cultivate pr-retirement rollback` (flag unset) restores legacy writes in a fresh epoch. Leases from earlier epochs stay refused, and every later `migrate` mints a new epoch. `mimir cultivate pr-retirement list` is read-only.
+
 ## 7. Operator runbook
 
 Slice 1 is intentionally operator-invoked. The executor is deterministic

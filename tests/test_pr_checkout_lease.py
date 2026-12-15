@@ -4706,3 +4706,348 @@ def test_github_activity_write_grant_is_exactly_active_lease_path(
     assert allowed(sibling / "change.py") is False
     lease.revoke()
     assert allowed(lease_path / "change.py") is False
+
+
+# -- pr-retirement: the legacy PR write path behind MIMIR_PR_WRITE_RETIREMENT -----------------------------
+
+
+@pytest.fixture
+def retirement_env(tmp_path, monkeypatch):
+    from mimir_cultivate import pr_write_retirement as retirement
+
+    home = tmp_path / "home"
+    home.mkdir()
+    leases = tmp_path / "leases"
+    leases.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(leases))
+    monkeypatch.delenv(retirement.FLAG, raising=False)
+
+    def flag(value):
+        if value is None:
+            monkeypatch.delenv(retirement.FLAG, raising=False)
+        else:
+            monkeypatch.setenv(retirement.FLAG, value)
+
+    return SimpleNamespace(home=home, leases=leases, flag=flag, module=retirement, tmp=tmp_path)
+
+
+def _legacy_lease(root, name, *, pr, kind):
+    lease = root / name
+    subprocess.run(["git", "init", "-q", str(lease)], check=True)
+    _git(lease, "config", "user.email", "test@example.com")
+    _git(lease, "config", "user.name", "test")
+    (lease / "file.txt").write_text("work\n", encoding="utf-8")
+    _git(lease, "add", "file.txt")
+    _git(lease, "commit", "-qm", "legacy work")
+    head = _git(lease, "rev-parse", "HEAD")
+    (lease / ".git/mimir-pr-checkout-lease.json").write_text(json.dumps({
+        "canonical_repo": "owner/repo", "pr_number": pr, "destination_ref": f"refs/heads/pr-{pr}",
+        "head_sha": "0" * 40 if kind == "clean_unpublished" else head,
+    }))
+    if kind == "dirty":
+        (lease / "file.txt").write_text("unsaved\n", encoding="utf-8")
+    elif kind == "interrupted":
+        (lease / ".git/MERGE_HEAD").write_text(head + "\n")
+    return lease
+
+
+def _seed_legacy_inventory(env):
+    for pr, kind in ((7, "dirty"), (8, "interrupted"), (9, "clean_unpublished")):
+        _legacy_lease(env.leases, f"lease-{pr}", pr=pr, kind=kind)
+    recovery = env.leases / ".recovery"
+    recovery.mkdir()
+    (recovery / "old.bundle").write_bytes(b"bundle")
+    (recovery / "old.json").write_text(json.dumps({"wake_pending": True, "lease": {
+        "canonical_repo": "owner/repo", "pr_number": 10}}))
+    drafts = env.home / "state" / "pr-lease-drafts"
+    (drafts / "draft-1").mkdir(parents=True)
+    (drafts / "draft-1" / "archive.tar").write_bytes(b"draft")
+
+
+def _tree(*roots):
+    return sorted(str(path) for root in roots if root.exists() for path in root.rglob("*"))
+
+
+def test_pr_write_retirement_flag_soak_and_fail_closed(retirement_env):
+    env = retirement_env
+    retirement = env.module
+    assert not retirement.flag_enabled() and not retirement.write_retirement_active()
+    retirement.startup_check(env.home)  # Soak: nothing is provisioned.
+    assert retirement.read_marker(env.home) is None
+    env.flag("0")
+    assert not retirement.write_retirement_active()
+    env.flag("yes")
+    assert retirement.write_retirement_active()  # An invalid flag fails closed.
+    with pytest.raises(retirement.PRWriteRetirementError, match="must be unset") as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "invalid_flag"
+    env.flag("1")
+    assert retirement.write_retirement_active()
+    # An unreadable protected marker also fails closed.
+    env.flag(None)
+    retirement._write_marker(env.home, {"version": 2})
+    assert retirement.write_retirement_active()
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "marker_invalid"
+
+
+@pytest.mark.parametrize("case", [
+    "flag_without_marker", "marker_without_flag", "rolled_back_with_flag", "unset_root", "missing_root",
+    "different_root", "recreated_root", "retired", "rolled_back",
+])
+def test_pr_write_retirement_startup_refuses_before_producers(retirement_env, monkeypatch, case):
+    import asyncio
+    import shutil
+
+    from mimir.plugins.manager import load_plugins
+
+    env = retirement_env
+    retirement = env.module
+    if case != "flag_without_marker":
+        env.flag("1")
+        retirement.migrate(env.home)
+    if case in {"rolled_back_with_flag", "rolled_back"}:
+        env.flag(None)
+        retirement.rollback(env.home)
+    env.flag(None if case in {"marker_without_flag", "rolled_back"} else "1")
+    if case == "unset_root":
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", "")
+    elif case == "missing_root":
+        shutil.rmtree(env.leases)
+    elif case == "different_root":
+        other = env.tmp / "other-leases"
+        other.mkdir()
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(other))
+    elif case == "recreated_root":
+        shutil.rmtree(env.leases)
+        env.leases.mkdir()
+    expected = {
+        "flag_without_marker": "migration_required", "marker_without_flag": "rollback_required",
+        "rolled_back_with_flag": "migration_required", "unset_root": "root_unset", "missing_root": "root_missing",
+        "different_root": "root_different", "recreated_root": "root_recreated",
+    }.get(case)
+    bundle = SimpleNamespace(config=SimpleNamespace(home=env.home))
+    manager = load_plugins(enable="cultivate")
+    if expected is None:
+        asyncio.run(manager.startup_preflight(bundle))
+        return
+    # The real plugin preflight, which the server runs before any producer.
+    with pytest.raises(RuntimeError, match="startup preflight failed") as failure:
+        asyncio.run(manager.startup_preflight(bundle))
+    assert failure.value.__cause__.code == expected
+
+
+def test_pr_write_retirement_list_is_read_only_and_migrate_preserves(retirement_env):
+    import fcntl
+    import os
+
+    env = retirement_env
+    retirement = env.module
+    _seed_legacy_inventory(env)
+    before = _tree(env.leases, env.home)
+    listed = retirement.inventory(env.home)
+    assert listed["marker"] is None
+    assert sorted(entry["kind"] for entry in listed["entries"]) == [
+        "clean_unpublished", "dirty", "draft_archive", "interrupted", "pending_wake",
+    ]
+    assert _tree(env.leases, env.home) == before
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "flag_required"
+    env.flag("1")
+    fd = os.open(env.leases, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # A live legacy writer holds the root.
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            retirement.migrate(env.home)
+        assert exc.value.code == "live_writer"
+    finally:
+        os.close(fd)
+    assert retirement.read_marker(env.home) is None and _tree(env.leases, env.home) == before
+    from mimir_cultivate import scheduler
+
+    original = scheduler.active_pr_checkout_lease_paths
+    scheduler.active_pr_checkout_lease_paths = lambda: {env.leases / "lease-7"}  # A live turn's lease.
+    try:
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            retirement.migrate(env.home)
+        assert exc.value.code == "live_writer"
+    finally:
+        scheduler.active_pr_checkout_lease_paths = original
+    assert retirement.read_marker(env.home) is None and _tree(env.leases, env.home) == before
+
+    result = retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    assert result["status"] == marker["state"] == "retired" and result["epoch"] == marker["epoch"]
+    assert not [path for path in env.leases.iterdir() if not path.name.startswith(".")]
+    assert not list((env.leases / ".recovery").glob("*"))
+    assert not any((env.home / "state" / "pr-lease-drafts").iterdir())
+    retired = env.leases / ".retired" / marker["epoch"]
+    for pr in (7, 8, 9):
+        bundle = retired / "leases" / f"lease-{pr}.bundle"
+        heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True)
+        assert heads.returncode == 0 and "refs/heads/" in heads.stdout
+        with tarfile.open(retired / "leases" / f"lease-{pr}.tar") as archive:
+            assert f"lease-{pr}/file.txt" in archive.getnames()
+    assert (retired / "recovery" / "old.json").exists() and (retired / "drafts" / "draft-1").is_dir()
+    # Idempotent once retired: the recorded inventory is not rewritten.
+    assert retirement.migrate(env.home)["preserved"] == []
+    assert retirement.read_marker(env.home) == marker
+
+
+def test_pr_write_retirement_fences_legacy_writes_and_keeps_review(tmp_path, retirement_env, monkeypatch):
+    import asyncio
+    from dataclasses import fields as dataclass_fields
+
+    from mimir_cultivate import policy, repository, scheduler
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    env = retirement_env
+    _, write_scope = _repo_and_scope(tmp_path)
+    review_scope = replace(write_scope, allowed_operations=policy._REVIEW_ACTIONS)
+    values = {field.name: getattr(write_scope, field.name) for field in dataclass_fields(write_scope)
+              if field.init and field.name != "allowed_operations"}
+
+    def fenced(state):
+        if state == "retired":
+            env.flag("1")
+        else:
+            env.flag(None)
+        scope = policy.issue_repo_scope(is_remediation=True, **values)
+        outcomes = {"scope": scope.allowed_operations}
+        try:
+            with repository._legacy_pr_admission(write_scope):
+                outcomes["write_admission"] = "allowed"
+        except PRControlError:
+            outcomes["write_admission"] = "refused"
+        with repository._legacy_pr_admission(review_scope):
+            outcomes["review_admission"] = "allowed"
+        for name, scope_value in (("write_tool", write_scope), ("review_tool", review_scope)):
+            # Exercise the action fence itself, without the lease a real call needs.
+            tools = object.__new__(repository.RepoGitTools)
+            tools._retained, tools._scope = False, scope_value
+            try:
+                tools._require("repo_commit" if name == "write_tool" else "repo_test",
+                               *((RepoPRAction.WRITE, RepoPRAction.COMMIT) if name == "write_tool"
+                                 else (RepoPRAction.TEST,)))
+                outcomes[name] = "allowed"
+            except repository.GitRefusal as exc:
+                outcomes[name] = exc.code
+            except Exception as exc:  # Later, unrelated checks may refuse a fixture scope.
+                outcomes[name] = type(exc).__name__
+        lease = SimpleNamespace(lease_root=env.leases, path=env.leases / "x", recovery_id="r")
+        for sink in ("bundle", "draft"):
+            try:
+                if sink == "bundle":
+                    repository._preserve_checkout_head(lease, "a" * 40, lambda *a, **k: None)
+                else:
+                    repository._archive_prior_turn_draft(lease, lambda *a, **k: None)
+                outcomes[sink] = "allowed"
+            except RuntimeError as exc:
+                outcomes[sink] = "retired" if "retired" in str(exc) else "other"
+            except Exception:
+                outcomes[sink] = "other"
+        woken = []
+        monkeypatch.setattr(repository, "pending_pr_checkout_lease_wakes", lambda root: woken.append(root) or [])
+        asyncio.run(scheduler._wake_reclaimed_pr_checkouts(SimpleNamespace(), env.leases))
+        outcomes["wake"] = "drained" if woken else "skipped"
+        return outcomes
+
+    soak = fenced("soak")
+    # Flag-off soak keeps the authorized legacy grants.
+    assert {RepoPRAction.WRITE.value, RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value} <= soak["scope"]
+    assert soak["write_admission"] == soak["review_admission"] == "allowed"
+    assert soak["write_tool"] != "pr_write_retired" and soak["review_tool"] != "pr_write_retired"
+    assert soak["bundle"] != "retired" and soak["draft"] != "retired" and soak["wake"] == "drained"
+
+    env.flag("1")
+    env.module.migrate(env.home)
+    retired = fenced("retired")
+    assert retired["scope"] == policy._REVIEW_ACTIONS
+    assert retired["write_admission"] == "refused" and retired["review_admission"] == "allowed"
+    assert retired["write_tool"] == "pr_write_retired" and retired["review_tool"] != "pr_write_retired"
+    assert retired["bundle"] == retired["draft"] == "retired" and retired["wake"] == "skipped"
+    # A soak-mode process still sees the protected marker and stays fenced.
+    env.flag(None)
+    assert env.module.write_retirement_active()
+
+
+def test_pr_write_retirement_rollback_remint_and_resume(retirement_env):
+    from datetime import UTC, datetime
+
+    from mimir_cultivate import repository
+    from mimir_cultivate.repository import LeaseAttestationRefusal
+
+    env = retirement_env
+    retirement = env.module
+    _seed_legacy_inventory(env)
+    env.flag("1")
+    first = retirement.migrate(env.home)["epoch"]
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.rollback(env.home)
+    assert exc.value.code == "flag_set"
+    env.flag(None)
+    old_lease = SimpleNamespace(created_at=datetime.now(UTC))
+    rolled = retirement.rollback(env.home)
+    marker = retirement.read_marker(env.home)
+    assert marker["state"] == "rolled_back" and rolled["epoch"] != first and marker["previous_epochs"] == [first]
+    assert not retirement.write_retirement_active()
+    retirement.startup_check(env.home)
+    # A legacy lease from before the fresh epoch is never revived.
+    scope = SimpleNamespace(allowed_operations=frozenset({RepoPRAction.WRITE.value}))
+    with pytest.raises(LeaseAttestationRefusal):
+        with repository._hold_cached_pr_admission(scope, old_lease):
+            pass
+    assert (env.leases / ".retired" / first / "leases" / "lease-7.tar").exists()
+    assert not (env.leases / "lease-7").exists()
+
+    env.flag("1")
+    second = retirement.migrate(env.home)["epoch"]
+    marker = retirement.read_marker(env.home)
+    assert second not in {first, rolled["epoch"]}
+    assert marker["previous_epochs"] == [first, rolled["epoch"]] and marker["state"] == "retired"
+    assert (env.leases / ".retired" / first).is_dir()
+
+    # An interrupted migration resumes in its own epoch.
+    env.flag(None)
+    retirement.rollback(env.home)
+    env.flag("1")
+    interrupted = {**retirement.read_marker(env.home), "state": "migrating", "epoch": "resumed-epoch"}
+    retirement._write_marker(env.home, interrupted)
+    with pytest.raises(retirement.PRWriteRetirementError):
+        retirement.startup_check(env.home)
+    env.flag(None)
+    assert retirement.write_retirement_active()  # A migrating marker fences a flag-off process too.
+    env.flag("1")
+    _legacy_lease(env.leases, "lease-11", pr=11, kind="dirty")
+    assert retirement.migrate(env.home)["epoch"] == "resumed-epoch"
+    assert retirement.read_marker(env.home)["state"] == "retired"
+    assert (env.leases / ".retired" / "resumed-epoch" / "leases" / "lease-11.tar").exists()
+
+
+def test_pr_write_retirement_cli_list_is_independent_of_mutation(retirement_env, capsys):
+    import argparse
+
+    from mimir_cultivate import setup
+
+    env = retirement_env
+    _seed_legacy_inventory(env)
+    before = _tree(env.leases, env.home)
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="list")) == 0
+    assert len(json.loads(capsys.readouterr().out)["entries"]) == 5
+    assert _tree(env.leases, env.home) == before
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 1
+    assert "flag_required" in capsys.readouterr().err
+    env.flag("1")
+    import os
+
+    root = os.environ.pop("MIMIR_PR_CHECKOUT_LEASE_ROOT")
+    try:
+        assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 1
+        assert "root_unset" in capsys.readouterr().err
+    finally:
+        os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"] = root
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "retired"
