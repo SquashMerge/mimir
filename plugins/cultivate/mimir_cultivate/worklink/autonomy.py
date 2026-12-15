@@ -53,6 +53,8 @@ from .claims import (
     WORKLINK_CLAIM_OWNER_ENV,
     WORKLINK_EPIC_LABEL,
     _CLAIM_CRITICAL_SECTION,
+    _ChainlinkContentionExhausted,
+    _is_git_contention,
     worklink_lock_claimant,
 )
 from .pr_ownership import (
@@ -702,6 +704,13 @@ def claim_ordinary_issue(
                         intent = {**intent, "stage": "prepared"}
                         files.replace_json(intent_name, intent)
                     raise
+                if effect and _is_git_contention(response):
+                    # Git contention in Chainlink's lock store is a refusal
+                    # with no effect (#313): re-prepare so the bounded
+                    # contention retry, or a clean deferral, can follow.
+                    intent = {**intent, "stage": "prepared"}
+                    files.replace_json(intent_name, intent)
+                    return response
                 if not effect or response.returncode != 0:
                     return response
                 if "already hold" in ((response.stdout or "") + (response.stderr or "")).lower():
@@ -764,15 +773,25 @@ def claim_ordinary_issue(
                 raise ClaimAdmissionUncommitted("tracker admission has no exact recovery proof")
         return result
     except Exception as exc:
+        # claim_issue defers clean pre-reservation contention itself; any
+        # contention exhaustion that escapes came after a tracker effect and is
+        # no clean deferral (#313). Unless an exact rollback settles it, the
+        # original failure escalates as an operator incident, and any journal
+        # stays for recovery. (No journal means no claiming pointer was written.)
+        escalate = isinstance(exc, _ChainlinkContentionExhausted)
         if intent is not None:
             try:
-                if reconcile_ordinary_admission(home, claims, issue_id) == "settled" or intent["stage"] == "prepared":
-                    return ClaimResult(False, reason="protected_admission_deferred")
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-                raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
-            raise ClaimAdmissionUncommitted("claim retained without a durable admission receipt") from exc
-        if getattr(exc, "claim_reserved", False):
-            raise ClaimAdmissionUncommitted("tracker admission is incomplete; claiming pointer retained") from exc
+                settled = (reconcile_ordinary_admission(home, claims, issue_id) == "settled"
+                           or intent["stage"] == "prepared")
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as recovery_exc:
+                if not escalate:
+                    raise ClaimAdmissionUncommitted("claim retained after protected admission failure") from exc
+                _log_best_effort("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(recovery_exc))
+                settled = False
+            if settled:
+                return ClaimResult(False, reason="protected_admission_deferred")
+            if not escalate:
+                raise ClaimAdmissionUncommitted("claim retained without a durable admission receipt") from exc
         raise
 
 

@@ -793,6 +793,68 @@ def test_pr_remediation_shared_fifo_and_failed_claim_and_repair_commit(
     assert not ownership.read_pr_ledger(tmp_path)["issues"]
 
 
+@pytest.mark.parametrize("reply", ["transient-contention", "persistent-contention", "refusal"])
+def test_ordinary_claim_contention_reply_has_no_effect(tmp_path, monkeypatch, shared_issue_claims, reply):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    tracker, _, _, _, _ = shared_issue_claims
+    intent = ownership.pr_control_directory(tmp_path) / "claim-intent-91.json"
+    sends = []
+    contended = {"persistent-contention"}
+
+    def runner(args):
+        if args[1:3] == ["locks", "claim"]:
+            sends.append(args[3])
+            if reply == "refusal":
+                return cp(1, stderr="lock store unavailable")
+            if reply in contended or (reply == "transient-contention" and len(sends) == 1):
+                return cp(128, stderr="fatal: Another git process seems to be running in this repository.")
+        return tracker(args)
+
+    stages = []
+    replace_json = ownership.ProtectedPRFiles.replace_json
+
+    def journal(files, name, payload):
+        if name == intent.name:
+            stages.append(payload["stage"])
+        replace_json(files, name, payload)
+
+    monkeypatch.setattr(ownership.ProtectedPRFiles, "replace_json", journal)
+    claims = ChainlinkClaims(agent_id="controller", runner=runner, home_path=tmp_path,
+                             contention_max_attempts=2, sleeper=lambda _: None)
+
+    def reserve():
+        return autonomy.claim_ordinary_issue(tmp_path, claims, 91, tracker.comments.get(91, []),
+                                             labels=["worklink:ready"], issue_title="leaf", cap=1,
+                                             before_claim=lambda: None)
+
+    if reply == "refusal":
+        # Only Git contention is a refusal with no effect. Any other failed
+        # reply leaves its send unresolved for exact recovery.
+        with pytest.raises(autonomy.ClaimAdmissionUncommitted):
+            reserve()
+        assert len(sends) == 1 and stages == ["prepared", "sent"]
+        assert json.loads(intent.read_text())["stage"] == "sent"
+        return
+    result = reserve()
+    # A contention reply re-prepares the journal, so the bounded retry resends.
+    assert len(sends) == 2 and stages[:4] == ["prepared", "sent", "prepared", "sent"]
+    if reply == "persistent-contention":
+        assert stages == ["prepared", "sent", "prepared", "sent", "prepared"]
+        assert not result.claimed and result.reason == "claim_contention_deferred"
+        assert not intent.exists() and not tracker.locks
+        assert tracker.lifecycle.get(91, {"worklink:ready"}) == {"worklink:ready"}
+        assert claims.attempt_budget(tracker.comments.get(91, [])).charged == 0
+        contended.clear()
+        result = reserve()
+        assert len(sends) == 3
+    assert result.claimed and result.record.attempt == 1
+    assert ownership.claim_lock_identity(claims, 91) is not None
+    assert tracker.lifecycle[91] == {"worklink:in-progress"}
+    assert not intent.exists()
+    assert claims.release_issue(91)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", [
     "unsafe-base", "cancelled", "partial-rollback", "manual-receipt", "acquisition-receipt", "reply-lost",
