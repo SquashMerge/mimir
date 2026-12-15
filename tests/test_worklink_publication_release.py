@@ -28,7 +28,8 @@ def release(tmp_path, monkeypatch):
     monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
     evidence = tmp_path / "state/worklink/evidence/441-1.json"
     evidence.parent.mkdir(parents=True)
-    evidence.write_text(json.dumps({"status": "blocked", "pr_url": PR_URL}))
+    # Release requires terminal evidence that names its own attempt (#2379, 5c1bc0122).
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": "blocked", "pr_url": PR_URL}))
     forge = {
         "number": 214, "html_url": PR_URL, "state": "closed", "merged": False,
         "merged_at": None, "base": {"repo": {"full_name": "example/project"}, "ref": "main"},
@@ -67,7 +68,7 @@ def release(tmp_path, monkeypatch):
 @pytest.mark.parametrize("status", ["blocked", "failed", "completed"])
 def test_release_closed_unmerged_publication_is_audited(tmp_path, release, status):
     invoke, evidence, _, calls, _ = release
-    evidence.write_text(json.dumps({"status": status, "pr_url": PR_URL}))
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": status, "pr_url": PR_URL}))
     original = evidence.read_bytes()
     with pytest.raises(WorklinkError, match="publication already recorded"):
         with _leaf_publication(tmp_path, 441, 2):
@@ -175,6 +176,7 @@ def test_release_publication_requires_audit_and_durable_record(tmp_path, monkeyp
 @pytest.mark.parametrize("payload", [
     {"status": "running", "pr_url": PR_URL}, {}, [], {"status": "blocked"},
     {"status": "blocked", "pr_url": "https://evil.invalid/pull/214"},
+    {"issue": 441, "attempt": 2, "status": "blocked", "pr_url": PR_URL},
 ])
 def test_release_publication_requires_terminal_pr_evidence(tmp_path, release, payload):
     invoke, evidence, _, _, _ = release
