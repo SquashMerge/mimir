@@ -947,8 +947,8 @@ async def test_pr_remediation_runner_admission_retirement(tmp_path, monkeypatch,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", [
     "ledger-committed", "before-launch-pointer", "before-launch-mark", "after-launch-mark", "launch-mark-interrupted",
-    "pre-send-refusal", "launch-reply-lost",
-    "local-validation-refused", "inconclusive-worker-reply",
+    "pre-send-refusal", "launch-reply-lost", "pre-launch-refused", "pre-launch-refused-unrecorded",
+    "pre-launch-refused-finalize-error", "local-validation-refused", "inconclusive-worker-reply",
     "worker-receipt-unverified", "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean",
     "worker-journal-delete-clean", "worker-clean-lock-replaced", "before-worker-pointer", "between-journal-deletes",
     "after-handoff", "terminal-retirement",
@@ -1043,7 +1043,12 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
             # inconclusive without waiting on a real executor.
             return await original_launch(self, spec)
         if boundary == "launch-reply-lost":
-            raise compute.ComputeLaunchError("OpenCode daemon admission unavailable") from OSError("reply lost")
+            # An unclassified launch failure is no proof that nothing started.
+            # (A typed ComputeLaunchError is a pre-launch refusal: an ordinary
+            # failed attempt, covered by the pre-launch-refused boundaries.)
+            raise OSError("reply lost")
+        if boundary.startswith("pre-launch-refused"):
+            raise compute.ComputeLaunchError("OpenCode daemon session admission unavailable")
         return handle
 
     async def wait(*_):
@@ -1077,6 +1082,9 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         recording_worker = name == receipt.name and payload["stage"] == "worker"
         if marking_launch and boundary == "before-launch-mark":
             raise ControllerStopped
+        if (boundary == "pre-launch-refused-unrecorded" and launches and name == receipt.name
+                and payload["stage"] == "reserved"):
+            raise OSError("no-launch proof not recorded")
         if recording_worker and boundary in {"worker-receipt-clean", "worker-receipt-unverified", "worker-clean-lock-replaced"}:
             raise OSError("worker acknowledged, exact receipt not yet written")
         replace_json(files, name, payload)
@@ -1120,7 +1128,17 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
     cleanup_verified = {
         "worker-receipt-clean", "worker-receipt-postwrite-clean", "worker-pointer-clean", "worker-journal-delete-clean",
     }
-    terminal = boundary in cleanup_verified or boundary in {"pre-send-refusal", "local-validation-refused"}
+    terminal = boundary in cleanup_verified or boundary in {
+        "pre-send-refusal", "local-validation-refused", "pre-launch-refused", "pre-launch-refused-finalize-error",
+    }
+    if boundary == "pre-launch-refused-finalize-error":
+        from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
+
+        async def interpret_fails(*_):
+            # A failure after the refusal was settled is an ordinary failure.
+            raise RuntimeError("interpretation failed")
+
+        monkeypatch.setattr(OpenCodeBackend, "interpret", interpret_fails)
     with monkeypatch.context() as patch:
         patch.setattr(ownership.ProtectedPRFiles, "replace_json", write_journal)
         patch.setattr(ownership.ProtectedPRFiles, "remove_json", remove_journal)
@@ -1187,7 +1205,7 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
     assert tracker.locks[key]["claimed_at"] == expected_lock
     assert key not in ownership.read_pr_ledger(tmp_path)["issues"]
     expected_launches = int(boundary in {
-        "launch-reply-lost", "worker-receipt-unverified", "worker-clean-lock-replaced",
+        "launch-reply-lost", "pre-launch-refused-unrecorded", "worker-receipt-unverified", "worker-clean-lock-replaced",
         "before-worker-pointer", "between-journal-deletes", "after-handoff",
     })
     assert len(launches) == expected_launches
@@ -1205,7 +1223,8 @@ async def test_pr_remediation_runner_admission_worker_handoff(tmp_path, monkeypa
         assert claims.attempt_budget(tracker.comments[issue]).charged == 0
         assert ownership.read_pr_ledger(tmp_path)["issues"][key]["sequence"] == sequence
     elif boundary in {
-        "launch-mark-interrupted", "launch-reply-lost", "worker-receipt-unverified", "worker-clean-lock-replaced",
+        "launch-mark-interrupted", "launch-reply-lost", "pre-launch-refused-unrecorded", "worker-receipt-unverified",
+        "worker-clean-lock-replaced",
     }:
         assert json.loads(receipt.read_text())["stage"] == "launching"
         assert (await worker.run(issue, autonomous=True, backend_name="opencode")).reason == "protected_admission_recovery_required"

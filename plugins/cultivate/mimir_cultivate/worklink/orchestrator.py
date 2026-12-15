@@ -46,6 +46,7 @@ from .backends import (
 from .backends.opencode import OpenCodeBackend
 from .backends.registry import BackendRegistry, WorklinkConfig, WorklinkDefaults, WorklinkPublication
 from .compute import (
+    ComputeLaunchError,
     ComputeBackend,
     ComputeResult,
     LaunchHandle,
@@ -1727,6 +1728,14 @@ class WorklinkRunner:
 
                 try:
                     handle = await compute.launch(spec)
+                except ComputeLaunchError as exc:
+                    # A typed refusal before any worker started: settle the
+                    # launching receipt with that no-launch proof, then route
+                    # this as an ordinary failed attempt. If the proof cannot
+                    # be recorded, launch_pending keeps the receipt for recovery.
+                    record_ordinary_launch_quiescence(self.home, claims, record)
+                    launch_pending = False
+                    return ComputeResult(exit_code=-1, stdout="", stderr=str(exc), launch_error=str(exc))
                 except ComputeCleanupError as exc:
                     session_handle, retain_session = exc.handle, True
                     persist_worker(exc.handle, first_launch=True)
