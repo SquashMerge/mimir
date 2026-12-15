@@ -149,7 +149,9 @@ def test_publication_fails_closed_on_existing_intent(tmp_path: Path) -> None:
     intent = tmp_path / f"state/worklink/publications/{ISSUE}.json"
     intent.parent.mkdir(parents=True)
     intent.write_text("{}")
-    with pytest.raises(FileExistsError):
+    # #2379 (b02414ba5) refuses an existing marker before reading evidence or
+    # preparing an intent, instead of failing at the exclusive link.
+    with pytest.raises(orchestrator.WorklinkError, match="unreconciled ordinary publication marker"):
         with orchestrator._leaf_publication(tmp_path, ISSUE, 2):
             pytest.fail("existing intent was overwritten")
     assert intent.read_text() == "{}"

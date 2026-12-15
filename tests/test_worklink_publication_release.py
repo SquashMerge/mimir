@@ -218,7 +218,8 @@ def test_release_publication_retained_intent_is_unchanged(tmp_path, release):
     original = path.read_bytes()
     assert invoke() == 0
     assert path.read_bytes() == original
-    with pytest.raises(FileExistsError):
+    # #2379 (b02414ba5) refuses an existing marker before preparing an intent.
+    with pytest.raises(WorklinkError, match="unreconciled ordinary publication marker"):
         with _leaf_publication(tmp_path, 441, 2):
             pass
 
