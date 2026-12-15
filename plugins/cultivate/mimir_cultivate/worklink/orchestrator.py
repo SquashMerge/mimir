@@ -3788,8 +3788,11 @@ class WorklinkRunner:
 
     def _recover_leaf_admission(self, issue_id: int, *, reattaching: bool = False) -> WorklinkRunResult | None:
         runner = self.runner or _runner_for_home(self.home, self.chainlink_bin)
-        claims = ChainlinkClaims(chainlink_bin=self.chainlink_bin, agent_id=self.agent_id,
-                                runner=_list_runner(runner), home_path=self.home)
+        claims = ChainlinkClaims(
+            chainlink_bin=self.chainlink_bin, agent_id=self.agent_id,
+            runner=_list_runner(runner), home_path=self.home,
+            max_attempts=WorklinkConfig.load(self.home / "worklink.yaml").defaults.max_claim_attempts,
+        )
         try:
             outcome = reconcile_ordinary_admission(self.home, claims, issue_id)
             if outcome == "settled":
@@ -3824,6 +3827,8 @@ class WorklinkRunner:
                 claims = ChainlinkClaims(
                     chainlink_bin=self.chainlink_bin, agent_id=claim.agent_id,
                     runner=_list_runner(runner), home_path=self.home, event_logger=_log_event,
+                    # transition_issue decides exhaustion (blocked vs ready) from this budget.
+                    max_attempts=WorklinkConfig.load(self.home / "worklink.yaml").defaults.max_claim_attempts,
                 )
                 if ((state.issue_id, state.attempt, original.issue, original.attempt, claim.issue_id, claim.attempt)
                         != (issue_id, attempt, issue_id, attempt, issue_id, attempt)
