@@ -868,7 +868,9 @@ jobs:
       MIMIR_HEAVY_LOCK_FILE: /Users/Shared/mimir-heavy-locks/heavy.lock
       MIMIR_HEAVY_TIER: medium
       MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
-      PYTEST_XDIST_AUTO_NUM_WORKERS: "6"
+      # 4 (2026-12-15, Jason): up to three medium lease holders share the 18 cores, and
+      # timing-sensitive tests failed at 6 workers per job under that contention.
+      PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
       # Display-only: lets operators see which project/job holds or waits for the lease.
       MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }} py${{ matrix.python-version }} #${{ github.run_number }}"
       # Several self-hosted runners on one host run this matrix concurrently, so each

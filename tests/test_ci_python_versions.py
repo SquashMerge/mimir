@@ -196,7 +196,8 @@ def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> No
     env = job["env"]
     assert env["MIMIR_HEAVY_LOCK_FILE"] == "/Users/Shared/mimir-heavy-locks/heavy.lock"
     assert env["MIMIR_HEAVY_TIER"] == "medium"
-    assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 8
+    # Three medium holders x 4 workers fit the shared 18-core host with headroom.
+    assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 4
     suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
     assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
     # Concurrent matrix jobs on one host: each has its own evidence/basetemp root and
