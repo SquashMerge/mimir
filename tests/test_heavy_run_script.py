@@ -1721,6 +1721,54 @@ def test_small_parallelism_limits_and_serial_pytest_config(tmp_path: Path) -> No
     assert result.returncode == 0 and "1 passed" in result.stdout, result
 
 
+_PRINT_CARGO_JOBS = "import os; print(os.environ.get('CARGO_BUILD_JOBS', '<unset>'))"
+
+
+@pytest.mark.parametrize("requested, configured, expected", [
+    (None, None, "8"),        # cargo's own default is one rustc per CPU
+    ("32", None, "8"),        # higher is clamped
+    ("4", None, "4"),         # a caller's lower value is kept
+    ("-1", None, "8"),        # negative means "CPUs minus N": clamped
+    ("default", None, "8"),   # non-numeric: clamped
+    (None, "6", "6"),         # the cap is configurable
+    ("8", "6", "6"),
+])
+def test_medium_caps_cargo_build_jobs(tmp_path: Path, monkeypatch, requested: str | None,
+                                      configured: str | None, expected: str) -> None:
+    """Two uncapped cargo builds in the two main slots push the shared host into swap."""
+    monkeypatch.delenv("CARGO_BUILD_JOBS", raising=False)  # e.g. set by an enclosing small lane
+    extra = {"MIMIR_HEAVY_TIER": "medium"}
+    if requested is not None:
+        extra["CARGO_BUILD_JOBS"] = requested
+    if configured is not None:
+        extra["MIMIR_HEAVY_MEDIUM_CARGO_JOBS"] = configured
+    result = _run(tmp_path, sys.executable, "-c", _PRINT_CARGO_JOBS, **extra)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("requested", [None, "32"])
+def test_large_does_not_cap_cargo_build_jobs(tmp_path: Path, monkeypatch,
+                                             requested: str | None) -> None:
+    """A large job holds every main slot and needs the whole machine."""
+    monkeypatch.delenv("CARGO_BUILD_JOBS", raising=False)
+    extra = {"MIMIR_HEAVY_TIER": "large"}
+    if requested is not None:
+        extra["CARGO_BUILD_JOBS"] = requested
+    result = _run(tmp_path, sys.executable, "-c", _PRINT_CARGO_JOBS, **extra)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == (requested or "<unset>")
+
+
+@pytest.mark.parametrize("value", ["0", "257", "eight"])
+def test_invalid_medium_cargo_jobs_fails_closed(tmp_path: Path, value: str) -> None:
+    result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')",
+                  MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MEDIUM_CARGO_JOBS=value)
+    assert result.returncode != 0 and "MIMIR_HEAVY_MEDIUM_CARGO_JOBS" in result.stderr
+    assert result.stdout == ""
+    assert not _lease(tmp_path).exists() and not _slot(tmp_path, "queue").exists()
+
+
 def test_small_non_pytest_job_can_run_with_ambient_xdist_defaults(tmp_path: Path) -> None:
     result = _run(tmp_path, sys.executable, "-c", "import os; print(os.environ['PYTEST_ADDOPTS'])",
                   script=SMALL_SCRIPT, PYTEST_ADDOPTS="-n auto")
@@ -2116,6 +2164,18 @@ def _slot_owner_pid(tmp_path: Path, name: str) -> int:
     return json.loads((_slot(tmp_path, name) / "owner").read_text())["pid"]
 
 
+def _published_tier(directory: Path) -> str | None:
+    """The holder's tier once its owner record is published.
+
+    The helper creates a slot directory before it renames the owner record in,
+    so a poll between the two must read "not yet" rather than raise.
+    """
+    try:
+        return json.loads((directory / "owner").read_text())["tier"]
+    except FileNotFoundError:
+        return None
+
+
 def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
     jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
             for i in range(4)]
@@ -2144,8 +2204,7 @@ def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Pa
             release.touch()
             assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     # The large job now holds slots 1 and 2 but must wait for slot 3 to drain.
-    _wait(lambda: _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
-          and json.loads((_lease(tmp_path) / "owner").read_text())["tier"] == "large")
+    _wait(lambda: _slot(tmp_path, "lease2").is_dir() and _published_tier(_lease(tmp_path)) == "large")
     time.sleep(0.5)
     assert not large_in.exists(), "a 2-slot large job started beside a slot-3 medium"
     in_slot3[0][2].touch()
@@ -2203,8 +2262,7 @@ def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
     _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
                                           MIMIR_HEAVY_MAIN_SLOTS="3")
-    _wait(lambda: (_slot(tmp_path, "lease3") / "owner").exists()
-          and json.loads((_slot(tmp_path, "lease3") / "owner").read_text())["tier"] == "large")
+    _wait(lambda: _published_tier(_slot(tmp_path, "lease3")) == "large")
     late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
     _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
     for child, _, release in mediums:

@@ -820,6 +820,37 @@ def _uses_xdist(args: list[str]) -> bool:
                for arg, value in zip(args, args[1:] + [""]))
 
 
+def _medium_cargo_jobs() -> int:
+    raw = os.environ.get("MIMIR_HEAVY_MEDIUM_CARGO_JOBS", "8") or "8"
+    try:
+        cap = int(raw)
+    except ValueError:
+        raise ValueError("MIMIR_HEAVY_MEDIUM_CARGO_JOBS must be an integer from 1 to 256") from None
+    if not 1 <= cap <= 256:
+        raise ValueError("MIMIR_HEAVY_MEDIUM_CARGO_JOBS must be an integer from 1 to 256")
+    return cap
+
+
+def _medium_environment() -> dict[str, str]:
+    """Cap cargo's compile parallelism for a medium job.
+
+    A medium job shares the host with the other main slot and the small lane. Cargo
+    defaults to one rustc per CPU and each rustc can hold several GB, so two uncapped
+    builds push the host into swap and stall interactive work. A caller's own lower
+    ``CARGO_BUILD_JOBS`` is kept; unset, higher, negative (CPUs minus N) or non-numeric
+    values become the cap. An explicit ``-j`` on the command line still wins, and large
+    jobs, which hold every main slot, are not capped.
+    """
+    cap = _medium_cargo_jobs()
+    env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
+    try:
+        requested = int(env.get("CARGO_BUILD_JOBS", ""))
+    except ValueError:
+        requested = 0
+    env["CARGO_BUILD_JOBS"] = str(requested if 0 < requested < cap else cap)
+    return env
+
+
 def _small_environment(command: list[str]) -> dict[str, str]:
     addopts = os.environ.get("PYTEST_ADDOPTS", "")
     inherited_xdist = _uses_xdist(shlex.split(addopts))
@@ -1034,6 +1065,8 @@ def run(command: list[str]) -> int:
         if slots < 1:
             raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
         env = _small_environment(command)
+    elif tier == "medium":
+        env = _medium_environment()
     elif tier in TIERS:
         env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
     else:
