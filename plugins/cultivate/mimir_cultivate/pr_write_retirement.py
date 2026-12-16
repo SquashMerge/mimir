@@ -13,22 +13,14 @@
   regular file (``root_untrusted``). Tokens, not inodes, identify a root, so
   host-mount inode renumbering does not refuse startup. Startup never mutates
   the inventory and never mints a token.
-* Migration rule for a marker written before identity tokens, whose roots are
-  recorded by path, device and inode only:
-  - startup and ``rollback`` accept such a root only while its path, device
-    and inode still match exactly, and never mint its token;
-  - otherwise they refuse with ``root_unproven``, and the operator remedy is
-    ``mimir cultivate pr-retirement migrate``;
-  - ``migrate`` is the only operation that mints a token. Where the recorded
-    identity still matches exactly, it records the root by token in place and
-    otherwise proceeds as usual (a retired marker keeps its state and epoch).
-    Where it does not, the root cannot be proven to be the recorded one and
-    is never adopted in place: ``migrate`` treats the marker as rolled back,
-    preserving the whole current inventory in a fresh epoch bound by token,
-    with the old epoch added to ``previous_epochs``.
-  A root already recorded by token keeps its record. When ``migrate`` binds a
-  root, it reuses a controller-private token already there, such as one left
-  by an interrupted run, and mints one only where none exists.
+* Every recorded root carries a token. A root record without one is invalid
+  (``marker_invalid``): startup, ``rollback`` and ``migrate`` refuse it and
+  never adopt it. PR write retirement never shipped without tokens, so no
+  marker from before them exists to accept.
+* ``migrate`` is the only operation that mints a token. A root already
+  recorded by token keeps its record. When ``migrate`` binds a root for a new
+  marker, it reuses a controller-private token already there, such as one
+  left by an interrupted run, and mints one only where none exists.
 * ``migrate`` (resumable) preserves every legacy write artifact as a verified
   bundle plus archive under ``<lease root>/.retired/<epoch>``; ``rollback``
   restores legacy writes in a fresh epoch. Each migration mints a new epoch,
@@ -225,23 +217,12 @@ def _check_root(observed: Path, recorded: Any) -> None:
         raise PRWriteRetirementError("marker_invalid", "the PR write retirement marker is invalid")
     if str(observed) != recorded["path"]:
         raise PRWriteRetirementError("root_different", f"inventory root {observed} is not the recorded root")
+    # Every recorded root carries a token; a record without one is never adopted.
+    expected = recorded.get("token")
+    if not isinstance(expected, str) or _TOKEN.fullmatch(expected) is None:
+        raise PRWriteRetirementError("marker_invalid", "the PR write retirement marker is invalid")
     fd = _open_root(observed)
     try:
-        if "token" not in recorded:
-            # A marker from before identity tokens: its inode identity proves
-            # the root only while it still matches exactly.
-            value = os.fstat(fd)
-            if recorded != {"path": str(observed), "device": value.st_dev, "inode": value.st_ino}:
-                raise PRWriteRetirementError(
-                    "root_unproven",
-                    f"inventory root {observed} no longer has the device and inode recorded before identity "
-                    f"tokens, so it cannot be proven to be the recorded root; run `mimir cultivate "
-                    f"pr-retirement migrate` with {FLAG}=1 to preserve its inventory in a fresh epoch",
-                )
-            return
-        expected = recorded["token"]
-        if not isinstance(expected, str) or _TOKEN.fullmatch(expected) is None:
-            raise PRWriteRetirementError("marker_invalid", "the PR write retirement marker is invalid")
         token = _read_root_token(fd, observed)
         if token is None:
             raise PRWriteRetirementError(
@@ -259,18 +240,8 @@ def _check_roots(home: Path, marker: dict[str, Any]) -> None:
     root = lease_root()
     if root is None:
         raise PRWriteRetirementError("root_unset", f"{_LEASE_ROOT_ENV} is unset but PR write retirement is recorded")
-    # ``root_unproven`` has an operator remedy, so report it only when no
-    # other root check refuses.
-    unproven: PRWriteRetirementError | None = None
     for observed, key in ((root, "lease_root"), (draft_root(home), "draft_root")):
-        try:
-            _check_root(observed, marker.get(key))
-        except PRWriteRetirementError as exc:
-            if exc.code != "root_unproven":
-                raise
-            unproven = unproven or exc
-    if unproven is not None:
-        raise unproven
+        _check_root(observed, marker.get(key))
 
 
 def startup_check(home: Path) -> None:
@@ -417,19 +388,12 @@ def migrate(home: Path) -> dict[str, Any]:
     # Drain first: a live legacy writer refuses before any state is written.
     with _drained_root(root):
         marker = read_marker(home)
-        unproven = False
         if marker is not None:
-            try:
-                _check_roots(home, marker)
-            except PRWriteRetirementError as exc:
-                if exc.code != "root_unproven":
-                    raise
-                # Never adopt an unproven pre-token root in place.
-                unproven = True
-        # A checked tokened root keeps its record; every other root is bound by token now.
-        roots = {key: marker[key] if marker is not None and "token" in marker[key] else _bind_root(path)
-                 for key, path in (("lease_root", root), ("draft_root", drafts))}
-        if marker is None or unproven or marker["state"] == "rolled_back":
+            _check_roots(home, marker)
+        if marker is None or marker["state"] == "rolled_back":
+            # A checked root keeps its record; a new marker binds each root by token.
+            roots = {key: _bind_root(path) if marker is None else marker[key]
+                     for key, path in (("lease_root", root), ("draft_root", drafts))}
             # Every migration mints a new epoch; earlier ones stay recorded.
             previous = [] if marker is None else [*marker["previous_epochs"], marker["epoch"]]
             marker = {
@@ -437,14 +401,8 @@ def migrate(home: Path) -> dict[str, Any]:
                 **roots, "epoch_started_at": time.time(), "created_at": datetime.now(UTC).isoformat(),
             }
             _write_marker(home, marker)
-        else:
-            # A proven pre-token root is recorded by token in place.
-            bound = {**marker, **roots}
-            if bound != marker:
-                marker = bound
-                _write_marker(home, marker)
-            if marker["state"] == "retired":
-                return {"status": "retired", "epoch": marker["epoch"], "preserved": []}
+        elif marker["state"] == "retired":
+            return {"status": "retired", "epoch": marker["epoch"], "preserved": []}
         destination = root / _RETIRED / marker["epoch"]
         snapshot = inventory(home)["entries"]
         for entry in snapshot:
