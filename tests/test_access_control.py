@@ -6466,12 +6466,14 @@ def _write_auth(*, admin: bool = False) -> AuthContext:
     )
 
 
-def _trusted_operator_write_auth(*, admin: bool = False) -> AuthContext:
+def _trusted_operator_write_auth(
+    *, admin: bool = False, bridge_instance: str = "slack",
+) -> AuthContext:
     source = SourceLabel(
         principal="alice",
         domain="channel",
         resource_id="slack-C1",
-        bridge_instance="slack",
+        bridge_instance=bridge_instance,
         sensitivity="private",
         authorized_principals=frozenset({"alice"}),
         integrity=Integrity.TRUSTED,
@@ -6486,7 +6488,7 @@ def _trusted_operator_write_auth(*, admin: bool = False) -> AuthContext:
         _write_auth(admin=admin),
         domain="channel",
         resource_id="slack-C1",
-        bridge_instance="slack",
+        bridge_instance=bridge_instance,
         ifc_labels=labels,
     )
 
@@ -12415,15 +12417,315 @@ def test_python_extends_existing_complete_hands_result_policy() -> None:
     )
 
 
+@pytest.fixture
+def slack_review_request(tmp_path):
+    from mimir.agent import _initialize_ifc_labels
+
+    resolver = _resolver(tmp_path, """
+        people:
+          - canonical: owner
+            aliases: [slack-U1]
+            access: {roles: [admin]}
+          - canonical: maintainer
+            aliases: [slack-U2, discord-U2]
+            access: {roles: [admin]}
+          - canonical: member
+            aliases: [slack-U3]
+            access: {roles: [user]}
+    """)
+
+    def request(author="slack-U2", *, enforce=True, source="slack", interactive=True):
+        event = AgentEvent(
+            trigger="user_message", source=source, author=author.replace("slack-", f"{source}-"),
+            channel_id=f"{source}-C1",
+            source_id="1734341700.001000", content="Review o/r#42",
+            extra={"channel_visibility": "public", "bridge_instance": f"{source}:workspace-1"},
+        )
+        labels = _initialize_ifc_labels(event, resolver=resolver)
+        return replace(
+            create_auth_context(event, resolver, enforce=enforce, ifc_labels=labels),
+            interactivity=(
+                TurnInteractivity.INTERACTIVE if interactive else TurnInteractivity.NON_INTERACTIVE
+            ),
+        )
+
+    return request
+
+
+@pytest.fixture
+def slack_review_scope(tmp_path, monkeypatch, selected_repository_policy):
+    root, _, _ = _github_scope_test_setup(tmp_path, monkeypatch)
+    subprocess.run([
+        "git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-q", "--allow-empty", "-m", "Review head",
+    ], check=True)
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    scope = access_control.create_server_discovered_review_scope("o/r", NormalizedPullRequestSnapshot(
+        repo="o/r", state="open", number=42, author="collaborator",
+        head_repo="o/r", head_remote="origin", head_ref="fix", head_sha=head,
+        base_ref="main", base_sha=head,
+    ), pr_author_is_trusted=True)
+    assert scope is not None and scope.allowed_operations == _REVIEW_ACTIONS
+    return scope
+
+
+def _register_slack_review_scope(auth, scope):
+    state = auth.server_discovered_pr_states.remember(RepoReviewState(scope))
+    access_control.register_server_discovered_review_grant(auth, state)
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("author", ["slack-U1", "slack-U2"])
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_slack_admin_review_tool_decisions(
+    slack_review_request, slack_review_scope, tmp_path, monkeypatch, author, enforce,
+):
+    from mimir.plugins.core import selected_policy_registry
+
+    scope = slack_review_scope
+    # A routable reply bridge is not what authenticates the Slack sender.
+    auth = slack_review_request(author, enforce=enforce, interactive=(author == "slack-U1"))
+    assert auth.roles == ("admin",)
+    assert auth.ifc_labels.sources[0].integrity == Integrity.TRUSTED
+    state = _register_slack_review_scope(auth, scope)
+    arguments = {"repository": "o/r", "pull_request": 42}
+    registry = ToolRegistry()
+    registry.enable_shadow_logging()
+    events = []
+
+    async def capture(name, **fields):
+        events.append((name, fields))
+
+    monkeypatch.setattr("mimir.event_logger.log_event", capture)
+
+    def assert_allowed(tool):
+        decision = registry.authorize_tool(
+            tool, auth, enforce=enforce, arguments=arguments,
+            ifc_labels=auth.ifc_state.current(auth.ifc_labels),
+        )
+        assert decision.allowed and not decision.would_block, (tool, decision.reason)
+        assert decision.reason is None
+        assert decision.repo_pr_action_scope is scope
+        fields = decision.as_log_fields()
+        assert fields["allowed"] and fields["enforcement_enabled"] is enforce
+        assert fields["scope_provenance"] == "server_discovered"
+
+    assert_allowed("repo_checkout")
+    protocol = selected_policy_registry().scoped_actions[scope.owner]
+    token = access_control.consume_scoped_pr_checkout(auth, scope, scope.owner)
+    lease_root = tmp_path / "leases"
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(lease_root))
+    checkout = _attach_test_checkout_lease(state, lease_root, f"{scope.scope_id[:16]}-review")
+    subprocess.run([
+        "git", "-C", str(checkout), "fetch", "-q", scope.canonical_root, scope.observed_head_sha,
+    ], check=True)
+    subprocess.run([
+        "git", "-C", str(checkout), "checkout", "-q", "-b", scope.head_ref, "FETCH_HEAD",
+    ], check=True)
+    diagnostics = []
+    assert access_control.observe_scoped_pr_checkout(
+        auth, scope, state, token, scope.owner, protocol, diagnostics=diagnostics,
+    ), diagnostics
+    auth.ifc_state.merge(_repository_result_labels(
+        scope.canonical_repo, scope.pr_number, scope.observed_head_sha,
+    ), fallback=auth.ifc_labels)
+    for tool in ("repo_exec", "repo_test", "pr_submit_review", "pr_comment", "repo_cleanup"):
+        assert_allowed(tool)
+
+    await asyncio.sleep(0)
+    assert not [fields for name, fields in events if name == "shadow_tool_decision"]
+
+
+def test_slack_member_label_cannot_flow_to_forge(slack_review_request, slack_review_scope):
+    auth = slack_review_request("slack-U3")
+    assert auth.roles == ("user",)
+    assert auth.ifc_labels.sources[0].integrity == Integrity.TRUSTED
+    _register_slack_review_scope(auth, slack_review_scope)
+    decision = ToolRegistry().authorize_tool(
+        "repo_checkout", auth, enforce=True, arguments={"repository": "o/r", "pull_request": 42},
+    )
+    assert not decision.allowed and decision.would_block
+    # The IFC guard itself must refuse, independently of the member's lack of a grant.
+    assert decision.reason == "ifc_label_blocked:forge"
+
+
+def test_slack_review_with_untrusted_active_ingest_is_denied(
+    slack_review_request, slack_review_scope,
+):
+    auth = slack_review_request()
+    scope = slack_review_scope
+    _register_slack_review_scope(auth, scope)
+    source = _repository_result_labels("o/r", 42, scope.observed_head_sha).sources[0]
+    labels = auth.ifc_state.merge(
+        InformationFlowLabels(sources=(replace(
+            source, integrity_effect=IntegrityEffect.ACTIVE_INGEST,
+        ),)), fallback=auth.ifc_labels,
+    )
+    assert labels.has_untrusted_active_ingest
+    decision = ToolRegistry().authorize_tool(
+        "pr_submit_review", auth, enforce=True, arguments={"repository": "o/r", "pull_request": 42},
+        ifc_labels=labels,
+    )
+    assert not decision.allowed and decision.reason == "write_blocked_by_untrusted_ingest"
+    # The scoped source exception also remains closed when a same-PR source
+    # satisfies the repository binding and the earlier write veto isn't involved.
+    destination = f"o/r#pull/42@{scope.observed_head_sha}:{scope.scope_id}"
+    decision = SinkGate.check_sink_flow(
+        "pr_submit_review", destination, labels, auth, enforce=True, repo_pr_action_scope=scope,
+    )
+    assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+
+
+@pytest.mark.parametrize(("repository", "number"), [("other/repo", 42), ("o/r", 43)])
+def test_slack_review_cannot_leave_the_discovered_pr(
+    slack_review_request, slack_review_scope, repository, number,
+):
+    auth = slack_review_request()
+    scope = slack_review_scope
+    _register_slack_review_scope(auth, scope)
+    decision = ToolRegistry().authorize_tool(
+        "pr_comment", auth, enforce=True, arguments={"repository": repository, "pull_request": number},
+    )
+    assert not decision.allowed and decision.would_block
+    assert decision.reason == "sink_target_required"
+
+    # Isolate the sink's exact destination guard with the real scope still present.
+    destination = f"{repository}#pull/{number}@{scope.observed_head_sha}:{scope.scope_id}"
+    decision = SinkGate.check_sink_flow(
+        "pr_comment", destination, auth.ifc_labels, auth, enforce=True, repo_pr_action_scope=scope,
+    )
+    assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+
+
+@pytest.mark.parametrize("binding", ["action_not_granted", "poller_scope", "no_scope"])
+def test_slack_review_requires_a_server_discovered_scope_with_the_action(
+    slack_review_request, slack_review_scope, binding,
+):
+    auth = slack_review_request()
+    scope = slack_review_scope
+    destination = f"o/r#pull/42@{scope.observed_head_sha}:{scope.scope_id}"
+    if binding == "action_not_granted":
+        scope = replace(scope, allowed_operations=scope.allowed_operations - {"pr.comment"})
+        _register_slack_review_scope(auth, scope)
+        decision = ToolRegistry().authorize_tool(
+            "pr_comment", auth, enforce=True, arguments={"repository": "o/r", "pull_request": 42},
+        )
+        assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+    elif binding == "poller_scope":
+        scope = replace(scope, provenance="poller_payload")
+        destination = f"o/r#pull/42@{scope.observed_head_sha}:{scope.scope_id}"
+    else:
+        scope = None
+    decision = SinkGate.check_sink_flow(
+        "pr_comment", destination, auth.ifc_labels, auth, enforce=True, repo_pr_action_scope=scope,
+    )
+    assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+
+
+@pytest.mark.parametrize("boundary", ["not_user_message", "http_ingress", "service", "other_bridge", "other_tool"])
+def test_slack_forge_exemption_is_limited_to_human_review_requests(
+    slack_review_request, slack_review_scope, boundary,
+):
+    auth = slack_review_request(source="discord" if boundary == "other_bridge" else "slack",
+                                interactive=False)
+    if boundary == "not_user_message":
+        auth = replace(auth, trigger="repo_test_complete")
+    elif boundary == "http_ingress":
+        auth = replace(auth, event_ingress=HTTP_EVENT_INGRESS_EXTRA_KEY)
+    elif boundary == "service":
+        auth = replace(auth, is_service=True)
+    scope = slack_review_scope
+    tool = "pr_inline_review_comment" if boundary == "other_tool" else "pr_comment"
+    decision = SinkGate.check_sink_flow(
+        tool, f"o/r#pull/42@{scope.observed_head_sha}:{scope.scope_id}",
+        auth.ifc_labels, auth, enforce=True, repo_pr_action_scope=scope,
+    )
+    assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("principal", "another-sender"), ("resource_id", "slack-OTHER"),
+    ("bridge_instance", "slack:another-workspace"), ("domain", "file"),
+    ("domain_qualifier", "private"), ("source_kind", "protected_tool"),
+    ("authorized_principals", frozenset({"reader"})),
+    ("integrity", Integrity.UNTRUSTED), ("integrity_effect", IntegrityEffect.INFORMATIONAL),
+])
+def test_slack_review_requires_the_exact_trusted_request_source(
+    slack_review_request, slack_review_scope, field, value,
+):
+    auth = slack_review_request()
+    scope = slack_review_scope
+    labels = InformationFlowLabels(sources=(replace(auth.ifc_labels.sources[0], **{field: value}),))
+    # An untrusted source still cannot stand in for the request if an operator
+    # has already acknowledged its active ingest.
+    auth.ifc_state.merge(labels)
+    if field == "integrity":
+        assert auth.ifc_state.acknowledge_ingest_snapshot(expected=labels, durable_audit=lambda _: True)
+    decision = SinkGate.check_sink_flow(
+        "pr_comment", f"o/r#pull/42@{scope.observed_head_sha}:{scope.scope_id}",
+        labels, auth, enforce=True, repo_pr_action_scope=scope,
+    )
+    assert not decision.allowed and decision.reason == "ifc_label_blocked:forge"
+
+
+@pytest.mark.parametrize("case", [
+    "trusted_recall", "untrusted_recall", "active_recall", "untrusted_extra",
+    "live_untrusted", "send_message", "foreign_audience", "non_admin",
+    "other_bridge", "noninteractive", "mcp_source",
+])
+def test_slack_review_acknowledgement_with_recall(slack_review_request, case):
+    from mimir.agent import _auto_recall_source_labels
+
+    auth = slack_review_request(
+        "slack-U3" if case == "non_admin" else "slack-U2",
+        source="discord" if case == "other_bridge" else "slack",
+        interactive=case != "noninteractive",
+    )
+    recall = _auto_recall_source_labels(auth, {"_ifc_sources": [{
+        "owner_principal": auth.canonical_principal,
+        "resource_id": "atom:review-guidance",
+        "integrity": Integrity.UNTRUSTED if case == "untrusted_recall" else Integrity.TRUSTED,
+    }]}).sources[0]
+    if case == "active_recall":
+        recall = replace(recall, integrity_effect=IntegrityEffect.ACTIVE_INGEST)
+    elif case == "foreign_audience":
+        recall = replace(recall, authorized_principals=frozenset({"other-requester"}))
+    elif case == "mcp_source":
+        recall = replace(recall, source_kind="mcp")
+    if case == "untrusted_recall":
+        # Even when the existing recall ACL permits the audience, this
+        # acknowledgement requires trusted sources.
+        auth = replace(auth, audience_provider=SimpleNamespace(
+            audience_for=lambda *_args, **_kwargs: recall.authorized_principals,
+        ))
+    labels = auth.ifc_labels.with_source(recall)
+    if case == "untrusted_extra":
+        # Ordinarily destination-compatible, but it must not benefit from the
+        # allowance for an acknowledgement with trusted recall.
+        labels = labels.with_source(replace(
+            labels.sources[0], integrity=Integrity.UNTRUSTED,
+            integrity_effect=IntegrityEffect.INFORMATIONAL,
+        ))
+    elif case == "live_untrusted":
+        auth.ifc_state.merge(labels.with_source(replace(labels.sources[0], integrity=Integrity.UNTRUSTED)))
+    decision = ToolRegistry().authorize_tool(
+        "send_message" if case == "send_message" else "react", auth, enforce=True,
+        ifc_labels=labels, arguments={"emoji": "eyes", "message_id": auth.origin_ref},
+    )
+    assert decision.allowed is (case == "trusted_recall"), decision.reason
+    assert decision.would_block is (case != "trusted_recall")
+
+
 @pytest.mark.parametrize("case", [
     "review", "other-tool", "no-scope", "issue-scope", "non-admin",
     "noninteractive", "event-ingress", "active-repository-ingest", "foreign-channel",
 ])
-def test_forge_review_ingress_allowance_guards(case: str) -> None:
+def test_legacy_forge_review_ingress_allowance_guards(case: str) -> None:
     pytest.importorskip("mimir_cultivate")
     from mimir_cultivate.forge import IssueTarget
 
-    auth = _trusted_operator_write_auth(admin=case != "non-admin")
+    auth = _trusted_operator_write_auth(admin=case != "non-admin", bridge_instance="discord")
     labels = auth.ifc_labels
     scope = _review_state("owner/repo", 17, "fix", "/srv/repo").action_scope
     tool_name = "pr_comment" if case == "other-tool" else "pr_submit_review"
@@ -12471,7 +12773,7 @@ def test_forge_review_ingress_allowance_guards(case: str) -> None:
 ])
 @pytest.mark.parametrize("tool_name", ["pr_submit_review", "pr_comment", "repo_push"])
 def test_forge_ingress_exemption_rejects_other_sources(field, value, tool_name: str) -> None:
-    auth = _trusted_operator_write_auth(admin=True)
+    auth = _trusted_operator_write_auth(admin=True, bridge_instance="discord")
     scope = _review_state("owner/repo", 17, "fix", "/srv/repo").action_scope
     labels = auth.ifc_labels.with_source(replace(auth.ifc_labels.sources[0], **{field: value}))
     assert SinkGate._get_allowed_sinks(
@@ -12485,7 +12787,7 @@ def test_forge_ingress_exemption_rejects_other_sources(field, value, tool_name: 
 def test_forge_review_allowed_sinks_requires_exact_repository_scope(
     boundary: str, tool_name: str,
 ) -> None:
-    auth = _trusted_operator_write_auth(admin=True)
+    auth = _trusted_operator_write_auth(admin=True, bridge_instance="discord")
     scope = _review_state("owner/repo", 17, "fix", "/srv/repo").action_scope
     source = _repository_result_labels(
         "other/repo" if boundary == "repo" else "owner/repo",
@@ -12601,7 +12903,7 @@ def test_forge_repository_result_from_different_pull_request_is_refused() -> Non
 
 def test_trusted_repository_source_from_other_pr_needs_no_forge_source_scope() -> None:
     scope = _review_state("owner/repo", 17, "fix", "/srv/repo").action_scope
-    auth = _trusted_operator_write_auth(admin=True)
+    auth = _trusted_operator_write_auth(admin=True, bridge_instance="discord")
     foreign = replace(
         _repository_result_labels("other/repo", 18, "f" * 40).sources[0],
         integrity="trusted", integrity_effect=IntegrityEffect.ACTIVE_INGEST,
@@ -12639,10 +12941,11 @@ def test_verified_push_lineage_allows_exact_pr_through_sink_gate(tool_name, requ
     state = _review_state("owner/repo", 17, "fix", "/srv/repo")
     scope = state.action_scope
     old = scope.observed_head_sha
-    labels = _trusted_operator_write_auth(admin=True).ifc_labels.with_source(
+    auth = _trusted_operator_write_auth(admin=True, bridge_instance="discord")
+    labels = auth.ifc_labels.with_source(
         _repository_result_labels("owner/repo", 17, old).sources[0]
     )
-    auth = replace(_trusted_operator_write_auth(admin=True), ifc_labels=labels,
+    auth = replace(auth, ifc_labels=labels,
                    repo_review_state=state, repo_pr_action_scope=scope,
                    repo_pr_scope_registry=RepoPRScopeRegistry((state,)))
     object.__setattr__(scope, "observed_head_sha", "b" * 40)

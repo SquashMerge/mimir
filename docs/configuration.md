@@ -520,6 +520,13 @@ in `<MIMIR_HOME>/state/identities.yaml`: `user` admits normal inbound use and
 `admin` admits admin-required operations. Generic `/event` API credentials
 authenticate transport only; they do not create a named requester.
 
+Any Slack sender who resolves to `admin` in `identities.yaml` can request a
+PR review. IFC allows the trusted requesting message to flow to the review
+tools for the exact repository and PR in the server-discovered scope, within
+its granted actions. Untrusted active ingest and incompatible sources still
+block that flow. Trusted informational recalls can accompany a same-channel
+emoji acknowledgement.
+
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `MIMIR_ACCESS_CONTROL_ENFORCED` | bool | `false` | Enforce tool, sink and IFC policy; also keeps the bridge author gate closed even if `MIMIR_OPEN_BRIDGE=true`. Compatible with the default `MIMIR_MODEL_SPEC`. Claude Code subprocess hooks receive the exact per-invocation authorization context through a server-owned carrier, so `claude-code:*` is also enforcement-compatible. |

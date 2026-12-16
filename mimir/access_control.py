@@ -6938,6 +6938,33 @@ _SOURCE_KIND_SAME_CHANNEL_ONLY = frozenset({
     SourceKind.CHANNEL_BOUND_UNOWNED_FEEDBACK, SourceKind.FEEDBACK_CHAIN,
 })
 
+
+def _is_slack_bridge(auth_context: Any) -> bool:
+    bridge = getattr(auth_context, "bridge_instance", None)
+    return isinstance(bridge, str) and (bridge == "slack" or bridge.startswith("slack:"))
+
+
+def _is_trusted_request_channel_source(source: Any, auth_context: Any) -> bool:
+    from .models import Integrity, IntegrityEffect
+
+    principal = getattr(auth_context, "canonical_principal", None)
+    channel = getattr(auth_context, "resource_id", None)
+    domain = getattr(auth_context, "domain", None)
+    bridge = getattr(auth_context, "bridge_instance", None)
+    return bool(
+        principal and channel and domain and bridge
+        and source.source_kind == SourceKind.CHANNEL
+        and source.principal == principal
+        and source.domain == domain
+        and source.domain_qualifier == getattr(auth_context, "domain_qualifier", None)
+        and source.resource_id == channel
+        and source.bridge_instance == bridge
+        and principal in source.authorized_principals
+        and source.integrity == Integrity.TRUSTED
+        and source.integrity_effect == IntegrityEffect.ACTIVE_INGEST
+    )
+
+
 # Classify every known kind explicitly; unknown runtime strings remain separate.
 # AGENT_SELF falls through when not trusted/informational. SERVICE depends on
 # domain; the two result kinds allow cross-channel flow after the common guards.
@@ -6961,12 +6988,14 @@ def _source_is_triggering_channel_compatible(
     cross_platform_pull: bool,
     admin_operator_cross_channel: bool = False,
     triggering_bridge_instance: str | None = None,
+    allow_informational_recall: bool = False,
 ) -> bool:
     """Return whether one IFC source may flow to the triggering channel.
 
     After completeness and requester-ACL checks, ``agent_self`` permits trusted
     informational data, while ``auto_recall`` and ``mcp`` require the destination
-    audience to be within their source ACL. All remaining known kinds may use the
+    audience to be within their source ACL, except for informational recall on
+    a trusted same-channel acknowledgement. All remaining known kinds may use the
     same-channel shortcut. Otherwise, ``recent_activity_user`` requires an owner
     attestation and the requester-only destination audience;
     ``owner_attested_feedback`` requires an attestation and the requester-only
@@ -6997,6 +7026,12 @@ def _source_is_triggering_channel_compatible(
     if (
         source_kind == SourceKind.AGENT_SELF
         and source.integrity == "trusted"
+        and source.integrity_effect == "informational"
+    ):
+        return True
+    if (
+        allow_informational_recall
+        and source_kind == SourceKind.AUTO_RECALL
         and source.integrity_effect == "informational"
     ):
         return True
@@ -7196,6 +7231,10 @@ def _fixed_web_search_url() -> str | None:
 _REPOSITORY_RESULT_RESOURCE = re.compile(
     r"^(?P<repo>.+)#pull/(?P<pr>[1-9][0-9]*)@(?P<head>[0-9a-fA-F]{40})$",
 )
+_SLACK_PR_REVIEW_TOOLS = frozenset({
+    "repo_checkout", "repo_exec", "repo_test", "pr_submit_review", "pr_comment",
+    "repo_cleanup",
+})
 
 
 def _trusted_forge_repository_source(source: Any) -> bool:
@@ -7424,7 +7463,7 @@ class SinkGate:
     @staticmethod
     def _is_trusted_operator_turn(ifc_labels: Any, auth_context: Any) -> bool:
         """Recognize a bridge-authenticated operator's own turn ingress."""
-        from .models import Integrity, IntegrityEffect, TurnInteractivity
+        from .models import TurnInteractivity
 
         if (
             auth_context is None
@@ -7434,22 +7473,8 @@ class SinkGate:
             or getattr(auth_context, "event_ingress", None) is not None
         ):
             return False
-        principal = getattr(auth_context, "canonical_principal", None)
-        channel = getattr(auth_context, "resource_id", None)
-        domain = getattr(auth_context, "domain", None)
-        bridge = getattr(auth_context, "bridge_instance", None)
-        if not all((principal, channel, domain, bridge)):
-            return False
         return any(
-            source.source_kind == "channel"
-            and source.principal == principal
-            and source.domain == domain
-            and source.domain_qualifier == getattr(auth_context, "domain_qualifier", None)
-            and source.resource_id == channel
-            and source.bridge_instance == bridge
-            and principal in source.authorized_principals
-            and source.integrity == Integrity.TRUSTED
-            and source.integrity_effect == IntegrityEffect.ACTIVE_INGEST
+            _is_trusted_request_channel_source(source, auth_context)
             for source in getattr(ifc_labels, "sources", ())
         )
 
@@ -7463,6 +7488,42 @@ class SinkGate:
             cls._is_trusted_operator_turn(ifc_labels, auth_context)
             and has_untrusted_active_ingest is False
             and "admin" in (getattr(auth_context, "roles", ()) or ())
+        )
+
+    @classmethod
+    def _forge_request_source_allowed(
+        cls, source: Any, tool_name: str, target: str, auth_context: Any,
+        scope: Any, *, has_untrusted_active_ingest: bool,
+    ) -> bool:
+        if tool_name in _SLACK_PR_REVIEW_TOOLS and _is_slack_bridge(auth_context):
+            # Slack ingress establishes the sender, independently of whether a
+            # reply bridge is currently registered. The scope and destination
+            # were resolved by the server; this rule grants no tool authority.
+            return (
+                not has_untrusted_active_ingest
+                and getattr(auth_context, "trigger", None) == "user_message"
+                and getattr(auth_context, "event_ingress", None) is None
+                and not getattr(auth_context, "is_service", False)
+                and is_admin(auth_context)
+                and getattr(scope, "provenance", None) == "server_discovered"
+                and _TYPED_REPO_PR_TOOL_ACTIONS.get(tool_name) in scope.allowed_operations
+                and target == (
+                    f"{scope.canonical_repo}#pull/{scope.pr_number}"
+                    f"@{scope.observed_head_sha}:{scope.scope_id}"
+                )
+                and _is_trusted_request_channel_source(source, auth_context)
+            )
+
+        from .models import InformationFlowLabels
+
+        return (
+            (
+                (tool_name != "pr_submit_review" and scope is not None)
+                or (getattr(scope, "pr_number", None) is not None and is_admin(auth_context))
+            )
+            and cls._is_trusted_operator_turn(
+                InformationFlowLabels(sources=(source,)), auth_context,
+            )
         )
 
     @classmethod
@@ -8384,7 +8445,7 @@ class SinkGate:
         Ordinary admin authority deliberately does not widen this set. Admins
         must use the distinct audited declassification action before egress.
         """
-        from .models import InformationFlowLabels, TurnInteractivity
+        from .models import TurnInteractivity
 
         if auth_context is None:
             return frozenset()
@@ -8521,17 +8582,9 @@ class SinkGate:
                     )
                     and source.integrity == "trusted"
                 )
-                or (
-                    (
-                        (tool_name != "pr_submit_review" and repo_pr_action_scope is not None)
-                        or (
-                            getattr(repo_pr_action_scope, "pr_number", None) is not None
-                            and "admin" in (getattr(auth_context, "roles", ()) or ())
-                        )
-                    )
-                    and cls._is_trusted_operator_turn(
-                        InformationFlowLabels(sources=(source,)), auth_context,
-                    )
+                or cls._forge_request_source_allowed(
+                    source, tool_name, target, auth_context, repo_pr_action_scope,
+                    has_untrusted_active_ingest=has_untrusted_active_ingest,
                 )
                 for source in sources
             )
@@ -8625,6 +8678,19 @@ class SinkGate:
         if not isinstance(sources, tuple) or not sources:
             return frozenset()
 
+        # A Slack acknowledgement does not publish recalled text. Allow
+        # informational recall here, but require a trusted request and refuse
+        # untrusted sources even if their audience includes this channel.
+        slack_admin_acknowledgement = (
+            tool_name == "react"
+            and _is_slack_bridge(auth_context)
+            and is_admin(auth_context)
+            and trusted_operator_turn
+        )
+        if slack_admin_acknowledgement and (
+            has_untrusted_active_ingest or any(source.integrity != "trusted" for source in sources)
+        ):
+            return frozenset()
         for source in sources:
             if not _source_is_triggering_channel_compatible(
                 source,
@@ -8636,6 +8702,7 @@ class SinkGate:
                 triggering_bridge_instance=getattr(
                     auth_context, "bridge_instance", None,
                 ),
+                allow_informational_recall=slack_admin_acknowledgement,
             ):
                 return frozenset()
         if ChannelResourceAdapter._resolve_channel(resource_id) != resolved_triggering:

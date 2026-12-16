@@ -1421,8 +1421,8 @@ def test_operator_runtime_ingress_admits_scoped_forge(
     ingress_resolver: IdentityResolver, visibility: str | None, tool_name: str,
 ) -> None:
     event = AgentEvent(
-        trigger="user_message", channel_id="slack-C1", author="user-1",
-        source="slack", extra={"channel_visibility": visibility},
+        trigger="user_message", channel_id="discord-C1", author="user-1",
+        source="discord", extra={"channel_visibility": visibility},
     )
     auth, labels = _runtime_operator_context(event, ingress_resolver)
     scope = RepoPRActionScope(
@@ -1436,7 +1436,7 @@ def test_operator_runtime_ingress_admits_scoped_forge(
     )
     labels = labels.with_source(SourceLabel(
         principal="user-1", domain="repository",
-        resource_id=f"acme/widget#pull/7@{'a' * 40}", bridge_instance="slack",
+        resource_id=f"acme/widget#pull/7@{'a' * 40}", bridge_instance="forge",
         sensitivity="private", authorized_principals=frozenset({"user-1"}),
         source_kind="protected_tool", integrity=Integrity.TRUSTED,
         integrity_effect=IntegrityEffect.ACTIVE_INGEST,
