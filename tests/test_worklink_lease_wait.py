@@ -30,6 +30,8 @@ async def eventually(predicate):
 
 
 async def holder(env):
+    # The holder occupies the whole machine; the helper's default tier is medium.
+    env = {"MIMIR_HEAVY_TIER": "large", **env}
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(helper_path()), sys.executable, "-I", "-c",
         "import sys; sys.stdin.buffer.read()",

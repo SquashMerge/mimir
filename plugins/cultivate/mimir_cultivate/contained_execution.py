@@ -99,7 +99,8 @@ def heavy_lock_environment(environ: Mapping[str, str] | None = None) -> dict[str
     builders and gates cannot join the operator's lease. An unset or empty path
     means no lease (and no forwarded timeout or tier). A malformed or
     controller-home path, or an invalid timeout or tier for a configured lease,
-    fails closed. An unset tier means large: the command runs alone.
+    fails closed. An unset tier means the helper's default, medium (one of two
+    main slots, since 2026-12-15); set MIMIR_HEAVY_TIER=large to run alone.
     """
     environ = os.environ if environ is None else environ
     value = environ.get(HEAVY_LOCK_ENV, "")
