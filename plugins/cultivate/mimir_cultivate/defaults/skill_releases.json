@@ -2679,7 +2679,7 @@
       "scripts/poller.py": "db86e03c7f0c588b0fb7a5c8302d974c59cbb9eb2f4c8c46fc113e10c4bee6a8"
     },
     "github-poller": {
-      "SKILL.md": "63874e7876aa82de521fdab958492c7b6cb8f046d7a455cbf3b102b3ee5b1847",
+      "SKILL.md": "e86d50eaca61209445de86169ab1436600839bc2992300615d606321b803c5a8",
       "pollers.json": "186856f7cb94e3d092f023e73f8657b476241b689852ccc062a0500aa4c50e07",
       "scripts/hooks.py": "2cbfc1ddc10f0ff808bb6da032e55e9bc76526012efb4779e4d235da41399335",
       "scripts/poller.py": "a2240caef860382c8ac845b2feab3cae904a97b0d600e712478bc3175c5bad71",
@@ -2692,7 +2692,7 @@
       "tests/test_github_poller_event_coalescing.py": "7084f7b365393939aa0439935341d2e9bcd40f7ee8cb359594910d80cdf89569",
       "tests/test_github_poller_issue_notices.py": "9f8c68ea1085ea17b0759f32cb10c23e9bf9ce91c07853666f7d3f05b3a38819",
       "tests/test_github_poller_mergeability.py": "0cd55f93a1c5c05dc4b44b5a29ed43d425f067cc41c3c43663e56cb229e06bad",
-      "tests/test_github_poller_own_feedback.py": "c53f8c42734b92532e6b006a098908395dc7d0982c42691cb39fd9c3c94bdcf8",
+      "tests/test_github_poller_own_feedback.py": "baaa2e981b789861d6218306438b1e0cd066573f54b65ce141c06c36c7c59886",
       "tests/test_github_poller_pr_pushes.py": "32800354728f69dd5fb18a0937b91ddec06430a92c30713210bd82f98569b547",
       "tests/test_github_poller_pr_scope_snapshot.py": "616e22aa5f67bef5ff51493c9e6b17bc3388c18125b34ca1d1d9970e92080700",
       "tests/test_github_poller_pr_trust.py": "6f355b079ff51fffc327989433964c0e25c4e8a8129b1882ceb16ddc5f67787f",

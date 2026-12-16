@@ -10,6 +10,11 @@ Every step that grants an effect is proof-or-defer:
 * a moved PR head is merged in only when the provider's authenticated activity
   names a trusted updater and the old head is an ancestor of the new one; a
   conflicted merge is resolved by a second builder generation and verified;
+* a mergeability order keeps the PR current with its verified ``base_oid``
+  (owner decision D6): a clean PR behind its base gets GitHub's update-branch,
+  pinned to the exact head, from this controller; a conflicting PR's builder
+  merges ``base_oid``. Both re-check the live base tip right before the effect
+  and settle a moved base as stale, so a new triage binds the new tip;
 * a fresh exact-candidate gate (one combined command, one lease per leg) must
   pass before the full-ref compare-and-swap, which is recorded before it runs
   and re-observed on any unknown outcome;
@@ -45,6 +50,10 @@ from .pr_ownership import (
 MAX_GENERATIONS = 3
 MAX_HEAD_RACES = 2
 CI_PARK_SECONDS = 6 * 60 * 60
+# GitHub applies update-branch asynchronously; observe the head for a bounded
+# time, then leave the owner to a later generation to re-observe.
+UPDATE_BRANCH_POLLS = 10
+UPDATE_BRANCH_POLL_SECONDS = 3.0
 _SEQUENCE_STRIDE = 10
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CONFLICT_MARKER = re.compile(r"^\+(?:<{7}|>{7}|={7})(?: |$)", re.MULTILINE)
@@ -75,6 +84,9 @@ class PRPublishProvider(Protocol):
     def handoff_attested(self, order: Any, sha: str) -> bool | None: ...
     def comments(self, repo: str, number: int) -> list[str] | None: ...
     def post_comment(self, repo: str, number: int, body: str) -> bool: ...
+    def base_tip(self, repo: str, base_ref: str) -> str | None: ...
+    # True: accepted; False: refused by the provider; None: unknown outcome.
+    def update_branch(self, repo: str, number: int, expected_head: str) -> bool | None: ...
 
 
 @dataclass
@@ -197,6 +209,15 @@ def fetch_pr_head(mirror: Path, number: int, expected: str) -> None:
     _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:{ref}")
     if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
         raise PRPublishDeferred("the fetched PR head does not match the observed head")
+    _resolve(mirror, expected)
+
+
+def fetch_base(mirror: Path, number: int, base_ref: str, expected: str) -> None:
+    """Fetch the PR's base branch and require the order's exact verified tip."""
+    ref = f"refs/worklink/pr/{number}/base"
+    _git(mirror, "fetch", "--quiet", "--no-tags", "origin", f"+{base_ref}:{ref}")
+    if _git(mirror, "rev-parse", "--verify", ref).stdout.strip() != expected:
+        raise PRPublishDeferred("the fetched base does not match the verified base")
     _resolve(mirror, expected)
 
 
@@ -344,18 +365,87 @@ def _trusted_move(gen: _Generation, old: str, new: str) -> None:
         raise PRPublishDeferred("the PR head updater's trust could not be verified")
 
 
-async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None) -> str:
-    """Run one ordinary builder generation and capture its candidate into the mirror."""
+def _require_base(gen: _Generation) -> None:
+    """The live base tip must still be the order's verified ``base_oid``.
+
+    A moved base is never merged stale: the owner settles, and the poller's
+    bounded mergeability triage binds a new order to the new tip.
+    """
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    if tip != gen.order.base_oid:
+        raise PRPublishRefused("base_moved", "the base branch moved after the order was verified")
+
+
+def _verified_update(gen: _Generation, expected: str, head: str) -> str:
+    """A base update is proven only by the observed head: trusted descent that contains base_oid."""
+    _trusted_move(gen, expected, head)
+    if not _is_ancestor(gen.mirror, gen.order.base_oid, head):
+        raise PRPublishRefused("pr_head_moved", "the PR head moved without the verified base")
+    return head
+
+
+async def _update_branch(gen: _Generation, trusted_head: str) -> tuple[str, str]:
+    """Bring a clean PR up to date with GitHub's update-branch, pinned to the exact head.
+
+    Returns the observed updated head and the head it was conditional on. The
+    controller, never a builder or the triage turn, makes the call. An update
+    that is refused, fails or is not observed leaves the PR unchanged and the
+    owner retryable; a later generation recognizes a late-landing update by
+    the same proof instead of updating again.
+    """
+    runtime, order = gen.runtime, gen.order
+    live = _live(gen)
+    head = live["head_oid"]
+    if head != trusted_head:
+        return _verified_update(gen, trusted_head, head), trusted_head
+    fetch_pr_head(gen.mirror, gen.number, head)
+    if _is_ancestor(gen.mirror, order.base_oid, head):
+        raise PRPublishRefused("no_change", "the PR already contains the verified base")
+    attested = runtime.provider.handoff_attested(order, head)
+    if attested is False:
+        raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
+    if attested is not True:
+        raise PRPublishDeferred("the PR ownership attestation could not be verified")
+    target = runtime.provider.push_target(order, live, head)
+    if target is None:
+        raise PRPublishDeferred("the PR push destination could not be verified")
+    if target[0].head_ref != order.head_ref or target[0].expected_oid != head:
+        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    _require_base(gen)
+    accepted = runtime.provider.update_branch(gen.repo, gen.number, head)
+    observed = None
+    for attempt in range(UPDATE_BRANCH_POLLS if accepted is not False else 1):
+        if attempt:
+            await asyncio.sleep(UPDATE_BRANCH_POLL_SECONDS)
+        current = runtime.provider.live_pr(gen.repo, gen.number)
+        observed = current.get("head_oid") if isinstance(current, dict) else None
+        if observed not in (None, head):
+            break
+    if observed is None or observed == head:
+        raise PRPublishDeferred("the branch update was not observed on the PR")
+    return _verified_update(gen, head, observed), head
+
+
+async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None) -> str:
+    """Run one ordinary builder generation and capture its candidate into the mirror.
+
+    ``base_oid`` (a conflicting-base order) is fetched into the checkout, the
+    builder is told to merge it unless ``start`` already contains it, and the
+    candidate must contain it, as for a moved head.
+    """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
     from .compute import cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
     from .safe_git import ControllerGitPublication
 
     runtime = gen.runtime
     sequence = gen.next_sequence()
+    merge_base = base_oid is not None and not _is_ancestor(gen.mirror, base_oid, start)
     checkout = create_pr_remediation_checkout(
         gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
         reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-        extra_oids=(merge_oid,) if merge_oid else (),
+        extra_oids=tuple(oid for oid in (merge_oid, base_oid) if oid),
     )
     try:
         # The reviewed request is unchanged; only the starting head (with the
@@ -366,7 +456,7 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None) 
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         prepared = prepare_pr_remediation_leaf(
             order, checkout, backend=runtime.backend, home=runtime.home,
-            timeout_s=runtime.timeout_s, merge_oid=merge_oid,
+            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base,
         )
         complete = await runtime.builder(prepared)
         try:
@@ -393,9 +483,13 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None) 
         raise PRPublishRefused("no_change", "the builder made no change")
     if _git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
-    for parent in filter(None, (start, merge_oid)):
+    for parent in filter(None, (start, merge_oid, base_oid)):
         if not _is_ancestor(gen.mirror, parent, candidate):
             raise PRPublishRefused("unverified_merge", "the candidate does not contain its required parent")
+    # Markers a merge leaves are new relative to the start head. Diffing from
+    # the base would also show the PR's own lines and could flag legitimate
+    # marker-like text it adds.
+    for parent in filter(None, (start, merge_oid)):
         _no_conflict_markers(gen.mirror, parent, candidate)
     return candidate
 
@@ -505,6 +599,8 @@ def _publish(gen: _Generation, live: dict[str, Any], expected: str, candidate: s
     destination, credential = target
     if destination.head_ref != gen.order.head_ref or destination.expected_oid != expected:
         raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    if gen.order.base_update is not None:
+        _require_base(gen)  # Immediately before the CAS: never publish a merge of a moved base.
     gen.update("publishing", cas={"expected": expected, "candidate": candidate, "generation": gen.generation})
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
@@ -569,12 +665,28 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         # The last head this owner may build on: the reviewed head, or its own
         # previously published head (recorded only after the provider showed it).
         trusted_head = (row.get("result") or {}).get("published") or order.head_oid
+        if order.base_update == "update_branch":
+            published, expected = await _update_branch(gen, trusted_head)
+            comment = _comment(gen, published, (
+                f"Worklink brought `{order.head_ref}` up to date with the verified base `{order.base_oid}` "
+                f"through GitHub's update-branch, conditional on head `{expected}`. Hosted CI for "
+                f"`{published}` is pending."
+            ))
+            gen.update("publishing", comment=comment, result={
+                "published": published, "update_branch": {"expected": expected, "base": order.base_oid},
+            })
+            _park(runtime, key, row, published)
+            return "parked_ci"
+        base = order.base_oid if order.base_update == "merge" else None
         live = _live(gen)
         if live["head_oid"] == trusted_head:
             fetch_pr_head(gen.mirror, gen.number, trusted_head)
         else:
             _trusted_move(gen, trusted_head, live["head_oid"])
-        candidate = await _build(gen, trusted_head)
+        if base is not None:
+            _require_base(gen)  # Spend no builder on an order whose base already moved.
+            fetch_base(gen.mirror, gen.number, order.base_ref, base)
+        candidate = await _build(gen, trusted_head, base_oid=base)
         expected = trusted_head
         for _race in range(MAX_HEAD_RACES + 1):
             live = _live(gen)
@@ -593,9 +705,10 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
                 continue
         else:
             raise PRPublishDeferred("the PR head kept moving; the bounded race is exhausted")
+        merged = f" It merges the verified base `{base}`." if base is not None else ""
         comment = _comment(gen, published, (
             f"Worklink published remediation `{published}` to `{order.head_ref}` "
-            f"(conditional on `{expected}`).\n\nGate: `{gate['command']}` passed on the exact candidate "
+            f"(conditional on `{expected}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
             f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` "
             "is pending."
         ))

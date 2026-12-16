@@ -296,6 +296,14 @@ For each repo in `GITHUB_REPOS`:
   unaddressed feedback. An eligible conflict emits `pr_mergeability_conflicting`.
   Report the conflict or ask about unclear intent; do not resolve it in the
   review lease. Ineligible or unverifiable PRs stay escalation-only.
+  To have Worklink bring an eligible PR current, settle its candidate with
+  `code_change`. Say in `requested_changes` what must hold, for a conflict how
+  both sides' intent is kept; do not choose the update method. The server
+  records it from the bound kind. For `pr_mergeability_rebase` the Worklink
+  controller calls GitHub's update-branch, pinned to the reviewed head. For
+  `pr_mergeability_conflicting` a Worklink builder merges the verified base tip,
+  and the controller publishes it through its gate and conditional push. Both
+  re-check the base tip first; a moved base needs a new triage.
   A `null` mergeability result
   is asynchronous/unknown and is never acted upon. Attempts use hourly backoff,
   are bounded per PR/head/reason, and end in the named

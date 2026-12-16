@@ -1305,6 +1305,13 @@ async def test_pr_remediation_review_framework_producer_binds_checkout(fork_revi
     assert effects and result.status == "success", result.content
     [delivery] = read_pr_ledger(api.home)["deliveries"].values()
     assert delivery["status"] == ("no_job" if kind == "pr_ci_failure" else "queued")
+    if kind != "pr_ci_failure":
+        # Owner decision D6: only mergeability triage records a base update,
+        # chosen by the bound kind; the order carries the verified live base tip.
+        assert delivery["order"]["base_update"] == {
+            "pr_mergeability_rebase": "update_branch", "pr_mergeability_conflicting": "merge",
+        }.get(kind)
+        assert delivery["order"]["base_oid"] == api.alternate
     if kind == "pr_ci_failure":
         api.now += 20
         api.checks.append(_ci_job(api, 101, 28, 21, attempt=3))
@@ -1415,6 +1422,9 @@ async def test_pr_remediation_factory_published_mergeability_reaches_worklink(
         order = delivery["order"]
         assert order["pr_author"] == publisher and order["ownership_basis"] == "publisher_author"
         assert (order["head_oid"], order["base_oid"]) == (api.head, api.alternate)
+        # Owner decision D6: the bound triage kind, not the turn, selects how Worklink updates it.
+        assert order["base_update"] == {"pr_mergeability_rebase": "update_branch",
+                                        "pr_mergeability_conflicting": "merge"}[kind]
     else:
         # An untrusted publisher or a stale candidate: nothing reaches Worklink.
         assert result.status == "error", result.content

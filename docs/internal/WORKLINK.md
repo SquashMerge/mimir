@@ -1196,6 +1196,37 @@ PR remediation runs as an ordinary Worklink builder job; the github-poller only 
 
 Red CI readmits a new generation, up to three; anything unproven waits for the park deadline.
 
+**Keeping PRs current (owner decision D6).** Mergeability triage covers the bot's own PRs and PRs that Worklink published under `MIMIR_FACTORY_PUBLISHING_IDENTITY`. Who does what:
+
+| Step | Actor | What it does |
+| --- | --- | --- |
+| Trigger | github-poller mergeability reconciler | Emits `pr_mergeability_rebase` for a clean PR behind its base, when strict required checks or `base_update: always` require an update. Emits `pr_mergeability_conflicting` for a conflict. |
+| Triage | Review-only, owner-routed poller turn | Inspects and reports, then may settle its candidate with `worklink_run` `code_change`. It has no write scope and does not choose how the PR is updated. |
+| Admission | Server (`prepare_pr_remediation_delivery`) | Records the base update from the bound triage kind: `update_branch` (behind) or `merge` (conflicting). It also records the dispatch-verified live base tip as `base_oid`. |
+| Owner | Worklink PR owner in the protected ledger | Holds the order. The drain (controller) acts on it. |
+| Behind | Controller | Calls GitHub `update-branch`; no builder, gate or CAS. |
+| Conflicting | Builder, then controller | The builder merges `base_oid`; the controller verifies, gates and publishes. |
+| Publish | GitHub (behind) or controller CAS (conflicting) | Parks the owner for hosted CI on the exact new head, as for any remediation. |
+
+Behind (`update_branch`). The controller:
+1. requires the live PR at the trusted head;
+2. re-attests ownership (`handoff_attested`, including basis `publisher_author`);
+3. verifies the push destination (`push_target`);
+4. re-checks the live base tip (`base_tip`) against `base_oid`;
+5. calls `PUT /repos/{owner}/{repo}/pulls/{n}/update-branch` with `expected_head_sha` pinned to that head.
+
+GitHub refuses the call if the head has moved. Only the observed result counts: the new head must descend from the pinned head through trusted, authenticated push activity and contain `base_oid`. The controller then comments and parks for CI.
+
+If the update is refused (422, 409, 403), its outcome is unknown (5xx, rate limit or transport), or GitHub does not apply it in time, the PR is unchanged. The owner returns to the FIFO with no CAS record and stays retryable within its three generations; it is never routed to a builder. A later generation recognizes a late-landing update by the same proof instead of updating again. A head moved by anyone else settles `stale` (`pr_head_moved`), so a new triage binds it.
+
+Conflicting (`merge`). The controller:
+1. re-checks the base tip before spending a builder;
+2. fetches the exact `base_oid` into its mirror and makes it reachable in the builder checkout, like a moved-head commit.
+
+The builder is told to `git merge --no-ff <base_oid>` and resolve every conflict, keeping both sides' intent. `_build` refuses a candidate that does not contain `base_oid` (or the start head) or that adds conflict markers. The exact candidate then passes the gate. The controller re-checks the base tip and publishes with the conditional full-ref CAS (`push_existing_pr`).
+
+A moved base re-derives. Both paths re-check the live base tip immediately before their effect: the `update-branch` call or the CAS. If the base has moved past `base_oid`, the owner settles `stale` (`base_moved`) without publishing. The poller's bounded mergeability triage then admits a new order against the new tip. No poller write scope is reopened.
+
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
 - **Migration:** run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer is live, then preserves every lease, recovery bundle, pending wake and draft archive under `<lease root>/.retired/<epoch>` as a verified bundle plus an archive.

@@ -446,8 +446,9 @@ def create_pr_remediation_checkout(
 ) -> ExactPRCheckout:
     """Make a fresh builder checkout from the controller's verified reviewed object.
 
-    ``extra_oids`` are additional verified commits (a moved PR head to merge)
-    made reachable in the self-contained checkout; HEAD stays at the reviewed head.
+    ``extra_oids`` are additional verified commits (a moved PR head or the
+    order's verified base to merge) made reachable in the self-contained
+    checkout; HEAD stays at the reviewed head.
     """
     if not isinstance(head_ref, str) or not head_ref.startswith("refs/heads/"):
         raise ValueError("expected a full PR head ref")

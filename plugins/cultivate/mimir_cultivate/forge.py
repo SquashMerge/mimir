@@ -4286,7 +4286,7 @@ def prepare_pr_remediation_delivery(
 ) -> PRRemediationOrder | None:
     from .repository import RepositoryInventory
     from .worklink.compute import (
-        PRRemediationHandoff, PRRemediationOrder, resolve_pr_remediation_suites,
+        PR_BASE_UPDATES, PRRemediationHandoff, PRRemediationOrder, resolve_pr_remediation_suites,
     )
 
     binding, scope = state.dispatch_binding, state.action_scope
@@ -4347,6 +4347,9 @@ def prepare_pr_remediation_delivery(
         handoff=PRRemediationHandoff(
             "assignment" if proof.kind == "assigned" else "tag", proof.provider_event_id, proof.version_digest,
         ) if proof else None,
+        # Owner decision D6: the bound triage kind, never the turn, chooses how
+        # Worklink brings the PR current with the verified base tip above.
+        base_update=PR_BASE_UPDATES.get(binding.event_type),
     )
     resolve_pr_remediation_suites(order, root=Path(scope.canonical_root))
 
@@ -6381,3 +6384,30 @@ class GitHubPRPublishProvider:
         except ForgeError:
             return False
         return isinstance(created, dict) and _positive_id(created.get("id"))
+
+    def base_tip(self, repo: str, base_ref: str) -> str | None:
+        """The live tip of the PR's base branch, not the PR's possibly stale ``base.sha``."""
+        if not isinstance(base_ref, str) or not base_ref.startswith("refs/heads/"):
+            return None
+        return _remediation_base_tip(repo, base_ref.removeprefix("refs/heads/"), self._token)
+
+    def update_branch(self, repo: str, number: int, expected_head: str) -> bool | None:
+        """Ask GitHub to merge the base into the PR head only while it is ``expected_head``.
+
+        True: accepted (GitHub applies it asynchronously). False: refused by the
+        provider (for example 422 when the head no longer matches or the merge
+        conflicts, or 403). None: the outcome is unknown (transport, rate limit
+        or 5xx). Only a later observation of the PR head proves either way.
+        """
+        if (_REPOSITORY.fullmatch(repo) is None or not _positive_id(number)
+                or not isinstance(expected_head, str) or not _SHA.fullmatch(expected_head)):
+            return False
+        try:
+            GitHubForgeClient(token=self._token)._request(
+                "PUT", f"/repos/{repo}/pulls/{number}/update-branch", body={"expected_head_sha": expected_head},
+            )
+        except _GitHubRequestError as exc:
+            return None if exc.retryable or exc.status_code is None else False
+        except ForgeError:
+            return None
+        return True

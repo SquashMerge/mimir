@@ -1823,3 +1823,384 @@ def test_pr_remediation_publish_order_round_trips_exactly(publish_case):
                    {**data, "reviews": [{"source_type": "review", "provider_id": 1, "excerpt": "x", "extra": 1}]}):
         with pytest.raises(pr_publish.PRPublishDeferred):
             pr_publish.order_from_ledger(forged)
+
+
+# -- Owner decision D6 (#2379): keep mergeability-triaged PRs current -------------------------------------
+
+
+def _advance_base(case, path="base.txt", text="base change\n"):
+    """A trusted push to the base branch; returns its new tip."""
+    _sh(case.source, "fetch", "-q", str(case.origin), "refs/heads/main")
+    _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+    (case.source / path).write_text(text)
+    _sh(case.source, "add", path)
+    _sh(case.source, "commit", "-qm", f"base change to {path}")
+    _sh(case.source, "push", "-q", str(case.origin), "HEAD:refs/heads/main")
+    return _sh(case.source, "rev-parse", "HEAD")
+
+
+def _collaborator_push(case, text="collaborator\n"):
+    _sh(case.source, "fetch", "-q", str(case.origin), _HEAD_REF)
+    _sh(case.source, "checkout", "-q", "FETCH_HEAD")
+    (case.source / "notes.txt").write_text(text)
+    _sh(case.source, "commit", "-qam", "collaborator change")
+    _sh(case.source, "push", "-q", str(case.origin), f"HEAD:{_HEAD_REF}")
+    return _sh(case.source, "rev-parse", "HEAD")
+
+
+def _base_update_order(case, update, base):
+    """The order the server admits for a mergeability triage of this PR at ``base``."""
+    order = asdict(replace(case.order, base_oid=base, base_update=update))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+    case.order = replace(case.order, base_oid=base, base_update=update)
+
+
+def _parents(case, sha):
+    return _sh(case.origin, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+class _UpdateBranch:
+    """GitHub's update-branch: merges the current base into the head only at the expected head.
+
+    ``mode``: apply (202 and applied), refused (422/409/403, nothing applied),
+    unknown (5xx/transport, not applied), unknown_applied (5xx after GitHub
+    applied it) or late (202, applied only after the controller stops looking).
+    """
+
+    def __init__(self, case, monkeypatch, mode="apply"):
+        from mimir_cultivate.worklink import pr_publish
+
+        self.case, self.mode, self.calls = case, mode, []
+        case.provider.update_branch = self
+        case.provider.base_tip = self.base_tip
+        monkeypatch.setattr(pr_publish, "UPDATE_BRANCH_POLLS", 3)
+        monkeypatch.setattr(pr_publish, "UPDATE_BRANCH_POLL_SECONDS", 0)
+
+    def base_tip(self, repo, base_ref):
+        assert (repo, base_ref) == (_SLUG, "refs/heads/main")
+        return _sh(self.case.origin, "rev-parse", base_ref)
+
+    def apply(self):
+        source, origin = self.case.source, self.case.origin
+        _sh(source, "fetch", "-q", str(origin), "refs/heads/main")
+        base = _sh(source, "rev-parse", "FETCH_HEAD")
+        _sh(source, "fetch", "-q", str(origin), _HEAD_REF)
+        _sh(source, "checkout", "-q", "FETCH_HEAD")
+        _sh(source, "merge", "-q", "--no-ff", "--no-edit", base)
+        _sh(source, "push", "-q", str(origin), f"HEAD:{_HEAD_REF}")
+        self.case.provider.updater = "mimir-bot"
+
+    def __call__(self, repo, number, expected_head):
+        assert (repo, number) == (_SLUG, 31)
+        self.calls.append(expected_head)
+        if expected_head is not None and expected_head != self.case.provider.head():
+            return False  # 422: the head no longer matches.
+        if self.mode == "refused":
+            return False
+        if self.mode == "late":
+            return True
+        if self.mode in {"apply", "unknown_applied"}:
+            self.apply()
+        return None if self.mode.startswith("unknown") else True
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_updates_a_behind_pr_through_update_branch(publish_case, monkeypatch):
+    """A clean PR behind its base: the controller's pinned update-branch, no builder, gate or CAS."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch)
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    # Pinned to the exact reviewed head; GitHub merged the verified base into it.
+    assert github.calls == [case.reviewed]
+    assert _parents(case, published) == [case.reviewed, base]
+    assert case.builds == [] and case.gate.commands == [] and case.pushes == []
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"], row["cas"]) == ("parked_ci", published, None)
+    assert row["result"] == {"published": published, "update_branch": {"expected": case.reviewed, "base": base}}
+    [comment] = case.provider.posted
+    assert "update-branch" in comment and base in comment and published in comment
+
+    # Red CI readmits the owner; the update is done, so it settles without updating again.
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert await case.drain() == "refused:no_change"
+    assert github.calls == [case.reviewed] and case.provider.head() == published and case.builds == []
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_update_branch_consumes_on_green_ci(publish_case, monkeypatch):
+    case = publish_case
+    _base_update_order(case, "update_branch", _advance_base(case))
+    _UpdateBranch(case, monkeypatch)
+    assert await case.drain() == "parked_ci"
+    case.provider.ci = "green"
+    assert await case.drain() is None
+    assert case.row()["phase"] == "terminal"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "consumed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved", ["before_drain", "before_call"])
+async def test_pr_remediation_publish_update_branch_is_pinned_to_the_exact_head(publish_case, monkeypatch, moved):
+    """A moved head is never updated: refused before the call, or by GitHub's expected-head check."""
+    case = publish_case
+    _base_update_order(case, "update_branch", _advance_base(case))
+    github = _UpdateBranch(case, monkeypatch)
+    pushed = []
+    if moved == "before_drain":
+        pushed.append(_collaborator_push(case))
+    else:
+        real = case.provider.push_target
+
+        def push_target(order, live, expected):
+            # A trusted collaborator pushes after the controller observed the head.
+            pushed.append(_collaborator_push(case))
+            return real(order, live, expected)
+
+        case.provider.push_target = push_target
+    assert await case.drain() == "refused:pr_head_moved"
+    # The collaborator's head stands, without a base merge from this owner.
+    assert case.provider.head() == pushed[0] and _parents(case, pushed[0]) == [case.reviewed]
+    assert github.calls == ([] if moved == "before_drain" else [case.reviewed])
+    assert case.builds == [] and case.pushes == []
+    assert case.row()["phase"] == "terminal"
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["refused", "unknown", "unknown_applied", "late"])
+async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_retryable(
+    publish_case, monkeypatch, mode,
+):
+    """A failed or unobserved update-branch changes nothing and never routes to a builder.
+
+    The owner returns to the FIFO (bounded by its generations); an unknown
+    outcome is re-observed, and a late-landing update is recognized by the same
+    proof rather than requested again.
+    """
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, mode)
+    outcome = await case.drain()
+    assert case.builds == [] and case.gate.commands == [] and case.pushes == []
+    if mode == "unknown_applied":
+        assert outcome == "parked_ci" and github.calls == [case.reviewed]
+        assert _parents(case, case.provider.head()) == [case.reviewed, base]
+        return
+    row = case.row()
+    assert outcome == "deferred" and case.provider.head() == case.reviewed
+    assert (row["phase"], row["cas"], row["result"], row["slot"]) == ("queued", None, None, False)
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
+    if mode == "late":
+        github.apply()  # GitHub finishes after the controller stopped observing.
+    else:
+        github.mode = "apply"
+    assert await case.drain() == "parked_ci"
+    assert _parents(case, case.provider.head()) == [case.reviewed, base]
+    assert github.calls == [case.reviewed] * (1 if mode == "late" else 2)
+    assert case.row()["launch_generation"] == 2 and case.builds == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [
+    "unattested", "ownership_changed", "no_destination", "destination_mismatch", "base_unobservable",
+    "fetched_base_differs",
+])
+async def test_pr_remediation_publish_base_update_requires_proof_before_its_effect(publish_case, monkeypatch, problem):
+    """Ownership, destination and the live base are proven before update-branch or a base merge."""
+    case = publish_case
+    update = "merge" if problem == "fetched_base_differs" else "update_branch"
+    base = _advance_base(case, "app.py" if update == "merge" else "base.txt", "value = 5\n")
+    _base_update_order(case, update, base)
+    github = _UpdateBranch(case, monkeypatch)
+    provider = case.provider
+    if problem == "unattested":
+        provider.attested = None
+    elif problem == "ownership_changed":
+        provider.attested = False
+    elif problem == "no_destination":
+        provider.target = False
+    elif problem == "destination_mismatch":
+        real = provider.push_target
+        provider.push_target = lambda order, live, expected: (
+            replace(real(order, live, expected)[0], expected_oid="f" * 40), real(order, live, expected)[1])
+    elif problem == "base_unobservable":
+        provider.base_tip = lambda repo, base_ref: None
+    else:
+        # The provider still reports the verified tip, but the fetched base differs.
+        provider.base_tip = lambda repo, base_ref: base
+        _advance_base(case, "later.txt", "later\n")
+    outcome = await case.drain()
+    assert github.calls == [] and case.builds == [] and case.pushes == [] and case.provider.head() == case.reviewed
+    row = case.row()
+    if problem in {"ownership_changed", "destination_mismatch"}:
+        assert outcome == f"refused:{problem}" and row["phase"] == "terminal"
+    else:
+        assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_merges_the_verified_base_into_a_conflicting_pr(publish_case, monkeypatch):
+    """A conflicting PR: the builder merges the order's verified base, then the gate and CAS publish."""
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 5\n")
+    _base_update_order(case, "merge", base)
+    _UpdateBranch(case, monkeypatch)
+
+    def resolve(work, prepared):
+        prompt = prepared.work_order.prompt
+        assert f"git merge --no-ff {base}" in prompt and "conflicts with its base branch refs/heads/main" in prompt
+        # The controller made the verified base reachable in the checkout.
+        assert subprocess.run(["git", "-C", str(work), "cat-file", "-e", f"{base}^{{commit}}"]).returncode == 0
+        _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "add", "app.py")
+        _sh(work, "commit", "-qm", "Merge the verified base")
+        return True
+
+    case.builder.hook = resolve
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    assert _parents(case, published) == [case.reviewed, base]
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    assert len(case.builds) == 1 and case.row()["cas"]["expected"] == case.reviewed
+    assert any(base in text and "merges the verified base" in text for text in case.provider.posted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["ignored", "markers"])
+async def test_pr_remediation_publish_conflicting_base_requires_the_merged_base(publish_case, monkeypatch, problem):
+    """The candidate must contain the verified base, without unresolved conflict markers."""
+    case = publish_case
+    base = _advance_base(case, "app.py", "value = 5\n")
+    _base_update_order(case, "merge", base)
+    _UpdateBranch(case, monkeypatch)
+
+    def build(work, prepared):
+        if problem == "markers":
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            _sh(work, "add", "-A")
+            _sh(work, "commit", "-qm", "Commit the conflict as is")
+        else:
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Ignore the base merge instruction")
+        return True
+
+    case.builder.hook = build
+    assert await case.drain() == "refused:unverified_merge"
+    assert case.pushes == [] and case.provider.head() == case.reviewed and case.gate.commands == []
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("update", "moved"), [
+    ("update_branch", "before_call"), ("merge", "before_build"), ("merge", "before_cas"),
+])
+async def test_pr_remediation_publish_base_update_rederives_when_the_base_moves(
+    publish_case, monkeypatch, update, moved,
+):
+    """A base that moved after verification is never published stale; a new triage binds the new tip."""
+    case = publish_case
+    conflicting = update == "merge"
+    base = _advance_base(case, "app.py" if conflicting else "base.txt", "value = 5\n" if conflicting else "one\n")
+    _base_update_order(case, update, base)
+    github = _UpdateBranch(case, monkeypatch)
+    if moved == "before_build":
+        _advance_base(case, "later.txt", "later\n")
+    elif moved == "before_call":
+        real = case.provider.push_target
+
+        def push_target(order, live, expected):
+            _advance_base(case, "later.txt", "later\n")
+            return real(order, live, expected)
+
+        case.provider.push_target = push_target
+
+    def resolve(work, prepared):
+        _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+        (work / "app.py").write_text("value = 3\n")
+        _sh(work, "add", "app.py")
+        _sh(work, "commit", "-qm", "Merge the verified base")
+        if moved == "before_cas":
+            _advance_base(case, "later.txt", "later\n")  # The base moves while the builder works.
+        return True
+
+    case.builder.hook = resolve
+    assert await case.drain() == "refused:base_moved"
+    assert case.provider.head() == case.reviewed and case.pushes == [] and github.calls == []
+    assert len(case.builds) == (1 if moved == "before_cas" else 0)
+    row = case.row()
+    assert row["phase"] == "terminal" and row["cas"] is None
+    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    assert any("without publishing" in text for text in case.provider.posted)
+
+
+def test_pr_remediation_publish_base_update_orders_are_owned_mergeability_only(publish_case):
+    from mimir_cultivate.worklink import compute, pr_publish
+
+    case = publish_case
+    data = case.row()["order"]
+    assert data["base_update"] is None
+    for update in ("update_branch", "merge"):
+        valid = {**data, "base_update": update}
+        assert json.loads(json.dumps(asdict(pr_publish.order_from_ledger(valid)))) == valid
+        assert pr_publish.order_from_ledger({**valid, "ownership_basis": "publisher_author"}).base_update == update
+    limit = asdict(compute.PRRemediationCILimit("scope", data["head_oid"], data["base_oid"], "tests/test_app.py"))
+    for forged in ({**data, "base_update": "rebase"}, {**data, "base_update": "merge", "ownership_basis": "assignment"},
+                   {**data, "base_update": "update_branch", "ci_limit": limit}):
+        with pytest.raises(pr_publish.PRPublishDeferred):
+            pr_publish.order_from_ledger(forged)
+    # Only a conflicting-base order may instruct its builder to merge the base.
+    with pytest.raises(ValueError, match="conflicting-base"):
+        compute.prepare_pr_remediation_leaf(case.order, None, backend=None, home=case.home, timeout_s=1,
+                                            merge_base=True)
+
+
+@pytest.mark.parametrize(("status", "verdict"), [
+    (202, True), (422, False), (409, False), (403, False), (500, None), (502, None), (429, None), ("transport", None),
+])
+def test_pr_remediation_publish_provider_update_branch_pins_the_expected_head(monkeypatch, status, verdict):
+    sent = []
+
+    def request(self, method, endpoint, *, body=None, **_):
+        sent.append((method, endpoint, body))
+        if status == "transport":
+            raise forge._ContentFreeGitHubRequestError("forge transport failed", retryable=True)
+        if status != 202:
+            raise forge._ContentFreeGitHubRequestError(
+                "failed", retryable=status == 429 or status >= 500, status_code=status,
+            )
+        return {"message": "Updating pull request branch.", "url": f"https://github.com/{_SLUG}/pull/31"}
+
+    monkeypatch.setattr(forge.GitHubForgeClient, "_request", request)
+    provider = forge.GitHubPRPublishProvider("token", home=Path("/nonexistent"))
+    head = "a" * 40
+    assert provider.update_branch(_SLUG, 31, head) is verdict
+    assert sent == [("PUT", f"/repos/{_SLUG}/pulls/31/update-branch", {"expected_head_sha": head})]
+    # Without an exact head there is nothing to pin; nothing is sent.
+    for bad in (None, "a" * 39, "HEAD"):
+        assert provider.update_branch(_SLUG, 31, bad) is False
+    assert provider.update_branch("not a repo", 31, head) is False
+    assert len(sent) == 1
+
+
+def test_pr_remediation_publish_provider_reads_the_live_base_tip(monkeypatch):
+    tip = "b" * 40
+    provider, calls = _provider_reads(monkeypatch, {
+        f"repos/{_SLUG}/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": tip}},
+        f"repos/{_SLUG}/git/ref/heads/tag-like": {"ref": "refs/heads/tag-like", "object": {"type": "tag", "sha": tip}},
+    })
+    assert provider.base_tip(_SLUG, "refs/heads/main") == tip
+    assert provider.base_tip(_SLUG, "refs/heads/tag-like") is None
+    assert provider.base_tip(_SLUG, "refs/heads/missing") is None
+    assert provider.base_tip(_SLUG, "main") is None and len(calls) == 3

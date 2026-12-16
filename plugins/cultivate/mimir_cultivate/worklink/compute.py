@@ -240,6 +240,12 @@ class PRRemediationCILimit:
             raise ValueError("invalid bound CI failure diagnostic")
 
 
+# How a mergeability order brings the PR current with its verified base_oid
+# (owner decision D6, #2379). The server derives it from the bound triage kind;
+# the triage turn never chooses it.
+PR_BASE_UPDATES = {"pr_mergeability_rebase": "update_branch", "pr_mergeability_conflicting": "merge"}
+
+
 @dataclass(frozen=True)
 class PRRemediationOrder:
     """Protected PR order data. Does not confer provider or publication authority."""
@@ -261,6 +267,10 @@ class PRRemediationOrder:
     suite_ids: tuple[str, ...] = ()
     handoff: PRRemediationHandoff | None = None
     ci_limit: PRRemediationCILimit | None = None
+    # ``update_branch``: a clean PR behind base_oid; the controller calls GitHub's
+    # update-branch pinned to the head. ``merge``: a conflicting PR; the builder
+    # merges base_oid. None: no base update (review or CI remediation).
+    base_update: Literal["update_branch", "merge"] | None = None
     kind: Literal["pr_remediation"] = field(default="pr_remediation", init=False)
 
     def __post_init__(self) -> None:
@@ -297,6 +307,13 @@ class PRRemediationOrder:
             or (self.ci_limit.head_oid, self.ci_limit.base_oid) != (self.head_oid, self.base_oid)
         ):
             raise ValueError("CI edit limit does not bind the PR remediation order")
+        # Only mergeability triage of an owned PR (the bot's, or one Worklink
+        # published) records a base update; it never carries a CI edit limit.
+        if self.base_update is not None and (
+            self.base_update not in PR_BASE_UPDATES.values()
+            or self.ownership_basis not in {"bot_author", "publisher_author"} or self.ci_limit is not None
+        ):
+            raise ValueError("invalid PR remediation base update")
         object.__setattr__(self, "reviews", reviews)
         object.__setattr__(self, "ci", ci)
         object.__setattr__(self, "suite_ids", suite_ids)
@@ -501,14 +518,19 @@ class PreparedPRRemediation:
 def prepare_pr_remediation_leaf(
     order: PRRemediationOrder, checkout: ExactPRCheckout, *, backend: OpenCodeBackend,
     home: Path, timeout_s: int, transcript_root: Path | None = None, merge_oid: str | None = None,
+    merge_base: bool = False,
 ) -> PreparedPRRemediation:
     """Prepare the existing OpenCode leaf; no forge or publication operation occurs here.
 
     ``merge_oid`` is a controller-verified moved PR head that did not merge
     cleanly; the trusted part of the prompt asks the builder to merge it.
+    ``merge_base`` asks the builder to merge the order's verified ``base_oid``
+    (a conflicting PR, owner decision D6); the controller fetched it into the checkout.
     """
     if merge_oid is not None:
         _pr_oid(merge_oid)
+    if merge_base and order.base_update != "merge":
+        raise ValueError("only a conflicting-base order merges its verified base")
     from .backends.base import WorkOrder
     from .backends.opencode import OpenCodeBackend, _prompt_for_order, validate_test_env
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
@@ -592,7 +614,7 @@ def prepare_pr_remediation_leaf(
                 else:
                     record.pop("excerpt_truncated", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
-                order, commands, evidence, edit_limit, merge_oid=merge_oid,
+                order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
             ))
             text = _prompt_for_order(work_order, request.shell_allowlist)
             if len(text.encode()) > 1024 * 1024:
@@ -665,10 +687,16 @@ _PR_TEST_REPAIR_GUIDANCE = (
 
 def _pr_remediation_prompt(
     order: PRRemediationOrder, commands: object, evidence: object, edit_limit: str,
-    *, merge_oid: str | None = None,
+    *, merge_oid: str | None = None, merge_base: bool = False,
 ) -> str:
     limit = f"{edit_limit}\n\n" if edit_limit else ""
     merge = (
+        f"The PR conflicts with its base branch {order.base_ref}. The controller verified its tip "
+        f"{order.base_oid}, which is already in this checkout. First run `git merge --no-ff {order.base_oid}`, "
+        "resolve every conflict keeping both sides' intent, and commit the merge; then make sure the "
+        "requested change still holds.\n"
+    ) if merge_base else ""
+    merge += (
         f"The PR head moved to {merge_oid}, which is already in this checkout and does not merge "
         f"cleanly. First run `git merge --no-ff {merge_oid}`, resolve every conflict keeping both "
         "sides' intent, and commit the merge; then make sure the requested change still holds.\n"
