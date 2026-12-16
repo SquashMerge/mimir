@@ -1232,7 +1232,18 @@ A moved base re-derives. Both paths re-check the live base tip immediately befor
 - An unobservable tip defers.
 - Under a frozen CI edit limit, the candidate is measured against a plain merge of the base, so only the builder's own edits count. A conflict resolution outside the limit still refuses.
 
-**A confirmed CAS is finished, never rebuilt.** The record written before the CAS holds the candidate, the conditional head, the gate evidence and any merged base. Once the provider shows the candidate, the controller posts one idempotent report, records the published head with its gate evidence, and parks CI. If the controller dies first, or the report cannot be confirmed yet, the owner stays `publishing`. Orphan recovery then finishes it from the same record, so the next generation builds on the published head.
+**Every send is recorded and resolved, never rebuilt.** This covers both the CAS push and the update-branch call. The order is fixed:
+1. Local preparation: the publication checkout and its private Git metadata.
+2. The protected record (stage `sending`). It holds the candidate or expected head, the gate evidence and any merged base.
+3. The live base check, as the last step before the send. A moved base is merged and re-gated for PR repair, and settles for a base-update order. Either way the record is marked `withdrawn`.
+4. The send.
+
+Afterwards:
+- An acknowledged push, or an update proven on the PR, is `acknowledged`. The controller posts one idempotent report, records the published head with its evidence, and parks CI. It needs no PR read.
+- A definitive refusal (the lease, or the provider) is `rejected`, and the owner may be readmitted.
+- An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`. Orphan recovery resolves it later. It has landed when the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Only the authoritative branch tip (Git refs, not the PR's possibly lagging head), read at least `SEND_SETTLE_SECONDS` after the send, proves that nothing landed. A PR read of the old head never does.
+
+A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move.
 
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.

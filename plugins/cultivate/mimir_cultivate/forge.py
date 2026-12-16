@@ -6391,6 +6391,17 @@ class GitHubPRPublishProvider:
             return None
         return _remediation_base_tip(repo, base_ref.removeprefix("refs/heads/"), self._token)
 
+    def head_tip(self, repo: str, head_ref: str) -> str | None:
+        """The live tip of the PR's head branch from Git refs.
+
+        A push is visible here when it completes; the PR's own head and pull
+        ref can trail it, so only this read can show that a send did not land.
+        """
+        if (not isinstance(repo, str) or _REPOSITORY.fullmatch(repo) is None
+                or not isinstance(head_ref, str) or not head_ref.startswith("refs/heads/")):
+            return None
+        return _remediation_base_tip(repo, head_ref.removeprefix("refs/heads/"), self._token)
+
     def update_branch(self, repo: str, number: int, expected_head: str) -> bool | None:
         """Ask GitHub to merge the base into the PR head only while it is ``expected_head``.
 

@@ -1152,6 +1152,11 @@ class _Provider:
         assert (repo, base_ref) == (_SLUG, "refs/heads/main")
         return _sh(self.origin, "rev-parse", base_ref)
 
+    def head_tip(self, repo, head_ref):
+        """The branch as Git refs show it; the PR read (``live_pr``) may lag behind it."""
+        assert (repo, head_ref) == (_SLUG, _HEAD_REF)
+        return self.head() if self.observable else None
+
     def ci_generation(self, repo, sha):
         if self.ci is None:
             raise forge.PRRemediationDeferred("pending")
@@ -1307,8 +1312,12 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     row = case.row()
     assert (row["phase"], row["slot"], row["ci"]["head"]) == ("parked_ci", False, published)
     # The record written before the CAS holds everything its report needs.
-    assert row["cas"] == {"expected": case.reviewed, "candidate": published, "generation": 1,
-                          "gate": row["result"]["gate"], "base": None}
+    cas = row["cas"]
+    assert {key: cas[key] for key in ("kind", "stage", "expected", "candidate", "generation", "gate", "base")} == {
+        "kind": "push", "stage": "acknowledged", "expected": case.reviewed, "candidate": published,
+        "generation": 1, "gate": row["result"]["gate"], "base": None,
+    }
+    assert isinstance(cas["sent_at"], int)
     assert row["result"]["published"] == published
     command = row["result"]["gate"]["command"]
     # The configured suite leg, resolved exactly as for the ordinary leaf.
@@ -1942,7 +1951,9 @@ async def test_pr_remediation_publish_updates_a_behind_pr_through_update_branch(
     assert _parents(case, published) == [case.reviewed, base]
     assert case.builds == [] and case.gate.commands == [] and case.pushes == []
     row = case.row()
-    assert (row["phase"], row["ci"]["head"], row["cas"]) == ("parked_ci", published, None)
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", published)
+    assert (row["cas"]["kind"], row["cas"]["stage"], row["cas"]["published"]) == (
+        "update_branch", "acknowledged", published)
     assert row["result"] == {"published": published, "update_branch": {"expected": case.reviewed, "base": base}}
     [comment] = case.provider.posted
     assert "update-branch" in comment and base in comment and published in comment
@@ -1999,12 +2010,16 @@ async def test_pr_remediation_publish_update_branch_is_pinned_to_the_exact_head(
 async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_retryable(
     publish_case, monkeypatch, mode,
 ):
-    """A failed or unobserved update-branch changes nothing and never routes to a builder.
+    """A refused update-branch changes nothing; an accepted or unknown one is never requested again.
 
-    The owner returns to the FIFO (bounded by its generations); an unknown
-    outcome is re-observed, and a late-landing update is recognized by the same
-    proof rather than requested again.
+    A refusal returns the owner to the FIFO (bounded by its generations). An
+    accepted or unknown update that is not observed yet stays ``publishing``.
+    Recovery resolves it from the branch: a late-landing update is recognized
+    by the same proof, and only the authoritative branch tip, after the send
+    settles, shows that nothing landed.
     """
+    from mimir_cultivate.worklink import pr_publish
+
     case = publish_case
     base = _advance_base(case)
     _base_update_order(case, "update_branch", base)
@@ -2016,17 +2031,27 @@ async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_ret
         assert _parents(case, case.provider.head()) == [case.reviewed, base]
         return
     row = case.row()
-    assert outcome == "deferred" and case.provider.head() == case.reviewed
-    assert (row["phase"], row["cas"], row["result"], row["slot"]) == ("queued", None, None, False)
-    assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
-    if mode == "late":
-        github.apply()  # GitHub finishes after the controller stopped observing.
-    else:
+    assert case.provider.head() == case.reviewed and github.calls == [case.reviewed]
+    if mode == "refused":
+        assert outcome == "deferred" and (row["phase"], row["result"], row["slot"]) == ("queued", None, False)
+        assert row["cas"]["stage"] == "rejected"
+        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
         github.mode = "apply"
-    assert await case.drain() == "parked_ci"
-    assert _parents(case, case.provider.head()) == [case.reviewed, base]
-    assert github.calls == [case.reviewed] * (1 if mode == "late" else 2)
-    assert case.row()["launch_generation"] == 2 and case.builds == []
+        assert await case.drain() == "parked_ci"
+        assert github.calls == [case.reviewed] * 2 and case.row()["launch_generation"] == 2
+    else:
+        assert outcome == "publishing" and (row["phase"], row["cas"]["stage"]) == ("publishing", "sending")
+        assert await case.drain() is None and case.row()["phase"] == "publishing"  # Unresolved: kept.
+        if mode == "late":
+            github.apply()  # GitHub finishes after the controller stopped observing.
+            assert await case.drain() is None
+            assert github.calls == [case.reviewed] and case.row()["phase"] == "parked_ci"
+        else:
+            github.mode = "apply"
+            case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+            assert await case.drain() == "parked_ci"  # Proven not landed, readmitted, then updated.
+            assert github.calls == [case.reviewed] * 2 and case.row()["launch_generation"] == 2
+    assert _parents(case, case.provider.head()) == [case.reviewed, base] and case.builds == []
 
 
 @pytest.mark.asyncio
@@ -2064,7 +2089,9 @@ async def test_pr_remediation_publish_base_update_requires_proof_before_its_effe
     if problem in {"ownership_changed", "destination_mismatch"}:
         assert outcome == f"refused:{problem}" and row["phase"] == "terminal"
     else:
-        assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
+        assert outcome == "deferred" and row["phase"] == "queued"
+        # The base is the last check before the call: an unproven one withdraws the unsent record.
+        assert (row["cas"] or {}).get("stage") == ("withdrawn" if problem == "base_unobservable" else None)
 
 
 @pytest.mark.asyncio
@@ -2160,7 +2187,9 @@ async def test_pr_remediation_publish_base_update_rederives_when_the_base_moves(
     assert case.provider.head() == case.reviewed and case.pushes == [] and github.calls == []
     assert len(case.builds) == (1 if moved == "before_cas" else 0)
     row = case.row()
-    assert row["phase"] == "terminal" and row["cas"] is None
+    assert row["phase"] == "terminal"
+    # Checked before the build, no record; checked last before the send, the record is withdrawn.
+    assert (row["cas"] or {}).get("stage") == (None if moved == "before_build" else "withdrawn")
     assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
     assert any("without publishing" in text for text in case.provider.posted)
 
@@ -2269,7 +2298,8 @@ async def test_pr_remediation_repair_never_publishes_against_an_unproven_base(pu
         assert outcome == "refused:base_rewritten" and row["phase"] == "terminal"
         assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
     else:
-        assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
+        assert outcome == "deferred" and row["phase"] == "queued"
+        assert (row["cas"] or {}).get("stage") == (None if problem == "unobservable_at_start" else "withdrawn")
     if problem == "keeps_moving":
         assert len(case.gate.commands) == 3  # Bounded with the head race, re-gated each time.
     if problem == "unobservable_at_start":
@@ -2434,6 +2464,292 @@ async def test_pr_remediation_publish_finishes_a_confirmed_cas_and_repairs_from_
     assert await case.drain() == "parked_ci"
     assert starts == [published]
     assert case.row()["cas"]["expected"] == published and _parents(case, case.provider.head()) == [published]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order_type", ["repair", "repair_crash", "merge"])
+async def test_pr_remediation_publish_rechecks_the_base_after_preparation(publish_case, monkeypatch, order_type):
+    """The base check is the last step before the send, after checkout allocation and capture.
+
+    The base moves while the publication checkout is captured; the PR head is
+    unchanged. The prepared candidate is never pushed. PR repair merges the new
+    tip and re-gates; a merge order settles for re-derivation (D6). The unsent
+    record is withdrawn, never left looking like a possible send.
+    """
+    from mimir_cultivate.worklink import safe_git
+
+    case = publish_case
+    if order_type == "merge":
+        base = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", base)
+        _UpdateBranch(case, monkeypatch)  # Supplies the live base tip.
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    real_capture = safe_git.ControllerGitPublication.capture.__func__
+    moved = []
+
+    def capture(cls, fd, mirror, branch, metadata_root):
+        publication = real_capture(cls, fd, mirror, branch, metadata_root)
+        if branch == "worklink/pr-gate" and not moved:
+            moved.append(_advance_base(case, "late.txt", "late\n"))
+        return publication
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "capture", classmethod(capture))
+    if order_type == "repair_crash":
+        # The controller dies while re-gating, after it withdrew the unsent record.
+        real_launch, launches = case.gate._launch_contained, []
+
+        async def launch(spec, command):
+            launches.append(command)
+            if len(launches) == 2:
+                raise _Crash
+            return await real_launch(spec, command)
+
+        case.gate._launch_contained = launch
+        with pytest.raises(_Crash):
+            await case.drain()
+        row = case.row()
+        assert (row["phase"], row["cas"]["stage"]) == ("publishing", "withdrawn") and case.pushes == []
+        case.gate._launch_contained = real_launch
+        # A withdrawn record proves nothing was sent: recovery readmits, and the next generation publishes.
+        assert await case.drain() == "parked_ci"
+        assert len(case.pushes) == 1 and case.row()["launch_generation"] == 2
+        published = case.provider.head()
+        assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", moved[0], published],
+                              capture_output=True).returncode == 0  # It contains the moved base.
+        return
+    outcome = await case.drain()
+    [tip] = moved
+    if order_type == "merge":
+        assert outcome == "refused:base_moved" and case.pushes == [] and case.provider.head() == case.reviewed
+        assert case.row()["cas"]["stage"] == "withdrawn"
+        return
+    assert outcome == "parked_ci"
+    published = case.provider.head()
+    [push] = case.pushes  # Only the reconciled candidate was ever sent.
+    assert push[-1].startswith(f"{published}^{{commit}}:")
+    assert tip in _parents(case, published) and len(case.gate.commands) == 2
+    assert case.row()["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+
+
+def _lagging_reads(case):
+    """PR reads that, once ``since`` is set, stay at that head (the pull ref too), or are unavailable."""
+    real = case.provider.live_pr
+    state = {"since": None, "unavailable": False}
+
+    def live_pr(repo, number):
+        if state["since"] is None:
+            return real(repo, number)
+        if state["unavailable"]:
+            return None
+        return {"state": "open", "head_oid": state["since"], "head_repo": _SLUG, "head_ref": _HEAD_REF}
+
+    case.provider.live_pr = live_pr
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_", [
+    "ack_unavailable", "ack_lagging", "unknown_landed", "unknown_landed_tip_visible", "unknown_not_landed",
+    "crash_after_send",
+])
+async def test_pr_remediation_publish_never_readmits_an_acknowledged_or_unresolved_send(
+    publish_case, monkeypatch, exit_,
+):
+    """Every exit from a send that was acknowledged or is unresolved finishes from the record or stays publishing.
+
+    A PR read of the old head may lag and never proves that a send did not
+    land; only the authoritative branch tip, once the send has settled, does.
+    A landed send gets one gate-bearing report and becomes the next repair's
+    starting head. A send proven not to have landed readmits and is retried.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    lag["unavailable"] = exit_ == "ack_unavailable"
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        lag["since"] = destination.expected_oid  # From here on the PR read trails the branch.
+        sends.append(candidate_oid)
+        if exit_ != "unknown_not_landed" or len(sends) > 1:
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+        if len(sends) > 1:
+            return
+        if exit_ in {"unknown_landed", "unknown_landed_tip_visible", "unknown_not_landed"}:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        if exit_ == "crash_after_send":
+            raise _Crash
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    real_tip = case.provider.head_tip
+    if exit_ == "unknown_landed":
+        case.provider.head_tip = lambda repo, ref: None  # Not even the branch can be read yet.
+    if exit_ == "crash_after_send":
+        with pytest.raises(_Crash):
+            await case.drain()
+        outcome = "crashed"
+    else:
+        outcome = await case.drain()
+    candidate = sends[0]
+    row = case.row()
+    if exit_ in {"ack_unavailable", "ack_lagging"}:
+        assert outcome == "parked_ci"  # Acknowledged: finished from the record, whatever the read shows.
+    elif exit_ == "unknown_landed_tip_visible":
+        assert outcome == "parked_ci"  # Unknown, but the branch already shows the candidate.
+    else:
+        assert outcome in {"publishing", "crashed"} and row["phase"] == "publishing"
+        assert row["cas"]["candidate"] == candidate and row["cas"]["stage"] == "sending"
+        case.provider.head_tip = real_tip
+        if exit_ == "unknown_not_landed":
+            # The PR read shows the old head, but nothing is proven before the send settles.
+            assert await case.drain() is None and case.row()["phase"] == "publishing"
+            case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+            lag["since"] = None
+            assert await case.drain() == "parked_ci"  # Proven not landed: readmitted, then sent again.
+            assert len(sends) == 2 and len(case.pushes) == 1 and case.row()["launch_generation"] == 2
+            assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
+            return
+        assert await case.drain() is None  # Recovery finishes it from the record and the branch.
+    published = case.provider.head()
+    assert published == candidate and len(sends) == 1 and len(case.pushes) == 1
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", candidate)
+    assert row["result"] == {"published": candidate, "gate": row["cas"]["gate"]}
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert len(reports) == 1 and candidate in reports[0] and row["cas"]["gate"]["command"] in reports[0]
+
+    # Red CI readmits while the PR read still trails; the next repair starts at the confirmed SHA.
+    lag["unavailable"], lag["since"] = False, case.reviewed
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    starts = []
+
+    def repair(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "repair")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert starts == [candidate] and case.row()["cas"]["expected"] == candidate
+    assert _parents(case, case.provider.head()) == [candidate]
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_parked_ci_is_not_readmitted_by_a_lagging_read(publish_case):
+    """A PR read trailing the parked SHA, while the branch is at it, is a lag: CI is still observed."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    lag = _lagging_reads(case)
+    lag["since"] = case.reviewed
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "deferred"}
+    assert case.row()["phase"] == "parked_ci" and case.builds and len(case.builds) == 1
+    case.provider.head_tip = lambda repo, ref: case.reviewed  # The branch really moved back.
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+
+
+def test_pr_remediation_publish_provider_reads_the_live_head_tip(monkeypatch):
+    tip = "c" * 40
+    provider, calls = _provider_reads(monkeypatch, {
+        f"repos/{_SLUG}/git/ref/heads/feature%2Fx": {"ref": "refs/heads/feature/x",
+                                                       "object": {"type": "commit", "sha": tip}},
+    })
+    assert provider.head_tip(_SLUG, "refs/heads/feature/x") == tip
+    assert provider.head_tip(_SLUG, "refs/heads/missing") is None
+    assert provider.head_tip(_SLUG, "feature/x") is None
+    assert provider.head_tip("not a repo", "refs/heads/feature/x") is None
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_update_branch_unproven_landing_stays_publishing(publish_case, monkeypatch):
+    """An update that is observed but not yet proven (no authenticated activity) is never requested again."""
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch)
+
+    def update_branch(repo, number, expected_head):
+        accepted = github(repo, number, expected_head)
+        case.provider.updater = None  # The activity API has not recorded the update yet.
+        return accepted
+
+    case.provider.update_branch = update_branch
+    assert await case.drain() == "publishing"
+    row = case.row()
+    assert (row["phase"], row["cas"]["stage"]) == ("publishing", "sending") and github.calls == [case.reviewed]
+    case.provider.updater = "mimir-bot"
+    assert await case.drain() is None  # Recovery proves it from the same record.
+    row = case.row()
+    assert row["phase"] == "parked_ci" and row["result"]["published"] == case.provider.head()
+    assert github.calls == [case.reviewed] and _parents(case, case.provider.head()) == [case.reviewed, base]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pull_ref", ["current", "lagging"])
+async def test_pr_remediation_publish_resolves_a_landed_send_under_a_later_push(publish_case, monkeypatch, pull_ref):
+    """A send that landed and was then built on is landed, even after the send settles.
+
+    The branch tip moves past the candidate (a trusted collaborator pushes on
+    top). Recovery proves landing by ancestry from the exactly fetched head.
+    While that head cannot be fetched exactly, the send stays pending; it is
+    never declared lost.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+        if len(sends) == 1:
+            lag["since"] = destination.expected_oid
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    real_tip = case.provider.head_tip
+    case.provider.head_tip = lambda repo, ref: None
+    assert await case.drain() == "publishing"
+    [candidate] = sends
+    case.provider.head_tip = real_tip
+    later = _collaborator_push(case)  # Built on the landed candidate.
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    if pull_ref == "lagging":
+        # The PR read and its pull ref still trail; the branch tip cannot be fetched exactly yet.
+        assert await case.drain() is None
+        assert case.row()["phase"] == "publishing" and case.row()["cas"]["stage"] == "sending"
+        return
+    lag["since"] = None
+
+    def repair(work, prepared):
+        (work / "app.py").write_text("value = 6\n")
+        _sh(work, "commit", "-qam", "repair on top of the moved head")
+        return True
+
+    case.builder.hook = repair  # The moved head readmits a next repair, built on the landed candidate.
+    await case.drain()
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert any(f"`{candidate}`" in text.split("\n")[1] for text in reports)  # Landed: reported, not lost.
+    assert case.row()["result"]["published"] != case.reviewed
+    assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", later,
+                           case.provider.head()], capture_output=True).returncode == 0
 
 
 @pytest.mark.parametrize(("status", "verdict"), [
