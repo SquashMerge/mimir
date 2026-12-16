@@ -1612,8 +1612,9 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
     candidate = "c" * 40
     gate = {"command": "git rev-parse HEAD", "sequence": 12, "tree": "d" * 40, "suites": ["focused"],
             "status": "passed"}
-    cas = {"expected": case.reviewed, "candidate": candidate, "generation": row["launch_generation"],
-           "base": None, **({} if observed == "candidate_without_gate" else {"gate": gate})}
+    cas = {"kind": "push", "expected": case.reviewed, "candidate": candidate, "generation": row["launch_generation"],
+           "base": None, "gated_base": case.order.base_oid,
+           **({} if observed == "candidate_without_gate" else {"gate": gate})}
     ownership.update_pr_owner(case.home, _SLUG, 31, owner_id="delivery-1", generation=row["launch_generation"],
                               phase="publishing", cas=cas)
     if observed == "candidate_without_gate":
@@ -2013,13 +2014,13 @@ async def test_pr_remediation_publish_update_branch_is_pinned_to_the_exact_head(
 async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_retryable(
     publish_case, monkeypatch, mode,
 ):
-    """A refused update-branch changes nothing; an accepted or unknown one is never requested again.
+    """A refused update-branch changes nothing; an accepted one is never requested again.
 
     A refusal returns the owner to the FIFO (bounded by its generations). An
     accepted or unknown update that is not observed yet stays ``publishing``.
     Recovery resolves it from the branch: a late-landing update is recognized
-    by the same proof, and only the authoritative branch tip, after the send
-    settles, shows that nothing landed.
+    by the same proof. GitHub queued an accepted request, so it is never
+    requested again; an unknown answer is replayed, pinned to the same head.
     """
     from mimir_cultivate.worklink import pr_publish
 
@@ -2044,19 +2045,22 @@ async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_ret
         assert github.calls == [case.reviewed] * 2 and case.row()["launch_generation"] == 2
     else:
         assert outcome == "publishing" and (row["phase"], row["cas"]["stage"]) == ("publishing", "sending")
+        assert row["cas"].get("accepted", False) is (mode == "late")
         assert await case.drain() is None and case.row()["phase"] == "publishing"  # Unresolved: kept.
-        # Past the settle window at the old head: resent pinned to the same expected head, in place.
+        # Past the settle window at the old head: an unknown answer is replayed, pinned to the same
+        # expected head, in place; the accepted request is queued at GitHub and never requested again.
         case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
         if mode == "unknown":
             github.mode = "apply"
+        requests = [case.reviewed] * (2 if mode == "unknown" else 1)
         assert await case.drain() is None
-        assert github.calls == [case.reviewed] * 2 and case.row()["phase"] == "publishing"
+        assert github.calls == requests and case.row()["phase"] == "publishing"
         if mode == "late":
-            github.apply()  # GitHub finishes the first request after the resend was accepted.
+            github.apply()  # GitHub finally applies the queued request.
         assert await case.drain() is None  # Recovery recognizes the landing from the record.
         row = case.row()
         assert row["phase"] == "parked_ci" and (row["launch_generation"], row["charged"]) == (1, 0)
-        assert github.calls == [case.reviewed] * 2  # Never requested again once it landed.
+        assert github.calls == requests  # Never requested again once it landed.
     assert _parents(case, case.provider.head()) == [case.reviewed, base] and case.builds == []
 
 
@@ -2779,11 +2783,11 @@ async def test_pr_remediation_publish_resend_is_a_compare_and_swap(publish_case,
     if kind == "update_branch":
         base = _advance_base(case)
         _base_update_order(case, "update_branch", base)
-        github = _UpdateBranch(case, monkeypatch, "late")
+        github = _UpdateBranch(case, monkeypatch, "unknown")
 
         def update_branch(repo, number, expected_head):
             if github.calls:
-                github.apply()  # The first request lands just before the resend is decided.
+                github.apply()  # The first request (answered unknown, but queued) lands just before the resend.
             return github(repo, number, expected_head)
 
         case.provider.update_branch = update_branch
@@ -2815,44 +2819,388 @@ async def test_pr_remediation_publish_resend_is_a_compare_and_swap(publish_case,
         assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
 
 
+def _land_late(case, candidate, expected):
+    """An earlier push of ``candidate``, conditional on ``expected``, lands now; Git checks the lease."""
+    from mimir_cultivate.worklink import pr_publish
+
+    _sh(pr_publish.mirror_path(case.home, _SLUG), "push", "-q", str(case.origin), f"{candidate}:refs/late/{candidate}")
+    _sh(case.origin, "update-ref", _HEAD_REF, candidate, expected)
+    case.provider.updater = "mimir-bot"
+
+
+def _unknown_first_push(case, monkeypatch, *, resend_code=None, later=None):
+    """The first push times out before reaching GitHub; later pushes fail with ``later["code"]``, or are sent."""
+    from mimir_cultivate.worklink import safe_git
+
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    later = {"code": resend_code} if later is None else later
+    sends = []
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        if len(sends) == 1:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        if later["code"] is not None:
+            raise safe_git.ExistingPRPushRefusal(later["code"], "refused or unknown")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    return sends
+
+
 @pytest.mark.asyncio
-async def test_pr_remediation_publish_update_branch_late_landing_after_a_refused_resend_is_ours(
-    publish_case, monkeypatch,
-):
-    """A request that lands after its resend was refused is recognized as ours on the next generation."""
+@pytest.mark.parametrize("order_type", ["repair", "merge", "update_branch_unknown", "update_branch_accepted"])
+async def test_pr_remediation_publish_resend_revalidates_a_moved_base(publish_case, monkeypatch, order_type):
+    """The base advances between an unobserved send and its resend, with the PR head unchanged.
+
+    A resend is a new write. It never sends a candidate gated against the old
+    base, and never asks GitHub to merge a base this order did not verify
+    (update-branch merges whatever base GitHub holds). PR repair resumes from
+    its candidate through merge-base and re-gate, uncharged and without a
+    rebuild; a base-update order settles stale for re-derivation (D6).
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    github = None
+    if order_type == "merge":
+        merged = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", merged)
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", merged, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif order_type.startswith("update_branch"):
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown" if order_type == "update_branch_unknown" else "late")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    gated = case.row()["cas"]
+    if github is not None:
+        github.mode = "apply"  # Any further request would be applied, merging GitHub's current base.
+    tip = _advance_base(case, "later.txt", "later\n")
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    outcome = await case.drain()
+    row = case.row()
+    assert row["charged"] == 0
+    if order_type != "repair":
+        # Nothing is sent against the moved base: the order settles for re-derivation (D6).
+        assert outcome is None and (row["phase"], row["result"]) == ("terminal", {"refused": "base_moved"})
+        assert case.provider.head() == case.reviewed
+        assert sends == ([] if github is not None else [gated["candidate"]])
+        assert github is None or github.calls == [case.reviewed]
+        return
+    # The stale candidate is never re-sent. The next generation resumes from it, merges the new
+    # tip, re-gates the exact result and publishes it, all without charge or a rebuild.
+    stale = gated["candidate"]
+    published = case.provider.head()
+    assert outcome == "parked_ci" and sends == [stale, published]
+    assert _parents(case, published) == [stale, tip]
+    assert len(case.builds) == 1 and len(case.gate.commands) == 2
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 2)
+    assert (row["cas"]["expected"], row["cas"]["gated_base"]) == (case.reviewed, tip)
+    assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", [
+    "before_next_arm", "before_next_arm_under_a_later_push", "before_next_arm_lagging_pr_read",
+    "before_next_arm_unreadable_tip", "during_regate", "regate_fails", "after_a_withdrawn_send",
+    "after_a_rejected_send", "after_an_unknown_resumed_send", "after_an_unknown_resumed_send_under_a_later_push",
+])
+async def test_pr_remediation_repair_superseded_send_is_ours_if_it_lands(publish_case, monkeypatch, when):
+    """A send superseded by a moved base may still land; when it does, it is ours.
+
+    Its push is conditional on the unchanged head, like the resumed one, so at
+    most one of them lands. A landing seen when the next generation starts,
+    when it stops, or when a later send is resolved (also under a later push,
+    or through either read alone) is finished from the superseded record: its
+    own gate evidence and report. A landing during the re-gate is a trusted
+    fast-forward that the resumed candidate already contains.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    lag = _lagging_reads(case)
+    later = {
+        "after_a_rejected_send": safe_git.ExistingPRPushCode.CONCURRENT_UPDATE,
+    }.get(when, safe_git.ExistingPRPushCode.PUSH_FAILED if when.startswith("after_an_unknown") else None)
+    sends = _unknown_first_push(case, monkeypatch, resend_code=later)
+    assert await case.drain() == "publishing"
+    record = case.row()["cas"]
+    stale = record["candidate"]
+    tip = _advance_base(case, "later.txt", "later\n")
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+
+    def land():
+        _land_late(case, stale, case.reviewed)
+        if when.endswith("under_a_later_push"):
+            _collaborator_push(case)
+        elif when.endswith("lagging_pr_read"):
+            lag["since"] = case.reviewed  # The PR read still shows the old head; the branch shows ours.
+        elif when.endswith("unreadable_tip"):
+            case.provider.head_tip = lambda repo, ref: None  # Only the PR read shows ours.
+
+    if when.startswith("after_"):
+        real_base_tip = case.provider.base_tip
+        if when == "after_a_withdrawn_send":
+            # The resumed generation's last base check cannot read the base: its send is withdrawn.
+            _during_gate(case, lambda: setattr(case.provider, "base_tip", lambda repo, ref: None))
+        outcome = await case.drain()
+        row = case.row()
+        assert row["charged"] == 0 and case.provider.head() == case.reviewed
+        assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+        if when.startswith("after_an_unknown"):
+            assert outcome == "publishing" and row["cas"]["stage"] == "sending"
+        else:
+            assert outcome == "deferred" and row["phase"] == "queued"
+            assert row["cas"]["stage"] == ("withdrawn" if when == "after_a_withdrawn_send" else "rejected")
+        case.provider.base_tip = real_base_tip
+        land()
+        if when.startswith("after_an_unknown"):
+            # Recovery resolves the resumed send's record (observed alone: a later push would also readmit CI).
+            assert pr_publish.recover_orphaned_owners(case.runtime) == [f"{_SLUG}#31"]
+        else:
+            assert await case.drain() == "parked_ci"
+        generations = 2 if when.startswith("after_an_unknown") else 3
+    elif when == "during_regate":
+        _during_gate(case, land)
+        assert await case.drain() == "parked_ci"
+        generations = 2
+    else:
+        if when == "regate_fails":
+            async def gate(gen, candidate, base):
+                land()
+                raise pr_publish.PRPublishRefused("gate_failed", "the exact candidate failed its configured suites")
+
+            monkeypatch.setattr(pr_publish, "_gate", gate)
+        else:
+            real_readmit = pr_publish._readmit
+
+            def readmit(runtime, key, row, *, charge=False):
+                real_readmit(runtime, key, row, charge=charge)
+                land()  # The superseded push lands just after the readmission.
+
+            monkeypatch.setattr(pr_publish, "_readmit", readmit)
+        assert await case.drain() == "parked_ci"
+        generations = 2
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, generations)
+    assert sends.count(stale) == 1 and len(case.builds) == 1  # Never re-sent, never rebuilt.
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert not [text for text in case.provider.posted if "stopped this PR remediation" in text]
+    head = case.provider.head()
+    if when == "during_regate":
+        assert _parents(case, head) == [stale, tip] and row["result"]["published"] == head
+        assert [prior["candidate"] for prior in row["cas"]["priors"]] == [stale]
+        [report] = reports
+        assert f"`{head}`" in report
+        return
+    # Finished from the superseded record: its candidate, its gate evidence, one report.
+    if when.endswith("under_a_later_push"):
+        assert head != stale and _parents(case, head) == [stale]
+    else:
+        assert head == stale
+    assert (row["result"], row["ci"]["head"]) == ({"published": stale, "gate": record["gate"]}, stale)
+    assert (row["cas"]["candidate"], row["cas"]["stage"], row["cas"]["generation"]) == (
+        stale, "acknowledged", generations)
+    [report] = reports
+    assert f"`{stale}`" in report and record["gate"]["command"] in report
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_resumed_send_is_resent_against_its_own_gated_base(publish_case, monkeypatch):
+    """The resumed generation's unseen send is resent with its own lease while its own gated base holds."""
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    later = {"code": safe_git.ExistingPRPushCode.PUSH_FAILED}
+    sends = _unknown_first_push(case, monkeypatch, later=later)
+    assert await case.drain() == "publishing"
+    stale = case.row()["cas"]["candidate"]
+    tip = _advance_base(case, "later.txt", "later\n")
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"  # Superseded, resumed and re-gated; its own send is unseen.
+    resumed = case.row()["cas"]
+    assert resumed["gated_base"] == tip and [prior["candidate"] for prior in resumed["priors"]] == [stale]
+    later["code"] = None
+    clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 2)
+    assert sends == [stale, resumed["candidate"], resumed["candidate"]]
+    assert case.provider.head() == resumed["candidate"] and _parents(case, resumed["candidate"]) == [stale, tip]
+    assert row["cas"]["resends"] == 1 and len(case.builds) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_unprovable_prior_keeps_the_send_pending(publish_case, monkeypatch):
+    """The branch moved, but whether it contains a superseded send cannot be proven yet: nothing transitions."""
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    later = {"code": safe_git.ExistingPRPushCode.PUSH_FAILED}
+    _unknown_first_push(case, monkeypatch, later=later)
+    assert await case.drain() == "publishing"
+    stale = case.row()["cas"]["candidate"]
+    _advance_base(case, "later.txt", "later\n")
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() == "publishing"
+    moved = _collaborator_push(case)  # The branch leaves the conditional head.
+    real = pr_publish._contains
+    monkeypatch.setattr(pr_publish, "_contains",
+                        lambda gen, head, oid: None if oid == stale else real(gen, head, oid))
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["cas"]["stage"], row["charged"], row["launch_generation"]) == (
+        "publishing", "sending", 0, 2)
+    monkeypatch.setattr(pr_publish, "_contains", real)
+    later["code"] = None
+    # Proven now: neither send landed, and neither can. Readmitted without charge, built on the moved head.
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["charged"], row["launch_generation"]) == (0, 3) and moved in _parents(case, case.provider.head())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "problem"), [
+    ("push", "no_destination"), ("push", "destination_mismatch"), ("push", "base_unobservable"),
+    ("update_branch", "no_destination"), ("update_branch", "destination_mismatch"),
+    ("update_branch", "base_unobservable"), ("update_branch", "unattested"), ("update_branch", "ownership_changed"),
+])
+async def test_pr_remediation_publish_resend_requires_the_checks_of_a_new_write(publish_case, monkeypatch, kind, problem):
+    """A resend is made only when every check of the original send passes again at its own boundary.
+
+    Unverifiable checks keep the send pending, observed next cycle without
+    charge; a refused destination or ownership settles the owner.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    github = None
+    if kind == "update_branch":
+        _base_update_order(case, "update_branch", _advance_base(case))
+        github = _UpdateBranch(case, monkeypatch, "unknown")
+    sends = _unknown_first_push(case, monkeypatch)
+    assert await case.drain() == "publishing"
+    requests = github.calls if github is not None else sends
+    before = list(requests)
+    provider = case.provider
+    real_target, real_tip = provider.push_target, provider.base_tip
+    if problem == "unattested":
+        provider.attested = None
+    elif problem == "ownership_changed":
+        provider.attested = False
+    elif problem == "no_destination":
+        provider.target = False
+    elif problem == "destination_mismatch":
+        provider.push_target = lambda order, live, expected: (
+            replace(real_target(order, live, expected)[0], expected_oid="f" * 40), real_target(order, live, expected)[1])
+    else:
+        provider.base_tip = lambda repo, base_ref: None
+    clock = [time.time() + pr_publish.SEND_SETTLE_SECONDS + 1]
+    case.runtime.clock = lambda: clock[0]
+    assert await case.drain() is None
+    row = case.row()
+    assert requests == before and row["charged"] == 0 and provider.head() == case.reviewed
+    if problem in {"ownership_changed", "destination_mismatch"}:
+        assert (row["phase"], row["result"]) == ("terminal", {"refused": problem})
+        return
+    assert (row["phase"], row["cas"]["stage"], row["launch_generation"]) == ("publishing", "sending", 1)
+    provider.attested, provider.target, provider.push_target, provider.base_tip = True, True, real_target, real_tip
+    if github is not None:
+        github.mode = "apply"
+    for _ in range(2):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 1)
+    assert len(requests) == len(before) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["accepted", "unknown_then_refused", "unknown_then_accepted"])
+async def test_pr_remediation_publish_queued_update_is_never_requested_again(publish_case, monkeypatch, answer):
+    """The original update-branch stays queued at GitHub through later cycles, then lands: it is ours.
+
+    A refusal of a replay is not a refusal of the original asynchronous
+    request. Nothing charges, nothing readmits, no generation is armed to
+    submit again or to exhaust the budget before the original lands. GitHub
+    queued an accepted request, so it is never requested again.
+    """
     from mimir_cultivate.worklink import pr_publish
 
     case = publish_case
     base = _advance_base(case)
     _base_update_order(case, "update_branch", base)
-    github = _UpdateBranch(case, monkeypatch, "late")
+    github = _UpdateBranch(case, monkeypatch, "late" if answer == "accepted" else "unknown")
 
     def update_branch(repo, number, expected_head):
         if github.calls:
             github.calls.append(expected_head)
-            return False  # The resend is refused while the first request is still queued.
+            # GitHub refuses the replay while the first request is still queued (or queues it too).
+            return answer == "unknown_then_accepted"
         return github(repo, number, expected_head)
 
     case.provider.update_branch = update_branch
-    real_readmit = pr_publish._readmit
-    landed = []
-
-    def readmit(runtime, key, row, *, charge=False):
-        real_readmit(runtime, key, row, charge=charge)
-        if not landed:
-            landed.append(github.apply())  # The first request lands just after the readmission.
-
-    monkeypatch.setattr(pr_publish, "_readmit", readmit)
     assert await case.drain() == "publishing"
-    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
-    # The refused resend readmits (charged); the next generation, in the same pass, finds the
-    # head moved by our own late landing and recognizes it, never as a foreign move.
-    assert await case.drain() == "parked_ci"
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    cycles = pr_publish.MAX_GENERATIONS + 2
+    for _cycle in range(cycles):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None  # Nothing is readmitted, so nothing is armed.
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+        assert row["cas"]["stage"] == "sending" and case.provider.head() == case.reviewed
+    assert github.calls == [case.reviewed] * {"accepted": 1, "unknown_then_accepted": 2}.get(answer, 1 + cycles)
+    requests = list(github.calls)
+    github.apply()  # GitHub finally applies the original request.
+    assert await case.drain() is None
     row = case.row()
-    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 1, 2)
-    assert row["result"]["published"] == case.provider.head()
-    assert _parents(case, case.provider.head()) == [case.reviewed, base]
-    assert github.calls == [case.reviewed] * 2  # No third request after the landing.
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 0, 1)
+    published = case.provider.head()
+    assert row["result"]["published"] == published and _parents(case, published) == [case.reviewed, base]
+    assert github.calls == requests
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_refused_push_resend_keeps_observing_the_original(publish_case, monkeypatch):
+    """A refused push resend says nothing about the earlier push, which may still land: no transition.
+
+    Git checks the lease when it updates the ref, so the earlier push can land
+    only while the branch is still at the expected head; while it is, the owner
+    stays ``publishing`` without charge, and the late landing is ours.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    sends = _unknown_first_push(case, monkeypatch, resend_code=safe_git.ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED)
+    assert await case.drain() == "publishing"
+    candidate = case.row()["cas"]["candidate"]
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for _cycle in range(pr_publish.MAX_GENERATIONS + 2):
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("publishing", 0, 1)
+    assert set(sends) == {candidate} and len(sends) == pr_publish.MAX_GENERATIONS + 3
+    _land_late(case, candidate, case.reviewed)  # The original push lands late.
+    assert await case.drain() is None
+    row = case.row()
+    assert (row["phase"], row["charged"], row["result"]["published"]) == ("parked_ci", 0, candidate)
+    assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
 
 
 @pytest.mark.asyncio

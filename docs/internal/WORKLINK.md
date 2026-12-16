@@ -1217,7 +1217,7 @@ Behind (`update_branch`). The controller:
 
 GitHub refuses the call if the head has moved. Only the observed result counts: the new head must descend from the pinned head through trusted, authenticated push activity and contain `base_oid`. The controller then comments and parks for CI.
 
-If the update is refused (422, 409, 403), its outcome is unknown (5xx, rate limit or transport), or GitHub does not apply it in time, the PR is unchanged. The owner returns to the FIFO with no CAS record and stays retryable within its three generations; it is never routed to a builder. A later generation recognizes a late-landing update by the same proof instead of updating again. A head moved by anyone else settles `stale` (`pr_head_moved`), so a new triage binds it.
+If GitHub refuses the first request (422, 409, 403) while the head is unchanged, nothing was queued and the PR is unchanged. The owner returns to the FIFO, charged, and stays retryable within its three generations; it is never routed to a builder. An accepted or unknown request (5xx, rate limit or transport) that is not observed yet stays `publishing` and is resolved from its record, as below. A later generation recognizes a late-landing update by the same proof instead of updating again. A head moved by anyone else settles `stale` (`pr_head_moved`), so a new triage binds it.
 
 Conflicting (`merge`). The controller:
 1. re-checks the base tip before spending a builder;
@@ -1244,12 +1244,17 @@ Afterwards:
 - An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`, and orphan recovery observes it again each cycle. Only positive evidence causes a transition:
   - **Landed:** the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Recognized from the protected record, never as a foreign move.
   - **Cannot land:** the PR is closed, or the authoritative branch tip (Git refs, not the PR's possibly lagging head) moved off the conditional head without our effect. The owner is readmitted.
-  - **Still at the old head after `SEND_SETTLE_SECONDS`:** the send is resent in place with the same compare-and-swap: the same recorded candidate and lease, or the same `expected_head_sha`. If the original landed late, the resend is refused, and the next observation sees the landing. Nothing applies twice, nothing is rebuilt, and no new generation starts.
+  - **Still at the old head after `SEND_SETTLE_SECONDS`:** a resend is a new write. At its own boundary it passes every check the original send made: the destination, then the base.
+    - A push resend repeats the recorded candidate with the same lease. Git checks the lease when it updates the ref, so at most one of the original and its resends lands, and none can once the branch leaves the conditional head.
+    - If PR repair's base moved, the candidate gated against the old base is never re-sent. The record is marked `superseded` and the owner is readmitted without charge. The next generation resumes from that candidate: it merges the verified new tip and re-gates the exact result, without rebuilding. The superseded send may still land. It is carried as a prior and recognized as ours wherever the owner observes the head: at generation start, when a later send is resolved, and before the owner settles.
+    - A base-update order whose base moved settles `stale` (`base_moved`), as above: nothing is sent against a base the order did not verify. The successor order's own proof recognizes a late landing of the earlier send.
+    - GitHub queues an accepted update-branch and documents its `expected_head_sha` check only when the request is made, not when it is applied. An accepted request is therefore never requested again: only its landing, a moved head or base, or a closed PR resolves it. A request whose answer was unknown is replayed, pinned to the same head, until GitHub accepts one.
+    - The answer to a resend never resolves the earlier send, which may still land. Accepted, refused or unknown, the owner stays `publishing`, with no charge and no readmission. Nothing applies twice, and nothing is rebuilt.
 - An unavailable or lagging read never causes a transition.
 
 A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
 
-**Retry budget.** The bounded generations count only the repair's own failures: red CI on its candidate, or a provider refusal of its update. A provider outage, an unreadable PR, base or tip, CI that never reports, or a crash retries on a later poller cycle. That retry takes a new fencing generation but is never charged, so outages cannot exhaust an owner.
+**Retry budget.** The bounded generations count only the repair's own failures: red CI on its candidate, or a provider refusal of its update when no earlier request can still land. A refused resend is never charged. A provider outage, an unreadable PR, base or tip, CI that never reports, or a crash retries on a later poller cycle. That retry takes a new fencing generation but is never charged, so outages cannot exhaust an owner.
 
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.

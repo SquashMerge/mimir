@@ -59,7 +59,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Protocol
@@ -307,10 +307,8 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                         outcome, cas = _resend(gen, cas)
                     if outcome == "landed":
                         _finalize_publication(gen, cas)
-                    elif outcome == "not_landed":
-                        _readmit(runtime, key, row)
-                    elif outcome == "refused":
-                        _readmit(runtime, key, row, charge=True)
+                    elif outcome in {"not_landed", "rebase"}:
+                        _readmit(runtime, key, row)  # Uncharged: neither is the repair's own failure.
                     else:
                         continue
                 else:
@@ -360,6 +358,9 @@ class _Generation:
     mirror: Path
     sequence: int = 0
     merges: int = 0
+    # Earlier sends of this owner that may still land (superseded when the
+    # base moved before a resend). Each is recognized as ours if it lands.
+    priors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def repo(self) -> str:
@@ -456,6 +457,8 @@ class _SendPending(Exception):
 def _record_send(gen: _Generation, fields: dict[str, Any]) -> dict[str, Any]:
     """Durable send intent, written before the last check and the send itself."""
     cas = {**fields, "generation": gen.generation, "stage": "sending", "sent_at": int(gen.runtime.clock())}
+    if gen.priors:
+        cas["priors"] = gen.priors  # Still observed: any of them may land.
     gen.update("publishing", cas=cas)
     return cas
 
@@ -485,6 +488,14 @@ def _final_base_check(gen: _Generation, base: str | None) -> None:
         raise PRPublishDeferred("the live base tip could not be observed")
     if tip != base:
         raise _BaseRace(tip)  # PR repair merges it and re-gates (#2414).
+
+
+def _destination(gen: _Generation, live: dict[str, Any], expected: str) -> tuple[Any, Any] | None:
+    """The verified push destination of the admitted PR branch at ``expected``; None when unverifiable."""
+    target = gen.runtime.provider.push_target(gen.order, live, expected)
+    if target is not None and (target[0].head_ref != gen.order.head_ref or target[0].expected_oid != expected):
+        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    return target
 
 
 def _require_base(gen: _Generation) -> None:
@@ -551,14 +562,13 @@ async def _update_branch(gen: _Generation, trusted_head: str) -> dict[str, Any]:
         raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
     if attested is not True:
         raise PRPublishDeferred("the PR ownership attestation could not be verified")
-    target = runtime.provider.push_target(order, live, head)
-    if target is None:
+    if _destination(gen, live, head) is None:
         raise PRPublishDeferred("the PR push destination could not be verified")
-    if target[0].head_ref != order.head_ref or target[0].expected_oid != head:
-        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
     cas = _record_send(gen, {"kind": "update_branch", "expected": head, "base": order.base_oid})
     _last_check(gen, cas, lambda: _require_base(gen))
     accepted = runtime.provider.update_branch(gen.repo, gen.number, head)
+    if accepted is True:
+        cas = _record_stage(gen, cas, "sending", accepted=True)  # Queued at GitHub: never requested again.
     observed = None
     for attempt in range(UPDATE_BRANCH_POLLS if accepted is not False else 1):
         if attempt:
@@ -792,12 +802,10 @@ def _publish(
     from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
 
     runtime = gen.runtime
-    target = runtime.provider.push_target(gen.order, live, expected)
+    target = _destination(gen, live, expected)
     if target is None:
         raise PRPublishDeferred("the PR push destination could not be verified")
     destination, credential = target
-    if destination.head_ref != gen.order.head_ref or destination.expected_oid != expected:
-        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
                                        gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
@@ -811,6 +819,7 @@ def _publish(
             cas = _record_send(gen, {
                 "kind": "push", "expected": expected, "candidate": candidate, "gate": gate,
                 "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None,
+                "gated_base": base,  # A resend revalidates against it at its own write boundary.
             })
             _last_check(gen, cas, lambda: _final_base_check(gen, base))
             try:
@@ -922,13 +931,14 @@ def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str,
     - landed: the record was acknowledged, or the candidate (or our verified
       update) is on the PR or its branch, or a later head fetched exactly
       contains it. A late landing of an earlier send is recognized here, from
-      the protected record, never as a foreign move;
+      the protected record, never as a foreign move; so is a landing of an
+      earlier send this one superseded (``priors``);
     - not landed: the send was withdrawn or refused, the PR is closed, or the
       branch moved off the expected head without our effect. Every send is
       conditional on that exact head, so it can no longer land;
     - resend: the branch is still at the expected head after the send has had
-      ``SEND_SETTLE_SECONDS`` to land. A resend repeats the same
-      compare-and-swap (see ``_resend``), so it cannot apply twice.
+      ``SEND_SETTLE_SECONDS`` to land. ``_resend`` decides whether a new write
+      may be made, through every check the original send made.
     Anything inconclusive (an unavailable read, a lagging PR read, a head that
     cannot be fetched or proven yet) stays pending for the next cycle.
     """
@@ -958,6 +968,13 @@ def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str,
         verdicts = [head == candidate or _contains(gen, head, candidate) for head in moved]
         if True in verdicts:
             return "landed", _record_stage(gen, cas, "acknowledged")
+        for prior in cas.get("priors", ()):
+            # An earlier send superseded by a moved base landed instead: ours,
+            # finished from its own record (this send can no longer land).
+            landed = [head == prior["candidate"] or _contains(gen, head, prior["candidate"]) for head in moved]
+            if True in landed:
+                return "landed", _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged")
+            verdicts += landed
     if isinstance(live, dict) and live.get("state") == "closed":
         return "not_landed", _record_stage(gen, cas, "not_landed")
     if tip is None or None in verdicts:
@@ -972,40 +989,68 @@ def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str,
 
 
 def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Repeat an unseen send with exactly the same compare-and-swap; never rebuild.
+    """Repeat an unseen send with the same compare-and-swap, only through the checks of a new write.
 
-    A push re-sends the recorded candidate with the same lease
-    (``--force-with-lease=<ref>:<expected>``). An update-branch call is pinned
-    to the same ``expected_head_sha``. If the original landed late, the head is
-    no longer ``expected`` and the resend is refused; the next observation then
-    sees our landing. A resend therefore has no effect the original send could
-    not have had: it needs no new base check, and it cannot apply twice.
-    The record is updated before the call, so a crash leaves it resolvable.
+    A resend is a new write: the destination and the applicable base are
+    revalidated at its boundary, exactly as before the original send.
+    - A base-update order whose base moved settles stale (D6): nothing is
+      sent against a base this order did not verify.
+    - PR repair never re-sends a candidate gated against a base that has since
+      moved. The record is ``superseded`` (``rebase``): the owner readmits,
+      uncharged, and the next generation resumes from that candidate through
+      the normal merge-base and re-gate path. The superseded send may still
+      land; it is carried as a prior and recognized as ours if it does.
+
+    A push resend repeats the same candidate and lease
+    (``--force-with-lease=<ref>:<expected>``). Git checks the lease when it
+    updates the ref, so at most one of the original and its resends lands,
+    and none can once the branch leaves ``expected``.
+
+    GitHub queues an accepted update-branch and documents its
+    ``expected_head_sha`` check only when the request is made. An accepted
+    request is never requested again: only its landing, a moved head or base,
+    or a closed PR resolves it. A request whose answer was unknown is replayed,
+    pinned to the same head, until GitHub accepts one.
+
+    The answer to a resend never resolves the earlier send, which may still
+    land. Accepted, refused or unknown, the owner stays ``publishing``: no
+    charge, no readmission. The record is updated before the call, so a crash
+    leaves it resolvable.
     """
     from .checkout import create_pr_gate_checkout
-    from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
+    from .safe_git import ControllerGitPublication, ExistingPRPushRefusal
 
-    runtime = gen.runtime
+    runtime, order = gen.runtime, gen.order
 
     def resending() -> dict[str, Any]:
         # Durable before the call: a fresh settle window, the count of resends.
         return _record_stage(gen, cas, "sending", sent_at=int(runtime.clock()), resends=cas.get("resends", 0) + 1)
 
-    if cas.get("kind") == "update_branch":
-        cas = resending()
-        if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is False and (
-            _head_tip(runtime, gen.order) == cas["expected"]
-        ):
-            # Refused while the head is still the expected one: the effect is refused.
-            return "refused", _record_stage(gen, cas, "rejected")
-        return "pending", cas
     live = _live(gen)
-    target = runtime.provider.push_target(gen.order, live, cas["expected"])
+    if cas.get("kind") == "update_branch":
+        _require_base(gen)  # GitHub merges the base it holds when it applies the request.
+        if cas.get("accepted"):
+            return "pending", cas
+        attested = runtime.provider.handoff_attested(order, cas["expected"])
+        if attested is False:
+            raise PRPublishRefused("ownership_changed", "the PR is no longer attested to its recorded owner")
+        if attested is not True or _destination(gen, live, cas["expected"]) is None:
+            return "pending", cas
+        cas = resending()
+        if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is True:
+            cas = _record_stage(gen, cas, "sending", accepted=True)
+        return "pending", cas
+    target = _destination(gen, live, cas["expected"])
     if target is None:
         return "pending", cas
-    destination, credential = target
-    if destination.head_ref != gen.order.head_ref or destination.expected_oid != cas["expected"]:
-        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    if order.base_update is not None:
+        _require_base(gen)
+    else:
+        tip = runtime.provider.base_tip(gen.repo, order.base_ref)
+        if not isinstance(tip, str) or not _OID.fullmatch(tip):
+            return "pending", cas
+        if tip != cas["gated_base"]:
+            return "rebase", _record_stage(gen, cas, "superseded")
     candidate = _resolve(gen.mirror, cas["candidate"])
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
@@ -1019,16 +1064,45 @@ def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]
         with publication:
             cas = resending()
             try:
-                publication.push_existing_pr(destination, credential=credential, candidate_oid=candidate)
-            except ExistingPRPushRefusal as exc:
-                if exc.code in {ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
-                                ExistingPRPushCode.UNVERIFIABLE_LINEAGE}:
-                    _record_stage(gen, cas, "rejected")
-                    raise PRPublishRefused(exc.code.value, str(exc)) from exc
-                return "pending", cas  # A lease refusal or an unknown outcome: observe next cycle.
+                publication.push_existing_pr(target[0], credential=target[1], candidate_oid=candidate)
+            except ExistingPRPushRefusal:
+                return "pending", cas  # Refused or unknown: the earlier send may still land.
     finally:
         checkout.retire()
     return "landed", _record_stage(gen, cas, "acknowledged")
+
+
+def _resume_point(row: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Where PR repair resumes, and every earlier send of the owner that may still land.
+
+    A send superseded by a moved base resumes from its candidate. A later send
+    that was withdrawn or refused before it could land resumes from its own
+    candidate; the earlier sends it carried are still observed.
+    """
+    cas = row.get("cas") or {}
+    if cas.get("kind") != "push":
+        return None, []
+    if cas.get("stage") == "superseded":
+        return cas, [*cas.get("priors", ()), {key: value for key, value in cas.items() if key != "priors"}]
+    if cas.get("stage") in {"withdrawn", "rejected"} and cas.get("priors"):
+        return cas, list(cas["priors"])
+    return None, []
+
+
+def _landed_prior(gen: _Generation) -> dict[str, Any] | None:
+    """An earlier send of this owner that landed: on the PR, its branch, or under a later head."""
+    live = gen.runtime.provider.live_pr(gen.repo, gen.number)
+    heads = [head for head in dict.fromkeys((_head_tip(gen.runtime, gen.order),
+                                             live.get("head_oid") if isinstance(live, dict) else None))
+             if isinstance(head, str) and _OID.fullmatch(head)]
+    for prior in gen.priors:
+        if any(head == prior["candidate"] or _contains(gen, head, prior["candidate"]) for head in heads):
+            return prior
+    return None
+
+
+def _finish_prior(gen: _Generation, prior: dict[str, Any]) -> str:
+    return _finish(gen, _record_stage(gen, {**prior, "generation": gen.generation}, "acknowledged"))
 
 
 async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
@@ -1053,24 +1127,32 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
         # reconciles a base that moves again before publication (#2414).
         repair = order.base_update is None
         base = order.base_oid if order.base_update == "merge" else None
+        resume, gen.priors = _resume_point(row) if repair else (None, [])
+        if gen.priors and (landed := _landed_prior(gen)) is not None:
+            return _finish_prior(gen, landed)
         live, lagged = _current_head(gen, trusted_head)
         if live["head_oid"] == trusted_head:
             _have_head(gen, trusted_head, lagged=lagged)
         else:
             _trusted_move(gen, trusted_head, live["head_oid"])
         start, base_tip = trusted_head, None
-        if base is not None:
-            _require_base(gen)  # Spend no builder on an order whose base already moved.
-            fetch_base(gen.mirror, gen.number, order.base_ref, base)
-        elif repair:
-            base = _verified_base_tip(gen, order.base_oid)
-            if not _is_ancestor(gen.mirror, base, start):
-                merged = _controller_merge(gen, start, base)
-                if merged is None:
-                    base_tip = base  # Conflicts are remediation work: the builder merges first.
-                else:
-                    start = merged
-        candidate = await _build(gen, start, base_oid=None if repair else base, base_tip=base_tip)
+        if resume is not None:
+            # The candidate is already built; the race below merges the moved
+            # base into it and re-gates it (#2414).
+            candidate, base = _resolve(gen.mirror, resume["candidate"]), resume["gated_base"]
+        else:
+            if base is not None:
+                _require_base(gen)  # Spend no builder on an order whose base already moved.
+                fetch_base(gen.mirror, gen.number, order.base_ref, base)
+            elif repair:
+                base = _verified_base_tip(gen, order.base_oid)
+                if not _is_ancestor(gen.mirror, base, start):
+                    merged = _controller_merge(gen, start, base)
+                    if merged is None:
+                        base_tip = base  # Conflicts are remediation work: the builder merges first.
+                    else:
+                        start = merged
+            candidate = await _build(gen, start, base_oid=None if repair else base, base_tip=base_tip)
         expected = trusted_head
         for _race in range(MAX_HEAD_RACES + 1):
             live, _ = _current_head(gen, expected)
@@ -1098,6 +1180,8 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             raise PRPublishDeferred("the PR head or base kept moving; the bounded race is exhausted")
         return _finish(gen, cas)
     except PRPublishRefused as exc:
+        if gen.priors and (landed := _landed_prior(gen)) is not None:
+            return _finish_prior(gen, landed)  # An earlier send landed: it is published, not stopped.
         _settle(gen, "stale", code=exc.code, message=str(exc))
         return f"refused:{exc.code}"
     except PRPublishDeferred as exc:
