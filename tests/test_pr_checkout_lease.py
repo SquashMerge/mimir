@@ -5220,6 +5220,28 @@ def _tree(*roots):
     return sorted(str(path) for root in roots if root.exists() for path in root.rglob("*"))
 
 
+def _token_paths(env):
+    """Each inventory root's identity token: (lease root, draft root)."""
+    token = env.module.ROOT_TOKEN
+    return env.leases / token, env.home / "state" / "pr-lease-drafts" / token
+
+
+def _pre_token_marker(env, changed=None):
+    """Rewrite the marker as it was written before identity tokens: path, device and inode only."""
+    retirement = env.module
+    marker = retirement.read_marker(env.home)
+    for key, token in zip(("lease_root", "draft_root"), _token_paths(env)):
+        token.unlink()
+        value = token.parent.stat()
+        marker[key] = {"path": str(token.parent), "device": value.st_dev, "inode": value.st_ino}
+    if changed is not None:
+        # Model a renumbered inode without depending on the filesystem to renumber it.
+        key, field = changed
+        marker[key][field] += 1
+    retirement._write_marker(env.home, marker)
+    return marker
+
+
 def test_pr_write_retirement_flag_soak_and_fail_closed(retirement_env):
     env = retirement_env
     retirement = env.module
@@ -5246,7 +5268,7 @@ def test_pr_write_retirement_flag_soak_and_fail_closed(retirement_env):
 
 @pytest.mark.parametrize("case", [
     "flag_without_marker", "marker_without_flag", "rolled_back_with_flag", "unset_root", "missing_root",
-    "different_root", "recreated_root", "retired", "rolled_back",
+    "different_root", "recreated_root", "retired", "rolled_back", "pre_token_root", "unproven_pre_token_root",
 ])
 def test_pr_write_retirement_startup_refuses_before_producers(retirement_env, monkeypatch, case):
     import asyncio
@@ -5272,17 +5294,27 @@ def test_pr_write_retirement_startup_refuses_before_producers(retirement_env, mo
         other.mkdir()
         monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(other))
     elif case == "recreated_root":
+        # The fresh directory has no identity token, whichever inode it reuses.
         shutil.rmtree(env.leases)
         env.leases.mkdir()
+    elif case == "pre_token_root":
+        pre_token = _pre_token_marker(env)
+    elif case == "unproven_pre_token_root":
+        _pre_token_marker(env, changed=("lease_root", "inode"))
     expected = {
         "flag_without_marker": "migration_required", "marker_without_flag": "rollback_required",
         "rolled_back_with_flag": "migration_required", "unset_root": "root_unset", "missing_root": "root_missing",
         "different_root": "root_different", "recreated_root": "root_recreated",
+        "unproven_pre_token_root": "root_unproven",
     }.get(case)
     bundle = SimpleNamespace(config=SimpleNamespace(home=env.home))
     manager = load_plugins(enable="cultivate")
     if expected is None:
         asyncio.run(manager.startup_preflight(bundle))
+        if case == "pre_token_root":
+            # Startup accepts the exactly matching pre-token marker and never mints a token.
+            assert retirement.read_marker(env.home) == pre_token
+            assert not any(path.exists() for path in _token_paths(env))
         return
     # The real plugin preflight, which the server runs before any producer.
     with pytest.raises(RuntimeError, match="startup preflight failed") as failure:
@@ -5334,7 +5366,8 @@ def test_pr_write_retirement_list_is_read_only_and_migrate_preserves(retirement_
     assert result["status"] == marker["state"] == "retired" and result["epoch"] == marker["epoch"]
     assert not [path for path in env.leases.iterdir() if not path.name.startswith(".")]
     assert not list((env.leases / ".recovery").glob("*"))
-    assert not any((env.home / "state" / "pr-lease-drafts").iterdir())
+    # Every draft archive moved; only the root's own identity token stays.
+    assert [path.name for path in (env.home / "state" / "pr-lease-drafts").iterdir()] == [retirement.ROOT_TOKEN]
     retired = env.leases / ".retired" / marker["epoch"]
     for pr in (7, 8, 9):
         bundle = retired / "leases" / f"lease-{pr}.bundle"
@@ -5529,3 +5562,250 @@ def test_pr_write_retirement_cli_list_is_independent_of_mutation(retirement_env,
         os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"] = root
     assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "retired"
+
+
+def test_pr_write_retirement_roots_bound_by_private_token(retirement_env, capsys):
+    """Migrate mints each root's private token; startup compares tokens, not inodes."""
+    import argparse
+    import os
+    import shutil
+    import stat
+
+    from mimir_cultivate import setup
+
+    env = retirement_env
+    retirement = env.module
+    env.flag("1")
+    retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    for key, token in zip(("lease_root", "draft_root"), _token_paths(env)):
+        value = token.lstat()
+        assert stat.S_ISREG(value.st_mode) and stat.S_IMODE(value.st_mode) == 0o600
+        assert value.st_uid == os.geteuid()
+        assert marker[key] == {"path": str(token.parent), "token": token.read_text()}
+        assert len(bytes.fromhex(marker[key]["token"])) == 32
+    assert marker["lease_root"]["token"] != marker["draft_root"]["token"]
+    # Host-mount renumbering keeps each root's contents and modes, not its inode.
+    for token in _token_paths(env):
+        root = token.parent
+        before = root.stat()
+        retained = root.with_name(root.name + "-old")
+        root.rename(retained)
+        shutil.copytree(retained, root)
+        assert (before.st_dev, before.st_ino) != (root.stat().st_dev, root.stat().st_ino)
+    retirement.startup_check(env.home)
+    # The tokens stay private: the listing shows only that each root has one.
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="list")) == 0
+    listed = capsys.readouterr().out
+    assert json.loads(listed)["marker"]["lease_root"] == {"path": str(env.leases), "token": "<private>"}
+    assert marker["lease_root"]["token"] not in listed and marker["draft_root"]["token"] not in listed
+
+
+@pytest.mark.parametrize("root", ["lease_root", "draft_root"])
+@pytest.mark.parametrize("fault", [
+    "token_changed", "token_trailing", "token_missing", "token_symlink", "token_owner", "token_mode",
+    "token_directory", "token_fifo", "marker_token_invalid", "marker_root_invalid",
+])
+def test_pr_write_retirement_refuses_untrusted_root_token(retirement_env, monkeypatch, root, fault):
+    import os
+
+    env = retirement_env
+    retirement = env.module
+    env.flag("1")
+    retirement.migrate(env.home)
+    token = dict(zip(("lease_root", "draft_root"), _token_paths(env)))[root]
+    recorded = token.read_text()
+    fifo_fd = -1
+    if fault == "token_changed":
+        token.write_text(("0" if recorded[0] != "0" else "1") + recorded[1:])
+    elif fault == "token_trailing":
+        with token.open("a") as output:
+            output.write("x")
+    elif fault == "token_mode":
+        token.chmod(0o666)  # World-writable.
+    elif fault == "token_owner":
+        identity = token.stat()
+        original = os.fstat
+
+        def foreign(fd):
+            value = original(fd)
+            if (value.st_dev, value.st_ino) == (identity.st_dev, identity.st_ino):
+                fields = list(value)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return value
+
+        monkeypatch.setattr(os, "fstat", foreign)
+    elif fault == "marker_token_invalid":
+        marker = retirement.read_marker(env.home)
+        retirement._write_marker(env.home, {**marker, root: {**marker[root], "token": "invalid"}})
+    elif fault == "marker_root_invalid":
+        marker = retirement.read_marker(env.home)
+        retirement._write_marker(env.home, {**marker, root: {"token": recorded}})
+    else:
+        # The recorded token, kept private but outside the root.
+        retained = env.tmp / "retained-token"
+        token.rename(retained)
+        if fault == "token_symlink":
+            token.symlink_to(retained)
+        elif fault == "token_directory":
+            token.mkdir(mode=0o600)
+        elif fault == "token_fifo":
+            os.mkfifo(token, 0o600)
+            # A special file can supply the right bytes; it is still not a private token file.
+            fifo_fd = os.open(token, os.O_RDWR | os.O_NONBLOCK)
+            os.write(fifo_fd, recorded.encode())
+    expected = {
+        "token_changed": "root_recreated", "token_trailing": "root_recreated", "token_missing": "root_recreated",
+        "marker_token_invalid": "marker_invalid", "marker_root_invalid": "marker_invalid",
+    }.get(fault, "root_untrusted")
+    marker = retirement.read_marker(env.home)
+    before = os.lstat(token) if os.path.lexists(token) else None
+    try:
+        # Startup refuses; neither rollback nor migrate adopts the root or rewrites its token.
+        for flag, action in (("1", retirement.startup_check), (None, retirement.rollback),
+                             ("1", retirement.migrate)):
+            env.flag(flag)
+            with pytest.raises(retirement.PRWriteRetirementError) as exc:
+                action(env.home)
+            assert exc.value.code == expected, action.__name__
+    finally:
+        if fifo_fd >= 0:
+            os.close(fifo_fd)
+    assert retirement.read_marker(env.home) == marker
+    after = os.lstat(token) if os.path.lexists(token) else None
+    assert (before is None) == (after is None)
+    if before is not None:
+        assert (before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns) == (
+            after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns)
+
+
+def test_pr_write_retirement_pre_token_marker_minted_only_by_migrate(retirement_env):
+    env = retirement_env
+    retirement = env.module
+    tokens = _token_paths(env)
+    env.flag("1")
+    epoch = retirement.migrate(env.home)["epoch"]
+    pre_token = _pre_token_marker(env)
+    retirement.startup_check(env.home)
+    assert retirement.read_marker(env.home) == pre_token and not any(path.exists() for path in tokens)
+    # Proven by its exact inode identity: re-recorded by token in place, same state, epoch and history.
+    assert retirement.migrate(env.home) == {"status": "retired", "epoch": epoch, "preserved": []}
+    assert retirement.read_marker(env.home) == {
+        **pre_token, "lease_root": {"path": str(env.leases), "token": tokens[0].read_text()},
+        "draft_root": {"path": str(tokens[1].parent), "token": tokens[1].read_text()},
+    }
+    retirement.startup_check(env.home)
+
+    # Rollback keeps a matching pre-token binding as recorded and mints nothing.
+    pre_token = _pre_token_marker(env)
+    env.flag(None)
+    rolled = retirement.rollback(env.home)["epoch"]
+    marker = retirement.read_marker(env.home)
+    assert marker["state"] == "rolled_back" and marker["previous_epochs"] == [epoch]
+    assert (marker["lease_root"], marker["draft_root"]) == (pre_token["lease_root"], pre_token["draft_root"])
+    retirement.startup_check(env.home)
+    assert not any(path.exists() for path in tokens)
+    # Migrating from rolled back mints the tokens with the fresh epoch.
+    env.flag("1")
+    second = retirement.migrate(env.home)["epoch"]
+    marker = retirement.read_marker(env.home)
+    assert second not in {epoch, rolled} and marker["previous_epochs"] == [epoch, rolled]
+    assert marker["lease_root"] == {"path": str(env.leases), "token": tokens[0].read_text()}
+    assert marker["draft_root"] == {"path": str(tokens[1].parent), "token": tokens[1].read_text()}
+    retirement.startup_check(env.home)
+
+
+@pytest.mark.parametrize("changed", [("lease_root", "inode"), ("draft_root", "device")])
+def test_pr_write_retirement_unproven_pre_token_marker(retirement_env, changed):
+    env = retirement_env
+    retirement = env.module
+    tokens = _token_paths(env)
+    env.flag("1")
+    first = retirement.migrate(env.home)["epoch"]
+    pre_token = _pre_token_marker(env, changed=changed)
+    for flag, action in (("1", retirement.startup_check), (None, retirement.rollback)):
+        env.flag(flag)
+        with pytest.raises(retirement.PRWriteRetirementError, match="pr-retirement migrate") as exc:
+            action(env.home)
+        assert exc.value.code == "root_unproven"
+        assert retirement.read_marker(env.home) == pre_token and not any(path.exists() for path in tokens)
+    # Migrate never adopts the unproven binding: the current inventory goes to a fresh epoch.
+    env.flag("1")
+    _legacy_lease(env.leases, "lease-7", pr=7, kind="dirty")
+    result = retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    assert result["status"] == marker["state"] == "retired"
+    assert result["epoch"] == marker["epoch"] != first and marker["previous_epochs"] == [first]
+    assert [entry["pr_number"] for entry in result["preserved"]] == [7]
+    assert (env.leases / ".retired" / result["epoch"] / "leases" / "lease-7.tar").exists()
+    assert marker["lease_root"] == {"path": str(env.leases), "token": tokens[0].read_text()}
+    assert marker["draft_root"] == {"path": str(tokens[1].parent), "token": tokens[1].read_text()}
+    retirement.startup_check(env.home)
+
+
+def test_pr_write_retirement_unproven_root_never_masks_a_recreated_one(retirement_env):
+    env = retirement_env
+    retirement = env.module
+    env.flag("1")
+    retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    value = env.leases.stat()
+    marker["lease_root"] = {"path": str(env.leases), "device": value.st_dev, "inode": value.st_ino + 1}
+    retirement._write_marker(env.home, marker)
+    draft_token = _token_paths(env)[1]
+    draft_token.unlink()  # The tokened draft root was recreated.
+    for action in (retirement.startup_check, retirement.migrate):
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            action(env.home)
+        assert exc.value.code == "root_recreated", action.__name__
+    assert retirement.read_marker(env.home) == marker and not draft_token.exists()
+
+
+def test_pr_write_retirement_migrate_reuses_only_a_private_existing_token(retirement_env, monkeypatch):
+    env = retirement_env
+    retirement = env.module
+    lease_token = _token_paths(env)[0]
+    env.flag("1")
+    retirement.migrate(env.home)
+    # An interrupted migrate can leave a minted token that the marker does not record yet.
+    _pre_token_marker(env)
+    lease_token.write_text("a" * 64)
+    lease_token.chmod(0o600)
+    retirement.migrate(env.home)
+    assert retirement.read_marker(env.home)["lease_root"] == {"path": str(env.leases), "token": "a" * 64}
+    pre_token = _pre_token_marker(env)
+    lease_token.write_text("not a token")
+    lease_token.chmod(0o600)
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "root_untrusted"
+    assert retirement.read_marker(env.home) == pre_token and lease_token.read_text() == "not a token"
+    # A token that appears after migrate looked for one is never overwritten.
+    lease_token.write_text("b" * 64)
+    monkeypatch.setattr(retirement, "_read_root_token", lambda fd, root: None)
+    with pytest.raises(FileExistsError):
+        retirement.migrate(env.home)
+    assert retirement.read_marker(env.home) == pre_token and lease_token.read_text() == "b" * 64
+
+
+def test_pr_write_retirement_migrate_never_rebinds_a_tokened_root(retirement_env, monkeypatch):
+    env = retirement_env
+    retirement = env.module
+    lease_token = _token_paths(env)[0]
+    env.flag("1")
+    retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    original = retirement._check_roots
+
+    def checked_then_recreated(home, recorded):
+        original(home, recorded)
+        lease_token.unlink()  # The root is recreated after migrate checked it.
+
+    monkeypatch.setattr(retirement, "_check_roots", checked_then_recreated)
+    assert retirement.migrate(env.home)["status"] == "retired"
+    assert retirement.read_marker(env.home) == marker and not lease_token.exists()
+    monkeypatch.setattr(retirement, "_check_roots", original)
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "root_recreated"

@@ -4,9 +4,31 @@
   environment only: unset or ``0`` is the soak (legacy writes unchanged),
   ``1`` is retired, anything else fails closed.
 * A protected marker in pr-control storage records the state, the epoch and
-  both inventory roots (path, device and inode). Startup refuses before any
-  producer when the flag and marker disagree or a root is unset, missing,
-  different or recreated. Startup never mutates the inventory.
+  both inventory roots. Each root is recorded by its path and a private
+  identity token kept in the root itself (``ROOT_TOKEN``: 32 random bytes as
+  hex, created with ``O_EXCL``, no-follow and mode 0600, and never replaced).
+  Startup refuses before any producer when the flag and marker disagree or a
+  root is unset, missing or different, when its token is missing or changed
+  (``root_recreated``), or when the token file is not a controller-private
+  regular file (``root_untrusted``). Tokens, not inodes, identify a root, so
+  host-mount inode renumbering does not refuse startup. Startup never mutates
+  the inventory and never mints a token.
+* Migration rule for a marker written before identity tokens, whose roots are
+  recorded by path, device and inode only:
+  - startup and ``rollback`` accept such a root only while its path, device
+    and inode still match exactly, and never mint its token;
+  - otherwise they refuse with ``root_unproven``, and the operator remedy is
+    ``mimir cultivate pr-retirement migrate``;
+  - ``migrate`` is the only operation that mints a token. Where the recorded
+    identity still matches exactly, it records the root by token in place and
+    otherwise proceeds as usual (a retired marker keeps its state and epoch).
+    Where it does not, the root cannot be proven to be the recorded one and
+    is never adopted in place: ``migrate`` treats the marker as rolled back,
+    preserving the whole current inventory in a fresh epoch bound by token,
+    with the old epoch added to ``previous_epochs``.
+  A root already recorded by token keeps its record. When ``migrate`` binds a
+  root, it reuses a controller-private token already there, such as one left
+  by an interrupted run, and mints one only where none exists.
 * ``migrate`` (resumable) preserves every legacy write artifact as a verified
   bundle plus archive under ``<lease root>/.retired/<epoch>``; ``rollback``
   restores legacy writes in a fresh epoch. Each migration mints a new epoch,
@@ -20,7 +42,10 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
+import stat
 import subprocess
 import tarfile
 import time
@@ -35,6 +60,9 @@ _LEASE_ROOT_ENV = "MIMIR_PR_CHECKOUT_LEASE_ROOT"
 _LEASE_METADATA = ".git/mimir-pr-checkout-lease.json"
 _RETIRED = ".retired"
 _STATES = {"migrating", "retired", "rolled_back"}
+# Kept in each inventory root; the dot keeps it out of the lease inventory.
+ROOT_TOKEN = ".pr-write-retirement-identity-token"
+_TOKEN = re.compile(r"[0-9a-f]{64}")
 
 
 class PRWriteRetirementError(RuntimeError):
@@ -70,16 +98,63 @@ def draft_root(home: Path) -> Path:
     return home / "state" / "pr-lease-drafts"
 
 
-def _identity(path: Path) -> dict[str, Any]:
+def _open_root(path: Path) -> int:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         raise PRWriteRetirementError("root_missing", f"inventory root {path} is missing") from exc
+
+
+def _read_root_token(root_fd: int, root: Path) -> bytes | None:
+    """The root's identity token, or None when it has none; never follows a link."""
+    try:
+        fd = os.open(ROOT_TOKEN, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PRWriteRetirementError(
+            "root_untrusted", f"the identity token in inventory root {root} is not a controller-private file",
+        ) from exc
     try:
         value = os.fstat(fd)
+        if (
+            not stat.S_ISREG(value.st_mode)
+            or value.st_uid != os.geteuid()
+            or stat.S_IMODE(value.st_mode) != 0o600
+        ):
+            raise PRWriteRetirementError(
+                "root_untrusted", f"the identity token in inventory root {root} is not a controller-private file",
+            )
+        return os.read(fd, 65)
     finally:
         os.close(fd)
-    return {"path": str(path), "device": value.st_dev, "inode": value.st_ino}
+
+
+def _bind_root(root: Path) -> dict[str, str]:
+    """Migrate only: record the root by its token, minting one if it has none."""
+    fd = _open_root(root)
+    try:
+        token = _read_root_token(fd, root)
+        if token is None:
+            token = secrets.token_hex(32).encode("ascii")
+            token_fd = os.open(
+                ROOT_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600, dir_fd=fd,
+            )
+            try:
+                os.fchmod(token_fd, 0o600)
+                with os.fdopen(os.dup(token_fd), "wb") as token_file:
+                    token_file.write(token)
+                    token_file.flush()
+                    os.fsync(token_file.fileno())
+            finally:
+                os.close(token_fd)
+            os.fsync(fd)
+        elif _TOKEN.fullmatch(token.decode("ascii", "replace")) is None:
+            raise PRWriteRetirementError("root_untrusted", f"the identity token in inventory root {root} is malformed")
+        return {"path": str(root), "token": token.decode("ascii")}
+    finally:
+        os.close(fd)
 
 
 def read_marker(home: Path) -> dict[str, Any] | None:
@@ -88,8 +163,6 @@ def read_marker(home: Path) -> dict[str, Any] | None:
     Writers replace the marker atomically under the protected lock, so a
     no-follow read of the controller-owned regular file is consistent.
     """
-    import stat
-
     from .worklink.pr_ownership import pr_control_directory
 
     directory = pr_control_directory(home)
@@ -146,15 +219,58 @@ def legacy_epoch_started(home: Path | None = None) -> float | None:
     return marker["epoch_started_at"] if marker is not None and marker["state"] == "rolled_back" else None
 
 
+def _check_root(observed: Path, recorded: Any) -> None:
+    """Prove ``observed`` is the recorded root; never mints or rewrites anything."""
+    if not isinstance(recorded, dict) or not isinstance(recorded.get("path"), str):
+        raise PRWriteRetirementError("marker_invalid", "the PR write retirement marker is invalid")
+    if str(observed) != recorded["path"]:
+        raise PRWriteRetirementError("root_different", f"inventory root {observed} is not the recorded root")
+    fd = _open_root(observed)
+    try:
+        if "token" not in recorded:
+            # A marker from before identity tokens: its inode identity proves
+            # the root only while it still matches exactly.
+            value = os.fstat(fd)
+            if recorded != {"path": str(observed), "device": value.st_dev, "inode": value.st_ino}:
+                raise PRWriteRetirementError(
+                    "root_unproven",
+                    f"inventory root {observed} no longer has the device and inode recorded before identity "
+                    f"tokens, so it cannot be proven to be the recorded root; run `mimir cultivate "
+                    f"pr-retirement migrate` with {FLAG}=1 to preserve its inventory in a fresh epoch",
+                )
+            return
+        expected = recorded["token"]
+        if not isinstance(expected, str) or _TOKEN.fullmatch(expected) is None:
+            raise PRWriteRetirementError("marker_invalid", "the PR write retirement marker is invalid")
+        token = _read_root_token(fd, observed)
+        if token is None:
+            raise PRWriteRetirementError(
+                "root_recreated", f"inventory root {observed} has no identity token: it was recreated",
+            )
+        if not secrets.compare_digest(token, expected.encode("ascii")):
+            raise PRWriteRetirementError(
+                "root_recreated", f"inventory root {observed} has a different identity token: it was recreated",
+            )
+    finally:
+        os.close(fd)
+
+
 def _check_roots(home: Path, marker: dict[str, Any]) -> None:
     root = lease_root()
     if root is None:
         raise PRWriteRetirementError("root_unset", f"{_LEASE_ROOT_ENV} is unset but PR write retirement is recorded")
-    for observed, recorded in ((root, marker["lease_root"]), (draft_root(home), marker["draft_root"])):
-        if str(observed) != recorded["path"]:
-            raise PRWriteRetirementError("root_different", f"inventory root {observed} is not the recorded root")
-        if _identity(observed) != recorded:
-            raise PRWriteRetirementError("root_recreated", f"inventory root {observed} was recreated")
+    # ``root_unproven`` has an operator remedy, so report it only when no
+    # other root check refuses.
+    unproven: PRWriteRetirementError | None = None
+    for observed, key in ((root, "lease_root"), (draft_root(home), "draft_root")):
+        try:
+            _check_root(observed, marker.get(key))
+        except PRWriteRetirementError as exc:
+            if exc.code != "root_unproven":
+                raise
+            unproven = unproven or exc
+    if unproven is not None:
+        raise unproven
 
 
 def startup_check(home: Path) -> None:
@@ -229,11 +345,16 @@ def inventory(home: Path) -> dict[str, Any]:
                             "pr_number": lease.get("pr_number")})
     drafts = draft_root(home)
     for path in sorted(drafts.iterdir()) if drafts.is_dir() else ():
-        entries.append({"kind": "draft_archive", "path": str(path), "repository": None, "pr_number": None})
+        if path.name != ROOT_TOKEN:
+            entries.append({"kind": "draft_archive", "path": str(path), "repository": None, "pr_number": None})
     try:
         marker = read_marker(home)
     except PRWriteRetirementError as exc:
         marker = {"state": "invalid", "reason": exc.code}
+    if marker is not None:
+        # Root tokens are private: the listing shows only that a root has one.
+        marker = {key: {**value, "token": "<private>"} if isinstance(value, dict) and "token" in value else value
+                  for key, value in marker.items()}
     return {"marker": marker, "entries": entries}
 
 
@@ -281,7 +402,10 @@ def _notice(event: str, **fields: Any) -> None:
 
 
 def migrate(home: Path) -> dict[str, Any]:
-    """Preserve the whole legacy inventory and record retirement; resumable."""
+    """Preserve the whole legacy inventory and record retirement; resumable.
+
+    The only operation that mints a root identity token (see the module docstring).
+    """
     if not flag_enabled():
         raise PRWriteRetirementError("flag_required", f"set {FLAG}=1 in the controller environment to migrate")
     root = lease_root()
@@ -293,19 +417,34 @@ def migrate(home: Path) -> dict[str, Any]:
     # Drain first: a live legacy writer refuses before any state is written.
     with _drained_root(root):
         marker = read_marker(home)
+        unproven = False
         if marker is not None:
-            _check_roots(home, marker)
-        if marker is not None and marker["state"] == "retired":
-            return {"status": "retired", "epoch": marker["epoch"], "preserved": []}
-        if marker is None or marker["state"] == "rolled_back":
+            try:
+                _check_roots(home, marker)
+            except PRWriteRetirementError as exc:
+                if exc.code != "root_unproven":
+                    raise
+                # Never adopt an unproven pre-token root in place.
+                unproven = True
+        # A checked tokened root keeps its record; every other root is bound by token now.
+        roots = {key: marker[key] if marker is not None and "token" in marker[key] else _bind_root(path)
+                 for key, path in (("lease_root", root), ("draft_root", drafts))}
+        if marker is None or unproven or marker["state"] == "rolled_back":
             # Every migration mints a new epoch; earlier ones stay recorded.
             previous = [] if marker is None else [*marker["previous_epochs"], marker["epoch"]]
             marker = {
                 "version": 1, "epoch": uuid.uuid4().hex, "state": "migrating", "previous_epochs": previous,
-                "lease_root": _identity(root), "draft_root": _identity(drafts),
-                "epoch_started_at": time.time(), "created_at": datetime.now(UTC).isoformat(),
+                **roots, "epoch_started_at": time.time(), "created_at": datetime.now(UTC).isoformat(),
             }
             _write_marker(home, marker)
+        else:
+            # A proven pre-token root is recorded by token in place.
+            bound = {**marker, **roots}
+            if bound != marker:
+                marker = bound
+                _write_marker(home, marker)
+            if marker["state"] == "retired":
+                return {"status": "retired", "epoch": marker["epoch"], "preserved": []}
         destination = root / _RETIRED / marker["epoch"]
         snapshot = inventory(home)["entries"]
         for entry in snapshot:

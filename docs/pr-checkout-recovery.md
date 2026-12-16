@@ -42,6 +42,18 @@ Clean but unpublished candidates are preserved, not adopted into Worklink orders
 
 `mimir cultivate pr-retirement rollback`, run with the flag unset, restores this path in a fresh epoch. Artifacts and leases from earlier epochs are never revived.
 
+The retirement marker binds the lease root and `<home>/state/pr-lease-drafts` by path and by a private identity token stored in each root (`.pr-write-retirement-identity-token`). The token is 32 random bytes as hex, created no-follow and exclusively with mode 0600, and is never replaced. Startup compares tokens, not inode numbers, so a host-mount inode renumbering (virtiofs after a VM restart or container recreate) does not refuse startup. Startup refuses before any producer when:
+- a root's token is missing or different (`root_recreated`);
+- the token file is a symlink, not a regular file, not owned by the controller, or not mode 0600 (`root_untrusted`).
+
+Startup never creates a token; only `migrate` does. Markers written before identity tokens record each root by path, device and inode. They follow this migration rule:
+- startup and `rollback` accept such a root only while its path, device and inode still match exactly;
+- otherwise they refuse with `root_unproven`. The remedy is `mimir cultivate pr-retirement migrate`;
+- where the recorded identity still matches, `migrate` mints each root's token and records it in place, then proceeds as usual. A retired marker keeps its state and epoch;
+- where it does not match, the root cannot be proven to be the recorded one and is never adopted in place. `migrate` treats the marker as rolled back: it preserves the whole current inventory in a fresh epoch bound by token, and records the old epoch in `previous_epochs`. Run `rollback` afterwards to restore legacy writes.
+
+A root already recorded by token keeps its record. When `migrate` binds a root, it reuses a controller-private token already there, such as one left by an interrupted run, and mints one only where none exists.
+
 ## Wake after reclamation
 
 Expiry and immediate base-change reclamation record a pending wake in the
