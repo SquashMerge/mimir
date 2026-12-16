@@ -355,14 +355,55 @@ def _boot_id() -> str | None:
         return None
 
 
+_LABEL_SAFE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._:/#@+=,()-"
+)
+_LABEL_MAX = 120
+
+
+def _owner_label() -> str | None:
+    """An optional, display-only owner label from MIMIR_HEAVY_LABEL.
+
+    Every participant reads the queue (operators list it to see who holds or waits),
+    but several share one host and uid (e.g. one runner user serving several
+    repositories), so host and pid alone cannot say which project a ticket is for.
+    The value may come from CI, so it is reduced to a safe character set and capped;
+    it never influences ordering, staleness or ownership.
+    """
+    return _display(os.environ.get("MIMIR_HEAVY_LABEL", ""))
+
+
+def _display(raw: str) -> str | None:
+    text = "".join(ch if ch in _LABEL_SAFE else "?" for ch in raw)[:_LABEL_MAX].strip()
+    return text or None
+
+
+def _command_summary(command: list[str]) -> str | None:
+    """The launched program's name only, for the metrics log. Never any argument.
+
+    The metrics file is shared and world-readable, and credentials can travel in any
+    argument, so only the final path component of ``command[0]`` (what is passed to
+    ``Popen``) is recorded. Wrappers are reported as themselves (``env``, ``sh``):
+    parsing their options to find the "real" program would guess wrong for some
+    option, so attribution beyond the program name is ``MIMIR_HEAVY_LABEL``'s job.
+    """
+    if not command:
+        return None
+    return _display(os.path.basename(command[0].rstrip("/")) or command[0])
+
+
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
-    _write(fd, "owner", json.dumps({
+    owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
         "host": socket.gethostname(), "pid": os.getpid(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
         "tier": tier, "role": role, "heartbeat_interval": interval,
-    }) + "\n")
+    }
+    label = _owner_label()
+    if label is not None:
+        owner["label"] = label
+    _write(fd, "owner", json.dumps(owner) + "\n")
     _write(fd, "heartbeat", "0\n")
 
 
@@ -694,10 +735,15 @@ def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> Non
 
 
 def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
-                    cap_killed: bool) -> None:
+                    cap_killed: bool, command: list[str]) -> None:
     path = base + ".metrics"
-    line = (json.dumps({"time": time.time(), "tier": tier, "wait_s": wait_s,
-                        "run_s": run_s, "cap_killed": cap_killed}) + "\n").encode()
+    record = {"time": time.time(), "tier": tier, "wait_s": wait_s,
+              "run_s": run_s, "cap_killed": cap_killed}
+    # Display-only attribution so a slow or cap-killed job can be traced to its owner.
+    for key, value in (("label", _owner_label()), ("cmd", _command_summary(command))):
+        if value is not None:
+            record[key] = value
+    line = (json.dumps(record) + "\n").encode()
     try:
         # Participants may use different uids and restrictive umasks. One
         # append write per record keeps concurrent writers from interleaving.
@@ -868,7 +914,7 @@ def run(command: list[str]) -> int:
         if base:
             wait_s = (acquired if acquired is not None else finished) - queued
             run_s = finished - started if child is not None else None
-            _append_metrics(base, tier, wait_s, run_s, cap_killed)
+            _append_metrics(base, tier, wait_s, run_s, cap_killed, command)
         if cap_killed:
             print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
                   "a killed cargo/nextest run may leave the target dir inconsistent: "

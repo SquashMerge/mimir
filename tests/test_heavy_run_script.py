@@ -111,6 +111,7 @@ def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) 
     if sys.platform == "darwin" or Path("/proc/sys/kernel/random/boot_id").is_file():
         assert owner["boot_id"]
     assert owner["heartbeat_interval"] == 0.03
+    assert "label" not in owner  # unlabelled holders keep the original record shape
     other_owner = json.loads((_slot(tmp_path, "lease2") / "owner").read_text())
     assert other_owner["token"] != owner["token"] and other_owner["boot_id"] == owner["boot_id"]
     release.touch()
@@ -1558,6 +1559,7 @@ def test_small_cap_terms_then_kills_group_but_leaves_identical_command_alive(
         assert not _slot(tmp_path, "small.lease").exists()
         record = json.loads(_slot(tmp_path, "metrics").read_text())
         assert record["cap_killed"] is True
+        assert record["cmd"].startswith(os.path.basename(sys.executable))  # attributable
         assert record["run_s"] >= 1.8  # The full grace is measured after the cap.
     finally:
         unrelated.kill()
@@ -1747,3 +1749,70 @@ def test_metrics_never_write_to_a_fifo(tmp_path: Path, with_reader: bool) -> Non
     finally:
         if reader is not None:
             os.close(reader)
+
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("gh:SquashMerge/trellis rust/tests #1234 py3.13", "gh:SquashMerge/trellis rust/tests #1234 py3.13"),
+    # Untrusted CI text: control and shell/terminal metacharacters are neutralised, never stored raw.
+    ("ci\n\x1b[31mred$(id);`x`", "ci???31mred?(id)??x?"),
+    ("x" * 300, "x" * 120),
+    ("   ", None),
+])
+def test_owner_label_is_sanitised_display_metadata(tmp_path: Path, start, raw: str, expected) -> None:
+    release = tmp_path / "release"
+    child = start(sys.executable, "-c", "print(1, flush=True)\n" + _blocking_payload(release),
+                  MIMIR_HEAVY_LABEL=raw)
+    assert child.stdout.readline().strip() == "1"
+    owner = json.loads((_lease(tmp_path) / "owner").read_text())
+    assert owner.get("label") == expected
+    assert owner["role"] and owner["token"]  # the label adds a key; it replaces nothing
+    release.touch()
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_metrics_attribute_each_job_without_any_argument(tmp_path: Path, start) -> None:
+    """A cap kill or long wait must be traceable to its owner, never leaking arguments.
+
+    Credentials can be environment assignments, option values or positional words, so
+    the metrics record keeps only the executable's name plus the explicit label.
+    """
+    child = start("/usr/bin/env", "-u", "UNSET_ME", "API_TOKEN=s3cr3t-env", "/usr/bin/true",
+                  "--token=s3cr3t-option", "--password", "s3cr3t-value", "s3cr3t-positional",
+                  MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_LABEL="gh:SquashMerge/trellis lint #7")
+    _, err = child.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert child.returncode == 0, err
+    child = start("true", "s3cr3t-bare", MIMIR_HEAVY_TIER="small")
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    text = _slot(tmp_path, "metrics").read_text()
+    for secret in ("s3cr3t", "API_TOKEN", "UNSET_ME", "--token", "--password"):
+        assert secret not in text, secret
+    labelled, plain = [json.loads(line) for line in text.splitlines()]
+    assert labelled["label"] == "gh:SquashMerge/trellis lint #7"
+    assert labelled["cmd"] == "env"  # the launched program itself; wrappers are not parsed
+    assert "label" not in plain and plain["cmd"] == "true"
+
+
+@pytest.mark.parametrize("command, expected", [
+    (["/usr/bin/env"], "env"),
+    (["env", "-i", "A=1", "-u", "B", "cargo", "test", "--", "secret"], "env"),
+    # GNU env -a/--argv0 takes a separate value: a wrapper parser could mistake it
+    # for the program. Only command[0] is ever recorded.
+    (["env", "-a", "s3cr3t-argv0", "/usr/bin/true"], "env"),
+    (["env", "--argv0", "s3cr3t-argv0", "/usr/bin/true"], "env"),
+    (["sh", "tools/verify", "--lane", "lint"], "sh"),
+    (["/opt/homebrew/bin/gtimeout/", "10"], "gtimeout"),
+    ([], None),
+])
+def test_command_summary_is_the_launched_program_only(command, expected) -> None:
+    assert _helper()._command_summary(command) == expected
+
+
+def test_metrics_never_record_a_wrapper_option_value(tmp_path: Path, start) -> None:
+    # Review (#475): a value following env -a was written as cmd by a look-through parser.
+    child = start("/bin/sh", "-c", "true", "s3cr3t-argv0", MIMIR_HEAVY_TIER="small")
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    module = _helper()
+    assert module._command_summary(["env", "-a", "s3cr3t-argv0", "/usr/bin/true"]) == "env"
+    text = _slot(tmp_path, "metrics").read_text()
+    assert "s3cr3t" not in text and json.loads(text)["cmd"] == "sh"
