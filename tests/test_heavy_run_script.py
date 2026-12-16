@@ -1451,8 +1451,10 @@ def _tickets(queue: Path) -> list[Path]:
 
 
 def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
+    # One small slot, so the second small job must queue in the small FIFO.
     first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
-    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT)
+    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(first_in.exists)
     assert _slot(tmp_path, "small.lease").is_dir()
     assert not _slot(tmp_path, "queue").exists()
@@ -1475,7 +1477,7 @@ def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
     assert _lease(tmp_path).is_dir() and _slot(tmp_path, "small.lease").is_dir()
 
     next_in = tmp_path / "next-in"
-    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
+    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert not _slot(tmp_path, "queue").exists() or not _tickets(_slot(tmp_path, "queue"))
     first_go.touch()
@@ -1576,16 +1578,17 @@ def test_default_tier_is_medium(tmp_path: Path, start) -> None:
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
+    # One small slot, so every later small job queues while both main slots sit idle.
     queue = _slot(tmp_path, "small.queue")
     children = []
     entered = [tmp_path / f"in-{i}" for i in range(3)]
     release = [tmp_path / f"release-{i}" for i in range(3)]
     children.append(start(sys.executable, "-c", _marking_payload(entered[0], release[0]),
-                          script=SMALL_SCRIPT))
+                          script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
     _wait(entered[0].exists)
     for i in (1, 2):
         children.append(start(sys.executable, "-c", _marking_payload(entered[i], release[i]),
-                              script=SMALL_SCRIPT))
+                              script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
         _wait(lambda: len(_tickets(queue)) == i)
     ticket_beat = _tickets(queue)[0] / "heartbeat"
     _wait(lambda: ticket_beat.exists() and int(ticket_beat.read_text()) >= 3)
@@ -1601,10 +1604,15 @@ def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None
     assert not _tickets(queue)
 
 
-def test_small_slot_count_is_configurable(tmp_path: Path, start) -> None:
+@pytest.mark.parametrize("configured", [None, "2"], ids=["default", "explicit"])
+def test_small_lane_runs_two_slots_by_default(tmp_path: Path, start,
+                                              configured: str | None) -> None:
+    """The shared host runs two small slots. A participant that never sets the count
+    must use both, or its head-of-queue ticket waits for slot 1 while slot 2 sits idle."""
     release = tmp_path / "release"
+    extra = {} if configured is None else {"MIMIR_HEAVY_SMALL_SLOTS": configured}
     children = [start(sys.executable, "-c", _marking_payload(tmp_path / f"in-{i}", release),
-                      script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="2") for i in range(3)]
+                      script=SMALL_SCRIPT, **extra) for i in range(3)]
     _wait(lambda: sum(path.exists() for path in tmp_path.glob("in-*")) == 2)
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert _slot(tmp_path, "small.lease2").is_dir()
@@ -1951,3 +1959,258 @@ def test_large_drain_breaks_a_crashed_small_holder(tmp_path: Path, start) -> Non
     assert not crashed.path.exists()
     large_go.touch()
     assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def _owner_pid(directory: Path) -> int:
+    return json.loads((directory / "owner").read_text())["pid"]
+
+
+def _kill_helper(directory: Path) -> None:
+    """SIGKILL the helper that owns a lease or ticket, as a cancelled CI job or OOM would."""
+    pid = _owner_pid(directory)
+    os.kill(pid, signal.SIGKILL)
+
+    def gone() -> bool:  # reaped by its parent shell, not merely a zombie
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    _wait(gone)
+
+
+def test_killed_slot_holder_is_not_reclaimed_while_its_payload_lives(tmp_path: Path, start) -> None:
+    """Helper death alone does not free a held slot (mimirbot review of #478).
+
+    The payload runs in its own session; a SIGKILLed helper skips the cleanup that
+    kills it, so the workload can still be running. A successor must not be admitted
+    beside it on the fast path: held slots keep the ordinary stale window.
+    """
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go), MIMIR_HEAVY_TIER="large")
+    try:
+        _wait(held_in.exists)
+        owner = json.loads((_lease(tmp_path) / "owner").read_text())
+        assert owner["pid_namespace"] and owner["boot_id"]  # would qualify as provably dead
+        _kill_helper(_lease(tmp_path))
+        after = tmp_path / "after"
+        follower = start("touch", str(after), MIMIR_HEAVY_TIER="large",
+                         MIMIR_HEAVY_STALE_SECONDS="600", MIMIR_HEAVY_LOCK_TIMEOUT="3")
+        assert follower.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 124  # queued, never admitted
+        assert not after.exists() and _lease(tmp_path).is_dir()
+        assert not held_go.exists()  # the orphaned payload was still live throughout
+    finally:
+        held_go.touch()  # lets the orphaned payload of the killed helper exit
+        holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+
+
+def test_killed_waiter_at_the_head_of_the_queue_does_not_stall_it(tmp_path: Path, start) -> None:
+    """A waiter killed while queued (e.g. a cancelled CI job) left a ticket that
+    stalled every later job for the full stale window once it reached the head."""
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go), MIMIR_HEAVY_TIER="large")
+    _wait(held_in.exists)
+    queue = _slot(tmp_path, "queue")
+    killed_marker, next_marker = tmp_path / "killed-ran", tmp_path / "next-ran"
+    killed = start("touch", str(killed_marker), MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="600")
+    _wait(lambda: len(_tickets(queue)) == 1 and (_tickets(queue)[0] / "owner").exists())
+    dead_ticket = _tickets(queue)[0]
+    _kill_helper(dead_ticket)
+    started = time.monotonic()
+    nxt = start("touch", str(next_marker), MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="600")
+    # The next waiter breaks the dead head ticket at once (not after 600 s) and
+    # becomes the head itself, still waiting for the live holder.
+    _wait(lambda: not dead_ticket.exists() and len(_tickets(queue)) == 1)
+    assert time.monotonic() - started < 60
+    assert nxt.poll() is None and not next_marker.exists()
+    held_go.touch()
+    assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert nxt.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert next_marker.exists() and not killed_marker.exists()
+    killed.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+
+
+def _exited_pid() -> int:
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+@pytest.mark.parametrize("change, gone", [
+    ({}, True),
+    ({"host": "another-host"}, False),
+    ({"boot_id": "another-boot"}, False),
+    ({"pid_namespace": None}, False),             # older owner records never qualify
+    ({"pid_namespace": "pid:[1]"}, False),        # another container in the same VM
+    ({"pid": "self"}, False),                     # a live owner
+    ({"pid": 1}, False),
+    ({"pid": True}, False),
+    ({"pid": "123"}, False),
+])
+def test_owner_process_gone_only_for_provably_dead_local_owners(change, gone) -> None:
+    import socket
+    module = _helper()
+    owner = {"pid": _exited_pid(), "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+    owner.update(change)
+    if owner["pid"] == "self":
+        owner["pid"] = os.getpid()
+    if change.get("pid_namespace", "") is None:
+        del owner["pid_namespace"]
+    assert module._owner_process_gone(owner) is gone
+
+
+def test_owner_process_gone_treats_a_pid_we_may_not_signal_as_alive(monkeypatch) -> None:
+    import socket
+    module = _helper()
+    owner = {"pid": 4242, "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+
+    def refused(pid, sig):
+        raise PermissionError(errno.EPERM, "another uid")
+    monkeypatch.setattr(module.os, "kill", refused)
+    assert module._owner_process_gone(owner) is False
+
+
+@pytest.mark.parametrize("pid", [2**31, 2**63, 2**64])
+def test_owner_process_gone_treats_an_out_of_range_pid_as_inconclusive(monkeypatch, pid) -> None:
+    """A malformed record's pid outside pid_t makes os.kill raise OverflowError, not
+    OSError. That must not abort the waiter: the ticket stays on the heartbeat path
+    (mimirbot review of #478). The real os.kill is used; the namespace and boot are
+    pinned so the check reaches it on every platform."""
+    import socket
+    module = _helper()
+    monkeypatch.setattr(module, "_pid_namespace", lambda: "pid:[4026531836]")
+    monkeypatch.setattr(module, "_boot_id", lambda: "boot-under-test")
+    owner = {"pid": pid, "host": socket.gethostname(),
+             "boot_id": "boot-under-test", "pid_namespace": "pid:[4026531836]"}
+    assert module._owner_process_gone(owner) is False
+
+
+@pytest.mark.parametrize("pid, gone", [(4242, True), (1, False), (0, False), (-5, False), (True, False)])
+def test_owner_process_gone_never_probes_init_groups_or_bools(monkeypatch, pid, gone) -> None:
+    # Pid 1 is a container's own init; 0 and negative pids address process groups.
+    # Isolate the pid check from what kill() happens to answer on this platform.
+    import socket
+    module = _helper()
+    owner = {"pid": pid, "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+
+    def absent(target, sig):
+        raise ProcessLookupError(errno.ESRCH, "no such process")
+    monkeypatch.setattr(module.os, "kill", absent)
+    assert module._owner_process_gone(owner) is gone
+
+
+
+def _hold_job(start, tmp_path: Path, name: str, **extra: str):
+    """A leased job that records its helper's pid on entry and blocks until released."""
+    entered, release = tmp_path / f"{name}-in", tmp_path / f"{name}-go"
+    payload = (f"import os; from pathlib import Path; Path({str(entered)!r}).write_text(str(os.getppid()))\n"
+               + _blocking_payload(release))
+    child = start(sys.executable, "-c", payload, **extra)
+    return child, entered, release
+
+
+def _slot_owner_pid(tmp_path: Path, name: str) -> int:
+    return json.loads((_slot(tmp_path, name) / "owner").read_text())["pid"]
+
+
+def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
+    jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+            for i in range(4)]
+    _wait(lambda: sum(entered.exists() for _, entered, _ in jobs) == 3)
+    assert _slot(tmp_path, "lease3").is_dir()
+    time.sleep(0.5)
+    assert sum(entered.exists() for _, entered, _ in jobs) == 3  # the fourth still queues
+    next(release for _, entered, release in jobs if entered.exists()).touch()
+    _wait(lambda: all(entered.exists() for _, entered, _ in jobs))
+    for child, _, release in jobs:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Path, start) -> None:
+    """Mixed slot counts during a rollout must still give a large job the machine."""
+    mediums = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+               for i in range(3)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    slot3_pid = str(_slot_owner_pid(tmp_path, "lease3"))
+    in_slot3 = [job for job in mediums if job[1].read_text() == slot3_pid]
+    assert len(in_slot3) == 1
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")  # 2 slots
+    for child, _, release in mediums:
+        if (child, _, release) not in in_slot3:
+            release.touch()
+            assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    # The large job now holds slots 1 and 2 but must wait for slot 3 to drain.
+    _wait(lambda: _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
+          and json.loads((_lease(tmp_path) / "owner").read_text())["tier"] == "large")
+    time.sleep(0.5)
+    assert not large_in.exists(), "a 2-slot large job started beside a slot-3 medium"
+    in_slot3[0][2].touch()
+    assert in_slot3[0][0].wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_large_job_ages_out_a_dead_higher_slot_holder(tmp_path: Path) -> None:
+    """A 2-slot large job waiting for slot 3 must still break a dead holder there.
+
+    The slot-3 holder cannot use the immediate dead-owner path (a held slot, from
+    an older record without a pid namespace), so only the heartbeat window can free
+    it. The waiter must keep one probe per slot across polls; a fresh probe every
+    round would see the slot for the first time forever (mimirbot review of #479).
+    """
+    slot3 = _slot(tmp_path, "lease3")
+    slot3.mkdir()
+    (slot3 / "owner").write_text(json.dumps({"tier": "medium", "role": "slot3"}))
+    (slot3 / "heartbeat").write_text("1\n")  # never advances: its helper is gone
+    ran = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(ran), MIMIR_HEAVY_TIER="large",
+                  MIMIR_HEAVY_STALE_SECONDS="1", MIMIR_HEAVY_LOCK_TIMEOUT="15")
+    assert result.returncode == 0, result
+    assert ran.exists() and not slot3.exists()
+
+
+def test_medium_never_takes_a_higher_slot_beside_a_large_job(tmp_path: Path, start) -> None:
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")  # 2 slots
+    _wait(large_in.exists)
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium",
+                                             MIMIR_HEAVY_MAIN_SLOTS="3")
+    time.sleep(1.0)
+    assert not medium_in.exists() and not _slot(tmp_path, "lease3").exists()
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+@pytest.mark.parametrize("value", ["1", "9", "three", "-2"])
+def test_main_slot_count_is_validated(tmp_path: Path, value: str) -> None:
+    result = _run(tmp_path, "true", MIMIR_HEAVY_MAIN_SLOTS=value)
+    assert result.returncode != 0
+    assert "MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8" in result.stderr
+
+
+def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
+        tmp_path: Path, start) -> None:
+    # Slots 1 and 2 are busy, so the waiting large job at the head reserves slot 3 first.
+    mediums = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+               for i in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
+                                          MIMIR_HEAVY_MAIN_SLOTS="3")
+    _wait(lambda: (_slot(tmp_path, "lease3") / "owner").exists()
+          and json.loads((_slot(tmp_path, "lease3") / "owner").read_text())["tier"] == "large")
+    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
+    for child, _, release in mediums:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert late.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0

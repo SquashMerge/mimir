@@ -2,8 +2,8 @@
 
 The main pool (v2, 2026-11-21) has two slots.
 
-* ``MIMIR_HEAVY_TIER=medium`` (the default, 2026-12-15) holds ONE slot. Two
-  medium jobs can run at once. Use it for verification, builds and tests whose
+* ``MIMIR_HEAVY_TIER=medium`` (the default, 2026-12-15) holds ONE slot. With
+  ``MIMIR_HEAVY_MAIN_SLOTS`` (default 2, up to 8) medium jobs can run at once. Use it for verification, builds and tests whose
   timing is not being measured.
 * ``MIMIR_HEAVY_TIER=large`` holds BOTH main slots, then waits for running small
   jobs to finish. Use it for measurements and anything that needs a quiet machine.
@@ -22,6 +22,12 @@ claims. Device/inode numbers and filesystem timestamps are not portable.
 ``MIMIR_HEAVY_STALE_SECONDS`` (default 600) sets the unchanged-counter window.
 The window is at least three heartbeat intervals, including the owner's interval
 when advertised. Set it above expected heartbeat visibility delays and suspends.
+A queue ticket whose owner record names this host, boot and pid namespace, and
+whose pid no longer exists, is broken at once instead (2026-12-15): a waiter
+killed while queued, e.g. a cancelled CI job, otherwise stalled the FIFO for the
+whole window once its ticket reached the head. Held slots always keep the window:
+a slot's payload runs in its own session and can outlive a killed helper. Owners elsewhere (other hosts or
+containers), older owner records and pids we may not signal keep the window.
 Older or unreadable owner records get the same counter grace period. Older
 observers still use their original stale policy; update all participants to get
 the new protection on every host.
@@ -312,6 +318,15 @@ class Lease:
         try:
             owner = _read_owner(fd)
             observation = _observation(fd, owner)
+            if owner.get("role") == "ticket" and _owner_process_gone(owner):
+                # A provably dead waiter's ticket on this host: no need to wait out
+                # the heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+                # Held slots keep the window: the payload runs in its own session and
+                # can outlive a SIGKILLed helper, so helper death alone does not prove
+                # the slot's workload has stopped.
+                if _break_stale(self.path, fd, observation):
+                    self._previous = None
+                return
             identity, heartbeat = observation
             counter = _counter(heartbeat)
             now = time.monotonic()
@@ -378,8 +393,54 @@ def _boot_id() -> str | None:
             ).strip() or None
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
     except (OSError, subprocess.SubprocessError):
-        # Diagnostics only. The owner token is unique even without a boot ID.
+        # The owner token is unique even without a boot ID; without one, a dead
+        # owner is only detected by the ordinary stale window.
         return None
+
+
+@lru_cache(maxsize=1)
+def _pid_namespace() -> str | None:
+    """Which pid space this helper's pids belong to.
+
+    Containers in one VM share its boot ID but not their pids, so the boot ID
+    alone cannot say that a recorded pid is comparable with ours. macOS has one
+    pid space per boot.
+    """
+    if sys.platform == "darwin":
+        return "darwin"
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def _owner_process_gone(owner: dict) -> bool:
+    """True only when the owner's process provably no longer exists.
+
+    That needs the owner record to name this host, this boot and this pid
+    namespace (recorded since 2026-12-15; older records never qualify), and the
+    pid to be absent (ESRCH). A process we may not signal (another uid's) counts
+    as alive. Pid reuse can only make a dead owner look alive, never the reverse,
+    so anything uncertain stays with the ordinary heartbeat stale window.
+    """
+    pid = owner.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    namespace, boot = _pid_namespace(), _boot_id()
+    if namespace is None or boot is None:
+        return False
+    if (owner.get("pid_namespace") != namespace or owner.get("boot_id") != boot
+            or owner.get("host") != socket.gethostname()):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        # A pid we may not signal, or one outside the platform's pid_t range (a
+        # malformed record): inconclusive, so it keeps the heartbeat window.
+        return False
+    return False
 
 
 _LABEL_SAFE = frozenset(
@@ -422,7 +483,7 @@ def _command_summary(command: list[str]) -> str | None:
 def _hold(fd: int, tier: str, role: str, interval: float = 1) -> None:
     owner = {
         "token": uuid.uuid4().hex, "boot_id": _boot_id(),
-        "host": socket.gethostname(), "pid": os.getpid(),
+        "host": socket.gethostname(), "pid": os.getpid(), "pid_namespace": _pid_namespace(),
         "start_time": time.time(),
         "timeout": os.environ.get("MIMIR_HEAVY_LOCK_TIMEOUT", "7200"),
         "tier": tier, "role": role, "heartbeat_interval": interval,
@@ -517,15 +578,51 @@ class Queue:
         return False
 
 
-def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat) -> None:
+def _main_slot_number(base: str, name: str) -> int | None:
+    """1 for ``<file>.lease``, k for ``<file>.lease<k>`` (k >= 2), else None."""
+    match = re.fullmatch(re.escape(Path(base).name) + r"\.lease([2-9]|[1-9][0-9]+)?", name)
+    if match is None:
+        return None
+    return int(match.group(1)) if match.group(1) else 1
+
+
+def _main_slot_path(base: str, number: int) -> Path:
+    return Path(base + (".lease" if number == 1 else f".lease{number}")).absolute()
+
+
+def _other_main_slots(base: str, configured: int, stale: float) -> list[Lease]:
+    """Live main slots numbered above ours: participants configured with more slots."""
+    folder = Path(base).absolute().parent
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    numbers = sorted(n for n in (_main_slot_number(base, name) for name in names)
+                     if n is not None and n > configured)
+    return [Lease(_main_slot_path(base, n), stale) for n in numbers]
+
+
+def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
+             slots: int = 2) -> None:
+    """Take one main slot (medium) or all of them (large), in FIFO order.
+
+    ``slots`` (MIMIR_HEAVY_MAIN_SLOTS, default 2) may differ between participants
+    during a rollout. A large job therefore also waits for every higher-numbered
+    slot another participant holds, and a medium takes slot k > 1 only while every
+    lower slot is held by a medium, so it never starts beside a large job.
+    """
     stale = max(stale, 3 * interval)
-    slot1 = Lease(Path(base + ".lease").absolute(), stale)
-    slot2 = Lease(Path(base + ".lease2").absolute(), stale)
-    for lease in (slot1, slot2):
+    leases = [Lease(_main_slot_path(base, n), stale) for n in range(1, slots + 1)]
+    slot1 = leases[0]
+    for lease in leases:
         _sweep_retired(lease.path)
     # Transition: helpers started before the FIFO queue (2026-11-21) mark a
     # waiting large job with ``<file>.intent``. Honour it so they are not skipped.
     legacy_intent = Lease(Path(base + ".intent").absolute(), stale)
+    # Stale detection needs the same probe across polls (as in _drain_small): a
+    # fresh Lease each round would see every higher slot for the first time and
+    # never age a dead holder that cannot use the immediate dead-owner path.
+    other_probes: dict[Path, Lease] = {}
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
@@ -551,7 +648,7 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
     def give_back() -> None:
         # Only a large job keeps a slot before its command starts, and only as
         # the head of the queue. Its command has not started, so this is safe.
-        for path in (slot2.path, slot1.path):
+        for path in reversed([lease.path for lease in leases]):
             fd = hb.held.pop(path, None)
             if fd is not None:
                 try:
@@ -578,23 +675,32 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat)
             give_back()
             legacy_intent.probe_stale()
         elif tier == "large":
-            if slot1.path not in hb.held:
-                take(slot1, "slot1")
-            if slot2.path not in hb.held:
-                take(slot2, "slot2")
-            if slot1.path in hb.held and slot2.path in hb.held:
-                done()
-                return
+            for number, lease in enumerate(leases, 1):
+                if lease.path not in hb.held:
+                    take(lease, f"slot{number}")
+            if all(lease.path in hb.held for lease in leases):
+                # Slots beyond our own count belong to participants configured
+                # with more. Wait for them to drain; a medium cannot take one
+                # while we hold slot 1, so this converges.
+                others = [other_probes.setdefault(lease.path, lease)
+                          for lease in _other_main_slots(base, slots, stale)]
+                for other in others:
+                    other.probe_stale()
+                if not any(other.path.exists() for other in others):
+                    done()
+                    return
         else:
             if take(slot1, "slot1"):
                 done()
                 return
-            # Slot 2 only beside a medium: a v1 or unknown slot-1 holder
+            # Slot k > 1 only beside mediums: a v1 or unknown lower holder
             # counts as large and must keep the machine to itself.
-            if slot1.holder_tier() == "medium" and take(slot2, "slot2"):
-                done()
-                return
-            slot2.probe_stale()
+            for number in range(2, slots + 1):
+                if all(lower.holder_tier() == "medium" for lower in leases[:number - 1]):
+                    if take(leases[number - 1], f"slot{number}"):
+                        done()
+                        return
+                leases[number - 1].probe_stale()
         time.sleep(min(interval, 0.1))
 
 
@@ -604,10 +710,16 @@ def _large_active(base: str, stale: float) -> bool:
     Only a published owner record counts. A main slot still being initialized is not
     evidence of a large job; promoting on it would move a small job out of its lane
     (and off its cap) for good while no large job exists. If that slot does turn out
-    to be large, the large job waits for running small jobs before it starts.
+    to be large, the large job waits for running small jobs before it starts. Every
+    main slot counts, whatever slot count its holder was configured with.
     """
-    return any(Lease(Path(base + name).absolute(), stale).published_tier() == "large"
-               for name in (".lease", ".lease2"))
+    folder = Path(base).absolute().parent
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return False
+    return any(Lease(_main_slot_path(base, n), stale).published_tier() == "large"
+               for n in (_main_slot_number(base, name) for name in names) if n is not None)
 
 
 def _small_leases(base: str, stale: float) -> list[Lease]:
@@ -916,7 +1028,9 @@ def run(command: list[str]) -> int:
     if small:
         cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
         grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
-        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "1"))
+        # Two small slots by default (the shared host runs two). A participant with a
+        # lower count only uses the lower slots, so a mismatch never over-admits.
+        slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "2"))
         if slots < 1:
             raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
         env = _small_environment(command)
@@ -924,6 +1038,14 @@ def run(command: list[str]) -> int:
         env = {**os.environ, "MIMIR_HEAVY_LOCK_HELD": "1"}
     else:
         raise ValueError("MIMIR_HEAVY_TIER must be small, medium or large")
+    # Main-pool slot count. Raise it only once every participant runs a helper that
+    # knows about it: older helpers ignore slots beyond 2.
+    try:
+        main_slots = int(os.environ.get("MIMIR_HEAVY_MAIN_SLOTS", "2") or "2")
+    except ValueError:
+        raise ValueError("MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8") from None
+    if not 2 <= main_slots <= 8:
+        raise ValueError("MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8")
     stale = _seconds("MIMIR_HEAVY_STALE_SECONDS", "600")
     interval = _seconds("MIMIR_HEAVY_HEARTBEAT_SECONDS", "1")
     if interval >= stale:
@@ -954,7 +1076,7 @@ def run(command: list[str]) -> int:
                       "queues as medium and runs after it", file=sys.stderr, flush=True)
                 tier, small, promoted = "medium", False, True
             if not small:
-                _acquire(base, tier, stale, interval, hb)
+                _acquire(base, tier, stale, interval, hb, main_slots)
             if tier == "large":
                 _drain_small(base, stale, interval, hb)
             acquired = time.monotonic()
