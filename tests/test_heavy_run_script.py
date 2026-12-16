@@ -2164,6 +2164,18 @@ def _slot_owner_pid(tmp_path: Path, name: str) -> int:
     return json.loads((_slot(tmp_path, name) / "owner").read_text())["pid"]
 
 
+def _published_tier(directory: Path) -> str | None:
+    """The holder's tier once its owner record is published.
+
+    The helper creates a slot directory before it renames the owner record in,
+    so a poll between the two must read "not yet" rather than raise.
+    """
+    try:
+        return json.loads((directory / "owner").read_text())["tier"]
+    except FileNotFoundError:
+        return None
+
+
 def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
     jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
             for i in range(4)]
@@ -2192,8 +2204,7 @@ def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Pa
             release.touch()
             assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     # The large job now holds slots 1 and 2 but must wait for slot 3 to drain.
-    _wait(lambda: _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
-          and json.loads((_lease(tmp_path) / "owner").read_text())["tier"] == "large")
+    _wait(lambda: _slot(tmp_path, "lease2").is_dir() and _published_tier(_lease(tmp_path)) == "large")
     time.sleep(0.5)
     assert not large_in.exists(), "a 2-slot large job started beside a slot-3 medium"
     in_slot3[0][2].touch()
@@ -2251,8 +2262,7 @@ def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
     _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
                                           MIMIR_HEAVY_MAIN_SLOTS="3")
-    _wait(lambda: (_slot(tmp_path, "lease3") / "owner").exists()
-          and json.loads((_slot(tmp_path, "lease3") / "owner").read_text())["tier"] == "large")
+    _wait(lambda: _published_tier(_slot(tmp_path, "lease3")) == "large")
     late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
     _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
     for child, _, release in mediums:
