@@ -22,10 +22,11 @@ claims. Device/inode numbers and filesystem timestamps are not portable.
 ``MIMIR_HEAVY_STALE_SECONDS`` (default 600) sets the unchanged-counter window.
 The window is at least three heartbeat intervals, including the owner's interval
 when advertised. Set it above expected heartbeat visibility delays and suspends.
-A holder or ticket whose owner record names this host, boot and pid namespace,
-and whose pid no longer exists, is broken at once instead (2026-12-15): a waiter
+A queue ticket whose owner record names this host, boot and pid namespace, and
+whose pid no longer exists, is broken at once instead (2026-12-15): a waiter
 killed while queued, e.g. a cancelled CI job, otherwise stalled the FIFO for the
-whole window once its ticket reached the head. Owners elsewhere (other hosts or
+whole window once its ticket reached the head. Held slots always keep the window:
+a slot's payload runs in its own session and can outlive a killed helper. Owners elsewhere (other hosts or
 containers), older owner records and pids we may not signal keep the window.
 Older or unreadable owner records get the same counter grace period. Older
 observers still use their original stale policy; update all participants to get
@@ -435,7 +436,9 @@ def _owner_process_gone(owner: dict) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
+        # A pid we may not signal, or one outside the platform's pid_t range (a
+        # malformed record): inconclusive, so it keeps the heartbeat window.
         return False
     return False
 

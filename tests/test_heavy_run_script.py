@@ -2072,6 +2072,21 @@ def test_owner_process_gone_treats_a_pid_we_may_not_signal_as_alive(monkeypatch)
     assert module._owner_process_gone(owner) is False
 
 
+@pytest.mark.parametrize("pid", [2**31, 2**63, 2**64])
+def test_owner_process_gone_treats_an_out_of_range_pid_as_inconclusive(monkeypatch, pid) -> None:
+    """A malformed record's pid outside pid_t makes os.kill raise OverflowError, not
+    OSError. That must not abort the waiter: the ticket stays on the heartbeat path
+    (mimirbot review of #478). The real os.kill is used; the namespace and boot are
+    pinned so the check reaches it on every platform."""
+    import socket
+    module = _helper()
+    monkeypatch.setattr(module, "_pid_namespace", lambda: "pid:[4026531836]")
+    monkeypatch.setattr(module, "_boot_id", lambda: "boot-under-test")
+    owner = {"pid": pid, "host": socket.gethostname(),
+             "boot_id": "boot-under-test", "pid_namespace": "pid:[4026531836]"}
+    assert module._owner_process_gone(owner) is False
+
+
 @pytest.mark.parametrize("pid, gone", [(4242, True), (1, False), (0, False), (-5, False), (True, False)])
 def test_owner_process_gone_never_probes_init_groups_or_bools(monkeypatch, pid, gone) -> None:
     # Pid 1 is a container's own init; 0 and negative pids address process groups.
