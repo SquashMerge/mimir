@@ -1665,6 +1665,35 @@ def test_status_discovers_retained_publication_and_gives_clear_command(
     assert worklink_status(home, runner=runner) == []
 
 
+@pytest.mark.parametrize("marker", [True, False])
+def test_status_names_no_pr_release_for_protected_pending_request(tmp_path: Path, marker: bool) -> None:
+    """A protected pending PR request is not released by removing its marker (#2379 D1)."""
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    ownership.begin_leaf_publication(tmp_path, "acme/widget", "worklink/4-2", 4, 2, head_repo="acme/widget",
+                                     recovery={"state": {}, "claim": ""})
+    ownership.set_leaf_open_stage(tmp_path, 4, 2, "sending")
+    path = tmp_path / "state" / "worklink" / "publications" / "4.json"
+    if marker:
+        path.parent.mkdir(parents=True)
+        path.write_text('{"issue": 4, "attempt": 2}')
+
+    def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        payload = [] if args[2] == "list" else {"labels": []}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+    [row] = worklink_status(tmp_path, runner=runner)
+    assert row.issue_id == 4
+    assert row.classification == "publication-pending"
+    assert ("retained publication intent" in row.disagreement) is marker
+    assert "protected PR request pending for attempt 2 on refs/heads/worklink/4-2" in row.disagreement
+    assert "removing the publication marker does not release it" in row.disagreement
+    assert row.disagreement.endswith(
+        "release command: mimir worklink release-publication 4 --attempt 2 --no-pr --reason <why>"
+    )
+    assert "clear command" not in row.disagreement and "rm --" not in row.disagreement
+
+
 def test_status_retained_publication_preserves_live_state_and_label_errors(tmp_path: Path) -> None:
     _state(tmp_path, 4, os.getpid(), ticks=process_start_ticks(os.getpid()),
            started_at=datetime.now(UTC))

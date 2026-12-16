@@ -69,12 +69,18 @@ def add_argparse(
     stop_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
     release_p = worklink_sub.add_parser(
-        "release-publication", help="Release an attempt's closed, unmerged PR or parked CI publication."
+        "release-publication",
+        help="Release an attempt's closed, unmerged PR, parked CI publication, or PR request that opened no PR.",
     )
     release_p.add_argument("issue_id", type=int)
     release_p.add_argument("--attempt", type=int, required=True)
     release_p.add_argument("--reason", required=True, help="Why this publication is being released.")
-    release_p.add_argument("--from-ci-wait", action="store_true", help="Retire a parked CI continuation.")
+    release_mode = release_p.add_mutually_exclusive_group()
+    release_mode.add_argument("--from-ci-wait", action="store_true", help="Retire a parked CI continuation.")
+    release_mode.add_argument(
+        "--no-pr", action="store_true",
+        help="Release a PR request with an unknown outcome once GitHub lists no PR in any state for its branch.",
+    )
     release_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
     reconcile_p = worklink_sub.add_parser(
@@ -850,6 +856,7 @@ def _release_publication(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
     from dataclasses import replace
     from datetime import UTC, datetime
+    from subprocess import SubprocessError
 
     from mimir.event_logger import init_logger
     from .worklink.autonomy import _locked_tracker_claims, chainlink_bin
@@ -873,6 +880,10 @@ def _release_publication(args: argparse.Namespace) -> int:
     try:
         if args.issue_id < 1 or args.attempt < 1 or not args.reason.strip():
             raise ValueError("positive issue/attempt and a nonempty --reason are required")
+        if getattr(args, "no_pr", False):  # argparse excludes --from-ci-wait
+            _release_unopened_publication(home, args.issue_id, args.attempt, args.reason.strip(), run, binary)
+            print(f"worklink #{args.issue_id} attempt {args.attempt}: PR request released; GitHub lists no PR")
+            return 0
         with factory_issue_resource_lock(home, args.issue_id) as acquired, ExitStack() as locks:
             if not acquired:
                 raise ValueError("issue resource lock unavailable")
@@ -977,11 +988,92 @@ def _release_publication(args: argparse.Namespace) -> int:
                     if comment.returncode != 0:
                         raise RuntimeError("Chainlink release comment failed")
             complete_operator_release(home, ledger["publication_releases"][owner], claims)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, SubprocessError) as exc:
         print(f"release-publication refused: {exc}", file=sys.stderr)
         return 1
     print(f"worklink #{args.issue_id} attempt {args.attempt}: publication released")
     return 0
+
+
+def _release_unopened_publication(
+    home: Path, issue_id: int, attempt: int, reason: str, run: Runner, binary: str,
+) -> None:
+    """Release a sent leaf PR request that GitHub shows opened no PR at all.
+
+    The protected pending open, not the ordinary marker, fences the leaf, and
+    recovery cannot settle a request with no observable PR. Under the issue
+    lease, the provider-open lock and the ledger lock, this requires a quiescent
+    exact claim and an authenticated, complete GitHub listing with no PR in any
+    state for the attempt's branch, then retires the marker and the retained
+    claiming pointer, audits, and commits the discard. Every unverifiable step
+    refuses before the ledger commit, which is the release's commit point.
+    """
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from mimir.event_logger import init_logger
+    from .worklink.autonomy import _locked_tracker_claims
+    from .worklink.ci_recovery import latest_ci_claim, same_ci_claim
+    from .worklink.claims import ChainlinkClaims, claim_records_from_comments
+    from .worklink.factory_state import factory_issue_resource_lock
+    from .worklink.orchestrator import _verify_no_leaf_open
+    from .worklink.pr_ownership import (
+        discard_unopened_leaf_open, leaf_provider_open_lock, locked_pr_ledger, protected_pr_lock,
+        retire_leaf_open_marker,
+    )
+    from .worklink.run_state import WorklinkRunState, load_run_state, run_state_path
+
+    owner = f"{issue_id}/{attempt}"
+    with factory_issue_resource_lock(home, issue_id) as acquired:
+        if not acquired:
+            raise ValueError("issue resource lock unavailable")
+        # The provider-open lock excludes a controller, or an inherited gh
+        # process, that may still be sending this request.
+        with leaf_provider_open_lock(home, issue_id), protected_pr_lock(home) as files, \
+                locked_pr_ledger(files) as ledger:
+            pending = ledger["pending_leaves"].get(owner)
+            if pending is None:
+                raise ValueError("no pending leaf PR request is recorded for this attempt")
+            if (pending.get("recovery") is None or pending.get("not_started")
+                    or pending.get("open_stage") in {"prepared", "not_started"}):
+                raise ValueError("--no-pr requires a sent PR request with its exact attempt recovery")
+            recovery = pending["recovery"]
+            state = WorklinkRunState.from_json(recovery["state"])
+            [claim] = claim_records_from_comments([recovery["claim"]])
+            if ((claim.issue_id, claim.attempt, state.issue_id, state.attempt)
+                    != (issue_id, attempt, issue_id, attempt)):
+                raise ValueError("pending publication claim differs from requested attempt")
+            claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+            with _locked_tracker_claims(home):
+                _require_incident_quiescent(home, issue_id, run, binary)
+                if not same_ci_claim(latest_ci_claim(claims, issue_id), claim):
+                    raise ValueError("pending PR request does not match the latest claim")
+                retained = load_run_state(home, issue_id)
+                expected = replace(state, phase="claiming", ci_deadline_at=None)
+                # A claiming pointer cannot carry a shim PID; a session can.
+                if retained is not None and (retained != expected or retained.opencode_session_id is not None):
+                    raise ValueError("pending PR request has retained worker state; reconcile it before release")
+                _verify_no_leaf_open(pending, runner=lambda argv, **_: run(argv))
+                # Retire the derived state first: if anything below fails, the
+                # pending open still fences, and a retry finds nothing to redo.
+                retire_leaf_open_marker(home, issue_id, attempt)
+                if retained is not None:
+                    run_state_path(home, issue_id).unlink(missing_ok=True)
+                discard_unopened_leaf_open(ledger, issue_id, attempt, pending)
+                record = {
+                    "issue_id": issue_id, "attempt": attempt, "pr_url": None, "no_pr": True,
+                    "repository": pending["repository"], "head_repo": pending["head_repo"],
+                    "head_ref": pending["head_ref"], "reason": reason,
+                    "released_at": datetime.now(UTC).isoformat(),
+                }
+                init_logger(home / "logs/events.jsonl", session_id=f"worklink-release-{issue_id}")
+                log_durable_event_sync("worklink_publication_released", **record)
+                comment = run([
+                    binary, "issue", "comment", str(issue_id),
+                    f"WORKLINK_PUBLICATION_RELEASED {json.dumps(record, sort_keys=True)}",
+                ])
+                if comment.returncode != 0:
+                    raise RuntimeError("Chainlink release comment failed")
 
 
 def _stop(args: argparse.Namespace) -> int:

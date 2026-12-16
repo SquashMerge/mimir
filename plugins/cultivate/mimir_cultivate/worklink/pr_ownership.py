@@ -549,6 +549,18 @@ def discard_unstarted_leaf_open(home: Path, issue: int, attempt: int) -> None:
         del state["pending_leaves"][owner]
 
 
+def discard_unopened_leaf_open(state: dict, issue: int, attempt: int, pending: dict) -> None:
+    """Commit an operator no-PR release of exactly the verified pending open.
+
+    The caller holds the issue lease, the provider-open lock and this ledger's
+    lock, and has verified that GitHub lists no PR in any state for its branch.
+    """
+    owner = f"{issue}/{attempt}"
+    if state["pending_leaves"].get(owner) != pending or owner in state["leaf_bindings"]:
+        raise PRControlError("pending provider open differs from the verified no-PR release")
+    del state["pending_leaves"][owner]
+
+
 def retire_leaf_open_marker(home: Path, issue: int, attempt: int) -> None:
     path = home / "state/worklink/publications" / f"{issue}.json"
     try:

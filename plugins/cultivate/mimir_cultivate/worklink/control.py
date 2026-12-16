@@ -335,6 +335,47 @@ def _factory_elapsed(record: FactoryRunRecord, detail: dict[str, Any], *,
     return max(0.0, ((now or datetime.now(UTC)) - started).total_seconds())
 
 
+def _pending_leaf_opens(home: Path) -> tuple[dict[int, dict[str, Any]], str | None]:
+    """Protected pending leaf PR requests by issue, read without waiting for the ledger lock."""
+    from .pr_ownership import read_pr_ledger
+
+    try:
+        pending = read_pr_ledger(home, blocking=False)["pending_leaves"].values()
+    except (OSError, RuntimeError) as exc:
+        return {}, f"{type(exc).__name__}: {exc}"
+    return {row["issue"]: row for row in pending}, None
+
+
+def _publication_fence_remedy(
+    issue_id: int, intent: Path | None, pending: dict[str, Any] | None, ledger_error: str | None,
+) -> str:
+    """Name the operator remedy that actually releases this issue's publication fence."""
+    parts = [f"retained publication intent: {intent}"] if intent is not None else []
+    if pending is not None:
+        command = f"mimir worklink release-publication {issue_id} --attempt {pending['attempt']}"
+        parts.append(
+            f"protected PR request pending for attempt {pending['attempt']} on {pending['head_ref']}; "
+            "removing the publication marker does not release it. Verify no publisher is running, "
+            "then list GitHub PRs in every state for that branch: an open or merged PR is the leaf's "
+            f"publication; a closed, unmerged PR is released with `{command} --reason <why>`; "
+            f"if GitHub lists no PR at all, release command: {command} --no-pr --reason <why>"
+        )
+        return "; ".join(parts)
+    if ledger_error is not None:
+        parts.append(
+            f"protected PR control ledger unreadable ({ledger_error}); if it records a pending PR "
+            "request for this issue, removing the marker does not release it: use "
+            f"`mimir worklink release-publication {issue_id} --attempt <attempt> --no-pr` instead"
+        )
+    if intent is not None:
+        parts.append(
+            "verify no publisher is running and reconcile the remote PR/evidence "
+            "before clearing; clear command: "
+            f"rm -- {shlex.quote(str(intent.absolute()))}"
+        )
+    return "; ".join(parts)
+
+
 def worklink_status(
     home: Path,
     *,
@@ -343,7 +384,7 @@ def worklink_status(
     chainlink_bin: str = "chainlink",
     now: datetime | None = None,
 ) -> list[WorklinkStatus]:
-    """Read leaf and factory state alongside current Chainlink labels, without locks."""
+    """Read leaf and factory state alongside current Chainlink labels, never waiting for a lock."""
     from .ci_budget import ci_rate_limit_until
     from .dispatch_failures import _incident_blocks_dispatch, dispatch_failure_state_dir, load_failure_state
 
@@ -375,6 +416,8 @@ def worklink_status(
         if path.stem.isascii() and path.stem.isdecimal()
         and path.stem == str(int(path.stem))
     }
+    pending_opens, ledger_error = _pending_leaf_opens(home)
+    publication_fences = set(intents) | set(pending_opens)
     run = runner or _runner(home, chainlink_bin)
     explicit = set(issue_ids)
     if explicit:
@@ -383,7 +426,7 @@ def worklink_status(
         open_issue_ids, discovery_error = _open_issue_ids(run, chainlink_bin)
         if discovery_error is not None:
             raise RuntimeError(discovery_error)
-        candidates = set(states) | set(factories) | set(factory_errors) | set(intents) | open_issue_ids
+        candidates = set(states) | set(factories) | set(factory_errors) | publication_fences | open_issue_ids
     details: dict[int, dict[str, Any]] = {}
     labels_by_issue, label_errors = _worklink_issue_labels(
         run, chainlink_bin, candidates, details=details,
@@ -395,7 +438,7 @@ def worklink_status(
             set(states)
             | set(factories)
             | set(factory_errors)
-            | set(intents)
+            | publication_fences
             | set(label_errors)
             | {
                 issue_id
@@ -485,14 +528,11 @@ def worklink_status(
                 and bool((labels or set()) & {"worklink:ci-waiting", "worklink:ci-runner-starved"}))
         ):
             classification = "ci-rate-limited"
-        if issue_id in intents:
+        if issue_id in publication_fences:
             if state is None and (factory is None or factory_issue_status == "open"):
                 classification = "publication-pending"
-            detail = (
-                f"retained publication intent: {intents[issue_id]}; "
-                "verify no publisher is running and reconcile the remote PR/evidence "
-                "before clearing; clear command: "
-                f"rm -- {shlex.quote(str(intents[issue_id].absolute()))}"
+            detail = _publication_fence_remedy(
+                issue_id, intents.get(issue_id), pending_opens.get(issue_id), ledger_error,
             )
             disagreement = f"{disagreement}; {detail}" if disagreement else detail
         incident = failures.get(str(issue_id))

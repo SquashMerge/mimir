@@ -3083,10 +3083,33 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
         # Operator reconciliation: the creator and its children have stopped,
         # and GitHub confirms this deliberately rejected request created no PR.
         # A nonzero CLI exit alone was NOT enough to authorize this retry.
-        intent.unlink()
         calls, base_runner = _orchestrator_runner(
             repo, worktree, issue_json=json.dumps(issue),
         )
+        if failure == "pr":
+            # The protected pending open, not the marker, fences a sent request,
+            # so deleting the marker no longer releases it (#2379 D1): the
+            # operator's no-PR release verifies GitHub lists no PR in any state
+            # for the request's branch, then discards the open and its marker.
+            from mimir.cli import main
+            from mimir_cultivate.worklink import autonomy, control
+
+            monkeypatch.setattr(control, "_runner", lambda *_: runner)
+            monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+            with pytest.raises(SystemExit) as released:
+                main(["worklink", "release-publication", "441", "--attempt", "1", "--no-pr",
+                      "--reason", "GitHub lists no PR for the rejected request", "--home", str(tmp_path)])
+            assert released.value.code == 0
+            assert not intent.exists()
+            assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
+            [audit] = [call[-1] for call in calls if isinstance(call, list)
+                       and call[:4] == ["chainlink", "issue", "comment", "441"]]
+            record = json.loads(audit.removeprefix("WORKLINK_PUBLICATION_RELEASED "))
+            assert (record["attempt"], record["pr_url"], record["no_pr"]) == (1, None, True)
+        else:
+            # An unknown marker with no protected open: removing that exact
+            # file remains the operator remedy.
+            intent.unlink()
         reconciled = asyncio.run(orchestrator.run(
             441, backend_name="fake", test_command="echo ok",
         ))

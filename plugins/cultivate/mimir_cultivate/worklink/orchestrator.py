@@ -8661,14 +8661,9 @@ class _LeafOpenNotStarted(WorklinkError):
 _LEAF_OPEN_FD: ContextVar[int | None] = ContextVar("leaf_open_fd", default=None)
 
 
-def _observe_leaf_open(
-    intent: dict, base_ref: str, head_sha: str, *, runner: Runner, closed_unmerged: bool = False,
-) -> str | None:
-    from .ci_gate import _SHA
+def _read_leaf_open_provider(intent: dict, *, runner: Runner) -> tuple[Callable[..., Any], str, list]:
+    """Authenticated, complete listing of every PR, in any state, for the attempt's head branch."""
     from urllib.parse import urlencode
-
-    if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
-        raise WorklinkError("protected leaf attempt has no verified publication head")
 
     def read(endpoint: str, *options: str) -> Any:
         result = runner(["gh", "api", endpoint, *options], timeout=60)
@@ -8685,14 +8680,37 @@ def _observe_leaf_open(
     pages = read(f"repos/{repo}/pulls?{query}", "--paginate", "--slurp")
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise WorklinkError("leaf publication lookup is incomplete")
-    candidates = [pr for page in pages for pr in page]
+    return read, actor["login"], [pr for page in pages for pr in page]
+
+
+def _verify_no_leaf_open(intent: dict, *, runner: Runner) -> None:
+    """Operator no-PR release: GitHub must list no PR at all for the attempt's head branch.
+
+    Any listed PR, open, closed or merged, refuses, even one whose identity
+    differs from the attempt: an unexplained PR on the branch is not proof
+    that the request created nothing. A failed or incomplete read raises too.
+    """
+    _, _, candidates = _read_leaf_open_provider(intent, runner=runner)
+    if candidates:
+        raise WorklinkError("GitHub lists a PR for the leaf attempt branch; no-PR release refused")
+
+
+def _observe_leaf_open(
+    intent: dict, base_ref: str, head_sha: str, *, runner: Runner, closed_unmerged: bool = False,
+) -> str | None:
+    from .ci_gate import _SHA
+
+    if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+        raise WorklinkError("protected leaf attempt has no verified publication head")
+    repo, head_repo = intent["repository"], intent["head_repo"]
+    branch = intent["head_ref"].removeprefix("refs/heads/")
+    read, login, candidates = _read_leaf_open_provider(intent, runner=runner)
     if not candidates:
         return None
     if len(candidates) != 1:
         raise WorklinkError("multiple provider PRs match the leaf attempt branch")
     [pr] = candidates
     try:
-        login = actor["login"]
         number = pr["number"]
         head, base = pr["head"], pr["base"]
         if (type(number) is not int or number < 1

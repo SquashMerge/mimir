@@ -1549,6 +1549,16 @@ intent indefinitely. There is no TTL-based release: claim expiry, a nonzero
 `gh` exit, or a missing `pr_url` does not prove that GitHub created no PR.
 Empty/corrupt intents also block rather than being overwritten.
 
+The marker is not the only fence. Before the PR request, the controller also
+records the attempt's pending PR open in the protected PR control ledger
+(`<home>/.mimir/cultivate/pr-control`). Recovery adopts a PR it observes for
+that request, and retires a request that was never sent; a sent request with no
+observable PR stays fenced ("provider effect is unresolved; keep leaf
+publication fenced"). Deleting the marker does **not** release that ledger
+entry. `mimir worklink status` names the remedy that applies: the ledger's
+pending request and its release command, or, for a marker with no protected
+request, the marker's exact path.
+
 Operator reconciliation (manual; no automatic stale-intent deletion):
 
 1. Pause dispatch for this leaf and confirm the original controller, any
@@ -1567,16 +1577,30 @@ Operator reconciliation (manual; no automatic stale-intent deletion):
    If completed evidence cannot be safely reconstructed, retain the intent
    and keep the leaf blocked. Only after a durable `pr_url` barrier exists may
    the operator remove the exact intent file.
-4. If GitHub authoritatively confirms **no PR was created**, and all publishers
-   are stopped, the operator may remove that exact intent file, record the
-   verification in Chainlink, and retry under normal attempt/claim rules.
-   Never clear the publications directory wholesale. If GitHub is unavailable
-   or the outcome is ambiguous, leave the intent and the leaf blocked.
+4. If GitHub shows **no PR was created** and all publishers are stopped,
+   release a protected pending request with
+   `mimir worklink release-publication <issue> --attempt <n> --no-pr --reason "<why>"`.
+   Under the issue lease, the PR-open lock and the ledger lock it requires the
+   attempt's exact claim to be quiescent (no Chainlink lock, no live run,
+   factory, worker or session state) and an authenticated, complete GitHub
+   listing with **no PR in any state** (open, closed or merged) for the
+   attempt's head repository and branch. It then removes the exact marker and
+   the attempt's retained claiming pointer, writes the
+   `worklink_publication_released` event and a `WORKLINK_PUBLICATION_RELEASED`
+   Chainlink comment (with `"no_pr": true` and the head branch), and commits the
+   discarded ledger entry; the next attempt publishes normally. It refuses,
+   changing nothing in the ledger, on any listed PR, a failed or incomplete
+   listing, a live or changed claim, or a marker naming another attempt; a
+   refused retry is safe. A marker with **no** protected pending request (for
+   example an empty or corrupt intent) is cleared by removing that exact file,
+   after recording the verification in Chainlink. Never clear the publications
+   directory wholesale. If GitHub is unavailable or the outcome is ambiguous,
+   leave the fence and the leaf blocked.
 5. A closed-unmerged PR requires an explicit decision not to resume that PR.
-   After verifying its state and preserving the records, archive its evidence
-   with a `.closed-unmerged` suffix (outside the active `.json` scan), then
-   clear the reconciled intent before an authorized retry. Do not archive
-   evidence of an open or merged PR to force a retry.
+   After verifying its state and preserving the records, release it with
+   `mimir worklink release-publication <issue> --attempt <n> --reason "<why>"`
+   (without `--no-pr`), which verifies the exact closed, unmerged PR before it
+   commits the release. Do not release an open or merged PR to force a retry.
 
 Current slice-1 recovery is manual:
 
