@@ -1148,6 +1148,10 @@ class _Provider:
             head_access=GitHubRepositoryAccess(repository=repo, principal_id=30, can_push=True),
         ), VerifiedGitHubPushCredential(principal_id=30, token="test-token")
 
+    def base_tip(self, repo, base_ref):
+        assert (repo, base_ref) == (_SLUG, "refs/heads/main")
+        return _sh(self.origin, "rev-parse", base_ref)
+
     def ci_generation(self, repo, sha):
         if self.ci is None:
             raise forge.PRRemediationDeferred("pending")
@@ -2180,6 +2184,169 @@ def test_pr_remediation_publish_base_update_orders_are_owned_mergeability_only(p
     with pytest.raises(ValueError, match="conflicting-base"):
         compute.prepare_pr_remediation_leaf(case.order, None, backend=None, home=case.home, timeout_s=1,
                                             merge_base=True)
+    # Only PR repair merges its verified live base; a base-update order merges its own base_oid.
+    with pytest.raises(ValueError, match="only PR repair"):
+        compute.prepare_pr_remediation_leaf(replace(case.order, base_update="merge"), None, backend=None,
+                                            home=case.home, timeout_s=1, base_tip="a" * 40)
+
+
+def _during_gate(case, action, *, times=1):
+    """Run ``action`` while the exact-candidate gate executes, before its result is observed."""
+    real = case.gate._launch_contained
+    calls = []
+
+    async def launch(spec, command):
+        if len(calls) < times:
+            calls.append(action())
+        return await real(spec, command)
+
+    case.gate._launch_contained = launch
+    return calls
+
+
+def _rewrite_base(case):
+    """A force-push that replaces the base branch with history unrelated to the verified tip."""
+    _sh(case.source, "checkout", "-q", "--orphan", "rewritten-base")
+    (case.source / "base.txt").write_text("rewritten\n")
+    _sh(case.source, "add", "-A")
+    _sh(case.source, "commit", "-qm", "rewritten base")
+    _sh(case.source, "push", "-qf", str(case.origin), "HEAD:refs/heads/main")
+
+
+def _ci_limited(case, *paths):
+    from mimir_cultivate.worklink.compute import PRRemediationCILimit
+
+    limit = PRRemediationCILimit("scope", case.reviewed, case.order.base_oid, "tests/test_app.py",
+                                 requested_edit_paths=paths)
+    order = asdict(replace(case.order, ci_limit=limit))
+    with ownership.pr_ledger_transaction(case.home) as state:
+        state["deliveries"]["delivery-1"]["order"] = order
+        state["prs"][f"{_SLUG}#31"]["order"] = order
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_repair_reconciles_a_base_that_moves_during_the_gate(publish_case):
+    """PR repair (#2414): the base advances while the gate runs and the PR head stays put.
+
+    The head CAS cannot see this. The controller merges the verified new tip,
+    re-gates the exact result and publishes a candidate that contains it.
+    """
+    case = publish_case
+    moved = _during_gate(case, lambda: _advance_base(case))
+    assert await case.drain() == "parked_ci"
+    published = case.provider.head()
+    [tip] = moved
+    first = _parents(case, published)[0]
+    assert _parents(case, published) == [first, tip] and _parents(case, first) == [case.reviewed]
+    # Re-gated: the recorded evidence is for the exact published tree.
+    assert len(case.gate.commands) == 2
+    row = case.row()
+    assert row["result"]["gate"]["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+    assert (row["cas"]["expected"], row["cas"]["base"]) == (case.reviewed, tip)
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    [report] = case.provider.posted
+    assert f"merges the verified base `{tip}`" in report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["rewritten", "unobservable", "unobservable_at_start", "keeps_moving"])
+async def test_pr_remediation_repair_never_publishes_against_an_unproven_base(publish_case, problem):
+    """Rewritten base history refuses; an unobserved or still-moving base defers. Never a CAS."""
+    case = publish_case
+    if problem == "rewritten":
+        _during_gate(case, lambda: _rewrite_base(case))
+    elif problem == "unobservable":
+        _during_gate(case, lambda: setattr(case.provider, "base_tip", lambda repo, base_ref: None))
+    elif problem == "unobservable_at_start":
+        case.provider.base_tip = lambda repo, base_ref: None
+    else:
+        _during_gate(case, lambda: _advance_base(case, f"moved-{len(case.gate.commands)}.txt", "again\n"), times=3)
+    outcome = await case.drain()
+    assert case.pushes == [] and case.provider.head() == case.reviewed
+    row = case.row()
+    if problem == "rewritten":
+        assert outcome == "refused:base_rewritten" and row["phase"] == "terminal"
+        assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "stale"
+    else:
+        assert outcome == "deferred" and row["phase"] == "queued" and row["cas"] is None
+    if problem == "keeps_moving":
+        assert len(case.gate.commands) == 3  # Bounded with the head race, re-gated each time.
+    if problem == "unobservable_at_start":
+        assert case.builds == [] and case.gate.commands == []  # No builder spent on an unproven base.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "clean", "conflict", "ci_limited", "conflict_outside_limit", "conflict_ignored", "ci_reference_unavailable",
+])
+async def test_pr_remediation_repair_merges_the_verified_live_base_first(publish_case, monkeypatch, variant):
+    """PR repair merges the verified live base before remediating; conflicts are builder work (#2414)."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    conflict = variant.startswith("conflict")
+    tip = _advance_base(case, "app.py" if conflict else "base.txt", "value = 5\n" if conflict else "base\n")
+    if variant in {"ci_limited", "ci_reference_unavailable"}:
+        _ci_limited(case, "app.py")
+    elif variant == "conflict_outside_limit":
+        _ci_limited(case, "notes.txt")
+    if variant == "ci_reference_unavailable":
+        real_git = pr_publish._git
+
+        def git(repo, *args, **kwargs):
+            if args[0] == "merge-tree":
+                return subprocess.CompletedProcess(args, 128, "", "fatal: unavailable")
+            return real_git(repo, *args, **kwargs)
+
+        monkeypatch.setattr(pr_publish, "_git", git)
+    starts = []
+
+    def build(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        prompt = prepared.work_order.prompt
+        if variant == "conflict_ignored":
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Ignore the base merge instruction")
+        elif conflict:
+            assert f"git merge --no-ff {tip}" in prompt and "does not merge cleanly into the PR" in prompt
+            _sh(work, "merge", "--no-ff", "--no-edit", tip, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+        else:
+            assert "git merge --no-ff" not in prompt
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "commit", "-qam", "Set value to 3")
+        return True
+
+    case.builder.hook = build
+    outcome = await case.drain()
+    if variant == "conflict_outside_limit":
+        # The conflict's resolution is the builder's edit, outside the frozen limit.
+        assert outcome == "refused:edit_limit" and case.pushes == []
+        return
+    if variant == "conflict_ignored":
+        # A candidate without the verified base is never published.
+        assert outcome == "refused:unverified_merge" and case.pushes == [] and case.gate.commands == []
+        return
+    if variant == "ci_reference_unavailable":
+        # Without the merged-base reference the edit limit is unproven: defer, no CAS.
+        assert outcome == "deferred" and case.pushes == [] and case.row()["phase"] == "queued"
+        return
+    assert outcome == "parked_ci"
+    published = case.provider.head()
+    assert _sh(case.origin, "show", f"{published}:app.py") == "value = 3"
+    [start] = starts
+    if conflict:
+        assert start == case.reviewed and _parents(case, published) == [case.reviewed, tip]
+    else:
+        # The controller merged the clean base; the builder started from that merge.
+        assert _parents(case, start) == [case.reviewed, tip] and _parents(case, published) == [start]
+    [push] = case.pushes
+    assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
+    assert case.row()["cas"]["base"] == tip
+    assert any(f"merges the verified base `{tip}`" in text for text in case.provider.posted)
 
 
 class _Crash(BaseException):

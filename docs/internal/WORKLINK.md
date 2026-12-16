@@ -1227,6 +1227,11 @@ The builder is told to `git merge --no-ff <base_oid>` and resolve every conflict
 
 A moved base re-derives. Both paths re-check the live base tip immediately before their effect: the `update-branch` call or the CAS. If the base has moved past `base_oid`, the owner settles `stale` (`base_moved`) without publishing. The poller's bounded mergeability triage then admits a new order against the new tip. No poller write scope is reopened.
 
+**PR repair keeps its base current (#2414).** Review and CI orders carry no base update. Before the builder runs, the controller reads the live base tip, fetches it, and requires it to descend from the order's verified `base_oid`. If the PR head does not contain it, the controller merges it when it merges cleanly; otherwise the builder merges it first. Before the CAS the controller re-reads the tip. A tip that moved again is verified the same way and merged, and the exact result is re-gated, within the same three-attempt bound as a moved head.
+- Base history that no longer descends from the last verified tip settles `stale` (`base_rewritten`).
+- An unobservable tip defers.
+- Under a frozen CI edit limit, the candidate is measured against a plain merge of the base, so only the builder's own edits count. A conflict resolution outside the limit still refuses.
+
 **A confirmed CAS is finished, never rebuilt.** The record written before the CAS holds the candidate, the conditional head, the gate evidence and any merged base. Once the provider shows the candidate, the controller posts one idempotent report, records the published head with its gate evidence, and parks CI. If the controller dies first, or the report cannot be confirmed yet, the owner stays `publishing`. Orphan recovery then finishes it from the same record, so the next generation builds on the published head.
 
 **Retirement.**

@@ -15,6 +15,11 @@ Every step that grants an effect is proof-or-defer:
   pinned to the exact head, from this controller; a conflicting PR's builder
   merges ``base_oid``. Both re-check the live base tip right before the effect
   and settle a moved base as stale, so a new triage binds the new tip;
+* PR repair (review and CI orders) merges the verified live base before the
+  builder runs and reconciles a base that moves again before publication,
+  re-gating the exact result, within the same bounded race as a moved head
+  (#2414). The controller merges a clean base; a conflict is the builder's
+  work. Base history that no longer descends from its last verified tip refuses;
 * a fresh exact-candidate gate (one combined command, one lease per leg) must
   pass before the full-ref compare-and-swap, which is recorded before it runs
   (with everything its report needs) and re-observed on any unknown outcome; a
@@ -318,6 +323,7 @@ class _Generation:
     order: Any
     mirror: Path
     sequence: int = 0
+    merges: int = 0
 
     @property
     def repo(self) -> str:
@@ -384,6 +390,22 @@ def _require_base(gen: _Generation) -> None:
         raise PRPublishRefused("base_moved", "the base branch moved after the order was verified")
 
 
+def _verified_base_tip(gen: _Generation, verified: str) -> str:
+    """PR repair's live base (#2414): the exact base-ref tip, descending from ``verified``.
+
+    The tip is read from the provider's exact base ref of the PR repository and
+    fetched into the mirror as observed. Base history that no longer descends
+    from the last verified tip (rewritten or force-moved) is never merged.
+    """
+    tip = gen.runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+    if not isinstance(tip, str) or not _OID.fullmatch(tip):
+        raise PRPublishDeferred("the live base tip could not be observed")
+    fetch_base(gen.mirror, gen.number, gen.order.base_ref, tip)
+    if not _is_ancestor(gen.mirror, verified, tip):
+        raise PRPublishRefused("base_rewritten", "the base branch no longer descends from its verified tip")
+    return tip
+
+
 def _verified_update(gen: _Generation, expected: str, head: str) -> str:
     """A base update is proven only by the observed head: trusted descent that contains base_oid."""
     _trusted_move(gen, expected, head)
@@ -434,12 +456,17 @@ async def _update_branch(gen: _Generation, trusted_head: str) -> tuple[str, str]
     return _verified_update(gen, head, observed), head
 
 
-async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None) -> str:
+async def _build(
+    gen: _Generation, start: str, *, merge_oid: str | None = None, base_oid: str | None = None,
+    base_tip: str | None = None,
+) -> str:
     """Run one ordinary builder generation and capture its candidate into the mirror.
 
     ``base_oid`` (a conflicting-base order) is fetched into the checkout, the
     builder is told to merge it unless ``start`` already contains it, and the
-    candidate must contain it, as for a moved head.
+    candidate must contain it, as for a moved head. ``base_tip`` is PR repair's
+    verified live base when it does not merge cleanly into ``start``: the
+    builder resolves that merge first, and the candidate must contain it.
     """
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR, create_pr_remediation_checkout
     from .compute import cleanup_pr_remediation_evidence, prepare_pr_remediation_leaf
@@ -451,7 +478,7 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None, 
     checkout = create_pr_remediation_checkout(
         gen.mirror, repo_slug=gen.repo, pr_number=gen.number, launch_sequence=sequence,
         reviewed_head=start, head_ref=gen.order.head_ref, identity_repo=gen.mirror,
-        extra_oids=tuple(oid for oid in (merge_oid, base_oid) if oid),
+        extra_oids=tuple(oid for oid in (merge_oid, base_oid, base_tip) if oid),
     )
     try:
         # The reviewed request is unchanged; only the starting head (with the
@@ -462,7 +489,7 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None, 
                         ci_limit=replace(limit, head_oid=start) if limit is not None else None)
         prepared = prepare_pr_remediation_leaf(
             order, checkout, backend=runtime.backend, home=runtime.home,
-            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base,
+            timeout_s=runtime.timeout_s, merge_oid=merge_oid, merge_base=merge_base, base_tip=base_tip,
         )
         complete = await runtime.builder(prepared)
         try:
@@ -489,7 +516,7 @@ async def _build(gen: _Generation, start: str, *, merge_oid: str | None = None, 
         raise PRPublishRefused("no_change", "the builder made no change")
     if _git(gen.mirror, "ls-tree", "-r", "--name-only", candidate, "--", PR_REMEDIATION_EVIDENCE_DIR).stdout:
         raise PRPublishRefused("evidence_committed", "the candidate commits the reserved evidence directory")
-    for parent in filter(None, (start, merge_oid, base_oid)):
+    for parent in filter(None, (start, merge_oid, base_oid, base_tip)):
         if not _is_ancestor(gen.mirror, parent, candidate):
             raise PRPublishRefused("unverified_merge", "the candidate does not contain its required parent")
     # Markers a merge leaves are new relative to the start head. Diffing from
@@ -506,26 +533,35 @@ def _no_conflict_markers(mirror: Path, base: str, candidate: str) -> None:
         raise PRPublishRefused("unverified_merge", "the candidate adds unresolved conflict markers")
 
 
-async def _merge_moved_head(gen: _Generation, candidate: str, moved: str) -> str:
-    """The controller merges a trusted moved head; a builder resolves any conflict."""
+def _controller_merge(gen: _Generation, start: str, other: str) -> str | None:
+    """Merge a verified commit into ``start`` in controller-owned Git; None when it conflicts."""
+    gen.merges += 1
     with tempfile.TemporaryDirectory(dir=gen.runtime.metadata_root) as scratch:
         work = Path(scratch) / "merge"
         _git(Path(scratch), "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(gen.mirror), str(work))
-        _git(work, "checkout", "--quiet", "--detach", candidate)
+        _git(work, "checkout", "--quiet", "--detach", start)
         for key in ("user.name", "user.email"):
             value = _git(gen.mirror, "config", "--get", key, check=False).stdout.strip()
             if value:
                 _git(work, "config", key, value)
-        merged = _git(work, "merge", "--no-ff", "--no-edit", moved, check=False)
-        if merged.returncode == 0:
-            head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
-            _git(work, "push", "--quiet", "--no-verify", str(gen.mirror),
-                 f"{head}:refs/worklink/pr/{gen.number}/merged-{gen.generation}")
-            for parent in (candidate, moved):
-                if not _is_ancestor(gen.mirror, parent, head):
-                    raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
-            return head
-    return await _build(gen, candidate, merge_oid=moved)
+        merged = _git(work, "merge", "--no-ff", "--no-edit", other, check=False)
+        if merged.returncode:
+            return None
+        head = _git(work, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        _git(work, "push", "--quiet", "--no-verify", str(gen.mirror),
+             f"{head}:refs/worklink/pr/{gen.number}/merged-{gen.generation}-{gen.merges}")
+    for parent in (start, other):
+        if not _is_ancestor(gen.mirror, parent, head):
+            raise PRPublishRefused("unverified_merge", "the controller merge lost a parent")
+    return head
+
+
+async def _merge_moved(gen: _Generation, candidate: str, moved: str, *, base: bool = False) -> str:
+    """The controller merges a trusted moved head or verified base; a builder resolves any conflict."""
+    merged = _controller_merge(gen, candidate, moved)
+    if merged is not None:
+        return merged
+    return await (_build(gen, candidate, base_tip=moved) if base else _build(gen, candidate, merge_oid=moved))
 
 
 def gate_command(suites: tuple[Any, ...], *, leased: bool) -> str:
@@ -582,13 +618,28 @@ async def _gate(gen: _Generation, candidate: str, base: str) -> dict[str, Any]:
         checkout.retire()
 
 
-def _check_edit_limit(gen: _Generation, base: str, candidate: str) -> None:
-    """Recheck the frozen CI edit limit against the exact candidate before CAS."""
+def _check_edit_limit(gen: _Generation, expected: str, candidate: str, base_tip: str | None = None) -> None:
+    """Recheck the frozen CI edit limit against the exact candidate before CAS.
+
+    When PR repair merged its verified live base, the candidate is measured
+    against a plain merge of that base into ``expected``, so only the builder's
+    own edits count. A conflict's resolution is the builder's edit: outside the
+    limit it still refuses.
+    """
     limit = gen.order.ci_limit
     if limit is None:
         return
+    reference = expected
+    if base_tip is not None and not _is_ancestor(gen.mirror, base_tip, expected):
+        merged = _git(gen.mirror, "merge-tree", "--write-tree", "--no-messages", expected, base_tip, check=False)
+        lines = merged.stdout.splitlines()
+        if merged.returncode not in (0, 1) or not lines or not _OID.fullmatch(lines[0]):
+            raise PRPublishDeferred("the merged-base edit reference could not be computed")
+        reference = lines[0]
     allowed = set(limit.requested_edit_paths) | set(limit.matched_paths)
-    changed = set(filter(None, _git(gen.mirror, "diff", "--name-only", "--no-renames", base, candidate).stdout.splitlines()))
+    changed = set(filter(None, _git(
+        gen.mirror, "diff", "--name-only", "--no-renames", reference, candidate,
+    ).stdout.splitlines()))
     if not changed <= allowed:
         raise PRPublishRefused("edit_limit", "the candidate changes paths outside the verified CI edit limit")
 
@@ -614,8 +665,16 @@ def _publish(
     destination, credential = target
     if destination.head_ref != gen.order.head_ref or destination.expected_oid != expected:
         raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    # Immediately before the CAS: a base-update order never publishes a merge of
+    # a moved base (it settles and re-derives); PR repair reconciles it first.
     if gen.order.base_update is not None:
-        _require_base(gen)  # Immediately before the CAS: never publish a merge of a moved base.
+        _require_base(gen)
+    else:
+        tip = runtime.provider.base_tip(gen.repo, gen.order.base_ref)
+        if not isinstance(tip, str) or not _OID.fullmatch(tip):
+            raise PRPublishDeferred("the live base tip could not be observed")
+        if tip != base:
+            raise _BaseRace(tip)
     cas = {"expected": expected, "candidate": candidate, "generation": gen.generation, "gate": gate,
            "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None}
     gen.update("publishing", cas=cas)
@@ -653,6 +712,14 @@ class _HeadRace(Exception):
     def __init__(self, head: str) -> None:
         super().__init__(head)
         self.head = head
+
+
+class _BaseRace(Exception):
+    """The verified base moved after the gate; PR repair merges it and re-gates."""
+
+    def __init__(self, tip: str) -> None:
+        super().__init__(tip)
+        self.tip = tip
 
 
 def _comment(gen: _Generation, sha: str, body: str) -> dict[str, Any]:
@@ -721,34 +788,52 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             })
             _park(runtime, key, row, published)
             return "parked_ci"
+        # A conflicting-base order merges its verified base_oid (D6). PR repair
+        # (review and CI orders) merges the verified live base first and
+        # reconciles a base that moves again before publication (#2414).
+        repair = order.base_update is None
         base = order.base_oid if order.base_update == "merge" else None
         live = _live(gen)
         if live["head_oid"] == trusted_head:
             fetch_pr_head(gen.mirror, gen.number, trusted_head)
         else:
             _trusted_move(gen, trusted_head, live["head_oid"])
+        start, base_tip = trusted_head, None
         if base is not None:
             _require_base(gen)  # Spend no builder on an order whose base already moved.
             fetch_base(gen.mirror, gen.number, order.base_ref, base)
-        candidate = await _build(gen, trusted_head, base_oid=base)
+        elif repair:
+            base = _verified_base_tip(gen, order.base_oid)
+            if not _is_ancestor(gen.mirror, base, start):
+                merged = _controller_merge(gen, start, base)
+                if merged is None:
+                    base_tip = base  # Conflicts are remediation work: the builder merges first.
+                else:
+                    start = merged
+        candidate = await _build(gen, start, base_oid=None if repair else base, base_tip=base_tip)
         expected = trusted_head
         for _race in range(MAX_HEAD_RACES + 1):
             live = _live(gen)
             if live["head_oid"] != expected:
                 _trusted_move(gen, expected, live["head_oid"])
-                candidate = await _merge_moved_head(gen, candidate, live["head_oid"])
+                candidate = await _merge_moved(gen, candidate, live["head_oid"])
                 expected = live["head_oid"]
+            if repair:
+                tip = _verified_base_tip(gen, base)
+                if not _is_ancestor(gen.mirror, tip, candidate):
+                    candidate = await _merge_moved(gen, candidate, tip, base=True)
+                base = tip
             # Fresh proof of the exact candidate, then the frozen edit limit,
             # both against the head the CAS is conditional on.
             gate = await _gate(gen, candidate, expected)
-            _check_edit_limit(gen, expected, candidate)
+            _check_edit_limit(gen, expected, candidate, base if repair else None)
             try:
                 cas = _publish(gen, _live(gen), expected, candidate, gate=gate, base=base)
                 break
-            except _HeadRace:
+            except (_HeadRace, _BaseRace):
                 continue
         else:
-            raise PRPublishDeferred("the PR head kept moving; the bounded race is exhausted")
+            raise PRPublishDeferred("the PR head or base kept moving; the bounded race is exhausted")
         try:
             _finalize_publication(gen, cas)
         except PRPublishDeferred:

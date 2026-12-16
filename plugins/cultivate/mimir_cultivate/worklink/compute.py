@@ -518,7 +518,7 @@ class PreparedPRRemediation:
 def prepare_pr_remediation_leaf(
     order: PRRemediationOrder, checkout: ExactPRCheckout, *, backend: OpenCodeBackend,
     home: Path, timeout_s: int, transcript_root: Path | None = None, merge_oid: str | None = None,
-    merge_base: bool = False,
+    merge_base: bool = False, base_tip: str | None = None,
 ) -> PreparedPRRemediation:
     """Prepare the existing OpenCode leaf; no forge or publication operation occurs here.
 
@@ -526,11 +526,18 @@ def prepare_pr_remediation_leaf(
     cleanly; the trusted part of the prompt asks the builder to merge it.
     ``merge_base`` asks the builder to merge the order's verified ``base_oid``
     (a conflicting PR, owner decision D6); the controller fetched it into the checkout.
+    ``base_tip`` is PR repair's controller-verified live base (#2414) that did not
+    merge cleanly into the starting head; the builder merges it first. Only PR
+    repair (an order without a base update) carries one.
     """
     if merge_oid is not None:
         _pr_oid(merge_oid)
     if merge_base and order.base_update != "merge":
         raise ValueError("only a conflicting-base order merges its verified base")
+    if base_tip is not None:
+        _pr_oid(base_tip)
+        if order.base_update is not None or merge_base:
+            raise ValueError("only PR repair merges its verified live base")
     from .backends.base import WorkOrder
     from .backends.opencode import OpenCodeBackend, _prompt_for_order, validate_test_env
     from .checkout import PR_REMEDIATION_EVIDENCE_DIR
@@ -615,6 +622,7 @@ def prepare_pr_remediation_leaf(
                     record.pop("excerpt_truncated", None)
             work_order = replace(work_order, prompt=_pr_remediation_prompt(
                 order, commands, evidence, edit_limit, merge_oid=merge_oid, merge_base=merge_base,
+                base_tip=base_tip,
             ))
             text = _prompt_for_order(work_order, request.shell_allowlist)
             if len(text.encode()) > 1024 * 1024:
@@ -687,7 +695,7 @@ _PR_TEST_REPAIR_GUIDANCE = (
 
 def _pr_remediation_prompt(
     order: PRRemediationOrder, commands: object, evidence: object, edit_limit: str,
-    *, merge_oid: str | None = None, merge_base: bool = False,
+    *, merge_oid: str | None = None, merge_base: bool = False, base_tip: str | None = None,
 ) -> str:
     limit = f"{edit_limit}\n\n" if edit_limit else ""
     merge = (
@@ -696,6 +704,12 @@ def _pr_remediation_prompt(
         "resolve every conflict keeping both sides' intent, and commit the merge; then make sure the "
         "requested change still holds.\n"
     ) if merge_base else ""
+    merge += (
+        f"The base branch {order.base_ref} is at {base_tip}, verified by the controller and already in this "
+        f"checkout, and it does not merge cleanly into the PR. First run `git merge --no-ff {base_tip}`, "
+        "resolve every conflict keeping both sides' intent, and commit the merge; then make the requested "
+        "change.\n"
+    ) if base_tip else ""
     merge += (
         f"The PR head moved to {merge_oid}, which is already in this checkout and does not merge "
         f"cleanly. First run `git merge --no-ff {merge_oid}`, resolve every conflict keeping both "
