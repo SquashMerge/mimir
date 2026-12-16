@@ -111,10 +111,13 @@ def add_reaper_job(
         prune_stale_attempt_checkouts_for_home,
         reap_stale_claims_for_home,
         report_foreign_owned_git_objects_for_home,
+        report_workspace_disk_pressure,
     )
     from .worklink.identities import get_identities
 
     async def fire() -> None:
+        await report_workspace_disk_pressure(home)
+
         def reap() -> tuple[Any, list[Path], list[Path], list[Any]]:
             from .worklink.ci_recovery import adopt_legacy_starved
             # Adopt before pruning: deployed starved leaves predate checkpoints.

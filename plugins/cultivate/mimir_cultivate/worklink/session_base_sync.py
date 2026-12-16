@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 from .daemon_client import DaemonClientError
@@ -63,6 +65,7 @@ def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[
     from .factory_intake import admitted_source_run
     from .identities import get_identities
 
+    cleanup = ExitStack()
     try:
         if os.geteuid() != get_identities().worklink_uid:
             raise DaemonClientError("base_sync_identity_invalid")
@@ -87,14 +90,15 @@ def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[
         home = controller_path.with_suffix(".home")
         # A retired driver's private home may have been removed on release.
         home.mkdir(mode=0o700, exist_ok=True)
-        (home / "tmp").mkdir(mode=0o700, exist_ok=True)
+        # Base sync can run on an already retired session, so it owns its scratch.
+        tmpdir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="mwl-sync-", dir="/tmp")))
         credentials = {k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY")
                        if k in os.environ}
         environment = session_environment({}, home=home, git_settings=(
             ("safe.directory", str(worktree)), ("core.hooksPath", "/dev/null"),
             ("user.name", "Worklink"), ("user.email", "worklink@localhost"),
             ("credential.helper", ""), ("credential.https://github.com.helper", "!gh auth git-credential"),
-        ), credentials=credentials)
+        ), credentials=credentials, tmpdir=tmpdir)
         environment["GIT_TERMINAL_PROMPT"] = "0"
 
         def git(*args: str, reason: str = "base_sync_git_refused", checked: bool = True):
@@ -148,3 +152,5 @@ def operator_base_sync(record: ControllerRecord, controller_path: Path) -> dict[
             subprocess.SubprocessError):
         # Never expose Git, factory, repository config, remote bodies or secrets.
         raise DaemonClientError("base_sync_operation_refused") from None
+    finally:
+        cleanup.close()
