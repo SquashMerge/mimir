@@ -317,9 +317,12 @@ class Lease:
         try:
             owner = _read_owner(fd)
             observation = _observation(fd, owner)
-            if _owner_process_gone(owner):
-                # Provably dead holder on this host: no need to wait out the
-                # heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+            if owner.get("role") == "ticket" and _owner_process_gone(owner):
+                # A provably dead waiter's ticket on this host: no need to wait out
+                # the heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+                # Held slots keep the window: the payload runs in its own session and
+                # can outlive a SIGKILLed helper, so helper death alone does not prove
+                # the slot's workload has stopped.
                 if _break_stale(self.path, fd, observation):
                     self._previous = None
                 return
