@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import importlib
 import inspect
 import json
 import os
@@ -19,7 +21,7 @@ from mimir_cultivate import commands
 from mimir_cultivate.repository import RepositoryInventory
 from mimir_cultivate.worklink import (
     autonomy, build_outputs as outputs, checkout, factory_state, publication_checkout,
-    orchestrator, run_state, safe_git, worker_client, worker_exec,
+    merge_closure, orchestrator, run_state, safe_git, worker_client, worker_exec,
 )
 
 
@@ -27,6 +29,17 @@ def git(path, *args):
     return subprocess.run(
         ["git", "-C", str(path), *args], check=True, capture_output=True, text=True,
     ).stdout
+
+
+def tracker_response(args, *, status="open", labels=(), locks=(), issue=7):
+    if args[1:3] == ["locks", "list"]:
+        payload = {"locks": list(locks)}
+    else:
+        assert args[1:3] == ["issue", "show"]
+        payload = {
+            "id": issue, "status": status, "labels": list(labels), "comments": [], "parent_id": None,
+        }
+    return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
 
 
 @pytest.fixture
@@ -63,8 +76,10 @@ def rig(monkeypatch):
         evidence.parent.mkdir(parents=True)
         evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": "blocked"}))
         events = []
+        tracker = {"status": "open", "labels": [], "locks": []}
         monkeypatch.setattr(autonomy, "_log_best_effort", lambda event, **fields: events.append((event, fields)))
-        yield SimpleNamespace(home=home, repo=repo, attempt=attempt, evidence=evidence, events=events)
+        monkeypatch.setattr(outputs, "_cleanup_runner", lambda home: lambda args: tracker_response(args, **tracker))
+        yield SimpleNamespace(home=home, repo=repo, attempt=attempt, evidence=evidence, events=events, tracker=tracker)
 
 
 def sweep(rig, *, remove=True, runner=None):
@@ -309,7 +324,7 @@ def test_git_query_failure_is_fail_closed(rig, monkeypatch, command):
 
 @pytest.mark.parametrize("name", [
     ".", "..", "../target", "/target", "nested/target", "target/*", "target?",
-    ".git", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout", "", None,
+    ".git", ".factory", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout", "", None,
 ])
 def test_inventory_refuses_unsafe_output_names(rig, name):
     inventory(rig, [name])
@@ -357,10 +372,11 @@ def test_legacy_attempt_needs_terminal_issue_outcome(rig, outcome):
     rig.evidence.unlink()
 
     def runner(args):
-        return subprocess.CompletedProcess(args, 1 if outcome == "error" else 0, json.dumps({
-            "status": "closed" if outcome == "closed" else "open",
-            "labels": [f"worklink:{outcome}"],
-        }), "")
+        shown = tracker_response(args, status="closed" if outcome == "closed" else "open",
+                                 labels=[f"worklink:{outcome}"])
+        if args[1:3] == ["issue", "show"] and outcome == "error":
+            shown.returncode = 1
+        return shown
 
     sweep(rig, runner=runner)
     if outcome in {"ready", "error"}:
@@ -376,9 +392,7 @@ def test_operator_stopped_attempt_cleanup(rig, marker):
     control._mark_operator_stop(rig.home, 7, 1 if marker == "exact" else 2)
     if marker == "corrupt":
         control._operator_stop_path(rig.home, 7).write_text("{")
-    sweep(rig, runner=lambda args: subprocess.CompletedProcess(
-        args, 0, '{"status":"open","labels":["worklink:ready"]}', "",
-    ))
+    sweep(rig)
     if marker == "exact":
         assert not (rig.attempt / "target").exists()
     else:
@@ -386,15 +400,18 @@ def test_operator_stopped_attempt_cleanup(rig, marker):
 
 
 def factory_record(rig, monkeypatch, **changes):
+    archived = changes.pop("archived", False)
     record = SimpleNamespace(
         sandbox=str(rig.attempt), children_reaped=True, controller_phase="terminal",
-        status=SimpleNamespace(is_terminal=True),
+        status=SimpleNamespace(is_terminal=True), issue_id=7, attempt=1, run_id="chainlink-7",
     )
     for name, value in changes.items():
         setattr(record, name, value)
+    if record.status is not None and not hasattr(record.status, "is_parked"):
+        record.status.is_parked = False
     monkeypatch.setattr(factory_state, "factory_process_is_verified_dead", lambda record: True)
     monkeypatch.setattr(factory_state, "list_factory_records", lambda *a, **kw: SimpleNamespace(
-        failures=[], records=[] if kw.get("archived") else [record],
+        failures=[], records=[record] if kw.get("archived", False) == archived else [],
     ))
     return record
 
@@ -403,7 +420,7 @@ def factory_record(rig, monkeypatch, **changes):
 def test_quiescent_retained_factory_authorizes_cleanup(rig, monkeypatch, phase):
     rig.evidence.unlink()
     factory_record(rig, monkeypatch, controller_phase=phase, status=SimpleNamespace(is_terminal=phase == "terminal"))
-    sweep(rig, runner=lambda args: pytest.fail("terminal factory must not require a Chainlink lookup"))
+    sweep(rig)
     assert not (rig.attempt / "target").exists()
 
 
@@ -441,12 +458,15 @@ def test_factory_quiescence_required(rig, monkeypatch, proof):
     assert_outputs_kept(rig)
 
 
-def worker_rig(rig, monkeypatch):
+def worker_rig(rig, monkeypatch, *, nested=False):
     root = Path(os.environ["WORKLINK_CHECKOUT_ROOT"])
     destination = root / "repo/7-1"
     destination.parent.mkdir(parents=True)
     destination.parent.chmod(0o750)
     root.chmod(0o750)
+    if nested:
+        destination.mkdir(mode=0o750)
+        destination = destination / "checkout"
     rig.attempt.rename(destination)
     rig.attempt = destination
     monkeypatch.setattr(publication_checkout, "get_identities", lambda: SimpleNamespace(
@@ -494,7 +514,9 @@ def test_worker_owned_outputs_removed_through_executor(rig, monkeypatch, distinc
     assert (rig.attempt / ".git/HEAD").exists()
 
 
-@pytest.mark.parametrize("case", ["outside", "inode", "symlink", "contract", "stale", "fd", "extra-fd", "type"])
+@pytest.mark.parametrize("case", [
+    "outside", "inode", "symlink", "contract", "stale", "fd", "extra-fd", "type", "different-attempt",
+])
 def test_executor_refuses_unsafe_removal(rig, monkeypatch, case):
     worker_rig(rig, monkeypatch)
     path = rig.repo if case == "outside" else rig.attempt
@@ -522,6 +544,8 @@ def test_executor_refuses_unsafe_removal(rig, monkeypatch, case):
         request["executor_identity"] = "old"
     elif case == "type":
         request["remove"] = 1
+    elif case == "different-attempt":
+        request["attempt"] = 2
     try:
         with pytest.raises((RuntimeError, OSError)):
             worker_exec._handle_build_outputs(
@@ -555,15 +579,16 @@ def test_foreign_legacy_checkout_requires_executor(rig, monkeypatch):
 
 
 def mutate(monkeypatch, module, function, old, new):
-    original = getattr(module, function)
+    wrapped = getattr(module, function)
+    original = inspect.unwrap(wrapped)
     source = textwrap.dedent(inspect.getsource(original))
     assert old in source
     namespace = dict(original.__globals__)
     exec(compile(source.replace(old, new, 1), "<unsafe-build-output-mutant>", "exec"), namespace)
-    compiled = namespace[function]
+    compiled = inspect.unwrap(namespace[function])
     mutant = FunctionType(compiled.__code__, original.__globals__, argdefs=compiled.__defaults__)
     mutant.__kwdefaults__ = compiled.__kwdefaults__
-    monkeypatch.setattr(module, function, mutant)
+    monkeypatch.setattr(module, function, contextmanager(mutant) if wrapped is not original else mutant)
 
 
 @pytest.mark.asyncio
@@ -588,7 +613,7 @@ def test_git_guard_mutations_are_killed(rig, monkeypatch, guard):
     elif guard == "index":
         mutate(monkeypatch, outputs, "_operate_checkout", "git.use_checkout_index()", "pass")
     else:
-        mutate(monkeypatch, outputs, "_operate_checkout",
+        mutate(monkeypatch, outputs, "_selected_outputs",
                'path == name or path.startswith(name + "/")', "False")
     with pytest.raises(AssertionError):
         test_unsafe_target_refused(
@@ -612,7 +637,7 @@ def test_running_guard_mutations_are_killed(rig, monkeypatch, kind):
 @pytest.mark.parametrize("proof,old,new", [
     ("live", "not factory_process_is_verified_dead(record)", "False"),
     ("children", "or not record.children_reaped", ""),
-    ("phase", "or record.controller_phase not in", "or False and record.controller_phase not in"),
+    ("phase", "if record.controller_phase not in", "if False and record.controller_phase not in"),
     ("status", 'if record.controller_phase == "terminal" and (', "if False and ("),
 ])
 def test_factory_guard_mutations_are_killed(rig, monkeypatch, proof, old, new):
@@ -624,7 +649,7 @@ def test_factory_guard_mutations_are_killed(rig, monkeypatch, proof, old, new):
 @pytest.mark.parametrize("kind,old,new", [
     ("global-lock", "if not acquired:", "if False:"),
     ("issue-lock", "if not locked:", "if False:"),
-    ("factory-record", "if any(listing.failures for listing in listings):", "if False:"),
+    ("factory-record", "if any(listing.failures for listing, _ in listings):", "if False:"),
     ("ci-record", "protected.update(retained_checkouts(home))", "pass"),
 ])
 def test_ownership_guard_mutations_are_killed(rig, monkeypatch, kind, old, new):
@@ -645,7 +670,7 @@ def test_evidence_identity_mutations_are_killed(rig, monkeypatch, field, old):
 
 def test_terminal_guard_mutation_is_killed(rig, monkeypatch):
     mutate(monkeypatch, outputs, "retained_build_outputs",
-           "if not _terminal(home, child, records, run):", "if False:")
+           "or not _terminal(home, child, checkout, records, run)", "")
     with pytest.raises(AssertionError):
         test_nonterminal_evidence_never_authorizes_cleanup(rig, "ci_waiting")
 
@@ -664,7 +689,7 @@ def test_symlink_safe_guard_mutation_is_killed(rig, monkeypatch):
 
 
 @pytest.mark.parametrize("case,old,new", [
-    ("outside", "validate_reclaim_checkout(fds[0], request)", "pass"),
+    ("outside", "validate_reclaim_checkout(fds[0], request, build_outputs=True)", "pass"),
     ("stale", "_validate_executor_identity(request)", "pass"),
     ("contract", "set(request) != _IDENTITY_FIELDS | {", "False and set(request) != _IDENTITY_FIELDS | {"),
     ("type", 'or type(request["remove"]) is not bool', ""),
@@ -674,6 +699,13 @@ def test_executor_boundary_mutations_are_killed(rig, monkeypatch, case, old, new
     mutate(monkeypatch, worker_exec, "_handle_build_outputs", old, new)
     with pytest.raises(pytest.fail.Exception):
         test_executor_refuses_unsafe_removal(rig, monkeypatch, case)
+
+
+def test_executor_attempt_identity_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, publication_checkout, "validate_reclaim_checkout",
+           'or parts[1] != f"{issue}-{attempt}"', "")
+    with pytest.raises(pytest.fail.Exception):
+        test_executor_refuses_unsafe_removal(rig, monkeypatch, "different-attempt")
 
 
 def test_production_factory_wrapper_reclaims_after_releasing_leases(rig, monkeypatch):
@@ -756,7 +788,7 @@ def test_index_type_mutations_are_killed(rig, monkeypatch, kind, old, new):
     ("ignored", "ignored.returncode != 0 or ", ""),
 ])
 def test_git_error_guard_mutations_are_killed(rig, monkeypatch, guard, old, new):
-    mutate(monkeypatch, outputs, "_operate_checkout" if guard == "head" else "_selected_outputs", old, new)
+    mutate(monkeypatch, outputs, "_selected_outputs", old, new)
     with pytest.raises(AssertionError):
         test_git_query_failure_is_fail_closed(
             rig, monkeypatch, {"head": "ls-tree", "tracked": "ls-files", "ignored": "check-ignore"}[guard],
@@ -837,12 +869,17 @@ def test_hardlinks_between_outputs_counted_once(rig):
 
 def test_failed_issue_lookup_does_not_authorize_with_partial_terminal_output(rig):
     rig.evidence.unlink()
-    sweep(rig, runner=lambda args: subprocess.CompletedProcess(args, 1, '{"status":"closed"}', "failed"))
+    def runner(args):
+        shown = tracker_response(args, status="closed")
+        if args[1:3] == ["issue", "show"]:
+            shown.returncode = 1
+        return shown
+    sweep(rig, runner=runner)
     assert_outputs_kept(rig)
 
 
 def test_failed_lookup_guard_mutation_is_killed(rig, monkeypatch):
-    mutate(monkeypatch, outputs, "_terminal", "if shown.returncode != 0:", "if False:")
+    mutate(monkeypatch, merge_closure, "_checked_json", "if result.returncode != 0:", "if False:")
     with pytest.raises(AssertionError):
         test_failed_issue_lookup_does_not_authorize_with_partial_terminal_output(rig)
 
@@ -933,7 +970,7 @@ def test_published_cleanup_requires_finished_head_bound_ci(rig, kind):
     def runner(args):
         if args[0] == "gh":
             return subprocess.CompletedProcess(args, int(kind == "error"), json.dumps(data), "")
-        return subprocess.CompletedProcess(args, 0, '{"status":"open","labels":[]}', "")
+        return tracker_response(args)
 
     sweep(rig, runner=runner)
     if kind in {"green", "failed", "context_done", "MERGED", "CLOSED"}:
@@ -948,7 +985,10 @@ def test_controller_ci_completion_does_not_require_live_forge_read(rig):
         "pr_url": "https://github.com/test/repo/pull/7",
         "gate_mode": "ci", "head_sha": "a" * 40, "ci_checks": [["test", "success"]],
     }))
-    sweep(rig, runner=lambda args: pytest.fail("recorded CI completion must not need a forge read"))
+    def runner(args):
+        assert args[0] != "gh", "recorded CI completion must not need a forge read"
+        return tracker_response(args)
+    sweep(rig, runner=runner)
     assert not (rig.attempt / "target").exists()
 
 
@@ -981,9 +1021,9 @@ def test_incomplete_controller_ci_evidence_cannot_retire_publication(rig, kind):
     rig.evidence.write_text(json.dumps({"issue": 7, "attempt": 1, "status": "completed", **evidence}))
 
     def runner(args):
-        return subprocess.CompletedProcess(args, 0, json.dumps(
-            data if args[0] == "gh" else {"status": "open", "labels": []},
-        ), "")
+        if args[0] == "gh":
+            return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+        return tracker_response(args)
 
     sweep(rig, runner=runner)
     assert_outputs_kept(rig)
@@ -998,3 +1038,482 @@ def test_recorded_ci_guard_mutations_are_killed(rig, monkeypatch, kind, old, new
     mutate(monkeypatch, outputs, "_published_finished", old, new)
     with pytest.raises(AssertionError):
         test_incomplete_controller_ci_evidence_cannot_retire_publication(rig, kind)
+
+
+def artifact(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("retained contents\n")
+    return path
+
+
+def slice_worktree(root, relative, branch):
+    worktree = root / relative
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    git(root, "worktree", "add", "-qb", branch, str(worktree))
+    artifact(worktree / "target/build")
+    return worktree
+
+
+def sandbox_checkout(rig):
+    sandbox = rig.attempt / ".factory-sandboxes/chainlink-7"
+    sandbox.parent.mkdir(parents=True)
+    git(rig.attempt, "clone", "-q", str(rig.repo), str(sandbox))
+    artifact(sandbox / "target/build")
+    return sandbox
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_terminal_attempt_prunes_checkout_sandbox_and_slice_outputs(rig, monkeypatch, worker):
+    if worker:
+        requests = worker_rig(rig, monkeypatch, nested=True)
+    rig.evidence.unlink()
+    rig.tracker.update(status="closed", labels=["worklink:review"])
+    sandbox = sandbox_checkout(rig)
+    roots = [
+        rig.attempt, sandbox,
+        slice_worktree(sandbox, ".factory/worktrees/chainlink-7/backend", "slice/backend"),
+        slice_worktree(sandbox, ".factory/chainlink-7/worktrees/frontend", "slice/frontend"),
+        slice_worktree(rig.attempt, ".factory/worktrees/7/legacy", "slice/legacy"),
+        slice_worktree(rig.attempt, ".factory/7/worktrees/legacy-old", "slice/legacy-old"),
+    ]
+    evidence = artifact(rig.attempt / "evidence/target/build")
+    source = artifact(rig.attempt / "src/target/sample.txt")
+    manifest = artifact(sandbox / ".factory/chainlink-7/run.json")
+    archived = artifact(rig.attempt / ".factory/.parked/chainlink-7/target/build")
+    bundle = artifact(rig.attempt / ".factory/.parked/chainlink-7/recovery.bundle")
+    runtime = artifact(rig.attempt.parent / ".factory-runtime/data/opencode.db")
+    outside = artifact(rig.attempt.parent / "outside/target/build")
+    (sandbox / "target/outside").symlink_to(outside.parent, target_is_directory=True)
+
+    result = sweep(rig)
+
+    assert result["unavailable"] == 0, rig.events
+    assert result["attempts"] == 1
+    for root in roots:
+        assert not (root / "target").exists()
+        assert (root / ".git").exists()
+        assert (root / "source.py").read_text() == "source\n"
+    for kept in (evidence, source, manifest, archived, bundle, runtime, outside):
+        assert kept.read_text() == "retained contents\n"
+    if worker:
+        assert len(requests) == len(roots)
+
+
+def test_legacy_linked_checkout_uses_its_own_index_and_head(rig):
+    linked = rig.attempt.with_name("7-2")
+    git(rig.repo, "worktree", "add", "-qb", "issue/7-a2", str(linked))
+    artifact(linked / "target/build")
+    rig.tracker["status"] = "closed"
+    assert sweep(rig)["attempts"] == 2
+    assert not (linked / "target").exists()
+    assert (linked / ".git").is_file()
+
+
+@pytest.mark.parametrize("kind", ["head", "staged"])
+def test_slice_worktree_preserves_tracked_target_content(rig, kind):
+    sandbox = sandbox_checkout(rig)
+    worktree = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/slice", "slice")
+    git(worktree, "add", "-f", "target/build")
+    if kind == "head":
+        git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+            "commit", "-qm", "track source in target")
+        git(worktree, "rm", "--cached", "target/build")
+    sweep(rig)
+    assert (worktree / "target/build").exists()
+    assert not (sandbox / "target").exists()
+
+
+def test_symlinked_sandboxes_and_slice_ancestors_are_skipped(rig):
+    outside = rig.attempt.parent / "outside"
+    git(rig.repo, "clone", "-q", str(rig.repo), str(outside))
+    external = artifact(outside / "target/build")
+    external_slice = slice_worktree(outside, ".factory/worktrees/chainlink-7/slice", "slice")
+    sandbox = sandbox_checkout(rig)
+    (sandbox.parent / "symlink").symlink_to(outside, target_is_directory=True)
+    layout = sandbox / ".factory/worktrees"
+    layout.mkdir(parents=True)
+    (layout / "chainlink-7").symlink_to(external_slice.parent, target_is_directory=True)
+    (rig.attempt / ".factory").symlink_to(outside / ".factory", target_is_directory=True)
+
+    sweep(rig)
+
+    assert not (sandbox / "target").exists()
+    assert external.exists()
+    assert (external_slice / "target/build").exists()
+
+
+@pytest.mark.parametrize("kind", ["in-progress", "ci-waiting", "ci-runner-starved", "review", "retained-claim"])
+def test_live_tracker_state_excludes_attempt_even_with_terminal_evidence(rig, kind):
+    rig.tracker["labels"] = [f"worklink:{kind}" if kind != "retained-claim" else "worklink:blocked"]
+    if kind == "retained-claim":
+        rig.tracker["locks"] = [{"issue_id": 7}]
+    sandbox = sandbox_checkout(rig)
+    assert sweep(rig)["attempts"] == 0
+    assert_outputs_kept(rig)
+    assert (sandbox / "target/build").exists()
+
+
+@pytest.mark.parametrize("kind,guard", [
+    ("in-progress", '"worklink:in-progress", '),
+    ("ci-waiting", '"worklink:ci-waiting", '),
+    ("ci-runner-starved", ', "worklink:ci-runner-starved"'),
+    ("review", 'if snapshot.is_open and "worklink:review" in snapshot.labels:'),
+    ("retained-claim", "issue in claimed or "),
+])
+def test_live_tracker_guard_mutations_are_killed(rig, monkeypatch, kind, guard):
+    function = "retained_build_outputs" if kind == "retained-claim" else "_terminal"
+    mutate(monkeypatch, outputs, function, guard, "if False:" if kind == "review" else "")
+    with pytest.raises(AssertionError):
+        test_live_tracker_state_excludes_attempt_even_with_terminal_evidence(rig, kind)
+
+
+def test_unidentified_claims_fail_closed(rig):
+    rig.tracker["locks"] = [{"agent_id": "someone"}]
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def test_unknown_claim_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "retained_build_outputs", "require_identity=True", "require_identity=False")
+    with pytest.raises(AssertionError):
+        test_unidentified_claims_fail_closed(rig)
+
+
+def test_unreadable_live_claim_inventory_fails_closed(rig):
+    rig.tracker["status"] = "closed"
+
+    def runner(args):
+        shown = tracker_response(args, **rig.tracker)
+        if args[1:3] == ["locks", "list"]:
+            shown.returncode = 1
+        return shown
+
+    sweep(rig, runner=runner)
+    assert_outputs_kept(rig)
+
+
+def test_unreadable_claim_inventory_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "retained_build_outputs",
+           "reason=str(exc))\n            return None", "reason=str(exc))\n            return set()")
+    with pytest.raises(AssertionError):
+        test_unreadable_live_claim_inventory_fails_closed(rig)
+
+
+def test_immediate_cleanup_is_scoped_to_the_transitioning_issue(rig):
+    other_attempt = rig.attempt.with_name("8-1")
+    git(rig.repo, "clone", "-q", str(rig.repo), str(other_attempt))
+    other_output = artifact(other_attempt / "target/build")
+
+    def runner(args):
+        issue = int(args[3]) if args[1:3] == ["issue", "show"] else 7
+        return tracker_response(args, issue=issue, status="closed")
+
+    outputs.reclaim_issue_build_outputs(rig.home, rig.repo, 7, runner=runner)
+
+    assert not (rig.attempt / "target").exists()
+    assert other_output.exists()
+
+
+def test_immediate_issue_scope_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "retained_build_outputs",
+           "if issue_id is not None and issue != issue_id:", "if False:")
+    with pytest.raises(AssertionError):
+        test_immediate_cleanup_is_scoped_to_the_transitioning_issue(rig)
+
+
+def test_factory_parked_status_protects_even_after_controller_failure(rig, monkeypatch):
+    factory_record(rig, monkeypatch, controller_phase="failed",
+                   status=SimpleNamespace(is_terminal=False, is_parked=True))
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+def test_factory_parked_status_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_terminal", "if record.status is not None and record.status.is_parked:", "if False:")
+    with pytest.raises(AssertionError):
+        test_factory_parked_status_protects_even_after_controller_failure(rig, monkeypatch)
+
+
+@pytest.mark.parametrize("obsolete_status", [False, True])
+def test_factory_archive_transition_prunes_the_exact_attempt(rig, monkeypatch, obsolete_status):
+    from mimir_cultivate.worklink.control import archive_worklink_factory_records
+
+    rig.evidence.unlink()
+    monkeypatch.setenv("WORKLINK_REPO", str(rig.repo))
+    sandbox = sandbox_checkout(rig)
+    worktree = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/slice", "slice")
+    record = factory_state.FactoryRunRecord(
+        run_id="chainlink-7", issue_id=7, attempt=1, repository="test/repo",
+        base_ref="main", branch="issue/7-a1", launcher="/opt/factory", sandbox=str(sandbox),
+        session=None, handle=None, status=None, observed_at=None,
+        controller_phase="parked", children_reaped=True,
+    )
+    original = factory_state.save_factory_record(rig.home, record)
+    if obsolete_status:
+        data = record.to_json()
+        data["status"] = {"legacy": "cached status predated current schema"}
+        original.write_text(json.dumps(data))
+    record_bytes = original.read_bytes()
+    sweep(rig)
+    assert_outputs_kept(rig)
+    assert (worktree / "target/build").exists()
+
+    archived, = archive_worklink_factory_records(rig.home, 7)
+
+    assert not (rig.attempt / "target").exists()
+    assert not (sandbox / "target").exists()
+    assert not (worktree / "target").exists()
+    assert archived.read_bytes() == record_bytes
+    assert factory_state.list_factory_records(
+        rig.home, archived=True, archived_metadata_only=True,
+    ).records == (record,)
+
+
+@pytest.mark.parametrize("kind", ["issue", "attempt", "sandbox", "still-running"])
+def test_factory_archive_requires_matching_quiescent_ownership(rig, monkeypatch, kind):
+    rig.evidence.unlink()
+    factory_record(rig, monkeypatch, archived=True, issue_id=8 if kind == "issue" else 7,
+                   attempt=2 if kind == "attempt" else 1,
+                   sandbox=str(rig.attempt / "unrelated") if kind == "sandbox" else str(rig.attempt))
+    if kind == "still-running":
+        monkeypatch.setattr(factory_state, "factory_process_is_verified_dead", lambda record: False)
+    sweep(rig)
+    assert_outputs_kept(rig)
+
+
+@pytest.mark.parametrize("kind,condition,replacement", [
+    ("issue", "(record.issue_id, record.attempt)", "(issue, record.attempt)"),
+    ("attempt", "(record.issue_id, record.attempt)", "(record.issue_id, attempt)"),
+    ("sandbox", ' or sandbox not in {\n                checkout, checkout / ".factory-sandboxes" / record.run_id,\n            }', ""),
+    ("still-running", "not factory_process_is_verified_dead(record) or ", ""),
+])
+def test_factory_archive_guard_mutations_are_killed(rig, monkeypatch, kind, condition, replacement):
+    mutate(monkeypatch, outputs, "_terminal", condition, replacement)
+    with pytest.raises(AssertionError):
+        test_factory_archive_requires_matching_quiescent_ownership(rig, monkeypatch, kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_gib,alert", [(199, True), (200, False), (201, False)])
+async def test_reaper_sweeps_out_of_band_closures_and_alerts_below_disk_floor(
+    rig, monkeypatch, free_gib, alert,
+):
+    from mimir_cultivate import scheduler
+    from mimir_cultivate.worklink import ci_recovery
+
+    rig.evidence.unlink()
+    rig.tracker["status"] = "closed"
+    sandbox = sandbox_checkout(rig)
+    (rig.home / "worklink.yaml").write_text("defaults:\n  workspace_min_free_gib: 200\n")
+    monkeypatch.setenv("WORKLINK_REPO", str(rig.repo))
+    monkeypatch.setattr(os, "fstatvfs", lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=free_gib * 2**18))
+    monkeypatch.setattr(autonomy, "reap_stale_claims_for_home",
+                        lambda home: SimpleNamespace(reaped=[], examined=0, skipped=0, skipped_issue_ids=[]))
+    monkeypatch.setattr(autonomy, "close_merged_chainlinks_for_home", lambda home: [])
+    monkeypatch.setattr(autonomy, "report_foreign_owned_git_objects_for_home", lambda *a, **kw: [])
+    monkeypatch.setattr(ci_recovery, "adopt_legacy_starved", lambda home: None)
+
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(ci_recovery, "resume_for_home", noop)
+    monkeypatch.setattr(scheduler, "log_event", noop)
+    notices = []
+
+    async def notice(text):
+        notices.append(text)
+        return True
+
+    monkeypatch.setattr(importlib.import_module("mimir.tools.operator_alert"), "send_operator_notice", notice)
+    fire = scheduler.add_reaper_job(SimpleNamespace(register_callable=lambda **kw: kw["fn"]), rig.home)
+
+    await fire()
+
+    assert not (rig.attempt / "target").exists()
+    assert not (sandbox / "target").exists()
+    assert bool(notices) is alert
+    if alert:
+        assert notices == ["Worklink workspace disk space is low: 199.0 GiB free, floor 200 GiB."]
+
+
+@pytest.mark.parametrize("kind", [
+    "missing-prefix", "foreign-pointer", "backlink", "symlink-backlink", "commondir",
+    "symlink-index", "fifo-index", "symlink-ref-parent", "not-linked",
+])
+def test_invalid_slice_git_metadata_preserves_the_output(rig, kind):
+    sandbox = sandbox_checkout(rig)
+    relative = ".factory/worktrees/chainlink-7/slice"
+    worktree = sandbox / relative
+    writer = None
+    if kind == "not-linked":
+        worktree.parent.mkdir(parents=True)
+        git(rig.repo, "clone", "-q", str(rig.repo), str(worktree))
+        artifact(worktree / "target/build")
+    else:
+        slice_worktree(sandbox, relative, "slice")
+        pointer = worktree / ".git"
+        admin = Path(pointer.read_text().strip().removeprefix("gitdir: "))
+        if kind == "missing-prefix":
+            pointer.write_text(f"{admin}\n")
+        elif kind == "foreign-pointer":
+            outside = rig.attempt.parent / "another-repo/.git/worktrees" / admin.name
+            pointer.write_text(f"gitdir: {outside}\n")
+        elif kind == "backlink":
+            other = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/other", "other")
+            pointer.write_text((other / ".git").read_text())
+        elif kind == "symlink-backlink":
+            backlink = admin / "gitdir"
+            backlink.rename(admin / "saved-gitdir")
+            backlink.symlink_to("saved-gitdir")
+        elif kind == "commondir":
+            (admin / "commondir").write_text("/another/repo/.git\n")
+        elif kind in {"symlink-index", "fifo-index"}:
+            index = admin / "index"
+            saved = index.rename(admin / "saved-index")
+            if kind == "symlink-index":
+                index.symlink_to(saved.name)
+            else:
+                os.mkfifo(index)
+                writer = os.open(index, os.O_RDWR | os.O_NONBLOCK)
+                os.write(writer, saved.read_bytes())
+        else:
+            refs = sandbox / ".git/refs"
+            refs.rename(refs.with_name("saved-refs"))
+            refs.symlink_to("saved-refs", target_is_directory=True)
+    try:
+        sweep(rig)
+    finally:
+        if writer is not None:
+            os.close(writer)
+    assert (worktree / "target/build").exists()
+    if kind != "symlink-ref-parent":
+        assert not (sandbox / "target").exists()
+
+
+@pytest.mark.parametrize("kind,module,function,old,new", [
+    ("missing-prefix", outputs, "_linked_checkout_git", 'if not pointer.startswith("gitdir: "):', "if False:"),
+    ("foreign-pointer", outputs, "_linked_checkout_git", 'if admin.parent != base / ".git" / "worktrees":', "if False:"),
+    ("backlink", safe_git, "inspect_linked_worktree",
+     'if Path(os.path.abspath(admin / backlink)) != checkout / ".git":', "if False:"),
+    ("symlink-backlink", safe_git, "_read_regular_file",
+     "os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_NONBLOCK"),
+    ("commondir", safe_git, "inspect_linked_worktree",
+     'if _read_regular_file(admin_fd, "commondir").strip() != b"../..":', "if False:"),
+    ("symlink-index", safe_git, "inspect_linked_worktree",
+     '"index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK', '"index", os.O_RDONLY | os.O_NONBLOCK'),
+    ("fifo-index", safe_git, "inspect_linked_worktree", "if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):", "if False:"),
+    ("symlink-ref-parent", safe_git, "_read_regular_file",
+     "os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW", "os.O_DIRECTORY | os.O_CLOEXEC"),
+    ("not-linked", outputs, "_operate_checkout",
+     'if not linked and checkout.is_relative_to(common_checkout / ".factory"):', "if False:"),
+])
+def test_invalid_slice_git_metadata_mutations_are_killed(rig, monkeypatch, kind, module, function, old, new):
+    mutate(monkeypatch, module, function, old, new)
+    with pytest.raises(AssertionError):
+        test_invalid_slice_git_metadata_preserves_the_output(rig, kind)
+
+
+@pytest.mark.parametrize("kind", ["checkout", "target", "descendant"])
+def test_mounted_tree_is_not_pruned(rig, monkeypatch, kind):
+    sandbox = sandbox_checkout(rig)
+    target = artifact(sandbox / "target/subdir/build")
+    mount = {"checkout": sandbox, "target": target.parents[1], "descendant": target.parent}[kind]
+    original = outputs.checkout_mount_id
+
+    def mount_id(fd):
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return "other mount" if path.is_relative_to(mount) else original(fd)
+
+    monkeypatch.setattr(outputs, "checkout_mount_id", mount_id)
+    sweep(rig)
+    assert target.exists()
+
+
+@pytest.mark.parametrize("kind,function,guard", [
+    ("checkout", "_operate_checkout", "if mount_id is not None and checkout_mount_id(fd) != mount_id:"),
+    ("target", "directory_bytes", "if mount_id is not None and checkout_mount_id(directory) != mount_id:"),
+    ("descendant", "directory_bytes", "if mount_id is not None and checkout_mount_id(directory) != mount_id:"),
+])
+def test_mount_containment_mutations_are_killed(rig, monkeypatch, kind, function, guard):
+    mutate(monkeypatch, outputs, function, guard, "if False:")
+    with pytest.raises(AssertionError):
+        test_mounted_tree_is_not_pruned(rig, monkeypatch, kind)
+
+
+@pytest.mark.parametrize("relative", [
+    "src/chainlink-7",
+    ".factory-sandboxes/.parked",
+    ".factory/.parked/chainlink-7/slice",
+    "archive/worktrees/chainlink-7/slice",
+    ".factory/worktrees/chainlink-7/slice/evidence",
+    ".factory/chainlink-7/evidence/slice",
+    ".factory/worktrees/.parked/slice",
+    ".factory-sandboxes/chainlink-7/.factory/worktrees/other-run/slice",
+])
+def test_executor_refuses_non_checkout_factory_paths(rig, monkeypatch, relative):
+    worker_rig(rig, monkeypatch, nested=True)
+    directory = rig.attempt / relative
+    target = artifact(directory / "target/build")
+    fd = os.open(directory, outputs._FLAGS)
+    try:
+        checkout_info, target_info = os.fstat(fd), target.parent.stat()
+        request = {
+            "version": 1, "op": "build_outputs",
+            "executor_identity": worker_client.EXECUTOR_PROTOCOL_IDENTITY,
+            "issue": 7, "attempt": 1, "device": checkout_info.st_dev, "inode": checkout_info.st_ino,
+            "directories": [{"name": "target", "device": target_info.st_dev, "inode": target_info.st_ino}],
+            "remove": True,
+        }
+        with pytest.raises(RuntimeError, match="checkout shape is invalid"):
+            worker_exec._handle_build_outputs(None, request, [fd])
+    finally:
+        os.close(fd)
+    assert target.exists()
+
+
+@pytest.mark.parametrize("relative,old,new", [
+    ("src/chainlink-7", 'parts[:1] == (".factory-sandboxes",) and ', ""),
+    (".factory-sandboxes/.parked", "if not _valid_record_run_id(sandbox_run):", "if False:"),
+    ("archive/worktrees/chainlink-7/slice", ' or parts[0] != ".factory"', ""),
+    (".factory/worktrees/chainlink-7/slice/evidence", "len(parts) != 4 or ", ""),
+    (".factory/chainlink-7/evidence/slice", 'elif parts[2] == "worktrees":', "elif True:"),
+    (".factory/worktrees/.parked/slice", "_valid_record_run_id(run) and ", ""),
+    (".factory-sandboxes/chainlink-7/.factory/worktrees/other-run/slice",
+     " and (sandbox_run is None or run == sandbox_run)", ""),
+])
+def test_executor_factory_shape_mutations_are_killed(rig, monkeypatch, relative, old, new):
+    mutate(monkeypatch, publication_checkout, "_build_output_checkout", old, new)
+    with pytest.raises(pytest.fail.Exception):
+        test_executor_refuses_non_checkout_factory_paths(rig, monkeypatch, relative)
+
+
+def test_executor_refuses_mounted_slice_checkout(rig, monkeypatch):
+    worker_rig(rig, monkeypatch, nested=True)
+    sandbox = sandbox_checkout(rig)
+    worktree = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/slice", "slice")
+    original = outputs.checkout_mount_id
+
+    def mount_id(fd):
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return "other mount" if path.is_relative_to(worktree) else original(fd)
+
+    monkeypatch.setattr(outputs, "checkout_mount_id", mount_id)
+    fd = os.open(worktree, outputs._FLAGS)
+    try:
+        target = worktree / "target"
+        target_info = target.stat()
+        with pytest.raises(RuntimeError, match="crosses the attempt's mount boundary"):
+            worker_client.WorkerClient(None).build_outputs(
+                fd, issue=7, attempt=1, remove=True,
+                directories=[{"name": "target", "device": target_info.st_dev, "inode": target_info.st_ino}],
+            )
+    finally:
+        os.close(fd)
+    assert (worktree / "target/build").exists()
+
+
+def test_executor_mount_boundary_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, publication_checkout, "validate_reclaim_checkout",
+           "if mount_id is not None and checkout_mount_id(current) != mount_id:", "if False:")
+    with pytest.raises(pytest.fail.Exception):
+        test_executor_refuses_mounted_slice_checkout(rig, monkeypatch)

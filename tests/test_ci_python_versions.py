@@ -82,7 +82,7 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
         }
         suites = {
             "pytest": (35, "Run mimir test suite"),
-            "pytest-macos": (35, "Run mimir test suite"),
+            "pytest-macos": (240, "Run mimir test suite"),
             "pytest-worker-uid": (20, "Run mimir test suite as the non-owning worker uid"),
             "pytest-core": (15, "Run mimir test suite"),
             "pytest-enforced-core": (15, "Run mimir test suite (enforcement on)"),
@@ -111,32 +111,55 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
             assert "--durations=25" in suite["run"]
 
 
-@pytest.mark.parametrize("probe_status", [0, 37])
-def test_macos_installs_and_probes_timeout_before_tests(tmp_path: Path, probe_status: int) -> None:
+@pytest.mark.parametrize(
+    "preinstalled, brew_status, probe_status, expected_status, expected_calls",
+    [
+        # Self-hosted runner: coreutils is preinstalled and Homebrew is not
+        # writable, so brew must not run; the readiness probe still decides.
+        (True, 0, 0, 0, ["gtimeout --version"]),
+        (True, 0, 37, 37, ["gtimeout --version"]),
+        # Missing gtimeout: install it, and a broken install cannot silently pass.
+        (False, 0, 0, 0, ["brew install coreutils", "gtimeout --version"]),
+        (False, 23, 0, 23, ["brew install coreutils"]),
+    ],
+)
+def test_macos_installs_and_probes_timeout_before_tests(
+    tmp_path: Path, preinstalled: bool, brew_status: int, probe_status: int,
+    expected_status: int, expected_calls: list[str],
+) -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     steps = workflow["jobs"]["pytest-macos"]["steps"]
     install = next(step for step in steps if step.get("name") == "Install GNU timeout")
     suite = next(step for step in steps if step.get("name") == "Run mimir test suite")
     assert steps.index(install) < steps.index(suite)
     assert [shlex.split(line) for line in install["run"].splitlines() if line.strip()] == [
-        ["brew", "install", "coreutils"], ["gtimeout", "--version"],
+        ["command", "-v", "gtimeout", ">/dev/null", "||", "brew", "install", "coreutils"],
+        ["gtimeout", "--version"],
     ]
-    # Execute the shipped step with fixture-owned tools: prove the readiness
-    # probe is reached, and a broken install cannot silently pass its step.
+    # Execute the shipped step with fixture-owned tools. A successful brew
+    # "installs" gtimeout by creating it, as the real formula would.
     log = tmp_path / "calls"
-    for name, status in (("brew", 0), ("gtimeout", probe_status)):
-        tool = tmp_path / name
-        tool.write_text(
-            f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "$PROBE_LOG"\nexit {status}\n'
-        )
-        tool.chmod(0o755)
+    gtimeout = (
+        f'#!/bin/sh\nprintf "%s\\n" "gtimeout $*" >> "$PROBE_LOG"\nexit {probe_status}\n'
+    )
+    brew = tmp_path / "brew"
+    brew.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "brew $*" >> "$PROBE_LOG"\n'
+        + (f"cat > \"$(dirname \"$0\")/gtimeout\" <<'EOF'\n{gtimeout}EOF\n"
+           f"chmod 755 \"$(dirname \"$0\")/gtimeout\"\n" if brew_status == 0 else "")
+        + f"exit {brew_status}\n"
+    )
+    brew.chmod(0o755)
+    if preinstalled:
+        (tmp_path / "gtimeout").write_text(gtimeout)
+        (tmp_path / "gtimeout").chmod(0o755)
     result = subprocess.run(
         ["/bin/bash", "-eo", "pipefail", "-c", install["run"]],
-        env={**os.environ, "PATH": str(tmp_path), "PROBE_LOG": str(log)},
+        env={**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin", "PROBE_LOG": str(log)},
         capture_output=True, text=True,
     )
-    assert result.returncode == probe_status, result.stderr
-    assert log.read_text().splitlines() == ["brew install coreutils", "gtimeout --version"]
+    assert result.returncode == expected_status, result.stderr
+    assert log.read_text().splitlines() == expected_calls
 
 
 @pytest.mark.parametrize(
@@ -153,3 +176,36 @@ def test_macos_installs_and_probes_timeout_before_tests(tmp_path: Path, probe_st
 def test_matrix_check_rejects_drift(requires_python: str, versions: list[str]) -> None:
     with pytest.raises(AssertionError):
         _assert_matrix_matches(requires_python, versions)
+
+
+def test_macos_job_runs_on_the_self_hosted_runner_under_the_shared_lease() -> None:
+    """Hosted macOS is unpaid; the job runs on the project's self-hosted runner.
+
+    Admission is the repository's fork-PR approval setting, not a workflow
+    condition: a fork run a maintainer approves must still produce the required
+    ``pytest-macos (3.x)`` check runs, so the job carries no head-repository guard.
+    """
+    job = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]["pytest-macos"]
+    assert job["runs-on"] == ["self-hosted", "macOS", "mimir-local"]
+    assert "if" not in job  # an approved fork run must produce the required checks
+    # The job budget includes waiting for the lease, so it must cover the lease timeout.
+    assert job["timeout-minutes"] * 60 >= int(job["env"]["MIMIR_HEAVY_LOCK_TIMEOUT"])
+    # A shared machine: the core suite takes the host's heavy-run lease (an absolute
+    # path, since the runner user's HOME differs) and xdist is capped below one worker
+    # per logical CPU.
+    env = job["env"]
+    assert env["MIMIR_HEAVY_LOCK_FILE"] == "/Users/Shared/mimir-heavy-locks/heavy.lock"
+    assert env["MIMIR_HEAVY_TIER"] == "medium"
+    # Three medium holders x 4 workers fit the shared 18-core host with headroom.
+    assert int(env["PYTEST_XDIST_AUTO_NUM_WORKERS"]) <= 4
+    suite = next(step for step in job["steps"] if step.get("name") == "Run mimir test suite")
+    assert shlex.split(suite["run"])[:2] == ["sh", "scripts/heavy_run.sh"]
+    # Concurrent matrix jobs on one host: each has its own evidence/basetemp root and
+    # removes only that root, last, whatever the outcome.
+    assert "${{ matrix.python-version }}" in env["PYTEST_EVIDENCE_DIR_NAME"]
+    assert "${{ github.run_id }}" in env["PYTEST_EVIDENCE_DIR_NAME"]
+    cleanup = job["steps"][-1]
+    assert cleanup["name"] == "Remove pytest evidence directory"
+    assert cleanup["if"].startswith("${{ always()")
+    assert 'rm -rf -- "$PYTEST_EVIDENCE_ROOT"' in cleanup["run"]
+

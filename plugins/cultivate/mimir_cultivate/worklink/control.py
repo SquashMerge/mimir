@@ -553,9 +553,14 @@ def archive_worklink_factory_records(
         with factory_issue_resource_lock(home, issue_id) as resource_acquired:
             if not resource_acquired:
                 raise RuntimeError("factory issue resource lock unavailable")
-            return _archive_worklink_factory_records_locked(
+            archived = _archive_worklink_factory_records_locked(
                 home, issue_id, event_logger=event_logger,
             )
+    if archived and (repo := os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")):
+        from .build_outputs import reclaim_issue_build_outputs
+
+        reclaim_issue_build_outputs(home, Path(repo), issue_id)
+    return archived
 
 
 def _archive_worklink_factory_records_locked(
