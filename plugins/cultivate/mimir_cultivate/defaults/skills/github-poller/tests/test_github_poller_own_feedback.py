@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import asyncio
 import hashlib
+import os
 import shlex
 import sys
 from dataclasses import replace
@@ -3028,7 +3029,10 @@ async def test_pr_remediation_ci_dispatch_exact_evidence(fork_review, monkeypatc
     if case == "mixed_evidence":
         assert [row["availability"] for row in order["ci"]] == ["available", "reference_only", "reference_only"]
         assert not any(row["excerpt"] for row in order["ci"][1:])
-    if case in {"partial_marker", "override"}:
+    # The poller-side assertions above run on every host. This tail renders the
+    # order in the Worklink builder's exact-PR checkout, whose no-follow walk
+    # needs Linux O_PATH; the builder runs only on Linux.
+    if case in {"partial_marker", "override"} and hasattr(os, "O_PATH"):
         from mimir_cultivate.worklink import checkout as leaf_checkout, compute
         from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
 
@@ -3710,7 +3714,16 @@ async def test_pr_remediation_review_tracker_read_does_not_publish_git_provenanc
             assert access_control.end_protected_result_capture(capture) is None
 
 
+# The contained execution snapshot's boundary is group-owned by the mimir
+# account's uid-numbered group, as in the deployment image. With the test's
+# synthetic identities (mimir = this user), that chown needs a group numbered
+# like this user's uid, which a macOS runner account does not have.
+_UID_NUMBERED_GROUP = os.geteuid() == 0 or os.getuid() in {os.getegid(), *os.getgroups()}
+
+
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _UID_NUMBERED_GROUP,
+                    reason="the execution snapshot boundary needs a group numbered like this user's uid")
 @pytest.mark.parametrize("name,outcome", [
     ("repo_exec", "passed"),
     ("repo_test", "passed"),
