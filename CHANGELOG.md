@@ -8,6 +8,30 @@ All notable changes will land here. Format loosely follows
 
 Changes awaiting release are recorded in [changelog.d/](changelog.d/).
 
+## [1.0.0rc33] — 2026-12-16
+
+- Keep a tracker issue pending when its filing turn is refused, instead of advancing the tracker cursor past it. The operator is alerted on the next poll, filing is retried after 15 and 30 minutes, and a third refusal sends one escalation; new trusted tracker activity can reopen triage. `tracker.comment_on_filing_deferral: true` in `worklink.yaml` adds one fixed-text deferral comment per issue, taint diagnostics are recorded in `state/worklink/tracker/evidence.json`, and each attested tracker item starts with a fresh model context (#2410).
+
+- Give Worklink OpenCode daemon sessions short private temporary paths so tools can bind Unix sockets under `TMPDIR`.
+
+- Reclaim ignored build output (Rust `target/` directories and the repository's configured output names) from Worklink attempt checkouts, factory sandboxes and factory worktrees after verified merge reconciliation or factory archival. The scheduled reaper retries missed cleanup and covers issues closed outside Worklink. In-progress, CI-waiting, under-review, blocked-but-claimed and recoverable factory attempts are left intact, and symlinked paths and mount boundaries are refused. Set `defaults.workspace_min_free_gib` in `worklink.yaml` (for example `200`) to alert the operator channel when checkout volumes run low; the default `0` disables the alert (#2433).
+
+- Give the GitHub poller's two slow-tick tests 10-second hang guards instead of wall-clock latency assertions, so they no longer fail under host load. The tests still check the API call bound, the saved cursor and that the deadline interrupts a slow trust lookup (#2434).
+
+- CI runs `pytest-macos` (3.11–3.13) on the project's self-hosted macOS runner under the shared heavy-run lease (medium tier, six xdist workers), instead of on hosted macOS runners.
+
+- Update claude-agent-sdk to 0.2.193 and Python dependencies, including deepagents 0.7.49, langchain-openai 1.8.9, openai 3.68.0 and transformers 5.27.1.
+
+- The heavy-run lease helper defaults to the `medium` tier. A `large` job now drains and fences the small lane as well as holding every main-pool slot, and a small job promoted into the main pool keeps its `nice +10` and CPU quota. Only a published owner record counts as a large holder.
+
+- `MIMIR_HEAVY_MAIN_SLOTS` (2 to 8, default 2) sets the number of main-pool slots. A medium job takes a higher slot only while every lower slot is held, and a large job also waits for any higher-numbered slot another participant holds, so mixed slot counts during a rollout never over-admit. `MIMIR_HEAVY_SMALL_SLOTS` now defaults to 2.
+
+- Medium heavy-run jobs cap `CARGO_BUILD_JOBS` at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (1 to 256, default 8). A lower caller value is kept and large jobs are not capped.
+
+- A heavy-run queue ticket whose owner process is provably gone is removed immediately instead of after the stale window. Held slots keep the stale window, and an out-of-range or unsignalable PID is treated as alive.
+
+- `MIMIR_HEAVY_LABEL` adds an optional display label to heavy-run lease holder and ticket records, so operators can see which project or job holds or waits for a slot.
+
 ## [1.0.0rc32] — 2026-12-14
 
 - Give the epic checkout lifecycle test a loose deadline, so it no longer fails under host load (#2411).
