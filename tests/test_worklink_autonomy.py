@@ -829,12 +829,15 @@ def test_ordinary_claim_contention_reply_has_no_effect(tmp_path, monkeypatch, sh
                                              before_claim=lambda: None)
 
     if reply == "refusal":
-        # Only Git contention is a refusal with no effect. Any other failed
-        # reply leaves its send unresolved for exact recovery.
-        with pytest.raises(autonomy.ClaimAdmissionUncommitted):
-            reserve()
-        assert len(sends) == 1 and stages == ["prepared", "sent"]
-        assert json.loads(intent.read_text())["stage"] == "sent"
+        # Any other failed reply proves nothing, so the tracker is re-observed
+        # (D2). No reservation exists and the claim history is unchanged: the
+        # send had no effect and ends as an ordinary failed claim, not a retry.
+        result = reserve()
+        assert len(sends) == 1 and stages == ["prepared", "sent", "prepared"]
+        assert not result.claimed and result.reason == "lock store unavailable"
+        assert not intent.exists() and not tracker.locks
+        assert tracker.lifecycle.get(91, {"worklink:ready"}) == {"worklink:ready"}
+        assert claims.attempt_budget(tracker.comments.get(91, [])).charged == 0
         return
     result = reserve()
     # A contention reply re-prepares the journal, so the bounded retry resends.
@@ -853,6 +856,219 @@ def test_ordinary_claim_contention_reply_has_no_effect(tmp_path, monkeypatch, sh
     assert tracker.lifecycle[91] == {"worklink:in-progress"}
     assert not intent.exists()
     assert claims.release_issue(91)
+
+
+# Refused `locks claim` replies whose re-observed evidence proves no outcome.
+_UNRESOLVED_CLAIM_SENDS = (
+    "unreadable-locks", "unexpected-locks", "unreadable-comments", "unreadable-present", "new-claim-comment",
+    "new-claim-comment-with-lock", "lock-before-send", "unobserved-before-send", "unidentified-holder",
+    "unstamped-reservation",
+)
+
+
+def _claim_refusal_rig(tmp_path, monkeypatch, tracker, observed):
+    """A tracker whose `locks claim` replies rc=1; ``observed`` shapes what it really did."""
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    intent = ownership.pr_control_directory(tmp_path) / "claim-intent-91.json"
+    if observed == "foreign":
+        tracker.locks["91"] = {"issue_id": 91, "agent_id": "elsewhere", "claimed_at": "9"}
+    elif observed == "lock-before-send":
+        tracker.locks["91"] = {"issue_id": 91, "agent_id": "tracker", "claimed_at": "0"}
+    rig = SimpleNamespace(intent=intent, sent=False, healthy=False, stages=[])
+
+    def runner(args):
+        tail = args[1:3]
+        if tail == ["locks", "claim"]:
+            rig.sent = True
+            if observed in {"present", "unreadable-present", "new-claim-comment-with-lock", "unobserved-before-send"}:
+                tracker(args)  # The reservation landed even though the reply refused.
+            elif observed == "unidentified-holder":
+                tracker.locks["91"] = {"issue_id": 91, "claimed_at": "1"}
+            elif observed == "unstamped-reservation":
+                tracker.locks["91"] = {"issue_id": 91, "agent_id": "tracker"}
+            if observed.startswith("new-claim-comment"):
+                elsewhere = ClaimRecord(91, 1, "elsewhere", datetime.now(UTC))
+                tracker.comments.setdefault(91, []).append(elsewhere.to_comment())
+            return cp(1, stderr="lock store unavailable")
+        if not rig.healthy and tail == ["locks", "list"]:
+            if observed == "unobserved-before-send" and intent.exists() and not rig.sent:
+                return cp(1, stderr="lock table unavailable")  # Only the pre-send observation.
+            if rig.sent and observed in {"unreadable-locks", "unreadable-present"}:
+                return cp(1, stderr="lock table unavailable")
+            if rig.sent and observed == "unexpected-locks":
+                return cp(stdout=json.dumps({"locks": "corrupt"}))
+        if not rig.healthy and rig.sent and observed == "unreadable-comments" and tail == ["issue", "show"]:
+            return cp(1, stderr="issue store unavailable")
+        return tracker(args)
+
+    replace_json = ownership.ProtectedPRFiles.replace_json
+
+    def journal(files, name, payload):
+        if name == intent.name:
+            rig.stages.append(dict(payload))
+        replace_json(files, name, payload)
+
+    monkeypatch.setattr(ownership.ProtectedPRFiles, "replace_json", journal)
+    rig.claims = ChainlinkClaims(agent_id="controller", runner=runner, home_path=tmp_path)
+    rig.reserve = lambda: autonomy.claim_ordinary_issue(
+        tmp_path, rig.claims, 91, list(tracker.comments.get(91, [])), labels=["worklink:ready"],
+        issue_title="leaf", cap=1, before_claim=lambda: None,
+    )
+    return rig
+
+
+@pytest.mark.parametrize("observed", ["absent", "foreign", "present", *_UNRESOLVED_CLAIM_SENDS])
+def test_ordinary_claim_refusal_reply_is_reobserved(tmp_path, monkeypatch, shared_issue_claims, observed):
+    """D2: after a non-contention refusal, re-observed tracker evidence decides the send."""
+    from mimir_cultivate.worklink.claims import claim_records_from_comments
+
+    tracker, claims, _, _, _ = shared_issue_claims
+    rig = _claim_refusal_rig(tmp_path, monkeypatch, tracker, observed)
+    foreign = dict(tracker.locks)
+
+    if observed in {"absent", "foreign"}:
+        # Our claimant holds nothing and the claim history is unchanged: no
+        # effect, so this ends as an ordinary failed claim with a settled journal.
+        result = rig.reserve()
+        assert not result.claimed and result.reason == "lock store unavailable"
+        assert [s["stage"] for s in rig.stages] == ["prepared", "sent", "prepared"]
+        assert rig.stages[1]["prior_lock"] == foreign.get("91")
+        assert not rig.intent.exists()
+        # Another claimant's reservation is evidence of absence, never ours to release.
+        assert tracker.locks == foreign and "locks release 91" not in tracker.names()
+        assert tracker.lifecycle.get(91, {"worklink:ready"}) == {"worklink:ready"}
+        assert claims.attempt_budget(tracker.comments.get(91, [])).charged == 0
+        return
+    if observed == "present":
+        # A reservation our claimant did not hold before the send: confirmed,
+        # recorded exactly as an acknowledged reply would record it.
+        result = rig.reserve()
+        assert result.claimed and result.record.attempt == 1
+        assert [s["stage"] for s in rig.stages][:3] == ["prepared", "sent", "reserved"]
+        assert rig.stages[1]["prior_lock"] is None
+        assert rig.stages[2]["lock"] == {"agent_id": "tracker", "claimed_at": tracker.locks["91"]["claimed_at"]}
+        assert tracker.lifecycle[91] == {"worklink:in-progress"}
+        assert claims.attempt_budget(tracker.comments[91]).charged == 1
+        assert not rig.intent.exists()
+        assert claims.release_issue(91)
+        return
+    locks = dict(tracker.locks)
+    with pytest.raises(autonomy.ClaimAdmissionUncommitted) as refused:
+        rig.reserve()
+    # Unresolved evidence is never guessed: the send stays journaled, nothing is
+    # written on the unproven reservation, and the refusal names the recovery.
+    assert autonomy.admission_recovery_hint(refused.value) == "mimir worklink reconcile-admission 91"
+    assert [s["stage"] for s in rig.stages] == ["prepared", "sent"]
+    assert json.loads(rig.intent.read_text())["stage"] == "sent"
+    assert tracker.lifecycle.get(91, {"worklink:ready"}) == {"worklink:ready"}
+    assert not any(record.agent_id == "controller"
+                   for record in claim_records_from_comments(tracker.comments.get(91, [])))
+    assert "locks release 91" not in tracker.names()
+    assert tracker.locks.keys() >= locks.keys()
+    # Automatic replay keeps refusing rather than inferring an outcome.
+    with pytest.raises(autonomy.ClaimSendUnresolved, match="run `mimir worklink reconcile-admission 91`"):
+        autonomy.reconcile_ordinary_admission(tmp_path, claims, 91)
+    assert json.loads(rig.intent.read_text())["stage"] == "sent"
+
+
+@pytest.mark.parametrize("observed", _UNRESOLVED_CLAIM_SENDS)
+def test_operator_reconcile_admission_reobserves_unresolved_claim(
+    tmp_path, monkeypatch, shared_issue_claims, observed,
+):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    tracker, claims, reserve, _, _ = shared_issue_claims
+    rig = _claim_refusal_rig(tmp_path, monkeypatch, tracker, observed)
+    with pytest.raises(autonomy.ClaimAdmissionUncommitted):
+        rig.reserve()
+    waiter = ownership.read_pr_ledger(tmp_path)["issues"]["91"]
+    if observed.startswith("unreadable") or observed == "unexpected-locks":
+        # Still unreadable: the operator command refuses and changes nothing.
+        with pytest.raises(autonomy.ClaimSendUnresolved, match="tracker is unreadable"):
+            autonomy.reconcile_ordinary_admission(tmp_path, rig.claims, 91, reobserve=True)
+        assert json.loads(rig.intent.read_text())["stage"] == "sent"
+    rig.healthy = True
+    if observed in {"new-claim-comment", "new-claim-comment-with-lock", "unidentified-holder",
+                    "unstamped-reservation", "lock-before-send", "unobserved-before-send"}:
+        # Readable but partial or unattributable evidence still refuses.
+        with pytest.raises(autonomy.ClaimSendUnresolved, match="reconcile-admission 91"):
+            autonomy.reconcile_ordinary_admission(tmp_path, claims, 91, reobserve=True)
+        assert json.loads(rig.intent.read_text())["stage"] == "sent"
+        if observed not in {"lock-before-send", "unobserved-before-send"}:
+            return
+        # The operator returns our unattributable reservation; absence then settles.
+        assert claims.release_issue(91)
+    budget = claims.attempt_budget(tracker.comments.get(91, []))
+    assert autonomy.reconcile_ordinary_admission(tmp_path, claims, 91, reobserve=True) == "settled"
+    assert not rig.intent.exists() and not tracker.locks
+    if observed == "unreadable-present":
+        # The send did reserve: recovery rolls that exact reservation back.
+        assert [s["stage"] for s in rig.stages][-1] == "reserved"
+        assert tracker.names().count("locks release 91") == 1
+    assert tracker.lifecycle.get(91, {"worklink:ready"}) == {"worklink:ready"}
+    assert claims.attempt_budget(tracker.comments.get(91, [])) == budget
+    assert ownership.read_pr_ledger(tmp_path)["issues"]["91"]["sequence"] == waiter["sequence"]
+    assert autonomy.reconcile_ordinary_admission(tmp_path, claims, 91, reobserve=True) is None
+    assert reserve(91).claimed
+
+
+@pytest.mark.asyncio
+async def test_unresolved_claim_refusal_names_operator_recovery(tmp_path, monkeypatch, capsys, shared_issue_claims):
+    import argparse
+
+    from mimir_cultivate import commands
+    from mimir_cultivate.worklink import daemon_gate, pr_ownership as ownership
+    from mimir_cultivate.worklink.run_state import run_state_path
+
+    tracker, claims, _, _, _ = shared_issue_claims
+    issue = 91
+    (tmp_path / "worklink.yaml").write_text(
+        "defaults:\n  max_concurrent: 1\n  allow_autonomous_local_subprocess: true\n",
+    )
+    ownership.register_issue_waiter(tmp_path, issue)
+    monkeypatch.setattr(orchestrator.ChainlinkIssueReader, "read", lambda *_: orchestrator.IssueContext(
+        issue, "Fix", "fixture", set(tracker.lifecycle.setdefault(issue, {"worklink:ready"})),
+        comments=tuple(tracker.comments.get(issue, [])),
+    ))
+    monkeypatch.setattr(orchestrator, "validate_leaf", lambda _: None)
+    monkeypatch.setattr(orchestrator, "_repo_remote_url", lambda *a, **kw: "https://github.com/acme/widget.git")
+    monkeypatch.setattr(daemon_gate, "workload_refusal", lambda _: None)
+    monkeypatch.setattr(daemon_gate, "prepare_daemon_health", lambda _: object())
+    monkeypatch.setattr(orchestrator, "assert_base_repo_not_worker_writable", lambda *a, **kw: None)
+    rig = SimpleNamespace(sent=False)
+
+    def runner(args):
+        if args[1:3] == ["locks", "claim"]:
+            rig.sent = True
+            return cp(1, stderr="lock store unavailable")
+        if rig.sent and args[1:3] == ["locks", "list"]:
+            return cp(1, stderr="lock table unavailable")
+        return tracker(args)
+
+    worker = orchestrator.WorklinkRunner(home=tmp_path, repo=tmp_path, agent_id=claims.agent_id, runner=runner)
+    refused = await worker.run(issue, backend_name="opencode", autonomous=True)
+    assert (refused.status, refused.reason) == ("refused", "protected_admission_recovery_required")
+    assert refused.next == "mimir worklink reconcile-admission 91"
+    repeated = await worker.run(issue, backend_name="opencode", autonomous=True)
+    assert (repeated.reason, repeated.next) == (refused.reason, refused.next)
+    assert run_state_path(tmp_path, issue).exists()
+
+    parser = argparse.ArgumentParser()
+    commands.add_argparse(parser.add_subparsers())
+    args = parser.parse_args(["worklink", "reconcile-admission", str(issue), "--home", str(tmp_path)])
+    monkeypatch.setattr(autonomy, "make_claims", lambda home: ChainlinkClaims(
+        agent_id=claims.agent_id, runner=runner, home_path=home,
+    ))
+    assert commands.dispatch(args, parser) == 1
+    assert "run `mimir worklink reconcile-admission 91`" in capsys.readouterr().err
+    rig.sent = False  # The tracker reads again.
+    assert commands.dispatch(args, parser) == 0
+    assert "admission settled" in capsys.readouterr().out
+    assert not run_state_path(tmp_path, issue).exists() and not tracker.locks
+    assert tracker.lifecycle[issue] == {"worklink:ready"} and not tracker.comments.get(issue)
+    assert commands.dispatch(args, parser) == 0
+    assert "no retained admission" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio

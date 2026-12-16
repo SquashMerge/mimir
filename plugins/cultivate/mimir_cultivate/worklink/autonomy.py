@@ -319,6 +319,85 @@ class ClaimAdmissionUncommitted(PRControlError):
     """A real reservation may remain; do not clear its recovery pointer."""
 
 
+def admission_recovery_command(issue_id: int) -> str:
+    """The documented operator command that re-observes an unresolved claim send."""
+    return f"mimir worklink reconcile-admission {issue_id}"
+
+
+class ClaimSendUnresolved(ClaimAdmissionUncommitted):
+    """A sent tracker claim has no verified outcome; only re-observation settles it."""
+
+    def __init__(self, issue_id: int, detail: str) -> None:
+        self.recovery = admission_recovery_command(issue_id)
+        super().__init__(f"{detail}; to re-observe the tracker, run `{self.recovery}`")
+
+
+def admission_recovery_hint(exc: BaseException | None) -> str | None:
+    """The operator command for a refusal caused by an unresolved claim send."""
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ClaimSendUnresolved):
+            return current.recovery
+        pending += [current.__cause__, current.__context__]
+    return None
+
+
+# Journal value for a pre-send lock table that could not be read. Such a send
+# can still be proven to have had no effect, but never attributed a reservation.
+_UNOBSERVED_LOCK = "unobserved"
+
+
+def _issue_lock_entry(claims: ChainlinkClaims, issue_id: int) -> dict | None:
+    """The lock-table entry for ``issue_id``; raises when the table is unreadable."""
+    return claims._reconciliation_locks(claims._run("locks", "list", "--json", check=False)).get(issue_id)
+
+
+def _observe_claim_send(
+    claims: ChainlinkClaims, issue_id: int, journal: dict,
+) -> tuple[Literal["absent", "present", "unresolved"], dict | None, str]:
+    """Re-observe the tracker after a ``locks claim`` reply that proved nothing.
+
+    The caller holds the claim mutex. While the journal is retained, no other
+    same-home admission or reaper steal touches this issue, and the claim
+    comment is only ever posted after an acquired reservation. So the send's
+    only possible footprint is a reservation that did not exist before it:
+
+    * absent: no reservation held by our claimant, and the claim history is
+      exactly what admission prepared. The send had no effect.
+    * present: our claimant holds a reservation with an identity, none existed
+      before the send, and the claim history is unchanged. The send reserved it.
+    * unresolved: anything else. An unreadable table or history; a claim comment
+      that appeared since preparation (with or without a reservation); our
+      reservation existing before the send, or before-send state unobserved; a
+      reservation whose holder or ``claimed_at`` is missing. Never guessed.
+    """
+    from .ci_recovery import latest_ci_claim
+
+    try:
+        claimant = worklink_lock_claimant(claims.home_path)
+        lock = _issue_lock_entry(claims, issue_id)
+        latest = latest_ci_claim(claims, issue_id)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        return "unresolved", None, f"tracker is unreadable ({type(exc).__name__}: {exc})"
+    if (claim_identity(latest) if latest is not None else None) != journal.get("prior_claim"):
+        return "unresolved", None, "claim comments changed after the admission was prepared"
+    if lock is None:
+        return "absent", None, "no reservation for the issue"
+    holder = lock.get("agent_id")
+    if claimant is None or not isinstance(holder, str) or not holder:
+        return "unresolved", None, "the reservation holder cannot be identified"
+    if holder != claimant:
+        return "absent", None, "another claimant holds the reservation"
+    stamp = lock.get("claimed_at")
+    if journal.get("prior_lock", _UNOBSERVED_LOCK) is not None or not isinstance(stamp, str) or not stamp:
+        return "unresolved", None, "our reservation cannot be attributed to this send"
+    return "present", {"agent_id": holder, "claimed_at": stamp}, "this send created our reservation"
+
+
 class _OrdinaryCapacityDeferred(Exception):
     pass
 
@@ -517,9 +596,14 @@ def retire_ordinary_admission(home: Path, claims: ChainlinkClaims, record: Claim
 
 
 def reconcile_ordinary_admission(
-    home: Path, claims: ChainlinkClaims, issue_id: int,
+    home: Path, claims: ChainlinkClaims, issue_id: int, *, reobserve: bool = False,
 ) -> Literal["settled", "worker"] | None:
-    """Replay admission under the issue resource lock, never inferring launch liveness."""
+    """Replay admission under the issue resource lock, never inferring launch liveness.
+
+    A journal left at ``sent`` has no verified tracker outcome. Automatic replay
+    keeps refusing it; ``reobserve`` (the operator's ``reconcile-admission``)
+    re-reads the tracker and settles an absent claim, or rolls back a present one.
+    """
     from .ci_recovery import latest_ci_claim, same_ci_claim
     from .claims import AttemptBudget, claim_records_from_comments
 
@@ -529,14 +613,31 @@ def reconcile_ordinary_admission(
     with protected_pr_lock(home, create=False) as files:
         if files is None:
             return None
+        source = name
         try:
             receipt = files.read_json(name)
         except FileNotFoundError:
+            source = intent_name
             try:
                 receipt = files.read_json(intent_name)
             except FileNotFoundError:
                 return None
         stage = receipt.get("stage", "reserved")
+        if stage == "sent":
+            if not reobserve:
+                raise ClaimSendUnresolved(issue_id, "aborted admission has no verified tracker outcome")
+            with _locked_tracker_claims(home):
+                outcome, lock, detail = _observe_claim_send(claims, issue_id, receipt)
+            _log_best_effort("worklink_claim_send_reobserved", issue_id=issue_id, outcome=outcome,
+                             detail=detail, recovery=True)
+            if outcome == "unresolved":
+                raise ClaimSendUnresolved(issue_id, f"aborted admission has no verified tracker outcome: {detail}")
+            # Record the observed outcome, then replay it as an ordinary aborted
+            # admission: absent settles like "prepared"; present rolls back.
+            receipt = ({**receipt, "stage": "prepared"} if outcome == "absent"
+                       else {**receipt, "stage": "reserved", "lock": lock})
+            files.replace_json(source, receipt)
+            stage = receipt["stage"]
         record = None
         if receipt["claim"] is not None:
             [record] = claim_records_from_comments([receipt["claim"]])
@@ -673,14 +774,46 @@ def claim_ordinary_issue(
                 if claiming is not None:
                     _save_admission_pointer(home, claiming)
 
+            def reserve(lock: dict | None) -> None:
+                # Callers hold the claim critical section.
+                nonlocal intent
+                if lock is None:
+                    raise ClaimAdmissionUncommitted("tracker did not expose the acquired reservation identity")
+                acquired = {**intent, "stage": "reserved", "lock": lock}
+                try:
+                    files.replace_json(intent_name, acquired)
+                except OSError:
+                    # Preserve the exact acknowledgement for rollback even
+                    # when the first receipt write failed.
+                    try:
+                        files.replace_json(name, acquired)
+                    except OSError:
+                        if claim_lock_identity(claims, issue_id) != lock or not claims.release_issue(issue_id):
+                            raise ClaimAdmissionUncommitted("unrecorded reservation could not be released")
+                        intent = {**intent, "stage": "prepared"}
+                        files.replace_json(intent_name, intent)
+                    raise
+                intent = acquired
+
             def tracker(args):
                 nonlocal intent
                 operation = tuple(args[1:4])
                 effect = operation in {("locks", "claim", key), ("locks", "steal", key)}
+                claim_send = operation == ("locks", "claim", key)
                 if effect:
                     if intent is None or intent["stage"] != "prepared":
                         raise ClaimAdmissionUncommitted("tracker reservation has no prepared admission")
                     sent = {**intent, "stage": "sent"}
+                    if claim_send:
+                        # The reservation this send may create must be
+                        # distinguishable from one that already existed.
+                        token = _CLAIM_CRITICAL_SECTION.set(True)
+                        try:
+                            sent["prior_lock"] = _issue_lock_entry(claims, issue_id)
+                        except (OSError, RuntimeError, ValueError, TypeError):
+                            sent["prior_lock"] = _UNOBSERVED_LOCK
+                        finally:
+                            _CLAIM_CRITICAL_SECTION.reset(token)
                     files.replace_json(intent_name, sent)
                     intent = sent
                 lifecycle_write = (len(operation) == 3 and operation[0] == "issue" and operation[2] == key
@@ -711,6 +844,26 @@ def claim_ordinary_issue(
                     intent = {**intent, "stage": "prepared"}
                     files.replace_json(intent_name, intent)
                     return response
+                if claim_send and response.returncode != 0:
+                    # Any other refusal proves nothing about the reservation:
+                    # re-observe the tracker rather than assume (D2).
+                    token = _CLAIM_CRITICAL_SECTION.set(True)
+                    try:
+                        outcome, lock, detail = _observe_claim_send(claims, issue_id, intent)
+                        _log_best_effort("worklink_claim_send_reobserved", issue_id=issue_id, outcome=outcome,
+                                         detail=detail, returncode=response.returncode)
+                        if outcome == "present":
+                            reserve(lock)
+                    finally:
+                        _CLAIM_CRITICAL_SECTION.reset(token)
+                    if outcome == "absent":
+                        intent = {**intent, "stage": "prepared"}
+                        files.replace_json(intent_name, intent)
+                    if outcome != "present":
+                        # Unresolved keeps "sent" for operator re-observation.
+                        return response
+                    # A confirmed reservation proceeds exactly as an acquired one.
+                    return subprocess.CompletedProcess(list(args), 0, "", "")
                 if not effect or response.returncode != 0:
                     return response
                 if "already hold" in ((response.stdout or "") + (response.stderr or "")).lower():
@@ -719,24 +872,7 @@ def claim_ordinary_issue(
                     return response
                 token = _CLAIM_CRITICAL_SECTION.set(True)
                 try:
-                    lock = claim_lock_identity(claims, issue_id)
-                    if lock is None:
-                        raise ClaimAdmissionUncommitted("tracker did not expose the acquired reservation identity")
-                    acquired = {**intent, "stage": "reserved", "lock": lock}
-                    try:
-                        files.replace_json(intent_name, acquired)
-                    except OSError:
-                        # Preserve the exact acknowledgement for rollback even
-                        # when the first receipt write failed.
-                        try:
-                            files.replace_json(name, acquired)
-                        except OSError:
-                            if claim_lock_identity(claims, issue_id) != lock or not claims.release_issue(issue_id):
-                                raise ClaimAdmissionUncommitted("unrecorded reservation could not be released")
-                            intent = {**intent, "stage": "prepared"}
-                            files.replace_json(intent_name, intent)
-                        raise
-                    intent = acquired
+                    reserve(claim_lock_identity(claims, issue_id))
                 finally:
                     _CLAIM_CRITICAL_SECTION.reset(token)
                 return response

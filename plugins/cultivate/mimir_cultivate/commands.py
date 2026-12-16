@@ -89,6 +89,13 @@ def add_argparse(
     reconcile_p.add_argument("issue_id", type=int)
     reconcile_p.add_argument("--home", type=Path, default=None, help="Agent home.")
 
+    admission_p = worklink_sub.add_parser(
+        "reconcile-admission",
+        help="Re-observe the tracker and settle a leaf admission whose claim outcome is unresolved.",
+    )
+    admission_p.add_argument("issue_id", type=int)
+    admission_p.add_argument("--home", type=Path, default=None, help="Agent home.")
+
     leaf_p = worklink_sub.add_parser(
         "clear-leaf-state", help="Clear retained leaf state only after verified worker retirement."
     )
@@ -292,6 +299,9 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         print(f"worklink #{args.issue_id}: {result.status}" + (f": {result.reason}" if result.reason else ""))
         return 1 if result.status in {"refused", "failed", "blocked"} else 0
 
+    if args.worklink_action == "reconcile-admission":
+        return _reconcile_admission(args)
+
     if args.worklink_action == "clear-leaf-state":
         return _clear_leaf_state(args)
 
@@ -405,7 +415,8 @@ def dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         # Autonomy policy declined this run (e.g. unsandboxed compute without
         # opt-in). Not a failure of the work — surface the reason and exit 1 so
         # an autonomous caller treats it as "did not run".
-        print(f"worklink #{result.issue_id}: refused — {result.reason}", file=sys.stderr)
+        print(f"worklink #{result.issue_id}: refused — {result.reason}"
+              + (f"; next: {result.next}" if result.next else ""), file=sys.stderr)
         return 1
     print(
         f"worklink #{result.issue_id} attempt {result.attempt}: {result.status}"
@@ -1114,6 +1125,35 @@ def _archive_factory_run(args: argparse.Namespace) -> int:
         print(f"worklink:epic #{args.issue_id}: no retained factory record")
         return 1
     print(f"worklink:epic #{args.issue_id}: archived {len(archived)} factory record(s)")
+    return 0
+
+
+def _reconcile_admission(args: argparse.Namespace) -> int:
+    """Replay a retained leaf admission, re-observing a claim whose reply proved nothing."""
+    from mimir.event_logger import init_logger
+    from .worklink import autonomy
+    from .worklink.factory_state import factory_issue_resource_lock
+
+    home = (args.home or Path(os.environ.get("MIMIR_HOME") or Path.cwd())).resolve()
+    if args.issue_id < 1:
+        print("reconcile-admission refused: positive issue id required", file=sys.stderr)
+        return 1
+    try:
+        init_logger(home / "logs/events.jsonl", session_id=f"worklink-admission-{args.issue_id}")
+        with factory_issue_resource_lock(home, args.issue_id) as acquired:
+            if not acquired:
+                raise ValueError("issue resource lock unavailable (a controller holds this issue)")
+            outcome = autonomy.reconcile_ordinary_admission(
+                home, autonomy.make_claims(home), args.issue_id, reobserve=True,
+            )
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        print(f"worklink #{args.issue_id}: admission reconcile refused: {exc}", file=sys.stderr)
+        return 1
+    print(f"worklink #{args.issue_id}: " + {
+        None: "no retained admission",
+        "settled": "admission settled; the leaf can be dispatched again",
+        "worker": f"worker handoff published; recover it with `mimir worklink run {args.issue_id} --reattach`",
+    }[outcome])
     return 0
 
 

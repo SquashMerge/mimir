@@ -1381,6 +1381,58 @@ that has never had a base must be provisioned with this clone before startup;
 Worklink does not guess a checkout or clone destination on first use and fails
 closed when `WORKLINK_REPO` is absent.
 
+### Unresolved leaf claim admission
+
+An ordinary leaf admission journals the tracker send boundary before
+`chainlink locks claim`: the protected `claim-intent-<issue>.json` moves from
+`prepared` to `sent`. The journal also records the issue's lock-table entry as it
+was just before the send. A reply that Git contention explains is a refusal with
+no effect, and admission re-prepares and retries. Any other non-zero reply proves
+nothing either way, so admission re-reads the lock table
+(`chainlink locks list --json`) and the issue's claim comments
+(`chainlink issue show <issue> --json`). Then:
+
+| Re-observed evidence | Outcome |
+|---|---|
+| No reservation for the issue held by our Chainlink claimant (none at all, or another claimant's), and the latest claim comment is the one admission prepared against | No effect: the journal re-prepares and settles. The run ends as an ordinary failed claim (`worklink_claim_failed`, recorded like any lock fault), and the leaf stays `worklink:ready` for a later dispatch. |
+| Our claimant holds a reservation with a `claimed_at`, no reservation existed before the send, and the latest claim comment is unchanged | Confirmed: the reservation is recorded exactly as an acknowledged claim (including its lock identity) and the claim proceeds. |
+| Anything else | Unresolved: the journal stays `sent` and the run is refused `protected_admission_recovery_required`. |
+
+The claim comment is posted only after an acquired reservation, so it is never
+part of a claim send's footprint. Partial evidence is never guessed. These cases
+are unresolved:
+
+- a claim comment that appeared since preparation, with or without a reservation;
+- our reservation, when it already existed before the send or the before-send
+  table was unreadable, because it cannot be attributed to this send;
+- a reservation with no identifiable holder or `claimed_at`;
+- an unreadable or unexpectedly shaped lock table or issue.
+
+A failed `locks steal` (sent only after the claim reported that our claimant
+already holds the lock) is not re-observed in flight. It stays `sent`, and the
+same recovery applies.
+
+Automatic retries (`mimir worklink run <issue>`, `--reattach`, the ready-queue
+poller) keep refusing a `sent` journal; they never infer its outcome. The refusal
+names the recovery command, which the CLI prints as `next:`:
+
+```bash
+mimir worklink reconcile-admission <issue> [--home <home>]
+```
+
+Run it once `chainlink locks list --json` and `chainlink issue show <issue> --json`
+succeed. Under the issue resource lock it re-observes with the same rules. An
+absent claim settles the journal and clears the claiming pointer. A present one
+is recorded and rolled back like any aborted admission: the exact reservation is
+released and labels, attempt budget and the dispatch waiter are restored. Either
+way the leaf can be dispatched again. If the evidence is still partial, the
+command refuses and changes nothing. Make the tracker unambiguous first. For
+example, release our own unattributable reservation with
+`chainlink locks release <issue>` after confirming no worker holds the issue,
+then rerun the command. The same command replays any other retained admission
+exactly as `mimir worklink run` would, but never claims or starts work. This
+covers a `sent` journal whose reply was lost, not refused.
+
 ### Parking and resuming a factory run by hand
 
 The controller parks a run itself when its budget is nearly spent

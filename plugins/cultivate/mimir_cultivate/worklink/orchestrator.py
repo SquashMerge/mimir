@@ -62,7 +62,7 @@ from .claims import (
 )
 from .control import operator_stop_requested
 from .autonomy import (
-    ClaimAdmissionUncommitted, acquire_ordinary_ci_slot, chainlink_bin, claim_ordinary_issue,
+    ClaimAdmissionUncommitted, acquire_ordinary_ci_slot, admission_recovery_hint, chainlink_bin, claim_ordinary_issue,
     commit_ordinary_worker, current_agent_id, mark_ordinary_launch, reconcile_ordinary_admission,
     record_ordinary_launch_quiescence, retire_ordinary_admission, start_ordinary_ci_repair,
 )
@@ -1521,10 +1521,13 @@ class WorklinkRunner:
         except _AutonomousAdmissionRefused as exc:
             cancel_issue_waiter(self.home, issue.issue_id)
             return WorklinkRunResult(issue.issue_id, None, "refused", reason=str(exc))
-        except ClaimAdmissionUncommitted:
+        except ClaimAdmissionUncommitted as exc:
             # Do not turn an unsettled tracker claim into an ordinary failed
             # worker or clear the pointer needed by exact admission recovery.
-            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
+            recovery = admission_recovery_hint(exc)
+            _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc), recovery=recovery)
+            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required",
+                                     next=recovery)
         if claim.attempts_exhausted:
             _log_event("worklink_attempts_exhausted", issue_id=issue.issue_id)
             return WorklinkRunResult(issue.issue_id, None, "blocked", reason="attempts_exhausted")
@@ -3809,8 +3812,10 @@ class WorklinkRunner:
             if outcome == "worker" and not reattaching:
                 return WorklinkRunResult(issue_id, None, "refused", reason="retained worker requires reattach")
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc))
-            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required")
+            recovery = admission_recovery_hint(exc)
+            _log_event("worklink_admission_recovery_wait", issue_id=issue_id, reason=str(exc), recovery=recovery)
+            return WorklinkRunResult(issue_id, None, "refused", reason="protected_admission_recovery_required",
+                                     next=recovery)
         return None
 
     def _recover_leaf_open(self, issue_id: int) -> WorklinkRunResult | None:
