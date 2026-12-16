@@ -46,6 +46,7 @@
 #   MIMIR_HEAVY_LOCK_TIMEOUT    overall timeout seconds (default 7200)
 #   MIMIR_HEAVY_TIER            small, medium or large (default medium)
 #   MIMIR_HEAVY_MAIN_SLOTS      main-pool slot count, 2-8 (default 2)
+#   MIMIR_HEAVY_MEDIUM_CARGO_JOBS  medium-job CARGO_BUILD_JOBS cap, 1-256 (default 8)
 #   MIMIR_HEAVY_SMALL_SLOTS     separate slot count (default 2)
 #   MIMIR_HEAVY_SMALL_MAX_S     small command wall-clock cap (default 900)
 #   MIMIR_HEAVY_SMALL_GRACE_S   TERM-to-KILL grace (default 20)
