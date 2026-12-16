@@ -1639,7 +1639,10 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
         [report] = case.provider.posted
         assert candidate in report and gate["command"] in report and gate["tree"] in report
     elif observed == "expected":
-        assert recovered and row["phase"] == "queued" and row["slot"] is False
+        # The old head after the settle window resends the recorded candidate with the same
+        # lease; it is never readmitted. (This record's candidate is not in the mirror, so the
+        # resend cannot run yet, and the owner keeps it for the next cycle.)
+        assert not recovered and row["phase"] == "publishing" and row["cas"] == cas
     else:
         assert not recovered and row["phase"] == "publishing"
 
@@ -2034,7 +2037,7 @@ async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_ret
     assert case.provider.head() == case.reviewed and github.calls == [case.reviewed]
     if mode == "refused":
         assert outcome == "deferred" and (row["phase"], row["result"], row["slot"]) == ("queued", None, False)
-        assert row["cas"]["stage"] == "rejected"
+        assert row["cas"]["stage"] == "rejected" and row["charged"] == 1  # A refused effect is charged.
         assert ownership.read_pr_ledger(case.home)["deliveries"]["delivery-1"]["status"] == "queued"
         github.mode = "apply"
         assert await case.drain() == "parked_ci"
@@ -2042,15 +2045,18 @@ async def test_pr_remediation_publish_update_branch_failure_leaves_the_owner_ret
     else:
         assert outcome == "publishing" and (row["phase"], row["cas"]["stage"]) == ("publishing", "sending")
         assert await case.drain() is None and case.row()["phase"] == "publishing"  # Unresolved: kept.
-        if mode == "late":
-            github.apply()  # GitHub finishes after the controller stopped observing.
-            assert await case.drain() is None
-            assert github.calls == [case.reviewed] and case.row()["phase"] == "parked_ci"
-        else:
+        # Past the settle window at the old head: resent pinned to the same expected head, in place.
+        case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+        if mode == "unknown":
             github.mode = "apply"
-            case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
-            assert await case.drain() == "parked_ci"  # Proven not landed, readmitted, then updated.
-            assert github.calls == [case.reviewed] * 2 and case.row()["launch_generation"] == 2
+        assert await case.drain() is None
+        assert github.calls == [case.reviewed] * 2 and case.row()["phase"] == "publishing"
+        if mode == "late":
+            github.apply()  # GitHub finishes the first request after the resend was accepted.
+        assert await case.drain() is None  # Recovery recognizes the landing from the record.
+        row = case.row()
+        assert row["phase"] == "parked_ci" and (row["launch_generation"], row["charged"]) == (1, 0)
+        assert github.calls == [case.reviewed] * 2  # Never requested again once it landed.
     assert _parents(case, case.provider.head()) == [case.reviewed, base] and case.builds == []
 
 
@@ -2615,8 +2621,13 @@ async def test_pr_remediation_publish_never_readmits_an_acknowledged_or_unresolv
             assert await case.drain() is None and case.row()["phase"] == "publishing"
             case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
             lag["since"] = None
-            assert await case.drain() == "parked_ci"  # Proven not landed: readmitted, then sent again.
-            assert len(sends) == 2 and len(case.pushes) == 1 and case.row()["launch_generation"] == 2
+            # Still at the old head after the settle window: the same candidate is resent with the
+            # same lease, in place. No readmission, no rebuild, no new generation, no charge.
+            assert await case.drain() is None
+            assert sends == [candidate, candidate] and len(case.pushes) == 1
+            row = case.row()
+            assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 1, 0)
+            assert row["cas"]["resends"] == 1 and case.provider.head() == candidate
             assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
             return
         assert await case.drain() is None  # Recovery finishes it from the record and the branch.
@@ -2750,6 +2761,312 @@ async def test_pr_remediation_publish_resolves_a_landed_send_under_a_later_push(
     assert case.row()["result"]["published"] != case.reviewed
     assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", later,
                            case.provider.head()], capture_output=True).returncode == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["push", "update_branch"])
+async def test_pr_remediation_publish_resend_is_a_compare_and_swap(publish_case, monkeypatch, kind):
+    """The original send lands late, just before its resend: the resend is refused by the CAS.
+
+    The resend repeats the recorded compare-and-swap (the same candidate and
+    lease, or the same expected_head_sha), so it fails once the head has moved.
+    The landing is recognized from the record: one effective landing, no
+    readmission, no charge.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    if kind == "update_branch":
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "late")
+
+        def update_branch(repo, number, expected_head):
+            if github.calls:
+                github.apply()  # The first request lands just before the resend is decided.
+            return github(repo, number, expected_head)
+
+        case.provider.update_branch = update_branch
+    else:
+        real_push = safe_git.ControllerGitPublication.push_existing_pr
+        sends = []
+
+        def push(self, destination, *, credential, candidate_oid, timeout=120):
+            sends.append(candidate_oid)
+            if len(sends) == 1:
+                raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+            # The original lands late, then the resend runs with the same lease.
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+            real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+        monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    assert await case.drain() == "publishing"
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    assert await case.drain() is None  # The resend is refused by the CAS: still unresolved here.
+    assert case.row()["phase"] == "publishing"
+    assert await case.drain() is None  # Next cycle: the landing is ours, from the record.
+    row = case.row()
+    assert row["phase"] == "parked_ci" and (row["launch_generation"], row["charged"]) == (1, 0)
+    published = case.provider.head()
+    if kind == "update_branch":
+        assert github.calls == [case.reviewed] * 2 and _parents(case, published) == [case.reviewed, base]
+    else:
+        assert sends == [sends[0]] * 2 and published == sends[0] and _parents(case, published) == [case.reviewed]
+        assert len([text for text in case.provider.posted if "Worklink published remediation" in text]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_update_branch_late_landing_after_a_refused_resend_is_ours(
+    publish_case, monkeypatch,
+):
+    """A request that lands after its resend was refused is recognized as ours on the next generation."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    base = _advance_base(case)
+    _base_update_order(case, "update_branch", base)
+    github = _UpdateBranch(case, monkeypatch, "late")
+
+    def update_branch(repo, number, expected_head):
+        if github.calls:
+            github.calls.append(expected_head)
+            return False  # The resend is refused while the first request is still queued.
+        return github(repo, number, expected_head)
+
+    case.provider.update_branch = update_branch
+    real_readmit = pr_publish._readmit
+    landed = []
+
+    def readmit(runtime, key, row, *, charge=False):
+        real_readmit(runtime, key, row, charge=charge)
+        if not landed:
+            landed.append(github.apply())  # The first request lands just after the readmission.
+
+    monkeypatch.setattr(pr_publish, "_readmit", readmit)
+    assert await case.drain() == "publishing"
+    case.runtime.clock = lambda: time.time() + pr_publish.SEND_SETTLE_SECONDS + 1
+    # The refused resend readmits (charged); the next generation, in the same pass, finds the
+    # head moved by our own late landing and recognizes it, never as a foreign move.
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert (row["phase"], row["charged"], row["launch_generation"]) == ("parked_ci", 1, 2)
+    assert row["result"]["published"] == case.provider.head()
+    assert _parents(case, case.provider.head()) == [case.reviewed, base]
+    assert github.calls == [case.reviewed] * 2  # No third request after the landing.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["missing", "stale_without_tip", "recovered_same_pass"])
+async def test_pr_remediation_publish_parked_ci_waits_out_unavailable_reads(publish_case, monkeypatch, read):
+    """Unavailable or stale reads keep a parked owner parked: no early readmission, no new generation."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    if read == "recovered_same_pass":
+        real_comment = pr_publish._comment
+        crashed = []
+
+        def comment(gen, sha, body):
+            if not crashed:
+                crashed.append(sha)
+                raise _Crash
+            return real_comment(gen, sha, body)
+
+        monkeypatch.setattr(pr_publish, "_comment", comment)
+        with pytest.raises(_Crash):
+            await case.drain()
+        assert case.row()["phase"] == "publishing"
+    else:
+        assert await case.drain() == "parked_ci"
+    if read == "stale_without_tip":
+        case.provider.live_pr = lambda repo, number: {"state": "open", "head_oid": case.reviewed,
+                                                      "head_repo": _SLUG, "head_ref": _HEAD_REF}
+    else:
+        case.provider.live_pr = lambda repo, number: None
+    case.provider.head_tip = lambda repo, ref: None
+    builds = len(case.builds)
+    for _ in range(3):
+        assert await case.drain() is None
+        row = case.row()
+        assert (row["phase"], row["launch_generation"], row["charged"]) == ("parked_ci", 1, 0)
+    assert len(case.builds) == builds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "pr_unavailable", "base_unavailable", "send_unknown", "send_unknown_reads_unavailable",
+])
+@pytest.mark.parametrize("order_type", ["repair", "merge", "update_branch"])
+async def test_pr_remediation_publish_inconclusive_outcomes_never_charge_or_double_apply(
+    publish_case, monkeypatch, order_type, outcome,
+):
+    """Property: an inconclusive outcome never charges the budget, never lands twice, never ends the owner.
+
+    Every timer fires on each cycle. While the outcome stays inconclusive
+    nothing lands and nothing is charged; once it clears, exactly one landing
+    follows, for every order type.
+    """
+    from mimir_cultivate.worklink import pr_publish, safe_git
+
+    case = publish_case
+    base = github = None
+    if order_type == "merge":
+        base = _advance_base(case, "app.py", "value = 5\n")
+        _base_update_order(case, "merge", base)
+        github = _UpdateBranch(case, monkeypatch)
+
+        def resolve(work, prepared):
+            _sh(work, "merge", "--no-ff", "--no-edit", base, check=False)
+            (work / "app.py").write_text("value = 3\n")
+            _sh(work, "add", "app.py")
+            _sh(work, "commit", "-qm", "Merge the verified base")
+            return True
+
+        case.builder.hook = resolve
+    elif order_type == "update_branch":
+        base = _advance_base(case)
+        _base_update_order(case, "update_branch", base)
+        github = _UpdateBranch(case, monkeypatch, "unknown" if outcome.startswith("send_unknown") else "apply")
+    real_base_tip = case.provider.base_tip
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+    unknown = {"on": outcome.startswith("send_unknown")}
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        if unknown["on"]:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    if outcome == "pr_unavailable":
+        case.provider.observable = False
+    elif outcome == "base_unavailable":
+        case.provider.base_tip = lambda repo, ref: None
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for cycle in range(pr_publish.MAX_GENERATIONS + 2):
+        await case.drain()
+        if cycle == 0 and outcome == "send_unknown_reads_unavailable":
+            case.provider.observable = False  # Sent; from now on nothing can be read.
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1  # Every send timer fires.
+        row = case.row()
+        assert row["charged"] == 0 and row["phase"] != "terminal"
+        assert _sh(case.origin, "rev-parse", _HEAD_REF) == case.reviewed  # Nothing landed.
+    if outcome.startswith("send_unknown"):
+        assert case.row()["launch_generation"] == 1  # Kept or resent in place, never readmitted.
+    case.provider.observable, case.provider.base_tip, unknown["on"] = True, real_base_tip, False
+    if github is not None:
+        github.mode = "apply"
+    for _ in range(4):
+        if case.row()["phase"] == "parked_ci":
+            break
+        await case.drain()
+        clock[0] += pr_publish.SEND_SETTLE_SECONDS + 1
+    row = case.row()
+    assert row["phase"] == "parked_ci" and row["charged"] == 0
+    assert _parents(case, case.provider.head()) == ([case.reviewed] if base is None else [case.reviewed, base])
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_gh_outages_never_exhaust_the_budget(publish_case):
+    """N consecutive provider outages retry each cycle on a new fencing generation, without charge."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    case.provider.observable = False
+    outages = pr_publish.MAX_GENERATIONS + 3
+    for attempt in range(1, outages + 1):
+        assert await case.drain() == "deferred"
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("queued", 0, attempt)
+    case.provider.observable = True
+    assert await case.drain() == "parked_ci"
+    row = case.row()
+    assert row["charged"] == 0 and row["launch_generation"] == outages + 1
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_ci_that_never_reports_is_not_charged(publish_case):
+    """The automatic 6 h park deadline readmits, but CI that never reports never spends the budget."""
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    rounds = []
+
+    def build(work, prepared):
+        rounds.append(1)
+        (work / "app.py").write_text(f"value = {10 + len(rounds)}\n")
+        _sh(work, "commit", "-qam", f"repair round {len(rounds)}")
+        return True
+
+    case.builder.hook = build
+    clock = [time.time()]
+    case.runtime.clock = lambda: clock[0]
+    for round_ in range(1, pr_publish.MAX_GENERATIONS + 2):
+        assert await case.drain() == "parked_ci"
+        clock[0] += pr_publish.CI_PARK_SECONDS + 1
+        assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+        row = case.row()
+        assert (row["phase"], row["charged"], row["launch_generation"]) == ("queued", 0, round_)
+
+
+@pytest.mark.asyncio
+async def test_pr_remediation_publish_parked_closed_pr_is_a_confirmed_transition(publish_case):
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    assert await case.drain() == "parked_ci"
+    real = case.provider.live_pr
+    case.provider.live_pr = lambda repo, number: {**real(repo, number), "state": "closed"}
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    assert case.row()["charged"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["closed", "moved_without_our_candidate"])
+async def test_pr_remediation_publish_unresolved_send_ends_only_on_positive_evidence(
+    publish_case, monkeypatch, evidence,
+):
+    """An unresolved send that can no longer land readmits at once, without charge or a timer.
+
+    The PR closed, or the branch moved off the conditional head without our
+    candidate. Every send is conditional on that exact head, so it can never
+    land; no settle window is needed.
+    """
+    from mimir_cultivate.worklink import safe_git
+
+    case = publish_case
+    sends = []
+    real_push = safe_git.ControllerGitPublication.push_existing_pr
+
+    def push(self, destination, *, credential, candidate_oid, timeout=120):
+        sends.append(candidate_oid)
+        if len(sends) == 1:
+            raise safe_git.ExistingPRPushRefusal(safe_git.ExistingPRPushCode.PUSH_FAILED, "timed out")
+        real_push(self, destination, credential=credential, candidate_oid=candidate_oid)
+
+    monkeypatch.setattr(safe_git.ControllerGitPublication, "push_existing_pr", push)
+    assert await case.drain() == "publishing"
+    if evidence == "closed":
+        real = case.provider.live_pr
+        case.provider.live_pr = lambda repo, number: {**real(repo, number), "state": "closed"}
+        outcome = await case.drain()
+        assert outcome == "refused:pr_closed"  # Readmitted at once; the next generation settles it.
+        assert case.row()["charged"] == 0 and len(sends) == 1
+        return
+    moved = _collaborator_push(case)
+
+    def rebuild(work, prepared):
+        (work / "app.py").write_text("value = 7\n")
+        _sh(work, "commit", "-qam", "Second generation's repair")
+        return True
+
+    case.builder.hook = rebuild
+    assert await case.drain() == "parked_ci"  # Readmitted at once, then built on the moved head.
+    row = case.row()
+    assert (row["charged"], row["launch_generation"]) == (0, 2)
+    assert moved in _parents(case, case.provider.head())
+    assert subprocess.run(["git", "-C", str(case.origin), "merge-base", "--is-ancestor", sends[0],
+                           case.provider.head()], capture_output=True).returncode != 0  # Never landed.
 
 
 @pytest.mark.parametrize(("status", "verdict"), [

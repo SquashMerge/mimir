@@ -277,6 +277,9 @@ def _record(kind: str, owner_id: str, phase: str, **values: Any) -> dict[str, An
         "order": None, "attachments": [], "ready_sequence": None, "slot": False,
         "controller_identity": None, "launch_generation": 0, "cas": None,
         "result": None, "ci": None, "comment": None, "head_repo": None, "head_ref": None,
+        # The repair's own failures (red CI on its candidate, a refused update):
+        # the retry budget. ``launch_generation`` is only the fence.
+        "charged": 0,
         **values,
     }
 
@@ -358,6 +361,7 @@ def _validate_ledger(state: Any) -> None:
                 or not isinstance(row["owner_id"], str) or not row["owner_id"]
                 or type(row["slot"]) is not bool or not isinstance(row["attachments"], list)
                 or type(row["launch_generation"]) is not int or row["launch_generation"] < 0
+                or type(row["charged"]) is not int or row["charged"] < 0
                 or row["slot"] != (row["owner_kind"] == "pr" and row["phase"] in {"running", "publishing"})
                 or (row["owner_kind"] == "pr") != isinstance(row["order"], dict)
                 or (row["phase"] == "queued") != (row["ready_sequence"] is not None)):
@@ -1004,9 +1008,14 @@ def retire_pending_pr_delivery(
 
 def update_pr_owner(
     home: Path, repository: str, number: int, *, owner_id: str, generation: int,
-    phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", **updates: Any,
+    phase: str, covered: tuple[str, ...] = (), disposition: str = "consumed", charge: bool = False,
+    **updates: Any,
 ) -> None:
-    """Checkpoint one exact protected generation, park it, or settle and transfer."""
+    """Checkpoint one exact protected generation, park it, or settle and transfer.
+
+    ``charge`` spends one unit of the retry budget: only for the repair's own
+    failures, never for a provider outage or other system failure.
+    """
     # Any non-terminal owner may return to the shared FIFO (readmission after
     # missing proof, a recovered crash or red CI); the next arm bumps the
     # generation, so a stale process cannot keep acting on the old one.
@@ -1029,6 +1038,8 @@ def update_pr_owner(
             raise PRControlError("cannot park without a protected CI checkpoint")
         freed = row["slot"] and phase in {"parked_ci", "terminal"}
         row.update(updates, phase=phase, slot=phase in {"running", "publishing"})
+        if charge:
+            row["charged"] += 1
         if phase == "queued":
             row["ready_sequence"] = _next_sequence(state)
         if phase == "terminal":

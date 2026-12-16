@@ -26,10 +26,19 @@ Every step that grants an effect is proof-or-defer:
   everything its report needs. The live base check is the last step before
   the send; a refusal there withdraws the unsent record;
 * a send that was acknowledged is finished from that record. One whose
-  outcome is unknown stays ``publishing`` until the authoritative branch tip
-  resolves it. Neither is ever readmitted to rebuild or resend. A PR read of
-  the old head may lag and proves nothing; only the branch tip, after the
-  send has settled, proves that nothing landed;
+  outcome is unknown stays ``publishing`` and is observed again each cycle.
+  Only positive evidence causes a transition:
+  - a landing, recognized from the record, finishes it;
+  - a closed PR, or a branch that moved off the conditional head without our
+    effect, proves it can never land;
+  - a branch still at the old head after the send has settled is resent in
+    place with the same compare-and-swap (the same candidate and lease, or the
+    same ``expected_head_sha``). It cannot apply twice and is never rebuilt.
+  An inconclusive read (unavailable, lagging, unproven) never causes a
+  transition;
+* the retry budget counts only the repair's own failures (red CI on its
+  candidate, a refused update). A provider outage or other system failure is
+  retried next cycle on a new fencing generation, never charged;
 * hosted CI is a separate generation for the exact published SHA, observed by
   the same proof gate as triage, and trusted only with a recorded attestation.
 
@@ -77,6 +86,10 @@ _COMMENT_MARKER = "<!-- worklink-pr-remediation {owner} {sha} -->"
 
 class PRPublishDeferred(RuntimeError):
     """Proof is missing; nothing was settled and the owner may be retried."""
+
+
+class _EffectRefused(PRPublishDeferred):
+    """The provider refused this repair's own effect: retried, and charged to the budget."""
 
 
 class PRPublishRefused(RuntimeError):
@@ -270,10 +283,12 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     A recorded send (a push or an update-branch) is resolved by ``_resolve_send``:
     - one that landed is finished from its protected record: one report with
       its evidence, the published head recorded, then CI;
-    - one proven not to have landed readmits;
-    - anything unresolved (or a report that cannot be confirmed yet) stays
-      ``publishing`` for later.
-    A running owner never sent anything and readmits.
+    - one proven not to have landed readmits, without charging the budget;
+    - one still unseen after its settle window is resent with the same
+      compare-and-swap (``_resend``);
+    - anything inconclusive (or a report that cannot be confirmed yet) stays
+      ``publishing`` and is observed again next cycle.
+    A running owner never sent anything and readmits, without charge.
     """
     recovered = []
     for key, row in read_pr_ledger(runtime.home)["prs"].items():
@@ -288,25 +303,35 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                     order = order_from_ledger(row["order"])
                     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
                     outcome, cas = _resolve_send(gen, cas)
+                    if outcome == "resend":
+                        outcome, cas = _resend(gen, cas)
                     if outcome == "landed":
                         _finalize_publication(gen, cas)
                     elif outcome == "not_landed":
                         _readmit(runtime, key, row)
+                    elif outcome == "refused":
+                        _readmit(runtime, key, row, charge=True)
                     else:
                         continue
                 else:
                     _readmit(runtime, key, row)
+            except PRPublishRefused as exc:
+                _settle(gen, "stale", code=exc.code, message=str(exc))
             except (PRControlError, PRPublishDeferred):
                 continue
             recovered.append(key)
     return recovered
 
 
-def _readmit(runtime: PRPublishRuntime, key: str, row: dict) -> None:
-    """Return an owner to the shared FIFO; the next arm takes a new generation."""
+def _readmit(runtime: PRPublishRuntime, key: str, row: dict, *, charge: bool = False) -> None:
+    """Return an owner to the shared FIFO; the next arm takes a new (fencing) generation.
+
+    Only the repair's own failure spends the retry budget (``charge``); a
+    provider outage or other system failure is simply retried on a later cycle.
+    """
     repo, number = _key_parts(key)
     update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
-                    generation=row["launch_generation"], phase="queued")
+                    generation=row["launch_generation"], phase="queued", charge=charge)
 
 
 def arm_next_pr(runtime: PRPublishRuntime, *, claims: Any, cap: int,
@@ -545,7 +570,7 @@ async def _update_branch(gen: _Generation, trusted_head: str) -> dict[str, Any]:
     if observed is None or observed == head:
         if accepted is False:
             _record_stage(gen, cas, "rejected")
-            raise PRPublishDeferred("the provider refused the branch update")
+            raise _EffectRefused("the provider refused the branch update")
         raise _SendPending("the branch update is not observed yet")
     try:
         published = _verified_update(gen, head, observed)
@@ -891,14 +916,21 @@ def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
 
 
 def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Resolve a recorded send from the provider: ``landed``, ``not_landed`` or ``pending``.
+    """Resolve a recorded send: ``landed``, ``not_landed``, ``resend`` or ``pending``.
 
-    Acknowledged sends landed; withdrawn and rejected ones never sent or never
-    landed. For a send whose outcome is unknown (still ``sending``, or a record
-    without a stage), the candidate or our verified update on the PR or its
-    branch proves landing. Only the authoritative branch tip, read after the
-    send has settled, proves that nothing landed. A PR read of the old head may
-    lag and proves nothing.
+    Only positive evidence causes a transition:
+    - landed: the record was acknowledged, or the candidate (or our verified
+      update) is on the PR or its branch, or a later head fetched exactly
+      contains it. A late landing of an earlier send is recognized here, from
+      the protected record, never as a foreign move;
+    - not landed: the send was withdrawn or refused, the PR is closed, or the
+      branch moved off the expected head without our effect. Every send is
+      conditional on that exact head, so it can no longer land;
+    - resend: the branch is still at the expected head after the send has had
+      ``SEND_SETTLE_SECONDS`` to land. A resend repeats the same
+      compare-and-swap (see ``_resend``), so it cannot apply twice.
+    Anything inconclusive (an unavailable read, a lagging PR read, a head that
+    cannot be fetched or proven yet) stays pending for the next cycle.
     """
     stage = cas.get("stage", "sending")
     if stage == "acknowledged":
@@ -912,26 +944,91 @@ def _resolve_send(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str,
     expected = cas["expected"]
     moved = [head for head in dict.fromkeys((tip, pr_head)) if head not in (None, expected)]
     if cas.get("kind") == "update_branch":
+        verdicts = []
         for head in moved:
             try:
                 return "landed", _record_stage(gen, cas, "acknowledged",
                                                published=_verified_update(gen, expected, head))
             except PRPublishRefused:
-                continue  # Not this owner's update.
+                verdicts.append(False)  # Not this owner's update.
             except PRPublishDeferred:
-                return "pending", cas
+                verdicts.append(None)
     else:
         candidate = cas["candidate"]
         verdicts = [head == candidate or _contains(gen, head, candidate) for head in moved]
         if True in verdicts:
             return "landed", _record_stage(gen, cas, "acknowledged")
-        if None in verdicts:
-            return "pending", cas
-    # Here the branch tip, if read, is the old head or a head proven not to
-    # carry this send. Only once the send has settled is that proof.
-    if tip is not None and runtime.clock() - cas.get("sent_at", 0) >= SEND_SETTLE_SECONDS:
+    if isinstance(live, dict) and live.get("state") == "closed":
         return "not_landed", _record_stage(gen, cas, "not_landed")
+    if tip is None or None in verdicts:
+        return "pending", cas  # Inconclusive: look again next cycle.
+    if tip != expected:
+        # The branch moved off the expected head without our effect; the
+        # conditional send can never land now.
+        return "not_landed", _record_stage(gen, cas, "not_landed")
+    if runtime.clock() - cas.get("sent_at", 0) >= SEND_SETTLE_SECONDS:
+        return "resend", cas
     return "pending", cas
+
+
+def _resend(gen: _Generation, cas: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Repeat an unseen send with exactly the same compare-and-swap; never rebuild.
+
+    A push re-sends the recorded candidate with the same lease
+    (``--force-with-lease=<ref>:<expected>``). An update-branch call is pinned
+    to the same ``expected_head_sha``. If the original landed late, the head is
+    no longer ``expected`` and the resend is refused; the next observation then
+    sees our landing. A resend therefore has no effect the original send could
+    not have had: it needs no new base check, and it cannot apply twice.
+    The record is updated before the call, so a crash leaves it resolvable.
+    """
+    from .checkout import create_pr_gate_checkout
+    from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
+
+    runtime = gen.runtime
+
+    def resending() -> dict[str, Any]:
+        # Durable before the call: a fresh settle window, the count of resends.
+        return _record_stage(gen, cas, "sending", sent_at=int(runtime.clock()), resends=cas.get("resends", 0) + 1)
+
+    if cas.get("kind") == "update_branch":
+        cas = resending()
+        if runtime.provider.update_branch(gen.repo, gen.number, cas["expected"]) is False and (
+            _head_tip(runtime, gen.order) == cas["expected"]
+        ):
+            # Refused while the head is still the expected one: the effect is refused.
+            return "refused", _record_stage(gen, cas, "rejected")
+        return "pending", cas
+    live = _live(gen)
+    target = runtime.provider.push_target(gen.order, live, cas["expected"])
+    if target is None:
+        return "pending", cas
+    destination, credential = target
+    if destination.head_ref != gen.order.head_ref or destination.expected_oid != cas["expected"]:
+        raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
+    candidate = _resolve(gen.mirror, cas["candidate"])
+    tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
+    checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
+                                       gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
+    try:
+        fd = checkout.open()
+        try:
+            publication = ControllerGitPublication.capture(fd, gen.mirror, checkout.branch, runtime.metadata_root)
+        finally:
+            os.close(fd)
+        with publication:
+            cas = resending()
+            try:
+                publication.push_existing_pr(destination, credential=credential, candidate_oid=candidate)
+            except ExistingPRPushRefusal as exc:
+                if exc.code in {ExistingPRPushCode.DESTINATION_NOT_AUTHORIZED,
+                                ExistingPRPushCode.UNVERIFIABLE_LINEAGE}:
+                    _record_stage(gen, cas, "rejected")
+                    raise PRPublishRefused(exc.code.value, str(exc)) from exc
+                return "pending", cas  # A lease refusal or an unknown outcome: observe next cycle.
+    finally:
+        checkout.retire()
+    return "landed", _record_stage(gen, cas, "acknowledged")
 
 
 async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
@@ -939,7 +1036,8 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
     order = order_from_ledger(row["order"])
     gen = _Generation(runtime, key, row, order, ensure_mirror(runtime, order))
     try:
-        if gen.generation > MAX_GENERATIONS:
+        # The budget counts only the repair's own failures; the generation is a fence.
+        if row["charged"] >= MAX_GENERATIONS:
             raise PRPublishRefused("generations_exhausted", "the bounded remediation generations are exhausted")
         # The last head this owner may build on: the reviewed head, or its own
         # previously published head (recorded only after the provider showed it).
@@ -1002,9 +1100,11 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
     except PRPublishRefused as exc:
         _settle(gen, "stale", code=exc.code, message=str(exc))
         return f"refused:{exc.code}"
-    except PRPublishDeferred:
+    except PRPublishDeferred as exc:
+        # A system failure (an unavailable or unproven read, a provider error)
+        # retries next cycle without spending the budget; a refused effect does.
         with contextlib.suppress(PRControlError):
-            _readmit(runtime, key, row)
+            _readmit(runtime, key, row, charge=isinstance(exc, _EffectRefused))
         return "deferred"
 
 
@@ -1043,12 +1143,24 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     sha = row["ci"]["head"]
     gen = _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug))
     live = runtime.provider.live_pr(repo, number)
-    if not isinstance(live, dict) or live.get("state") != "open" or (
-        # A PR read trailing the parked SHA while its branch is at it is a lag, not a move.
-        live.get("head_oid") != sha and _head_tip(runtime, order) != sha
-    ):
-        _readmit_parked(runtime, key, row)
+    if isinstance(live, dict) and live.get("state") == "closed":
+        _readmit_parked(runtime, key, row)  # Confirmed: the next generation settles the closed PR.
         return "readmitted"
+    current = isinstance(live, dict) and live.get("state") == "open" and live.get("head_oid") == sha
+    if not current:
+        # A PR read trailing the parked SHA while its branch is at it is a lag, not a move.
+        tip = _head_tip(runtime, order)
+        if tip not in (None, sha):
+            _readmit_parked(runtime, key, row)  # Confirmed: the branch moved off the parked SHA.
+            return "readmitted"
+        current = tip == sha
+    if not current:
+        # Inconclusive (no PR read, or a stale one with no branch read): stay
+        # parked and look again next cycle; only the park deadline ends it.
+        if row["ci"]["deadline"] <= runtime.clock():
+            _readmit_parked(runtime, key, row)
+            return "readmitted"
+        return "deferred"
     attested = runtime.provider.handoff_attested(order, sha)
     required = runtime.provider.required_checks(repo, order.base_ref.removeprefix("refs/heads/"))
     try:
@@ -1060,7 +1172,7 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     # unproven generation or a required check that has not reported waits,
     # bounded by the park deadline.
     if attested is True and generation is not None and generation.failed:
-        _readmit_parked(runtime, key, row)
+        _readmit_parked(runtime, key, row, charge=True)  # The repair's own failure: charged.
         return "readmitted"
     if attested is True and required is not None and generation is not None and generation.green and required <= names:
         with contextlib.suppress(PRPublishDeferred):
@@ -1073,14 +1185,15 @@ def _observe_one(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> st
     return "deferred"
 
 
-def _readmit_parked(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> None:
+def _readmit_parked(runtime: PRPublishRuntime, key: str, row: dict[str, Any], *, charge: bool = False) -> None:
+    """Readmit a parked owner; only a charged failure can exhaust the retry budget."""
     repo, number = _key_parts(key)
     try:
-        if row["launch_generation"] >= MAX_GENERATIONS:
-            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
+        if charge and row["charged"] + 1 >= MAX_GENERATIONS:
+            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=True,
                             generation=row["launch_generation"], phase="terminal", disposition="stale")
         else:
-            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"],
+            update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], charge=charge,
                             generation=row["launch_generation"], phase="queued")
     except PRControlError:
         pass

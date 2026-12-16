@@ -1241,9 +1241,15 @@ A moved base re-derives. Both paths re-check the live base tip immediately befor
 Afterwards:
 - An acknowledged push, or an update proven on the PR, is `acknowledged`. The controller posts one idempotent report, records the published head with its evidence, and parks CI. It needs no PR read.
 - A definitive refusal (the lease, or the provider) is `rejected`, and the owner may be readmitted.
-- An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`. Orphan recovery resolves it later. It has landed when the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Only the authoritative branch tip (Git refs, not the PR's possibly lagging head), read at least `SEND_SETTLE_SECONDS` after the send, proves that nothing landed. A PR read of the old head never does.
+- An unknown outcome, a crash, or an update not yet observed or proven stays `publishing`, and orphan recovery observes it again each cycle. Only positive evidence causes a transition:
+  - **Landed:** the candidate, or our verified update, is on the PR or its branch, or is contained in a later head that was fetched exactly. Recognized from the protected record, never as a foreign move.
+  - **Cannot land:** the PR is closed, or the authoritative branch tip (Git refs, not the PR's possibly lagging head) moved off the conditional head without our effect. The owner is readmitted.
+  - **Still at the old head after `SEND_SETTLE_SECONDS`:** the send is resent in place with the same compare-and-swap: the same recorded candidate and lease, or the same `expected_head_sha`. If the original landed late, the resend is refused, and the next observation sees the landing. Nothing applies twice, nothing is rebuilt, and no new generation starts.
+- An unavailable or lagging read never causes a transition.
 
-A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move.
+A lagging PR read that trails the owner's own published head is corrected by the branch tip at generation start and in parked-CI observation. It is never taken as a rewritten head or a move. A parked owner whose reads are unavailable stays parked until the next cycle or the 6-hour park deadline.
+
+**Retry budget.** The bounded generations count only the repair's own failures: red CI on its candidate, or a provider refusal of its update. A provider outage, an unreadable PR, base or tip, CI that never reports, or a crash retries on a later poller cycle. That retry takes a new fencing generation but is never charged, so outages cannot exhaust an owner.
 
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
