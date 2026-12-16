@@ -2140,6 +2140,25 @@ def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Pa
     assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 
+def test_large_job_ages_out_a_dead_higher_slot_holder(tmp_path: Path) -> None:
+    """A 2-slot large job waiting for slot 3 must still break a dead holder there.
+
+    The slot-3 holder cannot use the immediate dead-owner path (a held slot, from
+    an older record without a pid namespace), so only the heartbeat window can free
+    it. The waiter must keep one probe per slot across polls; a fresh probe every
+    round would see the slot for the first time forever (mimirbot review of #479).
+    """
+    slot3 = _slot(tmp_path, "lease3")
+    slot3.mkdir()
+    (slot3 / "owner").write_text(json.dumps({"tier": "medium", "role": "slot3"}))
+    (slot3 / "heartbeat").write_text("1\n")  # never advances: its helper is gone
+    ran = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(ran), MIMIR_HEAVY_TIER="large",
+                  MIMIR_HEAVY_STALE_SECONDS="1", MIMIR_HEAVY_LOCK_TIMEOUT="15")
+    assert result.returncode == 0, result
+    assert ran.exists() and not slot3.exists()
+
+
 def test_medium_never_takes_a_higher_slot_beside_a_large_job(tmp_path: Path, start) -> None:
     large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")  # 2 slots
     _wait(large_in.exists)
