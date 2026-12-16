@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -151,26 +152,166 @@ def test_release_publication_refuses_active_or_unknown_claim(tmp_path, release, 
 
 
 @pytest.mark.parametrize("failure", ["event", "comment", "write"])
-def test_release_publication_requires_audit_and_durable_record(tmp_path, monkeypatch, release, failure):
+def test_release_publication_requires_audit_and_durable_record(tmp_path, monkeypatch, capsys, release, failure):
+    """The audit precedes the ledger commit, and the ledger commit is the release (#2379 D5).
+
+    A failed audit refuses with nothing committed. A failed write of the
+    derived release marker after the commit is a warning on a successful
+    release: readers already honor the ledger, and a retry writes the marker.
+    """
     import mimir._atomic as atomic
     import mimir_cultivate.commands as commands
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
-    invoke, evidence, _, _, controls = release
+    invoke, evidence, _, calls, controls = release
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": "completed", "pr_url": PR_URL}))
+    claims = ChainlinkClaims(agent_id="test", home_path=tmp_path)
+    assert claims.review_ready_evidence(441) is not None
+    marker = publication_release_path(tmp_path, evidence)
 
     def fail(*args, **kwargs):
         raise OSError("audit unavailable")
 
-    if failure == "event":
-        monkeypatch.setattr(commands, "log_durable_event_sync", fail)
-    elif failure == "comment":
-        controls["comment_error"] = True
-    else:
-        monkeypatch.setattr(atomic, "atomic_write_json", fail)
-    assert invoke() == 1
-    assert not publication_release_path(tmp_path, evidence).exists()
+    with monkeypatch.context() as patch:
+        if failure == "event":
+            patch.setattr(commands, "log_durable_event_sync", fail)
+        elif failure == "comment":
+            controls["comment_error"] = True
+        else:
+            patch.setattr(atomic, "atomic_write_json", fail)
+        code = invoke()
+    released = read_pr_ledger(tmp_path)["publication_releases"]
+    if failure != "write":
+        assert code == 1
+        assert "release-publication refused" in capsys.readouterr().err
+        assert released == {} and not marker.exists()
+        assert claims.review_ready_evidence(441) is not None
+        with pytest.raises(WorklinkError, match="publication already recorded"):
+            with _leaf_publication(tmp_path, 441, 2):
+                pass
+        return
+    assert code == 0
+    output = capsys.readouterr()
+    assert "worklink #441 attempt 1: publication released" in output.out
+    assert f"release-publication warning: release marker {marker} was not written" in output.err
+    assert "rerun the same command" in output.err
+    # The ledger committed and finished the release; only the marker is missing.
+    assert released["441/1"]["pr_url"] == PR_URL and released["441/1"]["retired"] is True
+    assert not marker.exists()
+    assert claims.review_ready_evidence(441) is None
+    with _leaf_publication(tmp_path, 441, 2):
+        pass
+    # A retry completes the derived marker from the committed record, idempotently.
+    assert invoke() == 0
+    assert "warning" not in capsys.readouterr().err
+    record = json.loads(marker.read_text())
+    assert record == {key: released["441/1"][key]
+                      for key in ("issue_id", "attempt", "pr_url", "reason", "released_at")}
+    assert invoke() == 0
+    assert json.loads(marker.read_text()) == record
+    # The marker is derived: a retry restores it from the committed record.
+    marker.write_text(json.dumps({**record, "pr_url": "https://github.com/example/project/pull/999"}))
+    assert invoke() == 0
+    assert json.loads(marker.read_text()) == record
+    assert len([c for c in calls if c[:3] == ["chainlink", "issue", "comment"]]) == 1
+
+
+def test_release_readers_follow_the_ledger_not_the_marker(tmp_path, release):
+    """The derived marker is neither required nor sufficient for a release (#2379 D5)."""
+    from mimir_cultivate.worklink.publication_release import publication_is_released
+
+    invoke, evidence, _, _, _ = release
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": "completed", "pr_url": PR_URL}))
+    claims = ChainlinkClaims(agent_id="test", home_path=tmp_path)
+    marker = publication_release_path(tmp_path, evidence)
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"issue_id": 441, "attempt": 1, "pr_url": PR_URL, "reason": "unaudited",
+                                  "released_at": "2026-12-15T00:00:00+00:00"}))
+    assert not publication_is_released(tmp_path, evidence, PR_URL)
+    assert claims.review_ready_evidence(441) is not None
     with pytest.raises(WorklinkError, match="publication already recorded"):
         with _leaf_publication(tmp_path, 441, 2):
             pass
+    marker.unlink()
+    assert invoke() == 0
+    marker.unlink()
+    assert publication_is_released(tmp_path, evidence, PR_URL)
+    assert not publication_is_released(tmp_path, evidence, "https://github.com/example/project/pull/215")
+    assert not publication_is_released(tmp_path, evidence.with_name("441-2.json"), PR_URL)
+    assert claims.review_ready_evidence(441) is None
+    with _leaf_publication(tmp_path, 441, 2):
+        pass
+    # An unreadable ledger is not evidence of a release.
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    (ownership.pr_control_directory(tmp_path) / ownership.LEDGER).write_text("{")
+    assert not publication_is_released(tmp_path, evidence, PR_URL)
+    assert claims.review_ready_evidence(441) is not None
+
+
+def test_committed_ledger_read_verifies_the_held_lock(tmp_path, release):
+    """Reading through the held lock still refuses a lock file replaced underneath it."""
+    from mimir_cultivate.worklink import pr_ownership as ownership
+    from mimir_cultivate.worklink.publication_release import publication_is_released
+
+    invoke, evidence, _, _, _ = release
+    assert invoke() == 0
+    with ownership.protected_pr_lock(tmp_path) as files:
+        assert publication_is_released(tmp_path, evidence, PR_URL)
+        lock = files.directory / ownership._LOCK
+        lock.unlink()
+        lock.write_text("")
+        assert not publication_is_released(tmp_path, evidence, PR_URL)
+
+
+def test_committed_release_is_read_under_the_held_ledger_lock(tmp_path, release):
+    """Ordinary admission runs the tracker claim, and with it this reader, under the ledger lock.
+
+    The reader must use the lock its own context holds rather than wait on it,
+    and only for the same ledger. A child process bounds a self-deadlock.
+    """
+    from tests.timing import SUBPROCESS_HANG_GUARD_SECONDS
+
+    invoke, evidence, _, _, _ = release
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": "completed", "pr_url": PR_URL}))
+    assert invoke() == 0
+    publication_release_path(tmp_path, evidence).unlink()
+    other = tmp_path / "other-home"
+    other.mkdir()
+    script = "\n".join([
+        "import sys",
+        "from pathlib import Path",
+        "from mimir_cultivate.worklink.claims import ChainlinkClaims",
+        "from mimir_cultivate.worklink.pr_ownership import protected_pr_lock",
+        "home, other = Path(sys.argv[1]), Path(sys.argv[2])",
+        "claims = ChainlinkClaims(agent_id='test', home_path=home)",
+        "with protected_pr_lock(home):",
+        "    print(claims.review_ready_evidence(441))",
+        "with protected_pr_lock(other):",
+        "    print(claims.review_ready_evidence(441))",
+    ])
+    child = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(other)],
+                           capture_output=True, text=True, timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split() == ["None", "None"]
+
+
+@pytest.mark.usefixtures("authorized_fake_backend_gate")
+def test_marker_write_failure_next_attempt_publishes_once(tmp_path, monkeypatch, release):
+    """With the marker missing, admission and the publication fence both honor the ledger."""
+    import mimir._atomic as atomic
+
+    invoke, evidence, _, _, _ = release
+    evidence.write_text(json.dumps({"issue": 441, "attempt": 1, "status": "completed", "pr_url": PR_URL}))
+
+    def fail(*args, **kwargs):
+        raise OSError("marker storage unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(atomic, "atomic_write_json", fail)
+        assert invoke() == 0
+    assert not publication_release_path(tmp_path, evidence).exists()
+    _assert_next_attempt_publishes_once(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("payload", [

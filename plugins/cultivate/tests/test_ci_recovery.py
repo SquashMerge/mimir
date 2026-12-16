@@ -1331,7 +1331,7 @@ async def test_operator_ci_release_is_not_reparked(recovery_rig, operator_ci_rel
 
     await ci_recovery.resume_for_home(home)
     assert not checkpoint.exists()
-    # Even if legacy discovery sees an old starvation label, the marker wins.
+    # Even if legacy discovery sees an old starvation label, the committed release wins.
     forge.labels.add("worklink:ci-runner-starved")
     claims = ChainlinkClaims(agent_id=claim.agent_id, home_path=home, runner=forge)
     monkeypatch.setattr(claims, "_list_issue_ids", lambda label: [claim.issue_id])

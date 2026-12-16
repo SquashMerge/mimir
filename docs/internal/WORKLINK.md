@@ -1653,6 +1653,13 @@ Operator reconciliation (manual; no automatic stale-intent deletion):
    `mimir worklink release-publication <issue> --attempt <n> --reason "<why>"`
    (without `--no-pr`), which verifies the exact closed, unmerged PR before it
    commits the release. Do not release an open or merged PR to force a retry.
+   The release's record in the protected ledger is its commit point, and every
+   reader (claim admission's review-ready check, the publication fence, CI
+   recovery) honors that record. The
+   `<MIMIR_HOME>/state/worklink/publication-releases/<issue>-<attempt>.json`
+   marker is derived from it: once the ledger commits, the command reports
+   success, and a failed marker write or interrupted cleanup is printed as a
+   warning that rerunning the same command completes.
 
 Current slice-1 recovery is manual:
 

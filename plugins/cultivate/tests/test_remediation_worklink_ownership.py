@@ -960,7 +960,9 @@ def test_pr_remediation_incomplete_protected_release_refuses_admission(tmp_path)
 
 
 @pytest.mark.parametrize("effect", ["exact", "mismatch", "merged", "ambiguous", "bound"])
-def test_pr_remediation_operator_settles_only_exact_pending_closed_pr(tmp_path, monkeypatch, protected_leaf, effect):
+def test_pr_remediation_operator_settles_only_exact_pending_closed_pr(
+    tmp_path, monkeypatch, capsys, protected_leaf, effect,
+):
     from mimir_cultivate import commands
     from mimir_cultivate.worklink import autonomy, control, orchestrator
 
@@ -1011,7 +1013,11 @@ def test_pr_remediation_operator_settles_only_exact_pending_closed_pr(tmp_path, 
             return original_unlink(path, *args_, **kwargs)
 
         patch.setattr(Path, "unlink", interrupt)
-        assert commands._release_publication(args) == 1
+        # The ledger commit is the release's commit point (#2379 D5): cleanup
+        # interrupted after it is reported, not a refusal of the release.
+        assert commands._release_publication(args) == 0
+    assert "release-publication warning: the protected ledger holds the release, but its cleanup is incomplete" \
+        in capsys.readouterr().err
     assert marker.exists() and run_state_path(tmp_path, 2050).exists()
     ledger = ownership.read_pr_ledger(tmp_path)
     assert ledger["publication_releases"]["2050/1"]["pending_open"]

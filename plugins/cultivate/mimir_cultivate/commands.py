@@ -7,7 +7,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from subprocess import SubprocessError
 import sys
+from typing import Callable
 
 from mimir.event_logger import log_durable_event_sync
 from .worklink.control import (
@@ -867,7 +869,6 @@ def _release_publication(args: argparse.Namespace) -> int:
     from contextlib import ExitStack
     from dataclasses import replace
     from datetime import UTC, datetime
-    from subprocess import SubprocessError
 
     from mimir.event_logger import init_logger
     from .worklink.autonomy import _locked_tracker_claims, chainlink_bin
@@ -914,16 +915,19 @@ def _release_publication(args: argparse.Namespace) -> int:
             if prior is not None:
                 if prior["from_ci_wait"] != args.from_ci_wait or prior["reason"] != args.reason.strip():
                     raise ValueError("retry must match the committed operator release")
-                if prior["checkpoint_payload"] is not None:
-                    _, claim, _ = _parse_checkpoint(checkpoint, prior["checkpoint_payload"], authority_home=home)
-                    claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
-                elif prior["pending_open"] is not None:
-                    locks.enter_context(leaf_provider_open_lock(home, args.issue_id))
-                    [claim] = claim_records_from_comments([prior["pending_open"]["recovery"]["claim"]])
-                    claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
-                complete_operator_release(home, prior, claims)
-                print(f"worklink #{args.issue_id} attempt {args.attempt}: publication released")
-                return 0
+
+                def finish_prior() -> str | None:
+                    claims = None
+                    if prior["checkpoint_payload"] is not None:
+                        _, claim, _ = _parse_checkpoint(checkpoint, prior["checkpoint_payload"], authority_home=home)
+                        claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+                    elif prior["pending_open"] is not None:
+                        locks.enter_context(leaf_provider_open_lock(home, args.issue_id))
+                        [claim] = claim_records_from_comments([prior["pending_open"]["recovery"]["claim"]])
+                        claims = ChainlinkClaims(chainlink_bin=binary, agent_id=claim.agent_id, runner=run, home_path=home)
+                    return complete_operator_release(home, prior, claims)
+
+                return _report_committed_release(args, finish_prior)
             if pending is not None:
                 if (args.from_ci_wait or pending.get("recovery") is None or pending.get("not_started")
                         or pending.get("open_stage") in {"prepared", "not_started"}):
@@ -998,11 +1002,35 @@ def _release_publication(args: argparse.Namespace) -> int:
                     ])
                     if comment.returncode != 0:
                         raise RuntimeError("Chainlink release comment failed")
-            complete_operator_release(home, ledger["publication_releases"][owner], claims)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, SubprocessError) as exc:
+            # The ledger commit above is the release's commit point: from here
+            # the command reports success, warning about unfinished cleanup.
+            committed = ledger["publication_releases"][owner]
+            return _report_committed_release(args, lambda: complete_operator_release(home, committed, claims))
+    except _RELEASE_REFUSALS as exc:
         print(f"release-publication refused: {exc}", file=sys.stderr)
         return 1
+
+
+_RELEASE_REFUSALS = (OSError, RuntimeError, ValueError, TypeError, KeyError, SubprocessError)
+
+
+def _report_committed_release(args: argparse.Namespace, finish: Callable[[], str | None]) -> int:
+    """Report a release the protected ledger has committed, finishing its derived cleanup.
+
+    Cleanup (the release marker, retired checkpoints, pointers and markers) is
+    derived from the committed record, so its failure is a warning, not a
+    refusal: rerunning the same command completes it idempotently.
+    """
+    try:
+        warning = finish()
+    except _RELEASE_REFUSALS as exc:
+        warning = (
+            f"the protected ledger holds the release, but its cleanup is incomplete ({exc}); "
+            "rerun the same command to complete it"
+        )
     print(f"worklink #{args.issue_id} attempt {args.attempt}: publication released")
+    if warning is not None:
+        print(f"release-publication warning: {warning}", file=sys.stderr)
     return 0
 
 

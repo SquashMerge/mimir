@@ -302,18 +302,24 @@ def block_ci_redispatch(claims: ChainlinkClaims, issue_id: int) -> None:
         raise RuntimeError("CI continuation labels were not retired")
 
 
-def complete_operator_release(home: Path, release: dict, claims: ChainlinkClaims | None = None) -> None:
-    """Replay cleanup of a committed release while holding the issue resource lock."""
+def complete_operator_release(home: Path, release: dict, claims: ChainlinkClaims | None = None) -> str | None:
+    """Replay cleanup of a committed release while holding the issue resource lock.
+
+    The ledger's release record is the commit point, so the derived release
+    marker never gates the rest of the cleanup: a failed marker write comes
+    back as a warning, and a later call, even on a retired release, rewrites
+    the marker. Returns that warning, if any.
+    """
     from .autonomy import _locked_tracker_claims
     from .pr_ownership import pr_ledger_transaction, retire_leaf_open_marker
-    from .publication_release import activate_publication_release
+    from .publication_release import derive_publication_release_marker
     from .run_state import load_run_state, process_is_alive, run_state_path
 
-    if release["retired"]:
-        return
     issue, attempt = release["issue_id"], release["attempt"]
     evidence_path = home / "state/worklink/evidence" / f"{issue}-{attempt}.json"
     record = {key: release[key] for key in ("issue_id", "attempt", "pr_url", "reason", "released_at")}
+    if release["retired"]:
+        return derive_publication_release_marker(home, evidence_path, record)
     payload = release["checkpoint_payload"]
     if payload is not None:
         assert claims is not None
@@ -326,12 +332,12 @@ def complete_operator_release(home: Path, release: dict, claims: ChainlinkClaims
             if retained is not None and retained != state:
                 raise ValueError("released CI checkpoint no longer matches retained worker state")
             block_ci_redispatch(claims, issue)
-            activate_publication_release(home, evidence_path, record)
+            warning = derive_publication_release_marker(home, evidence_path, record)
             run_state_path(home, issue).unlink(missing_ok=True)
             try:
                 path.unlink(missing_ok=True)
             except OSError:
-                return  # The committed release remains discoverable by the next reaper tick.
+                return warning  # The committed release remains discoverable by the next reaper tick.
     elif release["pending_open"] is not None:
         assert claims is not None
         recovery = release["pending_open"]["recovery"]
@@ -342,16 +348,17 @@ def complete_operator_release(home: Path, release: dict, claims: ChainlinkClaims
             if (not same_ci_claim(latest_ci_claim(claims, issue), claim) or claims._lock_still_held_by(claim)
                     or (retained is not None and (retained != expected or process_is_alive(retained)))):
                 raise ValueError("released leaf open is no longer quiescent")
-            activate_publication_release(home, evidence_path, record)
+            warning = derive_publication_release_marker(home, evidence_path, record)
             retire_leaf_open_marker(home, issue, attempt)
             run_state_path(home, issue).unlink(missing_ok=True)
     else:
-        activate_publication_release(home, evidence_path, record)
+        warning = derive_publication_release_marker(home, evidence_path, record)
     with pr_ledger_transaction(home) as ledger:
         current = ledger["publication_releases"][f"{issue}/{attempt}"]
         if current != release:
             raise ValueError("operator release changed during cleanup")
         current.update(retired=True, checkpoint_payload=None, pending_open=None)
+    return warning
 
 
 def reattach_publication(home: Path, issue_id: int) -> ControllerGitPublication:

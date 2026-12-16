@@ -1042,7 +1042,8 @@ class ChainlinkClaims:
         Archived ``.json.closed-unmerged`` evidence is intentionally excluded by
         the shared finder, so operator-approved re-attempts remain admissible.
         Explicit publication releases likewise retire only the exact attempt/PR
-        association, without editing or archiving its evidence.
+        association, without editing or archiving its evidence; the protected
+        ledger's committed release decides that, never the derived marker.
         """
         effective_home = Path(home_path) if home_path is not None else self.home_path
         if effective_home is None:

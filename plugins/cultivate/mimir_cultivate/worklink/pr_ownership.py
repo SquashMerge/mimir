@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
@@ -156,6 +157,12 @@ def _invalid_constant(_value: str) -> None:
     raise PRControlError("invalid number in PR control state")
 
 
+# The authority lock this context already holds, so a reader reached from
+# inside it (ordinary claim admission runs the tracker claim under the lock)
+# reads the committed state instead of waiting on its own flock.
+_HELD_PR_CONTROL: ContextVar[ProtectedPRFiles | None] = ContextVar("held_pr_control", default=None)
+
+
 @contextmanager
 def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True) -> Iterator[ProtectedPRFiles | None]:
     """Common authority lock; always acquire it before *waiting* on another lock.
@@ -224,7 +231,11 @@ def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True)
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         files = ProtectedPRFiles(directory, fd, lock)
         files._verify()
-        yield files
+        token = _HELD_PR_CONTROL.set(files)
+        try:
+            yield files
+        finally:
+            _HELD_PR_CONTROL.reset(token)
 
 
 def _new_ledger() -> dict[str, Any]:
@@ -406,6 +417,23 @@ def read_pr_ledger(home: Path, *, blocking: bool = True) -> dict[str, Any]:
     """Internal controller snapshot; never return this through a poller/tool."""
     with protected_pr_lock(home, create=False, blocking=blocking) as files:
         return _read_ledger(files)
+
+
+def committed_pr_ledger(home: Path) -> dict[str, Any]:
+    """The committed ledger, read under this context's held authority lock if it holds one.
+
+    Release state is read from here, never from the derived release marker.
+    """
+    held = _HELD_PR_CONTROL.get()
+    if held is not None:
+        try:
+            same = _same_inode(os.stat(pr_control_directory(home)), os.fstat(held._fd))
+        except FileNotFoundError:
+            same = False
+        if same:
+            held._verify()
+            return _read_ledger(held)
+    return read_pr_ledger(home)
 
 
 @contextmanager
