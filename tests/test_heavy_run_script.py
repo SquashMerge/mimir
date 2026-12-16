@@ -1951,3 +1951,144 @@ def test_large_drain_breaks_a_crashed_small_holder(tmp_path: Path, start) -> Non
     assert not crashed.path.exists()
     large_go.touch()
     assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def _owner_pid(directory: Path) -> int:
+    return json.loads((directory / "owner").read_text())["pid"]
+
+
+def _kill_helper(directory: Path) -> None:
+    """SIGKILL the helper that owns a lease or ticket, as a cancelled CI job or OOM would."""
+    pid = _owner_pid(directory)
+    os.kill(pid, signal.SIGKILL)
+
+    def gone() -> bool:  # reaped by its parent shell, not merely a zombie
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    _wait(gone)
+
+
+def test_killed_slot_holder_is_not_reclaimed_while_its_payload_lives(tmp_path: Path, start) -> None:
+    """Helper death alone does not free a held slot (mimirbot review of #478).
+
+    The payload runs in its own session; a SIGKILLed helper skips the cleanup that
+    kills it, so the workload can still be running. A successor must not be admitted
+    beside it on the fast path: held slots keep the ordinary stale window.
+    """
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go), MIMIR_HEAVY_TIER="large")
+    try:
+        _wait(held_in.exists)
+        owner = json.loads((_lease(tmp_path) / "owner").read_text())
+        assert owner["pid_namespace"] and owner["boot_id"]  # would qualify as provably dead
+        _kill_helper(_lease(tmp_path))
+        after = tmp_path / "after"
+        follower = start("touch", str(after), MIMIR_HEAVY_TIER="large",
+                         MIMIR_HEAVY_STALE_SECONDS="600", MIMIR_HEAVY_LOCK_TIMEOUT="3")
+        assert follower.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 124  # queued, never admitted
+        assert not after.exists() and _lease(tmp_path).is_dir()
+        assert not held_go.exists()  # the orphaned payload was still live throughout
+    finally:
+        held_go.touch()  # lets the orphaned payload of the killed helper exit
+        holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+
+
+def test_killed_waiter_at_the_head_of_the_queue_does_not_stall_it(tmp_path: Path, start) -> None:
+    """A waiter killed while queued (e.g. a cancelled CI job) left a ticket that
+    stalled every later job for the full stale window once it reached the head."""
+    held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
+    holder = start(sys.executable, "-c", _marking_payload(held_in, held_go), MIMIR_HEAVY_TIER="large")
+    _wait(held_in.exists)
+    queue = _slot(tmp_path, "queue")
+    killed_marker, next_marker = tmp_path / "killed-ran", tmp_path / "next-ran"
+    killed = start("touch", str(killed_marker), MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="600")
+    _wait(lambda: len(_tickets(queue)) == 1 and (_tickets(queue)[0] / "owner").exists())
+    dead_ticket = _tickets(queue)[0]
+    _kill_helper(dead_ticket)
+    started = time.monotonic()
+    nxt = start("touch", str(next_marker), MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="600")
+    # The next waiter breaks the dead head ticket at once (not after 600 s) and
+    # becomes the head itself, still waiting for the live holder.
+    _wait(lambda: not dead_ticket.exists() and len(_tickets(queue)) == 1)
+    assert time.monotonic() - started < 60
+    assert nxt.poll() is None and not next_marker.exists()
+    held_go.touch()
+    assert holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert nxt.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert next_marker.exists() and not killed_marker.exists()
+    killed.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+
+
+def _exited_pid() -> int:
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+@pytest.mark.parametrize("change, gone", [
+    ({}, True),
+    ({"host": "another-host"}, False),
+    ({"boot_id": "another-boot"}, False),
+    ({"pid_namespace": None}, False),             # older owner records never qualify
+    ({"pid_namespace": "pid:[1]"}, False),        # another container in the same VM
+    ({"pid": "self"}, False),                     # a live owner
+    ({"pid": 1}, False),
+    ({"pid": True}, False),
+    ({"pid": "123"}, False),
+])
+def test_owner_process_gone_only_for_provably_dead_local_owners(change, gone) -> None:
+    import socket
+    module = _helper()
+    owner = {"pid": _exited_pid(), "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+    owner.update(change)
+    if owner["pid"] == "self":
+        owner["pid"] = os.getpid()
+    if change.get("pid_namespace", "") is None:
+        del owner["pid_namespace"]
+    assert module._owner_process_gone(owner) is gone
+
+
+def test_owner_process_gone_treats_a_pid_we_may_not_signal_as_alive(monkeypatch) -> None:
+    import socket
+    module = _helper()
+    owner = {"pid": 4242, "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+
+    def refused(pid, sig):
+        raise PermissionError(errno.EPERM, "another uid")
+    monkeypatch.setattr(module.os, "kill", refused)
+    assert module._owner_process_gone(owner) is False
+
+
+@pytest.mark.parametrize("pid", [2**31, 2**63, 2**64])
+def test_owner_process_gone_treats_an_out_of_range_pid_as_inconclusive(monkeypatch, pid) -> None:
+    """A malformed record's pid outside pid_t makes os.kill raise OverflowError, not
+    OSError. That must not abort the waiter: the ticket stays on the heartbeat path
+    (mimirbot review of #478). The real os.kill is used; the namespace and boot are
+    pinned so the check reaches it on every platform."""
+    import socket
+    module = _helper()
+    monkeypatch.setattr(module, "_pid_namespace", lambda: "pid:[4026531836]")
+    monkeypatch.setattr(module, "_boot_id", lambda: "boot-under-test")
+    owner = {"pid": pid, "host": socket.gethostname(),
+             "boot_id": "boot-under-test", "pid_namespace": "pid:[4026531836]"}
+    assert module._owner_process_gone(owner) is False
+
+
+@pytest.mark.parametrize("pid, gone", [(4242, True), (1, False), (0, False), (-5, False), (True, False)])
+def test_owner_process_gone_never_probes_init_groups_or_bools(monkeypatch, pid, gone) -> None:
+    # Pid 1 is a container's own init; 0 and negative pids address process groups.
+    # Isolate the pid check from what kill() happens to answer on this platform.
+    import socket
+    module = _helper()
+    owner = {"pid": pid, "host": socket.gethostname(),
+             "boot_id": module._boot_id(), "pid_namespace": module._pid_namespace()}
+
+    def absent(target, sig):
+        raise ProcessLookupError(errno.ESRCH, "no such process")
+    monkeypatch.setattr(module.os, "kill", absent)
+    assert module._owner_process_gone(owner) is gone
