@@ -1302,7 +1302,9 @@ async def test_pr_remediation_publish_drains_order_to_verified_publication_and_c
     assert f"--force-with-lease={_HEAD_REF}:{case.reviewed}" in push
     row = case.row()
     assert (row["phase"], row["slot"], row["ci"]["head"]) == ("parked_ci", False, published)
-    assert row["cas"] == {"expected": case.reviewed, "candidate": published, "generation": 1}
+    # The record written before the CAS holds everything its report needs.
+    assert row["cas"] == {"expected": case.reviewed, "candidate": published, "generation": 1,
+                          "gate": row["result"]["gate"], "base": None}
     assert row["result"]["published"] == published
     command = row["result"]["gate"]["command"]
     # The configured suite leg, resolved exactly as for the ordinary leaf.
@@ -1586,7 +1588,7 @@ async def test_pr_remediation_publish_comment_is_idempotent_and_proven(publish_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observed", ["candidate", "expected", "unobservable"])
+@pytest.mark.parametrize("observed", ["candidate", "candidate_without_gate", "expected", "unobservable"])
 async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_state(publish_case, observed):
     from mimir_cultivate.worklink import pr_publish
 
@@ -1595,8 +1597,15 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
         _active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: []), cap=2,
         controller_identity={"pid": 2})
     candidate = "c" * 40
+    gate = {"command": "git rev-parse HEAD", "sequence": 12, "tree": "d" * 40, "suites": ["focused"],
+            "status": "passed"}
+    cas = {"expected": case.reviewed, "candidate": candidate, "generation": row["launch_generation"],
+           "base": None, **({} if observed == "candidate_without_gate" else {"gate": gate})}
     ownership.update_pr_owner(case.home, _SLUG, 31, owner_id="delivery-1", generation=row["launch_generation"],
-                              phase="publishing", cas={"expected": case.reviewed, "candidate": candidate})
+                              phase="publishing", cas=cas)
+    if observed == "candidate_without_gate":
+        observed = "candidate"
+        gate = None
     if observed == "candidate":
         case.provider.head = lambda: candidate
         case.provider.live_pr = lambda repo, number: {"state": "open", "head_oid": candidate}
@@ -1607,8 +1616,15 @@ async def test_pr_remediation_publish_recovers_an_unknown_cas_from_protected_sta
     (case.home / "state/worklink/pr-publish.json").write_text(json.dumps({"phase": "terminal"}))
     recovered = pr_publish.recover_orphaned_owners(case.runtime)
     row = case.row()
-    if observed == "candidate":
+    if observed == "candidate" and gate is None:
+        # A confirmed CAS without its gate evidence cannot be reported: it waits.
+        assert not recovered and row["phase"] == "publishing" and case.provider.posted == []
+    elif observed == "candidate":
+        # Finished from the protected record: the result, then one report, then CI.
         assert recovered and (row["phase"], row["ci"]["head"]) == ("parked_ci", candidate)
+        assert row["result"] == {"published": candidate, "gate": gate}
+        [report] = case.provider.posted
+        assert candidate in report and gate["command"] in report and gate["tree"] in report
     elif observed == "expected":
         assert recovered and row["phase"] == "queued" and row["slot"] is False
     else:
@@ -2164,6 +2180,93 @@ def test_pr_remediation_publish_base_update_orders_are_owned_mergeability_only(p
     with pytest.raises(ValueError, match="conflicting-base"):
         compute.prepare_pr_remediation_leaf(case.order, None, backend=None, home=case.home, timeout_s=1,
                                             merge_base=True)
+
+
+class _Crash(BaseException):
+    """The controller process dies here."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", ["after_cas", "before_result", "report_unconfirmed"])
+async def test_pr_remediation_publish_finishes_a_confirmed_cas_and_repairs_from_it(publish_case, monkeypatch, crash):
+    """A confirmed CAS is finished from its protected record and never rebuilt.
+
+    After the crash (or an unconfirmed report), recovery posts one report with
+    the gate evidence, records the published head and parks CI; red CI then
+    readmits, and the next builder starts from the recovered publication.
+    """
+    from mimir_cultivate.worklink import pr_publish
+
+    case = publish_case
+    fired = []
+    if crash == "after_cas":
+        real_comment = pr_publish._comment
+
+        def comment(gen, sha, body):
+            if not fired:
+                fired.append(sha)
+                raise _Crash
+            return real_comment(gen, sha, body)
+
+        monkeypatch.setattr(pr_publish, "_comment", comment)
+    elif crash == "before_result":
+        real_update = pr_publish.update_pr_owner
+
+        def update(*args, **kwargs):
+            if "result" in kwargs and not fired:
+                fired.append(kwargs["result"])
+                raise _Crash
+            return real_update(*args, **kwargs)
+
+        monkeypatch.setattr(pr_publish, "update_pr_owner", update)
+    else:
+        real_comments = case.provider.comments
+
+        def comments(repo, number):
+            if not fired:
+                fired.append(True)
+                return None
+            return real_comments(repo, number)
+
+        case.provider.comments = comments
+    if crash == "report_unconfirmed":
+        assert await case.drain() == "publishing"
+    else:
+        with pytest.raises(_Crash):
+            await case.drain()
+    published = case.provider.head()
+    assert published != case.reviewed and len(case.pushes) == 1
+    row = case.row()
+    # Never readmitted to rebuild a landed candidate; its record holds the gate evidence.
+    assert row["phase"] == "publishing" and row["cas"]["candidate"] == published
+    gate = row["cas"]["gate"]
+    assert gate["tree"] == _sh(case.origin, "rev-parse", f"{published}^{{tree}}")
+
+    assert await case.drain() is None  # The next kick finishes the orphan from its record.
+    row = case.row()
+    assert (row["phase"], row["ci"]["head"]) == ("parked_ci", published)
+    assert row["result"] == {"published": published, "gate": gate}
+    reports = [text for text in case.provider.posted if "Worklink published remediation" in text]
+    assert len(reports) == 1
+    assert published in reports[0] and gate["command"] in reports[0] and gate["tree"] in reports[0]
+    assert len(case.pushes) == 1
+
+    # Red CI readmits; the next builder starts from the recovered publication.
+    case.provider.ci = "red"
+    assert pr_publish.observe_parked_ci(case.runtime) == {f"{_SLUG}#31": "readmitted"}
+    starts = []
+
+    def repair(work, prepared):
+        starts.append(prepared.spec.pr_remediation_checkout.local_base)
+        (work / "app.py").write_text("value = 5\n")
+        _sh(work, "commit", "-qam", "repair")
+        return True
+
+    case.builder.hook = repair
+    case.provider.ci = None
+    assert await case.drain() == "parked_ci"
+    assert starts == [published]
+    assert case.row()["cas"]["expected"] == published and _parents(case, case.provider.head()) == [published]
 
 
 @pytest.mark.parametrize(("status", "verdict"), [

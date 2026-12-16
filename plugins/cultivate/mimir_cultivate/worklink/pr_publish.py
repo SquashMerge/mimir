@@ -17,7 +17,8 @@ Every step that grants an effect is proof-or-defer:
   and settle a moved base as stale, so a new triage binds the new tip;
 * a fresh exact-candidate gate (one combined command, one lease per leg) must
   pass before the full-ref compare-and-swap, which is recorded before it runs
-  and re-observed on any unknown outcome;
+  (with everything its report needs) and re-observed on any unknown outcome; a
+  confirmed CAS is always finished from that record, never rebuilt;
 * hosted CI is a separate generation for the exact published SHA, observed by
   the same proof gate as triage, and trusted only with a recorded attestation.
 
@@ -251,8 +252,10 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
     """Recover running/publishing owners whose process died, from protected state only.
 
     A recorded CAS is an unknown effect until the provider shows its outcome:
-    the exact candidate on the PR parks it for CI, the recorded expected head
-    readmits it, and anything else (or no observation) leaves it for later.
+    the exact candidate on the PR is finished from its protected record (one
+    report with its gate evidence, the published head recorded, then CI), the
+    recorded expected head readmits it, and anything else (or no observation,
+    or a report that cannot be confirmed yet) leaves it for later.
     """
     recovered = []
     for key, row in read_pr_ledger(runtime.home)["prs"].items():
@@ -267,14 +270,17 @@ def recover_orphaned_owners(runtime: PRPublishRuntime) -> list[str]:
                     live = runtime.provider.live_pr(*_key_parts(key))
                     head = live.get("head_oid") if isinstance(live, dict) else None
                     if head == cas["candidate"]:
-                        _park(runtime, key, row, head)
+                        order = order_from_ledger(row["order"])
+                        _finalize_publication(
+                            _Generation(runtime, key, row, order, mirror_path(runtime.home, order.repo_slug)), cas,
+                        )
                     elif head == cas["expected"]:
                         _readmit(runtime, key, row)
                     else:
                         continue
                 else:
                     _readmit(runtime, key, row)
-            except PRControlError:
+            except (PRControlError, PRPublishDeferred):
                 continue
             recovered.append(key)
     return recovered
@@ -587,8 +593,17 @@ def _check_edit_limit(gen: _Generation, base: str, candidate: str) -> None:
         raise PRPublishRefused("edit_limit", "the candidate changes paths outside the verified CI edit limit")
 
 
-def _publish(gen: _Generation, live: dict[str, Any], expected: str, candidate: str) -> str:
-    """Full-ref CAS of the exact candidate; record intent first, re-observe unknown outcomes."""
+def _publish(
+    gen: _Generation, live: dict[str, Any], expected: str, candidate: str, *, gate: dict[str, Any],
+    base: str | None,
+) -> dict[str, Any]:
+    """Full-ref CAS of the exact candidate; record intent first, re-observe unknown outcomes.
+
+    The protected record written before the CAS holds everything the report
+    needs (the candidate, its conditional head, the gate evidence and any base
+    it merges), so a confirmed CAS can be finished from it after a crash.
+    Returns that record once the provider shows the candidate on the PR.
+    """
     from .checkout import create_pr_gate_checkout
     from .safe_git import ControllerGitPublication, ExistingPRPushCode, ExistingPRPushRefusal
 
@@ -601,7 +616,9 @@ def _publish(gen: _Generation, live: dict[str, Any], expected: str, candidate: s
         raise PRPublishRefused("destination_mismatch", "the verified destination is not the admitted PR branch")
     if gen.order.base_update is not None:
         _require_base(gen)  # Immediately before the CAS: never publish a merge of a moved base.
-    gen.update("publishing", cas={"expected": expected, "candidate": candidate, "generation": gen.generation})
+    cas = {"expected": expected, "candidate": candidate, "generation": gen.generation, "gate": gate,
+           "base": base if base is not None and not _is_ancestor(gen.mirror, base, expected) else None}
+    gen.update("publishing", cas=cas)
     tree = _git(gen.mirror, "rev-parse", "--verify", f"{candidate}^{{tree}}").stdout.strip()
     checkout = create_pr_gate_checkout(gen.mirror, repo_slug=gen.repo, pr_number=gen.number,
                                        gate_sequence=gen.next_sequence(), candidate_oid=candidate, candidate_tree=tree)
@@ -624,7 +641,7 @@ def _publish(gen: _Generation, live: dict[str, Any], expected: str, candidate: s
     observed = runtime.provider.live_pr(gen.repo, gen.number)
     head = observed.get("head_oid") if isinstance(observed, dict) else None
     if head == candidate:
-        return candidate
+        return cas
     if outcome == "pushed":
         raise PRPublishDeferred("the pushed head was not observed on the PR")
     if head == expected or head is None:
@@ -653,6 +670,33 @@ def _park(runtime: PRPublishRuntime, key: str, row: dict, sha: str) -> None:
     repo, number = _key_parts(key)
     update_pr_owner(runtime.home, repo, number, owner_id=row["owner_id"], generation=row["launch_generation"],
                     phase="parked_ci", ci={"head": sha, "deadline": int(runtime.clock()) + CI_PARK_SECONDS})
+
+
+def _publication_report(order: Any, cas: dict[str, Any]) -> str:
+    gate, published = cas["gate"], cas["candidate"]
+    merged = f" It merges the verified base `{cas['base']}`." if cas.get("base") else ""
+    return (
+        f"Worklink published remediation `{published}` to `{order.head_ref}` "
+        f"(conditional on `{cas['expected']}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
+        f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` is pending."
+    )
+
+
+def _finalize_publication(gen: _Generation, cas: dict[str, Any]) -> None:
+    """Finish a provider-confirmed CAS from its protected record: one report, the result, then CI.
+
+    The record was written before the CAS, so a generation that dies after the
+    CAS lands is finished by orphan recovery exactly as it would have finished
+    itself, and the next generation builds on the published head with its
+    gate evidence. A report that cannot be confirmed yet defers; the owner
+    stays ``publishing`` and is never readmitted to rebuild a landed candidate.
+    """
+    if not isinstance(cas.get("gate"), dict) or not isinstance(cas.get("candidate"), str):
+        raise PRPublishDeferred("the publication record has no gate evidence")
+    published = cas["candidate"]
+    comment = _comment(gen, published, _publication_report(gen.order, cas))
+    gen.update("publishing", comment=comment, result={"published": published, "gate": cas["gate"]})
+    _park(gen.runtime, gen.key, gen.row, published)
 
 
 async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any]) -> str:
@@ -699,21 +743,18 @@ async def run_generation(runtime: PRPublishRuntime, key: str, row: dict[str, Any
             gate = await _gate(gen, candidate, expected)
             _check_edit_limit(gen, expected, candidate)
             try:
-                published = _publish(gen, _live(gen), expected, candidate)
+                cas = _publish(gen, _live(gen), expected, candidate, gate=gate, base=base)
                 break
             except _HeadRace:
                 continue
         else:
             raise PRPublishDeferred("the PR head kept moving; the bounded race is exhausted")
-        merged = f" It merges the verified base `{base}`." if base is not None else ""
-        comment = _comment(gen, published, (
-            f"Worklink published remediation `{published}` to `{order.head_ref}` "
-            f"(conditional on `{expected}`).{merged}\n\nGate: `{gate['command']}` passed on the exact candidate "
-            f"(tree `{gate['tree']}`; suites: {', '.join(gate['suites'])}). Hosted CI for `{published}` "
-            "is pending."
-        ))
-        gen.update("publishing", comment=comment, result={"published": published, "gate": gate})
-        _park(runtime, key, row, published)
+        try:
+            _finalize_publication(gen, cas)
+        except PRPublishDeferred:
+            # The CAS landed: never readmit to rebuild it. Orphan recovery
+            # finishes the report from the protected record.
+            return "publishing"
         return "parked_ci"
     except PRPublishRefused as exc:
         _settle(gen, "stale", code=exc.code, message=str(exc))

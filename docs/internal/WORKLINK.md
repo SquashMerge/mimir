@@ -1227,6 +1227,8 @@ The builder is told to `git merge --no-ff <base_oid>` and resolve every conflict
 
 A moved base re-derives. Both paths re-check the live base tip immediately before their effect: the `update-branch` call or the CAS. If the base has moved past `base_oid`, the owner settles `stale` (`base_moved`) without publishing. The poller's bounded mergeability triage then admits a new order against the new tip. No poller write scope is reopened.
 
+**A confirmed CAS is finished, never rebuilt.** The record written before the CAS holds the candidate, the conditional head, the gate evidence and any merged base. Once the provider shows the candidate, the controller posts one idempotent report, records the published head with its gate evidence, and parks CI. If the controller dies first, or the report cannot be confirmed yet, the owner stays `publishing`. Orphan recovery then finishes it from the same record, so the next generation builds on the published head.
+
 **Retirement.**
 - **The flag:** `MIMIR_PR_WRITE_RETIREMENT=1`, from the controller environment only, retires the legacy PR write path; unset or `0` is the soak.
 - **Migration:** run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer is live, then preserves every lease, recovery bundle, pending wake and draft archive under `<lease root>/.retired/<epoch>` as a verified bundle plus an archive.
