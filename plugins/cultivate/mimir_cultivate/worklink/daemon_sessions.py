@@ -389,7 +389,7 @@ class SessionController:
     @classmethod
     async def create(cls, client: OpenCodeDaemonClient, path: Path, *, request: SessionRequest,
                      issue_id: int, attempt: int, generation: str, checkout: Path,
-                     environment: dict[str, str], timeout_s: int) -> SessionController:
+                     environment: dict[str, str], timeout_s: int, tmpdir: Path | None = None) -> SessionController:
         if not checkout.is_absolute() or checkout.resolve() != checkout or not checkout.is_dir():
             raise ValueError("session requires a verified absolute checkout")
         if type(timeout_s) is not int or timeout_s <= 0 or path.exists():
@@ -429,6 +429,8 @@ class SessionController:
         controller = cls(client, path, record)
         controller.sensitive_values = tuple(environment[k] for k in ("GH_TOKEN", "GITHUB_TOKEN") if k in environment)
         controller._persist()
+        if tmpdir is not None:
+            tmpdir.mkdir(mode=0o700, exist_ok=True)
         try:
             await controller._read_log(baseline=True)
             messages = await controller._messages()
@@ -1104,8 +1106,9 @@ class SessionController:
             finally:
                 self._cancelling = False
 
-    async def release(self, *, confirm_quiescent: bool = False) -> None:
+    async def release(self, *, confirm_quiescent: bool = False, tmpdir: Path | None = None) -> None:
         """Free the admission slot without discarding verified retirement proof."""
+        from mimir._rmtree import rmtree_missing_ok
         from .jobs import reference_path, require_jobs_closed
 
         if self._retired:
@@ -1126,6 +1129,10 @@ class SessionController:
             except (OSError, RuntimeError, ValueError) as exc:
                 raise self._cleanup_diagnostic(exc, message=f"{exc}; daemon failure: {error}") from None
             self._persist(cancellation_state="verified", release_attestation=error.evidence())
+        # Clean scratch before retiring the record. If cleanup fails, the same
+        # release can retry, and a fresh session cannot claim the attempt yet.
+        if tmpdir is not None:
+            rmtree_missing_ok(tmpdir, make_writable=True)
         # Keep the jobs witness until retirement is durable: a retry before
         # rename must be able to prove both local conditions again.
         retired_path = self.path.with_name(f"{self.path.stem}.{self.record.opencode_session_id}.retired.json")
@@ -1225,7 +1232,8 @@ class SessionController:
         return decision
 
     async def recover_epic(self, *, issue: int, attempt: int, action: str, sync_base: bool = False,
-                           operator_rearm: bool = False, reattach_timeout_s: float | None = None) -> dict:
+                           operator_rearm: bool = False, reattach_timeout_s: float | None = None,
+                           tmpdir: Path | None = None) -> dict:
         self.require_attempt(issue, attempt)
         if reattach_timeout_s is not None and (not _number(reattach_timeout_s) or reattach_timeout_s <= 0):
             raise ValueError("invalid epic reattach timeout")
@@ -1281,7 +1289,7 @@ class SessionController:
             _message(admitted["data"], session_id=self.record.opencode_session_id)
             self._persist(input_id=admitted["data"]["id"], admission_state="admitted", operator_resume="admitted")
             return {"resumed": True, **({"base_sync": base_sync} if base_sync is not None else {})}
-        await self.release()
+        await self.release(tmpdir=tmpdir)
         return {"recovery": "fresh"} if action == "session_rearm" else {"released": True}
 
     async def _sync_retired_base(self) -> dict:
@@ -1318,7 +1326,7 @@ class SessionController:
 
 
 def session_environment(pass_env: object, *, home: Path, git_settings: object,
-                        credentials: dict[str, str]) -> dict[str, str]:
+                        credentials: dict[str, str], tmpdir: Path | None = None) -> dict[str, str]:
     from mimir.otel_credentials import is_sensitive_otlp_env
     from ..contained_execution import heavy_lock_environment
     from ..project_tools import is_project_tool_export, read_project_tool_env
@@ -1336,7 +1344,8 @@ def session_environment(pass_env: object, *, home: Path, git_settings: object,
         **pytest_session_environment("/opt/mimir-opencode/bin:/usr/local/bin:/usr/bin:/bin"),
         "USER": "worklink", "LOGNAME": "worklink", "SHELL": "/bin/sh",
         "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(home),
-        "TMPDIR": str(home / "tmp"), "MIMIR_WORKLINK_GATE": "1", "MIMIR_SPAWN_DEPTH": "1",
+        "TMPDIR": str(tmpdir if tmpdir is not None else home / "tmp"),
+        "MIMIR_WORKLINK_GATE": "1", "MIMIR_SPAWN_DEPTH": "1",
     }
     exports = read_project_tool_env()
     for name, value in pass_env.items():
@@ -1441,6 +1450,10 @@ async def _executor_operation(request: dict) -> dict:
             if (info.st_dev, info.st_ino) != (request["device"], request["inode"]):
                 raise ValueError("session checkout identity changed")
             home = root / f"{key}.home"
+            # The daemon provisions tmp/ as worklink-owned 0700. A 96-bit key
+            # prefix keeps TMPDIR to 61 bytes in production, leaving 45 bytes
+            # for a socket basename within Linux's 108-byte sun_path.
+            tmpdir = root.parent / "tmp" / f"s-{key[:24]}"
             if recovering_admission:
                 try:
                     path.lstat()
@@ -1460,7 +1473,7 @@ async def _executor_operation(request: dict) -> dict:
                     if request["request"]["kind"] == "epic":
                         try:
                             decision = await retained.recover_epic(issue=request["issue"], attempt=request["attempt"],
-                                                                   action="session_rearm")
+                                                                   action="session_rearm", tmpdir=tmpdir)
                         except DaemonClientError as exc:
                             return {"admission_state": "refused", "reason": exc.reason}
                         if decision["recovery"] != "fresh":
@@ -1468,14 +1481,15 @@ async def _executor_operation(request: dict) -> dict:
                     else:
                         return {"admission_state": "conflict", "opencode_session_id": retained.record.opencode_session_id}
                 home.mkdir(mode=0o700, exist_ok=True)
-                (home / "tmp").mkdir(mode=0o700, exist_ok=True)
-                env = session_environment(request["pass_env"], home=home, git_settings=request["git_settings"],
-                                          credentials={k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY") if k in os.environ})
+                credentials = {k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_PUBLISHING_IDENTITY")
+                               if k in os.environ}
+                env = session_environment(request["pass_env"], home=home, tmpdir=tmpdir,
+                                          git_settings=request["git_settings"], credentials=credentials)
                 env["GIT_CONFIG_VALUE_0"] = str(checkout)
                 controller = await SessionController.create(
                     client, path, request=SessionRequest(**request["request"]), issue_id=request["issue"],
                     attempt=request["attempt"], generation=request["generation"], checkout=checkout,
-                    environment=env, timeout_s=request["timeout_s"],
+                    environment=env, timeout_s=request["timeout_s"], tmpdir=tmpdir,
                 )
                 return {"opencode_session_id": controller.record.opencode_session_id}
             launch = read_json(paths.daemon / "launch.json", uid=identities.worklink_uid, mode=0o600)
@@ -1539,6 +1553,7 @@ async def _executor_operation(request: dict) -> dict:
                         sync_base=request.get("sync_base") is True,
                         operator_rearm=request["op"] == "session_rearm" and "reattach_timeout_s" not in request,
                         reattach_timeout_s=request.get("reattach_timeout_s"),
+                        tmpdir=tmpdir,
                     )
                 except DaemonClientError as exc:
                     if request["op"] == "session_release_quiescent":
@@ -1573,9 +1588,11 @@ async def _executor_operation(request: dict) -> dict:
                 return {"cancellation_state": controller.record.cancellation_state,
                         **({"cleanup_error": controller.record.cleanup_error} if controller.record.cleanup_error else {})}
             if request["op"] == "session_release":
+                from mimir._rmtree import rmtree_missing_ok
+
                 already_retired = controller is not None and controller._retired
                 if controller is not None:
-                    await controller.release(confirm_quiescent=request.get("confirm_quiescent") is True)
+                    await controller.release(confirm_quiescent=request.get("confirm_quiescent") is True, tmpdir=tmpdir)
                 else:
                     from .jobs import require_jobs_closed
 
@@ -1583,7 +1600,7 @@ async def _executor_operation(request: dict) -> dict:
                         require_jobs_closed(path, request["opencode_session_id"], require_reference=False)
                     except (OSError, RuntimeError, ValueError) as exc:
                         raise SessionOperationError.from_exception("jobs.verify_closed", exc) from None
-                from mimir._rmtree import rmtree_missing_ok
+                    rmtree_missing_ok(tmpdir, make_writable=True)
                 if not already_retired:
                     rmtree_missing_ok(home, make_writable=True)
                 if controller is not None and controller.record.release_attestation is not None:

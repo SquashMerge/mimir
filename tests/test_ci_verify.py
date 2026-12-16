@@ -111,8 +111,12 @@ elif tool == "gh":
             "FAKE_CI_ROOT": str(tmp_path),
             "FAKE_CI_SHA": SHA,
             "FAKE_CI_PUSH_URL": "git@github.com:push-owner/push-repo.git",
-            "CI_VERIFY_TIMEOUT_SECONDS": "10",
-            "CI_VERIFY_START_TIMEOUT_SECONDS": "5",
+            # Generous defaults: count-bound and recovery tests must reach their bound,
+            # not a wall-clock deadline, even when each fake gh/git process starts slowly
+            # on a loaded shared runner. Deadline tests set their own 0.6 s; both stay
+            # under HANG_GUARD_SECONDS (30).
+            "CI_VERIFY_TIMEOUT_SECONDS": "25",
+            "CI_VERIFY_START_TIMEOUT_SECONDS": "20",
             "CI_VERIFY_POLL_SECONDS": "0.02",
             # A configured but unusable lease must not affect this entry point.
             "MIMIR_HEAVY_LOCK_FILE": str(tmp_path / "nonexistent" / "lease"),

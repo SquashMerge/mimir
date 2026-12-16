@@ -843,26 +843,56 @@ jobs:
   pytest-macos:
     # Keep this separate from the required pytest matrix so its existing
     # ``pytest (3.11)`` and ``pytest (3.12)`` check names remain unchanged.
-    runs-on: macos-latest
-    # 35, not 25: a slow hosted macOS runner took 22m for the core suite on
-    # 2026-11-30 (normally ~11m) and the 25m cap cut off the passing job during
-    # the skills step, ejecting the 1.0.0rc15 release from the merge queue.
-    timeout-minutes: 35
+    #
+    # Runs on the project's self-hosted macOS runner (2026-12-14): hosted macOS
+    # minutes are not paid for. The runner is a dedicated non-admin macOS user
+    # with no Docker or operator-home access, started at reduced priority, so
+    # these are real Actions check runs for branch protection, the merge queue
+    # and ci_verify. Admission is the repository setting, not this file: fork
+    # pull-request workflows need maintainer approval for every external
+    # contributor, and an approved fork run produces the required checks here.
+    runs-on: [self-hosted, macOS, mimir-local]
+    # 240: on the shared self-hosted runner the core suite first waits for the
+    # host's heavy-run lease (MIMIR_HEAVY_LOCK_TIMEOUT=14400 bounds wait plus run),
+    # so the job budget covers queueing, not just the ~11-22m suite.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      # Self-hosted: share the host's heavy-run lease with local agents, CI runners and the
+      # bot containers (/Users/Shared, since the runner user's HOME differs), and cap xdist:
+      # -n auto would start one worker per logical CPU (18) on a shared machine.
+      MIMIR_HEAVY_LOCK_FILE: /Users/Shared/mimir-heavy-locks/heavy.lock
+      MIMIR_HEAVY_TIER: medium
+      MIMIR_HEAVY_LOCK_TIMEOUT: "14400"
+      # 4 (2026-12-15, Jason): up to three medium lease holders share the 18 cores, and
+      # timing-sensitive tests failed at 6 workers per job under that contention.
+      PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
+      # Display-only: lets operators see which project/job holds or waits for the lease.
+      MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }} py${{ matrix.python-version }} #${{ github.run_number }}"
+      # Several self-hosted runners on one host run this matrix concurrently, so each
+      # job needs its own pytest basetemp root (the workflow-level name is per run).
+      PYTEST_EVIDENCE_DIR_NAME: mimir-pytest-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-py${{ matrix.python-version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       # heavy_run.sh deliberately refuses a configured lease without GNU timeout.
-      # macOS supplies neither timeout nor gtimeout in its base system.
+      # macOS supplies neither timeout nor gtimeout in its base system; the
+      # self-hosted runner has coreutils preinstalled and cannot write Homebrew.
+      - name: Match the hosted runner's tool set
+        # The shared Mac's /usr/local/bin holds OrbStack's docker/kubectl CLIs; the runner
+        # user cannot reach the daemon, so docker-gated tests must skip as they do on
+        # hosted macOS instead of failing on a permission-denied socket.
+        run: |
+          echo "PATH=$(printf %s "$PATH" | tr ':' '\n' | grep -vx /usr/local/bin | paste -sd: -)" >> "$GITHUB_ENV"
+
       - name: Install GNU timeout
         run: |
-          brew install coreutils
+          command -v gtimeout >/dev/null || brew install coreutils
           gtimeout --version
 
       - name: Install uv
@@ -897,7 +927,7 @@ jobs:
         run: uv run python -c 'import os; from types import SimpleNamespace; from xdist.plugin import pytest_xdist_auto_num_workers as workers; print("logical CPUs:", os.cpu_count(), "; xdist -n auto workers:", workers(SimpleNamespace(option=SimpleNamespace(numprocesses="auto"))))'
 
       - name: Run mimir test suite
-        run: env -u MIMIR_PLUGINS uv run pytest -q --tb=short --durations=25 --basetemp "$PYTEST_EVIDENCE_ROOT/main"
+        run: sh scripts/heavy_run.sh env -u MIMIR_PLUGINS uv run pytest -q --tb=short --durations=25 --basetemp "$PYTEST_EVIDENCE_ROOT/main"
 
       - name: Run optional-skills tests (per-skill, isolated)
         run: |
@@ -930,6 +960,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           path: ${{ steps.stage-pytest-evidence.outputs.path }}
+
+      - name: Remove pytest evidence directory
+        # Self-hosted runners persist between jobs: each job removes only its own root,
+        # also when cancelled. The runner hook sweeps anything older than a day.
+        if: ${{ always() && env.PYTEST_EVIDENCE_ROOT != '' }}
+        run: |
+          case "$PYTEST_EVIDENCE_ROOT" in
+            */mimir-pytest-evidence-*-py*) rm -rf -- "$PYTEST_EVIDENCE_ROOT" ;;
+            *) echo "::warning::unexpected evidence root; not removed" ;;
+          esac
 
   # Resolves dependencies FRESH instead of from uv.lock, so an upstream release
   # inside a permitted range is exercised here before it reaches a deployment.

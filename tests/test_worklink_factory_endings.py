@@ -18,7 +18,14 @@ SITES = {
     ("daemon_sessions.py", "_cancel_pass", "self.client.interrupt"): (1, "resume=false; response is not cancellation proof"),
     ("daemon_sessions.py", "_interrupt_tree", "self.client.delete_inbox"): (1, "durable parent-linked epic descendants only; drain queued shell resumes before interrupting writers"),
     ("daemon_sessions.py", "_interrupt_tree", "self.client.interrupt"): (1, "epic session tree only; settle producers before and after shell deletion, then freshly verify owned shells are absent"),
-    ("daemon_sessions.py", "_executor_operation", "rmtree_missing_ok"): (1, "attempt HOME only after verified session release"),
+    ("daemon_sessions.py", "_executor_operation", "rmtree_missing_ok"): (
+        2, "attempt HOME after verified release; "
+        "orphaned TMPDIR only after daemon replacement, session absence and jobs closure",
+    ),
+    ("daemon_sessions.py", "release", "rmtree_missing_ok"): (
+        1, "attempt TMPDIR after verified or operator-attested quiescence and jobs closure, "
+        "before durable retirement; retired replay skips deletion",
+    ),
     ("control.py", "stop_worklink", "WorkerClient(None).cancel_factory_handle"): (1, "explicit operator stop; verified process identity"),
     ("control.py", "stop_worklink", "LocalSubprocessComputeBackend().cancel"): (2, "explicit operator stop for factory or leaf; verified process identity"),
     ("orchestrator.py", "invoke_backend", "compute.cancel"): (1, "leaf launch-state persistence failed"),

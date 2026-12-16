@@ -1490,7 +1490,8 @@ def test_large_job_drains_small_lane_and_promotes_new_small_jobs(tmp_path: Path,
     """A large job gets a quiet machine (Jason, 2026-12-15).
 
     It waits for running small jobs to finish, and small jobs that arrive while it
-    holds the machine queue behind it as medium, uncapped, instead of running beside it.
+    holds the machine queue behind it as medium instead of running beside it. They
+    lose the small lane and its cap but keep the small execution profile.
     """
     small_in, small_go = tmp_path / "small-in", tmp_path / "small-go"
     small = start(sys.executable, "-c", _marking_payload(small_in, small_go), script=SMALL_SCRIPT)
@@ -1506,7 +1507,9 @@ def test_large_job_drains_small_lane_and_promotes_new_small_jobs(tmp_path: Path,
     # Arrives while the large job holds the machine; would be capped at 0.3 s as small.
     late_in = tmp_path / "late-in"
     late = start(sys.executable, "-c",
-                 f"import time, pathlib; time.sleep(1); pathlib.Path({str(late_in)!r}).touch()",
+                 "import os, time, pathlib; time.sleep(1); "
+                 f"pathlib.Path({str(late_in)!r}).write_text("
+                 "f\"{os.getpriority(os.PRIO_PROCESS, 0)} {os.environ['CARGO_BUILD_JOBS']}\")",
                  MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_SMALL_MAX_S="0.3",
                  MIMIR_HEAVY_LABEL="late lint")
     _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 1)  # queued in the MAIN pool
@@ -1520,6 +1523,10 @@ def test_large_job_drains_small_lane_and_promotes_new_small_jobs(tmp_path: Path,
     _, err = late.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
     assert late.returncode == 0 and late_in.exists(), err  # ran uncapped, after the large job
     assert "queues as medium and runs after it" in err
+    # Promotion changes queue placement and the cap, not the execution profile.
+    niceness, cargo_jobs = late_in.read_text().split()
+    assert int(niceness) == min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10)
+    assert cargo_jobs == "4"
     for child in (small, large):
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     records = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
@@ -1528,6 +1535,35 @@ def test_large_job_drains_small_lane_and_promotes_new_small_jobs(tmp_path: Path,
     assert promoted[0]["tier"] == "medium" and promoted[0]["promoted_from"] == "small"
     assert promoted[0]["cap_killed"] is False
     assert all("promoted_from" not in r for r in records if r.get("label") != "late lint")
+
+
+def test_initializing_main_slot_does_not_promote_a_small_job(tmp_path: Path) -> None:
+    """A main slot with no published owner record is not a large job.
+
+    ``Lease.try_take`` creates the slot before ``_hold`` publishes its owner. A small
+    job that looks in that window must stay in its lane and keep its cap; promoting
+    on an unconfirmed holder would move it to the main FIFO, uncapped, for good.
+    """
+    _lease(tmp_path).mkdir()  # a medium holder paused between slot creation and publication
+    result = _run(tmp_path, sys.executable, "-c", "import time; time.sleep(5)",
+                  script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1",
+                  MIMIR_HEAVY_SMALL_MAX_S="0.5", MIMIR_HEAVY_SMALL_GRACE_S="0.2",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="5")
+    assert result.returncode == 125, result  # the small cap fired: it ran in the small lane
+    assert "queues as medium" not in result.stderr
+    record = json.loads(_slot(tmp_path, "metrics").read_text().splitlines()[-1])
+    assert record["tier"] == "small" and record["cap_killed"] is True
+    assert "promoted_from" not in record
+
+
+def test_published_legacy_owner_without_a_tier_still_promotes(tmp_path: Path) -> None:
+    """A published owner record with no tier is an older whole-machine lease: large."""
+    _lease(tmp_path).mkdir()
+    (_lease(tmp_path) / "owner").write_text(json.dumps({"pid": 1, "host": "legacy-helper"}))
+    result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')",
+                  script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1", MIMIR_HEAVY_LOCK_TIMEOUT="2")
+    assert "queues as medium and runs after it" in result.stderr, result
+    assert result.returncode == 124 and "unexpectedly ran" not in result.stdout
 
 
 def test_default_tier_is_medium(tmp_path: Path, start) -> None:
