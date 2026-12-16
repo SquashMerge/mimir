@@ -111,6 +111,20 @@ def test_ci_python_versions_match_package(job_name: str) -> None:
             assert "--durations=25" in suite["run"]
 
 
+def test_macos_does_not_restore_the_actions_uv_cache_into_the_shared_runner_cache() -> None:
+    """The self-hosted macOS runner keeps one persistent uv cache for every matrix job.
+
+    Restoring the Actions cache into it from three concurrent jobs corrupted a cached
+    wheel ("Metadata field Name not found"), so the job must rely on the local cache.
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
+    job = workflow["jobs"]["pytest-macos"]
+    assert "self-hosted" in job["runs-on"]
+    uv = next(step for step in job["steps"] if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert uv["with"]["enable-cache"] is False
+    assert "cache-dependency-glob" not in uv["with"]
+
+
 @pytest.mark.parametrize(
     "preinstalled, brew_status, probe_status, expected_status, expected_calls",
     [
