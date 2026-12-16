@@ -9,8 +9,10 @@ The main pool (v2, 2026-11-21) has two slots.
   jobs to finish. Use it for measurements and anything that needs a quiet machine.
 * ``MIMIR_HEAVY_TIER=small`` has its own ``<file>.small.lease*`` slots and
   ``<file>.small.queue/``. Older helpers only look at the main-pool names. While a
-  large job holds or reserves a main slot, a new small job queues in the main
-  FIFO as medium (uncapped) instead, so it never runs beside the large job.
+  large job holds or reserves a main slot (a published owner record says so), a
+  new small job queues in the main FIFO as medium instead, so it never runs beside
+  the large job. It keeps the small execution profile (nice +10, tool limits, the
+  Linux CPU quota where available) and loses only the small lane and its cap.
 
 Slots are the lease directories ``<file>.lease`` (slot 1, the v1 name) and
 ``<file>.lease2`` (slot 2). Tickets and slots use atomic mkdir, an owner token
@@ -355,6 +357,27 @@ class Lease:
             os.close(fd)
         return tier if tier in TIERS else "large"
 
+    def published_tier(self) -> str | None:
+        """The holder's tier once its owner record is published; None if free or not yet.
+
+        ``try_take`` creates the slot before ``_hold`` publishes the owner, so a slot
+        with no owner record is initializing, not a confirmed large holder. A
+        published record without a known tier is a legacy whole-machine lease and
+        counts as large.
+        """
+        try:
+            fd = os.open(self.path, _DIRECTORY_FLAGS)
+        except FileNotFoundError:
+            return None
+        try:
+            owner = _read_owner(fd)
+        finally:
+            os.close(fd)
+        if not owner:
+            return None
+        tier = owner.get("tier")
+        return tier if tier in TIERS else "large"
+
 
 @lru_cache(maxsize=1)
 def _boot_id() -> str | None:
@@ -671,13 +694,20 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
 
 
 def _large_active(base: str, stale: float) -> bool:
-    """True while a large job holds a main slot: running, or reserving the machine."""
+    """True while a large job holds a main slot: running, or reserving the machine.
+
+    Only a published owner record counts. A main slot still being initialized is not
+    evidence of a large job; promoting on it would move a small job out of its lane
+    (and off its cap) for good while no large job exists. If that slot does turn out
+    to be large, the large job waits for running small jobs before it starts. Every
+    main slot counts, whatever slot count its holder was configured with.
+    """
     folder = Path(base).absolute().parent
     try:
         names = os.listdir(folder)
     except FileNotFoundError:
         return False
-    return any(Lease(_main_slot_path(base, n), stale).holder_tier() == "large"
+    return any(Lease(_main_slot_path(base, n), stale).published_tier() == "large"
                for n in (_main_slot_number(base, name) for name in names) if n is not None)
 
 
@@ -1057,6 +1087,7 @@ def run(command: list[str]) -> int:
     acquired = started = None
     cap_killed = False
     promoted = False
+    small_profile = small  # nice +10 and the CPU quota, independent of queue placement
     cgroup = None
     try:
         if base or not small:
@@ -1073,7 +1104,8 @@ def run(command: list[str]) -> int:
             acquired = time.monotonic()
             _report("acquired")
         _check_signal()
-        if small:
+        if small_profile:
+            # A promoted small job keeps its execution profile; only the cap is dropped.
             cgroup = _small_cgroup()
             started = time.monotonic()
             child = subprocess.Popen(command, start_new_session=True, env=env,
@@ -1110,7 +1142,7 @@ def run(command: list[str]) -> int:
             signal.signal(sig, signal.SIG_IGN)
         if child is not None:
             # Also clean up descendants left behind by an exited group leader.
-            if small:
+            if small_profile:
                 _signal_small_group(child.pid, signal.SIGKILL)
             else:
                 try:

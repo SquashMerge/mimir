@@ -92,10 +92,11 @@ async def test_browser_cache_builder_and_gate_env_match(
     # reach the daemon via pass_env, not depend on helper env inheritance.
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
     home = tmp_path / "builder-home"
-    builder = session_environment(dict(spec.env), home=home, git_settings=(), credentials={})
+    scratch = tmp_path / "scratch"
+    builder = session_environment(dict(spec.env), home=home, git_settings=(), credentials={}, tmpdir=scratch)
     assert builder.get("PLAYWRIGHT_BROWSERS_PATH") == expected
     assert builder["HOME"] == str(home)
-    assert builder["TMPDIR"] == str(home / "tmp")
+    assert builder["TMPDIR"] == str(scratch)
     seen = []
 
     class Compute:

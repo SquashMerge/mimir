@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 import ctypes
 import errno
@@ -490,21 +492,65 @@ def _validated_branch_ref(branch: str) -> str:
     return branch_ref
 
 
-def _read_head(git_fd: int) -> str:
+def _read_head(git_fd: int, *, refs_fd: int | None = None) -> str:
     head = _read_regular_file(git_fd, "HEAD").decode().strip()
     if head.startswith("ref: "):
         ref = head.removeprefix("ref: ")
         if not ref.startswith("refs/") or any(part in ("", ".", "..") for part in ref.split("/")):
             raise SafeGitError("checkout HEAD is invalid")
+        refs_fd = git_fd if refs_fd is None else refs_fd
         try:
-            value = _read_regular_file(git_fd, ref).decode().strip()
+            value = _read_regular_file(refs_fd, ref).decode().strip()
         except FileNotFoundError:
-            value = _packed_ref(git_fd, ref)
+            value = _packed_ref(refs_fd, ref)
     else:
         value = head
     if not _OBJECT_ID.fullmatch(value):
         raise SafeGitError("checkout HEAD is invalid")
     return value
+
+
+@contextmanager
+def inspect_linked_worktree(
+    checkout_fd: int, checkout: Path, common_git_fd: int, entry: str,
+) -> Iterator[Callable[..., subprocess.CompletedProcess[str]]]:
+    """Expose read-only Git queries with a private config and a copy of the slice index."""
+    with ExitStack() as stack:
+        def opened(parent: int, name: str) -> int:
+            fd = _open_directory(parent, name, "linked worktree metadata")
+            stack.callback(os.close, fd)
+            return fd
+
+        admin_fd = opened(opened(common_git_fd, "worktrees"), entry)
+        object_fd = opened(common_git_fd, "objects")
+        fds = (checkout_fd, object_fd)
+        admin = Path(os.readlink(_fd_path(admin_fd)))
+        backlink = _read_regular_file(admin_fd, "gitdir").decode().strip()
+        if Path(os.path.abspath(admin / backlink)) != checkout / ".git":
+            raise SafeGitError("linked worktree metadata belongs to a different checkout")
+        if _read_regular_file(admin_fd, "commondir").strip() != b"../..":
+            raise SafeGitError("linked worktree common directory is invalid")
+        head = _read_head(admin_fd, refs_fd=common_git_fd)
+        metadata = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="worklink-output-git-")))
+        _initialize_metadata(
+            metadata, branch_ref="refs/heads/inspect", initial_head=head, object_fd=object_fd,
+            user_name=None, user_email=None, credential_settings=(), pass_fds=fds,
+        )
+        index = metadata / "index"
+        index_fd = os.open("index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=admin_fd)
+        with os.fdopen(index_fd, "rb") as source, index.open("wb") as dest:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise SafeGitError("linked checkout index is not a regular file")
+            shutil.copyfileobj(source, dest)
+
+        def run(*args: str, timeout: float) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", f"--git-dir={metadata / 'git'}", f"--work-tree={_fd_path(checkout_fd)}", *args],
+                capture_output=True, check=False, text=True, timeout=timeout,
+                env=_publication_environment(index), pass_fds=fds,
+            )
+
+        yield run
 
 
 def _packed_ref(git_fd: int, ref: str) -> str:
@@ -672,11 +718,17 @@ def _openat2(directory_fd: int, path: str, flags: int, label: str) -> int:
 
 
 def _read_regular_file(directory_fd: int, name: str) -> bytes:
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd)
-    except OSError:
-        raise
-    try:
+    components = name.split("/")
+    with ExitStack() as stack:
+        for component in components[:-1]:
+            directory_fd = os.open(
+                component, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory_fd,
+            )
+            stack.callback(os.close, directory_fd)
+        fd = os.open(
+            components[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd,
+        )
+        stack.callback(os.close, fd)
         value = os.fstat(fd)
         if not stat.S_ISREG(value.st_mode) or value.st_size > _MAX_FILE_BYTES:
             raise SafeGitError(f"Git {name} is not a bounded regular file")
@@ -692,8 +744,6 @@ def _read_regular_file(directory_fd: int, name: str) -> bytes:
         if len(contents) > _MAX_FILE_BYTES:
             raise SafeGitError(f"Git {name} is too large")
         return contents
-    finally:
-        os.close(fd)
 
 
 def _fd_path(fd: int) -> str:

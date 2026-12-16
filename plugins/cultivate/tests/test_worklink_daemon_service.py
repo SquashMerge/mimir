@@ -257,7 +257,7 @@ async def test_spawn_checkout_real_session_path_and_scope_mutation(
         pytest.skip("requires Linux root; mandatory in the distinct-identity CI leg")
     ids = worker_exec.get_identities()
     controller_gid = pwd.getpwuid(ids.mimir_uid).pw_gid
-    with tempfile.TemporaryDirectory(prefix="spawn-session-") as directory:
+    with tempfile.TemporaryDirectory(prefix="wl-spawn-", dir="/tmp") as directory:
         workspace = Path(directory)
         workspace.chmod(0o755)
         os.chown(workspace, ids.mimir_uid, controller_gid)
@@ -275,7 +275,7 @@ async def test_spawn_checkout_real_session_path_and_scope_mutation(
         setup = subprocess.run([sys.executable, "-c", _daemon_cleanup_base_setup(repo)], **controller)
         assert setup.returncode == 0, setup.stderr
         daemon_root, run = workspace / "daemon", workspace / "run"
-        for path in (daemon_root, daemon_root / "sessions", run, run / "agent"):
+        for path in (daemon_root, daemon_root / "sessions", daemon_root / "tmp", run, run / "agent"):
             path.mkdir(mode=0o700)
             os.chown(path, ids.worklink_uid, ids.worklink_gid)
         run.chmod(0o711)
@@ -301,16 +301,22 @@ async def test_spawn_checkout_real_session_path_and_scope_mutation(
                 response = await super()._dispatch(request, payload)
                 if request.path.endswith("/prompt"):
                     sid = request.match_info["sessionID"]
-                    checkout = Path(self.sessions[sid].info["location"]["directory"])
+                    session = self.sessions[sid]
+                    checkout = Path(session.info["location"]["directory"])
                     # Synthetic provider only: actual pathname access and kernel
                     # ownership/umask are exercised by a real worker descendant.
                     # Hang guard, not a latency budget.
                     child = subprocess.run(
                         ["/usr/bin/python3", "-c",
-                         "import os; from pathlib import Path; os.umask(0o002); "
+                         "import os, socket; from pathlib import Path; os.umask(0o002); "
+                         "tmpdir=Path(os.environ['TMPDIR']); info=tmpdir.stat(); "
+                         "assert info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700; "
+                         "s=socket.socket(socket.AF_UNIX); "
+                         "s.bind(str(tmpdir / ('s' * 40))); "
                          f"p=Path({str(checkout)!r})/'worker-hooks'; p.mkdir(); "
                          "(p/'pre-commit').write_text('spawn worker output')"],
                         user=ids.worklink_uid, group=ids.worklink_gid, extra_groups=[],
+                        env=session.environment,
                         capture_output=True, text=True, timeout=60,
                     )
                     assert child.returncode == 0, child.stderr
@@ -405,6 +411,10 @@ asyncio.run(main())
                 assert baseline.returncode == 0, baseline.stderr
                 assert baseline.stdout.strip() == "spawn session and controller cleanup passed"
                 assert len(daemon.sessions) == 1
+                session = next(iter(daemon.sessions.values()))
+                tmpdir = Path(session.environment["TMPDIR"])
+                assert tmpdir.parent == daemon_root / "tmp"
+                assert not tmpdir.exists()
                 mutant = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", script, "mutant"], **controller)
                 assert mutant.returncode != 0, "controller-only scope mutation survived"
                 assert "session executor operation failed" in mutant.stderr, mutant.stderr

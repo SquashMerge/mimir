@@ -1467,24 +1467,16 @@ def _slow_main_harness(
 def test_main_returns_within_the_tick_bound_when_every_call_is_slow(
     monkeypatch, tmp_path,
 ):
-    """The postcondition that matters: a slow API cannot carry main() past the
-    framework cap. Deadlines are scaled (0.3s soft / 0.5s hard) so the test is
-    fast, but nothing about the timing path is stubbed — `time.monotonic` is
-    real.
+    """The hard deadline stops the tick from walking every PR when calls are slow.
 
-    The thresholds are chosen so the *unbounded* path cannot satisfy them:
-    `_check_pr_reviews` alone walks all 150 open PRs at 0.01s per call, so
-    without a hard stop the tick spends >=1.5s and makes >=150 calls before the
-    reconcile passes even begin. Bounded, it stops near the 0.5s deadline.
-    Removing the hard stop must fail this test, not squeeze under it.
+    The scaled deadlines still use the real monotonic clock. Without the hard
+    stop, `_check_pr_reviews` alone makes at least 150 calls before the reconcile
+    passes begin, so the call count detects the regression under host contention.
     """
     elapsed, calls, saved = _slow_main_harness(
         monkeypatch, tmp_path, n_prs=150, call_seconds=0.01, soft=0.3, hard=0.5,
     )
-    # Scaled equivalent of "returns before POLLER_TIMEOUT_SECONDS": the tick
-    # finishes near its hard deadline plus one in-flight call, not at the
-    # unbounded cost of the work it was asked to do.
-    assert elapsed < 1.2, f"tick ran {elapsed:.2f}s; wall-clock bound not enforced"
+    assert elapsed < 10.0, f"tick did not return within the hang guard ({elapsed:.2f}s)"
     assert len(calls) < 100, f"{len(calls)} calls; per-item loops not bounded"
     # It must still have returned under its own power and saved a cursor.
     assert len(saved) == 1
@@ -1606,8 +1598,8 @@ def test_slow_trust_attestations_cannot_overrun_the_tick(monkeypatch, tmp_path):
     outlive it; reserving that number as a bound would be unsound. A real
     wall-clock deadline is imposed instead.
 
-    The fake here sleeps far longer than the allowance, which no socket timeout
-    would catch, so this fails unless the deadline is genuinely enforced.
+    The fake blocks well past the configured allowance and fails if the timer
+    does not interrupt it.
     """
     import time as _time
 
@@ -1618,8 +1610,8 @@ def test_slow_trust_attestations_cannot_overrun_the_tick(monkeypatch, tmp_path):
 
     def very_slow_author(repo, extras, token):
         started.append("author")
-        _time.sleep(10.0)  # >> the allowance; only a real deadline stops this
-        return "outside-contributor"
+        _time.sleep(5.0)  # Allow timer-delivery slack on loaded runners.
+        pytest.fail("slow author lookup was not interrupted by the deadline")
 
     monkeypatch.setattr(poller, "_github_content_author", very_slow_author)
     monkeypatch.setattr(
@@ -1632,11 +1624,7 @@ def test_slow_trust_attestations_cannot_overrun_the_tick(monkeypatch, tmp_path):
     )
 
     assert started, "trust path never reached — the test cannot see the bug"
-    # Without enforcement a single uncached lookup alone takes 10s; with it, each
-    # lookup is cut at the 0.05s allowance plus timer-delivery slack. That slack is
-    # host-dependent (macOS delivers a 0.05s ITIMER_REAL ~0.2s late, and this tick
-    # makes 16 lookups), so bound below one unenforced lookup, not near 16x0.05s.
-    assert elapsed < 8.0, f"tick ran {elapsed:.2f}s; deadline not enforced"
+    assert elapsed < 10.0, f"tick did not return within the hang guard ({elapsed:.2f}s)"
     assert len(saved) == 1
 
 

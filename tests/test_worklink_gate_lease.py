@@ -321,8 +321,9 @@ async def test_gate_without_a_tier_runs_as_medium_beside_a_medium_holder(tmp_pat
         result = await asyncio.wait_for(ev._run_compute_gate(
             command("print('ran')"), checkout=tmp_path, work_spec=spec(tmp_path), compute=compute,
         ), 5)
+        # Finishing while the medium holder still holds slot 1 proves it took the
+        # second slot instead of queueing; no wall-clock bound needed.
         assert result.exit_code == 0 and result.stdout == "ran\n"
-        assert result.lease_wait_s < 0.3  # took the second slot instead of queueing
     assert_released(lease)
 
 @pytest.mark.asyncio

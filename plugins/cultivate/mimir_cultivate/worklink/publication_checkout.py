@@ -34,7 +34,30 @@ def reclaim_directory(fd: int, *, factory: bool = False) -> list[str]:
     return failed
 
 
-def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> bool:
+def _build_output_checkout(parts: tuple[str, ...]) -> bool:
+    """Allow factory checkout roots, never arbitrary control-plane descendants."""
+    from .factory_state import _valid_record_run_id
+
+    sandbox_run = None
+    if parts[:1] == (".factory-sandboxes",) and len(parts) >= 2:
+        sandbox_run = parts[1]
+        if not _valid_record_run_id(sandbox_run):
+            return False
+        parts = parts[2:]
+    if not parts:
+        return True
+    if len(parts) != 4 or parts[0] != ".factory":
+        return False
+    if parts[1] == "worktrees":
+        run = parts[2]
+    elif parts[2] == "worktrees":
+        run = parts[1]
+    else:
+        return False
+    return _valid_record_run_id(run) and (sandbox_run is None or run == sandbox_run)
+
+
+def validate_reclaim_checkout(fd: int, request: dict[str, Any], *, build_outputs: bool = False) -> bool:
     """Pin the checkout below its controller boundary and report factory layout."""
     from .worker_exec import _identity_integer, _positive_integer
 
@@ -42,29 +65,39 @@ def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> bool:
     attempt = _positive_integer(request, "attempt")
     identity = (_identity_integer(request, "device"), _identity_integer(request, "inode"))
     path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    root = worklink_checkout_root()
     try:
-        relative = path.relative_to(worklink_checkout_root())
+        relative = path.relative_to(root)
     except ValueError:
         raise RuntimeError("publication reclaim is outside the Worklink root") from None
     parts = relative.parts
+    nested = parts[2:3] == ("checkout",)
     if (
-        len(parts) not in {2, 3, 5}
+        len(parts) < 2
         or re.fullmatch(r"[A-Za-z0-9._-]+", parts[0]) is None
         or parts[0] in {".", ".."}
         or parts[1] != f"{issue}-{attempt}"
-        or len(parts) >= 3 and parts[2] != "checkout"
-        or len(parts) == 5 and (
-            parts[3] != ".factory-sandboxes"
-            or re.fullmatch(r"[A-Za-z0-9._-]+", parts[4]) is None
-            or parts[4] in {".", ".."}
-        )
     ):
         raise RuntimeError("publication reclaim checkout shape is invalid")
+    if build_outputs:
+        valid = _build_output_checkout(parts[3 if nested else 2:])
+    else:
+        valid = len(parts) == 2 or nested and (
+            len(parts) == 3 or len(parts) == 5 and parts[3] == ".factory-sandboxes"
+            and re.fullmatch(r"[A-Za-z0-9._-]+", parts[4]) is not None and parts[4] not in {".", ".."}
+        )
+    if not valid:
+        raise RuntimeError("publication reclaim checkout shape is invalid")
+
+    from .build_outputs import checkout_mount_id
+
     identities = get_identities()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     current = os.open("/", flags)
     try:
-        boundary = worklink_checkout_root().joinpath(*parts[:2 if len(parts) >= 3 else 1])
+        attempt_parent_depth = len(root.parts)
+        boundary = root.joinpath(*parts[:2 if nested else 1])
+        mount_id = None
         # Only the checkout and factory-internal descendants may be worker
         # writable. Never follow an ancestor symlink, even beneath the boundary.
         for depth, component in enumerate(path.parts[1:], start=1):
@@ -79,6 +112,10 @@ def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> bool:
             child = os.open(component, flags, dir_fd=current)
             os.close(current)
             current = child
+            if build_outputs and request["remove"] and depth == attempt_parent_depth:
+                mount_id = checkout_mount_id(current)
+        if mount_id is not None and checkout_mount_id(current) != mount_id:
+            raise RuntimeError("checkout crosses the attempt's mount boundary")
         observed = os.fstat(current)
         if (observed.st_dev, observed.st_ino) != identity:
             raise RuntimeError("publication reclaim checkout identity changed")
@@ -89,7 +126,7 @@ def validate_reclaim_checkout(fd: int, request: dict[str, Any]) -> bool:
             raise RuntimeError("publication reclaim checkout owner is invalid")
     finally:
         os.close(current)
-    return len(parts) >= 3
+    return nested
 
 
 def reclaim_for_publication(fd: int) -> list[str]:

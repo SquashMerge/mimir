@@ -46,7 +46,7 @@ REPO_TEST_UV_CACHE = Path("/opt/mimir-worklink/uv-cache")
 MAX_FDS = 3
 # Deliberately not imported from worker_client: this value must describe the
 # immutable executor installed in the root-owned image, not mutable controller code.
-EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v33-job-service-readiness"
+EXECUTOR_PROTOCOL_IDENTITY = "worklink-executor-v34-factory-build-outputs"
 # A launch records this nonce durably in the controller's leaf run state. It is
 # deliberately independent of image/protocol identity, which survives redeploys.
 EXECUTOR_INSTANCE_ID = str(uuid.uuid4())
@@ -1369,7 +1369,7 @@ def _handle_build_outputs(
     } or len(fds) != 1 or type(request["remove"]) is not bool):
         raise RuntimeError("build outputs requires the exact contract and one FD")
     _validate_executor_identity(request)
-    validate_reclaim_checkout(fds[0], request)
+    validate_reclaim_checkout(fds[0], request, build_outputs=True)
     result = operate_outputs(fds[0], request["directories"], remove=request["remove"])
     _send(connection, {"status": "build_outputs", "result": result})
 

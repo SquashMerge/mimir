@@ -412,9 +412,12 @@ outcome, and taint source domains without logging option values.
 - **Large** (`MIMIR_HEAVY_TIER=large`): measurements and anything that needs a
   quiet machine. Holds both main slots, then waits for running small jobs to
   finish before its command starts (at worst the small cap). While a large job
-  holds or reserves a main slot, new small jobs do not run beside it: they queue
-  in the main FIFO as medium, uncapped, and run after it (their metrics records
-  carry `promoted_from: "small"`).
+  holds or reserves a main slot (its published owner record says `large`), new
+  small jobs do not run beside it: they queue in the main FIFO as medium and run
+  after it, without the small wall-clock cap but with the small execution profile
+  (`nice +10`, the tool limits, the Linux CPU quota where available). Their
+  metrics records carry `promoted_from: "small"`. A main slot whose owner record is
+  not yet published does not promote anyone.
 
 Small jobs use `<lock>.small.lease` and `<lock>.small.lease2` (two slots by default),
 and the separate FIFO at `<lock>.small.queue/`. Apart from that promotion they
