@@ -5,15 +5,16 @@
 # each acquired by atomic mkdir. All participants must use this protocol: old lockf callers don't
 # interoperate, and kernel locks don't cross a VM bind mount.
 #
-# MIMIR_HEAVY_TIER=medium holds one slot, so two medium commands can share the
-# machine. large (the default) holds both main slots. Waiters start in
+# MIMIR_HEAVY_TIER=medium (the default) holds one slot, so two medium commands can
+# share the machine. large holds both main slots and waits for running small jobs. Waiters start in
 # (best-effort) arrival order, so later medium commands cannot starve a large
 # one. Use large for anything whose timing is measured. A
 # holder without a recorded tier (an older helper) counts as large, but an older
 # helper still WAITING sees only slot 1 and can start beside a medium: set medium
 # only once every participant on the lease runs this version. See heavy_run.py.
 # small (also scripts/heavy-small.sh) has separate slots and a separate FIFO,
-# with a wall-clock cap and lower CPU priority. It can run alongside either tier.
+# with a wall-clock cap and lower CPU priority. It runs beside medium jobs; while a
+# large job holds the machine, a new small job queues as medium and runs after it.
 #
 # The Python helper records host, pid, start time and timeout for humans. Only
 # its heartbeat counter determines staleness: waiters measure unchanged counters
@@ -43,7 +44,7 @@
 # Environment:
 #   MIMIR_HEAVY_LOCK_FILE       shared path (parent must exist and be writable)
 #   MIMIR_HEAVY_LOCK_TIMEOUT    overall timeout seconds (default 7200)
-#   MIMIR_HEAVY_TIER            small, medium or large (default large)
+#   MIMIR_HEAVY_TIER            small, medium or large (default medium)
 #   MIMIR_HEAVY_SMALL_SLOTS     separate slot count (default 1)
 #   MIMIR_HEAVY_SMALL_MAX_S     small command wall-clock cap (default 900)
 #   MIMIR_HEAVY_SMALL_GRACE_S   TERM-to-KILL grace (default 20)

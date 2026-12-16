@@ -92,6 +92,14 @@ def start(tmp_path: Path):
         child.communicate(timeout=15)
 
 
+def _default_large(launch):
+    """These tests pin large-tier (whole-machine) behaviour; the helper defaults to medium."""
+    def launch_large(*args, **extra):
+        extra.setdefault("MIMIR_HEAVY_TIER", "large")
+        return launch(*args, **extra)
+    return launch_large
+
+
 def _blocking_payload(release: Path) -> str:
     return ("from pathlib import Path; import time; "
             f"p=Path({str(release)!r})\nwhile not p.exists(): time.sleep(.01)")
@@ -99,6 +107,7 @@ def _blocking_payload(release: Path) -> str:
 
 @pytest.mark.parametrize("status", [0, 3])
 def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) -> None:
+    start = _default_large(start)
     release = tmp_path / "release"
     child = start(sys.executable, "-c",
                   "import os,sys; print(os.environ['MIMIR_HEAVY_LOCK_HELD'], flush=True); "
@@ -121,6 +130,7 @@ def test_release_on_exit_and_owner_metadata(tmp_path: Path, start, status: int) 
 
 
 def test_two_wrappers_serialize(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     release = tmp_path / "release"
     first = start(sys.executable, "-c", _blocking_payload(release))
     heartbeat = _lease(tmp_path) / "heartbeat"
@@ -145,7 +155,8 @@ def test_hundreds_of_raced_acquisitions_have_one_holder(tmp_path: Path) -> None:
                f"log=Path({str(tmp_path / 'completed')!r}); time.sleep(.002); "
                "f=log.open('a'); f.write('done\\n'); f.close(); p.rmdir()")
     with ThreadPoolExecutor(max_workers=12) as pool:
-        results = list(pool.map(lambda _: _run(tmp_path, sys.executable, "-c", payload), range(240)))
+        results = list(pool.map(lambda _: _run(tmp_path, sys.executable, "-c", payload,
+                                               MIMIR_HEAVY_TIER="large"), range(240)))
     assert all(p.returncode == 0 for p in results), [p.stderr for p in results if p.returncode]
     assert len((tmp_path / "completed").read_text().splitlines()) == 240
     assert not _lease(tmp_path).exists()
@@ -167,6 +178,7 @@ def test_signal_kills_command_group_before_release(tmp_path: Path, start, sig: i
 
 
 def test_overall_timeout_covers_queue_and_execution(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     holder = start("sleep", "60", MIMIR_HEAVY_LOCK_TIMEOUT="3")
     _wait(lambda: (_lease(tmp_path) / "owner").exists())
     queued = start("touch", str(tmp_path / "unexpected"), MIMIR_HEAVY_LOCK_TIMEOUT="0.3")
@@ -293,6 +305,7 @@ def _observe(module, fd):
 
 
 def test_stale_lease_has_single_winner_among_process_waiters(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     _frozen(tmp_path, timestamp=10**12)  # future owner time must not prevent recovery
     payload = ("from pathlib import Path; import time; "
                f"p=Path({str(tmp_path / 'active')!r}); p.mkdir(); time.sleep(.05); p.rmdir()")
@@ -967,6 +980,7 @@ def test_two_medium_jobs_share_the_lease_and_a_third_waits(tmp_path: Path, start
 
 
 def test_waiting_large_job_runs_alone_before_later_medium_jobs(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     entered = {name: tmp_path / f"{name}-in" for name in ("m1", "large", "m2")}
     release = {name: tmp_path / f"{name}-release" for name in ("m1", "large", "m2")}
     m1 = start(sys.executable, "-c", _marking_payload(entered["m1"], release["m1"]), MIMIR_HEAVY_TIER="medium")
@@ -1039,6 +1053,7 @@ def test_legacy_large_intent_still_blocks_new_medium_jobs(tmp_path: Path, monkey
 
 
 def test_medium_pair_handoff_keeps_a_v2_large_out_until_the_slot_two_medium_exits(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     # The slot-1 medium leaves first; slot 1 is free while slot 2's medium runs on.
     entered = {name: tmp_path / f"{name}-in" for name in ("m1", "m2", "large")}
     release = {name: tmp_path / f"{name}-release" for name in ("m1", "m2", "large")}
@@ -1088,6 +1103,7 @@ def test_documented_gap_a_slot_one_only_helper_can_join_a_slot_two_medium(tmp_pa
 
 
 def test_jobs_start_in_arrival_order(tmp_path: Path, start) -> None:
+    start = _default_large(start)
     # A large job holds the machine; three medium jobs queue behind it in order.
     entered = {name: tmp_path / f"{name}-in" for name in ("large", "a", "b", "c")}
     release = {name: tmp_path / f"{name}-release" for name in ("large", "a", "b", "c")}
@@ -1451,25 +1467,113 @@ def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
     finally:
         os.close(fd)
 
-    large_in, large_go = tmp_path / "large-in", tmp_path / "large-go"
-    large = start(sys.executable, "-c", _marking_payload(large_in, large_go))
-    _wait(large_in.exists)
-    assert _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
-    medium_in = tmp_path / "medium-in"
-    medium = start("touch", str(medium_in), MIMIR_HEAVY_TIER="medium")
-    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 1)
+    # A medium job runs beside small-lane work: the pools have separate slots.
+    medium_in, medium_go = tmp_path / "medium-in", tmp_path / "medium-go"
+    medium = start(sys.executable, "-c", _marking_payload(medium_in, medium_go),
+                   MIMIR_HEAVY_TIER="medium")
+    _wait(medium_in.exists)
+    assert _lease(tmp_path).is_dir() and _slot(tmp_path, "small.lease").is_dir()
 
     next_in = tmp_path / "next-in"
     next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
+    assert not _slot(tmp_path, "queue").exists() or not _tickets(_slot(tmp_path, "queue"))
     first_go.touch()
     _wait(next_in.exists)
-    assert large.poll() is None and not medium_in.exists()
-    large_go.touch()
-    for child in (small, next_small, large, medium):
+    assert medium.poll() is None
+    medium_go.touch()
+    for child in (small, next_small, medium):
         assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
-    assert medium_in.exists()
 
+
+def test_large_job_drains_small_lane_and_promotes_new_small_jobs(tmp_path: Path, start) -> None:
+    """A large job gets a quiet machine (Jason, 2026-12-15).
+
+    It waits for running small jobs to finish, and small jobs that arrive while it
+    holds the machine queue behind it as medium instead of running beside it. They
+    lose the small lane and its cap but keep the small execution profile.
+    """
+    small_in, small_go = tmp_path / "small-in", tmp_path / "small-go"
+    small = start(sys.executable, "-c", _marking_payload(small_in, small_go), script=SMALL_SCRIPT)
+    _wait(small_in.exists)
+
+    large_in, large_go = tmp_path / "large-in", tmp_path / "large-go"
+    large = start(sys.executable, "-c", _marking_payload(large_in, large_go),
+                  MIMIR_HEAVY_TIER="large")
+    _wait(lambda: _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir())
+    time.sleep(0.5)
+    assert not large_in.exists(), "the large job started beside a running small job"
+
+    # Arrives while the large job holds the machine; would be capped at 0.3 s as small.
+    late_in = tmp_path / "late-in"
+    late = start(sys.executable, "-c",
+                 "import os, time, pathlib; time.sleep(1); "
+                 f"pathlib.Path({str(late_in)!r}).write_text("
+                 "f\"{os.getpriority(os.PRIO_PROCESS, 0)} {os.environ['CARGO_BUILD_JOBS']}\")",
+                 MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_SMALL_MAX_S="0.3",
+                 MIMIR_HEAVY_LABEL="late lint")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 1)  # queued in the MAIN pool
+    assert not _tickets(_slot(tmp_path, "small.queue"))
+
+    small_go.touch()
+    _wait(large_in.exists)  # the small lane drained, so the large job starts
+    time.sleep(0.5)
+    assert not late_in.exists() and late.poll() is None, "promoted job ran beside the large job"
+    large_go.touch()
+    _, err = late.communicate(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
+    assert late.returncode == 0 and late_in.exists(), err  # ran uncapped, after the large job
+    assert "queues as medium and runs after it" in err
+    # Promotion changes queue placement and the cap, not the execution profile.
+    niceness, cargo_jobs = late_in.read_text().split()
+    assert int(niceness) == min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10)
+    assert cargo_jobs == "4"
+    for child in (small, large):
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    records = [json.loads(line) for line in _slot(tmp_path, "metrics").read_text().splitlines()]
+    promoted = [r for r in records if r.get("label") == "late lint"]
+    assert len(promoted) == 1
+    assert promoted[0]["tier"] == "medium" and promoted[0]["promoted_from"] == "small"
+    assert promoted[0]["cap_killed"] is False
+    assert all("promoted_from" not in r for r in records if r.get("label") != "late lint")
+
+
+def test_initializing_main_slot_does_not_promote_a_small_job(tmp_path: Path) -> None:
+    """A main slot with no published owner record is not a large job.
+
+    ``Lease.try_take`` creates the slot before ``_hold`` publishes its owner. A small
+    job that looks in that window must stay in its lane and keep its cap; promoting
+    on an unconfirmed holder would move it to the main FIFO, uncapped, for good.
+    """
+    _lease(tmp_path).mkdir()  # a medium holder paused between slot creation and publication
+    result = _run(tmp_path, sys.executable, "-c", "import time; time.sleep(5)",
+                  script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1",
+                  MIMIR_HEAVY_SMALL_MAX_S="0.5", MIMIR_HEAVY_SMALL_GRACE_S="0.2",
+                  MIMIR_HEAVY_LOCK_TIMEOUT="5")
+    assert result.returncode == 125, result  # the small cap fired: it ran in the small lane
+    assert "queues as medium" not in result.stderr
+    record = json.loads(_slot(tmp_path, "metrics").read_text().splitlines()[-1])
+    assert record["tier"] == "small" and record["cap_killed"] is True
+    assert "promoted_from" not in record
+
+
+def test_published_legacy_owner_without_a_tier_still_promotes(tmp_path: Path) -> None:
+    """A published owner record with no tier is an older whole-machine lease: large."""
+    _lease(tmp_path).mkdir()
+    (_lease(tmp_path) / "owner").write_text(json.dumps({"pid": 1, "host": "legacy-helper"}))
+    result = _run(tmp_path, sys.executable, "-c", "print('unexpectedly ran')",
+                  script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1", MIMIR_HEAVY_LOCK_TIMEOUT="2")
+    assert "queues as medium and runs after it" in result.stderr, result
+    assert result.returncode == 124 and "unexpectedly ran" not in result.stdout
+
+
+def test_default_tier_is_medium(tmp_path: Path, start) -> None:
+    release = tmp_path / "release"
+    child = start(sys.executable, "-c", "print(1, flush=True)\n" + _blocking_payload(release))
+    assert child.stdout.readline().strip() == "1"
+    assert json.loads((_lease(tmp_path) / "owner").read_text())["tier"] == "medium"
+    assert not _slot(tmp_path, "lease2").exists()
+    release.touch()
+    assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
     queue = _slot(tmp_path, "small.queue")
@@ -1704,9 +1808,10 @@ def test_small_group_permission_error_is_only_ignored_on_macos(monkeypatch, plat
 
 
 def test_metrics_appended_by_all_tiers_and_reported(tmp_path: Path, start) -> None:
-    children = [start("true", MIMIR_HEAVY_TIER=tier) for tier in ("small", "medium", "large")]
-    for child in children:
-        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    # One after another: a small job that arrives while a large one holds the machine
+    # is promoted to medium, which would make the tier set depend on timing.
+    for tier in ("small", "medium", "large"):
+        assert start("true", MIMIR_HEAVY_TIER=tier).wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
     metrics = _slot(tmp_path, "metrics")
     records = [json.loads(line) for line in metrics.read_text().splitlines()]
     assert stat.S_IMODE(metrics.stat().st_mode) == 0o666
@@ -1816,3 +1921,33 @@ def test_metrics_never_record_a_wrapper_option_value(tmp_path: Path, start) -> N
     assert module._command_summary(["env", "-a", "s3cr3t-argv0", "/usr/bin/true"]) == "env"
     text = _slot(tmp_path, "metrics").read_text()
     assert "s3cr3t" not in text and json.loads(text)["cmd"] == "sh"
+
+
+def test_small_job_that_loses_a_race_with_a_large_job_gives_its_slot_back(tmp_path: Path,
+                                                                          monkeypatch) -> None:
+    # A large job can take the machine between the small job's check and its slot.
+    module = _helper()
+    answers = iter([False, True])  # clear before taking the slot, large right after
+    monkeypatch.setattr(module, "_large_active", lambda base, stale: next(answers))
+    held = module.Heartbeat()
+    base = str(tmp_path / "heavy.lock")
+    assert module._acquire_small(base, 1, 600, 0.03, held) is False
+    assert held.held == {}  # neither the slot nor the ticket is kept
+    assert not Path(base + ".small.lease").exists()
+    assert not _tickets(Path(base + ".small.queue"))
+
+
+def test_large_drain_breaks_a_crashed_small_holder(tmp_path: Path, start) -> None:
+    module = _helper()
+    crashed = module.Lease(Path(str(tmp_path / "heavy.lock") + ".small.lease"), 600)
+    fd = crashed.try_take()
+    assert fd is not None
+    module._hold(fd, "small", "slot1")  # owner record and a heartbeat that never advances
+    os.close(fd)
+    large_in, large_go = tmp_path / "large-in", tmp_path / "large-go"
+    large = start(sys.executable, "-c", _marking_payload(large_in, large_go),
+                  MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="1.2")
+    _wait(large_in.exists, seconds=30)
+    assert not crashed.path.exists()
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
