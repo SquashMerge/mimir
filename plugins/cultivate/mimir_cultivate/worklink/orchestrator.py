@@ -3462,6 +3462,58 @@ class WorklinkRunner:
                                  review_ready=ready, pr_url=evidence.pr_url, evidence_path=path,
                                  checkout=Path(evidence.checkout), branch=evidence.branch)
 
+    async def _prove_ci_continuation_quiescent(
+        self, claim: ClaimRecord, checkpoint_state: WorklinkRunState,
+        retained: WorklinkRunState | None, checkpoint: Mapping[str, Any], *, record_proof: bool,
+    ) -> WorklinkRunResult | None:
+        """Cancel and clean up a dead CI controller's builder session, or refuse.
+
+        Boot reattach verifies this before its private restart entry. The reaper
+        continues a protected wait directly, so it proves the same quiescence and
+        records it on the checkpoint. Failure is an operator incident, never a
+        continuation beside a possibly live session.
+        """
+        from .ci_recovery import record_retired_ci_sessions, retired_ci_sessions
+        from .compute import OpenCodeDaemonComputeBackend
+        from .worker_client import WorkerClient
+
+        proven = retired_ci_sessions(dict(checkpoint))
+        pending: dict[tuple[str, str], tuple[LaunchHandle, WorklinkRunState]] = {}
+        for source in (retained, checkpoint_state):
+            handle = _state_session_handle(source) if source is not None else None
+            if handle is not None:
+                identity = (handle.opencode_session_id, handle.launch_generation)
+                if identity not in proven:
+                    pending.setdefault(identity, (handle, source))
+        if not pending:
+            return None
+        try:
+            for handle, source in pending.values():
+                session_compute = OpenCodeDaemonComputeBackend(client=WorkerClient.for_path_checkout(
+                    Path(source.checkout), issue_id=source.issue_id, attempt=source.attempt,
+                    run_uid=get_identities().worklink_uid))
+                await session_compute.cancel(handle)
+                await session_compute.cleanup(handle)
+        except Exception as exc:
+            reason = (
+                "CI continuation cannot prove its retained builder session quiescent: "
+                + redact_text(str(exc))[:500]
+                + "; operator action required: restore the Worklink daemon and verify the session is "
+                "stopped; the CI wait stays parked until cancellation is verified"
+            )
+            incident = self._begin_incident_invocation(True).record(
+                producer="ci_resume_quiescence", home=self.home, issue_id=claim.issue_id,
+                attempt=claim.attempt, error=reason, exit_status=1, autonomous=True,
+                preserved_ref=checkpoint_state.branch or None, work_path=checkpoint_state.checkout or None,
+            )
+            _log_event("worklink_ci_resume_quiescence_unverified", issue_id=claim.issue_id,
+                       attempt=claim.attempt, reason=reason)
+            return WorklinkRunResult(claim.issue_id, claim.attempt, "refused", reason=reason,
+                                     incident_recorded=incident is not None)
+        if record_proof:
+            record_retired_ci_sessions(self.home, claim.issue_id, set(pending))
+        return None
+
     async def resume_starved_ci(
         self, issue_id: int, *, _restart_state: WorklinkRunState | None = None,
     ) -> WorklinkRunResult:
@@ -3542,6 +3594,14 @@ class WorklinkRunner:
                 )
             ):
                 return refused("protected CI continuation cannot verify its retained reservation")
+            # A dead controller's wait can name a retained builder session. Prove
+            # it quiescent before any continuation effect, as boot reattach does.
+            if restarting_protected:
+                unproven = await self._prove_ci_continuation_quiescent(
+                    claim, state, retained, protected_checkpoint, record_proof=decision is None,
+                )
+                if unproven is not None:
+                    return unproven
             if decision is not None:
                 if not known_retired:
                     return refused("CI terminal decision does not match quiescent retained worker state")

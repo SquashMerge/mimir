@@ -150,6 +150,39 @@ def save_starved_reruns(
     atomic_write_json(path, payload)
 
 
+def retired_ci_sessions(payload: dict) -> set[tuple[str, str]]:
+    """Builder sessions whose quiescence this checkpoint's continuation proved.
+
+    A malformed entry proves nothing, so its session is cancelled again.
+    """
+    proof = payload.get("retired_sessions")
+    if not isinstance(proof, list):
+        return set()
+    return {
+        (row[0], row[1]) for row in proof
+        if isinstance(row, list) and len(row) == 2 and all(isinstance(value, str) and value for value in row)
+    }
+
+
+def record_retired_ci_sessions(home: Path, issue_id: int, sessions: set[tuple[str, str]]) -> None:
+    """Bind verified builder-session retirement to the protected checkpoint.
+
+    Written only after cancellation and cleanup succeeded, under the issue lease.
+    The resumed wait replaces the checkpoint with a state naming no session.
+    """
+    from .pr_ownership import update_leaf_ci_checkpoint
+
+    path = checkpoint_path(home, issue_id)
+    payload = checkpoint_payload(path, authority_home=home)
+    _, claim, evidence = _parse_checkpoint(path, payload, authority_home=home)
+    previous = _checkpoint_identity(payload)
+    payload["retired_sessions"] = sorted(map(list, retired_ci_sessions(payload) | sessions))
+    update_leaf_ci_checkpoint(home, claim.issue_id, claim.attempt, evidence.pr_url,
+                              previous=previous, checkpoint=_checkpoint_identity(payload), payload=payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, payload)
+
+
 def _probe_name(issue: int) -> str:
     return f"ci-probe-{issue}.json"
 
