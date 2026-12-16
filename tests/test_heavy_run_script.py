@@ -2027,21 +2027,26 @@ def _kill_helper(directory: Path) -> None:
     _wait(gone)
 
 
-def test_killed_slot_holder_is_broken_without_waiting_out_the_stale_window(
-        tmp_path: Path, start) -> None:
+def test_killed_slot_holder_is_not_reclaimed_while_its_payload_lives(tmp_path: Path, start) -> None:
+    """Helper death alone does not free a held slot (mimirbot review of #478).
+
+    The payload runs in its own session; a SIGKILLed helper skips the cleanup that
+    kills it, so the workload can still be running. A successor must not be admitted
+    beside it on the fast path: held slots keep the ordinary stale window.
+    """
     held_in, held_go = tmp_path / "held-in", tmp_path / "held-go"
     holder = start(sys.executable, "-c", _marking_payload(held_in, held_go), MIMIR_HEAVY_TIER="large")
     try:
         _wait(held_in.exists)
         owner = json.loads((_lease(tmp_path) / "owner").read_text())
-        assert owner["pid_namespace"] and owner["boot_id"]  # new owner records qualify
+        assert owner["pid_namespace"] and owner["boot_id"]  # would qualify as provably dead
         _kill_helper(_lease(tmp_path))
         after = tmp_path / "after"
-        started = time.monotonic()
-        # The default 600 s stale window would make this wait ten minutes.
-        follower = start("touch", str(after), MIMIR_HEAVY_TIER="large", MIMIR_HEAVY_STALE_SECONDS="600")
-        assert follower.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
-        assert after.exists() and time.monotonic() - started < 60
+        follower = start("touch", str(after), MIMIR_HEAVY_TIER="large",
+                         MIMIR_HEAVY_STALE_SECONDS="600", MIMIR_HEAVY_LOCK_TIMEOUT="3")
+        assert follower.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 124  # queued, never admitted
+        assert not after.exists() and _lease(tmp_path).is_dir()
+        assert not held_go.exists()  # the orphaned payload was still live throughout
     finally:
         held_go.touch()  # lets the orphaned payload of the killed helper exit
         holder.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS)
@@ -2181,6 +2186,25 @@ def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Pa
     _wait(large_in.exists)
     large_go.touch()
     assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_large_job_ages_out_a_dead_higher_slot_holder(tmp_path: Path) -> None:
+    """A 2-slot large job waiting for slot 3 must still break a dead holder there.
+
+    The slot-3 holder cannot use the immediate dead-owner path (a held slot, from
+    an older record without a pid namespace), so only the heartbeat window can free
+    it. The waiter must keep one probe per slot across polls; a fresh probe every
+    round would see the slot for the first time forever (mimirbot review of #479).
+    """
+    slot3 = _slot(tmp_path, "lease3")
+    slot3.mkdir()
+    (slot3 / "owner").write_text(json.dumps({"tier": "medium", "role": "slot3"}))
+    (slot3 / "heartbeat").write_text("1\n")  # never advances: its helper is gone
+    ran = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(ran), MIMIR_HEAVY_TIER="large",
+                  MIMIR_HEAVY_STALE_SECONDS="1", MIMIR_HEAVY_LOCK_TIMEOUT="15")
+    assert result.returncode == 0, result
+    assert ran.exists() and not slot3.exists()
 
 
 def test_medium_never_takes_a_higher_slot_beside_a_large_job(tmp_path: Path, start) -> None:

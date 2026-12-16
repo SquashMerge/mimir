@@ -317,9 +317,12 @@ class Lease:
         try:
             owner = _read_owner(fd)
             observation = _observation(fd, owner)
-            if _owner_process_gone(owner):
-                # Provably dead holder on this host: no need to wait out the
-                # heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+            if owner.get("role") == "ticket" and _owner_process_gone(owner):
+                # A provably dead waiter's ticket on this host: no need to wait out
+                # the heartbeat window (a killed waiter used to stall the FIFO 10+ min).
+                # Held slots keep the window: the payload runs in its own session and
+                # can outlive a SIGKILLed helper, so helper death alone does not prove
+                # the slot's workload has stopped.
                 if _break_stale(self.path, fd, observation):
                     self._previous = None
                 return
@@ -613,6 +616,10 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
     # Transition: helpers started before the FIFO queue (2026-11-21) mark a
     # waiting large job with ``<file>.intent``. Honour it so they are not skipped.
     legacy_intent = Lease(Path(base + ".intent").absolute(), stale)
+    # Stale detection needs the same probe across polls (as in _drain_small): a
+    # fresh Lease each round would see every higher slot for the first time and
+    # never age a dead holder that cannot use the immediate dead-owner path.
+    other_probes: dict[Path, Lease] = {}
     queue = Queue(base, stale)
     ticket, tfd = queue.enqueue()
     hb.held[ticket] = tfd
@@ -672,7 +679,8 @@ def _acquire(base: str, tier: str, stale: float, interval: float, hb: Heartbeat,
                 # Slots beyond our own count belong to participants configured
                 # with more. Wait for them to drain; a medium cannot take one
                 # while we hold slot 1, so this converges.
-                others = _other_main_slots(base, slots, stale)
+                others = [other_probes.setdefault(lease.path, lease)
+                          for lease in _other_main_slots(base, slots, stale)]
                 for other in others:
                     other.probe_stale()
                 if not any(other.path.exists() for other in others):
