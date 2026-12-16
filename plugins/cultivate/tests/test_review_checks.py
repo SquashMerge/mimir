@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from mimir.tools.refusals import ToolPolicyRefusal
-from mimir_cultivate import forge, review_guard
-from mimir_cultivate.review_checks import approval_blocker
+from mimir_cultivate import forge, review_checks, review_guard
+from mimir_cultivate.review_checks import (
+    LocalVerifyAttestation, StarvedCIReview, approval_blocker, local_verify_qualifier,
+)
+from mimir_cultivate.worklink.ci_gate import queued_runner_starvation_blocker
+from test_ci_live_guards import mutate
 from test_forge import _runtime
 
 
@@ -94,17 +99,12 @@ def test_approval_blocker_rejects_other_reported_head(kind):
 
 
 @pytest.mark.parametrize("kind,expression", [
-    ("checks", 'row.get("head_sha", expected_head) != expected_head'),
+    ("checks", 'row.get("head_sha", head_default) != expected_head'),
     ("status", 'row.get("sha", expected_head) != expected_head'),
-    ("status_envelope", 'status_data.get("sha", expected_head) != expected_head'),
+    ("status_envelope", 'status_data.get("sha", head_default) != expected_head'),
 ])
 def test_approval_reported_head_mutants(monkeypatch, kind, expression):
-    import inspect
-    import mimir_cultivate.review_checks as checks_module
-    source = inspect.getsource(checks_module.approval_blocker)
-    namespace = dict(vars(checks_module))
-    exec(compile(source.replace(expression, "False", 1), "<ci-head-mutant>", "exec"), namespace)
-    monkeypatch.setattr(__import__(__name__, fromlist=["x"]), "approval_blocker", namespace["approval_blocker"])
+    mutate(monkeypatch, review_checks, "approval_decision", expression, "False")
     with pytest.raises((AssertionError, TypeError)):
         test_approval_blocker_rejects_other_reported_head(kind)
 
@@ -249,20 +249,13 @@ def test_approval_status_completeness_recovers():
 
 
 def test_approval_status_completeness_mutant(monkeypatch):
-    import inspect
-    import mimir_cultivate.review_checks as checks_module
-    source = inspect.getsource(checks_module.approval_blocker)
-    namespace = dict(vars(checks_module))
-    exec(compile(source.replace('"total_count" in status_data and (', "False and (", 1),
-        "<status-completeness-mutant>", "exec"), namespace)
-    monkeypatch.setattr(__import__(__name__, fromlist=["x"]), "approval_blocker", namespace["approval_blocker"])
+    mutate(monkeypatch, review_checks, "approval_decision", '"total_count" in status_data and (', "False and (")
     with pytest.raises((AssertionError, TypeError)):
         test_approval_status_completeness_recovers()
 
 
 @pytest.mark.parametrize("boundary", ["forge", "cli"])
 def test_approval_live_ci_verification_mutants(monkeypatch, boundary):
-    from test_ci_live_guards import mutate
     if boundary == "forge":
         mutate(monkeypatch, forge.GitHubForgeClient, "submit_review",
             "blocker = approval_blocker(checks, statuses, expected_head=scope.observed_head_sha)",
@@ -320,3 +313,181 @@ def test_forge_refuses_approval_after_head_moves(monkeypatch):
         client.submit_review(_runtime().context.repo_pr_action_scope,
                              forge.ReviewVerdict.APPROVE, "review")
     assert calls == [("GET", "/repos/owner/repo/pulls/17")]
+
+
+_QUALIFIER = "d" * 40
+_ATTESTATION_HEADER = "**Supervisor local-verify attestation**"
+_QUALIFIER_LINE = f"- **Qualifier:** `{_QUALIFIER}`"
+_VERIFY_LINE = "- **Local verify:** `./tools/verify` passed (CARGO_INCREMENTAL=0, medium lease)."
+
+
+def test_existing_supervisor_report_format():
+    text = (
+        f"{_ATTESTATION_HEADER} (owner ruling 2026-12-16).\n\n"
+        f"- **Batch qualifier:** `{_QUALIFIER}`, signed (G). Sole parent main `a507c01f`.\n"
+        "- **Composition:** PR heads listed here.\n"
+        "- **Local verify:** a fresh `./tools/verify` on the host Mac (CARGO_INCREMENTAL=0, medium lease). "
+        "5/5 lanes (rust, tests, semantic, cohorts, checks): 6,274 nextest passed, 42 skipped. Evidence follows.\n"
+    )
+    assert local_verify_qualifier(text) == _QUALIFIER
+    assert local_verify_qualifier(text.replace("5/5 lanes", "4/5 lanes")) is None
+
+
+@pytest.mark.parametrize("old,new", [
+    (_ATTESTATION_HEADER, "> " + _ATTESTATION_HEADER),
+    (_QUALIFIER, _QUALIFIER[:8]),
+    (_QUALIFIER_LINE, f"{_QUALIFIER_LINE}\n- **Batch qualifier:** `{'e' * 40}`"),
+    (_VERIFY_LINE, ""),
+    (" passed ", " failed "),
+    ("CARGO_INCREMENTAL=0", "CARGO_INCREMENTAL=1"),
+    ("medium lease", "small lease"),
+])
+def test_attestation_must_declare_passing_full_verify(old, new):
+    body = f"{_ATTESTATION_HEADER}\n\n{_QUALIFIER_LINE}\n{_VERIFY_LINE}"
+    assert local_verify_qualifier(body) == _QUALIFIER
+    assert local_verify_qualifier(body.replace(old, new)) is None
+
+
+def test_attestation_cannot_use_an_example_in_a_code_block(monkeypatch):
+    body = f"{_ATTESTATION_HEADER}\n\n```markdown\n{_QUALIFIER_LINE}\n{_VERIFY_LINE}\n```"
+    assert review_checks.local_verify_qualifier(body) is None
+    mutate(monkeypatch, review_checks, "local_verify_qualifier",
+           'list(takewhile(lambda line: line.startswith("- "), (line for line in lines[1:] if line.strip())))',
+           "lines[1:]")
+    with pytest.raises(AssertionError):
+        assert review_checks.local_verify_qualifier(body) is None
+
+
+@pytest.mark.parametrize("clause, old, new", [
+    (" or not _ATTESTATION_HEADING.fullmatch(lines[0])", _ATTESTATION_HEADER, "> " + _ATTESTATION_HEADER),
+    ("len(qualifiers) != 1 or ", _QUALIFIER_LINE, f"{_QUALIFIER_LINE}\n{_QUALIFIER_LINE}"),
+    (" or len(verifies) != 1", _VERIFY_LINE, f"{_VERIFY_LINE}\n{_VERIFY_LINE}"),
+    (" or not _VERIFY_PASSED.fullmatch(verifies[0])", " passed ", " failed "),
+])
+def test_attestation_parser_mutants(monkeypatch, clause, old, new):
+    mutate(monkeypatch, review_checks, "local_verify_qualifier", clause, "")
+    body = f"{_ATTESTATION_HEADER}\n\n{_QUALIFIER_LINE}\n{_VERIFY_LINE}".replace(old, new)
+    assert local_verify_qualifier(body) is None
+    # The same rejection assertion detects the permissive replacement.
+    with pytest.raises(AssertionError):
+        assert review_checks.local_verify_qualifier(body) is None
+
+
+def _starved_ci_approval(*, updates=None, job_blocker=None, attestation=None, expected_head="a" * 40):
+    head = "a" * 40
+    rows = {
+        name: {"name": name, "head_sha": head, "app": {"slug": "github-actions"},
+               "status": state, "conclusion": conclusion}
+        for name, state, conclusion in [
+            ("ubuntu", "completed", "success"), ("macOS", "completed", "success"),
+            ("browser", "queued", None), ("tests", "queued", None),
+        ]
+    }
+    checks = {"check_runs": list(rows.values()), "total_count": len(rows)}
+    status = {"context": "legacy", "state": "success"}
+    statuses = {"sha": head, "statuses": [status], "total_count": 1}
+    for target, patch in (updates or {}).items():
+        targets = {**rows, "status": status, "statuses": statuses}
+        targets[target].update(patch)
+    if statuses["total_count"] is None:
+        del statuses["total_count"]
+    evidence = StarvedCIReview(
+        frozenset({"ubuntu", "macOS"}), job_blocker or (lambda row: None),
+        lambda: attestation or LocalVerifyAttestation(_QUALIFIER, 42),
+    )
+    return approval_blocker(checks, statuses, expected_head=expected_head, starved_ci=evidence)
+
+
+def test_approval_blocker_allows_only_runner_starved_unfinished_checks(monkeypatch):
+    observed = []
+    assert _starved_ci_approval(job_blocker=lambda row: observed.append(row["name"])) is None
+    assert observed == ["browser", "tests"]
+
+    def assert_blocked():
+        blocker = _starved_ci_approval(
+            job_blocker=lambda row: "CI job has a runner" if row["name"] == "tests" else None,
+        )
+        assert blocker == "CI job has a runner"
+
+    assert_blocked()
+    mutate(monkeypatch, review_checks, "approval_decision",
+           "if blocker := starved_ci.queued_job_blocker(row):",
+           "if (blocker := starved_ci.queued_job_blocker(row)) and False:")
+    with pytest.raises(AssertionError):
+        assert_blocked()
+
+
+@pytest.mark.parametrize("conclusion", ["neutral", "skipped"])
+def test_completed_non_required_checks_keep_existing_passing_conclusions(conclusion):
+    assert _starved_ci_approval(updates={"tests": {"status": "completed", "conclusion": conclusion}}) is None
+
+
+@pytest.mark.parametrize("target,patch,reason,clause,replacement", [
+    ("ubuntu", {"conclusion": "failure"}, "non-passing completed check",
+     'if state != "completed" or not isinstance(conclusion, str) or conclusion not in _PASSING:',
+     'if starved_ci is None and (state != "completed" or conclusion not in _PASSING):'),
+    ("status", {"state": "error"}, "non-passing commit status",
+     "if state not in _PASSING:", "if starved_ci is None and state not in _PASSING:"),
+    ("statuses", {"total_count": None}, "could not be read completely",
+     'or (starved_ci is not None and "total_count" not in status_data)', ""),
+    ("macOS", {"name": "missing macOS check"}, "every configured platform",
+     "if not starved_ci.required_passing_checks <= passed:", "if False:"),
+    ("macOS", {"conclusion": "neutral"}, "every configured platform",
+     'if starved_ci is not None and conclusion == "success":',
+     "if starved_ci is not None and conclusion in _PASSING:"),
+    ("ubuntu", {"app": {"slug": "other-app"}}, "every configured platform",
+     'and app.get("slug") == "github-actions"', ""),
+    ("browser", {"status": "in_progress"}, "every unfinished check to be queued",
+     'row["status"] != "queued" or ', ""),
+    ("tests", {"conclusion": "failure"}, "every unfinished check to be queued",
+     ' or row.get("conclusion") is not None', ""),
+    ("ubuntu", {"head_sha": None}, "check head does not match",
+     'row.get("head_sha", head_default) != expected_head', "False"),
+    ("statuses", {"sha": None}, "status head does not match",
+     'status_data.get("sha", head_default) != expected_head', "False"),
+])
+def test_starved_ci_refusal_and_mutant(monkeypatch, target, patch, reason, clause, replacement):
+    def assert_blocked():
+        blocker = _starved_ci_approval(updates={target: patch})
+        assert blocker is not None and reason in blocker
+
+    assert_blocked()
+    mutate(monkeypatch, review_checks, "approval_decision", clause, replacement)
+    with pytest.raises(AssertionError):
+        assert_blocked()
+
+
+def test_starved_ci_requires_exact_head_and_attestation(monkeypatch):
+    assert _starved_ci_approval(expected_head=None) == "CI exception requires an exact head"
+    with monkeypatch.context() as patch:
+        mutate(patch, review_checks, "approval_decision",
+               "not isinstance(expected_head, str) or not _FULL_SHA.fullmatch(expected_head)", "False")
+        with pytest.raises(AssertionError):
+            assert _starved_ci_approval(expected_head=None) == "CI exception requires an exact head"
+    denial = "CI exception requires a passing local verify attestation"
+    assert _starved_ci_approval(attestation=denial) == denial
+    mutate(monkeypatch, review_checks, "approval_decision", "if isinstance(attestation, str):", "if False:")
+    with pytest.raises(AssertionError):
+        assert _starved_ci_approval(attestation=denial) == denial
+
+
+def test_live_runner_starvation_requires_a_verified_queue_time_at_least_the_minimum(monkeypatch):
+    from mimir_cultivate.worklink import ci_gate
+
+    now = datetime(2026, 12, 16, 17, 3, 8, tzinfo=timezone.utc)
+    threshold = now - timedelta(minutes=90)
+    job = {
+        "status": "queued", "conclusion": None, "steps": [],
+        "runner_id": 0, "runner_name": "", "created_at": threshold.isoformat(),
+    }
+    assert queued_runner_starvation_blocker(job, min_queued_minutes=90, now=now) is None
+    job["created_at"] = (threshold + timedelta(microseconds=1)).isoformat()
+    assert queued_runner_starvation_blocker(job, min_queued_minutes=90, now=now) == (
+        "CI job has not been queued for the required time"
+    )
+    del job["created_at"]
+    reason = "CI job queue time could not be verified"
+    assert ci_gate.queued_runner_starvation_blocker(job, min_queued_minutes=90, now=now) == reason
+    mutate(monkeypatch, ci_gate, "queued_runner_starvation_blocker", f'return "{reason}"', "return None")
+    with pytest.raises(AssertionError):
+        assert ci_gate.queued_runner_starvation_blocker(job, min_queued_minutes=90, now=now) == reason

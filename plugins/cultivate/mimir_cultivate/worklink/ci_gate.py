@@ -437,7 +437,9 @@ def _job_log(run: Runner, repo: str, job_id: int) -> tuple[bytes, str]:
     return capture_job_log(repo, job_id, token="", timeout=timeout, limit=2048, inspect_response=inspect)
 
 
-def _runner_starved(run: Runner, repo: str, check: Mapping, job: Mapping) -> bool:
+def _runner_starved(
+    job: Mapping, *, cancelled_annotations: Callable[[], bool] | None = None,
+) -> bool:
     """Execution evidence wins over absent runner metadata or annotations."""
     steps = job.get("steps")
     if isinstance(steps, list) and any(
@@ -446,10 +448,30 @@ def _runner_starved(run: Runner, repo: str, check: Mapping, job: Mapping) -> boo
         ) for step in steps
     ):
         return False
+    if cancelled_annotations is None:
+        # Reviews need positive evidence that the queued job never acquired a
+        # runner. Cancellation recovery also handles GitHub's incomplete data.
+        return (
+            type(job.get("runner_id")) is int and job["runner_id"] == 0
+            and job.get("runner_name") in ("", None)
+            and isinstance(steps, list) and all(
+                isinstance(step, Mapping)
+                and (
+                    (step.get("status") == "queued" and step.get("conclusion") is None
+                     and step.get("completed_at") is None)
+                    or (step.get("status") == "completed" and step.get("conclusion") == "skipped")
+                )
+                for step in steps
+            )
+        )
     if not job.get("runner_name") or (
         isinstance(steps, list) and all(isinstance(step, Mapping) for step in steps)
     ):
         return True
+    return cancelled_annotations()
+
+
+def _runner_acquisition_annotation(run: Runner, repo: str, check: Mapping) -> bool:
     # Do not trust check summaries. GitHub supplies acquisition diagnostics as
     # annotations on the already job/head-bound check.
     check_id = check.get("id")
@@ -463,6 +485,25 @@ def _runner_starved(run: Runner, repo: str, check: Mapping, job: Mapping) -> boo
             r"not acquired by (?:a )?runner", str(annotation.get("message", "")), re.I,
         ) for page in pages for annotation in page
     )
+
+
+def queued_runner_starvation_blocker(job: Mapping, *, min_queued_minutes: int, now: datetime) -> str | None:
+    """Check live Actions evidence; no workflow timestamp can age a newer job."""
+    if job.get("status") != "queued" or job.get("conclusion") is not None:
+        return "CI job is no longer queued"
+    try:
+        if not _runner_starved(job):
+            return "CI job has a runner, has run steps, or lacks runner starvation evidence"
+    except TypeError:
+        return "CI job runner starvation evidence is malformed"
+    try:
+        created_at = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+        queued_seconds = (now - created_at).total_seconds()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "CI job queue time could not be verified"
+    if queued_seconds < min_queued_minutes * 60:
+        return "CI job has not been queued for the required time"
+    return None
 
 
 def _queued_duration(check: Mapping, job: Mapping, workflow: Mapping) -> float | None:
@@ -602,7 +643,9 @@ def _snapshot(
             # Unlike log collection, classification cannot silently downgrade
             # an unavailable job API to a code failure and start a repair.
             job, workflow = _actions_job_evidence(run, repo, sha, row)
-            if recover_cancelled or _runner_starved(run, repo, row, job):
+            if recover_cancelled or _runner_starved(
+                job, cancelled_annotations=lambda: _runner_acquisition_annotation(run, repo, row),
+            ):
                 starved_rows.append(row)
                 starved.append(StarvedCheck(
                     redact_text(str(row["name"]))[:150], job["run_id"], job["id"],
