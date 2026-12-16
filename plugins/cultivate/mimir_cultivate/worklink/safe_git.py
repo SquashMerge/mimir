@@ -512,15 +512,21 @@ def _read_head(git_fd: int, *, refs_fd: int | None = None) -> str:
 
 @contextmanager
 def inspect_linked_worktree(
-    checkout_fd: int, checkout: Path, common_git_fd: int, entry: str,
+    checkout_fd: int, checkout: Path, common_git_fd: int, entry: str, *, owner: int,
 ) -> Iterator[Callable[..., subprocess.CompletedProcess[str]]]:
     """Expose read-only Git queries with a private config and a copy of the slice index."""
     with ExitStack() as stack:
+        def require_owner(fd: int) -> None:
+            if os.fstat(fd).st_uid != owner:
+                raise SafeGitError("linked worktree metadata belongs to a different uid")
+
         def opened(parent: int, name: str) -> int:
             fd = _open_directory(parent, name, "linked worktree metadata")
             stack.callback(os.close, fd)
+            require_owner(fd)
             return fd
 
+        require_owner(common_git_fd)
         admin_fd = opened(opened(common_git_fd, "worktrees"), entry)
         object_fd = opened(common_git_fd, "objects")
         fds = (checkout_fd, object_fd)
@@ -531,16 +537,19 @@ def inspect_linked_worktree(
         if _read_regular_file(admin_fd, "commondir").strip() != b"../..":
             raise SafeGitError("linked worktree common directory is invalid")
         head = _read_head(admin_fd, refs_fd=common_git_fd)
+        index_fd = os.open("index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=admin_fd)
+        source = stack.enter_context(os.fdopen(index_fd, "rb"))
+        require_owner(index_fd)
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise SafeGitError("linked checkout index is not a regular file")
+
         metadata = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="worklink-output-git-")))
         _initialize_metadata(
             metadata, branch_ref="refs/heads/inspect", initial_head=head, object_fd=object_fd,
             user_name=None, user_email=None, credential_settings=(), pass_fds=fds,
         )
         index = metadata / "index"
-        index_fd = os.open("index", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=admin_fd)
-        with os.fdopen(index_fd, "rb") as source, index.open("wb") as dest:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise SafeGitError("linked checkout index is not a regular file")
+        with index.open("wb") as dest:
             shutil.copyfileobj(source, dest)
 
         def run(*args: str, timeout: float) -> subprocess.CompletedProcess[str]:
