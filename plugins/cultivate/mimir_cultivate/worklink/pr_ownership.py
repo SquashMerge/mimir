@@ -40,6 +40,35 @@ def pr_control_directory(home: Path) -> Path:
     return home.absolute() / ".mimir/cultivate/pr-control"
 
 
+# The github-poller writes and reads PR control too, and a poller may run on a
+# host without Linux O_PATH (macOS). Linux keeps the Worklink daemon's walk
+# exactly; elsewhere each component opens O_RDONLY, still without following a
+# link. Callers apply the same ownership and mode checks either way.
+_HAS_O_PATH = hasattr(os, "O_PATH")
+
+
+@contextmanager
+def _control_directory_fd(path: Path) -> Iterator[int]:
+    """Open a PR control path component by component, never following a link."""
+    from .daemon_service import PrivateStateError, directory_fd
+
+    if _HAS_O_PATH:
+        with directory_fd(path) as fd:
+            yield fd
+        return
+    if not path.is_absolute() or ".." in path.parts:
+        raise PrivateStateError("invalid state path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for component in path.parts[1:]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _canonical_repo(repository: str) -> str:
     if not _REPO.fullmatch(repository) or any(p in {".", ".."} for p in repository.split("/")):
         raise ValueError("invalid PR repository")
@@ -82,9 +111,7 @@ class ProtectedPRFiles:
         self._lock = lock
 
     def _verify(self) -> None:
-        from .daemon_service import directory_fd
-
-        with directory_fd(self.directory) as current:
+        with _control_directory_fd(self.directory) as current:
             info = os.fstat(current)
             if (not _same_inode(info, os.fstat(self._fd))
                     or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
@@ -170,24 +197,22 @@ def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True)
     A read-only caller may pass create=False. An absent directory is empty;
     an initialized directory with a missing lock and existing state is not.
     """
-    from .daemon_service import directory_fd
-
     directory = pr_control_directory(home)
     if create:
         for path in (directory.parent.parent, directory.parent, directory):
-            with directory_fd(path.parent) as parent:
+            with _control_directory_fd(path.parent) as parent:
                 try:
                     os.mkdir(path.name, 0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
                 else:
                     os.fsync(parent)
-    with directory_fd(directory.parent.parent.parent) as home_fd:
+    with _control_directory_fd(directory.parent.parent.parent) as home_fd:
         if os.fstat(home_fd).st_uid != os.geteuid():
             raise PRControlError("invalid PR control home owner")
     for ancestor in (directory.parent.parent, directory.parent):
         try:
-            with directory_fd(ancestor) as fd:
+            with _control_directory_fd(ancestor) as fd:
                 info = os.fstat(fd)
                 if info.st_uid != os.geteuid() or info.st_mode & 0o022:
                     raise PRControlError("invalid PR control parent identity")
@@ -198,7 +223,7 @@ def protected_pr_lock(home: Path, *, create: bool = True, blocking: bool = True)
             return
     with ExitStack() as stack:
         try:
-            fd = stack.enter_context(directory_fd(directory))
+            fd = stack.enter_context(_control_directory_fd(directory))
         except FileNotFoundError:
             if create or os.path.lexists(directory):
                 raise
