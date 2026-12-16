@@ -1451,8 +1451,10 @@ def _tickets(queue: Path) -> list[Path]:
 
 
 def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
+    # One small slot, so the second small job must queue in the small FIFO.
     first_in, first_go = tmp_path / "first-in", tmp_path / "first-go"
-    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT)
+    small = start(sys.executable, "-c", _marking_payload(first_in, first_go), script=SMALL_SCRIPT,
+                  MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(first_in.exists)
     assert _slot(tmp_path, "small.lease").is_dir()
     assert not _slot(tmp_path, "queue").exists()
@@ -1475,7 +1477,7 @@ def test_small_and_main_pools_are_independent(tmp_path: Path, start) -> None:
     assert _lease(tmp_path).is_dir() and _slot(tmp_path, "small.lease").is_dir()
 
     next_in = tmp_path / "next-in"
-    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small")
+    next_small = start("touch", str(next_in), MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_SMALL_SLOTS="1")
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert not _slot(tmp_path, "queue").exists() or not _tickets(_slot(tmp_path, "queue"))
     first_go.touch()
@@ -1576,16 +1578,17 @@ def test_default_tier_is_medium(tmp_path: Path, start) -> None:
     assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
 
 def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None:
+    # One small slot, so every later small job queues while both main slots sit idle.
     queue = _slot(tmp_path, "small.queue")
     children = []
     entered = [tmp_path / f"in-{i}" for i in range(3)]
     release = [tmp_path / f"release-{i}" for i in range(3)]
     children.append(start(sys.executable, "-c", _marking_payload(entered[0], release[0]),
-                          script=SMALL_SCRIPT))
+                          script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
     _wait(entered[0].exists)
     for i in (1, 2):
         children.append(start(sys.executable, "-c", _marking_payload(entered[i], release[i]),
-                              script=SMALL_SCRIPT))
+                              script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="1"))
         _wait(lambda: len(_tickets(queue)) == i)
     ticket_beat = _tickets(queue)[0] / "heartbeat"
     _wait(lambda: ticket_beat.exists() and int(ticket_beat.read_text()) >= 3)
@@ -1601,10 +1604,15 @@ def test_small_fifo_never_borrows_idle_main_slots(tmp_path: Path, start) -> None
     assert not _tickets(queue)
 
 
-def test_small_slot_count_is_configurable(tmp_path: Path, start) -> None:
+@pytest.mark.parametrize("configured", [None, "2"], ids=["default", "explicit"])
+def test_small_lane_runs_two_slots_by_default(tmp_path: Path, start,
+                                              configured: str | None) -> None:
+    """The shared host runs two small slots. A participant that never sets the count
+    must use both, or its head-of-queue ticket waits for slot 1 while slot 2 sits idle."""
     release = tmp_path / "release"
+    extra = {} if configured is None else {"MIMIR_HEAVY_SMALL_SLOTS": configured}
     children = [start(sys.executable, "-c", _marking_payload(tmp_path / f"in-{i}", release),
-                      script=SMALL_SCRIPT, MIMIR_HEAVY_SMALL_SLOTS="2") for i in range(3)]
+                      script=SMALL_SCRIPT, **extra) for i in range(3)]
     _wait(lambda: sum(path.exists() for path in tmp_path.glob("in-*")) == 2)
     _wait(lambda: len(_tickets(_slot(tmp_path, "small.queue"))) == 1)
     assert _slot(tmp_path, "small.lease2").is_dir()
@@ -2092,3 +2100,117 @@ def test_owner_process_gone_never_probes_init_groups_or_bools(monkeypatch, pid, 
         raise ProcessLookupError(errno.ESRCH, "no such process")
     monkeypatch.setattr(module.os, "kill", absent)
     assert module._owner_process_gone(owner) is gone
+
+
+
+def _hold_job(start, tmp_path: Path, name: str, **extra: str):
+    """A leased job that records its helper's pid on entry and blocks until released."""
+    entered, release = tmp_path / f"{name}-in", tmp_path / f"{name}-go"
+    payload = (f"import os; from pathlib import Path; Path({str(entered)!r}).write_text(str(os.getppid()))\n"
+               + _blocking_payload(release))
+    child = start(sys.executable, "-c", payload, **extra)
+    return child, entered, release
+
+
+def _slot_owner_pid(tmp_path: Path, name: str) -> int:
+    return json.loads((_slot(tmp_path, name) / "owner").read_text())["pid"]
+
+
+def test_three_main_slots_run_three_mediums_and_a_fourth_waits(tmp_path: Path, start) -> None:
+    jobs = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+            for i in range(4)]
+    _wait(lambda: sum(entered.exists() for _, entered, _ in jobs) == 3)
+    assert _slot(tmp_path, "lease3").is_dir()
+    time.sleep(0.5)
+    assert sum(entered.exists() for _, entered, _ in jobs) == 3  # the fourth still queues
+    next(release for _, entered, release in jobs if entered.exists()).touch()
+    _wait(lambda: all(entered.exists() for _, entered, _ in jobs))
+    for child, _, release in jobs:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_two_slot_large_job_waits_for_a_third_slot_it_does_not_know(tmp_path: Path, start) -> None:
+    """Mixed slot counts during a rollout must still give a large job the machine."""
+    mediums = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+               for i in range(3)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    slot3_pid = str(_slot_owner_pid(tmp_path, "lease3"))
+    in_slot3 = [job for job in mediums if job[1].read_text() == slot3_pid]
+    assert len(in_slot3) == 1
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")  # 2 slots
+    for child, _, release in mediums:
+        if (child, _, release) not in in_slot3:
+            release.touch()
+            assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    # The large job now holds slots 1 and 2 but must wait for slot 3 to drain.
+    _wait(lambda: _lease(tmp_path).is_dir() and _slot(tmp_path, "lease2").is_dir()
+          and json.loads((_lease(tmp_path) / "owner").read_text())["tier"] == "large")
+    time.sleep(0.5)
+    assert not large_in.exists(), "a 2-slot large job started beside a slot-3 medium"
+    in_slot3[0][2].touch()
+    assert in_slot3[0][0].wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+def test_large_job_ages_out_a_dead_higher_slot_holder(tmp_path: Path) -> None:
+    """A 2-slot large job waiting for slot 3 must still break a dead holder there.
+
+    The slot-3 holder cannot use the immediate dead-owner path (a held slot, from
+    an older record without a pid namespace), so only the heartbeat window can free
+    it. The waiter must keep one probe per slot across polls; a fresh probe every
+    round would see the slot for the first time forever (mimirbot review of #479).
+    """
+    slot3 = _slot(tmp_path, "lease3")
+    slot3.mkdir()
+    (slot3 / "owner").write_text(json.dumps({"tier": "medium", "role": "slot3"}))
+    (slot3 / "heartbeat").write_text("1\n")  # never advances: its helper is gone
+    ran = tmp_path / "ran"
+    result = _run(tmp_path, "touch", str(ran), MIMIR_HEAVY_TIER="large",
+                  MIMIR_HEAVY_STALE_SECONDS="1", MIMIR_HEAVY_LOCK_TIMEOUT="15")
+    assert result.returncode == 0, result
+    assert ran.exists() and not slot3.exists()
+
+
+def test_medium_never_takes_a_higher_slot_beside_a_large_job(tmp_path: Path, start) -> None:
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large")  # 2 slots
+    _wait(large_in.exists)
+    medium, medium_in, medium_go = _hold_job(start, tmp_path, "medium", MIMIR_HEAVY_TIER="medium",
+                                             MIMIR_HEAVY_MAIN_SLOTS="3")
+    time.sleep(1.0)
+    assert not medium_in.exists() and not _slot(tmp_path, "lease3").exists()
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(medium_in.exists)
+    medium_go.touch()
+    assert medium.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+
+
+@pytest.mark.parametrize("value", ["1", "9", "three", "-2"])
+def test_main_slot_count_is_validated(tmp_path: Path, value: str) -> None:
+    result = _run(tmp_path, "true", MIMIR_HEAVY_MAIN_SLOTS=value)
+    assert result.returncode != 0
+    assert "MIMIR_HEAVY_MAIN_SLOTS must be an integer from 2 to 8" in result.stderr
+
+
+def test_large_job_reserving_only_a_higher_slot_still_promotes_new_small_jobs(
+        tmp_path: Path, start) -> None:
+    # Slots 1 and 2 are busy, so the waiting large job at the head reserves slot 3 first.
+    mediums = [_hold_job(start, tmp_path, f"m{i}", MIMIR_HEAVY_TIER="medium", MIMIR_HEAVY_MAIN_SLOTS="3")
+               for i in range(2)]
+    _wait(lambda: all(entered.exists() for _, entered, _ in mediums))
+    large, large_in, large_go = _hold_job(start, tmp_path, "large", MIMIR_HEAVY_TIER="large",
+                                          MIMIR_HEAVY_MAIN_SLOTS="3")
+    _wait(lambda: (_slot(tmp_path, "lease3") / "owner").exists()
+          and json.loads((_slot(tmp_path, "lease3") / "owner").read_text())["tier"] == "large")
+    late = start("true", MIMIR_HEAVY_TIER="small", MIMIR_HEAVY_MAIN_SLOTS="3")
+    _wait(lambda: len(_tickets(_slot(tmp_path, "queue"))) == 2)  # promoted into the main FIFO
+    for child, _, release in mediums:
+        release.touch()
+        assert child.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    _wait(large_in.exists)
+    large_go.touch()
+    assert large.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0
+    assert late.wait(timeout=SUBPROCESS_HANG_GUARD_SECONDS) == 0

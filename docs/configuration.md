@@ -388,7 +388,8 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_LOCK_TIMEOUT` | int | unset (`heavy_run.sh` uses `7200`) | The shell wrapper's total lease queue-and-run budget in seconds. Controller-owned Worklink gate leases instead use it as each leg's queue deadline, separate from the shared execution budget. Implicitly forwarded to pollers; Worklink validates ASCII digits in `60..86400` and carries it to workers only with a configured lease path. |
 | `MIMIR_HEAVY_TIER` | enum | unset (`medium`) | Standalone helper tier: `small`, `medium`, or `large`. Worklink's controller and relay accept `medium` and `large` and carry the tier to workers only with a configured lease path. This flag, lock file, and timeout are the only implicit exceptions to the poller `MIMIR_` deny. |
 | `MIMIR_HEAVY_LABEL` | string | unset | Optional display label written to the participant's lease owner record as `label`, so operators listing the shared queue can see which project or job holds or waits for a slot (for example `gh:SquashMerge/trellis tests #123`). Display-only: never used for ordering, staleness or ownership. Reduced to `[A-Za-z0-9 ._:/#@+=,()-]` (other characters become `?`) and capped at 120 characters; blank means no label. Not implicitly forwarded to pollers. |
-| `MIMIR_HEAVY_SMALL_SLOTS` | int | `1` | Number of small-lane slots. Use the same positive value on every participant sharing the lease. |
+| `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
+| `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
 | `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped small command group. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_CGROUP` | path | unset | Optional delegated cgroup v2 parent on Linux, with the CPU controller enabled for its children and permission to migrate the command into a child. Defaults to trying the helper's current cgroup. |
@@ -415,7 +416,7 @@ outcome, and taint source domains without logging option values.
   metrics records carry `promoted_from: "small"`. A main slot whose owner record is
   not yet published does not promote anyone.
 
-Small jobs use `<lock>.small.lease`, `<lock>.small.lease2` (if configured), etc.,
+Small jobs use `<lock>.small.lease` and `<lock>.small.lease2` (two slots by default),
 and the separate FIFO at `<lock>.small.queue/`. Apart from that promotion they
 never borrow main slots or enter the main queue. Older v1 and v2 helpers ignore these paths. The Worklink
 controller-owned relay remains medium/large only; the small lane is for
@@ -446,7 +447,7 @@ launched program's name (`cmd`: the final path component of the command's first
 word, so a wrapper such as `env` or `sh` is recorded as itself). No argument is
 ever recorded: the file is world-readable and arguments can carry credentials. A
 job that never started has a null run duration and is excluded from the report's
-percentiles and cap rate. Review the first week before raising the small slot
+percentiles and cap rate. Review a week of records before changing the small slot
 count:
 
 ```bash
