@@ -3015,8 +3015,15 @@ def _repo_review_diff_pathspecs_allowed(pathspecs: list[str], root: Path | None)
             or ".." in Path(pathspec).parts
         ):
             return False
+        candidate = root / pathspec
         try:
-            if not (root / pathspec).resolve().is_relative_to(root):
+            try:
+                resolved = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                # Best-effort resolution may also swallow loops and other errors.
+                # Fall back only for a missing historical path.
+                resolved = candidate.resolve()
+            if not resolved.is_relative_to(root):
                 return False
         except (OSError, RuntimeError, ValueError):
             return False

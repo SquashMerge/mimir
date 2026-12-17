@@ -10440,6 +10440,28 @@ def test_repo_review_diff_pathspecs_reject_external_and_ambiguous_paths(
     assert reason in bound["mimir_shell_refusal"]
 
 
+def test_repo_review_diff_pathspecs_reject_loop_behind_symlinked_temp_root(
+    tmp_path: Path,
+) -> None:
+    real_tmp = tmp_path / "private" / "tmp"
+    real_tmp.mkdir(parents=True)
+    tmp_alias = tmp_path / "tmp"
+    tmp_alias.symlink_to(real_tmp, target_is_directory=True)
+    aliased_repo = tmp_alias / "repo-review"
+    aliased_repo.mkdir()
+    root = aliased_repo.resolve(strict=True)
+    (aliased_repo / "loop").symlink_to(aliased_repo / "loop")
+
+    # Both absolute pathspecs start through the temp-root alias. A historical
+    # path can be missing, but a path that cannot be followed must be refused.
+    assert access_control._repo_review_git_read_arguments(
+        "diff", ["HEAD~1..HEAD", "--", str(aliased_repo / "removed.txt")], root=root,
+    )
+    assert not access_control._repo_review_git_read_arguments(
+        "diff", ["HEAD~1..HEAD", "--", str(aliased_repo / "loop")], root=root,
+    )
+
+
 @pytest.mark.parametrize("failure", [OSError, RuntimeError, ValueError])
 def test_repo_review_diff_pathspec_resolution_failure_is_closed(
     failure: type[Exception], repo_review_state: RepoReviewState, monkeypatch: pytest.MonkeyPatch,
