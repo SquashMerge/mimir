@@ -16,7 +16,7 @@ from mimir_cultivate.worklink.backends.base import RawResult
 from mimir_cultivate.worklink.backends.feature_factory import FeatureFactoryBackend
 from mimir_cultivate.worklink.backends.registry import WorklinkConfig, WorklinkDefaults
 from mimir_cultivate.worklink.checkout import CheckoutLease
-from mimir_cultivate.worklink.claims import ClaimRecord
+from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.compute import ComputeResult, WorkSpec
 
 
@@ -33,11 +33,33 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+_REPOSITORY = "https://github.com/example/project"
+
+
+def _holding_claims(home: Path, issue: int, monkeypatch: pytest.MonkeyPatch) -> ChainlinkClaims:
+    """Claims whose tracker reports the attempt's held issue lock, as Chainlink does."""
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, TrackerLocks, with_chainlink_tracker
+
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
+    locks = TrackerLocks()
+    locks.acquire(issue)
+    claims = ChainlinkClaims(
+        agent_id="agent", home_path=home,
+        runner=with_chainlink_tracker(lambda args, **kw: subprocess.CompletedProcess(args, 0, "", ""), locks),
+    )
+    monkeypatch.setattr(claims, "transition_issue", Mock())
+    return claims
+
+
 class _Release:
     label_transition_applied = False
     retain_for_recovery = False
+    # Like _TerminalClaimRelease, report the release outcome: since #2379 a
+    # published leaf retires its protected ownership only after a confirmed release.
+    confirmed = False
 
     def __call__(self):
+        self.confirmed = True
         return True
 
 
@@ -110,10 +132,14 @@ async def test_finalize_publishes_only_builder_content(
 
     monkeypatch.setattr(orchestrator, "_with_outside_checkout_detection", lambda result, **kw: result)
     monkeypatch.setattr(orchestrator, "_git_push", Mock())
-    monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: "https://example.test/pr/2039")
+    # The leaf publication fence (#2379, b02414ba5) binds the PR to the
+    # canonical repository the attempt pushed to and records the attempt's
+    # exact tracker reservation, so publish in that repository through a
+    # tracker that reports the held issue lock.
+    monkeypatch.setattr(orchestrator, "_open_pr", lambda *a, **kw: f"{_REPOSITORY}/pull/2039")
     monkeypatch.setattr(orchestrator, "_comment_evidence", lambda *a, **kw: None)
     monkeypatch.setattr(orchestrator, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
-    claims = SimpleNamespace(transition_issue=Mock())
+    claims = _holding_claims(home, 2039, monkeypatch)
 
     async def interpret(*args):
         return RawResult(0, None, "success", None)
@@ -128,7 +154,7 @@ async def test_finalize_publishes_only_builder_content(
         compute=None, compute_result=ComputeResult(0, "", ""), order=None,
         lease=CheckoutLease(2039, 1, repo, repo, "issue/2039-a1", "feature/plugins"),
         spec=WorkSpec(
-            issue_id=2039, attempt=1, repo_url="repo", base_ref="feature/plugins", branch="issue/2039-a1",
+            issue_id=2039, attempt=1, repo_url=f"{_REPOSITORY}.git", base_ref="feature/plugins", branch="issue/2039-a1",
             prompt="", rules=None, test_command=gate, backend="feature_factory", timeout_s=30,
             local_checkout=repo, execution=FeatureFactoryBackend().capabilities().execution,
         ),

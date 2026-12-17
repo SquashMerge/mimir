@@ -5,6 +5,7 @@ import errno
 import json
 import subprocess
 import tarfile
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
@@ -98,6 +99,305 @@ def _repo_and_scope(tmp_path: Path) -> tuple[Path, RepoPRActionScope]:
         base_ref="main",
         observed_base_sha=base_sha,
     )
+
+
+@pytest.mark.parametrize("disposal", ["turn", "expiry"])
+def test_pr_remediation_review_fetches_only_exact_pr_ref_and_discards_edits(
+    tmp_path, monkeypatch, disposal,
+):
+    from mimir_cultivate.policy import issue_repo_scope
+
+    _, seed = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    ref = f"refs/pull/{seed.pr_number}/head"
+    scope = issue_repo_scope(
+        is_remediation=False, pinned_review=True, provenance=seed.provenance,
+        canonical_repo=seed.canonical_repo, canonical_root=seed.canonical_root,
+        canonical_origin=seed.canonical_origin, principal=seed.principal,
+        event_type="pr_review", pr_number=seed.pr_number, head_repo="fork/repo",
+        head_remote="origin", destination_ref=seed.destination_ref,
+        observed_head_sha=seed.observed_head_sha, base_ref=seed.base_ref,
+        observed_base_sha=seed.observed_base_sha, checkout_ref=ref, pull_request_author="contributor",
+    )
+    state = RepoReviewState(scope)
+    remote = Path(seed.canonical_origin)
+    # The named branch still matches the scope, but that is not the PR ref.
+    _git(remote, "update-ref", ref, seed.observed_base_sha)
+    with pytest.raises(RuntimeError, match="fetched head"):
+        acquire_pr_checkout_lease(
+            scope, owner=scope.principal, lease_root=root, review_state=state,
+            review_validator=lambda: True,
+        )
+    assert state.checkout_lease is None and not list(root.iterdir())
+
+    _git(remote, "update-ref", ref, seed.observed_head_sha)
+    lease, candidates = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state,
+        review_validator=lambda: True,
+    )
+    assert candidates == () and lease.is_active
+    (lease.path / "file.txt").write_text("disposable edit\n")
+    assert not lease.is_active
+    if disposal == "turn":
+        assert cleanup_pr_checkout_lease(lease, review_state=state)
+    else:
+        [result] = reclaim_expired_pr_checkout_leases(
+            root, now=lease.expires_at + timedelta(seconds=1), event_logger=lambda *_a, **_kw: None,
+        )
+        assert result.reclaimed and result.recovery_bundle is None, result
+    assert not list(root.iterdir())
+    assert not (home / "state/pr-lease-drafts").exists()
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+def test_pr_remediation_review_typed_fetch_checks_the_published_ref(tmp_path):
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import issue_repo_scope
+
+    _, seed = _repo_and_scope(tmp_path)
+    root = tmp_path / "leases"
+    root.mkdir()
+    remote = Path(seed.canonical_origin)
+    ref = f"refs/pull/{seed.pr_number}/head"
+    _git(remote, "update-ref", ref, seed.observed_head_sha)
+    scope = issue_repo_scope(
+        is_remediation=False, pinned_review=True, provenance=seed.provenance,
+        canonical_repo=seed.canonical_repo, canonical_root=seed.canonical_root,
+        canonical_origin=seed.canonical_origin, principal=seed.principal,
+        event_type="pr_review", pr_number=seed.pr_number, head_repo="fork/repo",
+        head_remote="origin", destination_ref=seed.destination_ref,
+        observed_head_sha=seed.observed_head_sha, base_ref=seed.base_ref,
+        observed_base_sha=seed.observed_base_sha, checkout_ref=ref, pull_request_author="contributor",
+    )
+    state = RepoReviewState(scope)
+    lease, _ = acquire_pr_checkout_lease(
+        scope, owner=scope.principal, lease_root=root, review_state=state, review_validator=lambda: True,
+    )
+    git = repository.RepoGitTools(state)
+    assert git.execute(repository.GitFetch()).ok
+    _git(remote, "update-ref", ref, seed.observed_base_sha)
+    with pytest.raises(repository.GitRefusal, match="PR head advanced"):
+        git.execute(repository.GitFetch())
+    assert lease.revoked and state.checkout_lease is None
+    assert _git(lease.path, "rev-parse", "HEAD") == seed.observed_head_sha
+    assert cleanup_pr_checkout_lease(lease, review_state=state)
+    assert state.detached_review_lease is None
+
+
+@pytest.fixture
+def pr_remediation_admission(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "leases"
+    root.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    _, original = _repo_and_scope(tmp_path)
+    scope = replace(original, event_type="pr_mergeability_rebase")
+
+    def submit():
+        return ownership.admit_or_attach(
+            home, scope.canonical_repo, scope.pr_number, head_repo=scope.head_repo,
+            head_ref=scope.destination_ref, delivery_id="review",
+            order={"head_sha": scope.observed_head_sha}, expires=int(time.time()) + 120,
+        )
+
+    def arm():
+        return ownership.try_arm_pr(
+            home, scope.canonical_repo, scope.pr_number,
+            claims=SimpleNamespace(_active_worklink_lock_ids=lambda **_: set(), _list_issue_ids=lambda _: []), cap=2,
+            controller_identity={"pid": 10, "start_ticks": 20},
+        )
+
+    return scope, root, submit, arm
+
+
+def test_pr_remediation_legacy_lease_wins_then_only_the_existing_writer_drains(
+    pr_remediation_admission, monkeypatch,
+):
+    from mimir import access_control, repo_test_jobs
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    scope, root, submit, arm = pr_remediation_admission
+    state = RepoReviewState(scope)
+    lease, _ = acquire_pr_checkout_lease(scope, owner=scope.principal, review_state=state,
+                                         ttl=timedelta(minutes=20))
+    assert submit() == "queued"
+    with repository.hold_pr_checkout_lease(lease):
+        assert arm() is None  # Kernel exclusion also covers an in-progress handler.
+    assert arm() is None  # The active lease still owns cached authority between calls.
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        recover_pr_checkout_lease(lease.path, scope, owner=scope.principal)
+    assert active_pr_checkout_lease_for_path(lease.path / "file.txt").recovery_id == lease.recovery_id
+
+    auth = AuthContext(
+        principal=scope.principal, canonical_principal=scope.principal, roles=("owner",), event_ingress=None,
+        trigger="operator", channel_id=None, interactivity=TurnInteractivity.INTERACTIVE,
+        repo_pr_scope_registry=RepoPRScopeRegistry((state,)),
+    )
+    runtime = SimpleNamespace(context=auth)
+    monkeypatch.setattr(access_control, "pr_checkout_lease_attestation", lambda *_: SimpleNamespace(ok=True))
+    events = []
+    monkeypatch.setattr("mimir.event_logger.log_event_sync", lambda event, **_: events.append(event))
+    identity = (str(lease.path), lease.recovery_id)
+    auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (identity, ())
+    cached = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert cached["status"] == "resumed" and cached["path"] == str(lease.path)
+
+    # Simulate the host-issued continuation, not an editable recovery record.
+    auth.ifc_state.framework_pr_checkouts.clear()
+    binding = access_control.RepoTestGrantBinding(
+        scope, scope.allowed_operations, identity, scope.observed_head_sha,
+        scope.observed_head_sha, lease.last_turn_id, None,
+    )
+    jobs = repo_test_jobs.RepoTestJobRegistry(root.parent / "repo-test-jobs", lambda _: None)
+    jobs.jobs["rt_test"] = repo_test_jobs.RepoTestJob(
+        {"job_id": "rt_test", "repository": scope.canonical_repo, "pull_request": scope.pr_number},
+        grant_binding=binding,
+    )
+    monkeypatch.setattr(repo_test_jobs, "get_registry", lambda: jobs)
+    runtime.context = replace(auth, scoped_pr_grants=SimpleNamespace(
+        repo_test_continuation=binding,
+        _protocols={scope.owner: SimpleNamespace(live_lease=lambda *_: lease)},
+    ))
+    earlier_expiry = lease.expires_at
+    assert arm() is None
+    completed = repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert completed["status"] == "resumed" and completed["path"] == str(lease.path)
+    assert lease.expires_at > earlier_expiry and jobs.jobs["rt_test"].grant_binding is None
+    assert "pr_checkout_lease_completion_handoff" in events
+    assert cleanup_pr_checkout_lease(lease, base_ref=scope.base_ref, review_state=state)
+    assert active_pr_checkout_lease_for_path(lease.path / "file.txt") is None
+    assert arm()["phase"] == "running"
+    assert not list(root.iterdir())
+
+
+def test_pr_remediation_queued_owner_wins_before_checkout_and_review_is_exempt(pr_remediation_admission):
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    scope, root, submit, arm = pr_remediation_admission
+    assert submit() == "queued"
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        create_pr_checkout_lease(scope, owner=scope.principal)
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
+    assert not list(root.iterdir())
+
+    review = replace(scope, event_type="pr_opened", allowed_operations=frozenset({
+        RepoPRAction.CHECKOUT.value, RepoPRAction.PR_REVIEW.value,
+    }))
+    review_lease, _ = acquire_pr_checkout_lease(review, owner=review.principal)
+    assert review_lease.review_only
+    assert _git(review_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    assert arm()["phase"] == "running"  # This lease cannot supply legacy write authority.
+    with pytest.raises(PRControlError, match="new legacy write checkout"):
+        acquire_pr_checkout_lease(scope, owner=scope.principal)
+
+
+def test_pr_remediation_cached_drain_distinguishes_contention_from_stale_identity(pr_remediation_admission, monkeypatch):
+    import fcntl
+    import os
+
+    from mimir import access_control
+    from mimir_cultivate import repository
+    from mimir_cultivate.policy import RepoPRScopeRegistry
+
+    scope, root, submit, _ = pr_remediation_admission
+    state = RepoReviewState(scope)
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, review_state=state)
+    assert submit() == "queued"
+    auth = replace(_recovery_auth(scope, state), repo_pr_scope_registry=RepoPRScopeRegistry((state,)))
+    runtime = SimpleNamespace(context=auth)
+    identity = (str(lease.path), lease.recovery_id)
+    auth.ifc_state.framework_pr_checkouts[scope.scope_id] = (identity, ())
+    monkeypatch.setattr(access_control, "pr_checkout_lease_attestation", lambda *_: SimpleNamespace(ok=True))
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="lease root is busy"):
+            repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+        assert state.checkout_lease is lease and not lease.revoked
+        assert scope.scope_id in auth.ifc_state.framework_pr_checkouts
+    finally:
+        os.close(fd)
+
+    metadata = lease.path / repository._METADATA
+    metadata.write_text(json.dumps({**json.loads(metadata.read_text()), "recovery_id": "f" * 32}))
+    with pytest.raises(repository.LeaseAttestationRefusal, match="checkout_state_mismatch"):
+        repository.checkout_scoped_pr(scope.canonical_repo, scope.pr_number, runtime)
+    assert lease.revoked and state.checkout_lease is None
+    assert scope.scope_id not in auth.ifc_state.framework_pr_checkouts
+
+
+@pytest.mark.usefixtures("selected_tracked_file_policy")
+@pytest.mark.parametrize("queued", [False, True])
+def test_pr_remediation_verified_restore_ignores_review_lease_and_respects_queue(tmp_path, monkeypatch, queued):
+    from mimir_cultivate import repository
+    from mimir_cultivate.worklink import pr_ownership as ownership
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    _, scope, root, bundle, head = _reclaimed_repair(tmp_path)
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(root))
+    lease = create_pr_checkout_lease(scope, owner=scope.principal, lease_root=root)
+    review = replace(scope, allowed_operations=frozenset({RepoPRAction.CHECKOUT.value, RepoPRAction.PR_REVIEW.value}))
+    review_lease = create_pr_checkout_lease(review, owner=review.principal, lease_root=root)
+    monkeypatch.setattr("mimir_cultivate.forge._client", lambda *_: object())
+    monkeypatch.setattr("mimir_cultivate.forge.pr_trust_verdict", lambda *_: True)
+    if queued:
+        assert ownership.admit_or_attach(
+            home, scope.canonical_repo, scope.pr_number, head_repo=scope.head_repo, head_ref=scope.destination_ref,
+            delivery_id="review", order={"head_sha": scope.observed_head_sha}, expires=int(time.time()) + 60,
+        ) == "queued"
+        with pytest.raises(RuntimeError, match="new legacy write checkout"):
+            repository.restore_pr_lease_recovery(bundle.stem)
+        assert not json.loads(bundle.with_suffix(".json").read_text())["consumed"]
+        assert _git(lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+    else:
+        result = repository.restore_pr_lease_recovery(bundle.stem)
+        assert result["status"] == "restored" and result["path"] == str(lease.path)
+        assert _git(lease.path, "rev-parse", "HEAD") == head
+    assert _git(review_lease.path, "rev-parse", "HEAD") == scope.observed_head_sha
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_pr_remediation_maintenance_drains_without_reminting_over_queue(pr_remediation_admission, queued):
+    from mimir_cultivate import repository
+
+    scope, _, submit, arm = pr_remediation_admission
+    source = Path(scope.canonical_root)
+    _git(source, "checkout", "main")
+    _git(source, "commit", "--allow-empty", "-qm", "advance base")
+    _git(source, "push", "origin", "main")
+    scope = replace(scope, observed_base_sha=_git(source, "rev-parse", "HEAD"))
+    state = RepoReviewState(scope)
+    lease = create_pr_checkout_lease(scope, owner=scope.principal)
+    _git(lease.path, "merge", "--no-ff", "--no-edit", scope.observed_base_sha)
+    lease = replace(lease, head_sha=_git(lease.path, "rev-parse", "HEAD"))
+    (lease.path / repository._METADATA).write_text(json.dumps(repository._metadata(lease)))
+    state.attach_checkout_lease(lease)
+    if queued:
+        assert submit() == "queued"
+    assert cleanup_pr_checkout_lease(lease, review_state=state, maintenance_only=True)
+    assert not lease.path.exists()
+    if queued:
+        assert state.checkout_lease is None
+        assert arm()["phase"] == "running"
+    else:
+        fresh = state.checkout_lease
+        assert fresh.recovery_id != lease.recovery_id and fresh.head_sha == scope.observed_head_sha
 
 
 def test_pr_checkout_lease_checks_out_exact_authorized_head_and_recovers(tmp_path: Path) -> None:
@@ -2888,27 +3188,36 @@ def test_repo_checkout_abandonment_uses_bound_poller_remediation_scope(
         monkeypatch.setattr(scheduler, "active_pr_checkout_lease_paths", lambda: {retained.path})
 
     # Use actual poller ingress and scope issuance, with no standing discovery capability.
-    service = build_trigger_service_principal(
-        canonical="poller:github-activity", trigger="poller", profile="github",
-        tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout",),
-        creation_path="mimir.pollers.run_poller", poller_owner="cultivate",
-    )
+    # Since #2379 the github-activity poller only triages: it has no route to
+    # legacy write scopes. During the soak, a legacy remediation scope is still
+    # issued through another poller's ingress, so the abandonment checks use it.
+    def ingress(name: str, items: list[dict]):
+        service = build_trigger_service_principal(
+            canonical=f"poller:{name}", trigger="poller", profile="github",
+            tier=CapabilityTier.CODE_EXECUTION, capabilities=("repo_checkout",),
+            creation_path="mimir.pollers.run_poller", poller_owner="cultivate",
+        )
+        return access_control.create_auth_context(
+            AgentEvent(
+                trigger="poller", source="poller", channel_id=service.canonical,
+                service_principal=service.canonical, service_authority=service,
+                extra={"poller_name": name, "items": items},
+            ),
+            enforce=True,
+        )
+
     item = dict(
         event_type="pr_opened" if case == "review_only" else prior.event_type,
         repo=prior.canonical_repo, number=prior.pr_number, author=prior.principal,
         head_repo=prior.head_repo, head_remote=prior.head_remote, head_ref=prior.head_ref,
         head_sha=prior.observed_head_sha, base_ref=prior.base_ref, base_sha=base,
     )
-    context = access_control.create_auth_context(
-        AgentEvent(
-            trigger="poller", source="poller", channel_id=service.canonical,
-            service_principal="poller:github-activity", service_authority=service,
-            extra={"poller_name": "github-activity", "items": [] if case == "no_scope" else [item]},
-        ),
-        enforce=True,
-    )
+    poller = "github-activity" if case in {"review_only", "no_scope"} else "legacy-pr-remediation"
+    if poller != "github-activity":
+        assert ingress("github-activity", [item]).repo_pr_action_scope is None
+    context = ingress(poller, [] if case == "no_scope" else [item])
     scope = context.repo_pr_action_scope
-    assert context.is_service and context.canonical_principal == "poller:github-activity"
+    assert context.is_service and context.canonical_principal == f"poller:{poller}"
     assert (scope is None) == (case == "no_scope")
     if scope is not None:
         assert scope.principal == "mimir-bot"
@@ -4848,3 +5157,649 @@ def test_github_activity_write_grant_is_exactly_active_lease_path(
     assert allowed(sibling / "change.py") is False
     lease.revoke()
     assert allowed(lease_path / "change.py") is False
+
+
+# -- pr-retirement: the legacy PR write path behind MIMIR_PR_WRITE_RETIREMENT -----------------------------
+
+
+@pytest.fixture
+def retirement_env(tmp_path, monkeypatch):
+    from mimir_cultivate import pr_write_retirement as retirement
+
+    home = tmp_path / "home"
+    home.mkdir()
+    leases = tmp_path / "leases"
+    leases.mkdir()
+    monkeypatch.setenv("MIMIR_HOME", str(home))
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(leases))
+    monkeypatch.delenv(retirement.FLAG, raising=False)
+
+    def flag(value):
+        if value is None:
+            monkeypatch.delenv(retirement.FLAG, raising=False)
+        else:
+            monkeypatch.setenv(retirement.FLAG, value)
+
+    return SimpleNamespace(home=home, leases=leases, flag=flag, module=retirement, tmp=tmp_path)
+
+
+def _legacy_lease(root, name, *, pr, kind):
+    lease = root / name
+    subprocess.run(["git", "init", "-q", str(lease)], check=True)
+    _git(lease, "config", "user.email", "test@example.com")
+    _git(lease, "config", "user.name", "test")
+    (lease / "file.txt").write_text("work\n", encoding="utf-8")
+    _git(lease, "add", "file.txt")
+    _git(lease, "commit", "-qm", "legacy work")
+    head = _git(lease, "rev-parse", "HEAD")
+    (lease / ".git/mimir-pr-checkout-lease.json").write_text(json.dumps({
+        "canonical_repo": "owner/repo", "pr_number": pr, "destination_ref": f"refs/heads/pr-{pr}",
+        "head_sha": "0" * 40 if kind == "clean_unpublished" else head,
+    }))
+    if kind == "dirty":
+        (lease / "file.txt").write_text("unsaved\n", encoding="utf-8")
+    elif kind == "interrupted":
+        (lease / ".git/MERGE_HEAD").write_text(head + "\n")
+    return lease
+
+
+def _seed_legacy_inventory(env):
+    for pr, kind in ((7, "dirty"), (8, "interrupted"), (9, "clean_unpublished")):
+        _legacy_lease(env.leases, f"lease-{pr}", pr=pr, kind=kind)
+    recovery = env.leases / ".recovery"
+    recovery.mkdir()
+    (recovery / "old.bundle").write_bytes(b"bundle")
+    (recovery / "old.json").write_text(json.dumps({"wake_pending": True, "lease": {
+        "canonical_repo": "owner/repo", "pr_number": 10}}))
+    drafts = env.home / "state" / "pr-lease-drafts"
+    (drafts / "draft-1").mkdir(parents=True)
+    (drafts / "draft-1" / "archive.tar").write_bytes(b"draft")
+
+
+def _tree(*roots):
+    return sorted(str(path) for root in roots if root.exists() for path in root.rglob("*"))
+
+
+def _token_paths(env):
+    """Each inventory root's identity token: (lease root, draft root)."""
+    token = env.module.ROOT_TOKEN
+    return env.leases / token, env.home / "state" / "pr-lease-drafts" / token
+
+
+def _untokened_marker(env, key, *, keep_token):
+    """Record one root without its identity token (by path, device and inode); never a valid shape."""
+    retirement = env.module
+    marker = retirement.read_marker(env.home)
+    token = dict(zip(("lease_root", "draft_root"), _token_paths(env)))[key]
+    if not keep_token:
+        token.unlink()
+    value = token.parent.stat()
+    marker[key] = {"path": str(token.parent), "device": value.st_dev, "inode": value.st_ino}
+    retirement._write_marker(env.home, marker)
+    return marker
+
+
+def _remove_marker(env):
+    from mimir_cultivate.worklink.pr_ownership import pr_control_directory
+
+    (pr_control_directory(env.home) / env.module.MARKER).unlink()
+
+
+def test_pr_write_retirement_flag_soak_and_fail_closed(retirement_env):
+    env = retirement_env
+    retirement = env.module
+    assert not retirement.flag_enabled() and not retirement.write_retirement_active()
+    retirement.startup_check(env.home)  # Soak: nothing is provisioned.
+    assert retirement.read_marker(env.home) is None
+    env.flag("0")
+    assert not retirement.write_retirement_active()
+    env.flag("yes")
+    assert retirement.write_retirement_active()  # An invalid flag fails closed.
+    with pytest.raises(retirement.PRWriteRetirementError, match="must be unset") as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "invalid_flag"
+    env.flag("1")
+    assert retirement.write_retirement_active()
+    # An unreadable protected marker also fails closed.
+    env.flag(None)
+    retirement._write_marker(env.home, {"version": 2})
+    assert retirement.write_retirement_active()
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "marker_invalid"
+
+
+@pytest.mark.parametrize("case", [
+    "flag_without_marker", "marker_without_flag", "rolled_back_with_flag", "unset_root", "missing_root",
+    "different_root", "recreated_root", "retired", "rolled_back", "untokened_root",
+])
+def test_pr_write_retirement_startup_refuses_before_producers(retirement_env, monkeypatch, case):
+    import asyncio
+    import shutil
+
+    from mimir.plugins.manager import load_plugins
+
+    env = retirement_env
+    retirement = env.module
+    if case != "flag_without_marker":
+        env.flag("1")
+        retirement.migrate(env.home)
+    if case in {"rolled_back_with_flag", "rolled_back"}:
+        env.flag(None)
+        retirement.rollback(env.home)
+    env.flag(None if case in {"marker_without_flag", "rolled_back"} else "1")
+    if case == "unset_root":
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", "")
+    elif case == "missing_root":
+        shutil.rmtree(env.leases)
+    elif case == "different_root":
+        other = env.tmp / "other-leases"
+        other.mkdir()
+        monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(other))
+    elif case == "recreated_root":
+        # The fresh directory has no identity token, whichever inode it reuses.
+        shutil.rmtree(env.leases)
+        env.leases.mkdir()
+    elif case == "untokened_root":
+        _untokened_marker(env, "lease_root", keep_token=True)
+    expected = {
+        "flag_without_marker": "migration_required", "marker_without_flag": "rollback_required",
+        "rolled_back_with_flag": "migration_required", "unset_root": "root_unset", "missing_root": "root_missing",
+        "different_root": "root_different", "recreated_root": "root_recreated",
+        "untokened_root": "marker_invalid",
+    }.get(case)
+    bundle = SimpleNamespace(config=SimpleNamespace(home=env.home))
+    manager = load_plugins(enable="cultivate")
+    if expected is None:
+        asyncio.run(manager.startup_preflight(bundle))
+        return
+    # The real plugin preflight, which the server runs before any producer.
+    with pytest.raises(RuntimeError, match="startup preflight failed") as failure:
+        asyncio.run(manager.startup_preflight(bundle))
+    assert failure.value.__cause__.code == expected
+
+
+def test_pr_write_retirement_list_is_read_only_and_migrate_preserves(retirement_env):
+    import fcntl
+    import os
+
+    env = retirement_env
+    retirement = env.module
+    _seed_legacy_inventory(env)
+    before = _tree(env.leases, env.home)
+    listed = retirement.inventory(env.home)
+    assert listed["marker"] is None
+    assert sorted(entry["kind"] for entry in listed["entries"]) == [
+        "clean_unpublished", "dirty", "draft_archive", "interrupted", "pending_wake",
+    ]
+    assert _tree(env.leases, env.home) == before
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "flag_required"
+    env.flag("1")
+    fd = os.open(env.leases, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # A live legacy writer holds the root.
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            retirement.migrate(env.home)
+        assert exc.value.code == "live_writer"
+    finally:
+        os.close(fd)
+    assert retirement.read_marker(env.home) is None and _tree(env.leases, env.home) == before
+    from mimir_cultivate import scheduler
+
+    original = scheduler.active_pr_checkout_lease_paths
+    scheduler.active_pr_checkout_lease_paths = lambda: {env.leases / "lease-7"}  # A live turn's lease.
+    try:
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            retirement.migrate(env.home)
+        assert exc.value.code == "live_writer"
+    finally:
+        scheduler.active_pr_checkout_lease_paths = original
+    assert retirement.read_marker(env.home) is None and _tree(env.leases, env.home) == before
+
+    result = retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    assert result["status"] == marker["state"] == "retired" and result["epoch"] == marker["epoch"]
+    assert not [path for path in env.leases.iterdir() if not path.name.startswith(".")]
+    assert not list((env.leases / ".recovery").glob("*"))
+    # Every draft archive moved; only the root's own identity token stays.
+    assert [path.name for path in (env.home / "state" / "pr-lease-drafts").iterdir()] == [retirement.ROOT_TOKEN]
+    retired = env.leases / ".retired" / marker["epoch"]
+    for pr in (7, 8, 9):
+        bundle = retired / "leases" / f"lease-{pr}.bundle"
+        heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True)
+        assert heads.returncode == 0 and "refs/heads/" in heads.stdout
+        with tarfile.open(retired / "leases" / f"lease-{pr}.tar") as archive:
+            assert f"lease-{pr}/file.txt" in archive.getnames()
+    assert (retired / "recovery" / "old.json").exists() and (retired / "drafts" / "draft-1").is_dir()
+    # Idempotent once retired: the recorded inventory is not rewritten.
+    assert retirement.migrate(env.home)["preserved"] == []
+    assert retirement.read_marker(env.home) == marker
+
+
+def test_pr_write_retirement_fences_legacy_writes_and_keeps_review(tmp_path, retirement_env, monkeypatch):
+    import asyncio
+    from dataclasses import fields as dataclass_fields
+
+    from mimir_cultivate import policy, repository, scheduler
+    from mimir_cultivate.worklink.pr_ownership import PRControlError
+
+    env = retirement_env
+    _, write_scope = _repo_and_scope(tmp_path)
+    review_scope = replace(write_scope, allowed_operations=policy._REVIEW_ACTIONS)
+    values = {field.name: getattr(write_scope, field.name) for field in dataclass_fields(write_scope)
+              if field.init and field.name != "allowed_operations"}
+
+    def fenced(state):
+        if state == "retired":
+            env.flag("1")
+        else:
+            env.flag(None)
+        scope = policy.issue_repo_scope(is_remediation=True, **values)
+        outcomes = {"scope": scope.allowed_operations}
+        try:
+            with repository._legacy_pr_admission(write_scope):
+                outcomes["write_admission"] = "allowed"
+        except PRControlError:
+            outcomes["write_admission"] = "refused"
+        with repository._legacy_pr_admission(review_scope):
+            outcomes["review_admission"] = "allowed"
+        for name, scope_value in (("write_tool", write_scope), ("review_tool", review_scope)):
+            # Exercise the action fence itself, without the lease a real call needs.
+            tools = object.__new__(repository.RepoGitTools)
+            tools._retained, tools._scope = False, scope_value
+            try:
+                tools._require("repo_commit" if name == "write_tool" else "repo_test",
+                               *((RepoPRAction.WRITE, RepoPRAction.COMMIT) if name == "write_tool"
+                                 else (RepoPRAction.TEST,)))
+                outcomes[name] = "allowed"
+            except repository.GitRefusal as exc:
+                outcomes[name] = exc.code
+            except Exception as exc:  # Later, unrelated checks may refuse a fixture scope.
+                outcomes[name] = type(exc).__name__
+        lease = SimpleNamespace(lease_root=env.leases, path=env.leases / "x", recovery_id="r")
+        for sink in ("bundle", "draft"):
+            try:
+                if sink == "bundle":
+                    repository._preserve_checkout_head(lease, "a" * 40, lambda *a, **k: None)
+                else:
+                    repository._archive_prior_turn_draft(lease, lambda *a, **k: None)
+                outcomes[sink] = "allowed"
+            except RuntimeError as exc:
+                outcomes[sink] = "retired" if "retired" in str(exc) else "other"
+            except Exception:
+                outcomes[sink] = "other"
+        woken = []
+        monkeypatch.setattr(repository, "pending_pr_checkout_lease_wakes", lambda root: woken.append(root) or [])
+        asyncio.run(scheduler._wake_reclaimed_pr_checkouts(SimpleNamespace(), env.leases))
+        outcomes["wake"] = "drained" if woken else "skipped"
+        return outcomes
+
+    soak = fenced("soak")
+    # Flag-off soak keeps the authorized legacy grants.
+    assert {RepoPRAction.WRITE.value, RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value} <= soak["scope"]
+    assert soak["write_admission"] == soak["review_admission"] == "allowed"
+    assert soak["write_tool"] != "pr_write_retired" and soak["review_tool"] != "pr_write_retired"
+    assert soak["bundle"] != "retired" and soak["draft"] != "retired" and soak["wake"] == "drained"
+
+    env.flag("1")
+    env.module.migrate(env.home)
+    retired = fenced("retired")
+    assert retired["scope"] == policy._REVIEW_ACTIONS
+    assert retired["write_admission"] == "refused" and retired["review_admission"] == "allowed"
+    assert retired["write_tool"] == "pr_write_retired" and retired["review_tool"] != "pr_write_retired"
+    assert retired["bundle"] == retired["draft"] == "retired" and retired["wake"] == "skipped"
+    # A soak-mode process still sees the protected marker and stays fenced.
+    env.flag(None)
+    assert env.module.write_retirement_active()
+
+
+def test_pr_write_retirement_rollback_remint_and_resume(retirement_env):
+    from datetime import UTC, datetime
+
+    from mimir_cultivate import repository
+    from mimir_cultivate.repository import LeaseAttestationRefusal
+
+    env = retirement_env
+    retirement = env.module
+    _seed_legacy_inventory(env)
+    env.flag("1")
+    first = retirement.migrate(env.home)["epoch"]
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.rollback(env.home)
+    assert exc.value.code == "flag_set"
+    env.flag(None)
+    old_lease = SimpleNamespace(created_at=datetime.now(UTC))
+    rolled = retirement.rollback(env.home)
+    marker = retirement.read_marker(env.home)
+    assert marker["state"] == "rolled_back" and rolled["epoch"] != first and marker["previous_epochs"] == [first]
+    assert not retirement.write_retirement_active()
+    retirement.startup_check(env.home)
+    # A legacy lease from before the fresh epoch is never revived.
+    scope = SimpleNamespace(allowed_operations=frozenset({RepoPRAction.WRITE.value}))
+    with pytest.raises(LeaseAttestationRefusal):
+        with repository._hold_cached_pr_admission(scope, old_lease):
+            pass
+    assert (env.leases / ".retired" / first / "leases" / "lease-7.tar").exists()
+    assert not (env.leases / "lease-7").exists()
+
+    env.flag("1")
+    second = retirement.migrate(env.home)["epoch"]
+    marker = retirement.read_marker(env.home)
+    assert second not in {first, rolled["epoch"]}
+    assert marker["previous_epochs"] == [first, rolled["epoch"]] and marker["state"] == "retired"
+    assert (env.leases / ".retired" / first).is_dir()
+
+    # An interrupted migration resumes in its own epoch.
+    env.flag(None)
+    retirement.rollback(env.home)
+    env.flag("1")
+    interrupted = {**retirement.read_marker(env.home), "state": "migrating", "epoch": "resumed-epoch"}
+    retirement._write_marker(env.home, interrupted)
+    with pytest.raises(retirement.PRWriteRetirementError):
+        retirement.startup_check(env.home)
+    env.flag(None)
+    assert retirement.write_retirement_active()  # A migrating marker fences a flag-off process too.
+    env.flag("1")
+    _legacy_lease(env.leases, "lease-11", pr=11, kind="dirty")
+    assert retirement.migrate(env.home)["epoch"] == "resumed-epoch"
+    assert retirement.read_marker(env.home)["state"] == "retired"
+    assert (env.leases / ".retired" / "resumed-epoch" / "leases" / "lease-11.tar").exists()
+
+
+def test_pr_write_retirement_unverified_bundle_keeps_the_lease(retirement_env, monkeypatch):
+    import os
+    import shutil
+
+    env = retirement_env
+    retirement = env.module
+    lease = _legacy_lease(env.leases, "lease-7", pr=7, kind="dirty")
+    real = shutil.which("git")
+    fake = env.tmp / "fake-bin"
+    fake.mkdir()
+    (fake / "git").write_text(
+        "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = verify ] && exit 1; done\n"
+        f"exec {real} \"$@\"\n"
+    )
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    env.flag("1")
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "preservation_failed"
+    # An unverified bundle never retires the work it was meant to preserve.
+    assert (lease / "file.txt").read_text() == "unsaved\n"
+    assert retirement.read_marker(env.home)["state"] == "migrating"
+    monkeypatch.setenv("PATH", os.environ["PATH"].split(os.pathsep, 1)[1])
+    assert retirement.migrate(env.home)["status"] == "retired" and not lease.exists()
+
+
+def test_pr_write_retirement_cli_list_is_independent_of_mutation(retirement_env, capsys):
+    import argparse
+
+    from mimir_cultivate import setup
+
+    env = retirement_env
+    _seed_legacy_inventory(env)
+    before = _tree(env.leases, env.home)
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="list")) == 0
+    assert len(json.loads(capsys.readouterr().out)["entries"]) == 5
+    assert _tree(env.leases, env.home) == before
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 1
+    assert "flag_required" in capsys.readouterr().err
+    env.flag("1")
+    import os
+
+    root = os.environ.pop("MIMIR_PR_CHECKOUT_LEASE_ROOT")
+    try:
+        assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 1
+        assert "root_unset" in capsys.readouterr().err
+    finally:
+        os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"] = root
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="migrate")) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "retired"
+
+
+def test_pr_write_retirement_roots_bound_by_private_token(retirement_env, capsys):
+    """Migrate mints each root's private token; startup compares tokens, not inodes."""
+    import argparse
+    import os
+    import shutil
+    import stat
+
+    from mimir_cultivate import setup
+
+    env = retirement_env
+    retirement = env.module
+    env.flag("1")
+    retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    for key, token in zip(("lease_root", "draft_root"), _token_paths(env)):
+        value = token.lstat()
+        assert stat.S_ISREG(value.st_mode) and stat.S_IMODE(value.st_mode) == 0o600
+        assert value.st_uid == os.geteuid()
+        assert marker[key] == {"path": str(token.parent), "token": token.read_text()}
+        assert len(bytes.fromhex(marker[key]["token"])) == 32
+    assert marker["lease_root"]["token"] != marker["draft_root"]["token"]
+    # Host-mount renumbering keeps each root's contents and modes, not its inode.
+    for token in _token_paths(env):
+        root = token.parent
+        before = root.stat()
+        retained = root.with_name(root.name + "-old")
+        root.rename(retained)
+        shutil.copytree(retained, root)
+        assert (before.st_dev, before.st_ino) != (root.stat().st_dev, root.stat().st_ino)
+    retirement.startup_check(env.home)
+    # The tokens stay private: the listing shows only that each root has one.
+    assert setup.dispatch(argparse.Namespace(cultivate_action="pr-retirement", pr_retirement_action="list")) == 0
+    listed = capsys.readouterr().out
+    assert json.loads(listed)["marker"]["lease_root"] == {"path": str(env.leases), "token": "<private>"}
+    assert marker["lease_root"]["token"] not in listed and marker["draft_root"]["token"] not in listed
+
+
+@pytest.mark.parametrize("root", ["lease_root", "draft_root"])
+@pytest.mark.parametrize("fault", [
+    "token_changed", "token_trailing", "token_missing", "token_symlink", "token_owner", "token_mode",
+    "token_directory", "token_fifo", "marker_token_invalid", "marker_root_invalid",
+])
+def test_pr_write_retirement_refuses_untrusted_root_token(retirement_env, monkeypatch, root, fault):
+    import os
+
+    env = retirement_env
+    retirement = env.module
+    env.flag("1")
+    retirement.migrate(env.home)
+    token = dict(zip(("lease_root", "draft_root"), _token_paths(env)))[root]
+    recorded = token.read_text()
+    fifo_fd = -1
+    if fault == "token_changed":
+        token.write_text(("0" if recorded[0] != "0" else "1") + recorded[1:])
+    elif fault == "token_trailing":
+        with token.open("a") as output:
+            output.write("x")
+    elif fault == "token_mode":
+        token.chmod(0o666)  # World-writable.
+    elif fault == "token_owner":
+        identity = token.stat()
+        original = os.fstat
+
+        def foreign(fd):
+            value = original(fd)
+            if (value.st_dev, value.st_ino) == (identity.st_dev, identity.st_ino):
+                fields = list(value)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return value
+
+        monkeypatch.setattr(os, "fstat", foreign)
+    elif fault == "marker_token_invalid":
+        marker = retirement.read_marker(env.home)
+        retirement._write_marker(env.home, {**marker, root: {**marker[root], "token": "invalid"}})
+    elif fault == "marker_root_invalid":
+        marker = retirement.read_marker(env.home)
+        retirement._write_marker(env.home, {**marker, root: {"token": recorded}})
+    else:
+        # The recorded token, kept private but outside the root.
+        retained = env.tmp / "retained-token"
+        token.rename(retained)
+        if fault == "token_symlink":
+            token.symlink_to(retained)
+        elif fault == "token_directory":
+            token.mkdir(mode=0o600)
+        elif fault == "token_fifo":
+            os.mkfifo(token, 0o600)
+            # A special file can supply the right bytes; it is still not a private token file.
+            fifo_fd = os.open(token, os.O_RDWR | os.O_NONBLOCK)
+            os.write(fifo_fd, recorded.encode())
+    expected = {
+        "token_changed": "root_recreated", "token_trailing": "root_recreated", "token_missing": "root_recreated",
+        "marker_token_invalid": "marker_invalid", "marker_root_invalid": "marker_invalid",
+    }.get(fault, "root_untrusted")
+    marker = retirement.read_marker(env.home)
+    before = os.lstat(token) if os.path.lexists(token) else None
+    try:
+        # Startup refuses; neither rollback nor migrate adopts the root or rewrites its token.
+        for flag, action in (("1", retirement.startup_check), (None, retirement.rollback),
+                             ("1", retirement.migrate)):
+            env.flag(flag)
+            with pytest.raises(retirement.PRWriteRetirementError) as exc:
+                action(env.home)
+            assert exc.value.code == expected, action.__name__
+    finally:
+        if fifo_fd >= 0:
+            os.close(fifo_fd)
+    assert retirement.read_marker(env.home) == marker
+    after = os.lstat(token) if os.path.lexists(token) else None
+    assert (before is None) == (after is None)
+    if before is not None:
+        assert (before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns) == (
+            after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns)
+
+
+@pytest.mark.parametrize("keep_token", [False, True])
+@pytest.mark.parametrize("root", ["lease_root", "draft_root"])
+def test_pr_write_retirement_untokened_root_record_fails_closed(retirement_env, root, keep_token):
+    """A root recorded without a token is invalid: never adopted, bound or migrated."""
+    env = retirement_env
+    retirement = env.module
+    tokens = _token_paths(env)
+    env.flag("1")
+    first = retirement.migrate(env.home)["epoch"]
+    marker = _untokened_marker(env, root, keep_token=keep_token)
+    before = [path.read_bytes() if path.exists() else None for path in tokens]
+    _legacy_lease(env.leases, "lease-7", pr=7, kind="dirty")
+    for flag, action in (("1", retirement.startup_check), (None, retirement.rollback), ("1", retirement.migrate)):
+        env.flag(flag)
+        with pytest.raises(retirement.PRWriteRetirementError) as exc:
+            action(env.home)
+        assert exc.value.code == "marker_invalid", action.__name__
+        # Nothing is rewritten, minted or preserved.
+        assert retirement.read_marker(env.home) == marker and marker["epoch"] == first
+        assert [path.read_bytes() if path.exists() else None for path in tokens] == before
+        assert (env.leases / "lease-7").is_dir() and not (env.leases / ".retired" / first / "leases").exists()
+
+
+def test_pr_write_retirement_migrate_reuses_only_a_private_existing_token(retirement_env, monkeypatch):
+    env = retirement_env
+    retirement = env.module
+    lease_token = _token_paths(env)[0]
+    env.flag("1")
+    retirement.migrate(env.home)
+    # An interrupted first migrate can leave a minted token before any marker records it.
+    _remove_marker(env)
+    lease_token.write_text("a" * 64)
+    lease_token.chmod(0o600)
+    retirement.migrate(env.home)
+    assert retirement.read_marker(env.home)["lease_root"] == {"path": str(env.leases), "token": "a" * 64}
+    _remove_marker(env)
+    lease_token.write_text("not a token")
+    lease_token.chmod(0o600)
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.migrate(env.home)
+    assert exc.value.code == "root_untrusted"
+    assert retirement.read_marker(env.home) is None and lease_token.read_text() == "not a token"
+    # A token that appears after migrate looked for one is never overwritten.
+    lease_token.write_text("b" * 64)
+    monkeypatch.setattr(retirement, "_read_root_token", lambda fd, root: None)
+    with pytest.raises(FileExistsError):
+        retirement.migrate(env.home)
+    assert retirement.read_marker(env.home) is None and lease_token.read_text() == "b" * 64
+
+
+def test_pr_write_retirement_minted_token_is_0600_under_a_restrictive_umask(retirement_env):
+    import os
+    import stat
+
+    retirement = retirement_env.module
+    root = retirement_env.tmp / "inventory-root"
+    root.mkdir()
+    # A umask that strips the owner's write bit would leave 0400, which the
+    # token check itself refuses as untrusted; the mint sets 0600 explicitly.
+    previous = os.umask(0o277)
+    try:
+        record = retirement._bind_root(root)
+    finally:
+        os.umask(previous)
+    token = root / retirement.ROOT_TOKEN
+    assert stat.S_IMODE(token.lstat().st_mode) == 0o600
+    assert record == {"path": str(root), "token": token.read_text()}
+    retirement._check_root(root, record)
+
+
+def test_pr_write_retirement_startup_never_mints_a_token(retirement_env, monkeypatch):
+    env = retirement_env
+    retirement = env.module
+    lease_token = _token_paths(env)[0]
+    env.flag("1")
+    retirement.migrate(env.home)
+    marker = retirement.read_marker(env.home)
+    original = retirement._check_roots
+
+    def checked_then_recreated(home, recorded):
+        original(home, recorded)
+        lease_token.unlink()  # The root is recreated after startup checked it.
+
+    monkeypatch.setattr(retirement, "_check_roots", checked_then_recreated)
+    retirement.startup_check(env.home)
+    # Startup is read-only: it never mints a token, even for a root that has lost its own.
+    assert retirement.read_marker(env.home) == marker and not lease_token.exists()
+    monkeypatch.setattr(retirement, "_check_roots", original)
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "root_recreated"
+
+
+@pytest.mark.parametrize("state", ["retired", "rolled_back"])
+def test_pr_write_retirement_migrate_never_rebinds_a_tokened_root(retirement_env, monkeypatch, state):
+    env = retirement_env
+    retirement = env.module
+    lease_token = _token_paths(env)[0]
+    env.flag("1")
+    retirement.migrate(env.home)
+    if state == "rolled_back":
+        env.flag(None)
+        retirement.rollback(env.home)
+        env.flag("1")
+    marker = retirement.read_marker(env.home)
+    original = retirement._check_roots
+
+    def checked_then_recreated(home, recorded):
+        original(home, recorded)
+        lease_token.unlink()  # The root is recreated after migrate checked it.
+
+    monkeypatch.setattr(retirement, "_check_roots", checked_then_recreated)
+    assert retirement.migrate(env.home)["status"] == "retired"
+    after = retirement.read_marker(env.home)
+    if state == "retired":
+        assert after == marker
+    else:
+        # A fresh epoch keeps each checked root's record; it never binds the recreated root anew.
+        assert after["epoch"] != marker["epoch"]
+        assert after["previous_epochs"] == [*marker["previous_epochs"], marker["epoch"]]
+        assert (after["lease_root"], after["draft_root"]) == (marker["lease_root"], marker["draft_root"])
+    assert not lease_token.exists()
+    monkeypatch.setattr(retirement, "_check_roots", original)
+    with pytest.raises(retirement.PRWriteRetirementError) as exc:
+        retirement.startup_check(env.home)
+    assert exc.value.code == "root_recreated"

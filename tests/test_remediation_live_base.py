@@ -112,7 +112,8 @@ def test_remediation_emitters_bind_live_tip_or_defer(
         seen = set()
         count = poller._emit_own_feedback(
             "o/r", "mimir-bot",
-            {"42": {"pr": pr, "feedback": [(f"{event_type}:1", "fix", pr["html_url"], "reviewer")]}},
+            # (key, text, url, author, review state, feedback version) since #2379.
+            {"42": {"pr": pr, "feedback": [(f"{event_type}:1:v1", "fix", pr["html_url"], "reviewer", None, "v1")]}},
             seen, token="token",
         )
         assert bool(seen) is tip_available
@@ -125,22 +126,20 @@ def test_remediation_emitters_bind_live_tip_or_defer(
 
 @pytest.mark.parametrize("remediation", [False, True])
 @pytest.mark.parametrize("event_type", ["pr_review", "pr_ci_failure", "pr_changes_requested_stale"])
-def test_poller_orders_current_base_merge_before_repair_items(capsys, remediation, event_type):
+def test_poller_remediation_items_are_exact_head_triage(capsys, remediation, event_type):
     import json
 
     item = "Address the review or CI item."
     assert poller._emit(item, remediation=remediation, event_type=event_type, repo="o/r", number=42)
     prompt = json.loads(capsys.readouterr().out)["prompt"]
     if remediation:
-        assert prompt.startswith(
-            "Before review/CI, start with `repo_checkout`, then `repo_merge` the verified base;"
-        )
-        assert prompt.index("`repo_merge`") < prompt.index(item)
-        assert "commit conflict resolutions" in prompt
-        assert "resolve/commit conflicts, focused `repo_test`" in prompt
-        assert "changed/resolved paths at new HEAD" in prompt
-        assert "retry `repo_push`" in prompt
-        assert "CI covers clean re-merges" in prompt
+        # Since #2379 the turn triages at the exact head; Worklink's controller,
+        # not the model, merges and publishes, so no merge-first instruction.
+        assert prompt.startswith("For scoped PR work, start with `repo_checkout`")
+        assert prompt.index("`repo_checkout`") < prompt.index(item)
+        assert "This is exact-head, review-only triage" in prompt
+        assert "Leave remediation and publication to Worklink" in prompt
+        assert "`repo_merge`" not in prompt and "`repo_push`" not in prompt
     else:
         assert "review-only turn" in prompt
         assert "`repo_merge`" not in prompt

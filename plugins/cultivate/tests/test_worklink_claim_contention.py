@@ -97,6 +97,34 @@ def test_claim_contention_during_publication_repair_is_not_deferred(tmp_path, mo
         client.claim_issue(2307)
 
 
+def test_ordinary_admission_escalates_publication_repair_contention(tmp_path, monkeypatch):
+    from mimir_cultivate.worklink import autonomy
+
+    monkeypatch.delenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", raising=False)
+    monkeypatch.delenv("MIMIR_WORKLINK_AGENT_ID", raising=False)
+    client = ChainlinkClaims(
+        agent_id="worker", home_path=tmp_path,
+        runner=lambda argv: pytest.fail(f"unexpected tracker command: {argv}"),
+    )
+    monkeypatch.setattr(client, "_issue_labels", lambda *_, **__: set())
+    monkeypatch.setattr(client, "review_ready_evidence", lambda *_, **__: SimpleNamespace(
+        path=tmp_path / "evidence.json", payload={"pr_url": "https://github.com/example/repo/pull/1"},
+    ))
+
+    def contended_repair(*_, **__):
+        raise _ChainlinkContentionExhausted("chainlink contention exhausted")
+
+    monkeypatch.setattr(client, "transition_issue", contended_repair)
+    # Partial label repair is an operator incident, not a protected self-refusal:
+    # nothing was journaled, so no admission state is left to recover.
+    with pytest.raises(_ChainlinkContentionExhausted):
+        autonomy.claim_ordinary_issue(
+            tmp_path, client, 2307, [], labels=[], issue_title="", cap=None,
+            before_claim=lambda: pytest.fail("publication repair must precede admission"),
+        )
+    assert not autonomy._admission_retained(tmp_path, 2307)
+
+
 def test_claim_refuses_mismatched_tracker_identity_before_chainlink(tmp_path, monkeypatch):
     agent = tmp_path / ".chainlink/agent.json"
     agent.parent.mkdir()

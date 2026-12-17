@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 import hashlib
@@ -28,7 +28,9 @@ from mimir.plugins.registry import TrustedScopeConstructors
 if TYPE_CHECKING:
     from mimir.access_control import RepoPRScopeResolution
     from mimir.plugins.registry import PolicyRegistrar
+    from mimir.pollers import GithubPRHandoff, GithubPRReviewBinding
     from .repository import _RepoTestRetry
+    from .worklink.compute import PRRemediationCILimit
 
 
 class RepoPRScopeProvenance(StrEnum):
@@ -70,6 +72,9 @@ class RepoPRActionScope:
     checkout_ref: str | None = None
     pull_request_author: str | None = None
     owner: str = "cultivate"
+    pinned_review: bool = False
+    pr_handoff: GithubPRHandoff | None = None
+    pr_control_home: str | None = None
     scope_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -100,6 +105,25 @@ class RepoPRActionScope:
             authority["checkout_ref"] = self.checkout_ref
         if self.pull_request_author is not None:
             authority["pull_request_author"] = self.pull_request_author
+        if self.pinned_review:
+            if self.checkout_ref != f"refs/pull/{self.pr_number}/head" or not self.allowed_operations <= _REVIEW_ACTIONS:
+                raise ValueError("pinned PR scopes are review only")
+            authority["pinned_review"] = True
+        if self.pr_handoff is not None:
+            from mimir.pollers import GithubPRHandoff, GithubPRHead
+
+            if (
+                not self.pinned_review or type(self.pr_handoff) is not GithubPRHandoff
+                or self.pr_handoff.head != GithubPRHead(
+                    self.canonical_repo, self.pr_number, self.pull_request_author,
+                    self.head_repo, self.head_ref, self.observed_head_sha,
+                )
+                or self.pr_handoff.recipient != self.principal.casefold()
+                or not self.pr_control_home or not Path(self.pr_control_home).is_absolute()
+            ):
+                raise ValueError("PR handoff must bind the exact pinned scope")
+            authority["pr_handoff"] = asdict(self.pr_handoff)
+            authority["pr_control_home"] = self.pr_control_home
         encoded = json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()
         object.__setattr__(self, "scope_id", hashlib.sha256(encoded).hexdigest())
 
@@ -128,12 +152,19 @@ class RepoReviewState:
     """Immutable PR authority plus typed checkout-lease and execution evidence."""
 
     action_scope: RepoPRActionScope
+    dispatch_binding: GithubPRReviewBinding | None = field(default=None, repr=False, compare=False)
+    ci_remediation_limit: PRRemediationCILimit | None = field(default=None, init=False, repr=False, compare=False)
+    ci_unrelated_probe: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
     checkout_recovery_notices: list[dict[str, str]] = field(
         default_factory=list, init=False, repr=False, compare=False,
     )
     checked_out: bool = field(default=False, init=False, compare=False)
     checkout_lease: object = field(default=None, init=False, repr=False, compare=False)
     checkout_cleanup_deferred: bool = field(default=False, init=False, repr=False, compare=False)
+    pinned_checkout_refused: bool = field(default=False, init=False, repr=False, compare=False)
+    detached_review_lease: object = field(default=None, init=False, repr=False, compare=False)
     git_expected_head: str | None = field(default=None, init=False, repr=False, compare=False)
     full_tested_head: str | None = field(default=None, init=False, repr=False, compare=False)
     # Host-only proof of passed legs from an incomplete background run.
@@ -190,6 +221,8 @@ class RepoReviewState:
         lease = self.checkout_lease
         if lease is not None and getattr(lease, "is_active", False):
             return str(lease.path)
+        if self.action_scope.pinned_review:
+            return ""  # An inactive pinned checkout is not the canonical worktree.
         return self.action_scope.canonical_root
 
     def attach_checkout_lease(self, lease: object) -> None:
@@ -262,6 +295,8 @@ class RepoReviewState:
         object.__setattr__(self, field_name, normalized)
 
     def revoke_checkout_lease(self, lease: object) -> None:
+        if self.detached_review_lease is lease:
+            object.__setattr__(self, "detached_review_lease", None)
         if self.checkout_lease is lease:
             object.__setattr__(self, "checkout_cleanup_deferred", False)
             object.__setattr__(self, "checkout_lease", None)
@@ -278,6 +313,14 @@ class RepoReviewState:
     def defer_checkout_cleanup(self) -> None:
         """Keep the parent's lease live until host turn-end cleanup."""
         object.__setattr__(self, "checkout_cleanup_deferred", True)
+
+    def refuse_pinned_checkout(self) -> None:
+        object.__setattr__(self, "pinned_checkout_refused", True)
+        lease = self.checkout_lease
+        if lease is not None:
+            lease.revoke()
+            self.revoke_checkout_lease(lease)
+            object.__setattr__(self, "detached_review_lease", lease)
 
 
 @dataclass(frozen=True)
@@ -492,6 +535,8 @@ class ServerDiscoveredPRStates:
         replacement_target = (state.repo.lower(), state.pr_number)
         if (
             target != replacement_target
+            or original.action_scope.pinned_review
+            or state.action_scope.pinned_review
             or original.action_scope.event_type not in {"pr_changes_requested_stale", "pr_ci_failure"}
             or state.action_scope.event_type != original.action_scope.event_type
             or state.action_scope.provenance != RepoPRScopeProvenance.SERVER_DISCOVERED
@@ -583,6 +628,8 @@ def issue_repo_scope(
     unresolved trusted changes request. The live lookup fails closed without
     interpreting reviewer prose. Ready has its own exact-authorship guard.
     """
+    if fields.get("pinned_review") is True:
+        return RepoPRActionScope(allowed_operations=_REVIEW_ACTIONS, **fields)
     if (
         is_remediation
         and fields.get("provenance") == RepoPRScopeProvenance.SERVER_DISCOVERED
@@ -614,6 +661,13 @@ def issue_repo_scope(
         and bool(fields.get("principal"))
     )
     allowed = _REMEDIATION_ACTIONS if is_remediation else _REVIEW_ACTIONS
+    if is_remediation:
+        from .pr_write_retirement import write_retirement_active
+
+        if write_retirement_active():
+            # Retired: no write-capable PR scope is minted. The turn keeps the
+            # review-only checkout and forge tools; Worklink makes the change.
+            return RepoPRActionScope(allowed_operations=_REVIEW_ACTIONS, **fields)
     # Non-CI remediation keeps its existing body-edit grants regardless of
     # authorship; pr_mark_ready enforces own-PR authorship at the tool boundary.
     if is_remediation and fields.get("event_type") == "pr_ci_failure":
@@ -704,6 +758,12 @@ def _live_scoped_pr_lease(
     attached = getattr(review_state, "checkout_lease", None)
     if attached is None or not getattr(attached, "is_active", False):
         return refuse("checkout lease absent or inactive")
+    if getattr(scope, "pinned_review", False) and (
+        not getattr(attached, "pinned_review", False)
+        or attached.head_sha != scope.observed_head_sha
+        or review_state.git_expected_head != scope.observed_head_sha
+    ):
+        return refuse("pinned review lease does not match the exact head")
     try:
         root = Path(os.environ["MIMIR_PR_CHECKOUT_LEASE_ROOT"])
         if not root.is_absolute() or root.is_symlink():
@@ -733,6 +793,8 @@ def _live_scoped_pr_lease(
             "canonical_repo", "pr_number", "destination_ref",
         )) or raw.get("repair_publication_sha") != getattr(attached, "repair_publication_sha", None):
             return refuse("lease metadata identity differs from attached lease")
+        if getattr(scope, "pinned_review", False) and raw.get("pinned_review") is not True:
+            return refuse("pinned review lease metadata does not match")
         expires = datetime.fromisoformat(raw["expires_at"])
         if expires.tzinfo is None or expires <= datetime.now(UTC) or expires != attached.expires_at:
             return refuse("lease metadata expiry is invalid, elapsed or differs from attached lease")
@@ -1050,6 +1112,45 @@ def _spawn_target(_name: str, arguments: dict, _context: object) -> tuple[str | 
 def _worklink_target(_name: str, _arguments: dict, _context: object) -> tuple[str | None, ...]:
     target = os.environ.get("WORKLINK_REPO") or os.environ.get("MIMIR_WORKLINK_REPO")
     return (str(target) if target else None,)
+
+
+def pr_remediation_repo_target(repository: str) -> bool | None:
+    """Match the configured Worklink checkout to the server-resolved repository."""
+    from mimir.access_control import _canonical_repo_binding_resolution
+
+    (target,) = _worklink_target("worklink_run", {}, None)
+    if not target:
+        return False
+    resolution = _canonical_repo_binding_resolution(repository)
+    if resolution.binding is None:
+        return None
+    try:
+        return Path(target).resolve(strict=True) == Path(resolution.binding[0])
+    except (OSError, RuntimeError):
+        return None
+
+
+def pr_remediation_dispatch_state(context: object, candidate_id: str, home: Path) -> RepoReviewState | None:
+    from mimir.access_control import get_trusted_service_from_auth_context, _turn_has_untrusted_active_ingest
+    from mimir.pollers import github_pr_review_issuer
+
+    if (not github_pr_review_issuer(get_trusted_service_from_auth_context(context))
+            or getattr(context, "trigger", None) != "poller"
+            or _turn_has_untrusted_active_ingest(context, None)):
+        return None
+    registry = getattr(context, "repo_pr_scope_registry", None)
+    if not isinstance(registry, RepoPRScopeRegistry):
+        return None
+    (target,) = _worklink_target("worklink_run", {}, context)
+    for state in registry.review_states:
+        binding, scope = state.dispatch_binding, state.action_scope
+        if (binding is not None and binding.candidate_id == candidate_id and binding.delivery_id
+                and binding.expires_at is not None and binding.expires_at > time.time()
+                and scope.pinned_review and not state.pinned_checkout_refused and target
+                and Path(binding.home).resolve() == home.resolve()
+                and Path(target).resolve(strict=True) == Path(scope.canonical_root)):
+            return state
+    return None
 
 
 def _repo_pr_target(tool_name: str, arguments: dict, context: object) -> tuple[str | None, ...]:

@@ -7932,7 +7932,12 @@ async def test_real_repo_test_payload_error_detection(monkeypatch, ok, oom_kille
         ok, "tests_passed" if ok else "tests_failed", 0 if ok else 1,
         oom_killed=oom_killed,
     )
-    monkeypatch.setattr(repo_module, "_state", lambda *_args: object())
+    # Since #2379 (fb17041ef) a result is published only after the state's own
+    # scope is checked (a pinned review result must not escape failed
+    # attestation). This payload table concerns an ordinary, non-pinned scope.
+    monkeypatch.setattr(repo_module, "_state", lambda *_args: SimpleNamespace(
+        action_scope=SimpleNamespace(pinned_review=False),
+    ))
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", AsyncMock(return_value=producer))
     payload = await repo_module.repo_test.coroutine(repository="owner/repo", pull_request=1)
     # These fields are conditional public metadata, not required payload keys.

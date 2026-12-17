@@ -296,7 +296,12 @@ async def test_remediation_publication_decision_table(monkeypatch, code, scoped,
             hint=killed_hint if code == "test_killed" else "",
         )
 
-    monkeypatch.setattr(repo_module, "_state", lambda *args: SimpleNamespace(git_expected_head=None))
+    # Since #2379 a result is published only after the state's own scope is
+    # checked (a pinned review result must not escape failed attestation).
+    # This decision table concerns an ordinary, non-pinned remediation scope.
+    monkeypatch.setattr(repo_module, "_state", lambda *args: SimpleNamespace(
+        git_expected_head=None, action_scope=SimpleNamespace(pinned_review=False),
+    ))
     monkeypatch.setattr(repo_module.RepoProjectTests, "execute", execute)
     selectors = ("tests/test_fix.py",) if scoped else ()
     if code not in result_exit_codes:
@@ -5872,7 +5877,8 @@ async def test_repo_test_output_retention_mutations_are_killed(
     if guard == "delete_failure":
         owner = repo_module.RepoProjectTests
         function = "_execute_prepared"
-        before, after = "if not keep_output:", "if True:"
+        # Since #2379 the live output is removed only on the retaining path.
+        before, after = "if retain_failure_logs and not keep_output:", "if True:"
     else:
         owner = repo_module
         function = "_retain_live_output"

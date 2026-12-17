@@ -32,6 +32,7 @@ SITES = {
     ("evidence.py", "_run_compute_gate_command", "compute.cancel"): (2, "leaf evidence gate, not a factory handle"),
     ("orchestrator.py", "_reattach_under_issue_lock", "LocalSubprocessComputeBackend().cancel"): (1, "explicit leaf reattach stop under the issue controller lease"),
     ("orchestrator.py", "reconcile_current_session", "session_compute.cancel"): (1, "early completed-evidence or failed-label recovery verifies the current session before releasing state"),
+    ("orchestrator.py", "_prove_ci_continuation_quiescent", "session_compute.cancel"): (1, "D3: the reaper proves a dead CI controller's unproven retained builder sessions quiescent before resuming; failure refuses with an operator incident"),
     ("orchestrator.py", "_cleanup_leaf_compute", "compute.cancel"): (1, "initial leaf, reattach, builder continuation and CI repair verify owned daemon session quiescence before cleanup"),
     ("orchestrator.py", "_run_factory_070_locked", "_cancel_and_cleanup_factory_handle"): (1, "factory record save failed immediately after launch; containment refused"),
     ("orchestrator.py", "_recover_factory_070", "_cancel_and_cleanup_factory_handle"): (3, "terminal recovery, verified old-session retirement before fresh context, or failed launch record save"),
@@ -53,6 +54,11 @@ SITES = {
     ("worker_exec.py", "_handle_delete_attempt", "rmtree_missing_ok"): (1, "executor only: exact attempt under trusted FD-anchored parent, symlink-safe deletion"),
     ("checkout.py", "_clone_attempt_checkout", "shutil.rmtree"): (1, "failed checkout construction before launch"),
     ("checkout.py", "create_isolated_checkout", "shutil.rmtree"): (3, "failed checkout construction before launch"),
+    ("checkout.py", "_pr_rmtree", "shutil.rmtree"): (
+        1, "exact PR checkout only, refused without no-follow removal: the original allocation on retire or "
+        "failed construction under its verified parent, or an evidence projection moved to a private directory "
+        "and identity-rechecked",
+    ),
     ("orchestrator.py", "_remove_executor_report_dir_best_effort", "rmtree_missing_ok"): (1, "temporary test report, not attempt checkout"),
     ("orchestrator.py", "_remove_executor_basetemp_best_effort", "rmtree_missing_ok"): (1, "derived pytest temp tree under trusted /tmp, only after leaf directory check; not attempt checkout"),
     ("orchestrator.py", "_make_executor_report_dir", "rmtree_missing_ok"): (1, "temporary test report, not attempt checkout"),

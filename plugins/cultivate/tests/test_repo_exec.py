@@ -30,7 +30,7 @@ from mimir_cultivate import contained_checkout, contained_execution, repository
 from mimir_cultivate import policy as repository_policy
 from mimir_cultivate.policy import RepoPRAction, RepoReviewState
 from mimir_cultivate.worklink import checkout as worker_checkout
-from mimir_cultivate.worklink import format_worker, jobs, worker_client, worker_exec
+from mimir_cultivate.worklink import format_worker, jobs, pr_ownership, worker_client, worker_exec
 from tests.lease_attestation_helper import assert_lease_attested
 from tests.test_repo_tools import _git, _history_runtime, _repo_scope_and_state
 
@@ -1102,10 +1102,16 @@ raise SystemExit({exit_code})
     assert _git(root, "ls-files", "--", "target") == ""
     assert _git(root, "status", "--porcelain") == ""
     assert (root / "target/x").read_text() == "compiled"
+    # The legacy write-admission fence keeps the protected PR-control ledger
+    # under the controller home (#2379); nothing else in the home changes.
+    control = pr_ownership.pr_control_directory(live.home)
     assert {
         path: (path.stat().st_uid, path.stat().st_gid, path.stat().st_mode, path.read_bytes())
-        for path in live.home.iterdir()
+        for path in live.home.iterdir() if path != control.parent.parent
     } == home_before
+    assert control.parent.parent not in home_before
+    assert all(path in control.parents or path == control or control in path.parents
+               for path in control.parent.parent.rglob("*"))
 
 
 @pytest.mark.parametrize("anchor", format_worker._PROJECT_BUILD_DIRECTORIES)

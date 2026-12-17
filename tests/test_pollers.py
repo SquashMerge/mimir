@@ -582,9 +582,20 @@ def test_verified_own_push_drops_stale_framework_trigger_before_scope_binding(
         assert _drop_superseded_github_framework_items([{"prompt": "current", "extras": current}])
 
         monkeypatch.setattr(access_control, "_repo_pr_scope", lambda **kwargs: scope)
-        event = AgentEvent(trigger="poller", channel_id="poller:github-activity",
+        # Since #2379 (9b2e2483d) github-activity, the pinned review issuer,
+        # binds a framework trigger only through a verified review binding, so
+        # it never reaches the legacy scope binder (and logs nothing there).
+        # During the soak, another poller's legacy ingress still binds framework
+        # triggers, and must drop the superseded one at scope binding.
+        review_issuer = SimpleNamespace(canonical="poller:github-activity",
+                                        authority_profile="github", github_activity=True)
+        event = AgentEvent(trigger="poller", channel_id=review_issuer.canonical,
                            extra={"items": [item]})
-        service = SimpleNamespace(authority_profile="github")
+        assert access_control._repo_review_state_from_event(event, review_issuer) is None
+        service =SimpleNamespace(canonical="poller:legacy-pr-remediation",
+                                  authority_profile="github", github_activity=False)
+        event = AgentEvent(trigger="poller", channel_id=service.canonical,
+                           extra={"items": [item]})
         assert access_control._repo_review_state_from_event(event, service) is None
     with policy_scope(core_policy_registry()):
         assert _drop_superseded_github_framework_items(batch) == batch
@@ -4291,6 +4302,43 @@ def test_github_framework_trigger_trust_requires_matching_live_self_pr(
     assert _github_framework_trigger_is_trusted(
         "acme/widget", {**item, "base_sha": "c" * 40}, "server-token", "mimir-bot",
     ) is False
+
+
+@pytest.mark.parametrize("event_type", [
+    "pr_changes_requested_stale", "pr_ci_failure",
+    "pr_mergeability_conflicting", "pr_mergeability_rebase",
+])
+@pytest.mark.parametrize("author", ["factory-publisher", "outsider"])
+def test_github_framework_trigger_trust_admits_publisher_only_for_mergeability(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, author: str,
+) -> None:
+    """Owner ruling 7 (#2379): a factory-published PR stays eligible for mergeability triage."""
+    monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "factory-publisher")
+    item = {
+        "event_type": event_type, "repo": "acme/widget", "number": 11,
+        "url": "https://github.com/acme/widget/pull/11", "author": author,
+        "head_repo": "acme/widget", "head_remote": "origin", "head_ref": "worklink/11",
+        "head_sha": "a" * 40, "base_ref": "main", "base_sha": "b" * 40,
+    }
+    live = {
+        "state": "open", "number": 11, "html_url": item["url"], "user": {"login": author},
+        "head": {"ref": "worklink/11", "sha": "a" * 40, "repo": {"full_name": "acme/widget"}},
+        "base": {"ref": "main", "sha": "c" * 40},
+    }
+    monkeypatch.setattr("mimir.pollers._github_api_attestation", lambda endpoint, token: (
+        (200, live) if endpoint == "repos/acme/widget/pulls/11"
+        else (200, {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}})
+    ))
+
+    def trusted(claim: dict) -> bool | None:
+        return _github_framework_trigger_is_trusted("acme/widget", claim, "server-token", "mimir-bot")
+
+    assert trusted(item) is (author == "factory-publisher" and event_type.startswith("pr_mergeability_"))
+    # The claimed author must still be the live one, and the bot's own claim
+    # cannot stand in for the publisher's PR.
+    assert trusted({**item, "author": "mimir-bot"}) is False
+    monkeypatch.delenv("MIMIR_FACTORY_PUBLISHING_IDENTITY")
+    assert trusted(item) is False
 
 
 @pytest.mark.parametrize("base_attestation", [
@@ -9944,8 +9992,19 @@ github_poller._emit(
     assert manifest_secret not in serialized
     assert serialized.count("[REDACTED]") >= 4
 
+    # Since #2379 (9b2e2483d, fb17041ef) github-activity, the pinned review
+    # issuer, has no route to legacy write scopes: the unbound review item (42)
+    # mints none, and the opened PR (43) keeps only its review scope. During the
+    # soak, legacy remediation ingress from another poller still binds the
+    # redacted emission's identity fields to a write scope.
+    review_issuer = SimpleNamespace(canonical=authority.canonical, authority_profile="github",
+                                    github_activity=True)
+    pinned = _repo_review_state_from_event(event, review_issuer)
+    assert pinned is not None and [scope.pr_number for scope in pinned.action_scopes] == [43]
+    assert not {RepoPRAction.COMMIT.value, RepoPRAction.PUSH.value} & pinned.action_scopes[0].allowed_operations
     registry = _repo_review_state_from_event(
-        event, SimpleNamespace(authority_profile="github"),
+        event, SimpleNamespace(canonical="poller:legacy-pr-remediation", authority_profile="github",
+                               github_activity=False),
     )
     assert registry is not None, event.extra
     remediation = next(

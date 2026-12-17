@@ -150,16 +150,31 @@ from mimir.pollers import (
     bounded_github_author_cause, _github_author_diagnostic_sink,
 )
 from mimir.prompt_safety import sanitize_prompt_field
-from mimir.github_identity import own_conflict_pr_author, same_github_pr_url
+from mimir.github_identity import own_conflict_pr_author, publisher_triage_author, same_github_pr_url
 from mimir.poller_recovery import _read_outcomes_since
 from mimir_cultivate.review_checks import approval_blocker
 from mimir_cultivate.ci import capture_job_log, clean_log_tail, classify_cancelled_run
-from mimir_cultivate.forge import ForgeError, GitHubForgeClient
+from mimir_cultivate.forge import (
+    ForgeError, GitHubForgeClient, PRRemediationDeferred, _activity_prose, _direct_handoff, _handoff_prose,
+    _looks_like_change_request, observe_remediation_ci, remediation_blocking_reviews, remediation_check_version,
+    remediation_feedback_version, remediation_mergeability_version, remediation_review_version,
+    remediation_cancelled_runs, remediation_check_in_runs, remediation_discovery_failures,
+)
 from mimir_cultivate.github_trust import partition, sanitize_login, sanitize_url
 from mimir_cultivate.repository import BASE_ADVANCED_SINCE_EVENT, BASE_MERGE_LIMIT_EVENT, RepositoryInventory
 
 STATE_DIR = Path(os.environ.get("STATE_DIR", Path(__file__).parent.parent))
 CURSOR_FILE = STATE_DIR / "cursor.json"
+_TRIAGE_HINTS_FILE = "pr-triage-hints.json"
+_TRIAGE_HINT_LIFETIME = 24 * 60 * 60
+_TRIAGE_HINT_LIMIT = 256
+_TRIAGE_HINT_FILE_BYTES = 512 * 1024
+_persist_triage_hints = False
+_triage_hint_write_failed = False
+_TRIAGE_HINT_FIELDS = (
+    "event_type", "repo", "number", "url", "head_sha", "head_ref", "head_repo", "head_remote",
+    "base_sha", "base_ref", "author", "pr_state", "pr_remediation_review", "source_version",
+)
 POLLER_NAME = os.environ.get("POLLER_NAME", "github-activity")
 POLLER_MANIFEST = Path(__file__).resolve().parents[1] / "pollers.json"
 
@@ -512,14 +527,18 @@ def _load_cursor() -> dict:
 
 
 def _save_cursor(cursor: dict) -> None:
+    _write_state_json(CURSOR_FILE, cursor)
+
+
+def _write_state_json(path: Path, value: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_DIR / f"cursor.{os.getpid()}.tmp"
+    tmp = STATE_DIR / f"{path.name}.{os.getpid()}.tmp"
     try:
         with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(cursor, handle, indent=2)
+            json.dump(value, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, CURSOR_FILE)
+        os.replace(tmp, path)
         directory_fd = os.open(STATE_DIR, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
@@ -544,6 +563,83 @@ def _delivery_key(repo: str, number: int, head_sha: str, failures: list[dict]) -
 def _delivery_receipt_exists(delivery_key: str) -> bool:
     digest = hashlib.sha256(delivery_key.encode()).hexdigest()
     return (STATE_DIR / _DELIVERY_RECEIPTS_DIR / digest).is_file()
+
+
+def _pending_triage_hints(*, reclaim: bool = False) -> dict:
+    path = STATE_DIR / _TRIAGE_HINTS_FILE
+    try:
+        if path.stat().st_size > _TRIAGE_HINT_FILE_BYTES:
+            raise OSError("PR triage hint file exceeds its size limit")
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise OSError("invalid PR triage hint file") from exc
+    if not isinstance(records, dict) or len(records) > _TRIAGE_HINT_LIMIT:
+        raise OSError("invalid PR triage hint queue")
+    if any(
+        not re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", key)
+        or not isinstance(row, dict) or not isinstance(row.get("item"), dict)
+        or type(row.get("created")) not in {int, float} or not 0 <= row["created"] < float("inf")
+        for key, row in records.items()
+    ):
+        raise OSError("invalid PR triage hint record")
+    # Only a receipt releases capacity. A future timestamp can mean the
+    # wall clock moved backwards, not that this discovery was disposable.
+    pending = {key: row for key, row in records.items() if not _delivery_receipt_exists(key)}
+    if reclaim and pending != records:
+        _write_state_json(path, pending)
+    return pending
+
+
+def _remember_triage_hint(event: dict) -> str | None:
+    # This is only a discovery hint. The server independently binds the
+    # provider version, ownership and exact head before offering dispatch.
+    item = {key: event[key] for key in _TRIAGE_HINT_FIELDS if key in event}
+    identity = item
+    if item.get("event_type") in {"issue_comment", "pr_review_comment", "pr_review"} and item.get("source_version"):
+        identity = {key: item.get(key) for key in ("repo", "number", "event_type", "url", "source_version")}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    key = f"github-pr-triage-hint:{digest}"
+    if _delivery_receipt_exists(key):
+        return key
+    records = _pending_triage_hints()
+    if key in records and time.time() - records[key]["created"] >= _TRIAGE_HINT_LIFETIME:
+        return None  # Its durable terminal-notice receipt has not arrived yet.
+    if key not in records:
+        if len(records) >= _TRIAGE_HINT_LIMIT:
+            raise OSError("too many unacknowledged PR triage hints")
+        transport = event.get("delivery_key")
+        records[key] = {
+            "item": item, "created": time.time(),
+            "transport": transport if isinstance(transport, str) and len(transport) <= 512 else None,
+        }
+        if len(json.dumps(records, indent=2).encode()) > _TRIAGE_HINT_FILE_BYTES:
+            raise OSError("PR triage hint queue size limit reached")
+        _write_state_json(STATE_DIR / _TRIAGE_HINTS_FILE, records)
+    return key
+
+
+def _emit_pending_triage_hints() -> None:
+    global _triage_hint_write_failed
+    try:
+        records = _pending_triage_hints(reclaim=True)
+    except OSError:
+        _triage_hint_write_failed = True
+        _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
+        return
+    for key, row in records.items():
+        age = time.time() - row["created"]
+        if age >= _TRIAGE_HINT_LIFETIME:
+            _emit_signal("pr_remediation_discovery_gave_up", operator_visible=True,
+                         delivery_key=key, delivery_barrier=True)
+            continue
+        if age < 300:
+            continue
+        item = {name: row["item"][name] for name in _TRIAGE_HINT_FIELDS if name in row["item"]}
+        transport = row.get("transport")
+        print(json.dumps({**item, "delivery_key": transport if isinstance(transport, str) else key, "triage_hint_key": key,
+                          "prompt": "Revalidate PR triage."}), flush=True)
 
 
 def _claim_delivery(delivery_key: str, now: datetime) -> bool:
@@ -768,9 +864,9 @@ _GH_API_BUDGET_REFUSED = _GhApiBudgetRefused()
 
 
 def _gh_api(
-    endpoint: str, token: str,
+    endpoint: str, token: str, *, paginate: bool = True,
 ) -> list | dict | None | _GhApiBudgetRefused:
-    """Call ``gh api <endpoint> --paginate`` and return parsed JSON.
+    """Call ``gh api <endpoint>`` and return parsed JSON.
 
     Returns ``None`` on an ordinary API error and a private marker when the tick
     budget refuses the call. Since-gated callers must hold their watermark in
@@ -801,7 +897,7 @@ def _gh_api(
                 )
                 return _GH_API_BUDGET_REFUSED
             timeout = allowed
-        argv = ["gh", "api", endpoint, "--paginate"]
+        argv = ["gh", "api", endpoint, *(["--paginate"] if paginate else [])]
         result = subprocess.run(
             argv,
             capture_output=True, text=True, timeout=timeout, env=env,
@@ -897,43 +993,10 @@ _REVIEW_EXPECTED_TOOL_CALL: dict = {
 
 
 _REMEDIATION_PUBLICATION_GUIDANCE = (
-    "Fix failures your changes caused; rerun focused tests. Commit with `repo_commit` "
-    "before async tests (checkout archives/resets drafts). Use `repo_push` only after "
-    "scoped tests pass; any failed configured suite blocks publication "
-    "(observed counts and nonempty `failed_tests`). "
-    "Hold only with evidence: unrelated (same failure on unmodified base SHA), infrastructure "
-    "(runner/env evidence), or requirement conflict (decision needed). Otherwise keep fixing "
-    "within budget; on exhaustion report retained work, last result, next step. "
-    "If `test_suite_unavailable` is the only gap, publish if configured runs passed "
-    "and guards hold. Post `publication_comment` via `pr_comment` (head, local passes, "
-    "CI-only lanes). Report incomplete full-suite runs with no observed failures. "
-    "Hosted CI is the full-suite gate; wait for green on the new head before "
-    "marking ready or re-requesting review. `pr_rerequest_review` only if granted; "
-    "else report review needed."
+    "This is exact-head, review-only triage. Do not edit the checkout, commit or push. "
+    "Read the current evidence, answer or ask for clarification on the PR as appropriate, "
+    "and report what needs to change. Leave remediation and publication to Worklink."
 )
-
-_MERGE_FIRST_GUIDANCE = (
-    "Before review/CI, start with `repo_checkout`, then `repo_merge` the verified base; "
-    "commit conflict resolutions. "
-    "On `base_remerged` or `merge_conflict`: resolve/commit conflicts, focused `repo_test` "
-    "on changed/resolved paths at new HEAD, retry `repo_push`. CI covers clean re-merges. "
-    "`base_merge_limit_reached`: report retained work and stop."
-)
-
-_PR_BODY_BRIEF = (
-    "On green published CI, use `pr_edit_body` only with `pr.edit` authority. "
-    "Then `pr_mark_ready` and `pr_rerequest_review` if authorized. "
-    "Other metadata edits: `unsupported_operation`."
-)
-
-
-def _verification_guidance() -> str:
-    """Describe the selected provider's configured repository test runner."""
-    return (
-        "run focused `repo_test` on changed code (existing repo-relative paths; no symlinks or flags; "
-        "`path::node_id` if supported)"
-    )
-
 
 def _eprint(*args: object, **kwargs: object) -> None:
     """Stderr printer (captured by framework into poller_stderr)."""
@@ -952,8 +1015,18 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
     can detect "wrote a review, didn't submit" and emit
     ``poller_review_missed_submission`` algedonically.
     """
+    global _triage_hint_write_failed
     event_type = extras.get("event_type")
-    if remediation:
+    self_login = os.environ.get("MIMIR_GITHUB_SELF_LOGIN")
+    if (remediation and event_type in {"pr_ci_failure", "pr_changes_requested_stale",
+                                      "pr_mergeability_rebase", "pr_mergeability_conflicting"}
+            and isinstance(extras.get("repo"), str) and isinstance(extras.get("head_repo"), str)
+            and extras["repo"].casefold() == extras["head_repo"].casefold()
+            and (extras.get("author") == self_login
+                 or publisher_triage_author(extras.get("author"), self_login or "", event_type))
+            and extras.get("head_remote") == "origin"):
+        extras["pr_remediation_review"] = True
+    if remediation and extras.get("pr_remediation_review") is not True:
         from mimir_cultivate.worklink.pr_ownership import remediation_ownership_refusal
 
         repo, number = extras.get("repo"), extras.get("number")
@@ -967,9 +1040,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
                 )
                 return False
     if remediation and extras.get("repo") and extras.get("number"):
-        prompt = _MERGE_FIRST_GUIDANCE + "\n\n" + prompt
-        if event_type in {"pr_changes_requested_stale", "pr_review", "pr_review_comment", "issue_comment"}:
-            prompt += "\nUse `pr_reviews` and `pr_comments` for the live feedback."
+        prompt = _PR_TOOLS + "\n\n" + prompt + "\n\n" + _REMEDIATION_PUBLICATION_GUIDANCE
         from mimir_cultivate.repository import repository_test_suite_guidance
 
         suite_guidance = repository_test_suite_guidance(str(extras["repo"]))
@@ -977,13 +1048,7 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
             prompt += "\n\n" + suite_guidance
     if isinstance(event_type, str) and event_type.startswith("pr_"):
         extras.setdefault("subject_type", "pull_request")
-    if remediation:
-        if event_type in {
-            "pr_changes_requested_stale", "pr_ci_failure", "pr_review", "pr_review_comment",
-            "issue_comment",
-        }:
-            prompt += "\n\n" + _PR_BODY_BRIEF
-    elif extras.get("subject_type") == "pull_request":
+    if not remediation and extras.get("subject_type") == "pull_request":
         if event_type != "pr_ci_attention" and event_type not in REVIEW_NEEDED_EVENT_TYPES:
             prompt = _PR_TOOLS + "\n\n" + prompt
         prompt = _PR_DISCUSSION_GUIDANCE + "\n\n" + prompt
@@ -1044,6 +1109,19 @@ def _emit(prompt: str, *, remediation: bool = False, **extras: object) -> bool:
         "prompt": prompt,
         **extras,
     }
+    if _persist_triage_hints and event.get("pr_remediation_review") is True:
+        try:
+            hint_key = _remember_triage_hint(event)
+            if hint_key is None:
+                return False
+            if _delivery_receipt_exists(hint_key):
+                return True
+            event.setdefault("delivery_key", hint_key)
+            event["triage_hint_key"] = hint_key
+        except OSError:
+            _triage_hint_write_failed = True
+            _emit_signal("pr_remediation_discovery_deferred", operator_visible=True)
+            return False
     print(json.dumps(event), flush=True)
     return True
 
@@ -1243,41 +1321,6 @@ def _review_requested(pr: dict, me: str) -> bool:
     )
 
 
-def _activity_prose(body: str, *, code_placeholder: str = "") -> str:
-    """Keep the prose outside fenced and inline Markdown code."""
-    fence = None
-    prose = []
-    for line in body.splitlines(keepends=True):
-        marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
-        if fence:
-            if (marker and marker.group(1)[0] == fence[0]
-                    and len(marker.group(1)) >= len(fence)
-                    and not line[marker.end():].strip()):
-                fence = None
-            continue
-        if marker:
-            fence = marker.group(1)
-            continue
-        if line.startswith(("    ", "\t")):
-            continue  # Indented Markdown code block.
-        prose.append(line)
-    text = "".join(prose)
-    # An unmatched backtick opens a code span through the rest of the body.
-    visible = []
-    pos = 0
-    while match := re.search(r"`+", text[pos:]):
-        start = pos + match.start()
-        visible.append(text[pos:start])
-        visible.append(code_placeholder)
-        ticks = match.group()
-        end = re.search(r"(?<!`)" + re.escape(ticks) + r"(?!`)", text[start + len(ticks):])
-        if end is None:
-            return "".join(visible)
-        pos = start + len(ticks) + end.end()
-    visible.append(text[pos:])
-    return "".join(visible)
-
-
 def _mentions_login(body: str, me: str) -> bool:
     """Find a prose @-mention, ignoring fenced and inline Markdown code."""
     if not me:
@@ -1287,43 +1330,8 @@ def _mentions_login(body: str, me: str) -> bool:
     ))
 
 
-# Match direct requests. Ambiguous prose can still be discussed as review
-# feedback, but must not be interpreted by the model as an authority decision.
-_CHANGE_REQUEST = (
-    r"(?:(?:could|can|would|will) you\s+)?(?:please\s+)?"
-    r"(?:"
-    r"(?:fix|change|update|implement|resolve|address|apply|patch|repair|handle|"
-    r"take (?:over|ownership of|on)|push (?:a|the|your) fix)[ \t]+"
-    r"(?!(?:your |the )?(?:review|comment)(?:[.?! \t]|$))\S|"
-    r"take (?:this(?: (?:PR|change|work))?|it|the (?:change|PR))"
-    r"(?:[ \t]+(?:on|over))?[ \t]*(?=[.?!]|$)|"
-    r"make (?:this|the|these|those|a) (?:requested )?changes?\b"
-    r")"
-)
-_REQUEST_GREETING = r"(?:(?:hi|hey|hello|please)[ \t]+)?"
-
-
-def _handoff_prose(body: str) -> str:
-    body = re.sub(r"<!--.*?(?:-->|$)", "", body, flags=re.DOTALL)
-    prose = []
-    quoted = False
-    for line in _activity_prose(body, code_placeholder="\0").splitlines():
-        # Markdown paragraphs in a quote can continue without a `>` marker.
-        quoted = bool(line.strip()) and (quoted or bool(re.match(r"^\s*(?:>|&gt;)", line)))
-        if not quoted:
-            prose.append(line)
-    return "\n".join(prose)
-
-
-def _looks_like_change_request(prose: str) -> bool:
-    return bool(re.search(
-        rf"^[ \t]*(?:{_REQUEST_GREETING}@[\w-]+(?:\[bot\])?(?:[,:][ \t]*|[ \t]+))?{_CHANGE_REQUEST}",
-        prose, re.IGNORECASE | re.MULTILINE,
-    ))
-
-
 class _RemediationOwnership:
-    """PR admission facts shared by the feedback and reconciliation passes."""
+    """Discovery hints shared by the feedback and reconciliation passes."""
 
     def __init__(self, repo: str, me: str, token: str, budget: TickBudget | None,
                  mentions: dict | None = None):
@@ -1360,20 +1368,18 @@ class _RemediationOwnership:
             self.collaborators[key] = result[0] == 204
         return self.collaborators[key]
 
-    def observe_mention(self, pr: dict, item: dict, prose: str, at: datetime | None) -> None:
+    def observe_mention(self, pr: dict, item: dict, at: datetime | None) -> None:
         number = pr.get("number")
         if (not self.me or type(number) is not int or number < 1 or at is None
-                or not re.search(
-                    rf"^[ \t]*{_REQUEST_GREETING}@{re.escape(self.me)}"
-                    rf"(?:[,:][ \t]*|[ \t]+){_CHANGE_REQUEST}",
-                    prose, re.IGNORECASE | re.MULTILINE,
-                )):
+                or at != _parse_utc_datetime(item.get("updated_at") or "")
+                or type(item.get("id")) is not int or item["id"] < 1
+                or not _direct_handoff(item.get("body") or "", self.me)):
             return
         verdict = self._is_collaborator((item.get("user") or {}).get("login"))
         if verdict is True:
             prior = self._mentioned_at(number)
             if prior is None or at < prior:
-                self.mentions[str(number)] = {"login": self.me, "at": at.isoformat()}
+                self.mentions[str(number)] = {"login": self.me, "at": at.isoformat(), "id": item["id"]}
         elif verdict is None and self.budget is not None:
             self.budget.hard_truncated = True
             self.budget.note_truncation("remediation_handoff_trust", 1)
@@ -1398,9 +1404,9 @@ class _RemediationOwnership:
                 if not isinstance(target, dict) or str(target.get("login") or "").casefold() != self.me:
                     continue
                 at = _parse_utc_datetime(str(event.get("created_at") or ""))
-                if at is None:
+                if at is None or type(event.get("id")) is not int or event["id"] < 1 or at == latest_at:
                     return None
-                if latest_at is None or at >= latest_at:
+                if latest_at is None or at > latest_at:
                     latest_at, latest = at, event
             self.assignments[number] = None
             if latest is not None and latest["event"] == "assigned":
@@ -1464,6 +1470,35 @@ class _RemediationOwnership:
             counts[event_type] = counts.get(event_type, 0) + 1
 
 
+def _framework_triage_ownership(
+    repo: str, me: str, pr: dict, publications: _RemediationOwnership | None = None,
+) -> bool | None:
+    """Propose exact-head triage for a same-repository PR the deployment owns.
+
+    Only the mergeability reconciler passes ``publications``: owner ruling 7
+    (#2379) keeps a PR that Worklink recorded publishing under the configured
+    factory publishing identity eligible, as before #2379, so it can be kept
+    current. The server independently re-attests the author.
+    """
+    head, author = pr.get("head"), pr.get("user")
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    login = author.get("login") if isinstance(author, dict) else None
+    if not me:
+        return False
+    if (not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9-]+(?:\[bot\])?", login)
+            or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
+            or {".", ".."}.intersection(name.split("/"))):
+        return None
+    if name.casefold() != repo.casefold():
+        return False
+    if login == me:
+        return True
+    number = pr.get("number")
+    # The publication record itself requires the configured publishing identity.
+    return publications is not None and type(number) is int and publications._worklink_published(pr, number)
+
+
 def _feedback_can_remediate(
     ownership: _RemediationOwnership, pr: dict, item: dict, kind: str, state: str = "",
 ) -> bool:
@@ -1471,11 +1506,12 @@ def _feedback_can_remediate(
     body = item.get("body") or ""
     prose = _handoff_prose(body)
     at = _parse_utc_datetime(item.get("submitted_at" if kind == "pr_review" else "created_at") or "")
-    ownership.observe_mention(pr, item, prose, at)
+    if kind != "pr_review":
+        ownership.observe_mention(pr, item, at)
     asks_for_change = state == "CHANGES_REQUESTED" or _looks_like_change_request(prose)
     if kind == "pr_review" and not asks_for_change and (state != "COMMENTED" or not body.strip()):
         return False
-    if at is not None and (ownership.allows(pr, at) if asks_for_change else ownership.owns(pr)):
+    if at is not None and ownership.allows(pr, at):
         return True
     if asks_for_change:
         ownership.skipped(kind)
@@ -1594,23 +1630,26 @@ def _queue_own_feedback(
     item_id = item.get("id")
     if (
         pr.get("state") != "open"
-        or ((pr.get("head") or {}).get("repo") or {}).get("full_name", "").lower() != repo.lower()
         or type(number) is not int or number < 1
         or type(item_id) is not int or item_id < 1
     ):
         return
-    key = f"{kind}:{item_id}"
+    version = remediation_feedback_version(item)
+    legacy_key = f"{kind}:{item_id}"
+    if legacy_key in seen:
+        return
+    key = f"{legacy_key}:{version}"
     entry = pending.setdefault(str(number), {"pr": pr, "feedback": []})
     if key not in seen and all(existing[0] != key for existing in entry["feedback"]):
         entry["feedback"].append((key, text, item.get("html_url", ""),
-                                  (item.get("user") or {}).get("login")))
+                                  (item.get("user") or {}).get("login"), item.get("state"), version))
 
 
 def _emit_own_feedback(
     repo: str, me: str, pending: dict[str, dict], seen: set[str],
     *, token: str,
 ) -> int:
-    """Emit one remediation per PR, then persist each included feedback id."""
+    """Emit each provider actor independently; the server binds it to the PR."""
     count = 0
     for entry in pending.values():
         feedback = entry["feedback"]
@@ -1622,28 +1661,23 @@ def _emit_own_feedback(
         if scope_fields["base_sha"] is None:
             continue
         title = f": {pr.get('title', '')}" if scope_fields["pr_author_is_trusted"] is True else ""
-        prompt = (
-            f"Trusted feedback on open PR #{number} on {repo}{title}\n"
-            "Goal: resolve actionable feedback. Read reviews, inline and conversation "
-            "comments before deciding whether a change is needed. If it is, make the fix, "
-            f"{_verification_guidance()}, and report the outcome on the PR. "
-            "Acknowledgement or silence is enough for feedback that needs no change.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
-            "Trusted feedback (quoted):\n"
-            + "\n".join(
-                f"@{sanitize_login(author)} {url}: {json.dumps(text, ensure_ascii=False)}"
-                for _, text, url, author in feedback
+        for key, text, url, author, state, version in feedback:
+            kind = key.split(":", 1)[0]
+            prompt = (
+                f"Trusted feedback on open PR #{number} on {repo}{title}\n"
+                "Read reviews, inline and conversation comments before deciding what is needed. "
+                "Acknowledgement or silence is enough for feedback that needs no change.\n"
+                f"Feedback (quoted): @{sanitize_login(author)} {url}: {json.dumps(text, ensure_ascii=False)}"
             )
-        )
-        first_kind = feedback[0][0].split(":", 1)[0]
-        dispatched = _emit(
-            prompt, remediation=True, event_type=first_kind, repo=repo, number=number,
-            url=feedback[0][2], author=(pr.get("user") or {}).get("login"), actor=feedback[0][3],
-            **({"state": "COMMENTED"} if first_kind == "pr_review" else {}),
-            pr_state="open", **scope_fields,
-        )
-        seen.update(key for key, *_ in feedback)
-        count += int(dispatched is not False)
+            dispatched = _emit(
+                prompt, remediation=True, event_type=kind, repo=repo, number=number,
+                url=url, author=(pr.get("user") or {}).get("login"), actor=author,
+                **({"state": state} if kind == "pr_review" else {}),
+                pr_state="open", pr_remediation_review=True, source_version=version, **scope_fields,
+            )
+            if dispatched is not False:
+                seen.add(key)
+                count += 1
     return count
 
 
@@ -2072,6 +2106,8 @@ def _check_issue_comments(
         if not _trusted_pr(
             repo, token, pr, me, trust_cache, tick_budget, "comment_pr_trust",
         ):
+            if _looks_like_change_request(_handoff_prose(comment.get("body") or "")):
+                _queue_own_feedback(pending, seen, repo, pr, comment, "issue_comment", body)
             continue
         if auto_review == "requested-only" and not _requested_only_comment_allowed(
             repo, token, pr, comment, me, tick_budget=tick_budget,
@@ -2166,6 +2202,8 @@ def _check_pr_review_comments(
         if not _trusted_pr(
             repo, token, parent, me, trust_cache, tick_budget, "review_comment_pr_trust",
         ):
+            if _looks_like_change_request(_handoff_prose(comment.get("body") or "")):
+                _queue_own_feedback(pending, seen, repo, parent, comment, "pr_review_comment", body)
             continue
         if auto_review == "requested-only" and not _requested_only_comment_allowed(
             repo, token, parent, comment, me, tick_budget=tick_budget,
@@ -2732,18 +2770,6 @@ def _emit_pr_review_needed(
     return True
 
 
-def _head_commit_date(repo: str, sha: str, token: str) -> str:
-    """Committer date of ``sha`` (ISO-8601), or ``""`` when the lookup
-    fails. Used by the changes-requested reconciliation to decide
-    whether commits landed after the blocking review."""
-    data = _gh_api(f"repos/{repo}/commits/{sha}", token)
-    if not isinstance(data, dict):
-        return ""
-    commit = data.get("commit") or {}
-    committer = commit.get("committer") or {}
-    return str(committer.get("date") or "")
-
-
 def _parse_utc_datetime(value: str) -> datetime | None:
     """Parse an ISO-8601 timestamp and normalize its instant to UTC."""
     try:
@@ -2773,91 +2799,6 @@ def _compare_data(
         return None
     data = _gh_api(f"repos/{repo}/compare/{base_sha}...{head_sha}", token)
     return data if isinstance(data, dict) else None
-
-
-def _compare_file_signature(data: dict) -> tuple[tuple[str, str, str, str], ...] | None:
-    """Stable-enough signature of a compare payload's file patches.
-
-    For normal text diffs, ``patch`` is the important part.  For binary
-    or too-large diffs GitHub omits ``patch``; include the resulting blob
-    SHA and counters so such files still participate in the equality
-    check instead of being silently ignored.
-    """
-    files = data.get("files")
-    if not isinstance(files, list):
-        return None
-    sig: list[tuple[str, str, str, str]] = []
-    for file in files:
-        if not isinstance(file, dict):
-            return None
-        filename = str(file.get("filename") or "")
-        if not filename:
-            return None
-        previous = str(file.get("previous_filename") or "")
-        status = str(file.get("status") or "")
-        patch = file.get("patch")
-        if patch is None:
-            patch = "sha={sha};additions={additions};deletions={deletions};changes={changes}".format(
-                sha=file.get("sha") or "",
-                additions=file.get("additions") or 0,
-                deletions=file.get("deletions") or 0,
-                changes=file.get("changes") or 0,
-            )
-        sig.append((filename, previous, status, str(patch)))
-    return tuple(sorted(sig))
-
-
-def _head_changes_pr_diff_since_review(
-    repo: str,
-    review_sha: str,
-    head_sha: str,
-    current_base_sha: str,
-    token: str,
-) -> bool | None:
-    """Return whether the current PR diff changed since the reviewed head.
-
-    ``compare/{review_sha}...{head_sha}`` alone is not the answer: for a
-    content-free rebase, GitHub reports a non-empty ``files`` list because
-    the three-dot compare is from the merge base to the new head.  Instead:
-
-    * If the reviewed commit is the merge base of the new head, commits
-      really landed on top of the reviewed state, so suppress the stale
-      reminder.
-    * If the heads diverged, compare the PR patch signature at review
-      time (old merge base → reviewed head) with the current PR patch
-      signature (current base → current head).  Equal signatures mean the
-      head only moved by rebase/freshening and the review is still stale.
-    """
-    if not review_sha or review_sha == head_sha:
-        return False
-
-    head_compare = _compare_data(repo, review_sha, head_sha, token)
-    if head_compare is None:
-        return None
-
-    status = str(head_compare.get("status") or "").lower()
-    merge_base = (head_compare.get("merge_base_commit") or {}).get("sha") or ""
-    ahead_by = head_compare.get("ahead_by")
-    behind_by = head_compare.get("behind_by")
-
-    if status == "identical" or ahead_by == 0:
-        return False
-    if merge_base == review_sha and behind_by == 0:
-        return True
-
-    # Diverged/rebased: compare old PR diff to current PR diff.
-    old_base_sha = merge_base
-    if not old_base_sha or not current_base_sha:
-        return None
-    reviewed_diff = _compare_data(repo, old_base_sha, review_sha, token)
-    current_diff = _compare_data(repo, current_base_sha, head_sha, token)
-    if reviewed_diff is None or current_diff is None:
-        return None
-    reviewed_sig = _compare_file_signature(reviewed_diff)
-    current_sig = _compare_file_signature(current_diff)
-    if reviewed_sig is None or current_sig is None:
-        return None
-    return reviewed_sig != current_sig
 
 
 def _remediation_logs(repo: str, pr: dict, token: str, checks: list | None = None) -> str:
@@ -2990,10 +2931,9 @@ def _check_own_changes_requested(
     loses the work signal permanently — observed 2026-06-11: a batched
     turn read two request-changes reviews, merged a sibling approved
     PR, and ended; nothing ever re-fired the rework. This is the
-    PR *state* (open, authored by ``me``,
-    latest review per reviewer == CHANGES_REQUESTED, no commits since
-    that review) is the authoritative "fixes still owed" signal, so it
-    is re-derived from the live snapshot each poll.
+    PR *state* (open, authored by ``me``, latest review per reviewer ==
+    CHANGES_REQUESTED) proposes a candidate. Only the server can verify
+    the reviewed base and compare the two published PR diffs.
 
     Reminder contract: ``prior`` maps each PR key to ``head_sha``, ``base_sha``,
     ``last_reminded_at``, and ``attempts``. An unchanged unresolved head re-emits up to
@@ -3010,20 +2950,12 @@ def _check_own_changes_requested(
     Cleanup remains rebuild-on-every-poll: closed, merged, fixed, and
     no-longer-blocked PRs are not copied into the returned dict.
 
-    "No commits since the review" matters: right after the agent
-    pushes fixes the PR's review decision STAYS CHANGES_REQUESTED
-    until a re-review lands, so reminding on that state would nag the
-    agent for work it already did. A head commit newer than the latest
-    blocking review → not stale, nothing emitted, nothing recorded
-    (the state is re-evaluated next poll; if a reviewer then requests
-    changes again, that review is newer than the head and fires).
-
-    Empty ``me`` → skipped entirely (no self identity to match).
+    Empty ``me`` → skip proposals without resetting the prior cursor.
     On the PR-list API failing, ``prior`` is preserved unchanged so a
     transient failure doesn't re-fire already-reminded states.
     """
     if not me:
-        return 0, {}
+        return 0, dict(prior)
     ownership = ownership or _RemediationOwnership(repo, me, token, tick_budget)
     from mimir_cultivate.worklink.pr_ownership import review_handoff_at
 
@@ -3046,8 +2978,7 @@ def _check_own_changes_requested(
     reconciled = 0
     for pr in data:
         number = pr.get("number")
-        head_sha = (pr.get("head") or {}).get("sha") or ""
-        if not number or not head_sha:
+        if not number:
             continue
         key = str(number)
         # Record the consumed input even on debounce/refusal paths. Legacy
@@ -3062,6 +2993,14 @@ def _check_own_changes_requested(
                 new[key] = prior[key]
             continue
         reconciled += 1
+        owned = _framework_triage_ownership(repo, me, pr)
+        head = pr.get("head")
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if owned is None or not isinstance(head_sha, str) or not head_sha:
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
+            continue
         reviews = _gh_api(f"repos/{repo}/pulls/{number}/reviews", token)
         if not isinstance(reviews, list):
             # Cannot determine review state — preserve the dedupe entry
@@ -3077,30 +3016,10 @@ def _check_own_changes_requested(
             if key in prior:
                 new[key] = prior[key]
             continue
-        # Latest substantive review per reviewer. COMMENTED/PENDING/
-        # DISMISSED don't change the blocking state; a reviewer's later
-        # APPROVED clears their earlier CHANGES_REQUESTED.
-        latest: dict[str, tuple[str, str, str]] = {}
-        for review in reviews:
-            login = (review.get("user") or {}).get("login") or ""
-            state = (review.get("state") or "").upper()
-            submitted = review.get("submitted_at") or ""
-            commit_id = review.get("commit_id") or ""
-            if not login or login == me or not submitted:
-                continue
-            if state not in ("APPROVED", "CHANGES_REQUESTED"):
-                continue
-            cur = latest.get(login)
-            if cur is None or submitted > cur[0]:
-                latest[login] = (submitted, state, commit_id)
-        blocking = {
-            login: (ts, commit_id)
-            for login, (ts, st, commit_id) in latest.items()
-            if st == "CHANGES_REQUESTED"
-        }
+        blocking = remediation_blocking_reviews(reviews, me)
         if not blocking:
             continue  # not blocked — entry drops; a later CR cycle starts fresh
-        if not ownership.allows(pr):
+        if not owned:
             ownership.skipped("pr_changes_requested_stale")
             continue
         # The consumed base is the live branch tip, never the PR's lazily
@@ -3112,26 +3031,6 @@ def _check_own_changes_requested(
             if key in prior:
                 new[key] = prior[key]
             continue
-        # Stale only when no commits landed after the newest blocking
-        # review. An unknown head-commit date (API hiccup) counts as
-        # stale; the elapsed-time floor bounds reminders during hiccups.
-        newest_block_ts, newest_block_sha = max(
-            blocking.values(), key=lambda item: item[0],
-        )
-        head_date = _head_commit_date(repo, head_sha, token)
-        head_datetime = _parse_utc_datetime(head_date)
-        review_datetime = _parse_utc_datetime(newest_block_ts)
-        if (
-            head_datetime is not None
-            and review_datetime is not None
-            and head_datetime >= review_datetime
-        ):
-            changed = _head_changes_pr_diff_since_review(
-                repo, newest_block_sha, head_sha, base_sha, token,
-            )
-            if changed is not False:
-                continue
-
         prior_entry = prior.get(key)
         handoff_at = review_handoff_at(repo, number, head_sha)
         rearmed_for_handoff = False
@@ -3343,17 +3242,15 @@ def _check_own_changes_requested(
             recovery_after = observed_at_iso if recovery_available else ""
 
         attempt = prior_attempts + 1
-        reviewers = ", ".join(f"@{login}" for login in sorted(blocking))
+        reviewer_logins = sorted({review["user"]["login"] for review in blocking})
+        reviewers = ", ".join(f"@{login}" for login in reviewer_logins)
         prompt = (
             f"PR #{number} on {repo}: CHANGES_REQUESTED: "
             f"{title}\n"
-            f"{reviewers}: blocking feedback still applies at {head_sha[:8]}. "
-            "Read latest reviews and inline/conversation comments. Fix and "
-            f"{_verification_guidance()}. Follow reviewer publication instructions "
-            "(e.g. 'CI is the gate') within scope.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n{url}"
+            f"{reviewers} requested changes (current head {head_sha[:8]}).\n"
+            f"Read the current reviews, inline and PR comments "
+            f"to establish what feedback still needs an answer or a change.\n{url}"
         )
-        prompt += _remediation_logs(repo, pr, token)
         dispatched = _emit(
             prompt,
             remediation=True,
@@ -3367,7 +3264,8 @@ def _check_own_changes_requested(
             head_ref=(pr.get("head") or {}).get("ref"),
             base_ref=(pr.get("base") or {}).get("ref"),
             base_sha=base_sha,
-            reviewers=sorted(blocking),
+            source_version=remediation_review_version(blocking),
+            reviewers=reviewer_logins,
             author=(pr.get("user") or {}).get("login"),
             attempt=attempt,
             max_attempts=REVIEW_REQUEST_MAX_ATTEMPTS,
@@ -3451,6 +3349,57 @@ def _rerun_infrastructure_jobs(repo: str, checks: list[dict], token: str) -> boo
     return bool(run_ids)
 
 
+def _ci_followup_snapshot(checks_data: object, runs_data: object, status_data: object) -> str | None:
+    """Fingerprint every CI field a follow-up verdict reads, or None if incomplete.
+
+    For owned PRs, ``checks_data`` is the proven observation's review version
+    and ``runs_data`` is unused; the commit statuses are read separately.
+    """
+    statuses = status_data.get("statuses") if isinstance(status_data, dict) else None
+    if not isinstance(statuses, list) or any(not isinstance(row, dict) for row in statuses):
+        return None
+    if isinstance(checks_data, str):
+        listing: object = checks_data
+    else:
+        checks = checks_data.get("check_runs") if isinstance(checks_data, dict) else None
+        runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
+        if (not isinstance(checks, list) or not isinstance(runs, list)
+                or any(not isinstance(row, dict) for row in [*checks, *runs])):
+            return None
+        listing = [
+            checks_data.get("total_count"), runs_data.get("total_count"),
+            sorted((str(row.get("id")), str(row.get("name")), str(row.get("status")),
+                    str(row.get("conclusion")), str(row.get("completed_at"))) for row in checks),
+            sorted((str(row.get("id")), str(row.get("run_attempt")), str(row.get("status")),
+                    str(row.get("conclusion"))) for row in runs),
+        ]
+    return json.dumps([listing, sorted((str(row.get("context")), str(row.get("state"))) for row in statuses)])
+
+
+def _ci_followup_still_current(
+    repo: str, head_sha: str, token: str, read_ci, generation, observed: str | None,
+) -> bool:
+    """Re-observe CI after the bounded log read, before any effect or marker.
+
+    A same-head rerun can replace a failure while its old job log remains
+    readable. Only an unchanged, complete closing observation may act; an
+    inconclusive one acts on and settles nothing.
+    """
+    if observed is None:
+        return False
+    if generation is not None:
+        try:
+            checks: object = observe_remediation_ci(repo, head_sha, read_ci).review_version
+        except PRRemediationDeferred:
+            return False
+        runs: object = None
+    else:
+        checks = _gh_api(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", token)
+        runs = _gh_api(f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
+    status = _gh_api(f"repos/{repo}/commits/{head_sha}/status", token)
+    return _ci_followup_snapshot(checks, runs, status) == observed
+
+
 def _handle_trusted_ci_attention(
     repo: str, pr: dict, token: str, runs: list[dict], entry: object,
     delivery_key: str, tick_budget: TickBudget | None,
@@ -3510,10 +3459,10 @@ def _check_pr_ci_failures(
 ) -> tuple[int, dict[str, object]]:
     """Route newly completed check failures and unexplained cancellations.
 
-    Owned PRs receive a mutation-capable remediation event. Other authors only
-    produce a notification signal. Trusted cancellations get one deterministic
-    rerun then a signal, never a turn or remediation. API failures preserve
-    affected cursor entries.
+    Owned PRs can send exact-head hints for server attestation. Other authors
+    only produce a notification signal. Trusted cancellations get one
+    deterministic rerun then a signal, never a turn or remediation. Incomplete
+    discovery preserves affected cursor entries and the observation window.
     """
     observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     observed_iso = observed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3536,6 +3485,10 @@ def _check_pr_ci_failures(
     collection_complete = True
     reconciled = 0
     prs = _rotate(list(prs), rotate_offset)
+
+    def read_ci(endpoint: str) -> object:
+        return _gh_api(endpoint, token, paginate=False)
+
     for listed in prs:
         number = listed.get("number")
         if not isinstance(number, int) or isinstance(number, bool):
@@ -3557,14 +3510,21 @@ def _check_pr_ci_failures(
             continue
         reconciled += 1
         pr = _gh_api(f"repos/{repo}/pulls/{number}", token)
-        if not isinstance(pr, dict):
+        if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
             collection_complete = False
             if key in prior:
                 new[key] = prior[key]
             continue
-        if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
+        if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
             new.pop(attention_key, None)
             new.pop(review_ci_key, None)
+            continue
+        owned = _framework_triage_ownership(repo, me, pr)
+        if owned is None:
+            collection_complete = False
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
             continue
         trusted_pr = _trusted_pr(repo, token, pr, me, trust_cache, tick_budget,
                                  "ci_pr_trust", since_window=False)
@@ -3585,14 +3545,19 @@ def _check_pr_ci_failures(
             if key in prior:
                 new[key] = prior[key]
             continue
-        checks_data = _gh_api(
-            f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", token,
-        )
+        # Remediation hints use the same bounded inventory as the server.
+        # The default filtered listing can omit an unrerun job or retain only
+        # some of the superseded failures. Neither listing grants authority.
+        checks_endpoint = f"repos/{repo}/commits/{head_sha}/check-runs"
+        runs_endpoint = f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100"
+        if owned:
+            checks_data = read_ci(f"{checks_endpoint}?filter=all&per_page=100")
+            runs_data = read_ci(runs_endpoint)
+        else:
+            checks_data = _gh_api(f"{checks_endpoint}?per_page=100", token)
+            runs_data = _gh_api(runs_endpoint, token)
         checks = checks_data.get("check_runs") if isinstance(checks_data, dict) else None
         total_checks = checks_data.get("total_count") if isinstance(checks_data, dict) else None
-        runs_data = _gh_api(
-            f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token,
-        )
         runs = runs_data.get("workflow_runs") if isinstance(runs_data, dict) else None
         total_runs = runs_data.get("total_count") if isinstance(runs_data, dict) else None
         if (
@@ -3601,17 +3566,35 @@ def _check_pr_ci_failures(
             or not isinstance(runs, list)
             or isinstance(total_runs, int) and total_runs > len(runs)
             or any(not isinstance(run, dict) for run in runs)
+            or owned and (
+                type(total_checks) is not int or total_checks != len(checks) or total_checks > 100
+                or type(total_runs) is not int or total_runs != len(runs) or total_runs > 100
+            )
         ):
             collection_complete = False
             if key in prior:
                 new[key] = prior[key]
             continue
-        cancelled = [
-            run for run in runs
-            if run.get("head_sha") == head_sha
-            and run.get("status") == "completed"
-            and run.get("conclusion") == "cancelled"
-        ]
+        try:
+            failures = remediation_discovery_failures(repo, head_sha, checks_data, runs, read_ci, owned=owned)
+        except PRRemediationDeferred:
+            collection_complete = False
+            if key in prior:
+                new[key] = prior[key]
+            if owned:
+                continue
+            # We can still report independently observed external cancellations,
+            # but not tell whether the failing checks belong to them.
+            failures = None
+        if owned and failures:
+            emitted, delivery_entry = _deliver_pr_ci(
+                repo, pr, token, me, failures, prior.get(key), observed_at, since_dt,
+                trust_cache=trust_cache, tick_budget=tick_budget, ownership=ownership,
+            )
+            count += emitted
+            new[key] = delivery_entry
+
+        cancelled = remediation_cancelled_runs(runs, head_sha)
         attention = [
             dict(
                 run, name=f"run {run.get('id')}",
@@ -3628,14 +3611,41 @@ def _check_pr_ci_failures(
             and bool(item.get("conclusion"))
             for item in [*checks, *runs]
         )
-        # An unexplained cancellation is infrastructure attention, not a CI-only
-        # review result. Do not sneak a model turn in through the follow-up lane.
-        if (trusted_pr and me and not pr.get("draft") and checks_concluded and not attention
-                and type(total_runs) is int and total_runs == len(runs)
+        followup_checks = None
+        followup_generation = None
+        review = None
+        if (trusted_pr and me and not pr.get("draft") and checks_concluded
+                and failures is not None and type(total_runs) is int and total_runs == len(runs)
                 and all(run.get("head_sha") == head_sha for run in runs)):
+            if owned:
+                review = _latest_current_head_review(repo, number, head_sha, me, token)
+                entry = prior.get(review_ci_key)
+                legacy_key = f"{repo}:{number}:{head_sha}:{me}:review_ci_completed"
+                if (review and review.get("state") in ("COMMENTED", "CHANGES_REQUESTED")
+                        or isinstance(entry, dict) and legacy_key in entry.get("completed_reviews", [])):
+                    try:
+                        generation = observe_remediation_ci(repo, head_sha, read_ci)
+                        # Current Actions slots plus independently identified
+                        # external checks; an unproven external order defers.
+                        effective = generation.effective_checks
+                    except PRRemediationDeferred:
+                        pass  # Historical hints are not a verdict on current CI.
+                    else:
+                        if (all(run["conclusion"] not in ("cancelled", "stale")
+                                for run in generation.current_runs.values())
+                                and all(job.conclusion not in ("cancelled", "stale")
+                                        for job in generation.current_jobs)):
+                            followup_checks = {"check_runs": effective, "total_count": len(effective)}
+                            followup_generation = generation
+            elif not attention:
+                # An unexplained cancellation is infrastructure attention, not
+                # a CI-only review result.
+                followup_checks = checks_data
+                review = _latest_current_head_review(repo, number, head_sha, me, token)
+        if followup_checks is not None:
             entry = prior.get(review_ci_key)
             completed_reviews = list(entry.get("completed_reviews", [])) if isinstance(entry, dict) else []
-            failed = [check for check in checks if check.get("conclusion") not in {
+            failed = [check for check in followup_checks["check_runs"] if check.get("conclusion") not in {
                 "success", "neutral", "skipped",
             }]
             failure_snapshot = sorted(
@@ -3656,7 +3666,6 @@ def _check_pr_ci_failures(
                     completed_reviews.append(completion_key)
                 new[review_ci_key] = {**entry, "completed_reviews": completed_reviews}
             if completion_key not in completed_reviews:
-                review = _latest_current_head_review(repo, number, head_sha, me, token)
                 state = str(review.get("state") or "").upper() if review else ""
                 ci_only_review = (
                     state == "CHANGES_REQUESTED"
@@ -3685,117 +3694,101 @@ def _check_pr_ci_failures(
                         )
                     ):
                         reason = approval_blocker(
-                            checks_data, status_data, expected_head=head_sha,
+                            followup_checks, status_data, expected_head=head_sha,
                         )
                         if not reason or reason.startswith("CI checks not green:"):
                             evidence = _remediation_logs(repo, pr, token, failed) if failed else ""
-                            infrastructure = any(
-                                check.get("conclusion") == "startup_failure" for check in failed
-                            ) or bool(re.search(r"toomanyrequests|HTTP 429|runner startup failure", evidence, re.I))
-                            rerun_attempted = bool(
-                                isinstance(entry, dict) and entry.get("head_sha") == head_sha
-                                and entry.get("rerun_attempted")
+                            # The verdict above was observed before the bounded log read. A
+                            # same-head rerun can replace it meanwhile, so re-observe before any
+                            # rerun request, prompt or completion marker; otherwise retry later.
+                            observed = _ci_followup_snapshot(
+                                followup_generation.review_version if followup_generation is not None else checks_data,
+                                None if followup_generation is not None else runs_data, status_data,
                             )
-                            if (infrastructure and rerun_attempted
-                                    and entry.get("rerun_ok")
-                                    and entry.get("rerun_baseline") == failure_snapshot):
-                                continue  # GitHub has not reported the rerun's result yet.
-                            if infrastructure and not rerun_attempted:
-                                rerun_ok = _rerun_infrastructure_jobs(repo, failed, token)
+                            if _ci_followup_still_current(repo, head_sha, token, read_ci, followup_generation, observed):
+                                infrastructure = any(
+                                    check.get("conclusion") == "startup_failure" for check in failed
+                                ) or bool(re.search(r"toomanyrequests|HTTP 429|runner startup failure", evidence, re.I))
+                                rerun_attempted = bool(
+                                    isinstance(entry, dict) and entry.get("head_sha") == head_sha
+                                    and entry.get("rerun_attempted")
+                                )
+                                if (infrastructure and rerun_attempted
+                                        and entry.get("rerun_ok")
+                                        and entry.get("rerun_baseline") == failure_snapshot):
+                                    continue  # GitHub has not reported the rerun's result yet.
+                                if infrastructure and not rerun_attempted:
+                                    rerun_ok = _rerun_infrastructure_jobs(repo, failed, token)
+                                    new[review_ci_key] = {
+                                        "completed_reviews": completed_reviews,
+                                        "rerun_attempted": True, "head_sha": head_sha,
+                                        "rerun_ok": rerun_ok, "rerun_baseline": failure_snapshot,
+                                    }
+                                    if rerun_ok:
+                                        continue
+                                    rerun_attempted = True
+                                names = ", ".join(
+                                    clean_log_tail(BytesIO(str(check.get("name") or "unknown").encode()), 200).decode()
+                                    for check in failed
+                                )
+                                prompt = (
+                                    f"CI follow-up for {repo} PR #{number} on unchanged reviewed head {head_sha}. "
+                                    "This is not a fresh review. "
+                                )
+                                if infrastructure and rerun_attempted:
+                                    prompt += (
+                                        "Infrastructure failure; the one permitted rerun for this head has "
+                                        "already been attempted. Post a PR comment flagging the failure "
+                                        "for the operator; do not rerun again. "
+                                    )
+                                elif reason:
+                                    prompt += (
+                                        f"Request changes naming failed checks ({names or reason}) and "
+                                        "the first failing test or log excerpt. "
+                                    )
+                                    if failed:
+                                        ci_failure_marker = (
+                                            "ci-only:" + hashlib.sha256(completion_key.encode()).hexdigest()[:16]
+                                        )
+                                        prompt += (
+                                            "If this review has no code findings, put the following marker "
+                                            "on its own line in the review body: "
+                                            f"{ci_failure_marker}. Do not include it for code findings. "
+                                        )
+                                else:
+                                    prompt += "CI is green; approve without a full re-review. "
+                                review_extras = dict(
+                                    repo=repo, number=number, event_type="pr_checks_completed",
+                                    head_sha=head_sha, delivery_key=completion_key,
+                                )
+                                recovery_key = _review_recovery_key(review_extras, me)
+                                if _review_refusal_settled(recovery_key):
+                                    continue
+                                _emit(
+                                    prompt + f"\n{pr.get('html_url', '')}" + evidence,
+                                    event_type="pr_checks_completed", reason="checks_concluded",
+                                    repo=repo, number=number, url=pr.get("html_url", ""),
+                                    **_pr_scope_fields(pr, repo, token=token, me=me,
+                                                       trust_cache=trust_cache, tick_budget=tick_budget),
+                                    author=(pr.get("user") or {}).get("login"),
+                                    followup_action=("operator_comment" if infrastructure and rerun_attempted
+                                                     else "review"),
+                                    requested_reviewer=me, checks_concluded=True,
+                                    delivery_key=completion_key, dedup_scope="head_sha,reviewer,failed_checks",
+                                    recovery_key=recovery_key,
+                                )
+                                count += 1
+                                completed_reviews.append(completion_key)
                                 new[review_ci_key] = {
                                     "completed_reviews": completed_reviews,
-                                    "rerun_attempted": True, "head_sha": head_sha,
-                                    "rerun_ok": rerun_ok, "rerun_baseline": failure_snapshot,
+                                    "rerun_attempted": rerun_attempted, "head_sha": head_sha,
+                                    "rerun_ok": bool(isinstance(entry, dict) and entry.get("rerun_ok")),
+                                    "rerun_baseline": (entry.get("rerun_baseline")
+                                                       if isinstance(entry, dict) else None),
+                                    "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
+                                                          else None),
                                 }
-                                if rerun_ok:
-                                    continue
-                                rerun_attempted = True
-                            names = ", ".join(
-                                clean_log_tail(BytesIO(str(check.get("name") or "unknown").encode()), 200).decode()
-                                for check in failed
-                            )
-                            prompt = (
-                                f"CI follow-up for {repo} PR #{number} on unchanged reviewed head {head_sha}. "
-                                "This is not a fresh review. "
-                            )
-                            if infrastructure and rerun_attempted:
-                                prompt += (
-                                    "Infrastructure failure; the one permitted rerun for this head has "
-                                    "already been attempted. Post a PR comment flagging the failure "
-                                    "for the operator; do not rerun again. "
-                                )
-                            elif reason:
-                                prompt += (
-                                    f"Request changes naming failed checks ({names or reason}) and "
-                                    "the first failing test or log excerpt. "
-                                )
-                                if failed:
-                                    ci_failure_marker = (
-                                        "ci-only:" + hashlib.sha256(completion_key.encode()).hexdigest()[:16]
-                                    )
-                                    prompt += (
-                                        "If this review has no code findings, put the following marker "
-                                        "on its own line in the review body: "
-                                        f"{ci_failure_marker}. Do not include it for code findings. "
-                                    )
-                            else:
-                                prompt += "CI is green; approve without a full re-review. "
-                            review_extras = dict(
-                                repo=repo, number=number, event_type="pr_checks_completed",
-                                head_sha=head_sha, delivery_key=completion_key,
-                            )
-                            recovery_key = _review_recovery_key(review_extras, me)
-                            if _review_refusal_settled(recovery_key):
-                                continue
-                            _emit(
-                                prompt + f"\n{pr.get('html_url', '')}" + evidence,
-                                event_type="pr_checks_completed", reason="checks_concluded",
-                                repo=repo, number=number, url=pr.get("html_url", ""),
-                                **_pr_scope_fields(pr, repo, token=token, me=me,
-                                                   trust_cache=trust_cache, tick_budget=tick_budget),
-                                author=(pr.get("user") or {}).get("login"),
-                                followup_action=("operator_comment" if infrastructure and rerun_attempted
-                                                 else "review"),
-                                requested_reviewer=me, checks_concluded=True,
-                                delivery_key=completion_key, dedup_scope="head_sha,reviewer,failed_checks",
-                                recovery_key=recovery_key,
-                            )
-                            count += 1
-                            completed_reviews.append(completion_key)
-                            new[review_ci_key] = {
-                                "completed_reviews": completed_reviews,
-                                "rerun_attempted": rerun_attempted, "head_sha": head_sha,
-                                "rerun_ok": bool(isinstance(entry, dict) and entry.get("rerun_ok")),
-                                "rerun_baseline": (entry.get("rerun_baseline")
-                                                   if isinstance(entry, dict) else None),
-                                "ci_failure_marker": (ci_failure_marker if reason and failed and not infrastructure
-                                                      else None),
-                            }
 
-        def belongs_to_cancelled(check: dict, candidates: list[dict]) -> bool:
-            cancelled_ids = {str(run["id"]) for run in candidates if run.get("id")}
-            cancelled_suites = {
-                run["check_suite_id"] for run in candidates if run.get("check_suite_id")
-            }
-            if (check.get("check_suite") or {}).get("id") in cancelled_suites:
-                return True
-            for field in ("details_url", "html_url"):
-                url = check.get(field)
-                match = re.fullmatch(
-                    rf"https://github\.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)(?:/job/[1-9][0-9]*)?",
-                    url, re.IGNORECASE,
-                ) if isinstance(url, str) else None
-                if match and match[1] in cancelled_ids:
-                    return True
-            return False
-
-        failures = [
-            check for check in checks
-            if isinstance(check, dict)
-            and check.get("status") == "completed"
-            and check.get("conclusion") in CI_FAILURE_CONCLUSIONS
-            and not belongs_to_cancelled(check, cancelled)
-        ]
         attention_entry = prior.get(attention_key)
         if not (
             isinstance(attention_entry, dict)
@@ -3804,7 +3797,7 @@ def _check_pr_ci_failures(
         ):
             new.pop(attention_key, None)
         for delivery_cursor, items, is_attention in (
-            (key, failures, False), (attention_key, attention, True),
+            (key, failures if not owned else None, False), (attention_key, attention, True),
         ):
             if not items:
                 continue
@@ -3815,7 +3808,7 @@ def _check_pr_ci_failures(
                 ownership=ownership,
                 evidence_checks=[
                     check for check in checks
-                    if isinstance(check, dict) and belongs_to_cancelled(check, attention)
+                    if isinstance(check, dict) and remediation_check_in_runs(repo, check, attention)
                 ] if is_attention else None,
             )
             count += emitted
@@ -3829,7 +3822,7 @@ def _check_pr_ci_failures(
             or current_entry.get("delivery_key") != old_entry.get("delivery_key")
         ):
             _remove_delivery_artifacts(old_entry.get("delivery_key"))
-    new["_last_checked"] = observed_iso if collection_complete else window_since
+    new["_last_checked"] = observed_iso if collection_complete and not _triage_hint_write_failed else window_since
     return count, new
 
 
@@ -3854,7 +3847,10 @@ def _deliver_pr_ci(
         if isinstance(check.get("completed_at"), str)
         and (completed := _parse_utc_datetime(check["completed_at"])) is not None
     ), default=None)
-    repair = not attention and completed_at is not None and ownership.allows(pr, completed_at)
+    repair = not attention and completed_at is not None and _framework_triage_ownership(repo, me, pr) is True
+    generation = remediation_check_version(failures) if repair else None
+    if generation is not None:
+        delivery_key += f":{generation}"
     if not attention and not repair:
         # An external notice must not acknowledge a later remediation, and an
         # earlier remediation receipt must not hide newly unassigned work.
@@ -3918,8 +3914,8 @@ def _deliver_pr_ci(
     if repair:
         event_base_sha = _base_branch_tip(repo, base.get("ref"), token)
         if event_base_sha is None:
-            return 0, entry if isinstance(entry, dict) else {}
-    if not _claim_delivery(delivery_key, observed_at):
+            return 0, {"head_sha": head_sha, "delivery_key": delivery_key}
+    if not repair and not _claim_delivery(delivery_key, observed_at):
         return 0, {
             "head_sha": head_sha,
             "delivery_key": delivery_key,
@@ -3986,17 +3982,19 @@ def _deliver_pr_ci(
     )
     if repair:
         prompt = (
-            f"CI failed on PR #{number} on {repo} at {head_sha}: {names}.\n"
-            "Verify open PR, same head, red CI. Read `pr_job_log`; classify with "
-            "`repo_diff(mode='base', failing_test=..., imported_modules=..., inputs=...)`. "
-            "Fix only classifier-confirmed PR failures or exact authorized paths; "
-            "else leave unchanged; `pr_comment` or escalate. "
-            f"Then {_verification_guidance()}.\n"
-            f"{_REMEDIATION_PUBLICATION_GUIDANCE}\n"
+            f"CI failed on open PR #{number} on {repo} at immutable head "
+            f"{head_sha}: {names}.\nDetermine whether the failure is related to the PR. "
+            "Confirm the live PR is still open and red at this exact head, then inspect "
+            "`pr_job_log` and classify with "
+            "repo_diff(mode='base', failing_test=<test path>, "
+            "imported_modules=<module paths>, inputs=<test input paths>). "
+            "Only request Worklink changes with a current candidate ID and when the classifier "
+            "links the failure to the PR or attests an exact repair scope. "
+            "Otherwise report unrelated or insufficient evidence with "
+            "`pr_comment` or operator escalation and leave the PR unchanged. "
             f"{pr.get('html_url', '')}"
         )
-        prompt += _remediation_logs(repo, pr, token, failures)
-        _emit(
+        if _emit(
             prompt,
             remediation=True,
             event_type="pr_ci_failure",
@@ -4005,8 +4003,10 @@ def _deliver_pr_ci(
             head_ref=head.get("ref"),
             base_ref=base.get("ref"),
             base_sha=event_base_sha,
+            source_version=generation,
             **common,
-        )
+        ) is False:
+            return 0, entry or {}
     else:
         ownership.skipped("pr_ci_failure")
         _emit_signal("pr_ci_failure_external", **common)
@@ -4152,24 +4152,29 @@ def _check_own_mergeability(
             continue
         reconciled += 1
         pr = _gh_api(f"repos/{repo}/pulls/{number}", token)
-        if not isinstance(pr, dict):
+        if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
             if key in prior:
                 new[key] = prior[key]
             continue
         # Listing and detail retrieval are not atomic. Only the live detail
         # response may authorize work if the PR merges between those requests.
-        if pr.get("state") != "open" or pr.get("merged") is True or pr.get("merged_at"):
+        if pr["state"] == "closed" or pr.get("merged") is True or pr.get("merged_at"):
+            continue
+        eligible = _framework_triage_ownership(repo, me, pr, ownership)
+        if eligible is None:
+            if key in prior:
+                new[key] = prior[key]
+            _emit_signal("pr_remediation_discovery_deferred", repo=repo, number=number, operator_visible=True)
             continue
         head = pr.get("head") or {}
-        base = pr.get("base") or {}
-        head_sha = head.get("sha") or ""
+        base = pr.get("base")
+        head_sha = head.get("sha")
         mergeable = pr.get("mergeable")
-        base_ref = base.get("ref")
+        base_ref = base.get("ref") if isinstance(base, dict) else None
         if not head_sha or not isinstance(base_ref, str) or not base_ref or not isinstance(mergeable, bool):
             if key in prior:
                 new[key] = prior[key]
             continue
-        eligible = ownership.allows(pr)
         if eligible:
             # The queue already tests against the current base and rejects
             # pushes. Defer before comparing or setting up remediation.
@@ -4212,6 +4217,7 @@ def _check_own_mergeability(
         refusals = refusal_streaks.get((repo.casefold(), number, head_sha, base_ref, author), [])
         refused_turn, refused_item = refusals[-1] if refusals else (None, {})
         handled_turn = entry.get("base_advanced_handled") if isinstance(entry, dict) else None
+        handled_on_this_head = bool(handled_turn and entry.get("head_sha") == head_sha)
         conflicted_head = (
             isinstance(entry, dict)
             and entry.get("head_sha") == head_sha
@@ -4223,17 +4229,17 @@ def _check_own_mergeability(
             else "behind_base"
         )
         if mergeable and behind_by <= 0:
-            # Keep the conflict latch until the head changes, including through
-            # a temporarily current/clean base snapshot.
-            if conflicted_head or (refusals and entry is not None):
+            # A clean comparison does not undo a conflict latch or a consumed
+            # refusal. The latter is still needed if the base drifts again.
+            if conflicted_head or handled_on_this_head or (refusals and entry is not None):
                 new[key] = entry
             continue
         if not eligible:
             ownership.skipped("pr_mergeability_conflicting" if reason == "conflicting"
                               else "pr_mergeability_rebase")
-            # Eligibility can return before the refusal ages out. Keep its
-            # cursor so that restoring ownership cannot dispatch it twice.
-            if refusals and entry is not None:
+            # A different live author cannot look up the original refusal.
+            # Keep its consumed marker for the same head in case ownership returns.
+            if (refusals or handled_on_this_head) and entry is not None:
                 new[key] = entry
             continue
 
@@ -4385,14 +4391,7 @@ def _check_own_mergeability(
                 f"PR #{number} on {repo} is {behind_by} commit(s) behind its "
                 f"declared base {base.get('ref')} at {base_sha}: {title}\n"
                 "It has no blocking CHANGES_REQUESTED review and GitHub reports the "
-                "merge as clean. Use merge commits, never rebase or rewrite history. "
-                "If the live merge conflicts, preserve both sides' intent; use repo_merge_abort and "
-                "report the conflict on the PR if you cannot resolve it safely. Run focused "
-                "tests for the affected PR paths, then repo_push. The "
-                f"push must retain its lease against starting head {head_sha}; if the "
-                "lease is stale, do not retry or overwrite the concurrent push. Do not "
-                "merge the PR. If validation fails, report the failure and leave the "
-                f"published head unchanged; the unpublished mechanical merge will be archived.\n{url}"
+                f"merge as clean. Inspect exact head {head_sha} and report the base drift.\n{url}"
             )
             # Keep the historical wire name and its integrity classification.
             event_type = "pr_mergeability_rebase"
@@ -4414,40 +4413,23 @@ def _check_own_mergeability(
             prompt = (
                 f"PR #{number} on {repo} conflicts with its declared base "
                 f"{base.get('ref')} at {base_sha}: {title}\n"
-                "Use the scoped PR checkout and repo_merge to merge the current verified base into "
-                "the PR branch, "
-                "then collect every path with repo_unmerged. Resolve only when you can "
-                "identify the intended property from both the base and head; prefer "
-                "repo_merge_abort and escalation over guessing. Stage the resolved conflict "
-                "paths, then repo_commit listing every staged path, including auto-merged "
-                "files. Supply conflict_evidence for every conflicted path: base property, head property, "
-                "and a verification of each, recorded in the merge commit. Preserve base "
-                "changes: the resulting tree may differ from the merged base only on paths "
-                "already changed by the PR before merging. An outside-path refusal requires "
-                "escalation. Run repo_test with no selectors; every configured leg of the "
-                "default suite must pass at the conflict-resolution commit. "
-                "Then repo_push with the lease against the observed head "
-                f"{head_sha}. After a successful push, post a PR comment listing every "
-                "conflicted path and how its two-sided intent was resolved and verified, "
-                f"and re-request review from {reviewer_text}. This path only resolves and "
-                "re-requests review: do not merge the PR.\n"
-                "Use merge commits, never rebase or history rewriting. Eligibility was "
-                "verified: bot ownership or explicit handoff, no blocking CHANGES_REQUESTED review, "
-                f"and not in a merge queue. Base: {base_sha}.\n{url}"
+                f"Inspect exact head {head_sha} and ask {reviewer_text} about unclear intent. "
+                f"Report the conflict without changing the published head.\n{url}"
             )
             event_type = "pr_mergeability_conflicting"
         if retry_advanced_base:
             prompt += (
-                "\nThe previous turn stopped when the base advanced. Resume the normal scoped "
-                "checkout, including any retained unpublished merge candidate. Merge "
-                "the current verified base into that candidate without restarting from "
-                "the published head."
+                "\nThe previous turn's bound base advanced. Inspect the published head "
+                "against this turn's bound base and update the report."
             )
         dispatched = _emit(
             prompt,
             remediation=True,
             event_type=event_type,
             behind_by=behind_by,
+            source_version=remediation_mergeability_version(
+                mergeable, behind_by, base_update if reason == "behind_base" else "conflict",
+            ),
             **({"reviewers": reviewers} if reason == "conflicting" else {}),
             **{**scope_fields, **common},
         )
@@ -4529,9 +4511,16 @@ def _check_pr_reviews(
                 continue
             body = _truncate(review.get("body") or "")
             repair = _feedback_can_remediate(ownership, pr, review, "pr_review", state)
-            if not repair and not trusted_pr:
+            if repair or (not trusted_pr and (
+                state == "CHANGES_REQUESTED" or (
+                    state == "COMMENTED" and _looks_like_change_request(_handoff_prose(review.get("body") or ""))
+                )
+            )):
+                _queue_own_feedback(pending, seen, repo, pr, review, "pr_review", body)
                 continue
-            if not repair and auto_review == "requested-only" and not _requested_only_comment_allowed(
+            if not trusted_pr:
+                continue
+            if auto_review == "requested-only" and not _requested_only_comment_allowed(
                 repo, token, pr, review, me, tick_budget=tick_budget,
                 reply_root_cache=reply_root_cache,
             ):
@@ -4553,30 +4542,13 @@ def _check_pr_reviews(
             if body:
                 prompt += f"\n{body}"
             prompt += f"\n{url}"
-            if repair and state == "COMMENTED":
-                _queue_own_feedback(pending, seen, repo, pr, review,
-                                    "pr_review", body)
-                continue
-            if repair:
-                prompt += (
-                    "\nGoal: address the blocking review. Read the current comments, "
-                    f"make the fix and {_verification_guidance()}.\n"
-                    f"{_REMEDIATION_PUBLICATION_GUIDANCE}"
-                )
-                prompt += _remediation_logs(repo, pr, token)
-            # ``author`` carries the PR's author, not the reviewer, matching
-            # the pr_review_requested pass. The framework reads it as the scope
-            # principal: a CHANGES_REQUESTED review on a PR this agent authored
-            # is what grants remediation authority (write/commit/push), and
-            # naming the reviewer here left the agent able to read the review
-            # but not to act on it.
             scope_fields = _pr_scope_fields(
                 pr, repo, token=token, me=me,
-                trust_cache=trust_cache, tick_budget=tick_budget, remediation=repair,
+                trust_cache=trust_cache, tick_budget=tick_budget,
             )
             if me and (pr.get("user") or {}).get("login") == me and scope_fields["base_sha"] is None:
                 continue
-            dispatched = _emit(prompt, remediation=repair, event_type="pr_review",
+            dispatched = _emit(prompt, event_type="pr_review",
                   repo=repo, number=pr_number, url=url, state=state,
                   author=(pr.get("user") or {}).get("login"),
                   actor=reviewer_login, reviewer=reviewer_login,
@@ -4597,6 +4569,7 @@ _STATE_GITIGNORE = """\
 # so this keeps the high-churn cursor out of the home's tracked git history
 # while the home allowlist still tracks anything durable.
 cursor.json
+pr-triage-hints.json
 *.tmp
 .delivery-receipts/
 .delivery-claims/
@@ -4616,6 +4589,7 @@ def _seed_state_gitignore() -> None:
 
 
 def main() -> None:
+    global _persist_triage_hints, _triage_hint_write_failed
     _seed_state_gitignore()
     # Manual and scheduled fires can overlap. Serialize the cursor read,
     # review emission and cursor save so they can't both admit the same head.
@@ -4624,7 +4598,13 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        _poll()
+        _persist_triage_hints = True
+        _triage_hint_write_failed = False
+        try:
+            _poll()
+        finally:
+            _persist_triage_hints = False
+            _triage_hint_write_failed = False
 
 
 def _poll() -> None:
@@ -4665,6 +4645,7 @@ def _poll() -> None:
     inventory = RepositoryInventory.load(Path(home) / "repositories.yaml") if home else RepositoryInventory()
 
     cursor = _load_cursor()
+    _emit_pending_triage_hints()
     new_cursor_ts = _utc_now_iso()
     since = cursor.get("last_checked")
     if not since:
@@ -4856,8 +4837,10 @@ def _poll() -> None:
             hard_deadline_seconds=TICK_HARD_DEADLINE_SECONDS,
             truncated=dict(budget.truncated),
         )
-    else:
+    elif not _triage_hint_write_failed:
         cursor["last_checked"] = new_cursor_ts
+    else:
+        cursor["last_checked"] = since
     cursor["pr_heads"] = new_pr_heads_all
     cursor.pop("pr_review_requests", None)
     cursor["pr_review_heads"] = review_heads_all

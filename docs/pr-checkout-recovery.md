@@ -30,6 +30,26 @@ Review it with `mimir cultivate pr-lease recovery list`; restore reviewed work
 explicitly or rebuild the repair on the live base. Unverified exports remain
 root-operator-only. The live-base binding is not relaxed.
 
+## Retirement (`MIMIR_PR_WRITE_RETIREMENT`)
+
+When PR writes are retired, this machinery is no longer used. No new write lease, recovery bundle, draft archive or wake is created, and pending wakes are not sent.
+
+Before starting retired, run `mimir cultivate pr-retirement migrate` with the flag set. It refuses while a legacy writer holds the lease root. It then moves each lease, bundle (with its manifest and pending wake) and draft archive under `<lease root>/.retired/<epoch>/`:
+- leases become a verified bundle plus a tar archive;
+- one operator notice is logged per PR.
+
+Clean but unpublished candidates are preserved, not adopted into Worklink orders. Rebuild that work from fresh feedback. `mimir cultivate pr-retirement list` shows the inventory without changing it.
+
+`mimir cultivate pr-retirement rollback`, run with the flag unset, restores this path in a fresh epoch. Artifacts and leases from earlier epochs are never revived.
+
+The retirement marker binds the lease root and `<home>/state/pr-lease-drafts` by path and by a private identity token stored in each root (`.pr-write-retirement-identity-token`). The token is 32 random bytes as hex, created no-follow and exclusively with mode 0600, and is never replaced. Startup compares tokens, not inode numbers, so a host-mount inode renumbering (virtiofs after a VM restart or container recreate) does not refuse startup. Startup refuses before any producer when:
+- a root's token is missing or different (`root_recreated`);
+- the token file is a symlink, not a regular file, not owned by the controller, or not mode 0600 (`root_untrusted`).
+
+Startup never creates a token; only `migrate` does. Every recorded root carries a token: a root record without one fails closed as `marker_invalid` in startup, `rollback` and `migrate`, and is never adopted. PR write retirement never shipped without identity tokens, so there is no earlier marker format to accept.
+
+A root already recorded by token keeps its record. When `migrate` binds a root for a new marker, it reuses a controller-private token already there, such as one left by an interrupted run, and mints one only where none exists.
+
 ## Wake after reclamation
 
 Expiry and immediate base-change reclamation record a pending wake in the

@@ -30,6 +30,8 @@ pytestmark = pytest.mark.usefixtures("authorized_fake_backend_gate")
 @pytest.fixture(autouse=True)
 def attempt_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WORKLINK_CHECKOUT_ROOT", str(tmp_path / ".worklink"))
+    # Chainlink's lock owner, which TrackerLocks reports for each held lock.
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
     # These controller-flow tests supply fake compute/daemon outcomes. Native
     # health admission is exercised with real status files in daemon health tests.
     from mimir_cultivate.worklink import daemon_health
@@ -293,7 +295,7 @@ def test_finalize_primary_incident_survives_secondary_transition_failure(
     config = WorklinkConfig(
         defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True)
     )
-    registry = BackendRegistry(config)
+    registry = _launching_registry(config)
     registry.register(FakeBackend(status="backend_error"))
 
     def secondary_failure(self: ChainlinkClaims, *args: object, **kwargs: object) -> None:
@@ -347,6 +349,21 @@ class FakeCompute:
 
     async def cleanup(self, handle: LaunchHandle) -> None:
         self.cleaned.append(handle)
+
+
+def _launching_registry(config: WorklinkConfig | None = None) -> BackendRegistry:
+    """A registry whose builder compute launches a fake worker.
+
+    Protected admission (``mark_ordinary_launch``/``commit_ordinary_worker``)
+    lets an attempt finish and publish only after its worker handoff is
+    committed. FakeBackend's spec has no argv, so the real ``local_subprocess``
+    substrate refuses to launch it, and a refused launch now waits for
+    admission recovery instead of reaching the backend as a ``launch_error``.
+    """
+    config = config or WorklinkConfig()
+    registry = BackendRegistry(replace(config, defaults=replace(config.defaults, compute_backend="fake_compute")))
+    registry.register_compute(FakeCompute(shared_filesystem=True))
+    return registry
 
 
 class SlowTestCompute(FakeCompute):
@@ -432,6 +449,7 @@ def test_orchestrator_passes_configured_compute_backend_to_tool_backend(
     compute = ComputeWithGate(shared_filesystem=True)
     calls: list[Sequence[str] | str] = []
 
+    @with_chainlink_tracker
     def runner(
         args: Sequence[str] | str, **_: object
     ) -> subprocess.CompletedProcess[str]:
@@ -580,6 +598,9 @@ def test_stuck_cancellation_stops_heartbeat_and_releases_claim(
     registry.register(FakeBackend())
     registry.register_compute(compute_backend)
 
+    # The claim goes through the tracker: protected admission binds the
+    # reservation identity Chainlink reports, which a stubbed claim never makes.
+    @with_chainlink_tracker
     def runner(
         args: Sequence[str] | str, **_kwargs: object
     ) -> subprocess.CompletedProcess[str]:
@@ -591,12 +612,6 @@ def test_stuck_cancellation_stops_heartbeat_and_releases_claim(
         if isinstance(args, list) and args[:4] == ["git", "-C", str(repo), "config"]:
             return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
         return cp(args)
-
-    monkeypatch.setattr(
-        orchestrator.ChainlinkClaims,
-        "claim_issue",
-        lambda self, *args, **kwargs: ClaimResult(True, claim),
-    )
 
     def heartbeat_issue(self, record: ClaimRecord) -> ClaimRecord:
         nonlocal heartbeat_task
@@ -682,6 +697,109 @@ def _isolated_checkout_result(
     if args == ["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"]:
         return cp(args, stdout=f"{checkout / '.git'}\n")
     return None
+
+
+# The tracker identity Chainlink records on the locks it grants (configured by
+# the autouse fixture). It equals Worklink's default claim owner, so claim
+# comments keep their historical agent id.
+TRACKER_LOCK_CLAIMANT = "mimir-worklink"
+
+
+class TrackerLocks:
+    """Chainlink's lock table, as ``chainlink locks list --json`` reports it.
+
+    Real Chainlink names the claimant and acquisition time of every held lock,
+    and ordinary admission binds its reservation to that identity before any
+    lifecycle write (``claim_lock_identity``). Each acquisition gets a fresh
+    ``claimed_at``, so a replacement reservation is distinguishable.
+    """
+
+    def __init__(self, claimant: str = TRACKER_LOCK_CLAIMANT) -> None:
+        self.claimant = claimant
+        self.table: dict[str, dict[str, Any]] = {}
+        self.acquisitions = 0
+
+    def acquire(self, issue: str | int) -> None:
+        self.acquisitions += 1
+        self.table[str(issue)] = {
+            "issue_id": int(issue),
+            "agent_id": self.claimant,
+            "claimed_at": f"2026-01-01T00:00:00.{self.acquisitions:06d}+00:00",
+        }
+
+    def release(self, issue: str | int) -> None:
+        self.table.pop(str(issue), None)
+
+    def listing(self, args: Sequence[str]) -> subprocess.CompletedProcess:
+        return cp(args, stdout=json.dumps({"locks": self.table}))
+
+
+def _show_posted_comments(
+    result: subprocess.CompletedProcess, posted: Sequence[str],
+) -> subprocess.CompletedProcess:
+    """Add comments the tracker accepted to an ``issue show --json`` reply.
+
+    A comment the reply already carries is not repeated.
+    """
+    try:
+        issue = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(issue, dict) or not isinstance(issue.get("comments", []), list):
+        return result
+    shown = issue.get("comments", [])
+    texts = {
+        item if isinstance(item, str) else item.get("content") or item.get("body")
+        for item in shown if isinstance(item, (str, dict))
+    }
+    missing = [text for text in posted if text not in texts]
+    if not missing:
+        return result
+    issue["comments"] = [*shown, *missing]
+    return cp(result.args, stdout=json.dumps(issue), stderr=result.stderr)
+
+
+def with_chainlink_tracker(runner: Any, locks: TrackerLocks | None = None) -> Any:
+    """Give a fake runner what real Chainlink reports back, without changing its answers.
+
+    Ordinary admission re-reads the tracker before launch: the acquired lock's
+    identity (``locks list --json``) and the claim comment it posted
+    (``issue show --json``). The fake still receives every call first, so its
+    recorded calls and any failure it injects are unchanged. A successful
+    claim, steal or release it acknowledges is mirrored in a lock table that
+    answers a listing the fake does not model itself (an empty successful
+    reply), and a comment it accepts appears in its later ``issue show``
+    replies.
+    """
+    table = locks if locks is not None else TrackerLocks()
+    comments: dict[str, list[str]] = {}
+
+    def run(args: Any, *rest: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+        result = runner(args, *rest, **kwargs)
+        if not (isinstance(args, list) and len(args) >= 3) or result.returncode != 0:
+            return result
+        if args[1:3] == ["issue", "comment"] and len(args) >= 5:
+            comments.setdefault(args[3], []).append(args[-1])
+            return result
+        if args[1:3] == ["issue", "show"] and len(args) >= 4:
+            return _show_posted_comments(result, comments.get(args[3], []))
+        if args[1] != "locks":
+            return result
+        verb = args[2]
+        if verb == "list":
+            return result if (result.stdout or "").strip() else table.listing(args)
+        if len(args) < 4:
+            return result
+        reply = f"{result.stdout or ''}{result.stderr or ''}".lower()
+        if verb == "steal" or (verb == "claim" and not ("already hold" in reply and args[3] in table.table)):
+            table.acquire(args[3])
+        elif verb == "release":
+            table.release(args[3])
+        return result
+
+    run.locks = table  # type: ignore[attr-defined]
+    run.comments = comments  # type: ignore[attr-defined]
+    return run
 
 
 ISSUE_JSON = '''{
@@ -1186,7 +1304,7 @@ def claim_contention_rig(tmp_path, monkeypatch):
     worktree = tmp_path / ".worklink" / "repo" / "441-1"
     calls, base_runner = _orchestrator_runner(repo, worktree, track_claims=True)
     config = WorklinkConfig(defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True))
-    registry = BackendRegistry(config)
+    registry = _launching_registry(config)
     backend = FakeBackend()
     registry.register(backend)
     contention = {"operation": ["locks", "claim"]}
@@ -1594,8 +1712,11 @@ def _orchestrator_runner(
 ):
     calls: list[Sequence[str] | str] = []
     commit_seen = False
-    # CI repair admission re-reads issue exclusivity and claim ownership.
-    locks: dict[str, dict[str, int]] = {}
+    # Ordinary admission binds the exact reservation identity and re-reads the
+    # claim comment it posted before launch; CI repair admission re-reads issue
+    # exclusivity and claim ownership. ``track_claims`` additionally answers a
+    # re-claim of a held lock with Chainlink's "already hold".
+    locks = TrackerLocks()
     claim_comments: list[str] = []
 
     def runner(
@@ -1611,30 +1732,26 @@ def _orchestrator_runner(
         if checkout_result is not None:
             return checkout_result
         if isinstance(args, list) and args[:4] == ["chainlink", "issue", "show", "441"]:
-            if track_claims:
-                data = json.loads(issue_json)
-                data["comments"] = [*data.get("comments", []), *claim_comments]
-                return cp(args, stdout=json.dumps(data))
-            return cp(args, stdout=issue_json)
+            data = json.loads(issue_json)
+            data["comments"] = [*data.get("comments", []), *claim_comments]
+            return cp(args, stdout=json.dumps(data))
         if args == ["chainlink", "locks", "list", "--json"]:
-            return cp(args, stdout=json.dumps({"locks": locks}))
+            return locks.listing(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "claim"]:
-            if track_claims:
-                if args[3] in locks:
-                    return cp(args, stdout="already hold")
-                locks[args[3]] = {"issue_id": int(args[3])}
+            if track_claims and args[3] in locks.table:
+                return cp(args, stdout="already hold")
+            locks.acquire(args[3])
             return cp(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "release"]:
-            if track_claims and release_returncode == 0:
-                locks.pop(args[3], None)
+            if release_returncode == 0:
+                locks.release(args[3])
             return cp(
                 args,
                 returncode=release_returncode,
                 stderr="release denied\n" if release_returncode else "",
             )
         if isinstance(args, list) and args[:3] == ["chainlink", "issue", "comment"]:
-            if track_claims:
-                claim_comments.append(args[-1])
+            claim_comments.append(args[-1])
             return cp(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "issue", "close"]:
             return cp(args)
@@ -1697,6 +1814,7 @@ def _orchestrator_runner(
             )
         return cp(args)
 
+    runner.locks = locks  # type: ignore[attr-defined]
     return calls, runner
 
 
@@ -1956,7 +2074,7 @@ def test_diagnostic_rerun_pass_does_not_push_or_open_pr(tmp_path, monkeypatch, f
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _orchestrator_runner(repo, worktree)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     original_observe = orchestrator.observe_evidence
     observations = 0
@@ -2100,6 +2218,7 @@ def test_worklink_rereads_issue_comments_before_claiming(tmp_path: Path) -> None
         '"comments": [{"content": "WORKLINK_CLAIM {\\"agent_id\\": \\"mimir-worklink\\", \\"attempt\\": 1, \\"claimed_at\\": \\"2026-06-12T12:04:29+00:00\\", \\"heartbeat_at\\": null, \\"issue_id\\": 441}"}]',
     )
 
+    @with_chainlink_tracker
     def runner(args: Sequence[str] | str, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         calls.append(args)
         checkout_result = _isolated_checkout_result(args, repo, worktree)
@@ -2135,7 +2254,7 @@ def test_worklink_rereads_issue_comments_before_claiming(tmp_path: Path) -> None
         return cp(args)
 
     backend = FakeBackend(status="success", write_change=False)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -2185,7 +2304,7 @@ def test_executor_restart_reconcile_controls_fresh_admission(tmp_path, monkeypat
     monkeypatch.setattr(worker_client.WorkerClient, "_connect", connect)
     try:
         control.reconcile_run_states(tmp_path, runner=runner)
-        registry = BackendRegistry(WorklinkConfig())
+        registry = _launching_registry(WorklinkConfig())
         registry.register(FakeBackend())
         result = asyncio.run(
             WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -2212,7 +2331,7 @@ def test_worklink_runner_happy_path_fake_backend(tmp_path: Path) -> None:
     calls, runner = _orchestrator_runner(repo, worktree)
 
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -2305,7 +2424,7 @@ def test_leaf_run_requests_tracker_transitions_at_both_points(tmp_path: Path) ->
         "Suggested test command: echo ok", f"Suggested test command: echo ok\\n\\n{record}"
     )
     calls, runner = _orchestrator_runner(repo, worktree, issue_json=issue_json)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -2366,7 +2485,7 @@ def test_leaf_run_commit_subject_and_pr_title_carry_no_chainlink_id(tmp_path: Pa
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     issue_json = ISSUE_JSON.replace("worklink slice", "worklink task 441 slice")
     calls, runner = _orchestrator_runner(repo, worktree, issue_json=issue_json)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -2420,7 +2539,7 @@ def test_leaf_pr_create_failure_requests_no_pr_opened(
             return cp(args, returncode=1, stderr="publication failed")
         return base_runner(args, **kwargs)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -2472,7 +2591,7 @@ def test_leaf_run_has_no_factory_next(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     _, runner = _orchestrator_runner(repo, worktree)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -2508,7 +2627,7 @@ def test_push_failure_blocks_build_and_reports_publication_step(tmp_path: Path) 
             return cp(args, returncode=128, stderr="remote rejected publication\n")
         return base_runner(args, cwd=cwd, text=text, timeout=timeout)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -2539,6 +2658,71 @@ def test_push_failure_blocks_build_and_reports_publication_step(tmp_path: Path) 
     _reset_logger_for_tests()
 
 
+# A leaf attempt's verified head, as the fake checkout reports it for publication.
+LEAF_HEAD_SHA = "c0ffee" * 6 + "c0ff"
+
+
+class ProviderPullRequests:
+    """GitHub's record of leaf PRs, shared by every controller process.
+
+    A successful ``gh pr create`` records its PR before replying. Protected
+    recovery observes PRs only through the authenticated pulls API, answered
+    here as GitHub would, so recovery can adopt (never duplicate) a PR whose
+    creator died, and a request that created nothing shows no PR.
+    """
+
+    login = "worklink-bot"
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def created(self) -> list[dict[str, Any]]:
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        return [json.loads(line) for line in lines]
+
+    def record(self, args: Sequence[str], reply: str) -> None:
+        url = reply.strip().splitlines()[-1]
+        pr = {
+            "number": int(url.rsplit("/", 1)[1]),
+            "repo": args[args.index("--repo") + 1] if "--repo" in args else "jasoncarreira/mimir",
+            "head": args[args.index("--head") + 1],
+            "base": args[args.index("--base") + 1],
+        }
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(pr) + "\n")
+
+    def answer(self, args: Any) -> subprocess.CompletedProcess | None:
+        from urllib.parse import parse_qs, urlsplit
+
+        if not isinstance(args, list) or args[:2] != ["gh", "api"]:
+            return None
+        if args[2] == "user":
+            return cp(args, stdout=json.dumps({"login": self.login}))
+        endpoint = urlsplit(args[2])
+        if not endpoint.path.endswith("/pulls") or "head" not in parse_qs(endpoint.query):
+            return None
+        repo = endpoint.path.removeprefix("repos/").removesuffix("/pulls")
+        branch = parse_qs(endpoint.query)["head"][0].split(":", 1)[1]
+        pulls = [{
+            "number": pr["number"], "state": "open", "user": {"login": self.login},
+            "head": {"repo": {"full_name": pr["repo"]}, "ref": pr["head"], "sha": LEAF_HEAD_SHA},
+            "base": {"repo": {"full_name": pr["repo"]}, "ref": pr["base"]},
+        } for pr in self.created() if (pr["repo"], pr["head"]) == (repo, branch)]
+        return cp(args, stdout=json.dumps([pulls]))
+
+
+def _admission_effects(calls: Sequence[Any]) -> list[list[str]]:
+    """Tracker mutations and checkout creation; reads are not admission effects."""
+    return [call for call in calls if isinstance(call, list) and call[:3] in [
+        ["chainlink", "locks", "claim"], ["chainlink", "locks", "steal"], ["chainlink", "locks", "release"],
+        ["chainlink", "issue", "label"], ["chainlink", "issue", "unlabel"], ["chainlink", "issue", "comment"],
+        ["git", "clone", "--local"],
+    ]]
+
+
 @pytest.mark.parametrize("fenced", [True, False], ids=["fenced", "negative-control"])
 @pytest.mark.parametrize("crash", [False, True], ids=["live", "process-death"])
 def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fenced, crash) -> None:
@@ -2546,14 +2730,28 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
 
     The fake tracker models the reaper's stolen/released lock and ready label;
     neither heartbeat nor claim ownership is used as the publication guarantee.
-    Disabling only the new fence reproduces two PRs through the real pipeline.
+    Both controllers share one tracker history (the original's real claim) but
+    not its locks. Disabling only the new fence -- the protected pending open,
+    its marker and the provider-open lock -- reproduces two PRs through the
+    real pipeline. With the fence, a live original's in-flight request refuses
+    the replacement, and a dead original's request is adopted exactly once.
     """
+    import errno
     import mimir_cultivate.worklink.orchestrator as module
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     if not fenced:
+        class UnfencedPublication:
+            """The publication interface without marker, protected open or open lock."""
+
+            completed = False
+
+            def open_pr(self, home, repository, branch, issue_id, attempt, create, **kwargs):
+                return create(lambda: None)
+
         monkeypatch.setattr(
             module, "_leaf_publication",
-            lambda *args: nullcontext(SimpleNamespace(pr_started=False, completed=False)),
+            lambda *args, **kwargs: nullcontext(UnfencedPublication()),
         )
     ctx = multiprocessing.get_context("fork")
     published = ctx.Event()
@@ -2561,26 +2759,48 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
     publications = ctx.Value("i", 0)
     results = ctx.Queue()
     repo = tmp_path / "repo"
+    provider = ProviderPullRequests(tmp_path / "provider-pulls.jsonl")
+    tracker = tmp_path / "tracker-comments.json"
+    tracker.write_text("[]")
+    marker = tmp_path / "state/worklink/publications/441.json"
+    pr_url = "https://github.com/jasoncarreira/mimir/pull/999"
+
+    def share_comment(text: str) -> None:
+        staged = tracker.with_suffix(".tmp")
+        staged.write_text(json.dumps([*json.loads(tracker.read_text()), text]))
+        os.replace(staged, tracker)
 
     def run_attempt(attempt):
         issue = json.loads(ISSUE_JSON)
         if attempt == 2:
-            issue["comments"] = [ClaimRecord(
-                441, 1, "original", datetime(2020, 1, 1, tzinfo=UTC),
-            ).to_comment()]
+            # The replacement reads every comment the original posted (its
+            # claim and heartbeats) but none of the original's locks.
+            issue["comments"] = json.loads(tracker.read_text())
         worktree = repo.parent / ".worklink" / repo.name / f"441-{attempt}"
         calls, base_runner = _orchestrator_runner(repo, worktree, issue_json=json.dumps(issue))
 
         def runner(args, **kwargs):
-            if isinstance(args, list) and args[:3] == ["gh", "pr", "create"]:
-                with publications.get_lock():
-                    publications.value += 1
-                if attempt == 1:
-                    published.set()
-                    assert finish.wait(30), "replacement never finished"
+            if isinstance(args, list):
+                answer = provider.answer(args)
+                if answer is not None:
+                    calls.append(args)
+                    return answer
+                if args == ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD^{commit}"]:
+                    return cp(args, stdout=f"{LEAF_HEAD_SHA}\n")
+                if args[:3] == ["gh", "pr", "create"]:
+                    with publications.get_lock():
+                        publications.value += 1
+                    created = base_runner(args, **kwargs)
+                    provider.record(args, created.stdout)
+                    if attempt == 1:
+                        published.set()
+                        assert finish.wait(30), "replacement never finished"
+                    return created
+                if attempt == 1 and args[:4] == ["chainlink", "issue", "comment", "441"]:
+                    share_comment(args[-1])
             return base_runner(args, **kwargs)
 
-        registry = BackendRegistry(WorklinkConfig())
+        registry = _launching_registry(WorklinkConfig())
         registry.register(FakeBackend())
         # Exercise publication's independent fence with the controller-liveness
         # lease bypassed: a reliable live-controller lock must not be what makes
@@ -2588,32 +2808,13 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
         result = asyncio.run(WorklinkRunner(
             home=tmp_path, repo=repo, runner=runner, registry=registry,
         )._run_under_issue_lock(441, backend_name="fake", test_command="echo ok"))
-        if attempt == 2 and fenced:
-            assert result.status == "refused"
-            assert result.reason == "publication_intent_exists"
-            assert result.attempt is None
-            assert result.checkout is None
-            assert not worktree.exists()
-            assert "worklink:ready" in issue["labels"]
-            assert not any(
-                isinstance(call, list) and (
-                    call[:2] == ["chainlink", "locks"]
-                    or call[:3] in [
-                        ["chainlink", "issue", "label"],
-                        ["chainlink", "issue", "unlabel"],
-                        ["chainlink", "issue", "comment"],
-                        ["git", "clone", "--local"],
-                    ]
-                ) for call in calls
-            )
-            assert not (tmp_path / "state/worklink/evidence/441-2.json").exists()
-        else:
+        if attempt == 1:
             assert ["chainlink", "locks", "claim", "441"] in calls
-            assert result.attempt == attempt
-        return result
+            assert result.attempt == 1
+        return result, calls, worktree
 
     def original():
-        results.put(run_attempt(1).status)
+        results.put(run_attempt(1)[0].status)
 
     process = ctx.Process(target=original)
     process.start()
@@ -2628,16 +2829,57 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
             process.terminate()
             process.join(10)
             assert not process.is_alive()
-        replacement = run_attempt(2)
-        assert replacement.status == ("refused" if fenced else "completed")
-        assert publications.value == (1 if fenced else 2)
-        if fenced:
-            assert replacement.reason == "publication_intent_exists"
+        replacement, calls, worktree = run_attempt(2)
+        if not fenced:
+            # Without the fence the replacement is admitted and publishes again.
+            assert replacement.status == "completed", replacement.reason
+            assert replacement.attempt == 2
+            assert ["chainlink", "locks", "claim", "441"] in calls
+            assert publications.value == 2
+        else:
+            # The fence never admits a replacement attempt or a second PR.
+            assert publications.value == 1
+            assert replacement.attempt == 1
+            assert ["chainlink", "locks", "claim", "441"] not in calls
+            assert not any(isinstance(call, list) and call[:3] == ["git", "clone", "--local"] for call in calls)
+            assert not worktree.exists()
+            assert not (tmp_path / "state/worklink/evidence/441-2.json").exists()
+            if crash:
+                # The dead original's request is observed at the provider and
+                # its PR adopted for the original attempt; the fence retires.
+                assert replacement.status == "completed", replacement.reason
+                assert replacement.pr_url == pr_url
+                assert json.loads(evidence.read_text())["pr_url"] == pr_url
+                assert not marker.exists()
+                assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
+            else:
+                # The live original's in-flight request holds the provider-open
+                # lock: the replacement is refused before any tracker access.
+                assert replacement.status == "refused"
+                assert os.strerror(errno.EAGAIN) in replacement.reason
+                assert replacement.checkout is None
+                assert not any(
+                    isinstance(call, list) and (
+                        call[:2] == ["chainlink", "locks"]
+                        or call[:3] in [
+                            ["chainlink", "issue", "label"],
+                            ["chainlink", "issue", "unlabel"],
+                            ["chainlink", "issue", "comment"],
+                        ]
+                    ) for call in calls
+                )
+                assert marker.exists()
         if not crash:
             finish.set()
             process.join(10)
             assert process.exitcode == 0
             assert results.get(timeout=5) == "completed"
+            assert publications.value == (1 if fenced else 2)
+            if fenced:
+                # Completed evidence takes over: the original retires its fence.
+                assert json.loads(evidence.read_text())["pr_url"] == pr_url
+                assert not marker.exists()
+                assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
     finally:
         if not crash:
             finish.set()
@@ -2653,23 +2895,37 @@ def test_publication_replacement_interleaving(tmp_path: Path, monkeypatch, fence
     "evidence-list", "corrupt-evidence", "invalid-json", "completed-evidence",
 ])
 def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failure) -> None:
+    """The fence holds from preparation; exact recovery, not the failed run, retires it.
+
+    A failure before the provider request leaves a ``prepared`` protected open
+    (and its marker, once written) that the next run's recovery retires before
+    admitting a fresh attempt. After the request, the open stays fenced until
+    the provider's answer is observed: an observed PR is adopted for the
+    original attempt, never duplicated; a request with no observed PR stays
+    fenced. Evidence-scan failures precede preparation and leave no fence.
+    """
     import mimir_cultivate.worklink.orchestrator as module
+    from mimir_cultivate.worklink.pr_ownership import read_pr_ledger
 
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, base_runner = _orchestrator_runner(repo, worktree)
+    provider = ProviderPullRequests(tmp_path / "provider-pulls.jsonl")
+    pr_url = "https://github.com/jasoncarreira/mimir/pull/999"
     publications = []
     fail = True
-    original_open = Path.open
     original_read = Path.read_text
     original_iterdir = Path.iterdir
     original_fsync = os.fsync
+    original_link = os.link
     original_write = module._write_evidence
+    fence_scan = module._leaf_publication.__wrapped__.__code__
 
-    def open_path(path, *args, **kwargs):
-        if fail and failure == "intent" and path.parent.name == "publications":
+    def link(source, target, *args, **kwargs):
+        # The marker's exclusive creation: link a complete file into place.
+        if fail and failure == "intent" and Path(target).parent.name == "publications":
             raise PermissionError("intent storage unavailable")
-        return original_open(path, *args, **kwargs)
+        return original_link(source, target, *args, **kwargs)
 
     def read_path(path, *args, **kwargs):
         if fail and path.name == "441-0.json":
@@ -2682,21 +2938,30 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
         return original_read(path, *args, **kwargs)
 
     def list_paths(path):
-        if fail and failure == "evidence-list" and path.name == "evidence" and intent.exists():
+        # Only the fence's own scan of every attempt's evidence.
+        if (fail and failure == "evidence-list" and path.name == "evidence"
+                and sys._getframe(1).f_code is fence_scan):
             raise PermissionError("evidence listing unavailable")
         return original_iterdir(path)
 
+    failed_syncs = []
+
     def sync(fd):
-        if fail and failure == "intent-sync" and intent.exists():
+        # Exactly the linked marker's durability sync fails. A continuing
+        # outage would also fail this attempt's own failure routing and leave
+        # the fake gate's handle (not a valid worker pointer) behind, which
+        # refuses the retry for a reason unrelated to the fence.
+        if fail and failure == "intent-sync" and intent.exists() and not failed_syncs:
+            failed_syncs.append(fd)
             raise OSError("intent sync unavailable")
         return original_fsync(fd)
 
-    def write_evidence(home, evidence):
+    def write_evidence(home, evidence, **kwargs):
         if fail and failure == "completed-evidence" and evidence.pr_url:
             raise OSError("completed evidence unavailable")
-        return original_write(home, evidence)
+        return original_write(home, evidence, **kwargs)
 
-    monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(os, "link", link)
     monkeypatch.setattr(Path, "read_text", read_path)
     monkeypatch.setattr(Path, "iterdir", list_paths)
     monkeypatch.setattr(os, "fsync", sync)
@@ -2711,15 +2976,24 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
 
     def runner(args, **kwargs):
         if isinstance(args, list):
+            answer = provider.answer(args)
+            if answer is not None:
+                calls.append(args)
+                return answer
+            if args == ["git", "-C", str(worktree), "rev-parse", "--verify", "HEAD^{commit}"]:
+                return cp(args, stdout=f"{LEAF_HEAD_SHA}\n")
             if args[:3] == ["gh", "pr", "create"]:
                 publications.append(args)
                 if fail and failure == "pr":
                     return cp(args, returncode=1, stderr="ambiguous remote failure")
+                created = base_runner(args, **kwargs)
+                provider.record(args, created.stdout)
+                return created
             if fail and failure == "push" and args[3:4] == ["push"]:
                 return cp(args, returncode=1, stderr="push rejected")
         return base_runner(args, **kwargs)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     orchestrator = WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry)
     result = asyncio.run(orchestrator.run(441, backend_name="fake", test_command="echo ok"))
@@ -2744,45 +3018,98 @@ def test_publication_fence_failures_and_retry(tmp_path: Path, monkeypatch, failu
     else:
         assert result.status in {"blocked", "failed"}
     assert len(publications) == (1 if failure in {"pr", "completed-evidence"} else 0)
-    retained = failure in {"pr", "completed-evidence", "intent-sync", "existing-intent"}
-    assert intent.exists() == retained
+    # The fence exists from preparation, before the push; evidence-scan
+    # failures precede preparation. A failed run never retires its own fence.
+    prepared = failure in {"push", "intent", "intent-sync"}
+    assert intent.exists() == (failure in {"push", "pr", "intent-sync", "completed-evidence", "existing-intent"})
+    ledger = read_pr_ledger(tmp_path)
+    stage = (ledger["pending_leaves"].get("441/1") or {}).get("open_stage")
+    assert stage == ("prepared" if prepared else "sending" if failure == "pr" else None)
+    assert ("441/1" in ledger["leaf_bindings"]) == (failure == "completed-evidence")
+    assert len(failed_syncs) == (failure == "intent-sync")
     fail = False
+    # One tracker: the retry reads the claim history the first run posted.
     issue = json.loads(ISSUE_JSON)
-    issue["comments"] = [] if failure == "existing-intent" else [ClaimRecord(
-        441, 1, "original", datetime(2020, 1, 1, tzinfo=UTC),
-    ).to_comment()]
+    issue["comments"] = [
+        call[-1] for call in calls
+        if isinstance(call, list) and call[:4] == ["chainlink", "issue", "comment", "441"]
+    ]
     next_attempt = 1 if failure == "existing-intent" else 2
     worktree = worktree.with_name(f"441-{next_attempt}")
     calls, base_runner = _orchestrator_runner(repo, worktree, issue_json=json.dumps(issue))
     retried = asyncio.run(orchestrator.run(441, backend_name="fake", test_command="echo ok"))
-    assert retried.status == ("refused" if retained else "completed"), retried.reason
-    if retained:
-        assert retried.reason == "publication_intent_exists"
-        assert retried.attempt is None
-        assert retried.checkout is None
+    ledger = read_pr_ledger(tmp_path)
+    if failure in {"existing-intent", "pr"}:
+        assert retried.status == "refused"
         assert not worktree.exists()
+        assert retried.checkout is None
         assert "worklink:ready" in issue["labels"]
         assert not (evidence_dir / f"441-{next_attempt}.json").exists()
-        assert not any(
-            isinstance(call, list) and (
-                call[:2] == ["chainlink", "locks"]
-                or call[:3] in [
-                    ["chainlink", "issue", "label"],
-                    ["chainlink", "issue", "unlabel"],
-                    ["chainlink", "issue", "comment"],
-                    ["git", "clone", "--local"],
-                ]
-            ) for call in calls
-        )
-    assert len(publications) == (0 if failure in {"intent-sync", "existing-intent"} else 1)
+        assert not _admission_effects(calls)
+        assert intent.exists()
+        if failure == "existing-intent":
+            # An unknown marker with no protected open still fences as before.
+            assert retried.reason == "publication_intent_exists"
+            assert retried.attempt is None
+            assert not any(isinstance(call, list) and call[:2] == ["chainlink", "locks"] for call in calls)
+        else:
+            # The provider shows no PR for the ambiguous request, which is not
+            # proof that none will appear: the original attempt stays fenced.
+            assert retried.reason == "provider effect is unresolved; keep leaf publication fenced"
+            assert retried.attempt == 1
+            assert ledger["pending_leaves"]["441/1"]["open_stage"] == "sending"
+    elif failure == "completed-evidence":
+        # Recovery observes the provider's PR and completes the ORIGINAL attempt.
+        assert retried.status == "completed", retried.reason
+        assert retried.attempt == 1
+        assert retried.pr_url == pr_url
+        assert json.loads((evidence_dir / "441-1.json").read_text())["pr_url"] == pr_url
+        assert ["chainlink", "locks", "claim", "441"] not in calls
+        assert not any(isinstance(call, list) and call[:3] == ["git", "clone", "--local"] for call in calls)
+        assert not worktree.exists()
+        assert not (evidence_dir / f"441-{next_attempt}.json").exists()
+        assert not intent.exists()
+        assert ledger["pending_leaves"] == {}
+    else:
+        # Nothing reached the provider: recovery retires any prepared open and
+        # its marker, then admits the next attempt, which publishes once.
+        assert retried.status == "completed", retried.reason
+        assert retried.attempt == next_attempt
+        assert ["chainlink", "locks", "claim", "441"] in calls
+        assert not intent.exists()
+        assert ledger["pending_leaves"] == {}
+    assert len(publications) == (0 if failure == "existing-intent" else 1)
     if failure in {"pr", "existing-intent"}:
         # Operator reconciliation: the creator and its children have stopped,
         # and GitHub confirms this deliberately rejected request created no PR.
         # A nonzero CLI exit alone was NOT enough to authorize this retry.
-        intent.unlink()
         calls, base_runner = _orchestrator_runner(
             repo, worktree, issue_json=json.dumps(issue),
         )
+        if failure == "pr":
+            # The protected pending open, not the marker, fences a sent request,
+            # so deleting the marker no longer releases it (#2379 D1): the
+            # operator's no-PR release verifies GitHub lists no PR in any state
+            # for the request's branch, then discards the open and its marker.
+            from mimir.cli import main
+            from mimir_cultivate.worklink import autonomy, control
+
+            monkeypatch.setattr(control, "_runner", lambda *_: runner)
+            monkeypatch.setattr(autonomy, "chainlink_bin", lambda: "chainlink")
+            with pytest.raises(SystemExit) as released:
+                main(["worklink", "release-publication", "441", "--attempt", "1", "--no-pr",
+                      "--reason", "GitHub lists no PR for the rejected request", "--home", str(tmp_path)])
+            assert released.value.code == 0
+            assert not intent.exists()
+            assert read_pr_ledger(tmp_path)["pending_leaves"] == {}
+            [audit] = [call[-1] for call in calls if isinstance(call, list)
+                       and call[:4] == ["chainlink", "issue", "comment", "441"]]
+            record = json.loads(audit.removeprefix("WORKLINK_PUBLICATION_RELEASED "))
+            assert (record["attempt"], record["pr_url"], record["no_pr"]) == (1, None, True)
+        else:
+            # An unknown marker with no protected open: removing that exact
+            # file remains the operator remedy.
+            intent.unlink()
         reconciled = asyncio.run(orchestrator.run(
             441, backend_name="fake", test_command="echo ok",
         ))
@@ -2811,7 +3138,7 @@ def test_first_publication_creates_evidence_directory(tmp_path: Path) -> None:
     calls, runner = _orchestrator_runner(repo, worktree)
     evidence_dir = tmp_path / "state/worklink/evidence"
     assert not evidence_dir.exists()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
@@ -2840,7 +3167,7 @@ def test_publication_fence_reads_older_completed_evidence(tmp_path: Path) -> Non
         "status": "completed", "pr_url": "https://github.com/jasoncarreira/mimir/pull/999",
     }))
     (evidence_dir / "441-2.json").write_text('{"status":"failed"}')
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
@@ -2860,7 +3187,7 @@ def test_publication_fence_allows_archived_closed_unmerged_pr(tmp_path: Path) ->
     (evidence_dir / "441-0.json.closed-unmerged").write_text(json.dumps({
         "status": "completed", "pr_url": "https://github.com/jasoncarreira/mimir/pull/998",
     }))
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
@@ -2895,7 +3222,7 @@ def test_post_pr_comment_failure_does_not_demote_completed_run(tmp_path: Path) -
             return cp(args, returncode=1, stderr="temporary Chainlink failure")
         return base_runner(args, cwd=cwd, text=text, timeout=timeout)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -2944,7 +3271,7 @@ def test_report_cleanup_failure_cannot_skip_lock_release_or_state_clear(
         "mimir_cultivate.worklink.orchestrator.rmtree_missing_ok",
         deny_report_removal,
     )
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -3073,7 +3400,7 @@ def test_attempt_refuses_unsafe_executor_basetemp_leaf(
         original_remove(path)
 
     monkeypatch.setattr(orch, "rmtree_missing_ok", remove)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     try:
         result = asyncio.run(WorklinkRunner(
@@ -3128,7 +3455,13 @@ def test_worker_attempt_removes_private_basetemp_via_worker_command(
         async def launch(self, spec: WorkSpec) -> LaunchHandle:
             if spec.local_argv and spec.local_argv[0] == "/bin/sh":
                 worker_commands.append(spec)
-            return await super().launch(spec)
+            handle = await super().launch(spec)
+            if spec.local_argv is None:
+                # The builder is a daemon session: its committed run state must
+                # carry a valid session identity and launch generation.
+                sid = f"ses_fixture_{len(self.specs)}"
+                return LaunchHandle(self.name, sid, opencode_session_id=sid, launch_generation="generation")
+            return handle
 
         async def _launch_contained(self, spec: WorkSpec, argv: tuple[str, ...]) -> LaunchHandle:
             # Cultivate runs gate commands through the contained launcher.
@@ -3275,6 +3608,7 @@ def test_interrupted_claim_is_reapable(
     calls, base_runner = _orchestrator_runner(repo, worktree)
     labels = {"worklink", "worklink:ready"}
     held = False
+    locks = TrackerLocks()
     events: list[tuple[str, dict[str, Any]]] = []
     error = interruption("operator interrupted")
 
@@ -3283,17 +3617,20 @@ def test_interrupted_claim_is_reapable(
         if isinstance(args, list) and args[:2] == ["chainlink", "locks"]:
             if args[2] == "claim":
                 held = True
+                locks.acquire(args[3])
             elif args[2] == "release":
                 held = False
+                locks.release(args[3])
             elif args[2] == "list":
-                return cp(args, stdout=json.dumps({"locks": [{"issue_id": 441}] if held else []}))
+                return locks.listing(args)
         if isinstance(args, list) and args[:2] == ["chainlink", "issue"]:
             if args[2] == "label":
                 labels.add(args[4])
             elif args[2] == "unlabel":
                 labels.discard(args[4])
             elif args[2] == "show":
-                issue = json.loads(ISSUE_JSON)
+                # The base tracker carries the posted comments; labels are modeled here.
+                issue = json.loads(base_runner(args, **kwargs).stdout)
                 issue["labels"] = sorted(labels)
                 return cp(args, stdout=json.dumps(issue))
         return base_runner(args, **kwargs)
@@ -3378,8 +3715,11 @@ def test_published_transition_failure_is_reaped_to_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: str, release_first: bool,
 ) -> None:
     import mimir_cultivate.worklink.orchestrator as orchestrator
+    from mimir_cultivate.worklink import control
+    from mimir_cultivate.worklink.ci_recovery import resume_for_home
     from mimir_cultivate.worklink.claims import _ChainlinkContentionExhausted
     from mimir_cultivate.worklink.control import reconcile_run_states
+    from mimir_cultivate.worklink.pr_ownership import bound_leaf_settlements
 
     repo = tmp_path / "repo"
     checkout = repo.parent / ".worklink" / repo.name / "441-1"
@@ -3387,6 +3727,7 @@ def test_published_transition_failure_is_reaped_to_review(
     labels = {"worklink", "worklink:ready"}
     comments: list[str] = []
     held = False
+    locks = TrackerLocks()
     published = False
     fail_transition = True
 
@@ -3398,10 +3739,12 @@ def test_published_transition_failure_is_reaped_to_review(
             if args[:2] == ["chainlink", "locks"]:
                 if args[2] in {"claim", "steal"}:
                     held = True
+                    locks.acquire(args[3])
                 elif args[2] == "release":
                     held = False
+                    locks.release(args[3])
                 elif args[2] == "list":
-                    return cp(args, stdout=json.dumps({"locks": [{"issue_id": 441}] if held else []}))
+                    return locks.listing(args)
             if args[:2] == ["chainlink", "issue"]:
                 if published and fail_transition and args[2] == failure_step:
                     calls.append(args)
@@ -3439,7 +3782,7 @@ def test_published_transition_failure_is_reaped_to_review(
 
         monkeypatch.setattr(ChainlinkClaims, "transition_issue", legacy_transition)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
@@ -3452,11 +3795,30 @@ def test_published_transition_failure_is_reaped_to_review(
     assert "worklink:review" not in labels
     assert ("worklink:in-progress" in labels) == (failure_step == "unlabel")
     assert held is not release_first
-    assert load_run_state(tmp_path, 441) is None
+    retained = load_run_state(tmp_path, 441)
+    if release_first:
+        # The legacy finalizer released the lock and cleared the pointer first.
+        assert retained is None
+    else:
+        # The recorded protected terminal decision keeps the publication's own
+        # controller pointer (never a worker handle) until its settlement replays.
+        assert retained is not None
+        assert (retained.attempt, retained.phase, retained.handle_substrate) == (1, "claiming", "controller")
+        assert retained.opencode_session_id is None and retained.shim_pid is None
+        assert 441 in bound_leaf_settlements(tmp_path)
+    expected_alive = [] if retained is None else [retained]
     labels_before = labels.copy()
-    assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == []
+    assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == expected_alive
     assert labels == labels_before
     assert held is not release_first
+    # A controller restart leaves the pointer's PID dead. Startup orphan
+    # reconciliation must still neither release, relabel nor clear it.
+    with monkeypatch.context() as restarted:
+        restarted.setattr(control, "process_is_alive", lambda state: False)
+        assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == expected_alive
+    assert labels == labels_before
+    assert held is not release_first
+    assert load_run_state(tmp_path, 441) == retained
 
     claims = ChainlinkClaims(
         agent_id="reaper", home_path=tmp_path, runner=runner, max_attempts=1,
@@ -3499,6 +3861,15 @@ def test_published_transition_failure_is_reaped_to_review(
     assert claims.reap_home(ttl=timedelta(minutes=1)).reaped == records
     assert labels == {"worklink", "worklink:review"}
     assert not held
+    # The reaper never read the retained pointer. CI recovery replays the
+    # protected settlement against the routed issue and retires it.
+    assert load_run_state(tmp_path, 441) == retained
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *args, **kwargs: runner)
+    asyncio.run(resume_for_home(tmp_path))
+    assert load_run_state(tmp_path, 441) is None
+    assert 441 not in bound_leaf_settlements(tmp_path)
+    assert labels == {"worklink", "worklink:review"}
+    assert not held
     assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == []
     assert labels == {"worklink", "worklink:review"}
     assert sum(isinstance(c, list) and c[:3] == ["gh", "pr", "create"] for c in calls) == 1
@@ -3515,7 +3886,7 @@ def test_bounded_timeout_routes_failure_before_releasing_lock(tmp_path: Path) ->
         encoding="utf-8",
     )
     calls, base_runner = _orchestrator_runner(repo, worktree)
-    held_locks: set[int] = set()
+    held_locks = TrackerLocks()
 
     def runner(
         args: Sequence[str] | str,
@@ -3525,14 +3896,14 @@ def test_bounded_timeout_routes_failure_before_releasing_lock(tmp_path: Path) ->
     ) -> subprocess.CompletedProcess:
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "claim"]:
             calls.append(args)
-            held_locks.add(int(args[3]))
+            held_locks.acquire(args[3])
             return cp(args)
         if isinstance(args, list) and args[:3] == ["chainlink", "locks", "release"]:
             calls.append(args)
-            held_locks.discard(int(args[3]))
+            held_locks.release(args[3])
             return cp(args)
         if args == ["chainlink", "locks", "list", "--json"]:
-            return cp(args, stdout=json.dumps({"locks": sorted(held_locks)}))
+            return held_locks.listing(args)
         return base_runner(args, cwd=cwd, text=text)
 
     class TimeoutCompute(FakeCompute):
@@ -4056,14 +4427,36 @@ def test_leaf_controller_holds_issue_lock_before_run_state(tmp_path, monkeypatch
     asyncio.run(getattr(WorklinkRunner(home=tmp_path, repo=tmp_path), operation)(2152))
 
 
-def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_path: Path) -> None:
+def test_published_failed_lock_release_is_logged_without_orphan_run_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A routed, published leaf whose release fails keeps a protected pointer.
+
+    The pointer belongs to the leaf's protected terminal settlement, not to an
+    orphaned worker: startup orphan reconciliation leaves it alone even after
+    a controller restart, and CI recovery retires it once Chainlink releases.
+    """
+    import mimir_cultivate.worklink.orchestrator as orchestrator
+    from mimir_cultivate.worklink import control
+    from mimir_cultivate.worklink.ci_recovery import resume_for_home
+    from mimir_cultivate.worklink.control import reconcile_run_states
+    from mimir_cultivate.worklink.pr_ownership import bound_leaf_settlements
+
     _reset_logger_for_tests()
     events = tmp_path / "logs" / "events.jsonl"
     logger = init_logger(events, session_id="test-worklink")
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
-    calls, runner = _orchestrator_runner(repo, worktree, release_returncode=1)
-    registry = BackendRegistry(WorklinkConfig())
+    calls, base_runner = _orchestrator_runner(repo, worktree)
+    release_fails = True
+
+    def runner(args, **kwargs):
+        if release_fails and isinstance(args, list) and args[:3] == ["chainlink", "locks", "release"]:
+            calls.append(args)
+            return cp(args, returncode=1, stderr="release denied\n")
+        return base_runner(args, **kwargs)
+
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -4074,7 +4467,11 @@ def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_pa
 
     assert result.status == "failed"
     assert result.reason == "terminal recovery incomplete: Chainlink lock release failed"
-    assert load_run_state(tmp_path, 441) is None
+    retained = load_run_state(tmp_path, 441)
+    assert retained is not None
+    assert (retained.attempt, retained.phase, retained.handle_substrate) == (1, "claiming", "controller")
+    assert retained.opencode_session_id is None and retained.shim_pid is None
+    assert 441 in bound_leaf_settlements(tmp_path)
     assert ["chainlink", "issue", "label", "441", "worklink:review"] in calls
     logger.flush_sync()
     records = [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
@@ -4092,8 +4489,87 @@ def test_published_failed_lock_release_is_logged_without_orphan_run_state(tmp_pa
     )
     assert recovery["lock_released"] is False
     assert recovery["label_transition_applied"] is True
-    assert recovery["state_retained"] is False
+    assert recovery["state_retained"] is True
+    # After a controller restart the pointer's PID is dead; it is still not an
+    # orphan to release, relabel or clear.
+    reconciled_from = len(calls)
+    with monkeypatch.context() as restarted:
+        restarted.setattr(control, "process_is_alive", lambda state: False)
+        assert reconcile_run_states(tmp_path, runner=runner, git_runner=runner) == [retained]
+    assert not any(
+        isinstance(call, list) and call[:1] == ["chainlink"] and call[1:3] != ["locks", "list"]
+        and call[1:3] != ["issue", "show"]
+        for call in calls[reconciled_from:]
+    )
+    assert load_run_state(tmp_path, 441) == retained
+    assert "441" in base_runner.locks.table
+    # Once Chainlink confirms the release, CI recovery's settlement replay
+    # releases the exact reservation and retires the pointer.
+    release_fails = False
+    monkeypatch.setattr(orchestrator, "_runner_for_home", lambda *args, **kwargs: runner)
+    asyncio.run(resume_for_home(tmp_path))
+    assert ["chainlink", "locks", "release", "441"] in calls[reconciled_from:]
+    assert "441" not in base_runner.locks.table
+    assert load_run_state(tmp_path, 441) is None
+    assert 441 not in bound_leaf_settlements(tmp_path)
+    assert sum(isinstance(c, list) and c[:3] == ["gh", "pr", "create"] for c in calls) == 1
     _reset_logger_for_tests()
+
+
+@pytest.mark.parametrize("ledger", ["readable", "unreadable"])
+def test_startup_orphan_reconcile_keeps_publication_pointer_it_cannot_prove_unowned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: str,
+) -> None:
+    """Only a pending protected settlement, or an unreadable ledger, exempts a pointer.
+
+    Dead worker pointers stay the process-only reaper's to retire, and so does a
+    dead controller publication pointer that the readable ledger shows no
+    settlement for (e.g. a crashed, never-bound publication).
+    """
+    from mimir_cultivate.worklink import control, pr_ownership
+
+    def pointer(issue_id: int, substrate: str) -> WorklinkRunState:
+        return WorklinkRunState(
+            issue_id=issue_id, attempt=1, backend="fake", compute_name="local_subprocess",
+            handle_substrate=substrate, handle_identifier="999999", branch=f"issue/{issue_id}-a1",
+            base_ref="main", local_base="main", repo=str(tmp_path / "repo"), repo_url="",
+            test_command=None, started_at="2026-01-01T00:00:00+00:00",
+            phase="claiming" if substrate == "controller" else "spawned",
+        )
+
+    publication, worker = pointer(441, "controller"), pointer(442, "local_subprocess")
+    save_run_state(tmp_path, publication)
+    save_run_state(tmp_path, worker)
+    if ledger == "unreadable":
+        def unreadable(home: Path) -> dict:
+            raise pr_ownership.PRControlError("invalid PR control ledger")
+
+        monkeypatch.setattr(pr_ownership, "bound_leaf_settlements", unreadable)
+    monkeypatch.setattr(control, "process_is_alive", lambda state: False)
+    calls: list[list[str]] = []
+    events: list[tuple[str, dict]] = []
+
+    def run(args):
+        calls.append(list(args))
+        return cp(args, stdout=json.dumps({"labels": []}))
+
+    remaining = control.reconcile_run_states(
+        tmp_path, runner=run, git_runner=run,
+        event_logger=lambda event, **payload: events.append((event, payload)),
+    )
+    assert load_run_state(tmp_path, 442) is None
+    assert ["chainlink", "locks", "release", "442"] in calls
+    if ledger == "unreadable":
+        assert remaining == [publication]
+        assert load_run_state(tmp_path, 441) == publication
+        assert not any(call[:1] == ["chainlink"] and call[3:4] == ["441"] for call in calls)
+        assert ("worklink_run_state_reconcile_failed", {
+            "reason": "protected leaf settlements unavailable: invalid PR control ledger",
+        }) in events
+    else:
+        assert remaining == []
+        assert load_run_state(tmp_path, 441) is None
+        assert ["chainlink", "locks", "release", "441"] in calls
 
 
 def test_confirmed_autonomous_release_triggers_ready_scan(
@@ -4114,7 +4590,7 @@ def test_confirmed_autonomous_release_triggers_ready_scan(
         "notify_poller",
         lambda home, poller, *, reason: signals.append((home, poller, reason)) or True,
     )
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -4147,7 +4623,7 @@ def test_unconfirmed_autonomous_release_does_not_trigger_ready_scan(
         "notify_poller",
         lambda home, poller, *, reason: signals.append(reason) or True,
     )
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -4174,7 +4650,7 @@ def test_sync_leaf_failed_result_keeps_primary_incident_when_release_fails(
     config = WorklinkConfig(
         defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True)
     )
-    registry = BackendRegistry(config)
+    registry = _launching_registry(config)
     registry.register(FakeBackend(status="backend_error"))
     writes: list[dict[str, Any]] = []
     ready_signals: list[str] = []
@@ -4255,7 +4731,7 @@ def test_claimed_blocked_leaf_releases_slot_and_triggers_ready_scan(
         "notify_poller",
         lambda home, poller, *, reason: signals.append(reason) or True,
     )
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -4313,7 +4789,7 @@ def test_worklink_pr_body_includes_build_section_and_intact_evidence(tmp_path: P
         "It keeps PR publication under harness control while letting the build report findings."
     )
     backend = FakeBackend(pr_body_section=section)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4346,7 +4822,7 @@ def test_worklink_pr_body_without_build_section_is_unchanged(tmp_path: Path) -> 
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _orchestrator_runner(repo, worktree)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -4487,7 +4963,7 @@ def test_backend_failure_with_zero_exit_still_names_its_reason(tmp_path: Path) -
                 backend_reason,
             )
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(QuietFailureBackend(write_change=False))
 
     result = asyncio.run(
@@ -4589,7 +5065,7 @@ def test_zero_exit_executor_and_failed_gate_record_structured_reason_and_diverge
             return cp(args, returncode=1, stdout="gate failed without prose identifiers\n")
         return base_runner(args, cwd=cwd, text=text, timeout=timeout)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(PassingExecutorBackend())
 
     result = asyncio.run(
@@ -4641,7 +5117,7 @@ def test_executor_crash_publishes_only_scrubbed_bounded_failure_reason(tmp_path:
                 unsafe_reason,
             )
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(CrashBackend(write_change=False))
 
     result = asyncio.run(
@@ -4713,7 +5189,7 @@ def test_worklink_runner_retries_transient_claim_contention(tmp_path: Path) -> N
         return base_runner(args, cwd=cwd, text=text, timeout=timeout)
 
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4744,7 +5220,7 @@ def test_isolated_checkout_cleanup_does_not_use_git_worktree_remove(
     calls, runner = _orchestrator_runner(repo, worktree, cleanup_returncode=128)
 
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4776,7 +5252,7 @@ def test_worklink_runner_cuts_worktree_and_pr_from_configured_base(tmp_path: Pat
     )
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4841,7 +5317,7 @@ def test_unknown_leaf_target_branch_fails_without_falling_back_to_main(tmp_path:
         fetch_failure_base="feature/does-not-exist",
     )
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4880,7 +5356,7 @@ repositories:
     )
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     pytest.importorskip("mimir_cultivate")
@@ -4905,7 +5381,7 @@ def test_worklink_run_base_override_beats_config(tmp_path: Path) -> None:
     (tmp_path / "worklink.yaml").write_text("defaults:\n  base_branch: develop\n")
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4932,7 +5408,7 @@ def test_worklink_disabled_base_fetch_fails_before_backend_dispatch(tmp_path: Pa
     (tmp_path / "worklink.yaml").write_text("defaults:\n  base_fetch: false\n")
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -4982,7 +5458,7 @@ def test_backend_blocked_result_routes_leaf_to_blocked_with_reason(tmp_path: Pat
             )
 
     backend = BlockingBackend(write_change=False)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -5031,7 +5507,7 @@ def test_leaf_blocked_ledger_failure_keeps_transition_and_result(tmp_path, monke
         async def interpret(self, order, result):
             return RawResult(1, order.transcript_root / "fake.json", "blocked", "needs spec repair", "needs spec repair")
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(BlockingBackend(write_change=False))
     attempts = []
 
@@ -5055,7 +5531,7 @@ def test_worklink_runner_backend_nonzero_transitions_failed_without_pr(tmp_path:
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend(status="backend_error")
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -5095,7 +5571,7 @@ def test_leaf_incident_write_failure_preserves_claim_and_retained_run(
     config = WorklinkConfig(
         defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True)
     )
-    registry = BackendRegistry(config)
+    registry = _launching_registry(config)
     registry.register(FailingBackend(status="backend_error"))
     writes: list[int] = []
 
@@ -5158,7 +5634,7 @@ def test_leaf_failure_is_durable_before_release_and_blocks_concurrent_core_admis
     config = WorklinkConfig(
         defaults=WorklinkDefaults(allow_autonomous_local_subprocess=True)
     )
-    registry = BackendRegistry(config)
+    registry = _launching_registry(config)
     registry.register(FailingBackend(status="backend_error"))
     order_seen: list[str] = []
     real_record = orchestrator._record_run_failure
@@ -5234,7 +5710,7 @@ def test_part_a_backend_exception_failed_transition_reports_not_applied(tmp_path
         async def interpret(self, order: WorkOrder, result: object) -> RawResult:
             raise RuntimeError("interpret exploded")
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(ExplodingBackend())
 
     result = asyncio.run(
@@ -5276,7 +5752,7 @@ def test_base_fetch_dns_retry_proceeds_to_backend(
         return base_runner(args, **kwargs)
 
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
     result = asyncio.run(WorklinkRunner(
         home=tmp_path, repo=repo, runner=runner, registry=registry,
@@ -5529,7 +6005,7 @@ def test_no_pr_blocked_failed_transition_still_emits_and_propagates(tmp_path: Pa
                 "planner gave contradictory acceptance criteria",
             )
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(BlockingBackend(write_change=False))
 
     result = asyncio.run(
@@ -5584,7 +6060,7 @@ def test_published_completion_failed_transition_still_emits_not_applied(tmp_path
             return cp(args, returncode=1, stderr="label add failed")
         return base_runner(args, cwd=cwd, text=text, timeout=timeout)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
 
     result = asyncio.run(
@@ -5613,7 +6089,7 @@ def test_worklink_runner_timeout_transitions_failed_without_pr(tmp_path: Path) -
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend(status="timeout")
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -5656,7 +6132,7 @@ def test_gate_timeout_blocks_instead_of_retrying(tmp_path: Path, monkeypatch, ti
             return cp(args, returncode=1, stdout="assertion failed\n")
         return base_runner(args, **kwargs)
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -5692,7 +6168,7 @@ def test_worklink_runner_dirty_after_commit_fails_before_push(tmp_path: Path) ->
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _orchestrator_runner(repo, worktree, dirty_after_commit=True)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
 
     result = asyncio.run(
@@ -15976,6 +16452,13 @@ def test_authorized_runner_closes_real_attempt_capabilities(
             self.calls.append(("reclaim_checkout",))
             return []
 
+        def recovery_state(self):
+            # The leaf publication fence records the controller's capture
+            # before the provider request, as ControllerGitPublication does.
+            assert self.closed == 0
+            self.calls.append(("recovery_state",))
+            return {"branch": "issue/1410-a1"}
+
         def run(self, *args, check=False, text=True):
             assert self.closed == 0
             self.calls.append(args)
@@ -16189,12 +16672,15 @@ def test_authorized_runner_closes_real_attempt_capabilities(
 
     calls = []
 
+    @with_chainlink_tracker
     def runner(args, **kwargs):
         calls.append(args)
         if isinstance(args, list) and args[:4] == ["chainlink", "issue", "show", "1410"]:
             return cp(args, stdout=ISSUE_JSON.replace('"id": 441', '"id": 1410'))
         if isinstance(args, list) and args[:4] == ["git", "-C", str(repo), "config"]:
-            return cp(args, stdout="git@github.com:jasoncarreira/mimir.git\n")
+            # The created PR below lives in this origin repository: a leaf
+            # publication binds only a PR in the repository its attempt pushed to.
+            return cp(args, stdout="git@github.com:example/repo.git\n")
         if isinstance(args, list) and args[:3] == ["gh", "pr", "create"]:
             if scenario == "pr_exception":
                 return cp(args, returncode=1, stderr="PR failed")
@@ -16517,7 +17003,7 @@ def test_blocked_leaf_is_preserved_before_its_checkout_closes(
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     calls, runner = _blocking_push_runner(repo, worktree)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -16542,7 +17028,7 @@ def test_published_leaf_is_not_preserved(tmp_path: Path, monkeypatch: pytest.Mon
     repo = tmp_path / "repo"
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     _, runner = _orchestrator_runner(repo, worktree)
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(FakeBackend())
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -16570,7 +17056,7 @@ def test_failed_or_interrupted_leaf_is_preserved(
             (order_.checkout / "changed.txt").write_text("partial\n", encoding="utf-8")
             raise raised
 
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(Raising())
     wl = WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry)
     if isinstance(raised, KeyboardInterrupt):
@@ -16596,7 +17082,7 @@ def test_next_attempt_prompt_carries_prior_attempts_after_the_spec(
     worktree = repo.parent / ".worklink" / repo.name / "441-1"
     _, runner = _orchestrator_runner(repo, worktree)
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
     asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -16616,7 +17102,6 @@ def test_next_attempt_prompt_carries_prior_attempts_after_the_spec(
 def _crashed_attempt_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A real operator repo and a retained attempt-1 clone that crashed unrecorded."""
     import mimir_cultivate.worklink.orchestrator as orchestrator
-    from mimir_cultivate.worklink.claims import ClaimRecord
 
     def git(repo: Path, *args: str) -> None:
         subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
@@ -16638,13 +17123,9 @@ def _crashed_attempt_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     subprocess.run(["git", "clone", "-q", str(repo), str(crashed)], check=True)
     (crashed / "half_built.py").write_text("CRASHED_ATTEMPT_WORK = True\n")
     worktree = repo.parent / ".worklink" / repo.name / "441-2"
+    # Attempt 2 is claimed through the tracker: protected admission binds the
+    # reservation Chainlink reports, so the claim itself is not stubbed.
     monkeypatch.setattr(orchestrator.ChainlinkClaims, "next_attempt", lambda self, comments: 2)
-    monkeypatch.setattr(
-        orchestrator.ChainlinkClaims, "claim_issue",
-        lambda self, *a, **k: (k.get("before_claim") or (lambda: None))() or ClaimResult(
-            True, ClaimRecord(441, 2, "mimir-worklink", datetime.now(UTC)),
-        ),
-    )
     calls, base_runner = _orchestrator_runner(repo, worktree)
 
     def runner(args, **kwargs):
@@ -16660,7 +17141,7 @@ def _crashed_attempt_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _dispatch_attempt_two(tmp_path: Path, repo: Path, runner) -> tuple[Any, FakeBackend]:
     backend = FakeBackend()
-    registry = BackendRegistry(WorklinkConfig())
+    registry = _launching_registry(WorklinkConfig())
     registry.register(backend)
     result = asyncio.run(
         WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=registry).run(
@@ -16916,8 +17397,10 @@ async def test_contained_leaf_and_ci_repair_retirement_boundaries(tmp_path, monk
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda validation, **kwargs: validation)
     for name in ("_commit_checkout_changes", "_ensure_clean_checkout", "_git_push"):
         monkeypatch.setattr(orch, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/owner/repo/pull/1")
-    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "owner/repo")
+    # The fake PR lives in the repository the runner reports as origin: a leaf
+    # publication binds only a PR in the repository its attempt pushed to.
+    monkeypatch.setattr(orch, "_open_pr", lambda *args, **kwargs: "https://github.com/jasoncarreira/mimir/pull/1")
+    monkeypatch.setattr(orch, "_repo_slug", lambda *args, **kwargs: "jasoncarreira/mimir")
     monkeypatch.setattr(orch, "_with_head_sha", lambda validation, *args, **kwargs: validation)
     monkeypatch.setattr(orch, "_update_ci_pr_body", lambda *args: None)
     monkeypatch.setattr("mimir_cultivate.worklink.ci_gate._head", lambda *args: "abc123")

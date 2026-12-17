@@ -11,7 +11,7 @@ import pytest
 
 from mimir.plugins.core import policy_scope
 from mimir.plugins.manager import load_plugins
-from mimir_cultivate import forge, repository
+from mimir_cultivate import ci, forge, repository
 from mimir_cultivate.policy import RepoReviewState
 from tests.test_budget_gate_and_alias import _untainted_ifc_auth
 from tests.test_repo_tools import _fixture_git_env, _git, _repo_scope_and_state
@@ -19,6 +19,75 @@ from tests.test_repo_tools import _fixture_git_env, _git, _repo_scope_and_state
 
 TEST = "tests/test_factory_declaration.py"
 LEDGER = "plugins/cultivate/mimir_cultivate/defaults/skill_releases.json"
+
+
+@pytest.mark.parametrize("case", ["reference_only", "wrong_check", "wrong_run", "wrong_repo",
+                                  "wrong_head", "green_job", "green_run"])
+def test_pr_remediation_ci_evidence_checks_provider_provenance(tmp_path, monkeypatch, case):
+    _, _, scope, _ = _repo_scope_and_state(tmp_path)
+    repo, oid = scope.canonical_repo, scope.observed_head_sha
+    checks = {"total_count": 1, "check_runs": [{
+        "id": 5, "head_sha": oid, "status": "completed", "conclusion": "failure",
+        "details_url": f"https://github.com/{repo}/actions/runs/2/job/3",
+        "completed_at": "2026-12-14T12:00:00Z", "app": {"id": 15368, "slug": "github-actions"},
+        "name": "tests", "check_suite": {"id": 42},
+    }]}
+    job = {
+        "id": 3, "run_id": 2, "head_sha": oid, "status": "completed", "conclusion": "failure",
+        "run_url": f"https://api.github.com/repos/{repo}/actions/runs/2",
+        "check_run_url": f"https://api.github.com/repos/{repo}/check-runs/5",
+        "completed_at": "2026-12-14T12:00:00Z", "name": "tests", "run_attempt": 1,
+    }
+    run = {
+        "id": 2, "repository": {"full_name": repo}, "head_sha": oid,
+        "status": "completed", "conclusion": "failure",
+        "workflow_id": 10, "check_suite_id": 42, "run_attempt": 1, "run_number": 12,
+        "event": "pull_request", "head_branch": "worklink/7",
+    }
+    listed, listed_job = dict(run), dict(job)
+    if case == "wrong_check":
+        job["check_run_url"] = f"https://api.github.com/repos/{repo}/check-runs/4"
+    elif case == "wrong_run":
+        job["run_id"] = 7
+    elif case == "wrong_repo":
+        run["repository"] = {"full_name": "other/repo"}
+    elif case == "wrong_head":
+        run["head_sha"] = "c" * 40
+    elif case == "green_job":
+        job["conclusion"] = "success"
+    elif case == "green_run":
+        run["conclusion"] = "success"
+    client = forge.GitHubForgeClient(token="fixture")
+    records = {
+        f"/repos/{repo}/commits/{oid}/check-runs?filter=all&per_page=100": checks,
+        f"/repos/{repo}/actions/runs?head_sha={oid}&per_page=100": {
+            "total_count": 1, "workflow_runs": [listed],
+        },
+        f"/repos/{repo}/actions/jobs/3": job,
+        f"/repos/{repo}/actions/runs/2": run,
+        f"/repos/{repo}/actions/runs/2/attempts/1": dict(listed),
+        f"/repos/{repo}/actions/runs/2/attempts/1/jobs?per_page=100": {"total_count": 1, "jobs": [listed_job]},
+    }
+    monkeypatch.setattr(client, "_request", lambda _, endpoint, **kwargs: records[endpoint])
+    calls = []
+
+    def capture(repo, job_id, **_):
+        calls.append((repo, job_id))
+        return b"", "log no longer available"
+
+    monkeypatch.setattr(ci, "capture_job_log", capture)
+    if case != "reference_only":
+        with pytest.raises(forge.PRRemediationDeferred):
+            client.remediation_ci_evidence(scope)
+        assert not calls
+        return
+    [evidence] = client.remediation_ci_evidence(scope).jobs
+    assert (evidence.repo_slug, evidence.head_oid, evidence.check_id, evidence.run_id, evidence.job_id) == (
+        repo, oid, 5, 2, 3,
+    )
+    assert evidence.availability == "reference_only"
+    assert evidence.log_text is None and not evidence.excerpt
+    assert calls == [(repo, 3)]
 
 
 def classify(state, *, paths=(), inputs=(), auth=None):

@@ -25,7 +25,14 @@ class Mutation:
     edits: tuple[tuple[str, str], ...]
     test: str
     assertion: str
+    # Why the mapped test can only run on Linux; empty when it runs anywhere.
+    linux_only: str = ""
 
+
+# The non-dry-run leaf path recovers admission, reads the PR ledger and claims
+# under Worklink's protected PR control lock. Its no-follow directory walk needs
+# O_PATH, and the controller it models drops to the worklink uid: both Linux.
+_PROTECTED_LEAF_RUN = "the non-dry-run Worklink leaf path needs Linux O_PATH and uid drop"
 
 MUTATIONS = (
     Mutation(
@@ -42,6 +49,7 @@ MUTATIONS = (
           'or backend.name == "opencode"\n        )'),),
         "tests/test_worklink_orchestrator.py::test_claude_uid_drop_uses_capabilities",
         'assert checkout_requests[0]["worker_eligible"] is True',
+        linux_only=_PROTECTED_LEAF_RUN,
     ),
     Mutation(
         "old-name-containment", CULTIVATE + "worklink/compute.py",
@@ -203,7 +211,12 @@ def test_subscription_mutation_child_owns_temporary_root(tmp_path, monkeypatch):
     assert len({argv[argv.index("--basetemp") + 1] for argv, _ in calls}) == 3
 
 
-@pytest.mark.parametrize("mutation", MUTATIONS, ids=lambda mutation: mutation.name)
+@pytest.mark.parametrize("mutation", [
+    pytest.param(mutation, id=mutation.name, marks=pytest.mark.skipif(
+        sys.platform != "linux", reason=f"Linux-only: {mutation.linux_only}",
+    ) if mutation.linux_only else ())
+    for mutation in MUTATIONS
+])
 def test_reversible_subscription_mutation(disposable_repository: Path, mutation: Mutation) -> None:
     repository = disposable_repository
     path = repository / mutation.path

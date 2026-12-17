@@ -54,10 +54,14 @@ def test_synchronize_scope_records_pr_author_not_push_author(tmp_path, monkeypat
         "head_ref": template.head_ref, "head_sha": template.observed_head_sha,
         "base_ref": template.base_ref, "base_sha": template.observed_base_sha,
     }
+    # Since #2379 (9b2e2483d) scope binding asks whether the service is the
+    # pinned review issuer, so the stub carries the github-activity identity.
+    # Synchronize still binds through the legacy path for that issuer.
     registry = access_control._repo_review_state_from_event(
         AgentEvent(trigger="poller", channel_id="poller:github-activity",
                    extra={"items": [item]}),
-        SimpleNamespace(authority_profile="github"),
+        SimpleNamespace(canonical="poller:github-activity", authority_profile="github",
+                        github_activity=True),
     )
     assert registry is not None
     state = registry.resolve(template.canonical_repo, template.pr_number)
@@ -154,7 +158,7 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
         item.update(event_type=event_type, actor="jason-squashmerge",
                     author_is_trusted=True, pr_state="open")
     assert "pr_author" not in item
-    await agent.run_turn(AgentEvent(
+    event = AgentEvent(
         trigger="poller", channel_id=authority.canonical, source="poller",
         service_principal=authority.canonical, service_authority=authority,
         content="Review PR 35", extra={"poller_name": "github-activity", "items": [item]},
@@ -163,7 +167,16 @@ async def test_dependabot_checks_completed_pre_turn_checkout(tmp_path, monkeypat
             bridge_instance="poller", sensitivity="internal", source_kind="service",
             authorized_principals=frozenset({authority.canonical}),
             integrity="trusted", integrity_effect="active_ingest")),
-    ), turn_id="dependabot-checks", saga_session_id="dependabot-session")
+    )
+    if event_type == "issue_comment":
+        # Since #2379 (9b2e2483d) github-activity, the pinned review issuer,
+        # binds PR feedback only through a verified review binding the server
+        # attaches at ingress, never from payload fields: neither the rewritten
+        # author nor the requesting actor mints a scope, so this unbound comment
+        # gets no scoped grant and no pre-model checkout.
+        assert access_control._repo_review_state_from_event(event, authority, selected.policy) is None
+        return
+    await agent.run_turn(event, turn_id="dependabot-checks", saga_session_id="dependabot-session")
     results = [message for request in model.requests for message in request
                if isinstance(message, ToolMessage) and message.tool_call_id == "first-metadata"]
     assert len(results) == 1 and results[0].status != "error", results

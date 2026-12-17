@@ -280,9 +280,13 @@ async def test_finalize_reaches_gate_with_worker_output(checkout, tmp_path, monk
         _deny_open(monkeypatch, target)
     else:
         monkeypatch.setattr(orch, "_GATE_SNAPSHOT_FILE_BYTES", 4)
+    from test_worklink_gate_byproducts import _REPOSITORY, _holding_claims
+
     monkeypatch.setattr(orch, "_with_outside_checkout_detection", lambda result, **kw: result)
     monkeypatch.setattr(orch, "_git_push", Mock())
-    monkeypatch.setattr(orch, "_open_pr", lambda *a, **kw: "https://example.test/pr/2223")
+    # The #2379 publication fence binds the PR to the repository the attempt
+    # pushed to and records the attempt's exact tracker reservation.
+    monkeypatch.setattr(orch, "_open_pr", lambda *a, **kw: f"{_REPOSITORY}/pull/2223")
     monkeypatch.setattr(orch, "_comment_evidence", lambda *a, **kw: None)
     monkeypatch.setattr(orch, "_cleanup_checkout_after_transition", lambda *a, **kw: None)
     gate = "printf ran > gate-ran"
@@ -299,20 +303,22 @@ async def test_finalize_reaches_gate_with_worker_output(checkout, tmp_path, monk
     class Release:
         label_transition_applied = False
         retain_for_recovery = False
+        confirmed = False  # Reported like _TerminalClaimRelease (#2379).
 
         def __call__(self):
+            self.confirmed = True
             return True
 
     result = await orch.WorklinkRunner(home=home, repo=checkout)._finalize(
         issue=orch.IssueContext(2223, "title", "body", set()),
-        claims=SimpleNamespace(transition_issue=Mock()),
+        claims=_holding_claims(home, 2223, monkeypatch),
         claim_record=ClaimRecord(2223, 1, "agent", started),
         attempt=1, config=WorklinkConfig(),
         backend=SimpleNamespace(name="feature_factory", interpret=interpret, capabilities=backend.capabilities),
         compute=None, compute_result=ComputeResult(0, "", ""), order=None,
         lease=CheckoutLease(2223, 1, checkout, checkout, "main", "main"),
         spec=WorkSpec(
-            issue_id=2223, attempt=1, repo_url="repo", base_ref="main", branch="main",
+            issue_id=2223, attempt=1, repo_url=f"{_REPOSITORY}.git", base_ref="main", branch="main",
             prompt="", rules=None, test_command=gate, backend="feature_factory", timeout_s=30,
             local_checkout=checkout, execution=backend.capabilities().execution,
         ),

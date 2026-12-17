@@ -45,6 +45,18 @@ def own_conflict_pr_author(author: object, self_login: str) -> bool:
     )
 
 
+# Owner ruling 7 (#2379): a same-repository PR the configured factory
+# publishing identity opened stays eligible for exact-head, review-only
+# mergeability triage, so Worklink can keep it current. CI-failure and review
+# remediation still require the bot's own PR.
+PUBLISHER_TRIAGE_EVENT_TYPES = frozenset({"pr_mergeability_rebase", "pr_mergeability_conflicting"})
+
+
+def publisher_triage_author(author: object, self_login: str, event_type: object) -> bool:
+    """Admit the configured publishing identity only for mergeability triage."""
+    return event_type in PUBLISHER_TRIAGE_EVENT_TYPES and own_conflict_pr_author(author, self_login)
+
+
 def same_github_repo(a: object, b: object) -> bool:
     """Compare complete GitHub owner/repo slugs, case-insensitively."""
     return (isinstance(a, str) and isinstance(b, str)
@@ -255,6 +267,8 @@ __all__ = [
     "credential_fingerprint",
     "fetch_github_login",
     "own_conflict_pr_author",
+    "PUBLISHER_TRIAGE_EVENT_TYPES",
+    "publisher_triage_author",
     "verified_identity",
     "verify_github_identity",
 ]

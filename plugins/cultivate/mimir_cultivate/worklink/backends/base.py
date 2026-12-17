@@ -12,8 +12,11 @@ import asyncio
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 from ..execution_policy import ExecutionPolicy
+
+if TYPE_CHECKING:
+    from ..checkout import ExactPRCheckout, PREvidenceProjection
 
 
 class SessionTransportLostError(RuntimeError):
@@ -121,6 +124,8 @@ class WorkSpec:
     session_request: SessionRequest | None = None
     execution: ExecutionPolicy = field(default_factory=ExecutionPolicy)
     builder_lease_credit: bool = False
+    pr_remediation_checkout: ExactPRCheckout | None = field(default=None, repr=False)
+    pr_remediation_projection: PREvidenceProjection | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

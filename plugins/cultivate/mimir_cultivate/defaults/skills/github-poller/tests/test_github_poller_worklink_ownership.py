@@ -71,18 +71,21 @@ def test_active_worklink_run_does_not_fence_review_conversation(tmp_path, monkey
 
 
 @pytest.mark.parametrize("previously_debounced", [False, True])
-def test_changes_requested_dispatches_on_first_poll_after_worklink_handoff(
+def test_pr_remediation_changes_requested_can_triage_while_worklink_owns_pr(
     tmp_path, monkeypatch, capsys, previously_debounced,
 ):
     from mimir_cultivate.worklink.pr_ownership import record_review_handoff
 
     monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "bot")
     run = _own_pr(tmp_path)
     head, base = "a" * 40, "b" * 40
     url = "https://github.com/owner/repo/pull/7"
     pr = {
         "number": 7, "html_url": url, "title": "A Worklink fix",
-        "user": {"login": "bot"}, "head": {"sha": head}, "base": {"ref": "main"},
+        "user": {"login": "bot"}, "head": {"sha": head, "ref": "worklink/2252",
+                                         "repo": {"full_name": "owner/repo"}},
+        "base": {"ref": "main"},
     }
     reviews = [{
         "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
@@ -104,9 +107,12 @@ def test_changes_requested_dispatches_on_first_poll_after_worklink_handoff(
     if previously_debounced:
         prior["7"] = {"head_sha": head, "base_sha": base, "attempts": 1, "last_reminded_at": now.isoformat()}
     count, cursor = poller._check_own_changes_requested("owner/repo", "token", "bot", prior, now=now)
-    assert count == 0 and cursor == prior
-    if not previously_debounced:
-        assert json.loads(capsys.readouterr().out)["signal"] == "pr_remediation_worklink_owned"
+    if previously_debounced:
+        assert count == 0 and cursor == prior
+    else:
+        assert count == 1
+        event = json.loads(capsys.readouterr().out)
+        assert event["event_type"] == "pr_changes_requested_stale" and event["pr_remediation_review"]
 
     handoff = now + timedelta(seconds=1)
     record_review_handoff(tmp_path, url, head, handoff.isoformat())

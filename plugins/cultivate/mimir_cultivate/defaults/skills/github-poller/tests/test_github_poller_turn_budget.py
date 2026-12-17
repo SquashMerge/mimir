@@ -153,19 +153,15 @@ def test_rendered_turn_budget(emitted_item, monkeypatch):
         assert "Approve only with complete, passing CI evidence on the exact reviewed head" in prompt
         assert "including at least one check" in prompt
         assert "Pending, absent or unavailable CI cannot establish that this commit passed" in prompt
-    elif event_type in {"pr_changes_requested_stale", "pr_ci_failure"}:
-        assert "start with `repo_checkout`, then `repo_merge` the verified base" in prompt
-        assert "Fix failures your changes caused; rerun focused tests" in prompt
-        assert "Use `repo_push` only after scoped tests pass" in prompt
-        assert "Hold only with evidence: unrelated (same failure on unmodified base SHA)" in prompt
-        assert "infrastructure (runner/env evidence), or requirement conflict (decision needed)" in prompt
-        assert "any failed configured suite blocks publication (observed counts and nonempty `failed_tests`)" in prompt
-        assert "`test_suite_unavailable` is the only gap, publish if configured runs passed and guards hold" in prompt
-        assert "Post `publication_comment` via `pr_comment` (head, local passes, CI-only lanes)" in prompt
-        assert "wait for green on the new head before marking ready or re-requesting review" in prompt
-        assert "use `pr_edit_body` only with `pr.edit` authority" in prompt
-    elif event_type == "pr_mergeability_conflicting":
-        assert "every configured leg of the default suite must pass at the conflict-resolution commit" in prompt
+    elif event_type in {"pr_changes_requested_stale", "pr_ci_failure",
+                        "pr_mergeability_rebase", "pr_mergeability_conflicting"}:
+        # Since #2379 every remediation event renders exact-head, review-only
+        # triage; Worklink owns the repair, the base merge and publication.
+        assert "This is exact-head, review-only triage" in prompt
+        assert "Leave remediation and publication to Worklink" in prompt
+        assert "then `repo_merge` the verified base" not in prompt
+        assert "Use `repo_push` only after scoped tests pass" not in prompt
+        assert "post a PR comment listing every conflicted path" not in prompt
     if os.environ.get("MIMIR_MEASURE_GITHUB_PROMPTS") == "1":
         import tiktoken
 

@@ -336,7 +336,8 @@ def test_lease_rebind_unsafe_work_stays_refused(tmp_path, monkeypatch, boundary,
     "interrupted_merge_observed_base", "merge_target",
 ])
 def test_lease_rebind_guard_mutation_is_killed(tmp_path, monkeypatch, guard):
-    function = ("acquire_pr_checkout_lease" if guard.startswith("prefix")
+    # The prefix guard lives in the body behind the #2379 legacy-admission fence.
+    function = ("_acquire_pr_checkout_lease_locked" if guard.startswith("prefix")
                 else "interrupted_pr_checkout" if guard == "merge_target"
                 else "_rebind_foreign_candidate")
     original = getattr(repository, function)

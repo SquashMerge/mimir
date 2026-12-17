@@ -938,10 +938,19 @@ def test_large_factory_control_projection_measured_through_executor(
 def test_provider_autonomy_respects_claim_cap(tmp_path: Path, active: int, allowed: bool) -> None:
     (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 2\n")
 
+    # Since #2379 (5c1bc0122) the cap charges identified local issue locks,
+    # less epic locks and recorded CI waiters, plus protected PR slots. An epic
+    # lock is held alongside the leaves and must not count toward the cap.
+    epic = 99
+
     class Claims:
-        def active_worklink_lock_count(self, *, exclude_label: str) -> int:
-            assert exclude_label == "worklink:epic"
-            return active
+        def _active_worklink_lock_ids(self, *, require_identity: bool) -> set[int]:
+            assert require_identity
+            return {*range(1, active + 1), epic}
+
+        def _list_issue_ids(self, label: str) -> list[int]:
+            assert label == "worklink:epic"
+            return [epic]
 
     check = autonomy.check_concurrency(tmp_path, claims=Claims())
     assert (check.active, check.cap, check.allowed) == (active, 2, allowed)

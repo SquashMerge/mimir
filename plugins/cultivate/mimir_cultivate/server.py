@@ -18,39 +18,46 @@ from . import install_identity
 log = logging.getLogger(__name__)
 
 
+def controller_identity_now() -> dict[str, Any] | None:
+    """The controller identity the server records, derived the same way in a child.
+
+    The ready-queue poller's detached ``worklink pr-drain`` cannot read the
+    server's ``app`` mapping, so it derives the identical value directly.
+    """
+    marker = Path(sys.prefix) / "controller-source-commit"
+    if (Path(sys.prefix) / install_identity.CONTROLLER_MARKER).exists():
+        try:
+            return install_identity.controller_identity()
+        except install_identity.InstallIdentityError:
+            return None
+    if os.environ.get("MIMIR_INSTALL_MODE") == "pypi":
+        return None
+    if marker.exists():
+        try:
+            commit = marker.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            return None
+        return {"mode": "source", "source_commit": commit} if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+    # Legacy source/workspace deployments predate the venv marker.
+    # Never use this fallback when the image declares wheel-pair mode.
+    repo = os.environ.get("WORKLINK_REPO", "").strip()
+    if not repo:
+        return None
+    try:
+        result = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                                capture_output=True, text=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    commit = result.stdout.strip()
+    return {"mode": "source", "source_commit": commit} if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
+
 async def capture_controller_source_commit(app: Any) -> None:
     if "worklink_controller_identity" in app:
         return
     identity = None
     if app.get("check_worker_executor_health"):
-        marker = Path(sys.prefix) / "controller-source-commit"
-        if (Path(sys.prefix) / install_identity.CONTROLLER_MARKER).exists():
-            try:
-                identity = await asyncio.to_thread(install_identity.controller_identity)
-            except install_identity.InstallIdentityError:
-                pass
-        elif os.environ.get("MIMIR_INSTALL_MODE") != "pypi" and marker.exists():
-            try:
-                commit = marker.read_text(encoding="ascii").strip()
-                if re.fullmatch(r"[0-9a-f]{40}", commit):
-                    identity = {"mode": "source", "source_commit": commit}
-            except (OSError, UnicodeError):
-                pass
-        elif os.environ.get("MIMIR_INSTALL_MODE") != "pypi":
-            # Legacy source/workspace deployments predate the venv marker.
-            # Never use this fallback when the image declares wheel-pair mode.
-            repo = os.environ.get("WORKLINK_REPO", "").strip()
-            if repo:
-                try:
-                    result = await asyncio.to_thread(
-                        subprocess.run, ["git", "-C", repo, "rev-parse", "HEAD"],
-                        capture_output=True, text=True, check=True, timeout=5,
-                    )
-                    commit = result.stdout.strip()
-                    if re.fullmatch(r"[0-9a-f]{40}", commit):
-                        identity = {"mode": "source", "source_commit": commit}
-                except (OSError, subprocess.SubprocessError):
-                    pass
+        identity = await asyncio.to_thread(controller_identity_now)
     app["worklink_controller_identity"] = identity
     app["worklink_controller_source_commit"] = identity.get("source_commit") if identity else None
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -66,6 +67,9 @@ from mimir_cultivate.worklink.dispatch_failures import (
     record_failure,
 )
 from mimir_cultivate.worklink.detached_dispatch import launch_detached_worklink
+from mimir_cultivate.worklink.pr_ownership import (
+    PRControlError, register_issue_waiter, retire_unspawned_issue_waiter,
+)
 from mimir_cultivate.worklink.run_state import local_phase_lock_ids
 
 
@@ -376,6 +380,19 @@ def _configured_cap(home: Path) -> int:
     return WorklinkDefaults.max_concurrent
 
 
+class _UnspawnedLeaf(OSError):
+    """Popen definitively refused to start the executable."""
+
+
+def _start_detached_child(*args, **kwargs):
+    try:
+        return subprocess.Popen(*args, **kwargs)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENOEXEC, errno.EAGAIN, errno.ENOMEM}:
+            raise _UnspawnedLeaf(str(exc)) from exc
+        raise
+
+
 def _dispatch(
     *,
     item: DispatchItem,
@@ -388,7 +405,10 @@ def _dispatch(
     factory_cap: int,
 ) -> bool:
     log_path = state_dir / f"{item.command}-{item.issue_id}.log"
+    detach_token = None
     try:
+        if item.mode == "leaf":
+            detach_token = register_issue_waiter(home, item.issue_id, track_detach=True)
         launch_detached_worklink(
             command=item.command,
             issue_id=item.issue_id,
@@ -397,9 +417,14 @@ def _dispatch(
             state_dir=state_dir,
             run_bin=run_bin,
             env_overrides={"STATE_DIR": str(state_dir)},
-            popen=subprocess.Popen,
+            popen=_start_detached_child,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, PRControlError, subprocess.SubprocessError) as exc:
+        if detach_token is not None and isinstance(exc, _UnspawnedLeaf):
+            try:
+                retire_unspawned_issue_waiter(home, item.issue_id, detach_token)
+            except (OSError, PRControlError) as cleanup_error:
+                print(f"Unable to retire unspawned Worklink waiter: {cleanup_error}", file=sys.stderr)
         record_failure(
             state_dir,
             issue_id=item.issue_id,
@@ -428,6 +453,30 @@ def _dispatch(
             "factory_cap": factory_cap,
         }
     )
+    return True
+
+
+def _kick_pr_drain(home: Path, repo: str, state_dir: Path) -> bool:
+    """Kick one detached PR remediation drain while the protected ledger holds work.
+
+    The drain arms only through the shared arbiter and cap, observes parked CI
+    without a slot, and recovers dead owners; overlapping kicks are harmless.
+    """
+    from mimir_cultivate.worklink.pr_publish import drain_needed
+
+    if not repo or not drain_needed(home):
+        return False
+    run_bin = shlex.split(os.environ.get("WORKLINK_RUN_BIN") or "mimir")
+    try:
+        launch_detached_worklink(
+            command="pr-drain", issue_id=0, home=home, repo=repo, state_dir=state_dir, run_bin=run_bin,
+            argv=[*run_bin, "worklink", "pr-drain", "--home", str(home), "--repo", str(repo)],
+            env_overrides={"STATE_DIR": str(state_dir)}, popen=_start_detached_child, log_name="pr-drain.log",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _emit({"signal": "worklink_pr_drain_failed", "reason": str(exc)})
+        return False
+    _emit({"signal": "worklink_pr_drain_kicked"})
     return True
 
 
@@ -749,6 +798,7 @@ def main() -> int:
             }
         )
         return 0
+    _kick_pr_drain(home, repo, state_dir)
     active_lock_ids = _active_lock_issue_ids(home)
     ready_result = (
         None

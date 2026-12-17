@@ -214,7 +214,6 @@ async def test_worklink_runner_filters_retry_environment_after_order_merge(tmp_p
     from mimir_cultivate.worklink.backends.opencode import OpenCodeBackend
     from mimir_cultivate.worklink.backends.base import WorkOrder
     from mimir_cultivate.worklink.checkout import CheckoutLease
-    from mimir_cultivate.worklink.claims import ClaimRecord, ClaimResult
     from mimir_cultivate.worklink.compute import ComputeResult, LaunchHandle, WorkSpec
 
     for name, value in _OTLP_CARRIERS.items():
@@ -279,7 +278,8 @@ async def test_worklink_runner_filters_retry_environment_after_order_merge(tmp_p
         def select_compute(self, **kwargs):
             return compute
 
-    issue = json.dumps({"id": 845, "title": "Build", "description": "", "labels": []})
+    # Chainlink's issue JSON carries its comments; admission re-reads the posted claim.
+    issue = json.dumps({"id": 845, "title": "Build", "description": "", "labels": [], "comments": []})
 
     def runner(args, **kwargs):
         if args[:3] == ["chainlink", "issue", "show"]:
@@ -293,15 +293,19 @@ async def test_worklink_runner_filters_retry_environment_after_order_merge(tmp_p
     ))
     monkeypatch.setattr(orch, "_persist_run_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(orch, "validate_leaf", lambda issue: None)
-    monkeypatch.setattr(orch.ChainlinkClaims, "claim_issue", lambda *args, **kwargs: ClaimResult(
-        True, ClaimRecord(845, 1, "test", datetime.now(UTC)),
-    ))
     monkeypatch.setattr(orch.ChainlinkClaims, "release_issue", lambda *args, **kwargs: True)
 
     async def finalize(self, **kwargs):
         return orch.WorklinkRunResult(845, 1, "failed")
 
     monkeypatch.setattr(orch.WorklinkRunner, "_finalize", finalize)
+    # Claim through the tracker: since #2379 ordinary admission binds the
+    # reservation to Chainlink's exact receipt before launch, so a stubbed
+    # claim_issue can never launch the builder this test observes.
+    from tests.test_worklink_orchestrator import TRACKER_LOCK_CLAIMANT, with_chainlink_tracker
+
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", TRACKER_LOCK_CLAIMANT)
+    runner = with_chainlink_tracker(runner)
     result = await orch.WorklinkRunner(home=tmp_path, repo=repo, runner=runner, registry=Registry()).run(
         845, backend_name="opencode", test_command="true",
     )

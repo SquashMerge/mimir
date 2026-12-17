@@ -35,6 +35,8 @@ class Poll:
         self.items = {}
         self.timeline = []
         self.checks = []
+        self.runs = []
+        self.jobs = {}
         self.collaborators = {"alice", "maintainer"}
         self.inventory()
         monkeypatch.setenv("MIMIR_HOME", str(self.home))
@@ -58,7 +60,7 @@ class Poll:
             "origin": f"https://github.com/{REPO}.git", "base_branch": "main", **settings,
         }]}))
 
-    def api(self, endpoint, token):
+    def api(self, endpoint, token, *, paginate=True):
         if "/pulls?state=open" in endpoint:
             return [self.pr]
         if endpoint.endswith("/pulls/42"):
@@ -76,7 +78,17 @@ class Poll:
         if "/check-runs?" in endpoint:
             return {"check_runs": self.checks, "total_count": len(self.checks)}
         if "/actions/runs?" in endpoint:
-            return {"workflow_runs": [], "total_count": 0}
+            return {"workflow_runs": self.runs, "total_count": len(self.runs)}
+        if "/actions/jobs/" in endpoint:
+            return self.jobs.get(endpoint)
+        for run in self.runs:
+            # Each run attempt's own record and job inventory.
+            path = f"repos/{REPO}/actions/runs/{run['id']}"
+            if endpoint in (path, f"{path}/attempts/1"):
+                return run
+            if endpoint == f"{path}/attempts/1/jobs?per_page=100":
+                jobs = [job for job in self.jobs.values() if job["run_id"] == run["id"]]
+                return {"jobs": jobs, "total_count": len(jobs)}
         if "/git/ref/heads/" in endpoint:
             return {"ref": "refs/heads/main", "object": {"sha": BASE, "type": "commit"}}
         if "/compare/" in endpoint:
@@ -93,7 +105,7 @@ class Poll:
         return (204 if login in self.collaborators else 404), None
 
     def feedback(self, kind, body, *, author="maintainer", state="COMMENTED", at=HANDOFF):
-        item = {"id": 19, "body": body, "user": {"login": author}, "created_at": at}
+        item = {"id": 19, "body": body, "user": {"login": author}, "created_at": at, "updated_at": at}
         if kind == "issue_comment":
             item.update(html_url=f"{PR_URL}#issuecomment-19",
                         issue_url=f"https://api.github.com/repos/{REPO}/issues/42")
@@ -105,12 +117,25 @@ class Poll:
         self.items[kind] = [item]
 
     def red(self, at=AFTER):
-        self.checks = [{"name": "tests", "id": 1, "completed_at": at,
-                        "status": "completed", "conclusion": "failure"}]
+        completed = {"status": "completed", "conclusion": "failure", "head_sha": HEAD}
+        self.checks = [dict(
+            completed, name="tests", id=1, completed_at=at,
+            details_url=f"https://github.com/{REPO}/actions/runs/2/job/3",
+            check_suite={"id": 4}, app={"slug": "github-actions", "id": 15368},
+        )]
+        self.runs = [dict(
+            completed, id=2, check_suite_id=4, workflow_id=5, run_number=1, run_attempt=1,
+            event="pull_request", head_branch="feature", repository={"full_name": REPO},
+        )]
+        self.jobs[f"repos/{REPO}/actions/jobs/3"] = dict(
+            completed, id=3, name="tests", completed_at=at, run_id=2, run_attempt=1,
+            run_url=f"https://api.github.com/repos/{REPO}/actions/runs/2",
+            check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/1",
+        )
 
     def assignment(self, *, actor="maintainer", target="bot", event="assigned", at=HANDOFF):
         self.pr["assignees"] = [{"login": "BOT"}]
-        self.timeline.append({"event": event, "assignee": {"login": target},
+        self.timeline.append({"id": len(self.timeline) + 1, "event": event, "assignee": {"login": target},
                               "actor": {"login": actor}, "created_at": at})
 
     def tick(self, monkeypatch):
@@ -141,12 +166,20 @@ def _skipped(events):
 @pytest.mark.parametrize("event", [
     "pr_ci_failure", "pr_mergeability_conflicting", "pr_mergeability_rebase", "pr_changes_requested_stale",
 ])
-@pytest.mark.parametrize("owner", ["none", "self", "assigned"])
-def test_only_owned_or_handed_prs_get_maintenance_turns(tick, monkeypatch, event, owner):
+@pytest.mark.parametrize("owner", ["none", "self", "assigned", "publisher"])
+def test_pr_remediation_framework_turns_require_same_repo_bot_author(tick, monkeypatch, event, owner):
     if owner == "self":
         tick.pr["user"]["login"] = "bot"
     elif owner == "assigned":
         tick.assignment()
+    elif owner == "publisher":
+        # Owner ruling 7 (#2379): Worklink's recorded publication under the
+        # configured publishing identity stays eligible for mergeability triage.
+        monkeypatch.setenv("MIMIR_FACTORY_PUBLISHING_IDENTITY", "alice")
+        evidence = tick.home / "state/worklink/evidence/100-1.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text(json.dumps({"pr_url": PR_URL, "branch": "feature", "head_sha": "c" * 40}))
+    triaged = owner == "self" or owner == "publisher" and event.startswith("pr_mergeability_")
     if event == "pr_ci_failure":
         tick.red()
     elif event == "pr_mergeability_conflicting":
@@ -156,12 +189,14 @@ def test_only_owned_or_handed_prs_get_maintenance_turns(tick, monkeypatch, event
     else:
         tick.feedback("pr_review", "", state="CHANGES_REQUESTED", at=AFTER)
     events = tick.tick(monkeypatch)
-    if owner == "none":
+    if not triaged:
         assert not _turns(events, event)
         assert _skipped(events)[event] == 1
     else:
-        [prompt] = _turns(events, event)
-        assert "push" in prompt
+        [emitted] = [item for item in events if item.get("event_type") == event and "prompt" in item]
+        assert emitted["pr_remediation_review"] is True
+        assert emitted["author"] == tick.pr["user"]["login"] and emitted["head_remote"] == "origin"
+        assert "exact-head, review-only triage" in emitted["prompt"]
         assert not _skipped(events)
 
 
@@ -173,9 +208,12 @@ def test_assignment_requires_current_bot_assignment_by_a_collaborator(tick, monk
         tick.assignment()
     if case == "removed":
         # Visit once while assigned, then revoke the assignment on the live PR.
+        tick.feedback("issue_comment", "Please fix app.py", at=AFTER)
         tick.red()
-        assert _turns(tick.tick(monkeypatch), "pr_ci_failure")
+        [feedback] = [item for item in tick.tick(monkeypatch) if item.get("event_type") == "issue_comment"]
+        assert feedback["pr_remediation_review"] is True
         tick.now = "2026-12-09T12:00:00Z"
+        tick.items = {}
         tick.red(FOLLOWUP)
         tick.pr["assignees"] = []
     elif case == "unassigned_event":
@@ -201,13 +239,16 @@ def test_assignment_requires_current_bot_assignment_by_a_collaborator(tick, monk
     ("pr_review", "CHANGES_REQUESTED"),
 ])
 @pytest.mark.parametrize("body", ["Fix app.py", "@BoT, please fix app.py"])
-def test_feedback_routes_based_on_an_explicit_handoff(tick, monkeypatch, kind, state, body):
+def test_pr_remediation_feedback_marks_only_direct_versioned_tag_hints(tick, monkeypatch, kind, state, body):
     tick.pr["created_at"] = SINCE  # Exercise a standalone conversation turn.
     tick.feedback(kind, body, state=state)
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, kind)
-    if body.startswith("@"):
-        assert "Use `repo_push` only after scoped tests pass" in prompt
+    if body.startswith("@") and kind != "pr_review":
+        assert "exact-head, review-only triage" in prompt
+        assert "repo_push" not in prompt
+        [emitted] = [item for item in events if item.get("event_type") == kind]
+        assert emitted["pr_remediation_review"] is True
         assert not _skipped(events)
     else:
         _assert_review_only(prompt)
@@ -269,7 +310,13 @@ def test_handoff_starts_at_request_and_mentions_survive_ticks(tick, monkeypatch,
     tick.now = "2026-12-09T12:00:00Z"
     tick.items = {}
     tick.red(FOLLOWUP)
-    assert _turns(tick.tick(monkeypatch), "pr_ci_failure")
+    tick.feedback("pr_review_comment", "Please fix app.py", at=FOLLOWUP)
+    events = tick.tick(monkeypatch)
+    assert not _turns(events, "pr_ci_failure")
+    [feedback] = [item for item in events if item.get("event_type") == "pr_review_comment"]
+    assert feedback["pr_remediation_review"] is True
+    if handoff == "mention":
+        assert poller._load_cursor()["pr_remediation_handoffs"][REPO]["42"]["login"] == "bot"
 
 
 def test_a_mention_for_another_bot_does_not_authorize_repairs(tick, monkeypatch):
@@ -310,7 +357,8 @@ def test_a_discussion_reply_on_an_assigned_pr_is_still_a_reply(tick, monkeypatch
     tick.assignment()
     tick.feedback("pr_review_comment", "What did you think of this approach?", at=AFTER)
     [prompt] = _turns(tick.tick(monkeypatch), "pr_review_comment")
-    _assert_review_only(prompt)
+    assert "exact-head, review-only triage" in prompt
+    assert "Acknowledgement or silence is enough for feedback that needs no change" in prompt
 
 
 def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_title(tick, monkeypatch):
@@ -321,9 +369,9 @@ def test_trusted_collaborator_can_take_on_outsider_pr_without_forwarding_its_tit
     tick.red()
     events = tick.tick(monkeypatch)
     [prompt] = _turns(events, "issue_comment")
-    assert "Use `repo_push` only after scoped tests pass" in prompt
+    assert "exact-head, review-only triage" in prompt
     assert tick.pr["title"] not in prompt
-    assert _turns(events, "pr_ci_failure")
+    assert not _turns(events, "pr_ci_failure")
     assert not _turns(events, "pr_opened")
 
 
@@ -371,6 +419,7 @@ def test_worklink_ownership_requires_exact_publication(tick, monkeypatch, mismat
     evidence = tick.home / "state/worklink/evidence/100-1.json"
     evidence.parent.mkdir(parents=True)
     evidence.write_text(json.dumps(publication))
+    assert poller._RemediationOwnership(REPO, "bot", "token", None).owns(tick.pr) is (mismatch is None)
     tick.red()
     events = tick.tick(monkeypatch)
-    assert bool(_turns(events, "pr_ci_failure")) is (mismatch is None)
+    assert not _turns(events, "pr_ci_failure")

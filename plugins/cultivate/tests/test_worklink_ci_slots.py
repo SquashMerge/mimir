@@ -14,17 +14,23 @@ import textwrap
 import pytest
 
 from mimir_cultivate.worklink.autonomy import check_concurrency
+from mimir_cultivate.worklink.ci_recovery import save_checkpoint
 from mimir_cultivate.worklink.claims import ChainlinkClaims, ClaimRecord
 from mimir_cultivate.worklink.control import worklink_status
+from mimir_cultivate.worklink.evidence import WorklinkEvidence
 from mimir_cultivate.worklink.run_state import (
     WorklinkRunState, ci_wait_states, load_run_state, local_phase_lock_ids,
     process_start_ticks, run_state_path, save_run_state,
 )
 
 
+LOCK_CLAIMANT = "tracker"
+
+
 class Tracker:
     def __init__(self):
         self.locks = {}
+        self.acquisitions = 0
         self.labels = {}
         self.comments = {}
         self.calls = []
@@ -43,7 +49,10 @@ class Tracker:
             if issue in self.locks:
                 output = "already hold"
             else:
-                self.locks[issue] = {"issue_id": issue}
+                # Chainlink names each lock's claimant and acquisition time.
+                self.acquisitions += 1
+                self.locks[issue] = {"issue_id": issue, "agent_id": LOCK_CLAIMANT,
+                                     "claimed_at": f"2026-01-01T00:00:00.{self.acquisitions:06d}+00:00"}
         elif command == ["locks", "release"]:
             self.locks.pop(int(args[3]), None)
         elif command == ["locks", "steal"]:
@@ -69,7 +78,8 @@ class Tracker:
 
 
 @pytest.fixture
-def slots(tmp_path):
+def slots(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIMIR_WORKLINK_AGENT_ID", LOCK_CLAIMANT)
     (tmp_path / "worklink.yaml").write_text("defaults:\n  max_concurrent: 1\n")
     tracker = Tracker()
     now = datetime.now(UTC)
@@ -92,9 +102,24 @@ def waiting(home: Path, claims: ChainlinkClaims, issue: int = 10, phase="ci_wait
     return claim, state
 
 
+def park(home: Path, claims: ChainlinkClaims, claim: ClaimRecord, state: WorklinkRunState) -> None:
+    """Park hosted CI as the producer does, binding the exact live reservation."""
+    evidence = WorklinkEvidence(
+        issue=state.issue_id, attempt=state.attempt, backend=state.backend, branch=state.branch,
+        base_ref=state.base_ref, checkout=state.checkout, started_at=state.started_at,
+        finished_at=state.started_at, files_changed=["fix.py"], diff_stat="1 file", commands=[],
+        tests=None, pr_url=f"https://github.com/acme/widget/pull/{state.issue_id}", status="ci_waiting",
+        builder_complete=True, gate_mode="ci", head_sha="a" * 40,
+    )
+    save_checkpoint(home, state, claim, evidence, protect_bound_leaf=True, claims=claims)
+
+
 def test_ci_wait_slot_allows_second_claim_and_keeps_exclusivity(tmp_path, slots):
     claims, tracker = slots
     claim, state = waiting(tmp_path, claims)
+    # A run-state phase alone is not authority to free the slot (#2379).
+    assert check_concurrency(tmp_path, claims=claims).active == 1
+    park(tmp_path, claims, claim, state)
     before = dict(tracker.locks)
     assert check_concurrency(tmp_path, claims=claims).active == 0
     assert claims.active_worklink_lock_count() == 0
@@ -154,6 +179,7 @@ def test_ci_wait_slot_status(tmp_path, slots, phase, classification):
 def test_crashed_ci_wait_slot_retains_claim_and_ttl_recovery(tmp_path, slots):
     claims, tracker = slots
     claim, state = waiting(tmp_path, claims)
+    park(tmp_path, claims, claim, state)
     save_run_state(tmp_path, replace(state, handle_identifier="999999999"))
     recovered = ChainlinkClaims(
         agent_id="reaper", home_path=tmp_path, runner=tracker,

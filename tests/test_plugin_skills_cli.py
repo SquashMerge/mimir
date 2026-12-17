@@ -197,10 +197,12 @@ def _assert_previous_release_inventory(root: Path) -> dict[str, bytes]:
 
 def test_github_poller_skill_states_review_only_rule():
     text = (_PRE_OPTIONAL_ROOT / "github-poller/SKILL.md").read_text()
-    rule = " ".join(text.split("## Review-only turns on others' PRs", 1)[1]
-                    .split("## Start PR remediation", 1)[0].split())
-    assert "PR you do not own" in rule
-    assert "review-only scope has no `repo.commit` grant" in rule
+    # Since #2379 review and triage cover every PR, including the bot's own:
+    # Worklink, not the turn, remediates and publishes.
+    rule = " ".join(text.split("## Review and triage", 1)[1]
+                    .split("## Exact-head handoffs", 1)[0].split())
+    assert "including its own, without changing the checkout or publishing code" in rule
+    assert "exact-head triage scope has no write, commit, push or PR metadata edit grant" in rule
     assert "read, test and comment" in rule
     assert "never edit, write or commit files in the checkout lease" in rule
     assert "`edit_file`, `write_file`" in rule

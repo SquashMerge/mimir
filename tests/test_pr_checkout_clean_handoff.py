@@ -396,10 +396,11 @@ def test_clean_retained_final_liveness_guard_mutant_is_killed(tmp_path, monkeypa
 def test_clean_retained_selection_guard_mutant_is_killed(
     tmp_path, monkeypatch, before, after, variant,
 ):
-    original = repository.acquire_pr_checkout_lease
+    # The selection guards live in the body behind the #2379 legacy-admission fence.
+    original = repository._acquire_pr_checkout_lease_locked
     source = inspect.getsource(original)
     assert before in source
-    monkeypatch.setattr(repository, "acquire_pr_checkout_lease", original)
+    monkeypatch.setattr(repository, "_acquire_pr_checkout_lease_locked", original)
     exec("from __future__ import annotations\n" + source.replace(before, after, 1),
          vars(repository))
     with pytest.raises((AssertionError, pytest.fail.Exception)):

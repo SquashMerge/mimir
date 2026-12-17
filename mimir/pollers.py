@@ -94,7 +94,7 @@ import urllib.request
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from .background_io import run_in_pool
-from .github_identity import same_github_pr_url, same_github_repo, same_github_url
+from .github_identity import publisher_triage_author, same_github_pr_url, same_github_repo, same_github_url
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -625,6 +625,123 @@ _github_author_trust_cause: contextvars.ContextVar[str | None] = (
 _github_author_diagnostic_sink: contextvars.ContextVar[Any] = (
     contextvars.ContextVar("github_author_diagnostic_sink", default=None)
 )
+
+GITHUB_PR_FEEDBACK_TYPES = frozenset({"issue_comment", "pr_review_comment", "pr_review"})
+
+
+@dataclass(frozen=True)
+class GithubPRHead:
+    repo: str
+    number: int
+    pr_author: str
+    head_repo: str
+    head_ref: str
+    head_sha: str
+
+
+@dataclass(frozen=True)
+class GithubPRHeadSample:
+    started_at: float
+    finished_at: float
+    head: GithubPRHead
+
+
+@dataclass(frozen=True)
+class GithubPRHandoff:
+    kind: str
+    provider_event_id: int
+    effective_at: float
+    version_digest: str
+    actor: str
+    recipient: str
+    before: GithubPRHeadSample
+    after: GithubPRHeadSample
+    expires_at: float
+
+    @property
+    def head(self) -> GithubPRHead:
+        return self.after.head
+
+
+@dataclass(frozen=True)
+class GithubCIFailureJob:
+    """Provider-bound identity and ordering of a failing Actions job."""
+
+    app_id: int
+    workflow_id: int
+    event: str
+    branch: str
+    name: str
+    run_number: int
+    run_id: int
+    attempt: int
+    check_id: int
+    job_id: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class GithubPRReviewBinding:
+    """Live server carrier, never constructed from poller JSON or a replay."""
+
+    event_type: str
+    head: GithubPRHead
+    base_ref: str
+    base_sha: str
+    recipient: str
+    actor: str
+    home: str
+    handoff: GithubPRHandoff | None = None
+    feedback_id: int | None = None
+    feedback_version: str | None = None
+    feedback_at: float | None = None
+    feedback_state: str | None = None
+    feedback_url: str | None = None
+    derived_version: str | None = None
+    candidate_id: str | None = None
+    delivery_id: str | None = None
+    expires_at: int | None = None
+    ordinary_author: bool = False
+    discovery_complete: bool = False
+    source_proof: str | None = None
+    ci_jobs: tuple[GithubCIFailureJob, ...] = ()
+    source_stale: bool = False
+
+
+def github_pr_review_issuer(service: ServicePrincipal | None) -> bool:
+    return bool(
+        service is not None
+        and service.canonical == "poller:github-activity"
+        and service.authority_profile == "github"
+        and service.github_activity
+    )
+
+
+def github_pr_review_candidate(item: dict) -> bool:
+    kind = item.get("event_type")
+    return (
+        isinstance(kind, str)
+        and (kind in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES or kind in GITHUB_PR_FEEDBACK_TYPES)
+    )
+
+
+def github_feedback_locator(item: dict) -> tuple[str, int] | None:
+    """Parse a provider locator, not the PR identity or an authorization decision."""
+    url = item.get("url")
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    match = re.fullmatch(
+        r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/([1-9][0-9]{0,18})/?",
+        parsed.path,
+    )
+    if parsed.scheme == "https" and parsed.netloc in {"github.com", "www.github.com"} and match:
+        return match[1].lower(), int(match[2])
+    return None
+
 GITHUB_AUTHOR_FAILURE_CLASSES = frozenset({
     "budget", "timeout", "transport", "malformed_payload", "unexpected_status",
 })
@@ -664,6 +781,7 @@ def _github_api_attestation(
     token: str,
     *,
     timeout: float = 10.0,
+    body: dict | None = None,
 ) -> tuple[int, Any] | None:
     """Read one GitHub API endpoint from the server process, failing closed."""
     _github_attestation_failure.set(None)
@@ -681,8 +799,11 @@ def _github_api_attestation(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         f"https://api.github.com/{endpoint.lstrip('/')}", headers=headers,
+        data=json.dumps(body).encode() if body is not None else None,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
@@ -822,7 +943,10 @@ def _github_content_author(
     if not isinstance(event_type, str) or not isinstance(url, str):
         return None
     parts = repo.split("/")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
     path = [urllib.parse.unquote(value) for value in parsed.path.split("/") if value]
     if len(parts) != 2 or parsed.hostname not in {"github.com", "www.github.com"}:
         return None
@@ -930,7 +1054,11 @@ def _github_framework_trigger_is_trusted(
     token: str,
     self_login: str,
 ) -> bool | None:
-    """Attest live remediation input; None means defer, never untrusted delivery."""
+    """Attest live remediation input; None means defer, never untrusted delivery.
+
+    The live author must be the bot itself or, for mergeability triage only,
+    the configured factory publishing identity (owner ruling 7, #2379).
+    """
     if (
         not isinstance(repo, str)
         or not isinstance(extras, dict)
@@ -995,13 +1123,15 @@ def _github_framework_trigger_is_trusted(
     head = pull_request.get("head")
     base = pull_request.get("base")
     head_repo = head.get("repo") if isinstance(head, dict) else None
+    login = user.get("login") if isinstance(user, dict) else None
     identity_matches = bool(
         pull_request.get("state") == "open"
         and type(pull_request.get("number")) is int
         and pull_request["number"] == number
-        and isinstance(user, dict)
-        and user.get("login") == self_login
-        and extras.get("author") == self_login
+        and isinstance(login, str)
+        and (login == self_login
+             or publisher_triage_author(login, self_login, extras["event_type"]))
+        and extras.get("author") == login
         and isinstance(head, dict)
         and isinstance(head_repo, dict)
         and same_github_repo(head_repo.get("full_name"), repo)
@@ -3011,9 +3141,16 @@ async def run_poller(
         return await enqueue(event, relevance_check=relevance_check)
 
     async def enqueue_recovered(event: AgentEvent) -> bool:
+        items = event.extra.get("items")
+        if (poller.name == "github-activity" and github_pr_review_issuer(poller.resolved_authority())
+                and isinstance(items, list)
+                and any(isinstance(item, dict) and item.get("pr_remediation_review") is True
+                        for item in items)):
+            # A legacy stash can contain a candidate ID, but never its live
+            # authority. The protected pending record owns retries.
+            return True
         accepted = await enqueue_for_delivery(event)
         if accepted:
-            items = event.extra.get("items") if isinstance(event.extra, dict) else None
             if isinstance(items, list):
                 for item in items:
                     if isinstance(item, dict):
@@ -3179,6 +3316,13 @@ async def run_poller(
     env = filter_otlp_env(env)
 
     github_fire = _GithubFireAttestation()
+    authority = poller.resolved_authority()
+    pr_review_backend = None
+    if (poller.name == "github-activity" and poller.trust_source == "github"
+            and github_pr_review_issuer(authority)):
+        # Discovery stamped this authority from the selected Cultivate
+        # manifest. Scheduler callbacks need not have a turn policy installed.
+        from mimir_cultivate import forge as pr_review_backend
 
     # Framework recovery of prior lost/failed turns. Before this cycle's
     # subprocess poll, reconcile in-flight events against turn outcomes.
@@ -3253,6 +3397,13 @@ async def run_poller(
                 missing=missing,
             )
             return 0
+
+    if pr_review_backend is not None:
+        await run_in_pool(
+            _ATTESTATION_POOL, _github_attest_in_fire, github_fire,
+            pr_review_backend.sample_remediation_pr_heads, Path(env["MIMIR_HOME"]),
+            env.get("GITHUB_REPOS", ""), env.get("GITHUB_TOKEN", ""),
+        )
 
     delivery_barriers_accepted: set[str] = set()
 
@@ -3856,6 +4007,33 @@ async def run_poller(
                       "batch_context": context, "context_omitted": context_omitted,
                       "prompt_omitted": prompt_omitted})
 
+    if pr_review_backend is not None:
+        try:
+            pending, notices = await asyncio.to_thread(
+                pr_review_backend.pending_remediation_deliveries, Path(env["MIMIR_HOME"]),
+            )
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+        else:
+            for source, hints in pending:
+                items.append({
+                    "prompt": "Revalidate pending PR triage.", "extras": hints,
+                    "context_key": f"pr-remediation-retry:{source}", "batch_context": None,
+                    "context_omitted": 0, "prompt_omitted": 0, "remediation_retry": source,
+                })
+            for source, notice in notices:
+                try:
+                    await asyncio.to_thread(
+                        get_logger().log_durable_sync, "pr_remediation_delivery_gave_up",
+                        poller=poller.name, operator_visible=True, **notice,
+                    )
+                    await asyncio.to_thread(
+                        pr_review_backend.acknowledge_remediation_notice,
+                        Path(env["MIMIR_HOME"]), source, notice["delivery"],
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+
     # Phase 2: first-arrival-ordered context groups, each chunked into
     # batches of up to ``poller.batch_size``. The original context is the
     # key: distinct instructions must not merge just because redaction or
@@ -3896,7 +4074,6 @@ async def run_poller(
     event_count = 0
     rejected_count = 0
     # One immutable principal serves every batch of this fire.
-    authority = poller.resolved_authority()
     service_principal = f"service:{authority.canonical}"
     tracker_budget = _TrackerAttestationBudget(
         TRACKER_ATTESTATIONS_PER_FIRE, TRACKER_ATTESTATION_SECONDS_PER_FIRE,
@@ -3972,8 +4149,23 @@ async def run_poller(
         channel_id = poller.channel_id()
         item_labels = InformationFlowLabels()
         attestation_deferred = False
+        review_bindings: list[GithubPRReviewBinding] = []
+        review_presentations: list[str] = []
+        review_refused = False
+        remediation_batch = False
+        protected_delivery = False
+        duplicate_delivery = False
+        complete_discovery = False
+        remediation_receipt = None
+        retry_source = batch[0].get("remediation_retry") if len(batch) == 1 else None
         for item in batch:
             item_extras = item["extras"]
+            for claim in (
+                "verified_handoff", "pr_handoff", "pr_review_binding", "pr_control_home",
+                "pr_review_intent", "pinned_review", "repo_pr_action_scope", "candidate_id",
+            ):
+                item_extras.pop(claim, None)
+            author = None
             trusted = poller.trust_source == "trusted_system"
             if poller.trust_source == "tracker":
                 trusted = item_extras.get("tracker_attested") is True
@@ -3984,7 +4176,8 @@ async def run_poller(
                 if event_type in _GITHUB_FRAMEWORK_TRIGGER_EVENT_TYPES:
                     # These contain repository facts computed by the poller, not
                     # third-party prose. Trust still requires a matching live,
-                    # agent-owned PR; active ingest remains recorded below.
+                    # agent-owned (or, for mergeability, factory-published) PR;
+                    # active ingest remains recorded below.
                     trusted = await run_in_pool(
                         _ATTESTATION_POOL,
                         attest_in_fire,
@@ -4040,6 +4233,80 @@ async def run_poller(
                     # actor and verdict consumed by PR scope authorization.
                     item_extras["actor"] = author
                     item_extras["author_is_trusted"] = trusted is True
+                recipient = env.get("MIMIR_GITHUB_SELF_LOGIN", "").strip()
+                if pr_review_backend is not None and github_pr_review_candidate(item_extras):
+                    remediation_batch = True
+                    verified = None
+                    if trusted is True:
+                        try:
+                            verified = await run_in_pool(
+                                _ATTESTATION_POOL, attest_in_fire,
+                                pr_review_backend.bind_remediation_review,
+                                Path(env["MIMIR_HOME"]), env.get("GITHUB_REPOS", ""),
+                                env.get("GITHUB_TOKEN", ""), recipient, item_extras, author,
+                            )
+                        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                            await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                    # Keep transport receipts, but do not forward subprocess
+                    # prose, context, or presentation fields for this route.
+                    safe_item = {key: item_extras[key] for key in (
+                        "repo", "number", "event_type", "actor", "author_is_trusted", "delivery_key", "triage_hint_key",
+                    ) if key in item_extras}
+                    locator = github_feedback_locator(item_extras)
+                    if locator is not None:
+                        safe_item["url"] = f"https://github.com/{locator[0]}/pull/{locator[1]}"
+                    item_extras.clear()
+                    item_extras.update(safe_item, pr_remediation_review=True)
+                    if verified is not None:
+                        binding, presentation = verified
+                        complete_discovery = len(batch) == 1 and binding.discovery_complete
+                        duplicate_delivery = len(batch) == 1 and binding.source_stale
+                        reservation = None
+                        if len(batch) == 1 and binding.candidate_id is not None:
+                            try:
+                                reservation = await asyncio.to_thread(
+                                    pr_review_backend.claim_remediation_delivery, binding, retry_source,
+                                )
+                            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                                await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                        if reservation is not None:
+                            expires_at, remediation_receipt = reservation
+                            protected_delivery = True
+                            duplicate_delivery = remediation_receipt is None
+                        if remediation_receipt is None:
+                            binding = dataclasses.replace(binding, candidate_id=None)
+                        else:
+                            binding = dataclasses.replace(binding, expires_at=expires_at)
+                            item["producer_delivery_key"] = item_extras.get("delivery_key")
+                            item_extras["delivery_key"] = remediation_receipt[1]
+                            presentation = (
+                                f"PR triage candidate ID: {binding.candidate_id}. "
+                                "Use worklink_run with pr_remediation to settle this candidate after triage. "
+                                + presentation
+                            )
+                        review_bindings.append(binding)
+                        review_presentations.append(presentation)
+                        item_extras.update(
+                            repo=binding.head.repo, number=binding.head.number,
+                            head_sha=binding.head.head_sha, head_repo=binding.head.head_repo,
+                            head_ref=binding.head.head_ref, base_sha=binding.base_sha,
+                            base_ref=binding.base_ref,
+                        )
+                        if binding.feedback_id is not None:
+                            fragment = {
+                                "issue_comment": "issuecomment-",
+                                "pr_review_comment": "discussion_r",
+                                "pr_review": "pullrequestreview-",
+                            }[binding.event_type]
+                            item_extras["url"] += f"#{fragment}{binding.feedback_id}"
+                        if binding.feedback_state is not None:
+                            item_extras["state"] = binding.feedback_state
+                    else:
+                        review_refused = True
+                        await log_event(
+                            "pr_remediation_fresh_handoff_required", poller=poller.name,
+                            operator_visible=True,
+                        )
             item_labels = item_labels.with_source(SourceLabel(
                 principal=service_principal,
                 domain="channel",
@@ -4051,15 +4318,57 @@ async def run_poller(
                 integrity="trusted" if trusted else "untrusted",
                 integrity_effect="active_ingest",
             ))
+        if retry_source is not None and remediation_receipt is None:
+            # Protected pending records contain hints, not replay authority.
+            # Retire only if the provider conclusively invalidates that key.
+            try:
+                await run_in_pool(
+                    _ATTESTATION_POOL, attest_in_fire, pr_review_backend.settle_stale_remediation_retry,
+                    Path(env["MIMIR_HOME"]), retry_source, env.get("GITHUB_TOKEN", ""),
+                )
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+            continue
+
+        async def acknowledge_producer() -> None:
+            for item in batch:
+                extras = item["extras"]
+                await asyncio.to_thread(
+                    _write_delivery_receipt, persist_dir,
+                    item.get("producer_delivery_key", extras.get("delivery_key")),
+                )
+                hint_key = extras.get("triage_hint_key")
+                if ((protected_delivery or complete_discovery) and isinstance(hint_key, str)
+                        and re.fullmatch(r"github-pr-triage-hint:[0-9a-f]{64}", hint_key)):
+                    await asyncio.to_thread(_write_delivery_receipt, persist_dir, hint_key)
+
+        if duplicate_delivery:
+            await acknowledge_producer()
+            continue
         event = AgentEvent(
             trigger="poller",
             channel_id=channel_id,
             service_principal=authority.canonical,
             service_authority=authority,
-            content=content,
+            content=(
+                "PR triage deferred: current feedback and the exact pull request head "
+                "could not be bound. Ask a collaborator for a fresh handoff."
+                if review_refused else
+                _redact_poller_env_values("\n\n".join(review_presentations), env, explicit_env_redact_keys)[
+                    :poller.prompt_chars
+                ] if review_presentations else content
+            ),
             source="poller",
             source_id=f"{POLLER_CHANNEL_PREFIX}{poller.name}:{fire_ts_ms}:batch:{batch_idx}",
-            extra=_redact_poller_payload(extra, env, explicit_env_redact_keys),
+            extra=_redact_poller_payload(
+                {**extra, "items": [
+                    {key: value for key, value in item["extras"].items() if key in {
+                        "repo", "number", "event_type", "pr_remediation_review", "actor",
+                        "author_is_trusted", "delivery_key", "url",
+                    }} for item in batch
+                ]} if review_refused else extra,
+                env, explicit_env_redact_keys,
+            ),
             # Stamp provenance before recovery stashes the event. Retries now
             # round-trip the exact service label instead of rebuilding it from
             # ambient state after a failed turn.
@@ -4069,16 +4378,23 @@ async def run_poller(
         if attestation_deferred:
             # Hold the entire batch, including mixed batches. No receipt or
             # delivery/turn attempt is consumed until live re-attestation works.
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             continue
+        # Stash the plain event here, not this live server carrier. Recovery
+        # replays cannot consume the carrier even on a different enqueue path.
+        delivery_event = dataclasses.replace(
+            event, repo_pr_action_scope=tuple(review_bindings),
+        ) if review_bindings and not review_refused else event
         try:
-            accepted = await enqueue_for_delivery(event)
+            accepted = await enqueue_for_delivery(delivery_event)
         except Exception as exc:  # noqa: BLE001
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             await log_event(
                 "poller_enqueue_error",
                 poller=poller.name,
@@ -4088,22 +4404,33 @@ async def run_poller(
             continue
         if accepted:
             event_count += 1
-            # Best-effort durable handoff: every accepted poller event is
-            # stashed so an unclean restart cannot erase the in-memory turn.
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at,
-            )
-            for item in batch:
-                await asyncio.to_thread(
-                    _write_delivery_receipt,
-                    persist_dir,
-                    item["extras"].get("delivery_key"),
-                )
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(persist_dir, event, enqueued_at=enqueued_at)
+            if remediation_receipt is not None:
+                try:
+                    await asyncio.to_thread(
+                        pr_review_backend.acknowledge_remediation_delivery,
+                        Path(env["MIMIR_HOME"]), remediation_receipt,
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+                    continue
+            if not remediation_batch or protected_delivery or complete_discovery:
+                await acknowledge_producer()
         else:
             rejected_count += 1
-            await poller_recovery.stash_enqueued_event(
-                persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
-            )
+            if remediation_receipt is not None:
+                try:
+                    await asyncio.to_thread(
+                        pr_review_backend.acknowledge_remediation_delivery,
+                        Path(env["MIMIR_HOME"]), remediation_receipt, accepted=False,
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    await log_event("pr_remediation_pending_unavailable", poller=poller.name, operator_visible=True)
+            if not remediation_batch:
+                await poller_recovery.stash_enqueued_event(
+                    persist_dir, event, enqueued_at=enqueued_at, pending_enqueue=True,
+                )
             # Back-pressure observability: when the dispatcher refuses
             # an event (queue cap hit, channel saturated, etc.) record
             # it so the events_emitted vs events_rejected gap on
