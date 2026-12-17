@@ -81,6 +81,11 @@ _pending_signal: int | None = None
 TIERS = ("medium", "large")
 SMALL_CAP_EXIT = 125
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_HOST_MEMORY_SOURCE = "macos-memory-pressure"
+_HOST_MEMORY_MAX_AGE = 60
+_HOST_MEMORY_REFRESH_S = 5
+_HOST_MEMORY_MAX_BYTES = 1024
+_MEMORY_WAIT_REASON = "host_memory"
 
 
 class Interrupted(Exception):
@@ -762,7 +767,104 @@ def _drain_small(base: str, stale: float, interval: float, hb: Heartbeat) -> Non
         time.sleep(min(interval, 0.1))
 
 
-def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat) -> bool:
+def _macos_free_gib() -> float:
+    total = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                                        stderr=subprocess.DEVNULL, timeout=2))
+    pressure = subprocess.check_output(["/usr/bin/memory_pressure"],
+                                       stderr=subprocess.DEVNULL, timeout=2)
+    match = re.search(rb"^System-wide memory free percentage:\s*([0-9]{1,3})%$",
+                      pressure, re.MULTILINE)
+    if not match or int(match[1]) > 100 or total <= 0:
+        raise ValueError("invalid macOS memory reading")
+    return total / (1024 ** 3) * int(match[1]) / 100
+
+
+def _write_host_memory(path: Path, free_gib: float) -> None:
+    record = {"time": time.time(), "free_gib": free_gib, "source": _HOST_MEMORY_SOURCE}
+    # Use a private staging file on the same filesystem, even if two publishers
+    # overlap during a restart. Other uids can read the snapshot after replacement.
+    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                            prefix=".heavy-hostmem-", delete=False)
+    try:
+        with temporary as out:
+            json.dump(record, out)
+            out.write("\n")
+            os.fchmod(out.fileno(), 0o644)
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+
+def _publish_host_memory() -> None:
+    if sys.platform != "darwin":
+        raise ValueError("host memory publisher requires the macOS host")
+    base = os.environ.get("MIMIR_HEAVY_LOCK_FILE")
+    if not base:
+        raise ValueError("host memory publisher requires MIMIR_HEAVY_LOCK_FILE")
+    path = Path(base + ".hostmem")
+    warned = False
+    while True:
+        try:
+            _write_host_memory(path, _macos_free_gib())
+            warned = False
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if not warned:
+                print("heavy_run: cannot refresh host memory snapshot; retrying",
+                      file=sys.stderr, flush=True)
+                warned = True
+        time.sleep(_HOST_MEMORY_REFRESH_S)
+
+
+def _read_host_memory(path: Path) -> tuple[float | None, str]:
+    try:
+        # An unreadable snapshot must not hang the queue (e.g. a FIFO).
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as snapshot:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, "unreadable"
+            data = snapshot.read(_HOST_MEMORY_MAX_BYTES + 1)
+        if len(data) > _HOST_MEMORY_MAX_BYTES:
+            return None, "unreadable"
+        record = json.loads(data)
+        sample_time, free = record["time"], record["free_gib"]
+        if (record["source"] != _HOST_MEMORY_SOURCE
+                or type(sample_time) not in (int, float) or type(free) not in (int, float)
+                or not 0 <= free < math.inf):
+            return None, "invalid"
+        # Use the publisher's wall-clock timestamp, not a bind-mount mtime.
+        # Allow small host/VM clock skew, but never trust a far-future reading.
+        if not -5 <= time.time() - sample_time <= _HOST_MEMORY_MAX_AGE:
+            return None, "stale or clock-skewed"
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return None, "unreadable"
+    return free, ""
+
+
+class SmallMemoryGate:
+    def __init__(self, base: str, minimum: int):
+        self.path = Path(base + ".hostmem")
+        self.minimum = minimum
+        self.warned = False
+        self.waited = False
+
+    def blocked(self) -> bool:
+        free, reason = _read_host_memory(self.path)
+        if free is None:
+            if not self.warned:
+                print(f"heavy_run: host memory snapshot {reason}; allowing small-lane admission",
+                      file=sys.stderr, flush=True)
+                self.warned = True
+            return False
+        if free < self.minimum:
+            self.waited = True
+            return True
+        return False
+
+
+def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Heartbeat,
+                   memory_gate: SmallMemoryGate | None = None) -> bool:
     """Take a small-lane slot; False (holding nothing) when a large job became active."""
     stale = max(stale, 3 * interval)
     main = base
@@ -777,6 +879,8 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
     _hold(tfd, "small", "ticket", interval)
     _report("queued")
     next_beat = time.monotonic() + interval
+    memory_blocked = False
+
     def drop(path: Path) -> None:
         fd = hb.held.pop(path)
         try:
@@ -792,7 +896,18 @@ def _acquire_small(base: str, slots: int, stale: float, interval: float, hb: Hea
         if _large_active(main, stale):
             drop(ticket)
             return False
-        if queue.at_head(ticket):
+        at_head = queue.at_head(ticket)
+        blocked = at_head and memory_gate is not None and memory_gate.blocked()
+        if blocked != memory_blocked:
+            memory_blocked = blocked
+            try:
+                if blocked:
+                    _write(tfd, "wait_reason", _MEMORY_WAIT_REASON + "\n")
+                else:
+                    os.unlink("wait_reason", dir_fd=tfd)
+            except OSError:
+                pass  # Display-only; a failed update must not abort admission.
+        if at_head and not blocked:
             for number, lease in enumerate(leases, 1):
                 fd = lease.try_take()
                 if fd is None:
@@ -971,12 +1086,15 @@ def _small_grace(pgid: int, grace: float, interval: float, hb: Heartbeat) -> Non
 
 
 def _append_metrics(base: str, tier: str, wait_s: float, run_s: float | None,
-                    cap_killed: bool, command: list[str], promoted: bool = False) -> None:
+                    cap_killed: bool, command: list[str], promoted: bool = False,
+                    *, memory_waited: bool = False) -> None:
     path = base + ".metrics"
     record = {"time": time.time(), "tier": tier, "wait_s": wait_s,
               "run_s": run_s, "cap_killed": cap_killed}
     if promoted:
         record["promoted_from"] = "small"
+    if memory_waited:
+        record["wait_reason"] = _MEMORY_WAIT_REASON
     # Display-only attribution so a slow or cap-killed job can be traced to its owner.
     for key, value in (("label", _owner_label()), ("cmd", _command_summary(command))):
         if value is not None:
@@ -1056,6 +1174,7 @@ def run(command: list[str]) -> int:
         return _relay_run(command)
     base = (os.environ.get("MIMIR_HEAVY_LOCK_FILE", "") if small
             else os.environ["MIMIR_HEAVY_LOCK_FILE"])
+    memory_gate = None
     if small:
         cap = _seconds("MIMIR_HEAVY_SMALL_MAX_S", "900")
         grace = _seconds("MIMIR_HEAVY_SMALL_GRACE_S", "20")
@@ -1064,6 +1183,16 @@ def run(command: list[str]) -> int:
         slots = int(os.environ.get("MIMIR_HEAVY_SMALL_SLOTS", "2"))
         if slots < 1:
             raise ValueError("MIMIR_HEAVY_SMALL_SLOTS must be positive")
+        if base:
+            name = "MIMIR_HEAVY_SMALL_MIN_FREE_GIB"
+            try:
+                minimum = int(os.environ.get(name, "0") or "0")
+            except ValueError:
+                minimum = -1
+            if minimum < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+            if minimum:
+                memory_gate = SmallMemoryGate(base, minimum)
         env = _small_environment(command)
     elif tier == "medium":
         env = _medium_environment()
@@ -1102,7 +1231,7 @@ def run(command: list[str]) -> int:
     cgroup = None
     try:
         if base or not small:
-            if small and not _acquire_small(base, slots, stale, interval, hb):
+            if small and not _acquire_small(base, slots, stale, interval, hb, memory_gate):
                 # A large job holds the machine: wait for it in the main queue as
                 # medium, uncapped, instead of running beside it (Jason, 2026-12-15).
                 print("heavy_run: a large job holds the machine; this small-lane job "
@@ -1173,7 +1302,8 @@ def run(command: list[str]) -> int:
         if base:
             wait_s = (acquired if acquired is not None else finished) - queued
             run_s = finished - started if child is not None else None
-            _append_metrics(base, tier, wait_s, run_s, cap_killed, command, promoted)
+            _append_metrics(base, tier, wait_s, run_s, cap_killed, command, promoted,
+                            memory_waited=memory_gate is not None and memory_gate.waited)
         if cap_killed:
             print(f"small-lane cap exceeded after {cap:g} s; rerun as medium; "
                   "a killed cargo/nextest run may leave the target dir inconsistent: "
@@ -1182,7 +1312,13 @@ def run(command: list[str]) -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(run(sys.argv[1:]))
+        if sys.argv[1:] == ["--publish-host-memory"]:
+            try:
+                _publish_host_memory()
+            except KeyboardInterrupt:
+                sys.exit(130)
+        else:
+            sys.exit(run(sys.argv[1:]))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"heavy_run: cannot use configured lease: {exc}", file=sys.stderr)
         sys.exit(1)

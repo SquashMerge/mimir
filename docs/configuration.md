@@ -391,6 +391,7 @@ outcome, and taint source domains without logging option values.
 | `MIMIR_HEAVY_MAIN_SLOTS` | int | `2` | Number of main-pool slots, 2 to 8 (`<lock>.lease`, `<lock>.lease2`, `<lock>.lease3`, …). A medium job holds one; a large job holds all of them and also waits for any higher-numbered slot another participant holds, and a medium takes slot k > 1 only while every lower slot is held by a medium. Participants may differ during a rollout, but raise it above 2 only once every participant runs a helper that knows this setting: older helpers ignore slots beyond 2. Not forwarded by Worklink: bot builders and gates use the default 2, which these rules keep safe. |
 | `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` | int | `8` | Upper bound on `CARGO_BUILD_JOBS` for medium jobs, 1 to 256. A caller's lower value is kept; unset, higher, negative or non-numeric values become the cap. Large jobs are not capped, and an explicit `-j` still wins. |
 | `MIMIR_HEAVY_SMALL_SLOTS` | int | `2` | Number of small-lane slots. Use the same positive value on every participant sharing the lease; a participant with a lower count only uses the lower slots, so a mismatch under-uses the lane but never over-admits. |
+| `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` | int | `0` (off) | Minimum host free memory in GiB to admit a job to a small slot. Must be a nonnegative integer. Set the same value for every participant sharing the lock directory; `25` is recommended on the shared 64 GiB host. Requires a macOS snapshot publisher for the gate to take effect. |
 | `MIMIR_HEAVY_SMALL_MAX_S` | float | `900` | Small command wall-clock cap in seconds, excluding the queue wait. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_GRACE_S` | float | `20` | Seconds between TERM and KILL for a capped small command group. Must be finite and positive. |
 | `MIMIR_HEAVY_SMALL_CGROUP` | path | unset | Optional delegated cgroup v2 parent on Linux, with the CPU controller enabled for its children and permission to migrate the command into a child. Defaults to trying the helper's current cgroup. |
@@ -430,6 +431,40 @@ helper sends TERM to the command's process group, then KILL after the grace
 period, and exits `125`. Rerun as medium. If a killed cargo/nextest run leaves
 link errors, run `cargo clean -p <pkg>`. The overall queue-and-run timeout still
 applies to leased runs.
+
+#### Small-lane memory gate
+
+To enable the gate, update all participants and set
+`MIMIR_HEAVY_SMALL_MIN_FREE_GIB=25` on the shared 64 GiB host and in each
+container sharing its lease. Run one publisher on the **macOS host**, using the
+same lock base as the callers (the container path may be a bind-mount alias):
+
+```bash
+MIMIR_HEAVY_LOCK_FILE=/shared/heavy.lock sh scripts/heavy-small.sh --publish-host-memory
+```
+
+Keep this foreground process running under a host supervisor such as `launchd`.
+It takes no lease and atomically replaces `<lock>.hostmem` every five seconds
+with JSON fields `time` (Unix seconds), `free_gib`, and `source`
+(`macos-memory-pressure`). Free GiB is the *System-wide memory free percentage*
+reported by macOS `memory_pressure` multiplied by `sysctl -n hw.memsize`, divided
+by 100 and by 2³⁰. Host and container jobs read the same snapshot; neither
+substitutes a VM or container memory reading.
+
+The head of the small queue keeps its ticket and heartbeat while a fresh
+snapshot reports less than the threshold. The gate neither reserves a slot nor
+changes the overall timeout or the run cap. Large-job promotion still applies.
+A missing, unreadable, or invalid snapshot, one more than 60 seconds old, or
+one more than five seconds ahead of the reader's clock permits admission as
+usual and logs the first such reason per job. A failed host sample leaves the
+last successful snapshot in place until it expires.
+
+The head ticket's `<lock>.small.queue/<ticket>/wait_reason` file contains
+`host_memory` while the gate is holding it; ordinary FIFO and slot waits have no
+such marker. A job delayed by the gate records `wait_reason: "host_memory"` in
+its final metrics entry, even if it later also waits on a slot.
+
+#### Small-job execution and lease metrics
 
 Small commands run at `nice +10` with `CARGO_BUILD_JOBS=4`,
 `NEXTEST_TEST_THREADS=4`, and `UV_CONCURRENT_BUILDS=4`. On Linux, the helper also
