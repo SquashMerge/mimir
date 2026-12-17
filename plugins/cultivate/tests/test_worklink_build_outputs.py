@@ -1151,6 +1151,33 @@ def test_refused_slice_reclaim_mutations_are_killed(rig, monkeypatch, kind, modu
         test_refused_slice_reclaims_cargo_cache_without_git(rig, monkeypatch, kind)
 
 
+def test_reclaimed_cargo_cache_still_reports_metadata_refusal(rig):
+    rig.tracker["status"] = "closed"
+    worktree = refused_slice(sandbox_checkout(rig), "broken")
+    target = worktree / "target"
+    reason = "linked worktree metadata is unavailable or unsafe"
+
+    for _ in range(2):
+        # Recreate the cache so both ticks exercise the reclaim-and-report path.
+        artifact(target / "build")
+        cargo_cache(worktree)
+        result = sweep(rig)
+
+        assert not target.exists()
+        assert result["unavailable"] == 1, "reclaimed slice's refusal must count as unavailable"
+        assert [
+            (fields["checkout"], fields["reason"])
+            for event, fields in rig.events
+            if event == "worklink_build_outputs_cleanup_failed"
+        ] == [(str(worktree), reason)]
+
+
+def test_reclaimed_cargo_cache_unreported_refusal_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_operate_checkout", "refusal = str(exc)", "refusal = None")
+    with pytest.raises(AssertionError, match="reclaimed slice's refusal must count as unavailable"):
+        test_reclaimed_cargo_cache_still_reports_metadata_refusal(rig)
+
+
 def test_refusal_logged_once_per_attempt_and_reason(rig):
     rig.tracker["status"] = "closed"
     sandbox = sandbox_checkout(rig)
