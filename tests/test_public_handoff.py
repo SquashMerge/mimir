@@ -383,6 +383,57 @@ async def test_review_request_opener_and_target_guidance(slack_case, text, actio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attachment_field",
+    ["attachment_names", "inbound_attachment_urls"],
+)
+async def test_bind_public_handoff_refuses_attachments_after_origin_admission(slack_case, attachment_field):
+    await _request(slack_case, "Comment on owner/repo#17", (), channel_type="im")
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    assert event.slack_handoff_origin is not None and event.slack_handoff_origin.refusal is None
+    assert not event.attachment_names and not event.extra.get("inbound_attachment_urls")
+
+    def bind(request):
+        labels, author_released = slack_handoff_payload_labels(request, auth)
+        assert author_released and labels.labels == frozenset({"public"})
+        return bind_public_handoff(
+            request, labels, auth, handoff_id="test", action="issue_comment", destination="owner/repo#17",
+        )
+
+    assert bind(event).number == 17
+    # Keep the accepted origin unchanged so that only the binder's second check can refuse.
+    if attachment_field == "attachment_names":
+        with_attachment = replace(event, attachment_names=["example.txt"])
+    else:
+        with_attachment = replace(event, extra={**event.extra, "inbound_attachment_urls": ["https://example.org/file"]})
+    with pytest.raises(ValueError, match="^send the public request as a standalone text message$"):
+        bind(with_attachment)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "action", "destination", "refusal"), [
+    pytest.param(
+        "Post in <#CDEST> and <#COTHER>", "send_message", "slack-CDEST",
+        "mention one exact public Slack channel in the Slack request", id="two-channels",
+    ),
+    pytest.param(
+        "Fetch https://example.org/first and https://example.org/second", "fetch_url", "https://example.org/first",
+        "name one exact URL in the Slack request", id="two-urls",
+    ),
+])
+async def test_bind_public_handoff_refuses_multiple_destinations(slack_case, text, action, destination, refusal):
+    await _request(slack_case, text, ())
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    labels, _ = slack_handoff_payload_labels(event, auth)
+    assert labels.labels == frozenset({"public"})
+    # The selected destination is present; membership alone must not authorize it.
+    with pytest.raises(ValueError, match=f"^{refusal}$"):
+        bind_public_handoff(event, labels, auth, handoff_id="test", action=action, destination=destination)
+
+
+@pytest.mark.asyncio
 async def test_fresh_turn_refuses_another_issue_without_posting(forge_case):
     case, forge = forge_case
     await _request(
