@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache, partial
 import json
 import os
@@ -21,6 +21,9 @@ _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _PROTECTED_DIRECTORIES = frozenset({
     ".git", ".factory", ".factory-runtime", ".factory-sandboxes", ".worklink", "evidence", "checkout",
 })
+_CACHE_DIRECTORY_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+# Process-local, like the reaper's factory checkout retention notices.
+_reported_worktree_refusals: set[tuple[Path, str]] = set()
 
 
 def validate_build_output_dirs(value: object) -> tuple[str, ...]:
@@ -185,31 +188,55 @@ def _selected_outputs(
 def _linked_checkout_git(
     fd: int, checkout: Path, common_checkout: Path, repo: Path,
 ) -> Iterator[Callable[..., subprocess.CompletedProcess[str]]]:
-    from .safe_git import _read_regular_file, inspect_linked_worktree
+    from .identities import get_identities
+    from .safe_git import SafeGitError, _read_regular_file, inspect_linked_worktree
+    from .worker_client import worklink_checkout_root
 
     pointer = _read_regular_file(fd, ".git").decode().strip()
     if not pointer.startswith("gitdir: "):
-        raise RuntimeError("linked checkout has no Git directory pointer")
+        raise SafeGitError("linked checkout has no Git directory pointer")
     admin = Path(os.path.abspath(checkout / pointer.removeprefix("gitdir: ")))
     # A slice uses its parent clone, or the base repository for process-era
     # attempts that were themselves linked worktrees.
     for base in (common_checkout, repo):
         if admin.parent != base / ".git" / "worktrees":
             continue
+        # The worker creates factory metadata; the controller owns the
+        # process-era base repository and runs the read-only inspection.
+        owner = (get_identities().worklink_uid
+                 if base != repo and checkout.is_relative_to(worklink_checkout_root())
+                 else os.geteuid())
         common_fd = _open_path(base / ".git")
         try:
-            with inspect_linked_worktree(fd, checkout, common_fd, admin.name) as run:
+            with inspect_linked_worktree(fd, checkout, common_fd, admin.name, owner=owner) as run:
                 yield run
         finally:
             os.close(common_fd)
         return
-    raise RuntimeError("linked checkout Git directory is outside its repository")
+    raise SafeGitError("linked checkout Git directory is outside its repository")
+
+
+def _tagged_cargo_target(fd: int) -> list[dict[str, Any]]:
+    """Select a target whose creator declared the whole tree disposable."""
+    from .safe_git import SafeGitError, _read_regular_file
+
+    try:
+        target_fd = os.open("target", _FLAGS, dir_fd=fd)
+        try:
+            if not _read_regular_file(target_fd, "CACHEDIR.TAG").startswith(_CACHE_DIRECTORY_SIGNATURE):
+                return []
+            value = os.fstat(target_fd)
+        finally:
+            os.close(target_fd)
+    except (OSError, SafeGitError):
+        return []
+    return [{"name": "target", "device": value.st_dev, "inode": value.st_ino}]
 
 
 def _operate_checkout(home: Path, repo: Path, checkout: Path, common_checkout: Path,
                       names: tuple[str, ...], issue: int, attempt: int, *,
-                      remove: bool, mount_id: str | None) -> dict[str, Any]:
-    from .safe_git import ControllerGitPublication
+                      remove: bool, mount_id: str | None) -> tuple[dict[str, Any], str | None]:
+    from .safe_git import ControllerGitPublication, SafeGitError
     from .worker_client import WorkerClient, worklink_checkout_root
 
     fd = _open_path(checkout)
@@ -219,9 +246,24 @@ def _operate_checkout(home: Path, repo: Path, checkout: Path, common_checkout: P
         linked = stat.S_ISREG(os.stat(".git", dir_fd=fd, follow_symlinks=False).st_mode)
         if not linked and checkout.is_relative_to(common_checkout / ".factory"):
             raise RuntimeError("factory slice is not a linked Git worktree")
+        refusal = None
         if linked:
-            with _linked_checkout_git(fd, checkout, common_checkout, repo) as run:
-                selected = _selected_outputs(fd, names, run)
+            with ExitStack() as stack:
+                try:
+                    run = stack.enter_context(_linked_checkout_git(fd, checkout, common_checkout, repo))
+                except (OSError, SafeGitError, ValueError) as exc:
+                    # Only an opted-in, explicitly tagged Cargo cache can be
+                    # selected without a usable HEAD/index. A Git query
+                    # failure after inspection opened never takes this path.
+                    if not (remove and "target" in names
+                            and checkout.is_relative_to(common_checkout / ".factory")):
+                        raise
+                    selected = _tagged_cargo_target(fd)
+                    if not selected:
+                        raise
+                    refusal = str(exc)
+                else:
+                    selected = _selected_outputs(fd, names, run)
         else:
             with ControllerGitPublication.capture(
                 fd, repo, f"issue/{issue}-a{attempt}", home / "state/worklink/publication",
@@ -231,11 +273,11 @@ def _operate_checkout(home: Path, repo: Path, checkout: Path, common_checkout: P
         if checkout.is_relative_to(worklink_checkout_root()):
             return WorkerClient(None).build_outputs(
                 fd, issue=issue, attempt=attempt, directories=selected, remove=remove,
-            )
+            ), refusal
         # Legacy controller-owned trees need no privilege boundary.
         if os.fstat(fd).st_uid != os.geteuid():
             raise RuntimeError("foreign checkout requires the worker executor")
-        return operate_outputs(fd, selected, remove=remove)
+        return operate_outputs(fd, selected, remove=remove), refusal
     finally:
         os.close(fd)
 
@@ -490,14 +532,21 @@ def retained_build_outputs(home: Path, repo: Path, *, remove: bool,
                             os.close(fd)
                         for target, common in targets:
                             try:
-                                result = _operate_checkout(
+                                result, refusal = _operate_checkout(
                                     home, repo, target, common, names, issue, attempt,
                                     remove=remove, mount_id=mount_id,
                                 )
                             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                                result, refusal = None, str(exc)
+                            if refusal is not None:
                                 totals["unavailable"] += 1
-                                _log_best_effort("worklink_build_outputs_cleanup_failed",
-                                                 issue_id=issue, attempt=attempt, checkout=str(target), reason=str(exc))
+                                key = (child.absolute(), refusal)
+                                if key not in _reported_worktree_refusals:
+                                    _reported_worktree_refusals.add(key)
+                                    _log_best_effort("worklink_build_outputs_cleanup_failed",
+                                                     issue_id=issue, attempt=attempt, checkout=str(target),
+                                                     reason=refusal)
+                            if result is None:
                                 continue
                             totals["build_output_bytes"] += result["build_output_bytes"]
                             if remove and result["directories"]:

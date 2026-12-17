@@ -20,7 +20,7 @@ import pytest
 from mimir_cultivate import commands
 from mimir_cultivate.repository import RepositoryInventory
 from mimir_cultivate.worklink import (
-    autonomy, build_outputs as outputs, checkout, factory_state, publication_checkout,
+    autonomy, build_outputs as outputs, checkout, factory_state, identities, publication_checkout,
     merge_closure, orchestrator, run_state, safe_git, worker_client, worker_exec,
 )
 
@@ -204,6 +204,8 @@ def state(rig, *, checkout_path=None):
 
 @pytest.mark.parametrize("kind", ["running", "reused", "no-checkout", "malformed", "ci-hold"])
 def test_running_or_resumable_checkout_untouched(rig, monkeypatch, kind):
+    worktree = refused_slice(rig.attempt, "broken", run_id="7")
+    cargo_cache(worktree)
     if kind == "malformed":
         directory = run_state.runs_dir(rig.home)
         directory.mkdir(parents=True)
@@ -221,6 +223,7 @@ def test_running_or_resumable_checkout_untouched(rig, monkeypatch, kind):
         run_state.save_run_state(rig.home, record)
     sweep(rig)
     assert_outputs_kept(rig)
+    assert (worktree / "target/build").exists()
 
 
 @pytest.mark.parametrize("kind", ["nonignored", "symlink", "tracked", "staged", "head-deleted"])
@@ -472,6 +475,7 @@ def worker_rig(rig, monkeypatch, *, nested=False):
     monkeypatch.setattr(publication_checkout, "get_identities", lambda: SimpleNamespace(
         mimir_uid=os.getuid(), worklink_uid=65534, worklink_gid=os.getgid(),
     ))
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=os.geteuid()))
     calls = []
 
     class Socket:
@@ -1062,6 +1066,216 @@ def sandbox_checkout(rig):
     return sandbox
 
 
+def cargo_cache(worktree):
+    artifact(worktree / "target/CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n"
+        "# This file is a cache directory tag created by cargo.\n",
+    )
+
+
+def slice_admin(worktree):
+    return Path((worktree / ".git").read_text().strip().removeprefix("gitdir: "))
+
+
+def refused_slice(sandbox, name, *, run_id="chainlink-7"):
+    worktree = slice_worktree(sandbox, f".factory/worktrees/{run_id}/{name}", f"slice/{name}")
+    admin = slice_admin(worktree)
+    admin.rename(admin.with_name(f"saved-{admin.name}"))
+    return worktree
+
+
+@pytest.mark.parametrize("kind", ["missing", "redirected", "foreign", "foreign-common", "foreign-index"])
+def test_refused_slice_reclaims_cargo_cache_without_git(rig, monkeypatch, kind):
+    requests = worker_rig(rig, monkeypatch, nested=True)
+    rig.evidence.unlink()
+    rig.tracker["status"] = "closed"
+    sandbox = sandbox_checkout(rig)
+    worktree = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/slice", "slice")
+    healthy = slice_worktree(sandbox, ".factory/chainlink-7/worktrees/healthy", "healthy")
+    cargo_cache(worktree)
+    assert git(worktree, "check-ignore", "target/build").strip() == "target/build"
+    admin = slice_admin(worktree)
+    common_git = sandbox / ".git"
+    if kind in {"missing", "redirected"}:
+        saved = admin.rename(admin.with_name("saved-slice"))
+        if kind == "redirected":
+            admin.symlink_to(saved, target_is_directory=True)
+    foreign_path = {"foreign": admin, "foreign-common": common_git, "foreign-index": admin / "index"}.get(kind)
+    worker_uid = os.geteuid() + 1
+    original_stat = os.fstat
+    monkeypatch.setattr(identities, "get_identities", lambda: SimpleNamespace(worklink_uid=worker_uid))
+
+    def fstat(fd):
+        value = original_stat(fd)
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path.is_relative_to(common_git) and path != foreign_path:
+            fields = list(value)
+            fields[4] = worker_uid
+            return os.stat_result(fields)
+        return value
+
+    monkeypatch.setattr(os, "fstat", fstat)
+
+    initialize = safe_git._initialize_metadata
+
+    def without_refused_git(*args, **kwargs):
+        if any(Path(os.readlink(f"/proc/self/fd/{fd}")) == worktree for fd in kwargs["pass_fds"]):
+            pytest.fail("Git must not run against the refused worktree's metadata")
+        return initialize(*args, **kwargs)
+
+    monkeypatch.setattr(safe_git, "_initialize_metadata", without_refused_git)
+    result = sweep(rig)
+
+    assert result["attempts"] == 1
+    for root in (rig.attempt, sandbox, worktree):
+        assert not (root / "target").exists()
+        assert (root / ".git").exists()
+        assert (root / "source.py").read_text() == "source\n"
+    # A refusal specific to one slice doesn't block Git in a sibling.
+    assert (healthy / "target").exists() is (kind == "foreign-common")
+    assert len(requests) == (3 if kind == "foreign-common" else 4)
+
+
+@pytest.mark.parametrize("kind,module,function,old,new,failure", [
+    ("missing", outputs, "_operate_checkout", "selected = _tagged_cargo_target(fd)", "selected = []", AssertionError),
+    ("foreign", safe_git, "inspect_linked_worktree", "require_owner(fd)\n", "pass\n", pytest.fail.Exception),
+    ("foreign-common", safe_git, "inspect_linked_worktree", "require_owner(common_git_fd)", "pass", pytest.fail.Exception),
+    ("foreign-index", safe_git, "inspect_linked_worktree", "require_owner(index_fd)", "pass", pytest.fail.Exception),
+    ("missing", outputs, "_linked_checkout_git", "get_identities().worklink_uid", "os.geteuid()", AssertionError),
+])
+def test_refused_slice_reclaim_mutations_are_killed(rig, monkeypatch, kind, module, function, old, new, failure):
+    # Replacing the worker UID with the controller UID leaves the healthy
+    # worker-owned slice refused. Removing a metadata probe admits unsafe Git.
+    mutate(monkeypatch, module, function, old, new)
+    with pytest.raises(failure):
+        test_refused_slice_reclaims_cargo_cache_without_git(rig, monkeypatch, kind)
+
+
+def test_reclaimed_cargo_cache_still_reports_metadata_refusal(rig):
+    rig.tracker["status"] = "closed"
+    worktree = refused_slice(sandbox_checkout(rig), "broken")
+    target = worktree / "target"
+    reason = "linked worktree metadata is unavailable or unsafe"
+
+    for _ in range(2):
+        # Recreate the cache so both ticks exercise the reclaim-and-report path.
+        artifact(target / "build")
+        cargo_cache(worktree)
+        result = sweep(rig)
+
+        assert not target.exists()
+        assert result["unavailable"] == 1, "reclaimed slice's refusal must count as unavailable"
+        assert [
+            (fields["checkout"], fields["reason"])
+            for event, fields in rig.events
+            if event == "worklink_build_outputs_cleanup_failed"
+        ] == [(str(worktree), reason)]
+
+
+def test_reclaimed_cargo_cache_unreported_refusal_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_operate_checkout", "refusal = str(exc)", "refusal = None")
+    with pytest.raises(AssertionError, match="reclaimed slice's refusal must count as unavailable"):
+        test_reclaimed_cargo_cache_still_reports_metadata_refusal(rig)
+
+
+def test_refusal_logged_once_per_attempt_and_reason(rig):
+    rig.tracker["status"] = "closed"
+    sandbox = sandbox_checkout(rig)
+    broken = refused_slice(sandbox, "broken")
+    second = rig.attempt.with_name("7-2")
+    git(rig.repo, "clone", "-q", str(rig.repo), str(second))
+    refused_slice(second, "broken", run_id="7")
+
+    def failures():
+        return [(fields["attempt"], fields["reason"]) for event, fields in rig.events
+                if event == "worklink_build_outputs_cleanup_failed"]
+
+    missing = "linked worktree metadata is unavailable or unsafe"
+    assert sweep(rig)["unavailable"] == 2
+    assert sorted(failures()) == [(1, missing), (2, missing)]
+    assert not (sandbox / "target").exists()
+    assert (broken / "target/build").exists()
+    assert sweep(rig)["unavailable"] == 2
+    assert sorted(failures()) == [(1, missing), (2, missing)]
+    refused_slice(sandbox, "also-broken")
+    assert sweep(rig)["unavailable"] == 3
+    assert sorted(failures()) == [(1, missing), (2, missing)]
+    (broken / ".git").write_text("bad pointer\n")
+    sweep(rig)
+    assert len(failures()) == 3
+    assert failures()[-1] == (1, "linked checkout has no Git directory pointer")
+
+
+def test_repeated_refusal_guard_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "retained_build_outputs", "if key not in _reported_worktree_refusals:", "if True:")
+    with pytest.raises(AssertionError):
+        test_refusal_logged_once_per_attempt_and_reason(rig)
+
+
+@pytest.mark.parametrize("kind", ["invalid-tag", "tag-symlink", "target-symlink", "opt-out", "measure", "not-slice"])
+def test_refused_metadata_does_not_authorize_other_output(rig, monkeypatch, kind):
+    rig.tracker["status"] = "closed"
+    sweep(rig)
+    if kind == "not-slice":
+        worktree = rig.attempt.with_name("7-2")
+        git(rig.repo, "worktree", "add", "-qb", "issue/7-a2", str(worktree))
+        (worktree / ".git").write_text("bad pointer\n")
+        artifact(worktree / "target/build")
+    else:
+        worktree = refused_slice(rig.attempt, "broken", run_id="7")
+    cargo_cache(worktree)
+    target = worktree / "target"
+    node_modules = artifact(worktree / "node_modules/build")
+    if kind == "invalid-tag":
+        (target / "CACHEDIR.TAG").write_text("not a cache tag\n")
+    elif kind == "tag-symlink":
+        saved = (target / "CACHEDIR.TAG").rename(worktree / "saved-tag")
+        (target / "CACHEDIR.TAG").symlink_to(saved)
+    elif kind == "target-symlink":
+        saved = target.rename(rig.attempt.parent / "outside")
+        target.symlink_to(saved, target_is_directory=True)
+        read_regular_file = safe_git._read_regular_file
+
+        def no_external_tag(fd, name):
+            if name == "CACHEDIR.TAG":
+                pytest.fail("must not open a cache through a symlink")
+            return read_regular_file(fd, name)
+
+        monkeypatch.setattr(safe_git, "_read_regular_file", no_external_tag)
+    elif kind == "opt-out":
+        inventory(rig, ["node_modules"])
+
+    result = sweep(rig, remove=kind != "measure")
+
+    assert result["build_output_bytes"] == 0
+    assert (target / "build").exists()
+    assert node_modules.exists()
+    if kind == "target-symlink":
+        assert target.is_symlink()
+
+
+@pytest.mark.parametrize("kind,module,function,old,new", [
+    ("invalid-tag", outputs, "_tagged_cargo_target",
+     'if not _read_regular_file(target_fd, "CACHEDIR.TAG").startswith(_CACHE_DIRECTORY_SIGNATURE):', "if False:"),
+    ("tag-symlink", safe_git, "_read_regular_file", "os.O_NOFOLLOW | os.O_NONBLOCK", "os.O_NONBLOCK"),
+    ("opt-out", outputs, "_operate_checkout", 'remove and "target" in names', "remove"),
+    ("measure", outputs, "_operate_checkout", 'remove and "target" in names', '"target" in names'),
+    ("not-slice", outputs, "_operate_checkout",
+     '\n                            and checkout.is_relative_to(common_checkout / ".factory")', ""),
+])
+def test_refused_metadata_fallback_guard_mutations_are_killed(rig, monkeypatch, kind, module, function, old, new):
+    mutate(monkeypatch, module, function, old, new)
+    with pytest.raises(AssertionError):
+        test_refused_metadata_does_not_authorize_other_output(rig, monkeypatch, kind)
+
+
+def test_refused_metadata_target_nofollow_mutation_is_killed(rig, monkeypatch):
+    mutate(monkeypatch, outputs, "_tagged_cargo_target", 'os.open("target", _FLAGS, dir_fd=fd)',
+           'os.open("target", _FLAGS & ~os.O_NOFOLLOW, dir_fd=fd)')
+    with pytest.raises(pytest.fail.Exception):
+        test_refused_metadata_does_not_authorize_other_output(rig, monkeypatch, "target-symlink")
+
+
 @pytest.mark.parametrize("worker", [False, True])
 def test_terminal_attempt_prunes_checkout_sandbox_and_slice_outputs(rig, monkeypatch, worker):
     if worker:
@@ -1113,6 +1327,7 @@ def test_legacy_linked_checkout_uses_its_own_index_and_head(rig):
 def test_slice_worktree_preserves_tracked_target_content(rig, kind):
     sandbox = sandbox_checkout(rig)
     worktree = slice_worktree(sandbox, ".factory/worktrees/chainlink-7/slice", "slice")
+    cargo_cache(worktree)
     git(worktree, "add", "-f", "target/build")
     if kind == "head":
         git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.test",
@@ -1148,9 +1363,12 @@ def test_live_tracker_state_excludes_attempt_even_with_terminal_evidence(rig, ki
     if kind == "retained-claim":
         rig.tracker["locks"] = [{"issue_id": 7}]
     sandbox = sandbox_checkout(rig)
+    worktree = refused_slice(sandbox, "broken")
+    cargo_cache(worktree)
     assert sweep(rig)["attempts"] == 0
     assert_outputs_kept(rig)
     assert (sandbox / "target/build").exists()
+    assert (worktree / "target/build").exists()
 
 
 @pytest.mark.parametrize("kind,guard", [
@@ -1414,10 +1632,15 @@ def test_invalid_slice_git_metadata_mutations_are_killed(rig, monkeypatch, kind,
 
 
 @pytest.mark.parametrize("kind", ["checkout", "target", "descendant"])
-def test_mounted_tree_is_not_pruned(rig, monkeypatch, kind):
+@pytest.mark.parametrize("refused", [False, True])
+def test_mounted_tree_is_not_pruned(rig, monkeypatch, kind, refused):
     sandbox = sandbox_checkout(rig)
-    target = artifact(sandbox / "target/subdir/build")
-    mount = {"checkout": sandbox, "target": target.parents[1], "descendant": target.parent}[kind]
+    worktree = refused_slice(sandbox, "broken") if refused else sandbox
+    if refused:
+        rig.tracker["status"] = "closed"
+        cargo_cache(worktree)
+    target = artifact(worktree / "target/subdir/build")
+    mount = {"checkout": worktree, "target": target.parents[1], "descendant": target.parent}[kind]
     original = outputs.checkout_mount_id
 
     def mount_id(fd):
@@ -1434,10 +1657,11 @@ def test_mounted_tree_is_not_pruned(rig, monkeypatch, kind):
     ("target", "directory_bytes", "if mount_id is not None and checkout_mount_id(directory) != mount_id:"),
     ("descendant", "directory_bytes", "if mount_id is not None and checkout_mount_id(directory) != mount_id:"),
 ])
-def test_mount_containment_mutations_are_killed(rig, monkeypatch, kind, function, guard):
+@pytest.mark.parametrize("refused", [False, True])
+def test_mount_containment_mutations_are_killed(rig, monkeypatch, kind, function, guard, refused):
     mutate(monkeypatch, outputs, function, guard, "if False:")
     with pytest.raises(AssertionError):
-        test_mounted_tree_is_not_pruned(rig, monkeypatch, kind)
+        test_mounted_tree_is_not_pruned(rig, monkeypatch, kind, refused)
 
 
 @pytest.mark.parametrize("relative", [
