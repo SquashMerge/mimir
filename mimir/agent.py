@@ -6206,6 +6206,12 @@ class Agent:
         trigger_authority = (
             trusted_trigger if self._config.access_control_enforced else None
         )
+        starved_ci_review_targets: tuple[tuple[str, int], ...] = ()
+        hooks = selected_policy_registry().policy_consumer_hooks
+        if uses_github_activity_brief(event) and hooks and hooks.starved_ci_review_targets:
+            starved_ci_review_targets = await asyncio.to_thread(
+                hooks.starved_ci_review_targets, auth_context,
+            )
         turn_prompt = build_turn_prompt(
             event,
             recent_messages=recent,
@@ -6251,6 +6257,7 @@ class Agent:
             prechecked_pr_leases=getattr(ctx, "prechecked_pr_leases", ()),
             prechecked_pr_stops=getattr(ctx, "prechecked_pr_stops", ()),
             prechecked_pr_refusals=getattr(ctx, "prechecked_pr_refusals", ()),
+            starved_ci_review_targets=starved_ci_review_targets,
             stable_prefix_out=stable_prefix_out,
             resource_usage_offset_out=resource_usage_offset_out,
         )

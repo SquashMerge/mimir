@@ -152,6 +152,96 @@ async def test_github_brief_skips_auto_skill_lookup(tmp_path, monkeypatch, trigg
     assert calls == ([] if uses_brief else [channel])
     assert ("## GitHub activity brief" in prompt) is uses_brief
     assert ("Full sample skill" in prompt) is not uses_brief
+    if uses_brief:
+        assert _DEFAULT_GITHUB_APPROVAL in prompt
+
+
+_DEFAULT_GITHUB_APPROVAL = (
+    "- **Approval:** Approve only with complete, passing CI evidence on the exact "
+    "reviewed head, including at least one check. Pending, absent or unavailable "
+    "CI cannot establish that this commit passed. Comment if CI is the only "
+    "outstanding question; request changes for blocking findings or completed red CI."
+)
+
+
+@pytest.mark.parametrize("case", [
+    "opted_in", "mixed", "opted_out", "unlisted", "unbound", "inspection_only",
+    "not_service", "invalid_inventory", "missing_inventory", "missing_home",
+])
+async def test_github_brief_starved_ci_uses_only_the_bound_review_targets(tmp_path, monkeypatch, case):
+    pytest.importorskip("mimir_cultivate")
+    from mimir.plugins.manager import load_plugins
+    from mimir_cultivate.policy import RepoPRAction, RepoPRActionScope, RepoPRScopeRegistry, RepoReviewState
+
+    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
+    agent = _make_agent(tmp_path)
+    inventory = tmp_path / "repositories.yaml"
+    entries = [
+        {
+            "slug": f"owner/{name}", "root": str(tmp_path / name), "mode": "rw",
+            "origin": f"https://github.com/owner/{name}.git", "base_branch": "main",
+        }
+        for name in ("opted-in", "ordinary")
+    ]
+    entries[0]["review"] = {
+        "starved_ci_exception": {"required_passing_checks": ["tests (ubuntu-latest)"]},
+    }
+    if case != "missing_inventory":
+        inventory.write_text(
+            "repositories: [" if case == "invalid_inventory" else json.dumps({"repositories": entries}),
+            encoding="utf-8",
+        )
+    if case == "missing_home":
+        # A repositories.yaml in the process directory is not instance policy.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MIMIR_HOME")
+
+    def review_state(name, number):
+        repo = f"owner/{name}"
+        return RepoReviewState(RepoPRActionScope(
+            provenance="poller_payload", canonical_repo=repo, canonical_root=str(tmp_path / name),
+            canonical_origin=f"https://github.com/{repo}.git", principal="author",
+            event_type="pr_review_requested", pr_number=number, head_repo=repo, head_remote="origin",
+            destination_ref="refs/heads/change", observed_head_sha="a" * 40,
+            base_ref="main", observed_base_sha="b" * 40,
+            allowed_operations=frozenset({
+                RepoPRAction.INSPECT.value if case == "inspection_only" else RepoPRAction.PR_REVIEW.value,
+            }),
+        ))
+
+    opted_in = review_state("opted-in", 17)
+    ordinary = review_state("ordinary", 18)
+    states = {
+        "mixed": (opted_in, ordinary),
+        "opted_out": (ordinary,),
+        "unlisted": (review_state("unlisted", 19),),
+    }.get(case, (opted_in,))
+    event = AgentEvent(
+        trigger="poller", channel_id="poller:github-activity",
+        author="poller:github-activity", content="Review the PR.",
+        extra={"items": [{"repo": "owner/opted-in", "number": 17}]},
+    )
+    ctx = _make_ctx(event)
+    ctx.auth_context = replace(
+        ctx.auth_context, is_service=case != "not_service",
+        repo_pr_scope_registry=None if case == "unbound" else RepoPRScopeRegistry(states),
+    )
+    with policy_scope(load_plugins(enable="cultivate").policy):
+        prompt, _ = await agent._build_turn_prompt(ctx, event, saga_block=None)
+
+    brief = prompt.split("## GitHub activity brief\n\n", 1)[1].split("\n\n## ", 1)[0]
+    approval = brief.split("- **Approval:**", 1)[1].split("\n- **Publication ownership:**", 1)[0]
+    approval = "- **Approval:**" + approval
+    if case in {"opted_in", "mixed"}:
+        assert "Starved CI exception (only for `owner/opted-in#17`)" in approval
+        assert "no blocking source findings" in approval
+        assert "every completed check passed" in approval
+        assert "unfinished checks queued on the exact reviewed head" in approval
+        assert '`pr_submit_review` with `verdict="approve"`' in approval
+        assert "admin's local verify attestation" in approval
+        assert '`verdict="comment"`) with the refusal reason' in approval
+    else:
+        assert approval == _DEFAULT_GITHUB_APPROVAL
 
 
 @pytest.mark.parametrize(("timeout", "show_usage"), [(77, True), (77, False), (0, True)])

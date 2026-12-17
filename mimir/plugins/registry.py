@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .discovery import PluginCandidate
+    from mimir.models import AuthContext
     from mimir.tool_descriptors import (
         FetchAuthorizationKind, ResultOriginKind, SinkCategory,
         SinkPayloadExtractor, SinkTargetExtractor, ToolDescriptor,
@@ -95,6 +96,7 @@ class PolicyConsumerHooks:
     repository_selection: Callable[..., None]
     shell_environment: Callable[..., dict[str, str]]
     repository_is_public: Callable[[str], bool] | None = None
+    starved_ci_review_targets: Callable[[AuthContext], tuple[tuple[str, int], ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -507,7 +509,9 @@ class PolicyRegistry:
                     "derive_retained_scope", "action_for", "retained_checkout_root", "active_checkout", "git_command", "lineage",
                     "verified_base", "git_env", "review_submission", "claim_review",
                     "repository_inventory", "repository_selection", "shell_environment",
-                )) or not isinstance(hooks.protected_refs, frozenset)
+                )) or (hooks.starved_ci_review_targets is not None
+                       and not callable(hooks.starved_ci_review_targets))
+                or not isinstance(hooks.protected_refs, frozenset)
                 or not isinstance(hooks.git_config, tuple) or not isinstance(hooks.lease_metadata, str)):
             raise PolicyRegistrationError(f"{owner}: invalid policy consumer hooks")
         self._policy_consumer_hooks = hooks

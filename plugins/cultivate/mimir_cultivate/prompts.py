@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
+
+from yaml import YAMLError
 
 from mimir.models import AuthContext, TurnInteractivity
 from mimir.prompt_safety import sanitize_prompt_field
 
+from .policy import RepoPRAction, RepoPRActionScope, RepoPRScopeProvenance, RepoPRScopeRegistry
+from .repository import RepositoryInventory
 from .worklink.factory_state import list_factory_records
-from .policy import RepoPRActionScope, RepoPRScopeProvenance
 
 
 _PR_URL = re.compile(
@@ -67,6 +71,27 @@ def _remediation_scope_matches(auth: AuthContext, repository: str, number: int) 
         and scope.event_type in {"pr_changes_requested_stale", "pr_ci_failure"}
         and scope.canonical_repo.lower() == repository.lower()
         and scope.pr_number == number
+    )
+
+
+def starved_ci_review_targets(auth: AuthContext) -> tuple[tuple[str, int], ...]:
+    """Select opted-in PRs from the server-issued turn scope, never event prose."""
+    registry = auth.repo_pr_scope_registry
+    if not auth.is_service or not isinstance(registry, RepoPRScopeRegistry):
+        return ()
+    home = os.environ.get("MIMIR_HOME", "").strip()
+    if not home:
+        return ()
+    try:
+        inventory = RepositoryInventory.load(Path(home) / "repositories.yaml")
+    except (OSError, ValueError, YAMLError):
+        return ()
+    return tuple(
+        (config.slug, scope.pr_number)
+        for scope in registry.action_scopes
+        if RepoPRAction.PR_REVIEW.value in scope.allowed_operations
+        and (config := inventory.repository(scope.canonical_repo)) is not None
+        and config.starved_ci_exception is not None
     )
 
 

@@ -925,13 +925,13 @@ def test_pr_spec_strips_external_record(tmp_path, monkeypatch) -> None:
 
 class _StarvedReview:
     prefix = "/repos/owner/repo"
-    head = "a" * 40
     qualifier = "d" * 40
     platforms = ["checks (ubuntu-latest)", "tests (ubuntu-latest)", "checks (macos-latest)"]
     user = {"login": "supervisor", "id": 7}
 
-    def __init__(self, home):
+    def __init__(self, home, *, head="a" * 40):
         self.home = home
+        self.head = head
         self.live_head = self.head
         self.checks = [
             {"head_sha": self.head, "name": name, "status": "completed", "conclusion": "success",
@@ -999,7 +999,8 @@ class _StarvedReview:
         self.calls.append((method, path))
         if (method, path) == ("POST", f"{self.prefix}/pulls/17/reviews"):
             self.posts.append(kwargs["body"])
-            return {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", **kwargs["body"]}
+            state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED"}[kwargs["body"]["event"]]
+            return {"id": 1, "user": {"login": "reviewer"}, "state": state, **kwargs["body"]}
         assert method == "GET"
         if path == f"{self.prefix}/pulls/17":
             return {"head": {"sha": self.live_head}}
@@ -1034,17 +1035,25 @@ class _StarvedReview:
 
 
 @pytest.fixture
-def starved_review(tmp_path, monkeypatch):
+def make_starved_review(monkeypatch):
     from mimir import pollers
 
-    state = _StarvedReview(tmp_path)
-    state.configure()
-    state.client = forge.GitHubForgeClient(token="test")
-    monkeypatch.setenv("MIMIR_HOME", str(tmp_path))
-    monkeypatch.setattr(state.client, "_confirm_effect_identity", lambda scope: None)
-    monkeypatch.setattr(state.client, "_request", state.request)
-    monkeypatch.setattr(pollers, "_github_api_attestation", state.collaborator)
-    return state
+    def make(home, **kwargs):
+        state = _StarvedReview(home, **kwargs)
+        state.configure()
+        state.client = forge.GitHubForgeClient(token="test")
+        monkeypatch.setenv("MIMIR_HOME", str(home))
+        monkeypatch.setattr(state.client, "_confirm_effect_identity", lambda scope: None)
+        monkeypatch.setattr(state.client, "_request", state.request)
+        monkeypatch.setattr(pollers, "_github_api_attestation", state.collaborator)
+        return state
+
+    return make
+
+
+@pytest.fixture
+def starved_review(tmp_path, make_starved_review):
+    return make_starved_review(tmp_path)
 
 
 @pytest.mark.parametrize("same_commit", [False, True])
@@ -1062,6 +1071,131 @@ def test_pr_submit_review_records_the_starved_exception(monkeypatch, starved_rev
     assert state.calls[-2:] == [
         ("GET", f"{state.prefix}/pulls/17"), ("POST", f"{state.prefix}/pulls/17/reviews"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("stub_opencode")
+@pytest.mark.parametrize("attested", [True, False], ids=["attested", "missing_attestation"])
+async def test_review_turn_attempts_starved_approval_and_comments_on_refusal(
+    tmp_path, monkeypatch, make_starved_review, attested,
+):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from mimir.models import AgentEvent, SourceLabel
+    from mimir.plugins.manager import load_plugins
+    from tests.test_agent import _FakeSessionManager
+    from tests.test_agent_system_prompt_refresh import _make_agent
+    from tests.test_pr_checkout_lease import _git, _repo_and_scope
+
+    monkeypatch.setenv("MIMIR_PLUGINS", "cultivate")
+    monkeypatch.setenv("MIMIR_MODEL_SPEC", "openai:test")
+    monkeypatch.setenv("MIMIR_ACCESS_CONTROL_ENFORCED", "1")
+    monkeypatch.setenv("MIMIR_GITHUB_SELF_LOGIN", "mimir-bot")
+    monkeypatch.setenv("GITHUB_REPOS", "owner/repo")
+    selected = load_plugins(enable="cultivate")
+    repo, scope = _repo_and_scope(tmp_path)
+    _git(repo, "push", "-q", "origin", "HEAD:refs/pull/17/head")
+    leases = tmp_path / "leases"
+    leases.mkdir()
+    monkeypatch.setenv("MIMIR_PR_CHECKOUT_LEASE_ROOT", str(leases))
+    # Bind the test's local bare origin in place of GitHub transport.
+    monkeypatch.setattr(access_control, "_canonical_repo_binding_resolution", lambda _:
+        access_control.RepoBindingResolution(
+            (str(repo), scope.canonical_origin), (str(repo),), 1,
+        ),
+    )
+    original_remote_repo = access_control._github_repo_from_remote
+    monkeypatch.setattr(access_control, "_github_repo_from_remote", lambda remote:
+        "owner/repo" if remote == scope.canonical_origin else original_remote_repo(remote),
+    )
+    monkeypatch.setattr(forge, "_github_origin_matches", lambda _: True)
+    agent = _make_agent(tmp_path, monkeypatch)
+    agent._config = replace(agent._config, plugin_manager=selected)
+    agent._session_manager = _FakeSessionManager()
+    state = make_starved_review(agent._config.home, head=scope.observed_head_sha)
+    if not attested:
+        state.comments.clear()
+    snapshot = NormalizedPullRequestSnapshot(
+        repo="owner/repo", number=17, state="open", author="contributor", head_repo="owner/repo",
+        head_remote="origin", head_ref=scope.head_ref, head_sha=state.head,
+        base_ref="main", base_sha=scope.observed_base_sha,
+    )
+    monkeypatch.setattr(state.client, "get_pull_request_snapshot", lambda *_: snapshot)
+    monkeypatch.setattr(state.client, "get_pull_request_identity", lambda *_: snapshot)
+    monkeypatch.setattr(forge, "_client_for_repository", lambda _: state.client)
+
+    class ReviewModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            def call(name, call_id, **extra):
+                return AIMessage(content="", tool_calls=[{
+                    "name": name, "id": call_id,
+                    "args": {"repository": "owner/repo", "pull_request": 17, **extra},
+                }])
+
+            latest = next((msg for msg in reversed(messages) if isinstance(msg, ToolMessage)), None)
+            if latest is None:
+                prompt = next(msg.content for msg in messages if isinstance(msg, HumanMessage))
+                assert "Starved CI exception (only for `owner/repo#17`)" in prompt
+                assert '`pr_submit_review` with `verdict="approve"`' in prompt
+                assert '`verdict="comment"`) with the refusal reason' in prompt
+                response = call("pr_checks", "checks")
+            elif latest.tool_call_id == "checks":
+                assert latest.status == "success", latest.content
+                checks = json.loads(latest.content)
+                assert {check["status"] for check in checks} == {"completed", "queued"}
+                assert all(check["conclusion"] == "success" for check in checks if check["status"] == "completed")
+                response = call("pr_submit_review", "approval", verdict="approve", body="No blocking findings.")
+            elif latest.tool_call_id == "approval" and latest.status == "error":
+                assert "requires a passing local verify attestation" in latest.content
+                response = call("pr_submit_review", "comment", verdict="comment", body=latest.content)
+            else:
+                assert latest.status == "success", latest.content
+                response = AIMessage(content="Review submitted.")
+            return ChatResult(generations=[ChatGeneration(message=response)])
+
+    agent._agent_model = ReviewModel(messages=iter(()), disable_streaming=True)
+    authority = access_control.build_trigger_service_principal(
+        canonical="poller:github-activity", trigger="poller", profile="github",
+        tier=access_control.CapabilityTier.CODE_EXECUTION,
+        capabilities=("repo_checkout", "pr_checks", "pr_submit_review", "pr_review_others"),
+        creation_path="test", policy=selected.policy, poller_owner="cultivate",
+    )
+    item = {
+        "event_type": "pr_review_requested", "repo": "owner/repo", "number": 17,
+        "author": snapshot.author, "pr_author_is_trusted": True,
+        "head_repo": "owner/repo", "head_remote": "origin", "head_ref": scope.head_ref,
+        "head_sha": state.head, "base_ref": "main", "base_sha": scope.observed_base_sha,
+    }
+    event = AgentEvent(
+        trigger="poller", channel_id=authority.canonical, source="poller",
+        service_principal=authority.canonical, service_authority=authority,
+        content="Review owner/repo PR 17.", extra={"poller_name": "github-activity", "items": [item]},
+        ifc_labels=InformationFlowLabels().with_source(SourceLabel(
+            principal=authority.canonical, domain="channel", resource_id=authority.canonical,
+            bridge_instance="poller", sensitivity="internal", source_kind="service",
+            authorized_principals=frozenset({authority.canonical}),
+            integrity="trusted", integrity_effect="active_ingest",
+        )),
+    )
+    record = await agent.run_turn(event, turn_id="starved-review", saga_session_id="starved-review-session")
+
+    assert record.error is None
+    assert ("GET", f"{state.prefix}/issues/17/comments?per_page=50&page=1") in state.calls
+    [posted] = state.posts
+    assert posted["commit_id"] == state.head
+    if attested:
+        assert posted["event"] == "APPROVE"
+        assert posted["body"] == (
+            f"No blocking findings.\n\nci-exception: starved-attested qualifier={state.qualifier} attestation=123"
+        )
+    else:
+        assert posted["event"] == "COMMENT"
+        assert "approval refused: CI exception requires a passing local verify attestation" in posted["body"]
 
 
 @pytest.mark.parametrize("other_repo_opted_in", [False, True])

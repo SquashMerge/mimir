@@ -811,8 +811,11 @@ for safety, executor-image requirements, and operator verification.
 #### Starved CI Exception for GitHub Review Approval
 
 `pr_submit_review` can approve with runner-starved Actions jobs only if the
-repository's entry in `repositories.yaml` explicitly opts in. Omit
-`review.starved_ci_exception` to keep requiring green CI. For example:
+repository's entry in `repositories.yaml` explicitly opts in. For an opted-in
+PR with no blocking findings, the reviewer attempts approval when all completed
+checks passed and every unfinished check is queued. `pr_submit_review` verifies
+the exception and the reviewer comments with the reason if approval is refused.
+Omit `review.starved_ci_exception` to keep requiring green CI. For example:
 
 ```yaml
 review:

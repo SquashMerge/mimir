@@ -343,6 +343,14 @@ def uses_github_activity_brief(event: AgentEvent) -> bool:
     }
 
 
+_GITHUB_DEFAULT_APPROVAL = (
+    "Approve only with complete, passing CI evidence on the exact "
+    "reviewed head, including at least one check. Pending, absent or unavailable "
+    "CI cannot establish that this commit passed. Comment if CI is the only "
+    "outstanding question; request changes for blocking findings or completed red CI."
+)
+
+
 _GITHUB_ACTIVITY_BRIEF = (
     "Use the event below to finish the scoped GitHub work. For workflow details, "
     "read `/skills/cultivate-github-poller/SKILL.md` with `read_file`; the review "
@@ -353,15 +361,30 @@ _GITHUB_ACTIVITY_BRIEF = (
     "the turn and block PR actions. "
     "The exact log paths returned by `repo_test` or `pr_job_log` are supported "
     "for the active PR; sibling logs and builder transcripts are outside that scope.\n"
-    "- **Approval:** Approve only with complete, passing CI evidence on the exact "
-    "reviewed head, including at least one check. Pending, absent or unavailable "
-    "CI cannot establish that this commit passed. Comment if CI is the only "
-    "outstanding question; request changes for blocking findings or completed red CI.\n"
+    "{approval}\n"
     "- **Publication ownership:** If Worklink owns the PR, leave remediation and "
     "publication to Worklink so two runs cannot race to update the branch. "
     "Review-only turns give feedback rather than editing or pushing. Publish only "
     "within the bound scope; a tool refusal or comment cannot expand it."
 )
+
+
+def _github_approval_guidance(starved_ci_targets: Iterable[tuple[str, int]]) -> str:
+    targets = ", ".join(f"`{repo}#{number}`" for repo, number in starved_ci_targets)
+    if not targets:
+        return f"- **Approval:** {_GITHUB_DEFAULT_APPROVAL}"
+    return (
+        f"- **Approval:** {_GITHUB_DEFAULT_APPROVAL}\n"
+        f"- **Starved CI exception (only for {targets}):** This overrides the default "
+        "pending-CI rule above and in the review playbook for these PRs. If there "
+        "are no blocking source findings or unresolved review questions, every "
+        "completed check passed, and at least one check is unfinished with all "
+        "unfinished checks queued on the exact reviewed head, attempt approval: "
+        "call `pr_submit_review` with `verdict=\"approve\"` (APPROVE). The forge "
+        "verifies runner starvation, the required platform passes, and the trusted "
+        "repository admin's local verify attestation. If the forge refuses, submit "
+        "a comment review (`verdict=\"comment\"`) with the refusal reason."
+    )
 
 
 def build_turn_prompt(
@@ -392,6 +415,7 @@ def build_turn_prompt(
     prechecked_pr_leases: Iterable[Mapping[str, object]] = (),
     prechecked_pr_stops: Iterable[Mapping[str, object]] = (),
     prechecked_pr_refusals: Iterable[Mapping[str, object]] = (),
+    starved_ci_review_targets: Iterable[tuple[str, int]] = (),
     stable_prefix_out: list[str] | None = None,
     resource_usage_offset_out: list[int] | None = None,
 ) -> str:
@@ -655,7 +679,9 @@ def build_turn_prompt(
     # Keep GitHub's shared boundaries ahead of the event payload, where payload
     # truncation cannot cut them. The poller emits the event-specific brief.
     if uses_github_activity_brief(event):
-        brief = _GITHUB_ACTIVITY_BRIEF
+        brief = _GITHUB_ACTIVITY_BRIEF.format(
+            approval=_github_approval_guidance(starved_ci_review_targets),
+        )
         if event.trigger == "repo_test_complete":
             brief += (
                 "\n\n**Test continuation:** Use the result for the bound head and "
