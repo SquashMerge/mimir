@@ -2304,7 +2304,11 @@ class Agent:
 
             registry = get_registry()
             if registry is not None and event.trigger == "repo_test_complete":
-                registry.release_completion(event.extra.get("job_id"))
+                self._release_repo_test_completion(registry, event)
+
+    def _release_repo_test_completion(self, registry, event: AgentEvent) -> None:
+        if registry.release_completion(event.extra.get("job_id")) and self._scheduler is not None:
+            self._scheduler.trigger_poller("github-activity", reason="repo_test_review_deferred")
 
     async def _record_quota_failure(
         self, event: AgentEvent, exc: BaseException, *,
@@ -2911,13 +2915,16 @@ class Agent:
                             **({"details": result["details"]} if result.get("details") else {}),
                         })
                         continue
-                    if result.get("status") == "stopped":
-                        # A closed PR or resolved checks is a no-work outcome:
-                        # the grant stays consumed and the turn ends quietly.
+                    if result.get("status") in {"stopped", "review_deferred"}:
+                        # No checkout was acquired. A busy review has already
+                        # been re-queued by the provider; genuine stops are done.
                         ctx.prechecked_pr_stops.append({
                             "repository": scope.canonical_repo,
                             "pull_request": scope.pr_number,
                             "message": str(result.get("message") or "nothing to remediate")[:500],
+                            **({"review_id": result["review_id"], "head_sha": scope.observed_head_sha,
+                                "reason": result["code"], "job_id": result.get("job_id")}
+                               if result["status"] == "review_deferred" else {}),
                         })
                         continue
                     # Preflight may re-mint a fresh server scope for a moved head
@@ -3972,7 +3979,7 @@ class Agent:
             if registry is not None:
                 for completion, _fold_time in folded_records:
                     if completion.trigger == "repo_test_complete":
-                        registry.release_completion(completion.extra.get("job_id"))
+                        self._release_repo_test_completion(registry, completion)
             requeue_results = []
             if leftover_injections and self._dispatcher is not None:
                 user_leftovers = [e for e in leftover_injections if e.trigger not in {"shell_job_complete", "repo_test_complete"}]
@@ -4043,8 +4050,12 @@ class Agent:
             {"boundary": "pr_checkout", "reason": f"lease_attestation_refused:{item['reason']}"}
             for item in getattr(ctx, "prechecked_pr_refusals", ())
         ]
+        deferred_reviews = [
+            item for item in getattr(ctx, "prechecked_pr_stops", ()) if "review_id" in item
+        ]
         remediation_effects = list(getattr(ctx, "remediation_effects", []) or [])
         outcome_is_error = bool(error or result_fields["result_is_error"])
+        deferred_without_effect = bool(deferred_reviews and not remediation_effects)
         # A completed no-work checkout refusal does not spend the poller's
         # remediation budget. Unrelated model failures retain their disposition.
         refusal_is_exempt = not provider_limit and bool(
@@ -4067,11 +4078,12 @@ class Agent:
             # inferred from model text or a tool error message.
             "attempt_disposition": (
                 "exempt_synthesis" if event.trigger == "saga_session_end" else
-                "exempt_hard_refusal" if refusal_is_exempt else
+                "exempt_hard_refusal" if deferred_without_effect or refusal_is_exempt else
                 "transient_provider" if transient_reason else "charge"
             ),
             "attempt_reason": (
                 "saga_session_end" if event.trigger == "saga_session_end" else
+                "checkout_busy" if deferred_without_effect else
                 ", ".join(
                     sorted({
                         str(item.get("reason") or item.get("boundary"))
@@ -4084,6 +4096,7 @@ class Agent:
             ),
             "hard_refusals": hard_refusals,
             "remediation_effects": remediation_effects,
+            **({"deferred_reviews": deferred_reviews} if deferred_reviews else {}),
             **({"provider_limit": True} if provider_limit else {}),
         }
 

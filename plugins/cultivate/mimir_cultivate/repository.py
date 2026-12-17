@@ -1407,6 +1407,12 @@ def _legacy_pr_admission(scope: RepoPRActionScope, *, continuing: bool = False):
     )
 
 
+class PRCheckoutBusyRefusal(RuntimeError):
+    """A live checkout holder prevented admission."""
+
+    code = "checkout_busy"
+
+
 def _lock_pr_lease_root(fd: int, operation: int) -> None:
     # BudgetGate may already hold this inode before entering a repository
     # handler. Never wait for it while holding the admission lock in reverse.
@@ -1415,7 +1421,7 @@ def _lock_pr_lease_root(fd: int, operation: int) -> None:
     try:
         fcntl.flock(fd, operation)
     except BlockingIOError as exc:
-        raise RuntimeError("PR checkout lease root is busy; retry checkout") from exc
+        raise PRCheckoutBusyRefusal("PR checkout lease root is busy; retry checkout") from exc
 
 
 @contextmanager
@@ -4761,7 +4767,7 @@ def _acquire_pr_checkout_lease_locked(
             current_path = getattr(getattr(review_state, "checkout_lease", None), "path", None)
             active = {path.resolve() for path in active_pr_checkout_lease_paths()}
             if active.intersection(paths) - {current_path}:
-                raise RuntimeError("live PR checkout lease is attached to another turn")
+                raise PRCheckoutBusyRefusal("live PR checkout lease is attached to another turn")
         # Only a sole, clean foreign lease can bypass the handoff TTL. Do this
         # before draft disposition or rebind can change the evidence.
         if (
@@ -10404,13 +10410,30 @@ def checkout_scoped_pr(
 ) -> dict[str, Any]:
     """Shared checkout implementation for the host and the callable tool."""
     from mimir._deepagents_subagent_auth import is_delegated_execution
-    from .forge import PRRemediationDeferred, _client, pr_trust_verdict, remediation_checkout_preflight
+    from .forge import (
+        PRRemediationDeferred, _client, defer_remediation_review, pr_trust_verdict,
+        remediation_checkout_preflight,
+    )
     from .policy import RepoPRScopeRegistry, ServerDiscoveredPRStates
     from .worklink.pr_ownership import PRControlError
 
     context = getattr(runtime, "context", None) if runtime is not None else None
     grants = getattr(context, "scoped_pr_grants", None)
     continuation = getattr(grants, "repo_test_continuation", None)
+    pre_turn = getattr(runtime, "pre_turn_checkout", False)
+
+    def defer_busy_review(exc: RepoTestPendingRefusal | PRCheckoutBusyRefusal) -> dict | None:
+        registry = getattr(context, "repo_pr_scope_registry", None)
+        if not pre_turn or not isinstance(registry, RepoPRScopeRegistry):
+            return None
+        state = registry.resolve(repository, pull_request)
+        binding = state.dispatch_binding if state is not None else None
+        job_id = exc.job_id if isinstance(exc, RepoTestPendingRefusal) else None
+        if binding is not None and defer_remediation_review(binding, job_id=job_id):
+            return {"status": "review_deferred", "code": exc.code, "job_id": job_id,
+                    "review_id": binding.feedback_id, "message": str(exc)}
+        return None
+
     # Refuse before preflight, framework reuse or attestation can mutate any
     # shared state. Only the identical host binding may enter completion resume;
     # it still faces all of the identity/liveness/attestation checks below.
@@ -10419,7 +10442,9 @@ def checkout_scoped_pr(
             repository, pull_request, continuation=None if from_published_head else continuation,
         )
     except RepoTestPendingRefusal as exc:
-        if getattr(runtime, "pre_turn_checkout", False):
+        if deferred := defer_busy_review(exc):
+            return deferred
+        if pre_turn:
             # The existing host no-work path keeps the turn and non-lease tools
             # available without classifying this as an attestation failure (which
             # would revoke a shared lease).
@@ -10527,6 +10552,10 @@ def checkout_scoped_pr(
             raise
         except PRControlError as exc:
             return {"status": "stopped", "message": str(exc)}
+        except PRCheckoutBusyRefusal as exc:
+            if deferred := defer_busy_review(exc):
+                return deferred
+            raise
         return {
             "status": "resumed", "path": str(existing.path), "scope_id": existing.scope_id,
             "head_sha": existing.head_sha,
@@ -10620,6 +10649,10 @@ def checkout_scoped_pr(
             context.ifc_state.framework_pr_checkouts[scope.scope_id] = (framework[0], ())
     except PRControlError as exc:
         return {"status": "stopped", "message": str(exc)}
+    except RepoTestPendingRefusal as exc:
+        if deferred := defer_busy_review(exc):
+            return deferred
+        raise
     except DirtyPRCheckoutLeaseRefusal as exc:
         if context is not None and context.ifc_state is not None:
             context.ifc_state.framework_pr_checkouts.pop(scope.scope_id, None)
@@ -10666,6 +10699,8 @@ def checkout_scoped_pr(
             }
         raise
     except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, PRCheckoutBusyRefusal) and (deferred := defer_busy_review(exc)):
+            return deferred
         if scope.pinned_review:
             invalidate_pinned_review(context, scope)
         detail = _redact_git_output(str(exc))

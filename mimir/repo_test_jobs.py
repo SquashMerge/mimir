@@ -170,6 +170,9 @@ class RepoTestJob:
     task: asyncio.Task | None = None
     grant_binding: Any = None
     cleanup: Callable[[], Awaitable[None]] | None = None
+    # Review delivery state only; neither field can reserve a checkout.
+    completion_pending: bool = False
+    deferred_reviews: bool = False
 
     @property
     def job_id(self) -> str:
@@ -253,7 +256,7 @@ class RepoTestJobRegistry:
         now = time.time()
         delivered = []
         for job in self.jobs.values():
-            if (job.grant_binding is not None or job.record["status"] not in _TERMINAL
+            if (job.grant_binding is not None or job.completion_pending or job.record["status"] not in _TERMINAL
                     or not job.record["delivered"]):
                 continue
             path = self.directory / f"{job.job_id}.json"
@@ -336,16 +339,19 @@ class RepoTestJobRegistry:
     def queued(job: RepoTestJob) -> dict[str, Any]:
         return {name: job.record[name] for name in ("status", "job_id", "suite", "head_sha")}
 
-    def pending_for_scope(self, repository: str, pull_request: int) -> RepoTestJob | None:
+    def pending_for_scope(
+        self, repository: str, pull_request: int, *, include_completions: bool = False,
+    ) -> RepoTestJob | None:
         """Find an in-process lease reservation, including undelivered results.
 
         Repository/PR, not scope_id or head, is the exclusion key: a later
         poller event can mint a different scope for the very same checkout.
         Recovered records have no binding and therefore reserve nothing.
+        Review delivery can also wait for a completion turn after lease takeover.
         """
         return next((
             job for job in tuple(self.jobs.values())
-            if job.grant_binding is not None
+            if (job.grant_binding is not None or include_completions and job.completion_pending)
             and job.record["repository"].casefold() == repository.casefold()
             and job.record["pull_request"] == pull_request
         ), None)
@@ -357,11 +363,15 @@ class RepoTestJobRegistry:
                 if job.grant_binding is binding:
                     job.grant_binding = None
 
-    def release_completion(self, job_id: str | None) -> None:
-        """Turn-end abandonment is keyed by the delivered completion's job ID."""
+    def release_completion(self, job_id: str | None) -> bool:
+        """Retire this completion and report whether deferred reviews need a wake."""
         job = self.jobs.get(job_id)
-        if job is not None:
-            job.grant_binding = None
+        if job is None:
+            return False
+        job.grant_binding = None
+        job.completion_pending = False
+        wake, job.deferred_reviews = job.deferred_reviews, False
+        return wake
 
     def release_lease(self, identity: tuple[str, str]) -> None:
         """Retire only the binding belonging to a reclaimed checkout identity."""
@@ -436,7 +446,15 @@ class RepoTestJobRegistry:
                    )},
             ifc_labels=job.labels, continuation_auth_context=job.auth,
         )
-        accepted = await self.on_complete(event)
+        # Checkout takeover may release the lease early in the completion turn.
+        # Give that turn a chance to publish before offering a deferred review.
+        job.completion_pending = job.grant_binding is not None
+        accepted = False
+        try:
+            accepted = await self.on_complete(event)
+        finally:
+            if accepted is False:
+                job.completion_pending = False
         if accepted is not False:
             self.save(job, delivered=True)
             # Enqueue acceptance is not completion-turn takeover. The binding
