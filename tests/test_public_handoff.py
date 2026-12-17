@@ -15,10 +15,12 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import tool
 from pydantic import Field
 
 from mimir.access_control import (
-    HTTP_EVENT_INGRESS_EXTRA_KEY, RepoBindingResolution, ToolRegistry, create_auth_context,
+    HTTP_EVENT_INGRESS_EXTRA_KEY, RepoBindingResolution, ToolRegistry,
+    can_resolve_forge_review_scope, create_auth_context,
 )
 from mimir.bridges.slack import SlackBridge
 from mimir.channel_registry import ChannelRegistry
@@ -342,6 +344,61 @@ async def test_author_release_cannot_relabel_text_added_after_slack_ingress(slac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("channel_type", "change", "value"), [
+    pytest.param("im", "is_service", True, id="admin-service"),
+    pytest.param("im", "principal", "slack-UOTHER", id="event-author-not-principal"),
+    pytest.param("im", "origin_author", "slack-UOTHER", id="origin-author-not-event-author"),
+    pytest.param("im", "origin_channel", "COTHER", id="im-not-d-channel"),
+    pytest.param("group", "origin_channel", "DOTHER", id="group-not-c-or-g-channel"),
+    pytest.param("mpim", "origin_channel", "COTHER", id="mpim-not-g-channel"),
+    pytest.param("im", "event_route", "slack-DORIGIN", id="dm-route-mismatch"),
+    pytest.param("group", "event_route", "dm-slack-CPRIVATE", id="private-channel-route-mismatch"),
+    pytest.param("im", "trigger", "scheduled_tick", id="non-user-trigger"),
+])
+async def test_author_release_requires_matching_private_slack_author_and_origin(
+    slack_case, channel_type, change, value,
+):
+    await _request(slack_case, "Comment on owner/repo#17", (), channel_type=channel_type)
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    origin = event.slack_handoff_origin
+    assert origin is not None and origin.refusal is None
+    assert "admin" in auth.roles and not auth.is_service
+
+    def bind(request, requester, labels):
+        return bind_public_handoff(
+            request, labels, requester, handoff_id="test", action="issue_comment", destination="owner/repo#17",
+        )
+
+    labels, released = slack_handoff_payload_labels(event, auth)
+    assert released and labels.labels == frozenset({"public"})
+    assert bind(event, auth, labels).number == 17
+
+    if change in {"is_service", "principal"}:
+        auth = replace(auth, **{change: value})
+    elif change == "origin_author":
+        event = replace(event, slack_handoff_origin=replace(origin, author=value))
+    elif change == "origin_channel":
+        # Keep all route bindings consistent so only the Slack ID pattern fails.
+        prefix = "dm-slack" if channel_type in {"im", "mpim"} else "slack"
+        route = f"{prefix}-{value}"
+        event = replace(event, channel_id=route, slack_handoff_origin=replace(origin, channel_id=value))
+        auth = replace(auth, channel_id=route)
+    elif change == "event_route":
+        # Auth still agrees with the event; only the bridge-attested route differs.
+        event = replace(event, channel_id=value)
+        auth = replace(auth, channel_id=value)
+    else:
+        assert change == "trigger"
+        event = replace(event, trigger=value)
+
+    labels, released = slack_handoff_payload_labels(event, auth)
+    assert not released and labels.labels == frozenset({"private"})
+    with pytest.raises(ValueError, match="private or unknown provenance"):
+        bind(event, auth, labels)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("channel_type", ["channel", "im"])
 async def test_payload_guard_rejects_independent_inbound_private_labels(slack_case, channel_type):
     await _request(slack_case, "Comment on owner/repo#17", (), channel_type=channel_type)
@@ -431,6 +488,162 @@ async def test_bind_public_handoff_refuses_multiple_destinations(slack_case, tex
     # The selected destination is present; membership alone must not authorize it.
     with pytest.raises(ValueError, match=f"^{refusal}$"):
         bind_public_handoff(event, labels, auth, handoff_id="test", action=action, destination=destination)
+
+
+@pytest.mark.asyncio
+async def test_fresh_turn_refuses_tool_outside_handoff_even_with_matching_pr(forge_case, monkeypatch):
+    case, forge = forge_case
+    calls = []
+
+    @tool("repo_exec")
+    def inert_repo_exec(repository: str, pull_request: int) -> str:
+        """Record whether the test-only adapter was invoked; run no command."""
+        calls.append((repository, pull_request))
+        return "unexpected call"
+
+    def with_extra_tool(**kwargs):
+        # Exercise the runtime guard independently of the normal graph filter.
+        tools = [candidate for candidate in kwargs["tools"] if candidate.name != "repo_exec"]
+        return create_agent(**{**kwargs, "tools": [*tools, inert_repo_exec]})
+
+    monkeypatch.setattr("langchain.agents.create_agent", with_extra_tool)
+    target = {"repository": "owner/repo", "pull_request": 17}
+    _, fresh = await _request(
+        case, "Review owner/repo#17",
+        [_call("handoff_public_action", action="pr_submit_review", destination="owner/repo#17")],
+        [_call("repo_exec", **target)],
+    )
+    handoff = fresh.auth_contexts[0].public_handoff
+    assert handoff is not None and handoff.allows("pr_diff", target)
+    assert not handoff.allows("repo_exec", target)
+    [result] = [message for message in fresh.prompts[-1] if isinstance(message, ToolMessage)]
+    assert result.name == "repo_exec" and result.status == "error"
+    assert result.content == "public_handoff_scope_denied"
+    assert not calls and not forge.calls
+
+
+@pytest.mark.asyncio
+async def test_fresh_graph_receives_only_the_handoff_tools(slack_case, monkeypatch):
+    from mimir import tools as tool_module
+
+    case = slack_case
+    assemble_tools = tool_module.all_mimir_tools
+    inventories = []
+    graph_tools = []
+
+    def record_inventory(**kwargs):
+        tools = assemble_tools(**kwargs)
+        inventories.append({candidate.name for candidate in tools})
+        return tools
+
+    def record_graph(**kwargs):
+        graph_tools.append([candidate.name for candidate in kwargs["tools"]])
+        return create_agent(**kwargs)
+
+    monkeypatch.setattr(tool_module, "all_mimir_tools", record_inventory)
+    monkeypatch.setattr("langchain.agents.create_agent", record_graph)
+    _, fresh = await _request(
+        case, "Post to <#CDEST>",
+        [_call("handoff_public_action", action="send_message", destination="slack-CDEST")],
+        [_call("send_message", channel_id="slack-CDEST", text="Hello from the fresh turn.")],
+    )
+    handoff = fresh.auth_contexts[0].public_handoff
+    assert handoff is not None and case.records[-1].error is None
+    [inventory] = inventories
+    assert handoff.tools < inventory
+    [names] = graph_tools
+    assert sorted(names) == sorted(handoff.tools)
+
+
+@pytest.mark.asyncio
+async def test_origin_turn_enqueues_only_one_public_handoff(slack_case, monkeypatch):
+    case = slack_case
+    enqueue = AsyncMock(wraps=case.dispatcher.enqueue)
+    monkeypatch.setattr(case.dispatcher, "enqueue", enqueue)
+    options = {"action": "send_message", "destination": "slack-CDEST"}
+    second = _call("handoff_public_action", **options)
+    second.tool_calls[0]["id"] = "second-handoff"
+    origin, _ = await _request(
+        case, "Post to <#CDEST>", [_call("handoff_public_action", **options), second],
+        [_call("send_message", channel_id="slack-CDEST", text="Hello from the fresh turn.")],
+    )
+    first_result, second_result = [message for message in origin.prompts[-1] if isinstance(message, ToolMessage)]
+    assert first_result.status == "success" and "queued" in first_result.content
+    assert second_result.tool_call_id == "second-handoff" and second_result.status == "error"
+    assert second_result.content == "handoff_public_action refused: this request already has a handoff"
+    [delivery] = [call.args[0] for call in enqueue.await_args_list if call.args[0].trigger == TRIGGER]
+    assert delivery.public_handoff is not None
+    assert [record.trigger for record in case.records] == ["user_message", TRIGGER]
+    assert case.records[-1].error is None
+
+
+@pytest.mark.asyncio
+async def test_delivery_refuses_when_queued_requester_loses_admin(slack_case, monkeypatch):
+    case = slack_case
+    enqueue = case.dispatcher.enqueue
+    held_deliveries = []
+
+    async def hold_delivery(event, **kwargs):
+        if event.trigger == TRIGGER:
+            held_deliveries.append(event)
+            return True
+        return await enqueue(event, **kwargs)
+
+    monkeypatch.setattr(case.dispatcher, "enqueue", hold_delivery)
+    await _request(
+        case, "Post to <#CDEST>",
+        [_call("handoff_public_action", action="send_message", destination="slack-CDEST")],
+    )
+    [delivery] = held_deliveries
+    handoff = delivery.public_handoff
+    assert handoff is not None and create_auth_context(delivery, case.resolver).public_handoff is handoff
+
+    identities = case.agent._config.home / "state" / "identities.yaml"
+    identities.write_text(identities.read_text(encoding="utf-8").replace("[admin]", "[user]"), encoding="utf-8")
+    case.resolver.reload()
+    assert case.resolver.resolve(delivery.author) == handoff.requesting_admin
+    assert create_auth_context(delivery, case.resolver).public_handoff is None
+
+    built = []
+
+    def record_graph(**kwargs):
+        built.append(kwargs)
+        return create_agent(**kwargs)
+
+    monkeypatch.setattr("langchain.agents.create_agent", record_graph)
+    record = await case.agent.run_turn(delivery)
+    assert record.result_is_error and record.error == "requesting admin authorization is missing or no longer valid"
+    assert not built
+    case.client.conversations_info.assert_not_awaited()
+    queued, refused = [call.kwargs for call in case.client.chat_postMessage.await_args_list]
+    assert queued["text"] == f"Public action {handoff.id}: queued."
+    assert refused["text"] == f"Public action {handoff.id}: refused — {record.error}."
+    assert all(post["channel"] == "CORIGIN" and post["thread_ts"] == THREAD for post in (queued, refused))
+
+
+@pytest.mark.asyncio
+async def test_forge_handoff_carrier_without_admin_cannot_resolve_pr_scope(slack_case):
+    case = slack_case
+    await _request(case, "Review owner/repo#17", ())
+    [origin] = case.events
+    origin_auth = create_auth_context(origin, case.resolver, enforce=True)
+    labels, _ = slack_handoff_payload_labels(origin, origin_auth)
+    handoff = bind_public_handoff(
+        origin, labels, origin_auth, handoff_id="test", action="pr_submit_review", destination="owner/repo#17",
+    )
+    delivery = AgentEvent(
+        TRIGGER, origin.channel_id, author=origin.author, source="slack", source_id=handoff.id,
+        public_handoff=handoff,
+    )
+    valid = create_auth_context(delivery, case.resolver, enforce=True, ifc_labels=InformationFlowLabels())
+    assert valid.public_handoff is handoff and "admin" in valid.roles
+    # Delivery normally drops the handoff on role revocation. Retain the
+    # carrier here to test the independent role check at forge scope discovery.
+    revoked = replace(valid, roles=("user",))
+    assert revoked.public_handoff is handoff
+    for stage in ("fetch", "accept"):
+        assert can_resolve_forge_review_scope(valid, stage=stage, pr_author="author", self_login="reviewer")
+        assert not can_resolve_forge_review_scope(revoked, stage=stage, pr_author="author", self_login="reviewer")
 
 
 @pytest.mark.asyncio
