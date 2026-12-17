@@ -25,7 +25,7 @@ from mimir.channel_registry import ChannelRegistry
 from mimir.dispatcher import Dispatcher
 from mimir.identities import IdentityResolver
 from mimir.models import AgentEvent, AuthContext, InformationFlowLabels, SourceLabel
-from mimir.public_handoff import TRIGGER, bind_public_handoff
+from mimir.public_handoff import TRIGGER, bind_public_handoff, slack_handoff_payload_labels
 from mimir.tools import registry
 from mimir.tools.budget_gate import BudgetGateMiddleware
 
@@ -105,7 +105,9 @@ def slack_case(tmp_path, monkeypatch):
     )
 
 
-async def _request(case, text, origin_calls, fresh_calls=(), *, user="UADMIN", channel_type="channel"):
+async def _request(
+    case, text, origin_calls, fresh_calls=(), *, user="UADMIN", channel_type="channel", **message_fields,
+):
     origin = ScriptedModel(messages=iter([*origin_calls, AIMessage(content="done")]), disable_streaming=True)
     fresh = ScriptedModel(messages=iter([*fresh_calls, AIMessage(content="done")]), disable_streaming=True)
     policy = case.agent._config.plugin_manager.policy
@@ -114,13 +116,14 @@ async def _request(case, text, origin_calls, fresh_calls=(), *, user="UADMIN", c
         middleware=[BudgetGateMiddleware(policy)],
     )
     case.agent._agent_model = fresh
+    channel = {"im": "DORIGIN", "mpim": "GORIGIN", "group": "CPRIVATE"}.get(channel_type, "CORIGIN")
     await case.bridge._on_message({
-        "user": user, "channel": "CORIGIN", "channel_type": channel_type,
-        "ts": "1734650200.005000", "thread_ts": THREAD, "text": text,
+        "user": user, "channel": channel, "channel_type": channel_type,
+        "ts": "1734650200.005000", "thread_ts": THREAD, "text": text, **message_fields,
     })
     try:
         async with asyncio.timeout(15):
-            await case.dispatcher._queues["slack-CORIGIN"].join()
+            await case.dispatcher._queues[case.events[0].channel_id].join()
     finally:
         await case.dispatcher.drain(timeout=2)
     return origin, fresh
@@ -183,8 +186,14 @@ def forge_case(slack_case, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["pr_submit_review", "issue_comment"])
-async def test_forge_handoff_uses_fresh_turn_without_private_recall(forge_case, action):
+@pytest.mark.parametrize(("action", "channel_type", "channel"), [
+    ("pr_submit_review", "channel", "CORIGIN"),
+    ("pr_submit_review", "im", "DORIGIN"),
+    ("pr_submit_review", "mpim", "GORIGIN"),
+    ("pr_submit_review", "group", "CPRIVATE"),
+    ("issue_comment", "channel", "CORIGIN"),
+])
+async def test_forge_handoff_uses_fresh_turn_without_private_recall(forge_case, action, channel_type, channel):
     case, forge = forge_case
     review = action == "pr_submit_review"
     text = (
@@ -205,7 +214,7 @@ async def test_forge_handoff_uses_fresh_turn_without_private_recall(forge_case, 
 
     origin, fresh = await _request(
         case, text, [_call("handoff_public_action", action=action, destination="owner/repo#17")],
-        fresh_calls,
+        fresh_calls, channel_type=channel_type,
     )
     assert "admin" in origin.auth_contexts[0].roles
     assert RECALL in str(origin.prompts[0])
@@ -236,7 +245,7 @@ async def test_forge_handoff_uses_fresh_turn_without_private_recall(forge_case, 
     assert [post["text"] for post in posts] == [
         f"Public action {handoff.id}: queued.", f"Public action {handoff.id}: completed.",
     ]
-    assert all(post["channel"] == "CORIGIN" and post["thread_ts"] == THREAD for post in posts)
+    assert all(post["channel"] == channel and post["thread_ts"] == THREAD for post in posts)
     audits = [
         event for line in (case.agent._config.home / "logs" / "events.jsonl").read_text().splitlines()
         if (event := json.loads(line)).get("type") == "ifc_declassification"
@@ -245,18 +254,40 @@ async def test_forge_handoff_uses_fresh_turn_without_private_recall(forge_case, 
     assert audit["handoff_id"] == handoff.id
     assert audit["authenticated_admin"]["canonical_principal"] == "operator"
     assert audit["destination"] == handoff.destination and audit["action"] == action
+    assert audit["author_released"] is (channel_type != "channel")
+    assert audit["origin_channel_type"] == channel_type
+    assert audit["origin_channel_id"] == channel
+    assert RECALL not in json.dumps(audit)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("user", "channel_type", "expected"),
-    [("UREADER", "channel", "admin_required"), ("UADMIN", "group", "private or unknown provenance")],
+    ("user", "channel_type", "expected", "message_fields"),
+    [
+        ("UREADER", "channel", "admin_required", {}),
+        ("UREADER", "im", "admin_required", {}),
+        ("UADMIN", None, "private or unknown provenance", {}),
+        ("UADMIN", "im", "standalone Slack text", {"files": [{"id": "FPRIVATE"}]}),
+        ("UADMIN", "im", "standalone Slack text", {"subtype": "file_share"}),
+        ("UADMIN", "im", "standalone Slack text", {
+            "attachments": [{"is_share": True, "text": "Another participant's private message"}],
+        }),
+        ("UADMIN", "im", "standalone Slack text", {
+            "attachments": [{"is_msg_unfurl": True, "text": "Another participant's private message"}],
+        }),
+        ("UADMIN", "im", "standalone Slack text", {
+            "forwarded_message": {"text": "Another participant's private message"},
+        }),
+        ("UADMIN", "im", "human Slack author", {"bot_profile": {"id": "BOTHER"}}),
+    ],
 )
-async def test_slack_handoff_refuses_non_admin_and_private_input(slack_case, user, channel_type, expected):
+async def test_slack_handoff_refuses_non_admin_and_non_standalone_requests(
+    slack_case, user, channel_type, expected, message_fields,
+):
     origin, fresh = await _request(
         slack_case, "Comment on owner/repo#17",
         [_call("handoff_public_action", action="issue_comment", destination="owner/repo#17")],
-        user=user, channel_type=channel_type,
+        user=user, channel_type=channel_type, **message_fields,
     )
     assert ("admin" in origin.auth_contexts[0].roles) is (user == "UADMIN")
     assert any(
@@ -267,20 +298,88 @@ async def test_slack_handoff_refuses_non_admin_and_private_input(slack_case, use
     assert not fresh.prompts and not slack_case.client.chat_postMessage.called
 
 
-def test_payload_guard_rejects_private_label_even_for_public_slack_message(slack_case):
-    event = AgentEvent(
-        "user_message", "slack-CORIGIN", content="Comment on owner/repo#17",
-        source="slack", author="slack-UADMIN", source_id=THREAD, slack_public_message=True,
+@pytest.mark.asyncio
+async def test_author_release_does_not_admit_credential_shaped_text(slack_case):
+    # Construct a dummy PEM marker at runtime; no credential is present in the repository.
+    marker = "-----BEGIN " + "PRIVATE KEY-----"
+    origin, fresh = await _request(
+        slack_case, f"Comment on owner/repo#17: {marker}",
+        [_call("handoff_public_action", action="issue_comment", destination="owner/repo#17")],
+        channel_type="im",
     )
+    assert any(
+        "remove credential-shaped text" in str(message.content) and marker not in str(message.content)
+        for message in origin.prompts[-1] if isinstance(message, ToolMessage)
+    )
+    assert len(slack_case.events) == 1 and not fresh.prompts
+
+
+@pytest.mark.asyncio
+async def test_non_admin_dm_text_does_not_qualify_for_author_release(slack_case):
+    await _request(slack_case, "Comment on owner/repo#17", (), user="UREADER", channel_type="im")
+    [event] = slack_case.events
     auth = create_auth_context(event, slack_case.resolver, enforce=True)
-    labels = InformationFlowLabels().with_label("public").with_source(SourceLabel(
-        principal="operator", domain="saga", resource_id="recall", bridge_instance="saga",
-        sensitivity="private",
-    ))
+    # Isolate the payload classification guard from the tool's separate admin gate.
+    labels, author_released = slack_handoff_payload_labels(event, auth)
+    assert not author_released
+    assert labels.labels == frozenset({"private"})
     with pytest.raises(ValueError, match="private or unknown provenance"):
         bind_public_handoff(
             event, labels, auth, handoff_id="test", action="issue_comment", destination="owner/repo#17",
         )
+
+
+@pytest.mark.asyncio
+async def test_author_release_cannot_relabel_text_added_after_slack_ingress(slack_case):
+    await _request(slack_case, "Comment on owner/repo#17", (), channel_type="im")
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    _, author_released = slack_handoff_payload_labels(event, auth)
+    assert author_released
+    modified = replace(event, content=f"{event.content}: {RECALL}")
+    labels, author_released = slack_handoff_payload_labels(modified, auth)
+    assert not author_released and labels.labels == frozenset({"private"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_type", ["channel", "im"])
+async def test_payload_guard_rejects_independent_inbound_private_labels(slack_case, channel_type):
+    await _request(slack_case, "Comment on owner/repo#17", (), channel_type=channel_type)
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    event.ifc_labels = InformationFlowLabels().with_source(SourceLabel(
+        principal="operator", domain="saga", resource_id="recall", bridge_instance="saga",
+        sensitivity="private",
+    ))
+    labels, author_released = slack_handoff_payload_labels(event, auth)
+    assert author_released is (channel_type == "im")
+    assert labels.labels == frozenset({"public", "private"})
+    with pytest.raises(ValueError, match="private or unknown provenance"):
+        bind_public_handoff(
+            event, labels, auth, handoff_id="test", action="issue_comment", destination="owner/repo#17",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "action", "expected"), [
+    ("Re-review owner/repo#17", "pr_submit_review", None),
+    ("Hey <@UBOT>, can you review owner/repo#17?", "pr_submit_review", None),
+    ("Hey <@UBOT>, can you review owner/repo#17; do not push", "repo_push", "action must be explicit"),
+    ("Review #17", "pr_submit_review", "owner/repo#N or a full GitHub"),
+    ("Review owner/repo#17 or owner/repo#18", "pr_submit_review", "owner/repo#N or a full GitHub"),
+])
+async def test_review_request_opener_and_target_guidance(slack_case, text, action, expected):
+    await _request(slack_case, text, ())
+    [event] = slack_case.events
+    auth = create_auth_context(event, slack_case.resolver, enforce=True)
+    labels, _ = slack_handoff_payload_labels(event, auth)
+    bind = partial(bind_public_handoff, event, labels, auth, handoff_id="test", action=action,
+                   destination="owner/repo#17")
+    if expected:
+        with pytest.raises(ValueError, match=expected):
+            bind()
+    else:
+        assert bind().number == 17
 
 
 @pytest.mark.asyncio
@@ -398,7 +497,7 @@ def test_fresh_grant_requires_the_same_authenticated_slack_admin(slack_case, mon
     case = slack_case
     origin = AgentEvent(
         "user_message", "slack-CORIGIN", content="Post here", source="slack", author="slack-UADMIN",
-        source_id=THREAD, slack_public_message=True,
+        source_id=THREAD,
     )
     labels = InformationFlowLabels().with_label("public")
     handoff = bind_public_handoff(

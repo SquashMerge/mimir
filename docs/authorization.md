@@ -389,7 +389,7 @@ recall, injected prompt context receives the conservative turn-level taint.
 
 Slack senders receive the admin tier through the same identity mappings and
 access roles as other authenticated chat senders. For a public action, the
-default is **`handoff_public_action`**. Ask in a public Slack channel and name
+default is **`handoff_public_action`**. Ask in a Slack channel or DM and name
 one destination explicitly, for example, “Review
 https://github.com/owner/repo/pull/17” or “Comment on owner/repo#42: thanks for
 the report.” A Slack post names its destination with a channel mention; the
@@ -403,9 +403,14 @@ typed tools and obeys their normal IFC and untrusted-ingest rules. The server
 posts the handoff ID and a success or refusal to the requesting Slack thread.
 The model provider must run tools through Mimir's authorization middleware;
 the Claude Code subprocess provider cannot run this isolated turn.
-DMs, private channels, and requests with unknown visibility cannot supply
-verbatim text to a public handoff. Ask again with public-only details in a
-public channel.
+In a DM, group DM, or private channel, the admin author releases only the
+text of their own request for this public action. Write it as if it could
+become public. The existing authorization audit records that release and the
+originating channel ID and type. Files, attachments, forwarded or shared
+messages, and attached previews are refused; other participants' messages
+and private recall never travel with the request. Requests with unknown
+channel visibility cannot supply text to a handoff. Status replies still go
+back to the originating thread, even when that thread is private.
 
 - **`approve_declassification`** is for an explicit request to publish private
   context from the current turn. It is audited and permits one egress to a

@@ -1050,6 +1050,17 @@ class IngestedURLState:
             return frozenset(self._urls)
 
 
+@dataclass(frozen=True)
+class SlackHandoffOrigin:
+    """Bridge-attested Slack message metadata, not generic event input."""
+
+    channel_type: str | None
+    channel_id: str
+    author: str
+    text: str = field(repr=False)
+    refusal: str | None = None
+
+
 @dataclass
 class AgentEvent:
     """Inbound event from a bridge, scheduler tick, or HTTP injection.
@@ -1104,7 +1115,7 @@ class AgentEvent:
     # session. Only the server-owned synthesis constructor sets this carrier.
     source_session_acl: "SessionACL | None" = None
     # Typed bridge/internal metadata; generic /event never copies either field.
-    slack_public_message: bool = False
+    slack_handoff_origin: SlackHandoffOrigin | None = field(default=None, repr=False)
     public_handoff: "PublicHandoff | None" = field(default=None, repr=False)
 
 

@@ -45,7 +45,7 @@ except ImportError as _exc:  # pragma: no cover - optional dep
 
 from ..background_tasks import spawn_background
 from ..identities import IdentityResolver
-from ..models import AgentEvent
+from ..models import AgentEvent, SlackHandoffOrigin
 from ..redaction import redact_text
 from ._attachments import _SLACK_CDN_HOSTS, build_inbound_path, download_to_path
 from ._chunking import chunk_message
@@ -114,6 +114,25 @@ def _channel_id_to_slack(channel_id: str) -> str | None:
         if channel_id.startswith(prefix):
             return channel_id[len(prefix):]
     return None
+
+
+def _handoff_origin(
+    event: dict[str, Any], channel: str, channel_type: str | None, author: str, text: str,
+) -> SlackHandoffOrigin:
+    # Slack renders file shares, forwarded messages, and message unfurls as
+    # attachments. Check the raw envelope, even when nothing was downloaded
+    # or included in the conversational prompt.
+    if event.get("bot_id") or event.get("bot_profile") or event.get("app_id"):
+        refusal = "only a human Slack author can request a public handoff"
+    elif event.get("subtype") == "file_share" or any(
+        event.get(field) for field in (
+            "files", "attachments", "message", "forwarded_message", "shared_message", "unfurls",
+        )
+    ):
+        refusal = "send a standalone Slack text request without files, shared messages, or previews"
+    else:
+        refusal = None
+    return SlackHandoffOrigin(channel_type, channel, author, text, refusal)
 
 
 def _is_dm_channel(channel: str, channel_type: str | None = None) -> bool:
@@ -912,12 +931,7 @@ class SlackBridge(Bridge):
             author_id=user_id,
             source_id=event.get("ts"),
             source="slack",
-            # In Slack event delivery "channel" identifies a public channel;
-            # "group", "im", "mpim", or missing metadata cannot attest this.
-            slack_public_message=(
-                channel_type == "channel" and not is_bot
-                and re.fullmatch(r"C[A-Z0-9]+", slack_channel) is not None
-            ),
+            slack_handoff_origin=_handoff_origin(event, slack_channel, channel_type, author_key, text),
             extra={
                 "bridge_instance": self.bridge_instance or (
                     "slack:" + hashlib.sha256(self.bot_token.encode()).hexdigest()[:16]

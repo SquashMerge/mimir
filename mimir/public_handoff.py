@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .models import AgentEvent, AuthContext, FlowLabel, InformationFlowLabels
+from .models import AgentEvent, AuthContext, FlowLabel, InformationFlowLabels, Integrity, SourceLabel
 from .tool_descriptors import SinkCategory
 
 TRIGGER = "public_action_handoff"
@@ -21,7 +21,7 @@ _PR_TOOLS = frozenset({
     "repo_checkout", "repo_cleanup", "pr_metadata", "pr_diff", "pr_files", "pr_file_content", "pr_checks",
 })
 _PR_ACTIONS = {
-    "pr_submit_review": r"\breview\b",
+    "pr_submit_review": r"\b(?:re-)?review\b",
     "pr_comment": r"\bcomment\b",
     "pr_edit_body": r"\b(?:edit|update)\b",
     "pr_mark_ready": r"\bready\b",
@@ -35,10 +35,14 @@ _ACTION_WORDS = {
 }
 # Match an explicit request opener, not an incidental verb in the message
 # (for example, "review this PR; do not push" cannot authorize repo_push).
-_REQUEST_OPENER = r"^\s*(?:<@[UW][A-Z0-9]+>\s*[:,]?\s*)?(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+_REQUEST_OPENER = (
+    r"^\s*(?:(?:hey\s+)?<@[UW][A-Z0-9]+>\s*[:,]?\s*)?"
+    r"(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+)
 _REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
 _NUMBER = r"[1-9][0-9]{0,9}"
 _SLACK_CHANNEL = r"C[A-Z0-9]+"
+_PRIVATE_SLACK_ORIGINS = {"im": r"D[A-Z0-9]+", "mpim": r"G[A-Z0-9]+", "group": r"[CG][A-Z0-9]+"}
 _SLACK_TS = re.compile(r"[0-9]+\.[0-9]+")
 _HTTP_URL = re.compile(r"https?://[^\s<>|]+", re.IGNORECASE)
 
@@ -102,12 +106,49 @@ def _requested_forge_targets(text: str, kind: str) -> set[tuple[str, int]]:
     return {(repo.lower(), int(number)) for repo, number in (*links, *refs)}
 
 
+def slack_handoff_payload_labels(
+    event: AgentEvent, auth: AuthContext,
+) -> tuple[InformationFlowLabels, bool]:
+    """Project only the bridge-attested author's own text, not live turn labels."""
+    origin = event.slack_handoff_origin
+    author_released = False
+    public = False
+    if (
+        origin is not None and event.source == "slack" and event.trigger == "user_message"
+        and event.author == origin.author == auth.principal
+        and event.channel_id == auth.channel_id
+        and event.content == origin.text
+    ):
+        if origin.refusal:
+            raise ValueError(origin.refusal)
+        dm = origin.channel_type in ("im", "mpim")
+        route = f"{'dm-slack' if dm else 'slack'}-{origin.channel_id}"
+        if event.channel_id == route:
+            public = origin.channel_type == "channel" and bool(re.fullmatch(_SLACK_CHANNEL, origin.channel_id))
+            private_pattern = _PRIVATE_SLACK_ORIGINS.get(origin.channel_type or "")
+            author_released = (
+                "admin" in auth.roles and not auth.is_service
+                and private_pattern is not None and bool(re.fullmatch(private_pattern, origin.channel_id))
+            )
+    # Preserve independent inbound labels: author release doesn't clear any
+    # pre-existing private or unknown provenance supplied with the event.
+    labels = (event.ifc_labels or InformationFlowLabels()).with_source(SourceLabel(
+        principal=auth.canonical_principal,
+        domain="channel", resource_id=auth.resource_id, bridge_instance=auth.bridge_instance,
+        sensitivity=FlowLabel.PUBLIC if public or author_released else FlowLabel.PRIVATE,
+        authorized_principals=frozenset({auth.canonical_principal}),
+        integrity=Integrity.TRUSTED,
+    ))
+    return labels, author_released
+
+
 def bind_public_handoff(
     event: AgentEvent, labels: InformationFlowLabels, auth: AuthContext, *,
     handoff_id: str, action: Action, destination: str,
 ) -> PublicHandoff:
     """Select only a bounded, unambiguous resource from the original message."""
     from .access_control import normalize_sink_destination
+    from .read_policy import text_contains_secret
 
     # The entire payload comes from this original text and server-derived
     # selections. Never accept a summary, draft, labels, or metadata from the model.
@@ -115,6 +156,8 @@ def bind_public_handoff(
         raise ValueError("the original Slack request has private or unknown provenance")
     if event.attachment_names or event.extra.get("inbound_attachment_urls"):
         raise ValueError("send the public request as a standalone text message")
+    if text_contains_secret(event.content):
+        raise ValueError("remove credential-shaped text before requesting a public handoff")
     word = _ACTION_WORDS.get(action)
     if word is None or re.match(_REQUEST_OPENER + word, event.content, re.IGNORECASE) is None:
         raise ValueError("the action must be explicit in the original Slack request")
@@ -133,7 +176,7 @@ def bind_public_handoff(
         )
         requested = _requested_forge_targets(event.content, kind)
         if match is None or requested != {((match[1] or match[2]).lower(), int(match[3]))}:
-            raise ValueError("name one exact repository and PR or issue in the Slack request")
+            raise ValueError("name one target as owner/repo#N or a full GitHub PR or issue URL")
         repository, number = next(iter(requested))
         resource = "issue" if kind == "issues" else "pull"
         destination = f"{repository}#{resource}/{number}"

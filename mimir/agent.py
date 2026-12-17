@@ -133,6 +133,7 @@ from .public_handoff import (
     PublicHandoff,
     bind_public_handoff,
     handoff_prompt,
+    slack_handoff_payload_labels,
 )
 from .prompts import (
     ENFORCEMENT_GUIDANCE,
@@ -2339,7 +2340,6 @@ class Agent:
     ) -> str:
         from ._context import get_current_turn
         from .access_control import _turn_has_untrusted_active_ingest, audit_admin_sink_authorization
-        from .models import FlowLabel
         from .tools.refusals import ToolPolicyRefusal
 
         ctx = get_current_turn()
@@ -2347,23 +2347,19 @@ class Agent:
             raise ToolPolicyRefusal("handoff_public_action refused: this request already has a handoff")
         if _turn_has_untrusted_active_ingest(auth, auth.ifc_labels):
             raise ToolPolicyRefusal("handoff_public_action refused: write_blocked_by_untrusted_ingest")
-        # Classify only the original text from Slack's verified envelope.
-        # The regular turn's conservative channel and recall labels stay intact.
-        labels = (origin.ifc_labels or InformationFlowLabels()).with_source(SourceLabel(
-            principal=auth.canonical_principal,
-            domain="channel", resource_id=auth.resource_id, bridge_instance=auth.bridge_instance,
-            sensitivity=FlowLabel.PUBLIC if origin.slack_public_message else FlowLabel.PRIVATE,
-            authorized_principals=frozenset({auth.canonical_principal}),
-            integrity=Integrity.TRUSTED,
-        ))
         try:
+            labels, author_released = slack_handoff_payload_labels(origin, auth)
             handoff = bind_public_handoff(
                 origin, labels, auth, handoff_id=uuid4().hex, action=action, destination=destination,
             )
         except ValueError as exc:
             raise ToolPolicyRefusal(f"handoff_public_action refused: {exc}") from exc
+        slack_origin = origin.slack_handoff_origin
+        assert slack_origin is not None  # A public payload requires the bridge attestation.
         if not audit_admin_sink_authorization(
             auth, labels, category=handoff.category, destination=handoff.destination,
+            author_released=author_released, origin_channel_type=slack_origin.channel_type,
+            origin_channel_id=slack_origin.channel_id,
             reason="Fresh public-action turn from an authenticated Slack request",
             authorization_kind=PUBLIC_HANDOFF_TRIGGER, handoff_id=handoff.id, action=action,
             allowed_tools=sorted(handoff.tools), source_turn_id=ctx.turn_id, use_limit=1,

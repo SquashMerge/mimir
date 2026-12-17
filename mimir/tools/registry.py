@@ -581,8 +581,9 @@ async def handoff_public_action(
     """Default for an admin Slack request to act on a public sink.
 
     Run the action in a fresh turn without this turn's memory or conversation
-    history. It re-reads what it needs, and the server posts the handoff ID and
-    outcome in the requesting Slack thread. Use only the exact destination in
+    history. A DM or private channel can release only the admin author's own
+    standalone request text. It re-reads what it needs, and the server posts the
+    handoff ID and outcome in the requesting thread. Use only the exact destination in
     the original request: owner/repo#number, slack-C… (Slack channel mention),
     or a canonical HTTP(S) URL. Do not pass a draft or extract anything from
     memory. If the request arrived mid-turn, defer that message to its own turn.
